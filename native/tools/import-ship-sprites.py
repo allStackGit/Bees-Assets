@@ -178,6 +178,24 @@ MINING_ASTEROID_IMAGES = (None,
     "resource_Asteroid_yet_again.png", "resource_asteroid_yet_yet_again.png",
     "mineral_asteroid_second_to_last.png", "last_resource_asteroid.png",
 )
+ASTEROID_PIECE_IMAGES = (None,) + tuple(f"Piece {n}.png" for n in range(1, 19))
+
+
+def pack_asteroid_pieces():
+    """Keep the Stage's fragment prefab identity tied to its actual sprite."""
+    prefabs = ROOT / "Prefabs/Entities/Obstacles/Collision Asteroids/Pieces"
+    images = ROOT / "Sprites/Asteroids/Pieces"
+    for number, name in enumerate(ASTEROID_PIECE_IMAGES[1:], 1):
+        prefab = (prefabs / f"Piece {number}.prefab").read_text(encoding="utf-8-sig")
+        sprite = re.search(
+            r"(?:m_Sprite: \{fileID: [^,]+, guid: |"
+            r"propertyPath: m_Sprite\s+value:[^\n]*\n\s+objectReference: \{fileID: [^,]+, guid: )"
+            r"([0-9a-f]{32})", prefab)
+        metadata = (images / name).with_suffix(".png.meta").read_text()
+        image_guid = re.search(r"^guid: ([0-9a-f]{32})$", metadata, re.MULTILINE)
+        if not sprite or not image_guid or sprite[1] != image_guid[1]:
+            raise ValueError(f"Source asteroid piece sprite does not match prefab {number}")
+    return pack(ASTEROID_PIECE_IMAGES, images, b"BFP1", False)
 
 
 def pack_mining_asteroids():
@@ -725,6 +743,8 @@ def main():
                         default=ROOT / "native/assets/asteroid-cracked-sprites.rgba")
     parser.add_argument("--mining-asteroid-output", type=Path,
                         default=ROOT / "native/assets/mining-asteroid-sprites.rgba")
+    parser.add_argument("--asteroid-piece-output", type=Path,
+                        default=ROOT / "native/assets/asteroid-piece-sprites.rgba")
     parser.add_argument("--asteroid-plume-output", type=Path,
                         default=ROOT / "native/assets/asteroid-plumes.rgba")
     parser.add_argument("--asteroid-plume-768-output", type=Path,
@@ -779,6 +799,7 @@ def main():
         CRACKED_ASTEROID_IMAGES, ROOT / "Sprites/Asteroids/Cracked Asteroids", b"BAS1", False,
     )
     mining_asteroids, mining_asteroid_count = pack_mining_asteroids()
+    asteroid_pieces, asteroid_piece_count = pack_asteroid_pieces()
     asteroid_plumes, asteroid_plume_count = pack_asteroid_plumes()
     plume_768, _ = pack_large_asteroid_plume(6, "768-plume.png", "768 Plume.anim")
     plume_1024, _ = pack_large_asteroid_plume(7, "1024_asteroid_plume.png", "1024 Plume.anim")
@@ -792,6 +813,7 @@ def main():
     asteroids_path = write_atomic(args.asteroid_output, asteroids)
     cracked_asteroids_path = write_atomic(args.cracked_asteroid_output, cracked_asteroids)
     mining_asteroids_path = write_atomic(args.mining_asteroid_output, mining_asteroids)
+    asteroid_pieces_path = write_atomic(args.asteroid_piece_output, asteroid_pieces)
     asteroid_plumes_path = write_atomic(args.asteroid_plume_output, asteroid_plumes)
     plume_768_path = write_atomic(args.asteroid_plume_768_output, plume_768)
     plume_1024_path = write_atomic(args.asteroid_plume_1024_output, plume_1024)
@@ -826,6 +848,8 @@ def main():
           f"{len(cracked_asteroids)} bytes at {cracked_asteroids_path}")
     print(f"Mining asteroid sprites: {mining_asteroid_count} types, "
           f"{len(mining_asteroids)} bytes at {mining_asteroids_path}")
+    print(f"Asteroid piece sprites: {asteroid_piece_count} types, "
+          f"{len(asteroid_pieces)} bytes at {asteroid_pieces_path}")
     print(f"Asteroid plume clips: {asteroid_plume_count} types, "
           f"{len(asteroid_plumes)} bytes at {asteroid_plumes_path}")
     print(f"Large asteroid plumes: {len(plume_768)} bytes at {plume_768_path}, "

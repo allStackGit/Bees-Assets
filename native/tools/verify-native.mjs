@@ -70,7 +70,7 @@ try {
     const expected = [
         'map-backgrounds.rgba', 'map-fog.rgba', 'dialogue-portraits.rgba',
         'ship-sprites.rgba', 'beacon-enemy.rgba', 'projectile-sprites.rgba',
-        'projectile-impacts.rgba', 'asteroid-sprites.rgba', 'ship-animations.rgba',
+        'projectile-impacts.rgba', 'asteroid-sprites.rgba', 'asteroid-piece-sprites.rgba', 'ship-animations.rgba',
         'ship-remains.rgba', 'carrier-decks.rgba', 'queen-parts.rgba',
         'ship-effects.rgba', 'queen-explosion.rgba',
     ];
@@ -78,7 +78,7 @@ try {
     const outputFlags = [
         '--map-background-output', '--map-fog-output', '--portrait-output',
         '--ship-output', '--beacon-output', '--projectile-output',
-        '--projectile-impact-output', '--asteroid-output', '--animation-output',
+        '--projectile-impact-output', '--asteroid-output', '--asteroid-piece-output', '--animation-output',
         '--remains-output', '--deck-output', '--queen-output', '--effects-output',
         '--queen-explosion-output',
     ];

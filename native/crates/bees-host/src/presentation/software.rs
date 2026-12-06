@@ -1165,7 +1165,7 @@ struct SourceProjectileAtlas {
 
 impl SourceProjectileAtlas {
     fn decode(bytes: &[u8]) -> io::Result<Self> {
-        Self::decode_with_magic(bytes, false)
+        Self::decode_with_magic(bytes, b"BAS1", 28)
     }
 
     fn decode_asteroid_plumes(bytes: &[u8]) -> io::Result<Self> {
@@ -1721,17 +1721,19 @@ impl SourceAsteroidAtlas {
     }
 
     fn decode_mining(bytes: &[u8]) -> io::Result<Self> {
-        Self::decode_with_magic(bytes, true)
+        Self::decode_with_magic(bytes, b"BMS1", 6)
     }
 
-    fn decode_with_magic(bytes: &[u8], mining: bool) -> io::Result<Self> {
+    fn decode_pieces(bytes: &[u8]) -> io::Result<Self> {
+        Self::decode_with_magic(bytes, b"BFP1", 18)
+    }
+
+    fn decode_with_magic(bytes: &[u8], magic: &[u8; 4], max_prefab: usize) -> io::Result<Self> {
         let invalid = || io::Error::new(io::ErrorKind::InvalidData,
             "invalid native asteroid sprite atlas");
-        let magic = if mining { b"BMS1" } else { b"BAS1" };
         if bytes.get(..4) != Some(&magic[..]) { return Err(invalid()); }
         let mut at = 4usize;
         let count = source_art_u16(bytes, &mut at).ok_or_else(invalid)?;
-        let max_prefab = if mining { 6 } else { 28 };
         if count > max_prefab { return Err(invalid()); }
         let mut sprites = std::array::from_fn(|_| None);
         for _ in 0..count {
@@ -1766,6 +1768,13 @@ fn source_cracked_asteroid_art() -> Option<&'static SourceAsteroidAtlas> {
     static ATLAS: OnceLock<Option<SourceAsteroidAtlas>> = OnceLock::new();
     ATLAS.get_or_init(|| load_source_art(
         "asteroid-cracked-sprites.rgba", SourceAsteroidAtlas::decode,
+    )).as_ref()
+}
+
+fn source_asteroid_piece_art() -> Option<&'static SourceAsteroidAtlas> {
+    static ATLAS: OnceLock<Option<SourceAsteroidAtlas>> = OnceLock::new();
+    ATLAS.get_or_init(|| load_source_art(
+        "asteroid-piece-sprites.rgba", SourceAsteroidAtlas::decode_pieces,
     )).as_ref()
 }
 
@@ -2982,8 +2991,12 @@ impl NativeSoftwareRenderer {
     pub(super) fn draw_asteroid_piece(&mut self, prefab: u8, pose: Pose,
         opacity: f32) -> bool {
         if !opacity.is_finite() || opacity <= 0.0 { return false; }
-        if self.draw_asteroid_art(prefab, pose.position, pose.rotation_degrees,
-            opacity.clamp(0.0, 1.0), false) { return true; }
+        if let Some(art) = asteroid_sprite(source_asteroid_piece_art(), prefab) {
+            if self.draw_sprite(&art.sprite, pose.position, pose.rotation_degrees.to_radians(),
+                self.camera.pixels_per_unit / art.pixels_per_unit, opacity.clamp(0.0, 1.0)) {
+                return true;
+            }
+        }
         let c = (opacity.clamp(0.0, 1.0) * 160.0) as u32;
         self.cross(pose.position, 1.0, c * 0x010101);
         false
