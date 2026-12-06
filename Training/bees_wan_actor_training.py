@@ -700,12 +700,19 @@ class WanActorBroker:
                         incoming_steps = int(self.headers.get("X-Bees-Trajectory-Steps", "0"))
                         if not 0 <= incoming_steps <= 100000000:
                             raise ValueError("Invalid incoming experience count.")
-                        rejection = broker.upload_admission_failure(incoming_steps)
+                        body_length = self._payload_length()
+                        # The advisory upload-ready response can race another
+                        # lane taking the last queue slot. Wait briefly on the
+                        # real capacity condition before rejecting the POST;
+                        # do not reserve decoder or body memory while waiting.
+                        rejection = broker.wait_upload_admission(
+                            incoming_steps,
+                            2.0 if incoming_steps and getattr(broker,"threaded_mode",False) else 0.0,
+                            body_length)
                         if rejection is not None:
                             broker.observe_upload_rejection(rejection)
                             self._error(429, "backpressure", f"Broker upload admission: {rejection}.", close=True)
                             return
-                        body_length = self._payload_length()
                         if not broker.reserve_upload_body(body_length):
                             broker.observe_upload_rejection("body_budget")
                             self._error(429, "backpressure", "Broker upload body memory is full.", close=True)
@@ -1130,7 +1137,7 @@ class WanActorBroker:
             while True:
                 reason = self.upload_admission_failure(incoming_steps)
                 if reason is None and self._upload_buffered_body_bytes + body_bytes > MAX_BUFFERED_UPLOAD_BODY_BYTES:
-                    reason = "upload_body_memory"
+                    reason = "body_budget"
                 remaining = deadline - time.monotonic()
                 if reason is None or reason == "broker_closed" or remaining <= 0:
                     return reason
