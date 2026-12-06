@@ -1190,8 +1190,49 @@ internal sealed class RlCombatPerception
         sensor.AddObservation(heading.y);
     }
 
-    private static void AddZeroObservations(VectorSensor sensor, int count)
+    // The pinned ML-Agents VectorSensor appends to this preallocated list.
+    // Known zero padding needs neither a per-scalar finite check nor
+    // thousands of AddObservation calls. Preserve the public scalar path
+    // if a different package implementation does not expose this layout.
+    private static readonly System.Reflection.FieldInfo VectorObservationList =
+        typeof(VectorSensor).GetField("m_Observations",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<VectorSensor, List<float>>
+        ObservationLists = new System.Runtime.CompilerServices.ConditionalWeakTable<VectorSensor, List<float>>();
+    private static readonly float[] ZeroObservationBuffer = new float[RlPolicySchema.ExpectedObservationSize];
+    private static readonly ICollection<float>[] ZeroObservationSegments =
+        new ICollection<float>[RlPolicySchema.ExpectedObservationSize + 1];
+
+    internal static void AddZeroObservations(VectorSensor sensor, int count)
     {
+        if (count <= 0)
+        {
+            return;
+        }
+        if (count <= ZeroObservationBuffer.Length && VectorObservationList != null &&
+            VectorObservationList.FieldType == typeof(List<float>) &&
+            sensor.GetType() == typeof(VectorSensor))
+        {
+            if (!ObservationLists.TryGetValue(sensor, out List<float> observations))
+            {
+                observations = VectorObservationList.GetValue(sensor) as List<float>;
+                if (observations != null)
+                {
+                    ObservationLists.Add(sensor, observations);
+                }
+            }
+            if (observations != null)
+            {
+                ICollection<float> zeros = ZeroObservationSegments[count];
+                if (zeros == null)
+                {
+                    zeros = new System.ArraySegment<float>(ZeroObservationBuffer, 0, count);
+                    ZeroObservationSegments[count] = zeros;
+                }
+                observations.AddRange(zeros);
+                return;
+            }
+        }
         for (int i = 0; i < count; i++)
         {
             sensor.AddObservation(0f);

@@ -1568,10 +1568,7 @@ internal sealed class RlOneVsOneAgent : Agent
 
     private static void AddZeroObservations(VectorSensor sensor, int count)
     {
-        for (int i = 0; i < count; i++)
-        {
-            sensor.AddObservation(0f);
-        }
+        RlCombatPerception.AddZeroObservations(sensor, count);
     }
 }
 
