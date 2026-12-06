@@ -2088,6 +2088,10 @@ class ElasticWanBroker(base.WanActorBroker):
                 batch = self._trajectory_batches.get(timeout=remaining)
             except queue.Empty:
                 raise
+            # Dequeuing releases a broker queue slot even when experience
+            # accounting remains reserved until PPO consumes the trajectory.
+            with self._condition:
+                self._condition.notify_all()
             if self._batch_is_current(batch) and self.record_consumed_batch(batch):
                 return batch
             with self._condition:

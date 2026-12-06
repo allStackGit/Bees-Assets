@@ -2570,7 +2570,6 @@ class BrokerClient:
         self._typed_trajectory_observations = False
         self._demand_admission = False
         self._admission_pressure = False
-        self._admission_retry_at = 0.0
         self._admission_lock = threading.Lock()
         self._upload_sequence = 0
         self._encoding_session = None
@@ -2726,6 +2725,7 @@ class BrokerClient:
             raise ValueError("Raw upload requires an encoded trajectory body.")
         if encoded_upload is not None and (path != "/trajectories" or payload is not None):
             raise ValueError("Encoded body is only valid for trajectory uploads.")
+        upload_stream = path in ("/trajectories", "/upload-ready")
         if query:
             encoded_query = urllib.parse.urlencode({key: str(value) for key, value in query.items()})
             path = path + ("&" if "?" in path else "?") + encoded_query
@@ -2751,9 +2751,9 @@ class BrokerClient:
         self._record_traffic(sent=len(body) if body is not None else 0)
         request_started = time.perf_counter() if profiler is not None else 0.0
         try:
-            if path == "/trajectories":
-                # Each uploader reuses its own TCP/Tailnet stream; concurrent
-                # uploads do not share HTTPConnection state.
+            if upload_stream:
+                # Admission waits use the same persistent lane as uploads.
+                # No new socket/SSH channel is needed to wait for capacity.
                 status, response_headers, raw = self._persistent_upload_request(
                     method, path, body, headers
                 )
@@ -2828,7 +2828,7 @@ class BrokerClient:
                 raise BrokerBackpressure(message) from exc
             raise RuntimeError(f"WAN broker rejected {method} {path}: {exc.code} {code}: {message}") from exc
         except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException, OSError) as exc:
-            if path == "/trajectories":
+            if upload_stream:
                 self._close_upload_connection()
             raise BrokerUnavailable(str(exc)) from exc
         finally:
@@ -2860,7 +2860,6 @@ class BrokerClient:
                                   and (self._raw_trajectory_upload
                                        or os.environ.get("BEES_HUB_REMOTE_LEASE") == "1"))
         self._admission_pressure = False
-        self._admission_retry_at = 0.0
         self._adaptive_trajectory_upload = (
             not self._raw_trajectory_upload
             and value.get("adaptive_trajectory_upload") is True
@@ -2954,21 +2953,24 @@ class BrokerClient:
         # original cohorts instead of serializing or retransmitting them.
         if not self._demand_admission or not self._admission_pressure:
             return
-        if time.monotonic() < self._admission_retry_at or not self._admission_lock.acquire(False):
+        # Wait for the single active lane's actual admission response
+        # rather than repeatedly waking every uploader on a 25 ms timer.
+        if not self._admission_lock.acquire(timeout=min(1.0,self.timeout/4)):
             with self._encoding_lock:
                 self._encoding_totals["upload_admission_deferrals_total"] += 1
             raise BrokerBackpressure("Awaiting learner experience capacity.")
         try:
+            if not self._admission_pressure:
+                return
             with self._encoding_lock:
                 self._encoding_totals["upload_admission_checks_total"] += 1
             self._request("GET", "/upload-ready", query={
                 "session": payload["session_id"],
                 "steps": _trajectory_step_count(payload["trajectories"]),
-                "wait": min(0.5, self.timeout / 4),
+                "wait": min(2.0, self.timeout / 4),
             })
             self._admission_pressure = False
         except BrokerBackpressure:
-            self._admission_retry_at = time.monotonic() + 0.025
             with self._encoding_lock:
                 self._encoding_totals["upload_admission_deferrals_total"] += 1
             raise
@@ -3041,7 +3043,6 @@ class BrokerClient:
         except BrokerBackpressure:
             if self._demand_admission:
                 self._admission_pressure = True
-                self._admission_retry_at = time.monotonic() + 0.025
             raise
         except BrokerUnavailable:
             if raw:
@@ -5093,11 +5094,11 @@ class ActorSession:
                             )
                             break
                         except BrokerBackpressure:
-                            # Local capacity can free in milliseconds; don't
-                            # idle a ready collector for a WAN-scale interval.
-                            self._upload_stop.wait(0.025 if (
-                                self.client._raw_trajectory_upload or self.client._demand_admission
-                            ) else 0.25)
+                            # The demand path blocks on the broker's actual
+                            # capacity condition. Preserve the timer only
+                            # for older protocols without admission waits.
+                            if not self.client._demand_admission:
+                                self._upload_stop.wait(0.025 if self.client._raw_trajectory_upload else 0.25)
                         except BrokerStaleActor:
                             self._record_discarded_trajectories('upload_rejected', trajectories)
                             self._stale.set()

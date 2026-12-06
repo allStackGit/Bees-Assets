@@ -635,7 +635,7 @@ class WanActorBroker:
                         steps = int(query.get("steps", ["0"])[0])
                         if not 0 <= steps <= 100000000:
                             raise ValueError("Invalid requested experience count.")
-                        wait_seconds = min(0.5, max(0.0, float(query.get("wait", ["0"])[0])))
+                        wait_seconds = min(2.0, max(0.0, float(query.get("wait", ["0"])[0])))
                         rejection = broker.wait_upload_admission(steps, wait_seconds)
                         if rejection is not None:
                             self._error(429, "backpressure", f"Broker upload admission: {rejection}.")
@@ -709,21 +709,30 @@ class WanActorBroker:
                             return
                         body_reservation = body_length
                         compressed = self._read_body(body_length, timings)
-                        # Network arrival does not reserve an experience slot.
-                        # Recheck before decompression, including after waiting
-                        # for a decoder, so stale congestion never expands a
-                        # large batch merely to reject it.
-                        rejection = broker.upload_admission_failure(incoming_steps)
-                        if rejection is not None:
-                            broker.observe_upload_rejection(rejection)
-                            self._error(429, "backpressure", f"Broker upload admission: {rejection}.")
-                            return
-                        decoder_reserved = broker._upload_decode_slots.acquire(blocking=False)
-                        if not decoder_reserved:
-                            broker.observe_upload_decoder_wait()
-                            broker._upload_decode_slots.acquire()
-                            decoder_reserved = True
-                        decode_admission, rejection = broker.reserve_decode_admission(incoming_steps)
+                        # A fully arrived body already owns a bounded byte
+                        # reservation. Briefly retain those bytes when
+                        # experience capacity changes during arrival, instead
+                        # of forcing the actor to transmit them again.
+                        # Never hold a decoder while awaiting queue capacity.
+                        deadline = time.monotonic() + (
+                            2.0 if incoming_steps and getattr(broker,"threaded_mode",False) else 0.0)
+                        while True:
+                            rejection = broker.wait_upload_admission(
+                                incoming_steps,max(0.0,deadline-time.monotonic()))
+                            if rejection is not None:
+                                break
+                            decoder_reserved = broker._upload_decode_slots.acquire(blocking=False)
+                            if not decoder_reserved:
+                                broker.observe_upload_decoder_wait()
+                                broker._upload_decode_slots.acquire()
+                                decoder_reserved = True
+                            decode_admission, rejection = broker.reserve_decode_admission(incoming_steps)
+                            if rejection is None:
+                                break
+                            broker._upload_decode_slots.release()
+                            decoder_reserved = False
+                            if time.monotonic()>=deadline:
+                                break
                         if rejection is not None:
                             broker.observe_upload_rejection(rejection)
                             self._error(429, "backpressure", f"Broker upload admission: {rejection}.")
@@ -1123,7 +1132,8 @@ class WanActorBroker:
                 # Strict/legacy consumers do not all notify this condition.
                 # Bound the fallback poll, while elastic consumers wake it
                 # immediately after actually freeing a reservation.
-                self._condition.wait(min(remaining, 0.05))
+                self._condition.wait(remaining if getattr(self,"threaded_mode",False)
+                                     else min(remaining,0.05))
 
     def reserve_decode_admission(self, incoming_steps):
         return None, self.upload_admission_failure(incoming_steps)
