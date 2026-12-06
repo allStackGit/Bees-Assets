@@ -541,17 +541,21 @@ class ElasticActorSession(worker.ActorSession):
         # manager queue even though this candidate was never admitted to env_workers.
         # Remove only that candidate's notifications before ordinary manager stepping
         # resumes; preserve every response from the existing live environments.
-        buffered = []
-        quiet_until = time.monotonic() + 0.25
-        while time.monotonic() < quiet_until:
-            try:
-                response = manager.step_queue.get(timeout=0.05)
-            except queue.Empty:
-                continue
-            if int(response.worker_id) != int(local_worker_id):
-                buffered.append(response)
-        for response in buffered:
-            manager.step_queue.put(response)
+        drop = getattr(manager.step_queue,"drop_worker",None)
+        if drop is not None:
+            drop(local_worker_id)
+        else:
+            buffered = []
+            quiet_until = time.monotonic() + 0.25
+            while time.monotonic() < quiet_until:
+                try:
+                    response = manager.step_queue.get(timeout=0.05)
+                except queue.Empty:
+                    continue
+                if int(response.worker_id) != int(local_worker_id):
+                    buffered.append(response)
+            for response in buffered:
+                manager.step_queue.put(response)
 
         try:
             candidate.conn.close()
@@ -573,8 +577,14 @@ class ElasticActorSession(worker.ActorSession):
             return
         # The candidate was never admitted to rollout. Its shutdown messages
         # are ignored by the fast manager until verified cleanup completes.
-        self._retire_unmanaged_scale_up_worker(pending["worker"], pending["id"])
-        self.manager._bees_resize_candidate_id = None
+        for candidate in pending["candidates"]:
+            try:
+                candidate["worker"].request_close()
+            except Exception:
+                pass
+        for candidate in pending["candidates"]:
+            self._retire_unmanaged_scale_up_worker(candidate["worker"],candidate["id"])
+        self.manager._bees_resize_candidate_ids = set()
         self._pending_scale_up = None
 
     def close(self) -> None:
@@ -587,109 +597,123 @@ class ElasticActorSession(worker.ActorSession):
                 super().close()
 
     def _scale_up_one(self, requested_target: int) -> bool:
+        """Launch a bounded cohort of candidates while existing workers run."""
         from mlagents.trainers.env_manager import EnvironmentStep
         from mlagents.trainers.subprocess_env_manager import EnvironmentCommand
 
         manager = self.manager
         local_worker_id = len(manager.env_workers)
-        if local_worker_id >= self._allocation_env_limit:
+        target = min(int(requested_target), self._allocation_env_limit)
+        if local_worker_id >= target:
             return False
 
         previous_count = int(self.env_count)
-        admitted = False
-        new_worker = None
         try:
             pending = self._pending_scale_up
-            if pending is not None and pending["epoch"] != self.control_epoch:
-                # Its reset belongs to an older environment-control cohort.
+            if pending is not None and (
+                    pending["epoch"] != self.control_epoch
+                    or local_worker_id+len(pending["candidates"]) > target):
                 self._cancel_pending_scale_up()
                 pending = None
             if pending is None:
-                # Start the process, then return to ordinary rollout. RESET
-                # and spec replies arrive on its private command pipe; no
-                # synchronous Unity startup wait is allowed on this loop.
-                manager._bees_resize_candidate_id = local_worker_id
-                new_worker = manager.create_worker(
-                    local_worker_id, manager.step_queue, manager.env_factory,
-                    manager.run_options,
-                )
-                pending = {
-                    "worker": new_worker, "id": local_worker_id,
-                    "epoch": self.control_epoch, "phase": EnvironmentCommand.RESET,
-                    "deadline": time.monotonic() + self._live_resize_startup_timeout_seconds(),
-                    "initial": None,
-                }
+                # Unity launch/RESET dominates the previous serial resize.
+                # Respect small actor leases and the supervisor's requested
+                # population; start no more than four independent players.
+                width = min(target-local_worker_id,
+                            max(1,min(4,(self._effective_actor_cpus or 1)//2)))
+                pending = {"epoch":self.control_epoch, "candidates":[]}
                 self._pending_scale_up = pending
-                parameters = manager.env_parameters
-                if parameters is not None:
-                    new_worker.send(EnvironmentCommand.ENVIRONMENT_PARAMETERS, parameters)
-                new_worker.send(EnvironmentCommand.RESET, self._current_env_config)
+                manager._bees_resize_candidate_ids = set(range(
+                    local_worker_id,local_worker_id+width))
+                for identifier in range(local_worker_id,local_worker_id+width):
+                    candidate = manager.create_worker(
+                        identifier,manager.step_queue,manager.env_factory,manager.run_options)
+                    pending["candidates"].append({
+                        "worker":candidate, "id":identifier,
+                        "phase":EnvironmentCommand.RESET, "initial":None,
+                        "deadline":time.monotonic()+self._live_resize_startup_timeout_seconds(),
+                    })
+                    if manager.env_parameters is not None:
+                        candidate.send(EnvironmentCommand.ENVIRONMENT_PARAMETERS,manager.env_parameters)
+                    candidate.send(EnvironmentCommand.RESET,self._current_env_config)
                 return False
 
-            new_worker = pending["worker"]
-            if not new_worker.process.is_alive():
-                raise RuntimeError(f"new Unity worker {local_worker_id} exited during startup")
-            if time.monotonic() >= pending["deadline"]:
-                raise TimeoutError(f"new Unity worker {local_worker_id} startup timed out")
-            if not new_worker.conn.poll(0):
-                return False
-            response = new_worker.recv()
-            if response.cmd != pending["phase"]:
-                raise RuntimeError(f"new Unity worker {local_worker_id} returned unexpected startup response")
-            if pending["phase"] == EnvironmentCommand.RESET:
-                pending["initial"] = response.payload
-                pending["phase"] = EnvironmentCommand.BEHAVIOR_SPECS
-                new_worker.send(EnvironmentCommand.BEHAVIOR_SPECS)
+            # Poll every candidate independently. A slow first RESET must
+            # not postpone the other candidates' behavior-spec handshakes.
+            for candidate in pending["candidates"]:
+                identifier = candidate["id"]
+                process = candidate["worker"]
+                if not process.process.is_alive():
+                    raise RuntimeError(f"new Unity worker {identifier} exited during startup")
+                if candidate["phase"] is None:
+                    continue
+                if time.monotonic() >= candidate["deadline"]:
+                    raise TimeoutError(f"new Unity worker {identifier} startup timed out")
+                if not process.conn.poll(0):
+                    continue
+                response = process.recv()
+                if response.cmd != candidate["phase"]:
+                    raise RuntimeError(f"new Unity worker {identifier} returned unexpected startup response")
+                if candidate["phase"] == EnvironmentCommand.RESET:
+                    candidate["initial"] = response.payload
+                    candidate["phase"] = EnvironmentCommand.BEHAVIOR_SPECS
+                    process.send(EnvironmentCommand.BEHAVIOR_SPECS)
+                else:
+                    specs = response.payload
+                    if not isinstance(specs,Mapping) or not self._behavior_specs_match(specs):
+                        raise RuntimeError(f"new Unity worker {identifier} behavior specifications differ after reset")
+                    candidate["phase"] = None
+            if any(c["phase"] is not None for c in pending["candidates"]):
                 return False
 
-            candidate_specs = response.payload
-            if not isinstance(candidate_specs, Mapping) or not self._behavior_specs_match(candidate_specs):
-                raise RuntimeError(f"new Unity worker {local_worker_id} behavior specifications differ after reset")
-
-            # Only the rollout thread mutates the active manager and broker
-            # range, after the candidate has completed its full handshake.
-            # A curriculum assignment can change while this candidate is
-            # resetting. Apply the latest parameters before admitting rollout.
-            if self._curriculum is not None:
-                new_worker.send(EnvironmentCommand.ENVIRONMENT_PARAMETERS, manager.env_parameters)
-            manager.env_workers.append(new_worker)
-            manager.recent_restart_timestamps.append([])
-            manager.restart_counts.append(0)
-            manager.workers_alive += 1
-            admitted = True
+            # Publish one contiguous worker range, never a hole or a
+            # partially verified cohort. Existing inference waves keep
+            # their worker IDs and immutable policy versions.
+            initial_steps = []
+            while pending["candidates"]:
+                candidate = pending["candidates"][0]
+                process = candidate["worker"]
+                identifier = candidate["id"]
+                if self._curriculum is not None:
+                    process.send(EnvironmentCommand.ENVIRONMENT_PARAMETERS,manager.env_parameters)
+                initial = EnvironmentStep(candidate["initial"],identifier,{}, {})
+                mapped = worker._remap_step(initial,self.worker_offset)
+                process.previous_step = mapped
+                manager.env_workers.append(process)
+                manager.recent_restart_timestamps.append([])
+                manager.restart_counts.append(0)
+                manager.workers_alive += 1
+                pending["candidates"].pop(0)
+                manager._bees_resize_candidate_ids.discard(identifier)
+                initial_steps.append(mapped)
             self._pending_scale_up = None
-            manager._bees_resize_candidate_id = None
-            initial = EnvironmentStep(pending["initial"], local_worker_id, {}, {})
-            mapped = worker._remap_step(initial, self.worker_offset)
-            new_worker.previous_step = mapped
-            manager.process_steps([mapped])
-            self.env_count = previous_count + 1
+            manager._bees_resize_candidate_ids = set()
+            manager.process_steps(initial_steps)
+            self.env_count = len(manager.env_workers)
             if not self._register_current_capacity():
-                self._cleanup_worker_agent_state(self.worker_offset + local_worker_id)
-                self._close_tail_worker()
-                self.env_count = previous_count
-                self.client.env_count = previous_count
+                while len(manager.env_workers)>previous_count:
+                    self._cleanup_worker_agent_state(self.worker_offset+len(manager.env_workers)-1)
+                    self._close_tail_worker()
+                self.env_count = self.client.env_count = previous_count
                 return False
             self._clear_resize_failure()
             self._report_env_count_changed()
             self._write_throughput_metrics(force=True)
             print(f"[Bees WAN actor] scaled Unity environments {previous_count}->{self.env_count}; "
-                  "rollout continued during candidate startup.", flush=True)
+                  "rollout continued during parallel candidate startup.", flush=True)
             return True
         except Exception as exc:
             try:
-                if admitted and manager.env_workers and manager.env_workers[-1] is new_worker:
-                    self._cleanup_worker_agent_state(self.worker_offset + local_worker_id)
-                    self._close_tail_worker()
-                elif self._pending_scale_up is not None:
+                if self._pending_scale_up is not None:
                     self._cancel_pending_scale_up()
-                else:
-                    manager._bees_resize_candidate_id = None
+                while len(manager.env_workers)>previous_count:
+                    self._cleanup_worker_agent_state(self.worker_offset+len(manager.env_workers)-1)
+                    self._close_tail_worker()
+                manager._bees_resize_candidate_ids = set()
             except Exception as cleanup_exc:
-                raise RuntimeError("live resize candidate could not be retired cleanly") from cleanup_exc
-            self.env_count = previous_count
-            self.client.env_count = previous_count
-            self._record_resize_failure(int(requested_target), exc)
+                raise RuntimeError("live resize candidates could not be retired cleanly") from cleanup_exc
+            self.env_count = self.client.env_count = previous_count
+            self._record_resize_failure(int(requested_target),exc)
             return False
 
     def _poll_retirement(self, *, force=False) -> bool:

@@ -3442,7 +3442,8 @@ def _drain_inflight_without_training(manager: Any, worker_offset: int, timeout_s
             response = manager.step_queue.get(timeout=min(1.0, remaining))
         except queue.Empty:
             continue
-        if response.worker_id == getattr(manager, "_bees_resize_candidate_id", None):
+        if (response.worker_id == getattr(manager, "_bees_resize_candidate_id", None)
+                or response.worker_id in getattr(manager,"_bees_resize_candidate_ids",())):
             continue
         if response.cmd == EnvironmentCommand.ENV_EXITED:
             raise RuntimeError(

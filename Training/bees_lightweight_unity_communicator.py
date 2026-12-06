@@ -237,6 +237,15 @@ def create_manager(factory, options, count, timer_interval):
                 self.failed.discard(reader)
                 reader.close()
 
+        def drop_worker(self, worker_id):
+            # Called only after the process has stopped. Its independent
+            # pipe can be retired without draining other workers or waiting
+            # for a quiet interval on a shared queue.
+            current = self.shared.get(worker_id)
+            if current is not None:
+                self.release(worker_id, current[0])
+            self.local = deque(row for row in self.local if row.worker_id != worker_id)
+
         @property
         def wait_readers(self):
             return tuple(self.connections)
