@@ -5662,21 +5662,29 @@ def _poca_materialize_forward_plan(source, local, device, plan):
                             else actor_plan["full"][name]["active"].numel())]
             for name, values in features.items()
         }
-        focal = [focal_features["fixed"][:, :1].contiguous()]
+        unique = features["fixed"][:, :1].contiguous()
+        focal = [unique[:n]]
         actor_plan = bind(actor_plan, focal_features)
         if dedup is None:
             return focal, [], actor_plan, None
-        groups, mappings = [], []
-        unique = features["fixed"][:, :1].contiguous()
-        for rows, ids in dedup["groups"]:
-            mapping = torch.as_tensor(ids, dtype=torch.long, device=device)
-            mappings.append(mapping)
-            placeholder = unique.new_full((n, 1), float("nan"))
-            # Match the original first feature's NaN semantics, not merely
-            # the presence of a group reference in the ragged buffer.
-            placeholder.index_copy_(0, torch.as_tensor(rows, dtype=torch.long, device=device),
-                                    unique.index_select(0, mapping))
-            groups.append([placeholder])
+        # A single transfer and scatter handles every group position. Keep
+        # the original first-scalar NaN semantics and shared inverse views.
+        group_count = len(dedup["groups"])
+        lengths = [len(ids) for _,ids in dedup["groups"]]
+        total = sum(lengths)
+        indices = np.empty((2,total),dtype=np.int64)
+        cursor = 0
+        for position,(rows,ids) in enumerate(dedup["groups"]):
+            end = cursor+len(ids)
+            indices[0,cursor:end] = ids
+            np.add(rows,position*n,out=indices[1,cursor:end])
+            cursor = end
+        mapping, destinations = transfer_tensor(
+            torch.from_numpy(indices),device,non_blocking=True).unbind(0)
+        mappings = list(mapping.split(lengths))
+        placeholders = unique.new_full((group_count*n,1),float("nan"))
+        placeholders.index_copy_(0,destinations,unique.index_select(0,mapping))
+        groups = [[row] for row in placeholders.view(group_count,n,1).unbind(0)]
         return focal, groups, actor_plan, {
             "unique_obs": [unique], "current_inverse": torch.arange(n, device=device),
             "group_inverse": mappings, "packed_entity_plan": bind(packed_plan, features),
@@ -8792,25 +8800,25 @@ def _poca_build_group_cuda_graph_plan(groupmate_counts, group_count, reference, 
         mask = np.zeros((bucket, 1), dtype=np.float32)
         mask[:count, 0] = 1.0
         entry = {
-            "indices": torch.as_tensor(padded, dtype=torch.long, device=reference.device),
-            "mask": reference.new_tensor(mask),
+            "indices": torch.from_numpy(padded),
+            "mask": torch.from_numpy(mask).to(dtype=reference.dtype),
             "bucket": bucket,
         }
         if mappings is not None:
             mapping = mappings[position]
             if not isinstance(mapping, torch.Tensor) or mapping.ndim != 1 or mapping.numel() != count:
                 return None, None
-            mapping = mapping.to(device=reference.device, dtype=torch.long)
+            mapping = mapping.to(dtype=torch.long)
             entry["dedup_indices"] = (
                 mapping if bucket == count else
                 torch.cat((mapping, mapping[:1].expand(bucket - count)))
             )
         positions.append(entry)
         signature.append(bucket)
-    return {
+    return _poca_place_graph_inputs({
         "group_count": int(group_count),
         "positions": tuple(positions),
-    }, tuple(signature)
+    },reference.device), tuple(signature)
 
 
 def _poca_graph_inputs_layout(value, tensors):
