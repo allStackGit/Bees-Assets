@@ -370,9 +370,11 @@ impl NativeSourceCommandScheduler {
                     // interval, beginning on the following Level frame.
                     clock.initial_pending = false;
                     clock.next_due_seconds = elapsed + 0.25;
-                    clock.next_due_tick = source_command_ticks(
+                    let next_tick = source_command_ticks(
                         clock.next_due_seconds, fixed_dt,
-                    )?.max(tick.saturating_add(1));
+                    )?;
+                    clock.next_due_tick = if rendered_delta.is_some() { next_tick }
+                        else { next_tick.max(tick.saturating_add(1)) };
                     continue;
                 }
                 self.schedule_measurements.due_beats += 1;
@@ -395,9 +397,11 @@ impl NativeSourceCommandScheduler {
                 self.schedule_measurements.skipped_overdue_beats +=
                     (periods - 1.0).min(u64::MAX as f64) as u64;
                 clock.next_due_seconds += periods * 0.25;
-                clock.next_due_tick = source_command_ticks(
+                let next_tick = source_command_ticks(
                     clock.next_due_seconds, fixed_dt,
-                )?.max(tick.saturating_add(1));
+                )?;
+                clock.next_due_tick = if rendered_delta.is_some() { next_tick }
+                    else { next_tick.max(tick.saturating_add(1)) };
             }
         }
         if !self.due_levels.is_empty() {
