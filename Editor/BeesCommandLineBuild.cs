@@ -47,7 +47,11 @@ internal static class BeesCommandLineBuild
                 target,
                 new[] { RlScene },
                 executableName,
-                subtarget);
+                subtarget,
+                // App UI provides an editor-only define to exclude its
+                // managed runtime assemblies. Removing the native plugin
+                // alone leaves Platform.Initialize attempting a P/Invoke.
+                new[] { "APP_UI_EDITOR_ONLY" });
         }
         finally
         {
@@ -103,7 +107,8 @@ internal static class BeesCommandLineBuild
         BuildTarget target,
         string[] scenes,
         string executableName,
-        StandaloneBuildSubtarget subtarget = StandaloneBuildSubtarget.Player)
+        StandaloneBuildSubtarget subtarget = StandaloneBuildSubtarget.Player,
+        string[] extraScriptingDefines = null)
     {
         string outputDirectory = ReadRequiredArgument(OutputArgument);
         outputDirectory = Path.GetFullPath(outputDirectory);
@@ -121,6 +126,7 @@ internal static class BeesCommandLineBuild
             target = target,
             subtarget = (int)subtarget,
             options = BuildOptions.None,
+            extraScriptingDefines = extraScriptingDefines ?? Array.Empty<string>(),
         };
 
         BuildReport report = BuildPipeline.BuildPlayer(options);
