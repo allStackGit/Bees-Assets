@@ -26,11 +26,12 @@ if _PACKED_FEATURE_TRITON:
 
     @triton.jit
     def _scatter_compact_row_lookup(row_ids, offsets, positions, lookup,
-                                    blocks: tl.constexpr, tile: tl.constexpr):
+                                    blocks: tl.constexpr, tile: tl.constexpr,
+                                    identity: tl.constexpr):
         # Each row owns a disjoint lookup slice. The caller initializes
         # missing blocks to the positive-zero sentinel before this launch.
         row = tl.program_id(0)
-        source = tl.load(row_ids + row)
+        source = row if identity else tl.load(row_ids + row)
         lo = tl.load(offsets + source)
         hi = tl.load(offsets + source + 1)
         block = lo + tl.arange(0, tile)
@@ -300,9 +301,23 @@ class CompactObservationPool:
             raise ValueError("Indexed compact feature gathering requires local backing.")
         n = len(self) if ids is None else len(ids)
         values = self.values
-        if (device.type == "cuda" and self.device == device
-                and self._device_offsets is not None):
-            row_ids = (torch.arange(n, device=device, dtype=torch.int64) if ids is None
+        resident = self.device == device and self._device_offsets is not None
+        # Value inference and RAM-backed optimizer shards use a bounded
+        # selected pool. Upload its sparse metadata rather than construct
+        # and transfer an entire dense lookup table on the host.
+        staged = ids is None and n >= 128 and self._device_index_eligible()
+        if device.type == "cuda" and (resident or staged):
+            if resident:
+                offsets, positions = self._device_offsets, self._device_positions
+            else:
+                offsets = transfer_tensor(torch.from_numpy(self.offsets).pin_memory(),
+                                          device, non_blocking=True)
+                positions = transfer_tensor(
+                    torch.from_numpy(self.positions.view(np.int16)).pin_memory(),
+                    device, non_blocking=True)
+            # An unindexed pool already has exactly the requested row order.
+            # Do not allocate or launch an arange merely to read row IDs.
+            row_ids = (offsets if ids is None
                        else transfer_tensor(torch.from_numpy(np.asarray(ids,dtype=np.int64)),
                                             device, non_blocking=True))
             lookup = torch.full((n,self.blocks),len(self.positions),
@@ -310,8 +325,8 @@ class CompactObservationPool:
             if n:
                 with torch.cuda.device(device):
                     _scatter_compact_row_lookup[(n,)](
-                        row_ids, self._device_offsets, self._device_positions, lookup,
-                        self.blocks, triton.next_power_of_2(self.blocks), num_warps=4)
+                        row_ids, offsets, positions, lookup, self.blocks,
+                        triton.next_power_of_2(self.blocks), ids is None, num_warps=4)
                 from bees_hub_live_metrics import record_kernel_dispatch
                 record_kernel_dispatch("compact_row_lookup", device)
         else:
@@ -325,10 +340,10 @@ class CompactObservationPool:
             table[rows, self.positions[packed_ids]] = packed_ids.astype(np.int32, copy=False)
             lookup = torch.from_numpy(table)
             if device.type == "cuda":
-                if values.device.type == "cpu" and not values.is_pinned():
-                    values = values.pin_memory()
                 lookup = lookup.pin_memory()
             lookup = lookup.to(device=device, non_blocking=True)
+        if device.type == "cuda" and values.device.type == "cpu" and not values.is_pinned():
+            values = values.pin_memory()
         values = transfer_tensor(values, device, non_blocking=True)
         values = values.reshape(-1)
 

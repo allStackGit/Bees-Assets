@@ -5329,6 +5329,11 @@ def _poca_materialize_forward_plan(source, local, device, plan):
             features = selected.encoder_features(packed_plan, device)
         elif pool.device == device:
             features = pool.encoder_features(packed_plan, device, ids=ids)
+        elif len(ids) == len(pool) and np.array_equal(ids,np.arange(len(pool))):
+            # The complete value-estimation union is already in requested
+            # order. Avoid copying its packed observations just to select
+            # every row unchanged.
+            features = pool.encoder_features(packed_plan, device)
         else:
             selected = pool.subset(ids, pin=device.type == "cuda")
             features = selected.encoder_features(packed_plan, device)
