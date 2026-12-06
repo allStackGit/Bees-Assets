@@ -2338,10 +2338,28 @@ def _poca_staged_value_source(parts, counts, limits):
     # packed union, and leave the original chunks untouched for PPO ingestion.
     _, available = _poca_cpu_resources()
     budget = sum(part["pool"].nbytes for part in parts)
-    if available is None or budget * 3 > max(0, available - 512*1024**2):
+    if len(parts) > 1 and (available is None or budget * 3 > max(0, available - 512*1024**2)):
         return None
     if sum(part["rows"] for part in parts) != size:
         return None
+    if len(parts) == 1:
+        # The stager already placed focal rows first and extra group rows
+        # last. For a single trajectory the value union is exactly that
+        # immutable pool; no concatenation, allocation or remapping.
+        part = parts[0]
+        pool = part["pool"]
+        groups = part["groups"]
+        if not np.array_equal((groups >= 0).sum(axis=1), counts):
+            return None
+        presence = {name: np.ascontiguousarray(mask[:, :limits.get(name, mask.shape[1])])
+                    for name, mask in part["presence"].items()}
+        fields = tuple(_PocaPackedGroupPosition(
+            np.ascontiguousarray(groups[:, i]), pool, presence)
+            for i in range(maximum))
+        return {"current_obs": [pool], "groupmate_counts": counts,
+                "_dual_focal_presence": presence,
+                "groupmate_obs": _PocaPackedGroupObs(
+                    (fields,), groups.nbytes, focal_ids=np.arange(size, dtype=np.int32))}
     selections = [(part, 0, part["rows"]) for part in parts]
     selections += [(part, part["rows"], len(part["pool"])) for part in parts
                    if len(part["pool"]) > part["rows"]]

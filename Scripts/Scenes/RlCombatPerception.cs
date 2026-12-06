@@ -266,7 +266,7 @@ internal sealed class RlCombatPerception
         return ship?.FleetShip != null ? Mathf.Max(0, ship.FleetShip.MineralsMinedThisLevel) : 0;
     }
 
-    private static int CountLiveShips(IEnumerable<Ship> ships)
+    private static int CountLiveShips(List<Ship> ships)
     {
         int count = 0;
         if (ships == null)
@@ -274,8 +274,9 @@ internal sealed class RlCombatPerception
             return count;
         }
 
-        foreach (Ship candidate in ships)
+        for (int i = 0; i < ships.Count; i++)
         {
+            Ship candidate = ships[i];
             if (candidate != null && !candidate.IsDead)
             {
                 count++;
@@ -367,6 +368,10 @@ internal sealed class RlCombatPerception
 
     private static void SortShipsForObservation(List<Ship> ships, Vector2 origin)
     {
+        if (ships.Count < 2)
+        {
+            return;
+        }
         ships.Sort((left, right) =>
         {
             int compare = (left.GetPosition() - origin).sqrMagnitude.CompareTo(
@@ -690,10 +695,7 @@ internal sealed class RlCombatPerception
     private void CollectVisibleEnvironment(Ship ship, int side, Vector2 origin)
     {
         _collisionAsteroidCandidates.Clear();
-        for (int i = 0; i < _navigationOccupancy.Length; i++)
-        {
-            _navigationOccupancy[i] = 0f;
-        }
+        System.Array.Clear(_navigationOccupancy, 0, _navigationOccupancy.Length);
         MarkNavigationBounds(_navigationOccupancy, ship.Level, origin);
 
         foreach (Obstacle obstacle in ship.Level.State.GetObstaclesVisibleToHiveMind(side))
@@ -864,18 +866,43 @@ internal sealed class RlCombatPerception
         float halfSpan = NavigationGridSize * NavigationGridCellSize * 0.5f;
         float gridMinX = origin.x - halfSpan;
         float gridMinY = origin.y - halfSpan;
+        // Use the same floating-point operations as the last cell in the
+        // original loop. Interior observations need no boundary writes.
+        float lastMinX = gridMinX + (NavigationGridSize - 1) * NavigationGridCellSize;
+        float lastMinY = gridMinY + (NavigationGridSize - 1) * NavigationGridCellSize;
+        float minX = level.MinX, maxX = level.MaxX;
+        float minY = level.MinY, maxY = level.MaxY;
+        if (gridMinX >= minX && lastMinX + NavigationGridCellSize <= maxX &&
+            gridMinY >= minY && lastMinY + NavigationGridCellSize <= maxY)
+        {
+            return;
+        }
+
+        // A cell is outside if either of its independent axes is outside.
+        // Calculate the column mask once, not once per row (441 checks).
+        int outsideColumns = 0;
+        for (int x = 0; x < NavigationGridSize; x++)
+        {
+            float cellMinX = gridMinX + x * NavigationGridCellSize;
+            if (cellMinX < minX || cellMinX + NavigationGridCellSize > maxX)
+            {
+                outsideColumns |= 1 << x;
+            }
+        }
         for (int y = 0; y < NavigationGridSize; y++)
         {
             float cellMinY = gridMinY + y * NavigationGridCellSize;
-            float cellMaxY = cellMinY + NavigationGridCellSize;
+            bool outsideRow = cellMinY < minY || cellMinY + NavigationGridCellSize > maxY;
+            if (!outsideRow && outsideColumns == 0)
+            {
+                continue;
+            }
+            int row = y * NavigationGridSize;
             for (int x = 0; x < NavigationGridSize; x++)
             {
-                float cellMinX = gridMinX + x * NavigationGridCellSize;
-                float cellMaxX = cellMinX + NavigationGridCellSize;
-                if (cellMinX < level.MinX || cellMaxX > level.MaxX ||
-                    cellMinY < level.MinY || cellMaxY > level.MaxY)
+                if (outsideRow || (outsideColumns & (1 << x)) != 0)
                 {
-                    occupancy[y * NavigationGridSize + x] = 1f;
+                    occupancy[row + x] = 1f;
                 }
             }
         }

@@ -288,6 +288,16 @@ def _typed_action_reductions(payload):
     return reductions
 
 
+def _observation_popcounts():
+    # Cache the immutable lookup without importing NumPy in processes that
+    # never handle typed trajectories.
+    import numpy as np
+    return np.frombuffer(_OBSERVATION_POPCOUNT_BYTES, dtype=np.uint8)
+
+
+_OBSERVATION_POPCOUNT_BYTES = bytes(i.bit_count() for i in range(256))
+
+
 class _TypedObservationTable:
     """One trajectory's compact observation bytes in three typed arrays.
 
@@ -311,7 +321,7 @@ class _TypedObservationTable:
                 or (width % 8 and np.any(occupancy[:,-1] >> (width % 8)))):
             raise ValueError("Malformed typed observation table.")
         lengths = np.diff(offsets)
-        popcounts = np.asarray([i.bit_count() for i in range(256)], dtype=np.uint8)
+        popcounts = _observation_popcounts()
         for start in range(0, len(occupancy), 256):
             end = min(start+256,len(occupancy))
             expected = popcounts[occupancy[start:end]].sum(axis=1,dtype=np.int64)*4
