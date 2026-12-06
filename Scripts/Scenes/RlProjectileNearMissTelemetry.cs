@@ -95,6 +95,7 @@ internal static class RlProjectileNearMissTelemetry
 
     internal static void Travel(Projectile projectile, Vector2 lastLocalPosition)
     {
+        using var profile = RlTrainingStageProfile.Measure(RlTrainingStageProfile.Stage.ProjectileNearMiss);
         if (projectile == null || projectile.Shooter == null || projectile.Collider == null ||
             projectile.Level == null || projectile.Level.Map == null ||
             projectile.Level.State == null ||
@@ -122,15 +123,21 @@ internal static class RlProjectileNearMissTelemetry
         for (int i = 0; i < enemies.Count; i++)
         {
             Ship enemy = enemies[i];
-            if (enemy == null || enemy.IsDead || enemy.Collider == null ||
-                !sweep.Intersects(enemy.Collider.bounds))
+            if (enemy == null || enemy.IsDead || enemy.Collider == null)
+            {
+                continue;
+            }
+            // Collider.bounds crosses the managed/native boundary. Reuse
+            // the same bounds for broad phase and the closest-pass center.
+            Bounds enemyBounds = enemy.Collider.bounds;
+            if (!sweep.Intersects(enemyBounds))
             {
                 continue;
             }
 
             // Closest point along the swept centerline, then exact point-to-enemy-hull
             // separation. The projectile's collider radius is included conservatively.
-            Vector2 enemyCenter = enemy.Collider.bounds.center;
+            Vector2 enemyCenter = enemyBounds.center;
             float t = movementSquared > 0.000001f
                 ? Mathf.Clamp01(Vector2.Dot(enemyCenter - start, movement) / movementSquared)
                 : 0f;

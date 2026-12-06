@@ -283,6 +283,7 @@ namespace Assets.Scripts.Entities.Ships
 
         protected void FixedUpdate()
         {
+            using var profile = global::RlTrainingStageProfile.Measure(global::RlTrainingStageProfile.Stage.ShipFixedUpdate);
             if (Level.HasObstacles && PathfindingThreadComplete)
             {
                 PathfindingThreadComplete = false;

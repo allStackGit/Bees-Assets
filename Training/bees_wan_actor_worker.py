@@ -1161,6 +1161,7 @@ def run_local_inference_owner(directory: Path) -> int:
         def __init__(self, replies, wave_id, index, batched=False):
             self.replies,self.wave_id,self.index = replies,wave_id,index
             self.batched = batched
+            self.queued_at = time.perf_counter()
 
         def frame(self, outcome):
             return (True,(self.wave_id,self.index,*outcome))
@@ -1404,7 +1405,15 @@ def run_local_inference_owner(directory: Path) -> int:
             # allocator blocks when the bounded borrowing budget is reached.
             torch.cuda.empty_cache()
 
+    def note_async_reply(result):
+        if isinstance(result,AsyncReply):
+            elapsed = time.perf_counter()-result.queued_at
+            add_stage(async_reply_ready_wall_seconds=elapsed,async_reply_samples=1,
+                      async_replies_over_100ms=int(elapsed>=0.1),
+                      async_replies_over_1s=int(elapsed>=1.0))
+
     def respond(result, value=None, error=None):
+        note_async_reply(result)
         result.put((error is None, value if error is None else str(error)[:1000]))
 
     def respond_completed(replies):
@@ -1414,6 +1423,7 @@ def run_local_inference_owner(directory: Path) -> int:
         by_client={}
         for result,value in replies:
             if isinstance(result,AsyncReply) and result.batched:
+                note_async_reply(result)
                 by_client.setdefault(result.replies,[]).append(result.frame((True,value)))
             else:
                 respond(result,value)
@@ -1488,10 +1498,14 @@ def run_local_inference_owner(directory: Path) -> int:
     threading.Thread(target=accept, daemon=True, name="bees-local-inference-listener").start()
     atomic_write_text(directory / "ready", "ready\n", encoding="ascii")
     print("[Bees local inference] Shared GPU owner ready.", flush=True)
+    carried_item = None
     try:
         while True:
             try:
-                first = pending.get(timeout=5)
+                if carried_item is None:
+                    first = pending.get(timeout=5)
+                else:
+                    first,carried_item = carried_item,None
             except queue.Empty:
                 publish_statistics(time.monotonic())
                 continue
@@ -1530,23 +1544,31 @@ def run_local_inference_owner(directory: Path) -> int:
                           if overflow else
                           min(0.006,max(0.001,recent_forward_seconds*1.5)))
             deadline = time.monotonic()+gather
-            while len(items)<64:
+            # A queued policy bind/load or other control operation is a
+            # FIFO barrier. Finish previously accepted inference before
+            # dispatching control; do not hold old replies behind model
+            # construction, lease acquisition, or snapshot activation.
+            while first_key is not None and len(items)<64:
                 try:
                     remaining = deadline-time.monotonic() if gathered_agents<target_agents else 0.0
                     item = pending.get(timeout=remaining) if remaining>0 else pending.get_nowait()
+                    if item[1][0]!="infer":
+                        carried_item = item
+                        break
                     items.append(item)
-                    if item[1][0]=="infer" and first_identity is not None:
-                        if batch_identity(item[1][1])==first_identity:
-                            gathered_agents += len(item[1][2])
-                    elif item[1][0]!="infer":
-                        deadline = 0.0
+                    if batch_identity(item[1][1])==first_identity:
+                        gathered_agents += len(item[1][2])
                 except queue.Empty:
                     break
 
             grouped = {}
             for owner, message, result in items:
+                command = message[0]
+                control_started = time.perf_counter() if command!="infer" else None
                 try:
-                    command = message[0]
+                    if command=="infer" and isinstance(result,AsyncReply):
+                        add_stage(request_queue_wait_wall_seconds=time.perf_counter()-result.queued_at,
+                                  async_request_samples=1)
                     if command == "snapshot-ready":
                         _, identity, status, payload, error, seconds = message
                         waiters = snapshot_waiters.pop(identity, ())
@@ -1775,6 +1797,10 @@ def run_local_inference_owner(directory: Path) -> int:
                         raise RuntimeError("Unknown local inference operation.")
                 except Exception as exc:
                     respond(result, error=exc)
+                finally:
+                    if control_started is not None:
+                        add_stage(control_dispatch_wall_seconds=time.perf_counter()-control_started,
+                                  control_dispatch_calls=1)
 
             # Keep exact per-role/version authorization. Use a stable
             # installed representative for identical weights, even when

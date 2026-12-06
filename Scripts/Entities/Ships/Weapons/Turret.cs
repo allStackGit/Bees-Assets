@@ -108,6 +108,7 @@ namespace Assets.Scripts.Entities.Ships.Weapons
 
         private void FixedUpdate()
         {
+            using var profile = global::RlTrainingStageProfile.Measure(global::RlTrainingStageProfile.Stage.TurretFixedUpdate);
             if (!Ship.IsCeaseFire)
             {
                 Aim();

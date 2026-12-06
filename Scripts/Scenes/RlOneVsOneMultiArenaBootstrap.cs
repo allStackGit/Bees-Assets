@@ -170,6 +170,7 @@ internal sealed class RlOneVsOneMultiArenaBootstrap : MonoBehaviour
 
     private void FixedUpdate()
     {
+        using var profile = RlTrainingStageProfile.Measure(RlTrainingStageProfile.Stage.ArenaConfinement);
         if (!_applied || _stage == null || !RlOneVsOneTrainingBootstrap.IsActiveFor(_stage))
         {
             return;
@@ -291,11 +292,13 @@ internal static class RlTrainingStageProfile
     internal enum Stage
     {
         Observations, ActionMask, Actions, AgentFixedUpdate, LevelUpdate, EpisodeUpdate,
+        ShipFixedUpdate, TurretFixedUpdate, ProjectileFixedUpdate, ProjectileNearMiss, ArenaConfinement,
         PhysicsStep, FixedScripts, UpdateScripts, LateScripts
     }
     private static readonly string[] Names =
     {
         "observations", "action_mask", "actions", "agent_fixed_update", "level_update", "episode_update",
+        "ship_fixed_update", "turret_fixed_update", "projectile_fixed_update", "projectile_near_miss", "arena_confinement",
         "physics_step", "fixed_scripts", "update_scripts", "late_scripts"
     };
     private const int FirstLoopStage = (int)Stage.PhysicsStep;

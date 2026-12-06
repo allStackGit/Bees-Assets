@@ -211,6 +211,7 @@ namespace Assets.Scripts.Entities.Projectiles
 
         protected virtual void FixedUpdate()
         {
+            using var profile = global::RlTrainingStageProfile.Measure(global::RlTrainingStageProfile.Stage.ProjectileFixedUpdate);
             if (IsDead)
             {
                 return;

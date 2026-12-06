@@ -237,6 +237,8 @@ const METRICS=Object.freeze(['training_steps','training_steps_this_job','elapsed
             .map(suffix=>'process_'+role+'_'+suffix)),
     ...[
         ...['observations','action_mask','actions','agent_fixed_update','level_update','episode_update',
+            'ship_fixed_update','turret_fixed_update','projectile_fixed_update',
+            'projectile_near_miss','arena_confinement',
             'physics_step','fixed_scripts','update_scripts','late_scripts']
             .flatMap(stage=>['seconds','calls'].map(suffix=>'unity_'+stage+'_'+suffix)),
         ...['step','get_steps'].flatMap(stage=>['wall_seconds','cpu_seconds','calls']
@@ -261,6 +263,9 @@ const METRICS=Object.freeze(['training_steps','training_steps_this_job','elapsed
         'gpu_allocator_allocated_bytes','gpu_allocator_reserved_bytes','gpu_allocator_peak_bytes',
         'request_decode_cpu_seconds','request_wire_bytes','request_shared_bytes','request_shared_messages',
         'request_messages','reply_encode_cpu_seconds',
+        'request_queue_wait_wall_seconds','async_request_samples',
+        'async_reply_ready_wall_seconds','async_reply_samples','async_replies_over_100ms',
+        'async_replies_over_1s','control_dispatch_wall_seconds','control_dispatch_calls',
         'reply_send_wall_seconds','reply_queue_wait_wall_seconds','reply_wire_bytes',
         'reply_messages','reply_wire_frames','merge_cpu_seconds',
         'compact_requests','compact_agents','compact_observation_bytes','compact_observation_dense_bytes',
