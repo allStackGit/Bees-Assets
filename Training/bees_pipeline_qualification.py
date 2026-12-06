@@ -732,6 +732,8 @@ def numerical_modes():
     eager_flags = {key:value for key,value in all_flags.items()
                    if key!="BEES_LEARNER_CUDA_GRAPHS"}
     graph_flags = {"BEES_LEARNER_CUDA_GRAPHS":"1"}
+    fp32_graph_flags = {**graph_flags,"BEES_PACKED_ATTENTION_TRITON":"1",
+                       "BEES_LEARNER_FUSED_LOSSES":"1"}
     modes = [("reference",{},False,0,False)]
     modes.extend((flag.removeprefix("BEES_").lower(),{flag:"1"},False,0,False)
                  for flag in LEARNER_KERNEL_FLAGS)
@@ -752,6 +754,9 @@ def numerical_modes():
                             "BEES_LEARNER_FUSED_LOSSES":"1"},False,1,False),
         ("fused_fp32_dual",{"BEES_PACKED_ATTENTION_TRITON":"1",
                             "BEES_LEARNER_FUSED_LOSSES":"1"},True,0,False),
+        ("fused_fp32_graphs_gpu0",fp32_graph_flags,False,0,False),
+        ("fused_fp32_graphs_gpu1",fp32_graph_flags,False,1,False),
+        ("fused_fp32_graphs_dual",fp32_graph_flags,True,0,False),
     ])
     return modes
 

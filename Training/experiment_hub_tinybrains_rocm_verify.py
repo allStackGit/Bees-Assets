@@ -78,6 +78,75 @@ def verify_runtime_device(expected):
     return verify_runtime_devices([expected])[0]
 
 
+def verify_bees_graph_backward(device, packed, fused):
+    """Compare replayed backward and Adam against eager across changing inputs.
+
+    An addition-only graph probe cannot establish backward correctness.
+    Use stable parameter storage and the same eager-owned gradient handoff
+    as PPO, with the requested Bees kernels in the captured computation.
+    """
+    import torch
+    from bees_mlagents_ppo_compat import _poca_publish_graph_gradients
+    if packed:
+        from bees_mlagents_structured_policy import _CircularParameters
+    if fused:
+        from bees_poca_fused_losses import gaussian_stats
+
+    source = torch.linspace(-0.5,0.5,256,device=device).reshape(64,4)
+    data = source.clone()
+    initial = torch.linspace(0.1,0.8,8,device=device).reshape(4,2)
+    live = torch.nn.Parameter(initial.clone())
+    reference = torch.nn.Parameter(initial.clone())
+    adam = torch.optim.Adam([live], lr=0.001, fused=True)
+    eager_adam = torch.optim.Adam([reference], lr=0.001, fused=True)
+
+    def objective(weight):
+        mean = data @ weight
+        loss = mean.square().mean()
+        if packed:
+            direction = (mean[:,None,:]+1.0).repeat(1,5,1)
+            concentration = mean[:,:1].expand(-1,5).contiguous()
+            location,rho = _CircularParameters.apply(direction,concentration)
+            loss = loss + location.square().mean() + rho.mean()
+        if fused:
+            std = torch.nn.functional.softplus(mean)+0.5
+            outputs = gaussian_stats(mean,std,torch.zeros_like(mean),
+                                     torch.ones_like(mean),1.0e-7)
+            if outputs is None:
+                raise RuntimeError(f"{device} fused graph probe did not exercise the requested kernel.")
+            loss = loss + sum(t.mean() for t in outputs)
+        return loss
+
+    def backward(weight):
+        loss = objective(weight)
+        return loss,torch.autograd.grad(loss,(weight,))[0]
+
+    stream = torch.cuda.Stream(device=device)
+    stream.wait_stream(torch.cuda.current_stream(device))
+    with torch.cuda.stream(stream):
+        for _ in range(3):
+            backward(live)
+    torch.cuda.synchronize(device)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph,stream=stream,capture_error_mode="thread_local"):
+        captured_loss,captured_gradient = backward(live)
+    for scale in (1.0,0.75,-0.5,1.25,-1.0,0.25):
+        data.copy_(source*scale)
+        eager_loss,eager_gradient = backward(reference)
+        graph.replay()
+        torch.testing.assert_close(captured_loss,eager_loss,rtol=1e-4,atol=1e-5)
+        torch.testing.assert_close(captured_gradient,eager_gradient,rtol=1e-4,atol=1e-5)
+        _poca_publish_graph_gradients(((live,captured_gradient),))
+        _poca_publish_graph_gradients(((reference,eager_gradient),))
+        adam.step()
+        eager_adam.step()
+        torch.testing.assert_close(live,reference,rtol=1e-4,atol=1e-6)
+        for name in ("step","exp_avg","exp_avg_sq"):
+            torch.testing.assert_close(adam.state[live][name],
+                                       eager_adam.state[reference][name],rtol=1e-4,atol=1e-7)
+    torch.cuda.synchronize(device)
+
+
 def verify_bees_acceleration():
     """Exercise requested runtime dependencies before starting any Unity collectors."""
     import torch
@@ -141,19 +210,7 @@ def verify_bees_acceleration():
                     q, k, value, dropout_p=0.0)
                 check_backward((output,), (q, k, value), "SDPA")
             if graphs:
-                sample = torch.ones((16,), device=device)
-                stream = torch.cuda.Stream(device=device)
-                stream.wait_stream(torch.cuda.current_stream(device))
-                with torch.cuda.stream(stream):
-                    output = sample + 1
-                stream.synchronize()
-                torch.cuda.synchronize(device)
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph, stream=stream, capture_error_mode="thread_local"):
-                    output = sample + 1
-                graph.replay()
-                if float(output.sum().item()) != 32.0:
-                    raise RuntimeError(f"{device} graph replay failed its compute probe.")
+                verify_bees_graph_backward(device,packed,fused)
             torch.cuda.synchronize(device)
 
 
