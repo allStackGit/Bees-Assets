@@ -1408,6 +1408,8 @@ pub struct NativePlacedStaticPolygon {
     /// Serialized source health for discovery, independent of static physics.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authored_health: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_terrain_visual: Option<u8>,
 }
 
 impl NativePlacedStaticPolygon {
@@ -4593,6 +4595,9 @@ impl NativePhysicalScene {
             if placement.authored_health.is_some_and(|health| health < 0) {
                 return Err(invalid("native polygon discovery health cannot be negative"));
             }
+            if placement.source_terrain_visual.is_some_and(|visual| visual != 1) {
+                return Err(invalid("unknown authored terrain artwork"));
+            }
             let prepared = match placement.resolved_vertices(polygons)? {
                 Some(vertices) => polygons.prepare_spawn_live_polygon(
                     placement.entity_id, pose, vertices,
@@ -4860,6 +4865,7 @@ impl NativePhysicalScene {
                     rotation_degrees: placement.rotation_degrees,
                 }),
                 live_paths: placement.resolved_paths(polygons)?,
+                source_terrain_visual: placement.source_terrain_visual,
             });
         }
         self.entities.extend(fire_tanks);
@@ -6769,6 +6775,7 @@ impl NativePhysicalScene {
                         pose: Some(pose),
                         live_paths: Some(paths),
                         kills_ships_on_contact: obstacle.kills_ships_on_contact,
+                        source_terrain_visual: None,
                     }
                 },
                 "mining" => {

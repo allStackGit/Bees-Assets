@@ -231,6 +231,7 @@ struct WireCounts {
     asteroid_sprite_draws: u64,
     cracked_asteroid_sprite_draws: u64,
     mining_asteroid_sprite_draws: u64,
+    terrain_sprite_draws: u64,
     asteroid_piece_sprite_draws: u64,
     asteroid_piece_fallback_draws: u64,
     asteroid_pieces_viewport_culled: u64,
@@ -451,7 +452,14 @@ impl RemoteArtwork {
                 obstacle["id"].as_i64(), visual.position(obstacle, 2, fraction),
             ) else { continue };
             let angle = visual.heading_for(obstacle, 2, fraction);
-            if obstacle["map_object_kind"].as_u64() ==
+            if let Some(visual) = obstacle["terrain_visual"].as_u64()
+                .and_then(|value| u8::try_from(value).ok()) {
+                if let Some(draws) = self.raster.draw_terrain_art(visual,
+                    Pose { position: point, rotation_degrees: angle }) {
+                    self.asteroids.insert(id);
+                    stats.terrain_sprite_draws += draws as u64;
+                }
+            } else if obstacle["map_object_kind"].as_u64() ==
                 Some(bees_sim::map_object::MapObjectKind::FireTank as u64)
             {
                 // New hosts disclose only the source sprite's four-stage
@@ -6929,6 +6937,7 @@ pub fn connect_remote_with_trust(
         "combat_impacts_received":peer.metrics.combat_impacts_received,
         "combat_impact_visual_draws":peer.metrics.combat_impact_visual_draws,
         "mining_asteroid_sprite_draws":peer.metrics.mining_asteroid_sprite_draws,
+        "terrain_sprite_draws":peer.metrics.terrain_sprite_draws,
         "asteroid_plumes_received":peer.metrics.asteroid_plumes_received,
         "asteroid_plume_draws":peer.metrics.asteroid_plume_draws,
         "asteroid_plumes_dropped":peer.metrics.asteroid_plumes_dropped,

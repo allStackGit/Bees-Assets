@@ -353,6 +353,8 @@ struct LegacyStaticObstacle {
     rotation_degrees: f32,
     health: i32,
     shape: LegacyStaticShape,
+    #[serde(default)]
+    visual_children: Vec<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -424,9 +426,14 @@ fn add_named_terrain(
     for obstacle in source.walls {
         let entity_id = next_identity(last_id)?;
         wall_ids.push(entity_id);
-        let LegacyStaticObstacle { position, rotation_degrees, health, shape } = obstacle;
+        let LegacyStaticObstacle { position, rotation_degrees, health, shape, visual_children } = obstacle;
+        let visual = if visual_children.is_empty() { None } else if visual_children.len() == 26 {
+            Some(1)
+        } else {
+            return Err(invalid("unknown composite terrain artwork"));
+        };
         match shape {
-            LegacyStaticShape::Box { corners } => layout.add_static_boxes.push(NativePlacedStaticBox {
+            LegacyStaticShape::Box { corners } if visual.is_none() => layout.add_static_boxes.push(NativePlacedStaticBox {
                 entity_id, position, rotation_degrees, prefab_name: "_Obstacle Prefab".into(),
                 local_corners: Some(corners), local_scale: None,
                 kills_ships_on_contact: false, authored_health: Some(health),
@@ -435,7 +442,9 @@ fn add_named_terrain(
                 layout.add_static_polygons.push(NativePlacedStaticPolygon {
                     entity_id, position, rotation_degrees, local_vertices: Some(vertices),
                     local_scale: None, kills_ships_on_contact: false, authored_health: Some(health),
+                    source_terrain_visual: visual,
                 }),
+            LegacyStaticShape::Box { .. } => return Err(invalid("composite terrain requires polygon geometry")),
         }
     }
     for tank in source.fire_tanks {

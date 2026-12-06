@@ -242,6 +242,7 @@ impl NativeCamera {
 #[derive(Clone, Copy, Debug, Default, serde::Serialize)]
 pub struct NativeRenderCounts {
     pub ships: usize,
+    pub terrain_sprite_draws: usize,
     /// Exact Beacon alert hull checks after the render-only spatial broadphase.
     pub beacon_alert_hull_tests: usize,
     pub beacon_alert_grid_candidates: usize,
@@ -797,6 +798,53 @@ fn source_art_color_mask(bytes: &[u8], at: &mut usize, count: usize)
 struct SourceShipAtlas {
     sprites: [Option<SourceShipArt>; SOURCE_SHIP_TYPES],
     loaded: usize,
+}
+
+#[derive(serde::Deserialize)]
+struct SourceTerrainLayer {
+    sprite_guid: String,
+    position: [f32; 3],
+    rotation: [f32; 4],
+    scale: [f32; 3],
+    sorting_layer_id: i64,
+    sorting_order: i32,
+    sibling_index: usize,
+    flip_x: bool,
+    flip_y: bool,
+    draw_mode: u8,
+    color: [f32; 4],
+}
+
+fn source_terrain_layers() -> Option<&'static Vec<(usize, SourceTerrainLayer)>> {
+    static LAYERS: OnceLock<Option<Vec<(usize, SourceTerrainLayer)>>> = OnceLock::new();
+    LAYERS.get_or_init(|| {
+        let catalog: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../assets/unity-freeplay-environment.json")).ok()?;
+        let forest = catalog.get("layouts")?.get("Forest")?.as_array()?;
+        let children = forest.iter().find_map(|item| item.get("visual_children"))?.clone();
+        let mut layers: Vec<SourceTerrainLayer> = serde_json::from_value(children).ok()?;
+        if layers.len() != 26 || layers.iter().any(|layer|
+            layer.scale != [1.0, 1.0, 0.0] || layer.color != [1.0; 4] ||
+            layer.flip_x || layer.flip_y || layer.draw_mode != 0 ||
+            layer.rotation[0] != 0.0 || layer.rotation[1] != 0.0 ||
+            layer.position.iter().chain(layer.rotation.iter()).any(|v| !v.is_finite())
+        ) { return None; }
+        let mut guids: Vec<String> = layers.iter().map(|layer| layer.sprite_guid.clone()).collect();
+        guids.sort_unstable();
+        guids.dedup();
+        if guids.len() != 21 { return None; }
+        // Default sorting layer precedes the authored obstacle layer.
+        layers.sort_by_key(|layer| (layer.sorting_layer_id != 0, layer.sorting_order, layer.sibling_index));
+        layers.into_iter().map(|layer| {
+            let index = guids.binary_search(&layer.sprite_guid).ok()?;
+            Some((index, layer))
+        }).collect()
+    }).as_ref()
+}
+
+fn source_terrain_art() -> Option<&'static SourceShipAtlas> {
+    static ATLAS: OnceLock<Option<SourceShipAtlas>> = OnceLock::new();
+    ATLAS.get_or_init(|| load_source_art("terrain-sprites.rgba", SourceShipAtlas::decode)).as_ref()
 }
 
 impl SourceShipAtlas {
@@ -3002,6 +3050,24 @@ impl NativeSoftwareRenderer {
         false
     }
 
+    /// Draw the source Forest composite in obstacle-local coordinates.
+    pub(super) fn draw_terrain_art(&mut self, visual: u8, pose: Pose) -> Option<usize> {
+        if visual != 1 { return None; }
+        let atlas = source_terrain_art()?;
+        let layers = source_terrain_layers()?;
+        if layers.iter().any(|(index, _)| atlas.sprites[*index].is_none()) { return None; }
+        let mut drawn = 0;
+        for (index, layer) in layers {
+            let art = atlas.sprites[*index].as_ref().expect("validated terrain atlas");
+            let position = pose.transform_point(Vec2::new(layer.position[0], layer.position[1]));
+            let local_angle = 2.0 * layer.rotation[2].atan2(layer.rotation[3]);
+            drawn += usize::from(self.draw_sprite(&art.sprite, position,
+                pose.rotation_degrees.to_radians() + local_angle,
+                self.camera.pixels_per_unit / art.pixels_per_unit, 1.0));
+        }
+        Some(drawn)
+    }
+
     /// A rotation-independent bound around the actual fragment sprite.
     /// Used for viewport admission; the rasterizer performs exact clipping.
     pub(super) fn asteroid_piece_radius(prefab: u8) -> f32 {
@@ -3791,7 +3857,10 @@ impl NativeSoftwareRenderer {
         counts.cracked_asteroid_art_types_loaded = cracked_asteroid_art.map_or(0, |art| art.loaded);
         for (obstacle, body) in view.combat.render_obstacles() {
             counts.obstacles += 1;
-            if body.primary_bounds().is_some_and(|hull| !hull.overlaps(viewport)) {
+            // Composite terrain children can extend beyond their collider.
+            // Let the individual sprite rasterizer clip those layers.
+            if body.source_terrain_visual.is_none() &&
+                body.primary_bounds().is_some_and(|hull| !hull.overlaps(viewport)) {
                 counts.culled_obstacles += 1;
                 continue;
             }
@@ -3815,7 +3884,10 @@ impl NativeSoftwareRenderer {
             let cracked = obstacle.kind == bees_sim::obstacle::ObstacleKind::CollisionAsteroid &&
                 obstacle.vitals.is_some_and(|vitals|
                     (vitals.health as f32 / vitals.effective_max_health as f32) < 0.5);
-            if let Some(tank) = object.filter(|_| is_fire_tank) {
+            if let Some(draws) = body.source_terrain_visual
+                .and_then(|visual| self.draw_terrain_art(visual, body.pose)) {
+                counts.terrain_sprite_draws += draws;
+            } else if let Some(tank) = object.filter(|_| is_fire_tank) {
                 self.draw_fire_tank(tank.entity_id, tank.health, tank.max_health,
                     body.pose, view.tick as f32 * view.fixed_step_seconds);
             } else if obstacle.kind == bees_sim::obstacle::ObstacleKind::MiningAsteroid &&

@@ -145,6 +145,7 @@ pub enum NativeAuthoredEntity {
         /// coordinates. Paths stay separate to preserve disjoint islands.
         live_paths: Option<Vec<Vec<Vec2>>>,
         kills_ships_on_contact: bool,
+        source_terrain_visual: Option<u8>,
     },
     /// Real source MapObject with its current primary collider and
     /// optional authored Fire Tank explosion/obstacle relationship.
@@ -654,7 +655,7 @@ impl NativeSceneAssets {
                         .map_err(NativeSceneBuildError::Combat)?;
                 }
                 NativeAuthoredEntity::PolygonObstacle {
-                    entity_id, pose, live_paths, kills_ships_on_contact,
+                    entity_id, pose, live_paths, kills_ships_on_contact, source_terrain_visual,
                 } => {
                     if let Some(paths) = live_paths {
                         let pose = pose.ok_or(
@@ -670,6 +671,10 @@ impl NativeSceneAssets {
                     }
                     if kills_ships_on_contact {
                         combat.configure_lethal_static_obstacle(entity_id)
+                            .map_err(NativeSceneBuildError::Combat)?;
+                    }
+                    if let Some(visual) = source_terrain_visual {
+                        combat.set_static_terrain_visual(entity_id, visual)
                             .map_err(NativeSceneBuildError::Combat)?;
                     }
                 }

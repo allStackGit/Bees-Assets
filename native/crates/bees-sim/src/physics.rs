@@ -1043,6 +1043,9 @@ pub struct ObstacleBody {
     /// Source MiningAsteroid prefab from Stage.MiningAsteroidPrefabs.
     #[serde(default)]
     pub source_mining_prefab_number: Option<u8>,
+    /// Optional authored static-terrain artwork identity; never used by physics.
+    #[serde(default)]
+    pub source_terrain_visual: Option<u8>,
     pub pose: Pose,
     pub linear_velocity: Vec2,
     pub angular_velocity_degrees: f32,
@@ -1099,6 +1102,7 @@ impl ObstacleBody {
             id, pose, linear_velocity, angular_velocity_degrees, layer,
             source_asteroid_prefab_number: None,
             source_mining_prefab_number: None,
+            source_terrain_visual: None,
             active: true, tracks_body_contacts: false,
             tracks_ship_contacts: false,
             collider: WorldCollider::new(shape)?,

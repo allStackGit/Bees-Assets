@@ -3712,11 +3712,13 @@ pub(super) fn archive(
                 entity_id:20_301, position:[0.0,-100.0],
                 rotation_degrees:0.0,local_vertices:None,
                 local_scale: None, kills_ships_on_contact: false, authored_health: None,
+                source_terrain_visual: None,
             },
             NativePlacedStaticPolygon {
                 entity_id:20_302, position:[0.0,100.0],
                 rotation_degrees:0.0,local_vertices:None,
                 local_scale: None, kills_ships_on_contact: false, authored_health: None,
+                source_terrain_visual: None,
             },
         ]);
     }

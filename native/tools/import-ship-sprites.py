@@ -198,6 +198,30 @@ def pack_asteroid_pieces():
     return pack(ASTEROID_PIECE_IMAGES, images, b"BFP1", False)
 
 
+def pack_terrain_sprites():
+    # The importer retains the original GUIDs and child transforms. The
+    # sorted GUID order is shared with the native renderer's lookup table.
+    import json
+    source = json.loads((ROOT / "native/assets/unity-freeplay-environment.json").read_text())
+    children = [child for records in source["layouts"].values() for item in records
+                for child in item.get("visual_children", [])]
+    guids = sorted({child["sprite_guid"] for child in children})
+    if len(guids) != 21 or len(children) != 26:
+        raise ValueError("Unexpected composite terrain sprite catalog")
+    wanted = set(guids)
+    images = {}
+    sprites = ROOT / "Sprites"
+    for meta in sprites.rglob("*.png.meta"):
+        match = re.search(r"^guid: ([0-9a-f]{32})$", meta.read_text(), re.MULTILINE)
+        if match and match[1] in wanted:
+            if match[1] in images:
+                raise ValueError("Duplicate terrain sprite GUID")
+            images[match[1]] = str(meta.with_suffix("").relative_to(sprites))
+    if set(images) != wanted:
+        raise ValueError("Missing authored terrain sprite")
+    return pack(tuple(images[guid] for guid in guids), sprites, b"BSS1", False)
+
+
 def pack_mining_asteroids():
     # Validate the Stage's prefab order and each prefab's SpriteRenderer
     # reference before assigning native atlas numbers 1..6.
@@ -745,6 +769,8 @@ def main():
                         default=ROOT / "native/assets/mining-asteroid-sprites.rgba")
     parser.add_argument("--asteroid-piece-output", type=Path,
                         default=ROOT / "native/assets/asteroid-piece-sprites.rgba")
+    parser.add_argument("--terrain-output", type=Path,
+                        default=ROOT / "native/assets/terrain-sprites.rgba")
     parser.add_argument("--asteroid-plume-output", type=Path,
                         default=ROOT / "native/assets/asteroid-plumes.rgba")
     parser.add_argument("--asteroid-plume-768-output", type=Path,
@@ -800,6 +826,7 @@ def main():
     )
     mining_asteroids, mining_asteroid_count = pack_mining_asteroids()
     asteroid_pieces, asteroid_piece_count = pack_asteroid_pieces()
+    terrain, terrain_count = pack_terrain_sprites()
     asteroid_plumes, asteroid_plume_count = pack_asteroid_plumes()
     plume_768, _ = pack_large_asteroid_plume(6, "768-plume.png", "768 Plume.anim")
     plume_1024, _ = pack_large_asteroid_plume(7, "1024_asteroid_plume.png", "1024 Plume.anim")
@@ -814,6 +841,7 @@ def main():
     cracked_asteroids_path = write_atomic(args.cracked_asteroid_output, cracked_asteroids)
     mining_asteroids_path = write_atomic(args.mining_asteroid_output, mining_asteroids)
     asteroid_pieces_path = write_atomic(args.asteroid_piece_output, asteroid_pieces)
+    terrain_path = write_atomic(args.terrain_output, terrain)
     asteroid_plumes_path = write_atomic(args.asteroid_plume_output, asteroid_plumes)
     plume_768_path = write_atomic(args.asteroid_plume_768_output, plume_768)
     plume_1024_path = write_atomic(args.asteroid_plume_1024_output, plume_1024)
@@ -850,6 +878,7 @@ def main():
           f"{len(mining_asteroids)} bytes at {mining_asteroids_path}")
     print(f"Asteroid piece sprites: {asteroid_piece_count} types, "
           f"{len(asteroid_pieces)} bytes at {asteroid_pieces_path}")
+    print(f"Terrain sprites: {terrain_count} types, {len(terrain)} bytes at {terrain_path}")
     print(f"Asteroid plume clips: {asteroid_plume_count} types, "
           f"{len(asteroid_plumes)} bytes at {asteroid_plumes_path}")
     print(f"Large asteroid plumes: {len(plume_768)} bytes at {plume_768_path}, "

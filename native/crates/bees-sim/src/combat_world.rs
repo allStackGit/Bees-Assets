@@ -3195,6 +3195,17 @@ impl CombatWorld {
         self.physics.obstacles().get(index)
     }
 
+    /// Attach a verified source artwork identity to an existing static hull.
+    pub fn set_static_terrain_visual(&mut self, entity_id: i64, visual: u8)
+        -> Result<(), CombatWorldError> {
+        let &index = self.obstacle_by_id.get(&entity_id).ok_or(CombatWorldError::UnknownObstacle)?;
+        if self.obstacles[index].kind != ObstacleKind::StaticObstacle || visual != 1 {
+            return Err(CombatWorldError::InvalidObstacle);
+        }
+        self.physics.obstacles_mut()[index].source_terrain_visual = Some(visual);
+        Ok(())
+    }
+
     pub fn obstacle(&self, entity_id: i64) -> Option<&CombatObstacle> {
         let &index = self.obstacle_by_id.get(&entity_id)?;
         self.obstacles.get(index)
