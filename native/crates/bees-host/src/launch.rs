@@ -17112,6 +17112,14 @@ fn run_battle(
                 failed_window = Some("selected Level disappeared".to_owned());
                 break;
             };
+            let rendered_delta = if releasing_recovered_fire { 0.0 }
+                else { client.rendered_frame_delta_seconds() };
+            if let Err(error) = host.accumulate_rendered_frame_time(
+                client.selected_world(), rendered_delta,
+            ) {
+                failed_window = Some(format!("native rendered frame clock: {error}"));
+                break;
+            }
             match action {
                 Ok(bees_host::client::NativeClientAction::Wait |
                     bees_host::client::NativeClientAction::WorldChanged |
@@ -17346,6 +17354,13 @@ fn run_battle(
                 host.run_window(count, delivery)
             }
         };
+        #[cfg(feature = "client")]
+        if let Some(client) = client.as_ref().filter(|_| view) {
+            if let Err(error) = host.finish_rendered_frame(client.selected_world()) {
+                failed_window = Some(format!("native rendered frame completion: {error}"));
+                break;
+            }
+        }
         let counts = match physical_result {
             Ok(counts) => counts,
             Err(error) => {

@@ -310,6 +310,8 @@ pub struct NativeClient {
     /// Fixed ticks approved for the current client frame, not yet executed.
     pending_steps: u32,
     previous_frame: Instant,
+    /// Scaled game time elapsed in the latest rendered client frame.
+    rendered_frame_delta_seconds: f32,
     left_was_down: bool,
     right_was_down: bool,
     /// Presentation-only camera grab; no player input or physical tick.
@@ -518,7 +520,8 @@ impl NativeClient {
             save_level_name: String::new(),
             save_level_capacity: None,
             source_zoom_by_world: Vec::new(), source_camera_motion: Vec::new(),
-            next_step: now, pending_steps: 0, previous_frame: now, left_was_down: false,
+            next_step: now, pending_steps: 0, previous_frame: now,
+            rendered_frame_delta_seconds: 0.0, left_was_down: false,
             right_was_down: false, middle_drag_last: None, right_press: None, last_left_press: None, double_left_press: false,
             input_feedback: "",
             result_controls: None,
@@ -746,6 +749,10 @@ impl NativeClient {
     }
 
     pub fn pending_steps(&self) -> u32 { self.pending_steps }
+
+    pub fn rendered_frame_delta_seconds(&self) -> f32 {
+        self.rendered_frame_delta_seconds
+    }
 
     pub fn set_source_game_speeds(&mut self, speeds: Vec<f32>) {
         self.source_game_speeds = speeds;
@@ -987,6 +994,7 @@ impl NativeClient {
         &mut self, view: NativeRenderWorldView<'_>, bounds: Aabb, world_count: usize,
         fixed_dt: Duration, cursor_drawn: &mut bool,
     ) -> Result<NativeClientAction, Box<dyn std::error::Error>> {
+        self.rendered_frame_delta_seconds = 0.0;
         self.audio.set_gameplay_enabled(
             self.game_audio_enabled.get(self.selected_world).copied().unwrap_or(true),
         );
@@ -3181,6 +3189,13 @@ impl NativeClient {
                     / paced_dt.as_nanos().max(1))
                     .min(u128::from(MAX_STEPS_PER_FRAME)) as u32
             } else { 0 };
+        if single_step {
+            self.rendered_frame_delta_seconds = view.fixed_step_seconds;
+        } else if !self.paused && !self.show_controls_help && !briefing &&
+            view.terminal_result.is_none()
+        {
+            self.rendered_frame_delta_seconds = elapsed * self.battle_speed();
+        }
         self.pending_steps = due;
         let step = due > 0;
         if selection.is_some() || action.is_some() {

@@ -706,6 +706,28 @@ where
         world.state.schedule_rendered_frame(fixed_steps)
     }
 
+    /// Add one rendered frame's scaled game time to the selected Level.
+    /// Frames without a due fixed tick remain queued for its next safe
+    /// post-physics timer callback.
+    pub fn accumulate_rendered_frame_time(
+        &mut self, index: usize, delta_seconds: f32,
+    ) -> Result<(), &'static str> {
+        let world = self.simulation.world_mut(index)
+            .ok_or("rendered frame selected a missing Level")?;
+        world.state.accumulate_rendered_frame_time(delta_seconds)
+    }
+
+    /// Close the client frame after its simulation window. A terminal or
+    /// failed Level drops unconsumed frame time; a live partial window keeps
+    /// elapsed time for the next safe timer boundary.
+    pub fn finish_rendered_frame(&mut self, index: usize) -> Result<(), &'static str> {
+        let world = self.simulation.world_mut(index)
+            .ok_or("rendered frame selected a missing Level")?;
+        let terminal = world.is_failed() || world.state.events.completed();
+        world.state.finish_rendered_frame(terminal);
+        Ok(())
+    }
+
     /// One player-input authority boundary for the window, replay, and
     /// future transport adapters. The existing typed methods remain the
     /// ONLY executors; this dispatch does not cache intents, allocate an

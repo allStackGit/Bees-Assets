@@ -1262,9 +1262,11 @@ pub struct NativeLevelState<M, A> {
     pub(crate) command_input_measurements: NativeCommandInputMeasurements,
     navigation_jobs_completed: u64,
     collision_asteroid_timer: Option<NativeCollisionAsteroidTimer>,
-    /// Transient client frame batch; never part of recovery state.
+    /// Transient client frame clock; never part of recovery state.
+    rendered_frame_clock_active: bool,
     scheduled_frame_steps_remaining: u32,
     scheduled_frame_elapsed_seconds: f32,
+    scheduled_frame_fixed_elapsed_seconds: f32,
     /// Reused sparse per-ship mining credit transaction. Events may contain
     /// multiple extractions for the same ship during one combat phase.
     mining_credit_totals: HashMap<i64, i32>,
@@ -1387,8 +1389,10 @@ impl<M, A> NativeLevelState<M, A> {
         self.command_input_measurements = command_input_measurements;
         self.navigation_jobs_completed = navigation_jobs_completed;
         self.collision_asteroid_timer = collision_asteroid_timer;
+        self.rendered_frame_clock_active = false;
         self.scheduled_frame_steps_remaining = 0;
         self.scheduled_frame_elapsed_seconds = 0.0;
+        self.scheduled_frame_fixed_elapsed_seconds = 0.0;
         // These are reused per-tick projections, never durable gameplay
         // owners. Rebuild them from the recovered authoritative world on
         // the next step rather than retaining stale pre-restore entries.
@@ -1483,8 +1487,10 @@ impl<M, A> NativeLevelState<M, A> {
             command_input_measurements: NativeCommandInputMeasurements::default(),
             navigation_jobs_completed: 0,
             collision_asteroid_timer: None,
+            rendered_frame_clock_active: false,
             scheduled_frame_steps_remaining: 0,
             scheduled_frame_elapsed_seconds: 0.0,
+            scheduled_frame_fixed_elapsed_seconds: 0.0,
             mining_credit_totals: HashMap::new(),
             mining_credit_order: Vec::new(),
         }
@@ -1506,15 +1512,42 @@ impl<M, A> NativeLevelState<M, A> {
     }
 
     /// Group the next `fixed_steps` into one rendered Level.Update. Timed
-    /// gameplay callbacks consume their combined fixed-step duration after
-    /// the final physics tick, matching Unity's post-FixedUpdate frame order.
+    /// gameplay callbacks consume accumulated scaled frame time after the
+    /// final physics tick; fixed-step time is the paused-step fallback.
     pub fn schedule_rendered_frame(&mut self, fixed_steps: u32) -> Result<(), &'static str> {
         if fixed_steps == 0 || self.scheduled_frame_steps_remaining != 0 {
             return Err("rendered frame requires a positive, non-overlapping fixed-step batch");
         }
+        self.rendered_frame_clock_active = true;
         self.scheduled_frame_steps_remaining = fixed_steps;
-        self.scheduled_frame_elapsed_seconds = 0.0;
+        self.scheduled_frame_fixed_elapsed_seconds = 0.0;
         Ok(())
+    }
+
+    /// Accumulate scaled client time even on rendered frames without a
+    /// physics step. The next safe post-physics timer boundary consumes it.
+    pub fn accumulate_rendered_frame_time(
+        &mut self, delta_seconds: f32,
+    ) -> Result<(), &'static str> {
+        if !delta_seconds.is_finite() || delta_seconds < 0.0 {
+            return Err("rendered frame delta must be finite and nonnegative");
+        }
+        let accumulated = self.scheduled_frame_elapsed_seconds + delta_seconds;
+        if !accumulated.is_finite() {
+            return Err("rendered frame timer accumulation overflowed");
+        }
+        self.rendered_frame_clock_active = true;
+        self.scheduled_frame_elapsed_seconds = accumulated;
+        Ok(())
+    }
+
+    pub fn finish_rendered_frame(&mut self, terminal: bool) {
+        self.scheduled_frame_steps_remaining = 0;
+        self.scheduled_frame_fixed_elapsed_seconds = 0.0;
+        if terminal {
+            self.rendered_frame_clock_active = false;
+            self.scheduled_frame_elapsed_seconds = 0.0;
+        }
     }
 
     pub fn configure_campaign_dialogue(
@@ -1744,16 +1777,26 @@ where
         // A live client may group several catch-up ticks into one rendered
         // frame; accumulate their elapsed simulation time and update Level
         // timers only after that frame's final physics transaction.
-        let timer_update_delta = if state.scheduled_frame_steps_remaining == 0 {
+        let timer_update_delta = if !state.rendered_frame_clock_active {
             Some(dt_seconds)
         } else {
-            state.scheduled_frame_elapsed_seconds += dt_seconds;
-            state.scheduled_frame_steps_remaining -= 1;
             if state.scheduled_frame_steps_remaining == 0 {
-                let elapsed = std::mem::take(&mut state.scheduled_frame_elapsed_seconds);
-                Some(elapsed)
-            } else {
                 None
+            } else {
+                state.scheduled_frame_fixed_elapsed_seconds += dt_seconds;
+                state.scheduled_frame_steps_remaining -= 1;
+                if state.scheduled_frame_steps_remaining == 0 {
+                    let fixed_elapsed = std::mem::take(
+                        &mut state.scheduled_frame_fixed_elapsed_seconds,
+                    );
+                    let elapsed = std::mem::take(
+                        &mut state.scheduled_frame_elapsed_seconds,
+                    );
+                    let elapsed = if elapsed > 0.0 { elapsed } else { fixed_elapsed };
+                    Some(elapsed)
+                } else {
+                    None
+                }
             }
         };
         // Unity's Level timer spawns pooled CollisionAsteroids in the real
@@ -2192,11 +2235,12 @@ where
         // Source Squad.CheckChase fires independently of the current
         // command's timer. Install only authenticated player commands,
         // after the prior event/timer finalizations and before the next
-        // physics tick consumes their movement instructions.
-        if !state.events.completed() {
+        // physics tick consumes their movement instructions. It is itself
+        // a Level.Update timer, so catch-up frames call it only once.
+        if let Some(timer_dt) = timer_update_delta.filter(|_| !state.events.completed()) {
             state.metadata.advance_player_chase(
                 &mut state.combat, &mut state.events, &mut world.random,
-                completed_tick, dt_seconds,
+                completed_tick, timer_dt,
             )?;
         }
         state.apply_command_squad_speeds();
