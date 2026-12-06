@@ -1965,17 +1965,19 @@ def main():
         # recipes. An explicit trusted override can qualify other group sizes.
         requested=os.environ.get("BEES_LOCAL_ARENAS_PER_PROCESS")
         if requested is None:
-            # Auto sizing is a provisional population, not a fixed arena
-            # count. On larger leases use eight arenas per player rather
-            # than permanently capping the density at the initial arenas
-            # per collector (often six). Round up only in auto mode and
-            # retain the conservative density on smaller CPU leases.
+            # Amortize each Unity player, communicator, GC pool and IPC
+            # exchange across independent arenas. On larger shared-GPU
+            # leases the player supports sixteen; the adaptive population
+            # search still measures delivered experience and RAM headroom.
+            # Fixed topology and smaller leases retain their existing density.
             local_arenas_per_process=1
             if shared_gpu and job.get("auto_envs"):
                 initial_density=max(1,job["num_envs"]//collectors)
                 local_arenas_per_process=min(8,initial_density)
                 if initial_density>=4 and cpu_budget>=4*collectors:
                     local_arenas_per_process=8
+                    if cpu_budget>=max(32,8*collectors):
+                        local_arenas_per_process=16
         else:
             local_arenas_per_process=int(requested)
         if not 1<=local_arenas_per_process<=16:
@@ -2131,9 +2133,17 @@ def main():
             # Launch independent collector transitions together when
             # measured headroom is substantial. Near limits keep the
             # serialized admission path and all emergency protections.
-            parallel = (min(collectors,4) if memory_ratio<0.50 and
-                        vram_ratio is not None and vram_ratio<0.70 else
-                        2 if memory_ratio<0.60 and vram_ratio is not None and vram_ratio<0.80
+            growth = sum(max(0,wanted-current) for current,wanted in zip(targets,planned))
+            # Shrinking removes players without allocating new ones. For
+            # small growth, bound the projected working set conservatively
+            # using current total RAM per player, including fixed overhead.
+            # Keep large or memory-heavy trials on the original serial path.
+            projected = memory_ratio*(1+2*growth/max(1,sum(targets)))
+            parallel = (collectors if growth==0 else
+                        min(collectors,4) if vram_ratio is not None and vram_ratio<0.70
+                        and (memory_ratio<0.50 or (growth<=collectors*2 and projected<0.78)) else
+                        2 if vram_ratio is not None and vram_ratio<0.80
+                        and (memory_ratio<0.60 or (growth<=collectors*2 and projected<0.80))
                         else 1)
             changed=0
             for index,path in enumerate(adaptive_targets):

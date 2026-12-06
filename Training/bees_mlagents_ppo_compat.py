@@ -10010,7 +10010,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                         if part is None:
                             part = _prepare_poca_action_chunk(trajectory_buffer)
                         if part[0] == target.num_experiences - before:
-                            targets = getattr(trajectory_buffer,"_bees_finalized_targets",{})
+                            targets = getattr(trajectory_buffer,"_bees_finalized_targets",None) or {}
                             for key,array in targets.items():
                                 if len(array)==part[0] and len(trajectory_buffer[key])==part[0]:
                                     part[1][key] = array
