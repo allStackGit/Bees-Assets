@@ -2246,6 +2246,53 @@ def _build_poca_next_observation_buffer(trajectories, n_obs):
     return buffer
 
 
+def _poca_observed_bootstrap_members(trajectories):
+    """Count exact vendor-visible bootstrap members without expanding wire rows.
+
+    ML-Agents 1.1.0 MultiAgentNetworkBody._get_masks_from_nans masks
+    each member iff its first observation scalar is NaN. Padding does not
+    count. Unknown layouts retain the full reference bootstrap pass.
+    """
+    import numpy as np
+
+    def visible(observations):
+        if len(observations) != 1:
+            return None
+        row = observations[0]
+        if isinstance(row, CollectorObservation):
+            if (row.width != BEES_OBSERVATION_SIZE or not row.occupancy
+                    or len(row.occupancy) != (row.width+7)//8):
+                return None
+            if not row.occupancy[0] & 1:
+                return True
+            if len(row.values) < 4:
+                return None
+            # CollectorObservation stores native uint32 float bits in
+            # increasing scalar order. The first occupied bit is scalar 0.
+            import sys
+            bits = int.from_bytes(row.values[:4], sys.byteorder)
+            return not ((bits & 0x7f800000) == 0x7f800000 and
+                        (bits & 0x007fffff) != 0)
+        if (not isinstance(row, np.ndarray) or row.dtype != np.float32
+                or row.shape != (BEES_OBSERVATION_SIZE,)):
+            return None
+        return not np.isnan(row[0])
+
+    counts = np.empty(len(trajectories), dtype=np.int32)
+    for index, trajectory in enumerate(trajectories):
+        focal = visible(trajectory.next_obs)
+        if focal is None:
+            return None
+        count = int(focal)
+        for groupmate in trajectory.next_group_obs:
+            present = visible(groupmate)
+            if present is None:
+                return None
+            count += int(present)
+        counts[index] = count
+    return counts
+
+
 def _poca_group_obs_tensors_from_buffer(
     policy,
     buffer,
@@ -2447,23 +2494,28 @@ def _evaluate_poca_trajectory_batch(
     import numpy as np
     n_obs = len(trainer.policy.behavior_spec.observation_specs)
     # Full-team Monte Carlo returns never use critic bootstrap values.
-    # In a focal-only tail the stock critic's sole forward-side state
-    # change (running maximum team size) cannot exceed one. Preserve that
-    # state explicitly, without preparing or encoding any bootstrap rows.
-    # Fleet tails and non-Monte-Carlo trajectories retain the reference
-    # forward, including its authoritative NaN-derived group masks.
+    # Preserve the stock feed-forward critic's running maximum team size
+    # from its exact first-scalar NaN mask, without encoding unused rows.
+    # Other critics, unknown row layouts and other return modes keep the
+    # reference forward path.
+    from mlagents.trainers.torch_entities.networks import MultiAgentNetworkBody
     body = trainer.optimizer.critic.network_body
-    skip_bootstrap = (
+    observed_bootstrap = (
         prepared_current_limits is not None
+        and n_obs == 1
+        and type(body) is MultiAgentNetworkBody
         and getattr(body.observation_encoder, "_bees", False)
         and hasattr(body, "_current_max_agents")
-        and all(getattr(t,"observed_team_tail",None) is not None
-                and not t.next_group_obs for t in trajectories)
+        and not getattr(trainer.optimizer, "_bees_factorized_poca", False)
+        and all(getattr(t,"observed_team_tail",None) is not None for t in trajectories)
         and len(trainer.optimizer.reward_signals) == 1
         and "extrinsic" in trainer.optimizer.reward_signals
         and trainer.optimizer.reward_signals["extrinsic"].gamma == 1.0
         and trainer.hyperparameters.lambd == 1.0
     )
+    bootstrap_members = (_poca_observed_bootstrap_members(trajectories)
+                         if observed_bootstrap else None)
+    skip_bootstrap = bootstrap_members is not None
     next_buffer = (None if skip_bootstrap else
                    _build_poca_next_observation_buffer(trajectories, n_obs))
     factorized_poca = bool(
@@ -2681,7 +2733,9 @@ def _evaluate_poca_trajectory_batch(
             # Drop CPU staging before the bootstrap pass.
             current_prepared = current_packed = compact_source = None
             if skip_bootstrap:
-                _poca_prepare_parallel_max_agents(trainer.optimizer, next_counts)
+                # This helper adds the focal member; subtract one from
+                # the authoritative total (which can include a masked focal).
+                _poca_prepare_parallel_max_agents(trainer.optimizer, bootstrap_members-1)
                 return (
                     {name: ModelUtils.to_numpy(value) for name, value in value_estimates.items()},
                     {name: ModelUtils.to_numpy(value) for name, value in baseline_estimates.items()},
