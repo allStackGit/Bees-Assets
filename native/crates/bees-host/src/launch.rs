@@ -10935,10 +10935,7 @@ fn prepare_multiplayer_invites(save_root: &Path) -> Result<PathBuf, Box<dyn Erro
                 bees_private_permissions::protect_private_file(path)?;
                 Ok(())
             }
-            Ok(()) => {
-                bees_private_permissions::protect_private_file(path)?;
-                Ok(())
-            }
+            Ok(()) => Ok(()),
             Err(error) => Err(error),
         }
     };

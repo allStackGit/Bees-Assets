@@ -495,10 +495,18 @@ fn create_unique_temporary_file(
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        #[cfg(not(unix))]
-        let _ = private; // Windows inherits permissions from the save directory.
         match options.open(&path) {
-            Ok(file) => return Ok((path, file)),
+            Ok(file) => {
+                #[cfg(windows)]
+                if private {
+                    if let Err(error) = bees_private_permissions::protect_private_file(&path) {
+                        drop(file);
+                        let _ = fs::remove_file(&path);
+                        return Err(error.into());
+                    }
+                }
+                return Ok((path, file));
+            }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error.into()),
         }
