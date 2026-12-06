@@ -56,6 +56,39 @@ def copy_tensor(destination, source, *, non_blocking=False):
     return destination.copy_(source, non_blocking=non_blocking)
 
 
+def transfer_readonly_tensors(values, device):
+    """Coalesce immutable loss inputs by source and dtype before transfer.
+
+    Views of the destination pack are read-only and retain its storage.
+    Keep the non-peer host-staging contract; this removes repeated D2H
+    fences without introducing peer copies or changing input values.
+    """
+    import torch
+
+    device = torch.device(device)
+    output = list(values)
+    groups = defaultdict(list)
+    for index, value in enumerate(values):
+        if value.requires_grad:
+            raise ValueError("Cannot coalesce a differentiable PPO target.")
+        if value.device != device:
+            groups[(value.device,value.dtype)].append((index,value))
+    with torch.no_grad():
+        for entries in groups.values():
+            if len(entries)==1:
+                index,value = entries[0]
+                output[index] = transfer_tensor(value,device,non_blocking=True)
+                continue
+            packed = torch.cat([value.reshape(-1) for _,value in entries])
+            received = transfer_tensor(packed,device,non_blocking=True)
+            offset = 0
+            for index,value in entries:
+                end = offset+value.numel()
+                output[index] = received[offset:end].view(value.shape)
+                offset = end
+    return output
+
+
 class DeviceExchange:
     def __init__(self):
         self.storage = {}
@@ -181,14 +214,15 @@ class DeviceExchange:
                         else:
                             runs.append((start,end))
                     cursor = 0
-                    if len(runs)<=2:
+                    if len(runs)==1 or (len(runs)==2 and not _needs_host_staging(packed,device)):
                         for start,end in runs:
                             copy_tensor(target[start:end],
                                 packed[cursor:cursor+end-start],non_blocking=True)
                             cursor += end-start
                     else:
-                        # Fragmented updates still use one peer transfer,
-                        # followed by a coalesced local scatter per run.
+                        # Fragmented updates use one transfer followed by
+                        # a local scatter. In particular avoid two blocking
+                        # host-staging fences on non-peer ROCm devices.
                         packed = transfer_tensor(packed, device, non_blocking=True)
                         destinations, sources = [], []
                         for start,end in runs:

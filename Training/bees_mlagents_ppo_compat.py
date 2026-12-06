@@ -4520,7 +4520,7 @@ def _poca_try_resident_observation_shards(optimizer, cache, share, input_bytes):
         shards[0] = local
 
 
-def _poca_resident_minibatch_order(cache, indices, requested):
+def _poca_resident_minibatch_order(cache, indices, requested, *, alignment=1):
     """Keep the original shuffled minibatch members; reorder only within it."""
     import numpy as np
     shard = cache.get("_dual_observation_shards", {}).get(1)
@@ -4530,6 +4530,11 @@ def _poca_resident_minibatch_order(cache, indices, requested):
     rows = min(requested, int(resident.sum()), len(indices)-1)
     if rows <= 0:
         return indices, requested
+    # Residency may reduce an already aligned request by a few rows.
+    # Retain an aligned suffix when possible rather than creating a new
+    # graph signature for every random resident count. No row is dropped.
+    if alignment>1 and rows>=alignment:
+        rows = rows//alignment*alignment
     # All rows sent to the secondary are resident. A smaller admitted shard
     # leaves the remainder on the primary's normal exact fallback path.
     return np.concatenate((indices[~resident], indices[resident])), rows
@@ -6895,7 +6900,13 @@ def _poca_dual_device_forward(
                     if graph_plan is not None:
                         def place(tensor):
                             return transfer_tensor(tensor, device, non_blocking=True)
+                        # Large dual shards trade a little inert padding
+                        # for fewer graph signatures across shuffled batches.
+                        # Preserve the small-fixture buckets and absent-family
+                        # gradient participation contract.
                         quantum = _poca_graph_entity_quantum(focal[0].shape[0])
+                        if focal[0].shape[0]>=2048:
+                            quantum *= 2
                         graph_dedup = _poca_graph_bucket_dedup(dedup, quantum)
                         graph_args = (*args[:5], _poca_graph_bucket_packed_plan(args[5], quantum))
                         live = _poca_transform_selected_minibatch({
@@ -7067,10 +7078,13 @@ def _poca_dual_device_forward(
                     packed.record_stream(consumer)
                 secondary_losses_on_primary.record_stream(consumer)
                 right = secondary_losses_on_primary.unbind(0)
+            else:
+                # Serialized graph setup also returns one packed loss vector,
+                # not a separate non-peer host transfer for every scalar.
+                right = transfer_tensor(torch.stack(right),primary,non_blocking=True).unbind(0)
             _POCA_UPDATE_CACHE_STATE.secondary_gradients = (pairs, packed_secondary_gradients)
             # Contributions to one objective, never independently normalized.
-            return tuple(a + transfer_tensor(b, primary, non_blocking=True)
-                         for a, b in zip(left, right))
+            return tuple(a+b for a,b in zip(left,right))
 
         def join(a, b):
             if a is None and b is None:
@@ -12125,22 +12139,23 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                                       if _POCA_OPTIMIZATIONS.cuda_graphs else None)
 
                 def shard_targets(start, end, device):
-                    def select(tensor):
-                        return transfer_tensor(tensor[start:end], device, non_blocking=True)
-                    return {
-                        "sample_weights": select(sample_weights),
-                        "mean_mass": transfer_tensor(mean_mass, device, non_blocking=True),
-                        "policy_mass": transfer_tensor(policy_mass, device, non_blocking=True),
-                        "masks": select(loss_masks),
-                        "advantages": select(advantages),
-                        "old_log_probs": select(old_log_probs),
-                        "returns": {name: select(value) for name, value in returns.items()},
-                        "old_values": {name: select(value) for name, value in old_values.items()},
-                        "old_baselines": {name: select(value) for name, value in old_baseline_values.items()},
-                        "epsilon": (decay_eps if graph_coefficients is None else
-                                    transfer_tensor(graph_coefficients, device, non_blocking=True)),
-                        "beta": decay_bet if graph_coefficients is None else None,
-                    }
+                    from bees_poca_device_exchange import transfer_readonly_tensors
+                    groups = (returns,old_values,old_baseline_values)
+                    values = [sample_weights[start:end],mean_mass,policy_mass,
+                              loss_masks[start:end],advantages[start:end],
+                              old_log_probs[start:end]]
+                    values.extend(value[start:end] for group in groups for value in group.values())
+                    if graph_coefficients is not None:
+                        values.append(graph_coefficients)
+                    moved = iter(transfer_readonly_tensors(values,device))
+                    result = dict(zip(("sample_weights","mean_mass","policy_mass",
+                                       "masks","advantages","old_log_probs"),
+                                      (next(moved) for _ in range(6))))
+                    for name,group in zip(("returns","old_values","old_baselines"),groups):
+                        result[name] = {key:next(moved) for key in group}
+                    result["epsilon"] = decay_eps if graph_coefficients is None else next(moved)
+                    result["beta"] = decay_bet if graph_coefficients is None else None
+                    return result
 
                 def shard_loss(output, targets, backward=None):
                     probs, entropy, values, baselines = output
@@ -12481,7 +12496,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 else:
                     requested_rows = rows
                     original_indices = indices
-                    indices, rows = _poca_resident_minibatch_order(cache, indices, rows)
+                    indices, rows = _poca_resident_minibatch_order(cache, indices, rows, alignment=alignment)
                     # Adapt the actual shard to this minibatch's workload and
                     # physical headroom. The configured share is a compute target,
                     # not a reservation of an arbitrary number of agent rows.
