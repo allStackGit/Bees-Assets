@@ -16,9 +16,11 @@ from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[2]
 
-# Zero-based ConfigData.ShipTypes enum IDs, not Stage ItemIds. Queen is
-# animated on a 6400x5120 sheet and requires independent animation porting.
-# HumanTarget is intentionally blank; both retain physical hull rendering.
+# Zero-based ConfigData.ShipTypes enum IDs, not Stage ItemIds. The Queen's
+# living hull is a single large source sprite; pack() downsamples it for the
+# native atlas while preserving its source pixels-per-unit scale. Crown and
+# eye mounts are imported separately. HumanTarget is intentionally blank;
+# it retains physical hull rendering.
 SHIP_IMAGES = (
     "barge.png", "Beacon Standard.png", "beehive.png",
     "bumblebee_bowless.png", "carpenter.png", "carrier.png",

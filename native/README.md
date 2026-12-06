@@ -1140,9 +1140,11 @@ effects appear in presentation measurements. If an older build lacks the source 
 a fading ordinary ship sprite or geometric marker instead. Existing BSS1 atlases remain readable without color overrides.
 Neither Python nor Pillow is needed to run the compiled game; headless
 simulation/inference never loads art. Absent or invalid optional artwork
-falls back to the real physical hulls. The Queen animation and unsupported
-projectile effects still use their geometry fallback rather than displaying
-an arbitrary whole sprite sheet. `presentation_final` distinguishes
+falls back to the real physical hulls. The Queen's living hull, authored
+crown/eye mounts and four-layer death animation use their source artwork;
+projectile effects without imported source clips retain their geometry
+fallback rather than displaying an arbitrary whole sprite sheet.
+`presentation_final` distinguishes
 sprite draws, fallback hulls and the number of art types loaded.
 
 The `bees` executable opens a native Windows/Linux-X11 window around the
