@@ -1505,7 +1505,10 @@ def run_local_inference_owner(directory: Path) -> int:
             # target left the dedicated GPU submitting many small waves;
             # keep the original time cap so low-population actors do not
             # have to wait for a full bucket.
-            target_agents = 32 if overflow else 64
+            # Keep the same latency budget while admitting a larger wave on
+            # the dedicated owner as collector capacity increases. The
+            # overflow owner remains bounded to its small learner-safe wave.
+            target_agents = 32 if overflow else 128
             gather = 0.0
             if first_key is not None and gathered_agents < target_agents:
                 # Gathering precedes the learner-priority lease, so the

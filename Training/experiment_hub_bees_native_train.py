@@ -912,6 +912,9 @@ class EventProgress:
                     ("agents","forward_seconds","agents_per_service_second","rate"),
                     ("graph_replay_gpu_seconds_sampled","graph_replay_samples",
                      "mean_graph_replay_gpu_seconds","seconds"),
+                    ("reply_send_wall_seconds","reply_messages","mean_reply_send_seconds","seconds"),
+                    ("reply_queue_wait_wall_seconds","reply_wire_frames","mean_reply_queue_wait_seconds","seconds"),
+                    ("reply_messages","reply_wire_frames","mean_replies_per_wire_frame","scalar"),
                 ):
                     n,d=inference.get(numerator),inference.get(denominator)
                     if (type(n) in (int,float) and type(d) in (int,float)
@@ -2145,6 +2148,7 @@ def main():
                          baseline=None,peak_ratio=0.0,peak_vram=0.0,trial_started=None,
                          recheck_rate=None,bootstrap_sample=None,bootstrap_route_rates={},
                          bootstrap_route_finished=False)
+            state.pop("bootstrap_backlog_at",None)
             log(f"[Bees adaptive collectors] {count}->{total} environments: {reason}",flush=True)
             advance_transition(emergency=emergency)
         # Do not wait for a measurement window while nearing the hard RAM
@@ -2223,79 +2227,54 @@ def main():
             return
         state["peak_ratio"]=max(state["peak_ratio"],memory_ratio)
         state["peak_vram"]=max(state["peak_vram"],vram_ratio)
-        # A large first PPO buffer can take many minutes to fill at the
-        # starting population. Waiting for three completed updates before
-        # probing even one larger population traps an undersupplied learner.
-        # Bootstrap from broker-delivered experience only until the first
-        # completed PPO update. After that, completed optimizer work per
-        # wall second includes both experience starvation and CPU contention.
-        # A low broker backlog alone cannot distinguish those two cases.
-        if not state["bootstrap_done"] and ppo is not None and ppo["updates"]>0:
-            state.update(bootstrap_done=True,bootstrap_sample=None,
-                         bootstrap_finished=True,bootstrap_route_finished=True,
-                         baseline=None,trial_started=None,deadline=now+30,
-                         peak_ratio=0.0,peak_vram=0.0,
-                         measured_route=gpu_trial["count"])
-            gpu_trial.update(best_count=gpu_trial["count"],settled=True,population=None)
-            log("[Bees adaptive collectors] first PPO completion; switch to optimizer throughput objective.",flush=True)
-            return
+        # Supply discovery is a short, memory-bounded screen. A completed
+        # PPO update alone does not indicate adequate experience supply:
+        # at a tiny population it can take minutes to gather the next one.
+        # Switch to completed optimizer throughput only after supply
+        # screening finishes or broker pressure persists across a window.
         if not state["bootstrap_done"]:
-            if state["bootstrap_finished"] and (overflow_route is None or
-                    state["bootstrap_route_finished"]):
-                return
             delivered=[sample.get("broker_ppo_delivered_steps_total") for sample in samples]
             pending=[sample.get("broker_pending_remote_experiences") for sample in samples]
             limits=[sample.get("broker_pending_remote_experience_limit") for sample in samples]
-            inflight=[sample.get("broker_ppo_updates_in_flight") for sample in samples]
-            if (any(type(x) is not int or x<0 for x in delivered+pending+inflight) or
+            if (any(type(x) is not int or x<0 for x in delivered+pending) or
                     any(type(x) is not int or x<=0 for x in limits)):
                 state["bootstrap_sample"]=None
+                state.pop("bootstrap_backlog_at",None)
                 return
-            if any(n>=limit/4 for n,limit in zip(pending,limits)):
-                # A sustained backlog means collection alone is no longer
-                # the objective. Retain the present route and measure PPO.
+            pressure=any(n>=limit/4 for n,limit in zip(pending,limits))
+            if pressure:
+                since=state.setdefault("bootstrap_backlog_at",now)
+            else:
+                state.pop("bootstrap_backlog_at",None)
+                since=now
+            if (ppo is not None and ppo["updates"]>0 and
+                    (state["bootstrap_finished"] or (pressure and now-since>=25))):
+                state.update(bootstrap_done=True,bootstrap_sample=None,
+                             bootstrap_finished=True,bootstrap_route_finished=True,
+                             baseline=None,trial_started=None,deadline=now+30,
+                             peak_ratio=0.0,peak_vram=0.0,
+                             measured_route=gpu_trial["count"])
+                state.pop("bootstrap_backlog_at",None)
+                gpu_trial.update(best_count=gpu_trial["count"],settled=True,population=None)
+                log("[Bees adaptive collectors] supply screen complete; switch to optimizer throughput objective.",flush=True)
+                return
+            if state["bootstrap_finished"] or pressure:
                 state["bootstrap_sample"]=None
                 return
-            if any(inflight):
-                # Exclude optimizer-active time from the supply-only sample.
-                # A single short update must not terminate the entire search.
-                state["bootstrap_sample"]=None
-                return
+            # Include short optimizer-active intervals in wall-clock supply
+            # samples rather than restarting a 25s timer on every update.
+            # The final objective still counts only completed optimizer work.
             current=(now,max(delivered))
             previous=state["bootstrap_sample"]
             if previous is None or current[1]<previous[1]:
                 state["bootstrap_sample"]=current
                 return
             elapsed=now-previous[0]
-            if elapsed < (45 if state["bootstrap_finished"] else 25):
+            if elapsed<25:
                 return
             rate=(current[1]-previous[1])/elapsed
             state["bootstrap_sample"]=current
             if rate<=0:
-                return
-            if state["bootstrap_finished"]:
-                # Keep the optimizer share and population fixed during
-                # supply screening. Neither endpoint is assumed optimal.
-                rates=state["bootstrap_route_rates"]
-                route=gpu_trial["count"]
-                rates[route]=rate
-                base=(route//gpu_route_width)*gpu_route_width
-                candidates=(base,base+max(1,collectors//2),base+collectors)
-                ratios=gpu_route_memory()
-                following=next((index for index in candidates if index not in rates
-                                and gpu_route_memory_safe(index,ratios)),None)
-                log(f"[Bees adaptive bootstrap] envs={count} gpu_route={route} "
-                      f"delivered_training_rows_per_second={rate:.2f}",flush=True)
-                if following is None:
-                    eligible={index:value for index,value in rates.items()
-                              if gpu_route_memory_safe(index,ratios)}
-                    best=best_population(eligible) if eligible else 0
-                    state.update(bootstrap_route_finished=True,measured_route=best)
-                    gpu_trial.update(best_count=best,settled=True,population=None)
-                    following=best
-                if following!=route:
-                    set_gpu_route(following,"provisional experience supply")
-                state.update(bootstrap_sample=None,deadline=now+30)
                 return
             rates=state["bootstrap_rates"]
             # Two independent delivery windows per population reduce the
@@ -2654,6 +2633,7 @@ def main():
                 measured_route=gpu_trial["count"],reason=None,
                 bootstrap_sample=None,bootstrap_rates={},bootstrap_rate_windows={},bootstrap_finished=False,
                 bootstrap_route_rates={},bootstrap_route_finished=False)
+            adaptive_state.pop("bootstrap_backlog_at",None)
             gpu_trial.update(settled=True,best_count=gpu_trial["count"],
                 best_rate=None,best_cost=None,rates={},sample=None,
                 retry_at=0.0,population=None,reason=None,recheck_rate=None)
