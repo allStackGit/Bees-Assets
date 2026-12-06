@@ -17128,7 +17128,13 @@ fn run_battle(
                 Ok(bees_host::client::NativeClientAction::Wait |
                     bees_host::client::NativeClientAction::WorldChanged |
                     bees_host::client::NativeClientAction::SideChanged |
-                    bees_host::client::NativeClientAction::Result(_)) => continue,
+                    bees_host::client::NativeClientAction::Result(_)) => {
+                    if let Err(error) = host.finish_rendered_frame(client.selected_world()) {
+                        failed_window = Some(format!("native rendered frame completion: {error}"));
+                        break 'battle;
+                    }
+                    continue;
+                },
                 Ok(bees_host::client::NativeClientAction::Step) => {
                     client_step_budget = client.pending_steps();
                 },
@@ -17185,11 +17191,21 @@ fn run_battle(
                             client.report_move(feedback.message);
                         }
                     }
-                    if !step { continue; }
+                    if !step {
+                        if let Err(error) = host.finish_rendered_frame(client.selected_world()) {
+                            failed_window = Some(format!("native rendered frame completion: {error}"));
+                            break 'battle;
+                        }
+                        continue;
+                    }
                     client_step_budget = client.pending_steps();
                 },
                 Ok(bees_host::client::NativeClientAction::SaveLevel { name, supply_capacity }) => {
                     save_freeplay_from_client(client, output, &freeplay_save_source, &name, supply_capacity);
+                    if let Err(error) = host.finish_rendered_frame(client.selected_world()) {
+                        failed_window = Some(format!("native rendered frame completion: {error}"));
+                        break 'battle;
+                    }
                     continue;
                 },
                 Ok(bees_host::client::NativeClientAction::ChooseNewSquads) => {

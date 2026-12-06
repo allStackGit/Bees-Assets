@@ -212,7 +212,10 @@ impl NativePolicyOnlyMetadata {
         };
         use bees_hivemind::dispatch::SquadCommandComposition;
         let err = NativeLevelEventError::Commands;
-        if !dt_seconds.is_finite() || dt_seconds <= 0.0 {
+        // Unity calls ScaledTimer.Update on every rendered frame, including
+        // paused and zero-delta frames. A zero delta cannot fire the timer,
+        // but it is still a valid callback interval.
+        if !dt_seconds.is_finite() || dt_seconds < 0.0 {
             return Err(err(GameCommandError::InvalidSettings));
         }
         self.chase_elapsed_seconds += dt_seconds;
@@ -310,6 +313,7 @@ impl NativePolicyOnlyMetadata {
         ).map_err(|error| err(error.into()))?;
 
         let mut started = 0u64;
+        let mut attempted = 0u64;
         let mut members = Vec::new();
         let mut bomb_weapons = Vec::new();
         let mut bomb_enemies = Vec::new();
@@ -360,6 +364,7 @@ impl NativePolicyOnlyMetadata {
                 order, &[], source.settings, NativeLocalCommandSource::Player,
                 action, source.shooting, bombing,
             )?;
+            attempted = attempted.saturating_add(1);
             // Source MakeUserCommand finalizes its predecessor before
             // attempting replacement, even if activation is unavailable.
             // Command.SetFinalize releases Lock On in that transaction.
@@ -371,6 +376,6 @@ impl NativePolicyOnlyMetadata {
             }
         }
         self.chase_measurements.commands_started += started;
-        Ok(started)
+        Ok(attempted)
     }
 }

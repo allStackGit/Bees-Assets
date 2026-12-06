@@ -520,6 +520,8 @@ pub trait NativeLevelCommandContext: NativePlayerAuthority {
     /// Only a Level with actual source sight, movement and weapon inputs
     /// may trigger it. The game and headless learner use this same phase
     /// and the canonical command director; other adapters do no work.
+    /// Returns how many live command replacements were attempted, including
+    /// replacements that finalized an old order but could not install a new one.
     fn advance_player_chase(
         &mut self, _world: &mut CombatWorld,
         _events: &mut NativeLevelEventProcessor,
@@ -1282,11 +1284,14 @@ pub struct NativeLevelState<M, A> {
     /// Transient client frame clock; never part of recovery state.
     rendered_frame_clock_active: bool,
     scheduled_frame_steps_remaining: u32,
+    scheduled_frame_has_physics_steps: bool,
+    scheduled_frame_current_delta_seconds: f32,
     scheduled_frame_elapsed_seconds: f32,
     scheduled_frame_fixed_elapsed_seconds: f32,
     /// Scaled no-step frame time already delivered to autonomous Level
     /// timers while remaining queued for command timers at the next tick.
     scheduled_frame_deferred_asteroid_seconds: f32,
+    scheduled_frame_deferred_chase_seconds: f32,
     /// Reused sparse per-ship mining credit transaction. Events may contain
     /// multiple extractions for the same ship during one combat phase.
     mining_credit_totals: HashMap<i64, i32>,
@@ -1509,9 +1514,12 @@ impl<M, A> NativeLevelState<M, A> {
             collision_asteroid_timer: None,
             rendered_frame_clock_active: false,
             scheduled_frame_steps_remaining: 0,
+            scheduled_frame_has_physics_steps: false,
+            scheduled_frame_current_delta_seconds: 0.0,
             scheduled_frame_elapsed_seconds: 0.0,
             scheduled_frame_fixed_elapsed_seconds: 0.0,
             scheduled_frame_deferred_asteroid_seconds: 0.0,
+            scheduled_frame_deferred_chase_seconds: 0.0,
             mining_credit_totals: HashMap::new(),
             mining_credit_order: Vec::new(),
         }
@@ -1541,6 +1549,7 @@ impl<M, A> NativeLevelState<M, A> {
         }
         self.rendered_frame_clock_active = true;
         self.scheduled_frame_steps_remaining = fixed_steps;
+        self.scheduled_frame_has_physics_steps = true;
         self.scheduled_frame_fixed_elapsed_seconds = 0.0;
         Ok(())
     }
@@ -1551,7 +1560,7 @@ impl<M, A> NativeLevelState<M, A> {
     pub fn accumulate_rendered_frame_time(
         &mut self, delta_seconds: f32, timer_callback_deferred: bool,
         random: &mut RandomStream,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         if !delta_seconds.is_finite() || delta_seconds < 0.0 {
             return Err("rendered frame delta must be finite and nonnegative".to_owned());
         }
@@ -1560,11 +1569,13 @@ impl<M, A> NativeLevelState<M, A> {
             return Err("rendered frame timer accumulation overflowed".to_owned());
         }
         self.rendered_frame_clock_active = true;
+        self.scheduled_frame_current_delta_seconds = delta_seconds;
         self.scheduled_frame_elapsed_seconds = accumulated;
+        let mut environment_changed = false;
         if timer_callback_deferred {
             if !self.events.completed() && !self.events.is_failed() {
                 let collision_timer_active = self.collision_asteroid_timer.is_some();
-                self.advance_collision_asteroid_timer(delta_seconds, random)
+                environment_changed |= self.advance_collision_asteroid_timer(delta_seconds, random)
                     .map_err(|error| format!("native no-step collision asteroid timer: {error:?}"))?;
                 if collision_timer_active {
                     self.scheduled_frame_deferred_asteroid_seconds += delta_seconds;
@@ -1576,24 +1587,48 @@ impl<M, A> NativeLevelState<M, A> {
                 self.command_input_measurements.level_timer_deferred_microseconds
                     .saturating_add((f64::from(delta_seconds) * 1_000_000.0).round() as u64);
         }
-        Ok(())
+        Ok(environment_changed)
     }
 
-    pub fn finish_rendered_frame(&mut self, terminal: bool) {
+    pub fn finish_rendered_frame(
+        &mut self, terminal: bool, completed_tick: u64,
+        random: &mut RandomStream,
+    ) -> Result<bool, String>
+    where M: NativeLevelCommandContext
+    {
+        let mut environment_changed = false;
+        if !terminal && !self.scheduled_frame_has_physics_steps &&
+            !self.events.is_failed()
+        {
+            let chase_commands_attempted = self.metadata.advance_player_chase(
+                &mut self.combat, &mut self.events, random,
+                completed_tick, self.scheduled_frame_current_delta_seconds,
+            ).map_err(|error| format!("native no-step player chase timer: {error:?}"))?;
+            environment_changed = chase_commands_attempted > 0;
+            if environment_changed {
+                self.apply_command_squad_speeds();
+            }
+            self.scheduled_frame_deferred_chase_seconds +=
+                self.scheduled_frame_current_delta_seconds;
+        }
         self.scheduled_frame_steps_remaining = 0;
         self.scheduled_frame_fixed_elapsed_seconds = 0.0;
+        self.scheduled_frame_has_physics_steps = false;
+        self.scheduled_frame_current_delta_seconds = 0.0;
         if terminal {
             self.rendered_frame_clock_active = false;
             self.scheduled_frame_elapsed_seconds = 0.0;
             self.scheduled_frame_deferred_asteroid_seconds = 0.0;
+            self.scheduled_frame_deferred_chase_seconds = 0.0;
         }
+        Ok(environment_changed)
     }
 
     fn advance_collision_asteroid_timer(
         &mut self, delta_seconds: f32, random: &mut RandomStream,
-    ) -> Result<(), CombatWorldError> {
+    ) -> Result<bool, CombatWorldError> {
         if self.collision_asteroid_timer.is_none() {
-            return Ok(());
+            return Ok(false);
         }
         self.command_input_measurements.collision_asteroid_timer_callbacks =
             self.command_input_measurements.collision_asteroid_timer_callbacks
@@ -1610,8 +1645,9 @@ impl<M, A> NativeLevelState<M, A> {
             self.combat.spawn_next_full_collision_asteroid(random)?;
             timer.elapsed_seconds -= timer.interval_seconds;
             timer.spawned = timer.spawned.saturating_add(1);
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     pub fn configure_campaign_dialogue(
@@ -1868,6 +1904,15 @@ where
             if state.rendered_frame_clock_active {
                 (delta - std::mem::take(
                     &mut state.scheduled_frame_deferred_asteroid_seconds,
+                )).max(0.0)
+            } else {
+                delta
+            }
+        });
+        let player_chase_delta = timer_update_delta.map(|delta| {
+            if state.rendered_frame_clock_active {
+                (delta - std::mem::take(
+                    &mut state.scheduled_frame_deferred_chase_seconds,
                 )).max(0.0)
             } else {
                 delta
@@ -2307,7 +2352,7 @@ where
         // after the prior event/timer finalizations and before the next
         // physics tick consumes their movement instructions. It is itself
         // a Level.Update timer, so catch-up frames call it only once.
-        if let Some(timer_dt) = timer_update_delta.filter(|_| !state.events.completed()) {
+        if let Some(timer_dt) = player_chase_delta.filter(|_| !state.events.completed()) {
             state.metadata.advance_player_chase(
                 &mut state.combat, &mut state.events, &mut world.random,
                 completed_tick, timer_dt,

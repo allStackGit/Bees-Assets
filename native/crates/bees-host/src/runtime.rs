@@ -715,19 +715,31 @@ where
     ) -> Result<(), String> {
         let world = self.simulation.world_mut(index)
             .ok_or_else(|| "rendered frame selected a missing Level".to_owned())?;
-        world.state.accumulate_rendered_frame_time(
+        let changed = world.state.accumulate_rendered_frame_time(
             delta_seconds, timer_callback_deferred, &mut world.random,
-        )
+        )?;
+        if changed {
+            self.driver.invalidate_environment(index)
+                .map_err(|error| format!("invalidating rendered-frame environment: {error:?}"))?;
+        }
+        Ok(())
     }
 
     /// Close the client frame after its simulation window. A terminal or
     /// failed Level drops unconsumed frame time; a live partial window keeps
     /// elapsed time for the next safe timer boundary.
-    pub fn finish_rendered_frame(&mut self, index: usize) -> Result<(), &'static str> {
+    pub fn finish_rendered_frame(&mut self, index: usize) -> Result<(), String> {
         let world = self.simulation.world_mut(index)
-            .ok_or("rendered frame selected a missing Level")?;
+            .ok_or_else(|| "rendered frame selected a missing Level".to_owned())?;
         let terminal = world.is_failed() || world.state.events.completed();
-        world.state.finish_rendered_frame(terminal);
+        let completed_tick = world.tick();
+        let changed = world.state.finish_rendered_frame(
+            terminal, completed_tick, &mut world.random,
+        )?;
+        if changed {
+            self.driver.invalidate_environment(index)
+                .map_err(|error| format!("invalidating rendered-frame environment: {error:?}"))?;
+        }
         Ok(())
     }
 
