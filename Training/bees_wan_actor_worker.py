@@ -1002,10 +1002,14 @@ class _InferenceGraphCache:
         return output,host
 
     def finish_timings(self):
+        pending = []
         for begin,end in self.replay_events:
-            self.replay_gpu_seconds += begin.elapsed_time(end)/1000
-            self.replay_samples += 1
-        self.replay_events.clear()
+            if end.query():
+                self.replay_gpu_seconds += begin.elapsed_time(end)/1000
+                self.replay_samples += 1
+            else:
+                pending.append((begin,end))
+        self.replay_events = pending
 
 
 def _structured_graph_eligible(policy):
@@ -1052,7 +1056,7 @@ def _prepare_structured_inference(policy, decisions, graph_cache=None, *, allow_
 
 
 def _evaluate_structured_inference(policy, decisions, ids, graph_cache=None, *, defer=False,
-                                   allow_cpu=False, prepared=None):
+                                   allow_cpu=False, prepared=None, independent_output=False):
     """Keep the vendor action/statistics contract with one output transfer.
 
     This path is limited to the exact feed-forward Bees Torch actor. Other
@@ -1114,7 +1118,10 @@ def _evaluate_structured_inference(policy, decisions, ids, graph_cache=None, *, 
                     "log_probs":LogProbsTuple(continuous=continuous_log,discrete=discrete_log),
                     "entropy":entropy[:,0]}
         if defer or host is not None:
-            if host is None:
+            if host is None or independent_output:
+                # A completion lane can still be reading the previous
+                # replay's result while this graph runs again. Each pending
+                # copy owns a distinct pinned destination until serialization.
                 host = torch.empty(output.shape,dtype=output.dtype,device="cpu",pin_memory=True)
             host.copy_(output,non_blocking=True)
             # HIP/CUDA events can otherwise spin the waiting host thread.
@@ -1123,8 +1130,10 @@ def _evaluate_structured_inference(policy, decisions, ids, graph_cache=None, *, 
             event.record(torch.cuda.current_stream(output.device))
             def complete():
                 _wait_inference_event(event)
-                # Socket serialization can outlive the graph's staging buffer.
-                return decode(host.numpy().copy())
+                # A private output's NumPy views own the pinned allocation.
+                # The shared graph staging output instead needs a copy.
+                array = host.numpy()
+                return decode(array if independent_output else array.copy())
             if defer:
                 return complete
             return complete()
@@ -1554,27 +1563,30 @@ def run_local_inference_owner(directory: Path) -> int:
     # Two outstanding waves are sufficient to prepare the next host batch
     # while the previous one executes, without an unbounded policy queue.
     execution_device = torch.cuda.current_device()
-    def initialize_execution_lane():
-        torch.cuda.set_device(execution_device)
-        torch.set_default_device("cuda")
-
     execution_lane = ThreadPoolExecutor(max_workers=1,
-        thread_name_prefix="bees-inference-execute",
-        initializer=initialize_execution_lane)
+        thread_name_prefix="bees-inference-execute")
+    completion_lane = ThreadPoolExecutor(max_workers=1,
+        thread_name_prefix="bees-inference-complete")
     wave_futures = collections.deque()
 
     def execute_wave(prepared, assembly_seconds):
-        refusals = request_count = agent_count = 0
+        # torch.set_default_device owns a DeviceContext on older supported
+        # PyTorch builds. Enter a local context instead of replacing the
+        # dispatcher thread's default-device mode from this worker.
+        with torch.cuda.device(execution_device), torch.device("cuda", execution_device):
+            return launch_wave(prepared, assembly_seconds)
+
+    def launch_wave(prepared, assembly_seconds):
+        refusals = 0
         with try_overflow_gpu() as admitted:
             if not admitted:
                 for _,group,_,_,_ in prepared:
                     refusals += len(group)
                     for _,_,result in group:
                         respond(result,None)
-                return (0, 0, 0, refusals, 0.0)
+                return None, (0, 0, 0, refusals, 0.0)
             pending_outputs = []
             wave_started = time.perf_counter()
-            completed_batches = 0
             failed_launch = False
             for key,group,combined,ids,host_plan in prepared:
                 try:
@@ -1589,7 +1601,7 @@ def run_local_inference_owner(directory: Path) -> int:
                             with torch.cuda.stream(graph_cache.stream):
                                 output = _evaluate_structured_inference(
                                     policy,combined,ids,graph_cache,defer=True,
-                                    prepared=host_plan)
+                                    prepared=host_plan, independent_output=True)
                         else:
                             output = _evaluate_structured_inference(
                                 policy,combined,ids,prepared=host_plan)
@@ -1606,41 +1618,46 @@ def run_local_inference_owner(directory: Path) -> int:
                     failed_launch = True
                     for _,_,result in group:
                         respond(result,error=exc)
-            for group,count,output in pending_outputs:
-                try:
-                    if callable(output):
-                        stage_wall,stage_cpu=time.perf_counter(),time.thread_time()
-                        output = output()
-                        add_stage(output_wait_wall_seconds=time.perf_counter()-stage_wall,
-                                  output_wait_cpu_seconds=time.thread_time()-stage_cpu)
-                    completed_batches += 1
-                    request_count += len(group)
-                    agent_count += count
-                    stage_cpu=time.thread_time()
-                    offset = 0
-                    replies = []
-                    for steps,_,result in group:
-                        end = offset+len(steps)
-                        replies.append((result,{name:_slice_local_inference(value,offset,end)
-                                                for name,value in output.items()}))
-                        offset = end
-                    respond_completed(replies)
-                    add_stage(reply_split_cpu_seconds=time.thread_time()-stage_cpu)
-                except Exception as exc:
-                    failed_launch = True
-                    for _,_,result in group:
-                        respond(result,error=exc)
             if graph_cache is not None and failed_launch:
-                # Successful deferred outputs have synchronized their
-                # events already. Drain any incomplete launch on error.
+                # Drain partial work before releasing a lease on error.
                 graph_cache.stream.synchronize()
-            graph_cache.finish_timings()
             if shared_primary or overflow:
-                # Publish memory growth before releasing the device lease.
                 publish_statistics(time.monotonic(),memory_changed=True)
-            elapsed = (assembly_seconds+time.perf_counter()-wave_started
-                       if completed_batches else 0.0)
-        return (completed_batches, request_count, agent_count, refusals, elapsed)
+        # On a leased device the guard synchronized the submitted work.
+        # A dedicated device can already launch the next wave while the
+        # completion lane waits on this wave's independent copy events.
+        graph_cache.finish_timings()
+        elapsed = assembly_seconds+time.perf_counter()-wave_started
+        return completion_lane.submit(
+            complete_wave, pending_outputs, refusals, elapsed), None
+
+    def complete_wave(pending_outputs, refusals, elapsed):
+        completed_batches = request_count = agent_count = 0
+        for group,count,output in pending_outputs:
+            try:
+                if callable(output):
+                    stage_wall,stage_cpu=time.perf_counter(),time.thread_time()
+                    output = output()
+                    add_stage(output_wait_wall_seconds=time.perf_counter()-stage_wall,
+                              output_wait_cpu_seconds=time.thread_time()-stage_cpu)
+                completed_batches += 1
+                request_count += len(group)
+                agent_count += count
+                stage_cpu=time.thread_time()
+                offset = 0
+                replies = []
+                for steps,_,result in group:
+                    end = offset+len(steps)
+                    replies.append((result,{name:_slice_local_inference(value,offset,end)
+                                            for name,value in output.items()}))
+                    offset = end
+                respond_completed(replies)
+                add_stage(reply_split_cpu_seconds=time.thread_time()-stage_cpu)
+            except Exception as exc:
+                for _,_,result in group:
+                    respond(result,error=exc)
+        return (completed_batches, request_count, agent_count, refusals,
+                elapsed if completed_batches else 0.0)
 
     def retire_wave(*, wait=False):
         nonlocal batches, requests, agents, inference_seconds
@@ -1648,7 +1665,13 @@ def run_local_inference_owner(directory: Path) -> int:
         nonlocal total_inference_seconds, recent_forward_seconds
         if not wave_futures or (not wait and not wave_futures[0].done()):
             return False
-        completed, count, rows, refused, elapsed = wave_futures.popleft().result()
+        launch = wave_futures[0]
+        completion, immediate = launch.result()
+        if completion is not None and not wait and not completion.done():
+            return False
+        wave_futures.popleft()
+        completed, count, rows, refused, elapsed = (
+            immediate if completion is None else completion.result())
         batches += completed
         requests += count
         agents += rows
@@ -1689,6 +1712,7 @@ def run_local_inference_owner(directory: Path) -> int:
             if first[1][0] != "infer":
                 while retire_wave(wait=True):
                     pass
+                graph_cache.finish_timings()
             items = [first]
             # Batch by verified model identity, not merely the number of
             # clients that have sent a message. With asynchronous collectors
@@ -2067,6 +2091,7 @@ def run_local_inference_owner(directory: Path) -> int:
                 inference_seconds = 0.0
     finally:
         execution_lane.shutdown(wait=True)
+        completion_lane.shutdown(wait=True)
         listener.close()
     return 0
 
