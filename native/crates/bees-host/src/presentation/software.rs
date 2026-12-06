@@ -1695,14 +1695,17 @@ pub(crate) fn asteroid_plume_cue(
 ) -> Option<AsteroidPlumeCue> {
     match event {
         CombatEvent::AsteroidsCollided {
-            first_obstacle_id, second_obstacle_id, first_damage, second_damage,
+            first_obstacle_id, second_obstacle_id, first_damage, second_damage, first_initiated,
         } if first_damage.killed || second_damage.killed => {
             let first = combat.obstacle_body(*first_obstacle_id)?;
             let second = combat.obstacle_body(*second_obstacle_id)?;
-            let (asteroid_id, prefab) = if first_damage.killed {
-                (*first_obstacle_id, first.source_asteroid_prefab_number)
-            } else {
+            // ObstacleCollision invokes the other asteroid's death first.
+            // If both die, that callback claims the single shared plume.
+            let second_claims = second_damage.killed && (!first_damage.killed || *first_initiated);
+            let (asteroid_id, prefab) = if second_claims {
                 (*second_obstacle_id, second.source_asteroid_prefab_number)
+            } else {
+                (*first_obstacle_id, first.source_asteroid_prefab_number)
             };
             Some(AsteroidPlumeCue {
                 asteroid_id,

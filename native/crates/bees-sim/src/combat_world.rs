@@ -442,6 +442,7 @@ pub enum CombatEvent {
         second_obstacle_id: i64,
         first_damage: AsteroidDamage,
         second_damage: AsteroidDamage,
+        first_initiated: bool,
     },
     AsteroidHitShip {
         obstacle_id: i64,
@@ -6103,6 +6104,7 @@ impl CombatWorld {
             first_obstacle_id: first_id,
             second_obstacle_id: second_id,
             first_damage, second_damage,
+            first_initiated: first_eligible,
         });
         if first_damage.killed {
             self.asteroid_delayed_kills.entry(first_id)
