@@ -9,6 +9,7 @@ including live resize, restart, timer sampling and shutdown.
 from __future__ import annotations
 
 import multiprocessing as mp
+import os
 import pickle
 import secrets
 import sys
@@ -72,6 +73,9 @@ def _install_native_float_observations():
 
 def communicator(conn, steps, factory_bytes, worker_id, engine_config,
                  analytics_messages, log_level, timer_interval, shared, generation):
+    # The pinned ROCm-next gRPC wheel honors this per-process reserve.
+    # Set it before creating the sole server; other stock wheels ignore it.
+    os.environ["BEES_GRPC_SMALL_EVENT_ENGINE"] = "1"
     from mlagents_envs import logging_util
     from mlagents_envs.side_channel import DefaultTrainingAnalyticsSideChannel
     from mlagents_envs.side_channel.engine_configuration_channel import EngineConfigurationChannel
