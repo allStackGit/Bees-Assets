@@ -17308,6 +17308,15 @@ fn run_battle(
             .min(u64::from(if remote_single_step || remote.is_some() { 1 }
                 else if view || playback.is_some() { client_step_budget }
                 else { window.get() })) as u32, "window")?;
+        #[cfg(feature = "client")]
+        if let Some(client) = client.as_ref().filter(|_| view) {
+            if let Err(error) = host.schedule_rendered_frame(
+                client.selected_world(), count.get(),
+            ) {
+                failed_window = Some(format!("native rendered frame scheduling: {error}"));
+                break;
+            }
+        }
         let physical_result = if !view && playback.is_none() &&
             physical_workers.get() > 1 && config.levels.len() > 1
         {

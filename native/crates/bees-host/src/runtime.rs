@@ -695,6 +695,17 @@ where
         Ok(edit(&mut world.state, &mut world.random))
     }
 
+    /// Mark the next client catch-up batch as one rendered frame for
+    /// Level-owned ScaledTimer callbacks. This transient clock boundary
+    /// does not change physics, observations, or recoverable Level state.
+    pub fn schedule_rendered_frame(
+        &mut self, index: usize, fixed_steps: u32,
+    ) -> Result<(), &'static str> {
+        let world = self.simulation.world_mut(index)
+            .ok_or("rendered frame selected a missing Level")?;
+        world.state.schedule_rendered_frame(fixed_steps)
+    }
+
     /// One player-input authority boundary for the window, replay, and
     /// future transport adapters. The existing typed methods remain the
     /// ONLY executors; this dispatch does not cache intents, allocate an

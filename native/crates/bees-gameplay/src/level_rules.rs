@@ -1262,6 +1262,9 @@ pub struct NativeLevelState<M, A> {
     pub(crate) command_input_measurements: NativeCommandInputMeasurements,
     navigation_jobs_completed: u64,
     collision_asteroid_timer: Option<NativeCollisionAsteroidTimer>,
+    /// Transient client frame batch; never part of recovery state.
+    scheduled_frame_steps_remaining: u32,
+    scheduled_frame_elapsed_seconds: f32,
     /// Reused sparse per-ship mining credit transaction. Events may contain
     /// multiple extractions for the same ship during one combat phase.
     mining_credit_totals: HashMap<i64, i32>,
@@ -1384,6 +1387,8 @@ impl<M, A> NativeLevelState<M, A> {
         self.command_input_measurements = command_input_measurements;
         self.navigation_jobs_completed = navigation_jobs_completed;
         self.collision_asteroid_timer = collision_asteroid_timer;
+        self.scheduled_frame_steps_remaining = 0;
+        self.scheduled_frame_elapsed_seconds = 0.0;
         // These are reused per-tick projections, never durable gameplay
         // owners. Rebuild them from the recovered authoritative world on
         // the next step rather than retaining stale pre-restore entries.
@@ -1478,6 +1483,8 @@ impl<M, A> NativeLevelState<M, A> {
             command_input_measurements: NativeCommandInputMeasurements::default(),
             navigation_jobs_completed: 0,
             collision_asteroid_timer: None,
+            scheduled_frame_steps_remaining: 0,
+            scheduled_frame_elapsed_seconds: 0.0,
             mining_credit_totals: HashMap::new(),
             mining_credit_order: Vec::new(),
         }
@@ -1495,6 +1502,18 @@ impl<M, A> NativeLevelState<M, A> {
         }
         self.collision_asteroid_timer = Some(NativeCollisionAsteroidTimer::new(spec, random)
             .ok_or("invalid source Stage collision asteroid spawn interval")?);
+        Ok(())
+    }
+
+    /// Group the next `fixed_steps` into one rendered Level.Update. Timed
+    /// gameplay callbacks consume their combined fixed-step duration after
+    /// the final physics tick, matching Unity's post-FixedUpdate frame order.
+    pub fn schedule_rendered_frame(&mut self, fixed_steps: u32) -> Result<(), &'static str> {
+        if fixed_steps == 0 || self.scheduled_frame_steps_remaining != 0 {
+            return Err("rendered frame requires a positive, non-overlapping fixed-step batch");
+        }
+        self.scheduled_frame_steps_remaining = fixed_steps;
+        self.scheduled_frame_elapsed_seconds = 0.0;
         Ok(())
     }
 
@@ -1721,14 +1740,32 @@ where
                 .and_then(|owner| events.commands().current_server_outcome(owner)),
             &LevelAutomaticWeapons { metadata: &state.metadata, roster: events.roster(), commands: events.commands() },
         )?;
+        // Headless simulation retains one timer callback per fixed tick.
+        // A live client may group several catch-up ticks into one rendered
+        // frame; accumulate their elapsed simulation time and update Level
+        // timers only after that frame's final physics transaction.
+        let timer_update_delta = if state.scheduled_frame_steps_remaining == 0 {
+            Some(dt_seconds)
+        } else {
+            state.scheduled_frame_elapsed_seconds += dt_seconds;
+            state.scheduled_frame_steps_remaining -= 1;
+            if state.scheduled_frame_steps_remaining == 0 {
+                let elapsed = std::mem::take(&mut state.scheduled_frame_elapsed_seconds);
+                Some(elapsed)
+            } else {
+                None
+            }
+        };
         // Unity's Level timer spawns pooled CollisionAsteroids in the real
         // physical World at a fixed interval sampled when the Stage opens.
         // This callback is independent of all policy/human actions, but
         // uses exactly CombatWorld's established source asteroid pool.
         // Run it after the physics contacts for this tick and before vision
         // so every side sees the new obstacle at the next shared boundary.
-        if let Some(timer) = state.collision_asteroid_timer.as_mut() {
-            timer.elapsed_seconds += dt_seconds;
+        if let (Some(delta), Some(timer)) =
+            (timer_update_delta, state.collision_asteroid_timer.as_mut())
+        {
+            timer.elapsed_seconds += delta;
             // Source ScaledTimer.Update uses a strict > Length threshold
             // and invokes a recurring action only once per Update(). Do not
             // emit multiple asteroids for one long frame; retain the
@@ -2014,11 +2051,14 @@ where
                 owner, &state.survivor_offsets,
             );
         }
-        if state.events.has_active_commands() && !state.events.completed() {
+        if timer_update_delta.is_some() && state.events.has_active_commands() &&
+            !state.events.completed()
+        {
+            let timer_dt = timer_update_delta.expect("checked frame timer update");
             // Formation clearance is needed before destination planning,
             // even when no ship has submitted a pathfinding job yet.
             if state.combat.uses_obstacle_navigation() &&
-                state.events.commands().needs_live_formation_clearance_on_update(dt_seconds)
+                state.events.commands().needs_live_formation_clearance_on_update(timer_dt)
             {
                 let asteroids = state.metadata.collision_asteroids_enabled();
                 let navigation = state.metadata.navigation_mut();
@@ -2034,7 +2074,7 @@ where
             // receives an empty Vec every time, even if it only appends.
             // clear() retains capacity across large-battle callbacks.
             state.command_friendlies.clear();
-            if state.events.needs_live_command_friendlies_on_update(dt_seconds) {
+            if state.events.needs_live_command_friendlies_on_update(timer_dt) {
                 state.metadata.collect_live_friendlies(
                     &state.combat, state.events.roster(),
                     state.events.commands(),
@@ -2053,7 +2093,7 @@ where
             state.events.advance_timed_commands_with_scouting_center(
                 completed_tick, &mut state.combat,
                 metadata.navigation(),
-                &state.command_friendlies, &mut world.random, dt_seconds,
+                &state.command_friendlies, &mut world.random, timer_dt,
                 |owner, enemy_id, combat, roster| {
                     metadata.circle_command_snapshot(combat, roster, owner, enemy_id)
                 },
