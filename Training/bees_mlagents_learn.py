@@ -815,7 +815,7 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
         from bees_wan_actor_worker import _evaluate_structured_inference, _InferenceGraphCache
 
         device = next(policy.actor.parameters()).device
-        if device.type != "cuda" or len(decisions) > 128:
+        if device.type != "cuda" or len(decisions) > 512:
             return _evaluate_structured_inference(policy, decisions, ids, allow_cpu=True)
         with torch.cuda.device(device):
             cache = getattr(manager, "_bees_remote_graph_cache", None)
