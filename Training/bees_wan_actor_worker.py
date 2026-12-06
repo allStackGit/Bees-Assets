@@ -827,7 +827,7 @@ def _wait_inference_event(event):
 
 class _InferenceGraphCache:
     """Bounded replay cache for immutable feed-forward actors on the inference GPU."""
-    def __init__(self, torch, *, overflow=False):
+    def __init__(self, torch, *, overflow=False, concurrent=False):
         self.torch = torch
         self.overflow = overflow
         _,total = torch.cuda.mem_get_info()
@@ -844,16 +844,23 @@ class _InferenceGraphCache:
             # the rest for model/input/workspace allocations.
             allocator_fraction = float(os.environ["BEES_INFERENCE_GPU_MEMORY_FRACTION"])
             self.max_reserved = min(1280*1024**2,int(total*allocator_fraction/2))
-        self.stream = torch.cuda.Stream()
+        # Each lane owns independent graph input/output addresses. Replays
+        # of the same entry remain ordered on its lane; unrelated work may
+        # execute concurrently. Direct actors and learner borrowers keep
+        # one lane and their original device-ownership contract.
+        self.streams = tuple(torch.cuda.Stream() for _ in range(
+            4 if concurrent and not overflow else 1))
+        self.lane = 0
+        self.stream = self.streams[0]
+        self.next_lane = 0
         self.entries = collections.OrderedDict()
         self.candidates = collections.OrderedDict()
         # Prepared inputs own pinned allocations. PyTorch's host allocator
         # retains them through the asynchronous copy; no staging slot wait.
-        # Four reusable destinations cover two waves of two cohorts. Never
-        # wait for a free slot on the submission lane; excess work falls
-        # back to independent storage rather than serializing GPU execution.
+        # Independent pinned output destinations cover outstanding cohorts.
+        # Excess work may allocate its own destination, never block launch.
         self.output_slots = queue.SimpleQueue()
-        for _ in range(4):
+        for _ in range(max(4, 4*len(self.streams))):
             self.output_slots.put({})
         self.enabled = True
         self.captures = self.replays = self.eager = self.failures = 0
@@ -882,9 +889,28 @@ class _InferenceGraphCache:
                     del mapping[key]
                     self.last_used.pop(key,None)
 
+    def select_stream(self, policy, prepared):
+        if len(self.streams) == 1:
+            return self.stream
+        host_plan = None if prepared is None else prepared[2]
+        layout = None if host_plan is None else host_plan[-1]
+        order = [(self.next_lane+i)%len(self.streams) for i in range(len(self.streams))]
+        idle = [i for i in order if self.streams[i].query()]
+        # Reuse a ready captured layout first. If busy, use another
+        # lane rather than serializing unrelated or same-shaped cohorts.
+        cached = [i for i in idle if (id(policy),layout,i) in self.entries]
+        self.lane = (cached or idle or order)[0]
+        self.next_lane = (self.lane+1)%len(self.streams)
+        self.stream = self.streams[self.lane]
+        return self.stream
+
+    def synchronize(self):
+        for stream in self.streams:
+            stream.synchronize()
+
     def stage(self, policy, layout, indices, features, device):
         torch = self.torch
-        key = (id(policy),layout)
+        key = (id(policy),layout,self.lane)
         entry = self.entries.get(key)
         targets = (entry[1] if entry is not None else
                    (torch.empty(indices.shape,dtype=torch.int64,device=device),
@@ -921,7 +947,7 @@ class _InferenceGraphCache:
         (device, _, _, _, _, graph_buckets, _, indices, features, layout) = host_plan
         if not graph_buckets or layout is None:
             return None
-        key = (id(policy), layout)
+        key = (id(policy), layout, self.lane)
         entry = self.entries.get(key)
         if entry is None:
             return None
@@ -977,14 +1003,14 @@ class _InferenceGraphCache:
         if torch.cuda.memory_reserved()>self.max_reserved:
             # First release unused eager allocations; do not evict a
             # useful capture merely to reclaim ordinary allocator cache.
-            self.stream.synchronize()
+            self.synchronize()
             torch.cuda.empty_cache()
         if len(self.entries)>=self.max_entries or torch.cuda.memory_reserved()>self.max_reserved:
             if not self.entries:
                 self.memory_skips += 1
                 self.eager += 1
                 return forward(packed,masks),None
-            self.stream.synchronize()
+            self.synchronize()
             victim,_ = self.entries.popitem(last=False)
             self.last_used.pop(victim,None)
             self.evictions += 1
@@ -1008,6 +1034,7 @@ class _InferenceGraphCache:
                 raise
             self.failures += 1
             self.enabled = False
+            self.synchronize()
             self.entries.clear()
             self.candidates.clear()
             self.last_used.clear()
@@ -1062,7 +1089,7 @@ def _prepare_structured_inference(policy, decisions, graph_cache=None, *, allow_
     use_graph = graph_cache is not None and graph_cache.enabled
     observations = None if compact_rows else decisions.obs
     bucket=count
-    if use_graph and (compact_rows or len(observations)==1) and count<=128:
+    if use_graph and (compact_rows or len(observations)==1) and count<=512:
         bucket = 1 << (count-1).bit_length()
         if bucket>count:
             # Only the compact transfer plan needs inert feature rows.
@@ -1264,7 +1291,7 @@ def run_local_inference_owner(directory: Path) -> int:
     shared_primary = bool(os.environ.get("BEES_PRIMARY_INFERENCE_GPU_LOCK"))
     # Both owners can replay. The borrower retains smaller, admission-
     # bounded graph pools and never executes outside its learner-priority lock.
-    graph_cache = _InferenceGraphCache(torch,overflow=overflow)
+    graph_cache = _InferenceGraphCache(torch,overflow=overflow,concurrent=not overflow)
     address, family, key = local_inference_endpoint(directory)
     listener = Listener(address, family=family, backlog=16, authkey=key)
 
@@ -1616,14 +1643,14 @@ def run_local_inference_owner(directory: Path) -> int:
         last_memory_signature = signature
         last_metric_at = now
 
-    # The dispatcher owns authorization and immutable host assembly. A
-    # single execution lane owns the GPU stream, captures and device lease.
-    # Two outstanding waves are sufficient to prepare the next host batch
-    # while the previous one executes, without an unbounded policy queue.
+    # One submission owner preserves model/lease lifecycle ordering, but
+    # submits independent cohorts to distinct GPU streams. CPU assembly
+    # and completion proceed independently of the submission owner.
+    max_waves = 2 if overflow else 2*len(graph_cache.streams)
     execution_device = torch.cuda.current_device()
     execution_lane = ThreadPoolExecutor(max_workers=1,
         thread_name_prefix="bees-inference-execute")
-    completion_lane = ThreadPoolExecutor(max_workers=1,
+    completion_lane = ThreadPoolExecutor(max_workers=len(graph_cache.streams),
         thread_name_prefix="bees-inference-complete")
     wave_futures = collections.deque()
     primary_lease = PrimaryInferenceLease()
@@ -1659,8 +1686,9 @@ def run_local_inference_owner(directory: Path) -> int:
                             info = policy.get_action(combined.dense() if isinstance(combined,CompactLocalDecisions) else combined,0)
                             output = {**info.outputs,"action":info.action,"env_action":info.env_action}
                         elif graph_cache is not None:
-                            graph_cache.stream.wait_stream(torch.cuda.current_stream())
-                            with torch.cuda.stream(graph_cache.stream):
+                            stream = graph_cache.select_stream(policy,host_plan)
+                            stream.wait_stream(torch.cuda.current_stream())
+                            with torch.cuda.stream(stream):
                                 output = _evaluate_structured_inference(
                                     policy,combined,ids,graph_cache,defer=True,
                                     prepared=host_plan, independent_output=True)
@@ -1682,12 +1710,11 @@ def run_local_inference_owner(directory: Path) -> int:
                         respond(result,error=exc)
             if graph_cache is not None and failed_launch:
                 # Drain partial work before releasing a lease on error.
-                graph_cache.stream.synchronize()
+                graph_cache.synchronize()
             if shared_primary or overflow:
                 publish_statistics(time.monotonic(),memory_changed=True)
-        # A retained inference lease keeps subsequent graph replays on
-        # the same stream without a device-wide synchronization. Actual
-        # ownership handoffs still fence all outstanding GPU work.
+        # A retained lease permits overlapping graph replays on all lanes.
+        # Actual GPU ownership handoffs still fence every stream.
         graph_cache.finish_timings()
         return completion_lane.submit(
             complete_wave, pending_outputs, refusals, assembly_started), None
@@ -1824,37 +1851,20 @@ def run_local_inference_owner(directory: Path) -> int:
             items = [first]
             first_key = first[1][1] if first[1][0]=="infer" else None
             first_identity = batch_identities.get(first_key, first_key)
-            gathered_agents = len(first[1][2]) if first_key is not None else 0
-            wave_agents = gathered_agents
-            # Use a larger target on the dedicated GPU; the borrower must
-            # remain latency-bounded so it cannot hold up PPO. Never wait
-            # to fill a batch behind a queued control operation. The time
-            # budget follows measured execution latency and is capped.
-            # Prefer the existing power-of-two graph buckets. A 32-row
-            # target left the dedicated GPU submitting many small waves;
-            # keep the original time cap so low-population actors do not
-            # have to wait for a full bucket.
-            # Keep the same latency budget while admitting a larger wave on
-            # the dedicated owner as collector capacity increases. The
-            # overflow owner remains bounded to its small learner-safe wave.
+            wave_agents = len(first[1][2]) if first_key is not None else 0
+            cohort_agents = {first_identity: wave_agents} if first_key is not None else {}
+            # Gather across independently identified policies. Do not stop
+            # merely because the first policy is sparse. An idle GPU drains
+            # the ready queue immediately; a busy GPU can gather during the
+            # measured completion interval of prior work. Bound the total
+            # wave and latency, not the number of agents in the simulation.
             target_agents = 32 if overflow else 128
-            gather = 0.0
-            if first_key is not None and gathered_agents < target_agents:
-                # Gathering precedes the learner-priority lease, so the
-                # borrower can combine bursts without holding that lease idle.
-                # Wait for a fuller cohort only while a prior wave is
-                # already in flight. An idle device must start useful work
-                # promptly, especially on small CPU/remote populations.
-                gather = (min(0.004, recent_forward_seconds) if wave_futures
-                          else 0.00025)
+            wave_target = target_agents if overflow else target_agents*len(graph_cache.streams)
+            gather = (min(0.004, recent_forward_seconds) if wave_futures else 0.0)
             deadline = time.monotonic()+gather
-            # A queued policy bind/load or other control operation is a
-            # FIFO barrier. Finish previously accepted inference before
-            # dispatching control; do not hold old replies behind model
-            # construction, lease acquisition, or snapshot activation.
             while (first_key is not None and len(items)<64
-                    and gathered_agents < target_agents
-                    and wave_agents < target_agents * (1 if overflow else 2)):
+                    and wave_agents<wave_target
+                    and (not overflow or max(cohort_agents.values())<target_agents)):
                 try:
                     remaining = deadline-time.monotonic()
                     item = pending.get(timeout=remaining) if remaining>0 else pending.get_nowait()
@@ -1864,8 +1874,12 @@ def run_local_inference_owner(directory: Path) -> int:
                     items.append(item)
                     rows = len(item[1][2])
                     wave_agents += rows
-                    if batch_identities.get(item[1][1], item[1][1]) == first_identity:
-                        gathered_agents += rows
+                    identity = batch_identities.get(item[1][1],item[1][1])
+                    cohort_agents[identity] = cohort_agents.get(identity,0)+rows
+                    # A full cohort can launch promptly if no other
+                    # requests are ready. Never hold it to fill other roles.
+                    if max(cohort_agents.values())>=target_agents and pending.empty():
+                        break
                 except queue.Empty:
                     break
 
@@ -2118,10 +2132,10 @@ def run_local_inference_owner(directory: Path) -> int:
             for key,group in grouped.items():
                 execution.setdefault(representatives.get(key,key),[]).extend(group)
 
-            # Pipeline two cohorts at most under one inference-priority lease.
+            # Issue one independently stored cohort per available GPU lane.
             # The learner-priority GPU retains its per-cohort admission rule.
             work = list(execution.items())
-            width = 1 if overflow else 2
+            width = len(graph_cache.streams)
             for start in range(0,len(work),width):
                 wave = work[start:start+width]
                 prepared = []
@@ -2150,7 +2164,7 @@ def run_local_inference_owner(directory: Path) -> int:
                             respond(result,error=exc)
                 if not prepared:
                     continue
-                while len(wave_futures) >= 2:
+                while len(wave_futures) >= max_waves:
                     retire_wave(wait=True)
                 wave_futures.append(execution_lane.submit(
                     execute_wave, prepared, assembly_started))
