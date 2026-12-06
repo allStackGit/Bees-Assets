@@ -495,7 +495,10 @@ impl RemoteArtwork {
                     .filter(|v| v.is_finite() && *v > 0.0),
             ) else { continue };
             let (x,y)=screen(camera,point);
-            if x<0 || x>=FIELD as i32 || y<0 || y>=HEIGHT as i32 {
+            let radius = (NativeSoftwareRenderer::asteroid_piece_radius(prefab) *
+                camera.pixels_per_unit).ceil();
+            if (x as f32) + radius < 0.0 || (x as f32) - radius >= FIELD as f32 ||
+                (y as f32) + radius < 0.0 || (y as f32) - radius >= HEIGHT as f32 {
                 stats.asteroid_pieces_viewport_culled += 1;
                 continue;
             }

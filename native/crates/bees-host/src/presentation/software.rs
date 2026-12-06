@@ -3002,6 +3002,16 @@ impl NativeSoftwareRenderer {
         false
     }
 
+    /// A rotation-independent bound around the actual fragment sprite.
+    /// Used for viewport admission; the rasterizer performs exact clipping.
+    pub(super) fn asteroid_piece_radius(prefab: u8) -> f32 {
+        asteroid_sprite(source_asteroid_piece_art(), prefab).map_or(1.0, |art| {
+            let width = art.sprite.width as f32;
+            let height = art.sprite.height as f32;
+            (width * width + height * height).sqrt() * 0.5 / art.pixels_per_unit
+        })
+    }
+
     /// Resize presentation storage only. Preserve camera world scale and
     /// center, so exposing more pixels shows more of the same battlefield.
     /// Never allocate a new simulation or touch the authoritative world.
@@ -3860,8 +3870,9 @@ impl NativeSoftwareRenderer {
         for piece in view.combat.render_asteroid_pieces() {
             counts.pieces += 1;
             let position = piece.pose.position;
-            if position.x < viewport.min.x || position.x > viewport.max.x ||
-                position.y < viewport.min.y || position.y > viewport.max.y
+            let radius = Self::asteroid_piece_radius(piece.prototype.prefab_number);
+            if position.x + radius < viewport.min.x || position.x - radius > viewport.max.x ||
+                position.y + radius < viewport.min.y || position.y - radius > viewport.max.y
             {
                 counts.culled_pieces += 1;
                 continue;
