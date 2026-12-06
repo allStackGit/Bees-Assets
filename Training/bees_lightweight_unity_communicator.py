@@ -74,6 +74,67 @@ def _install_native_float_observations():
     rpc_utils._process_rank_one_or_two_observation = decode
 
 
+def _install_in_process_rpc_mailbox():
+    """Hand protobuf objects directly between Unity RPC and environment threads.
+
+    ML-Agents 1.1.0 uses a multiprocessing.Pipe between two threads in
+    the same process. That pickles and unpickles the complete protobuf
+    request and response on every step. Its synchronous one-client
+    protocol needs only an ordered, close-aware object mailbox.
+    """
+    import threading
+    from mlagents_envs import rpc_communicator
+
+    original = rpc_communicator.UnityToExternalServicerImplementation
+
+    class Mailbox:
+        def __init__(self, condition, incoming, outgoing, closed, index):
+            self.condition = condition
+            self.incoming = incoming
+            self.outgoing = outgoing
+            self.closed = closed
+            self.index = index
+
+        def send(self, message):
+            with self.condition:
+                if self.closed[self.index] or self.closed[1-self.index]:
+                    raise BrokenPipeError("Unity RPC mailbox closed.")
+                self.outgoing.append(message)
+                self.condition.notify_all()
+
+        def recv(self):
+            with self.condition:
+                self.condition.wait_for(lambda: self.incoming or any(self.closed))
+                if not self.incoming or self.closed[self.index]:
+                    raise EOFError("Unity RPC mailbox closed.")
+                return self.incoming.popleft()
+
+        def poll(self, timeout=0):
+            with self.condition:
+                # A closed peer is readable as EOF, just like a Pipe.
+                return self.condition.wait_for(
+                    lambda: bool(self.incoming or any(self.closed)), timeout)
+
+        def close(self):
+            with self.condition:
+                self.closed[self.index] = True
+                self.incoming.clear()
+                self.condition.notify_all()
+
+    class Servicer(original):
+        def __init__(self):
+            condition = threading.Condition()
+            requests, responses = deque(), deque()
+            closed = [False, False]
+            self.parent_conn = Mailbox(condition, requests, responses, closed, 0)
+            self.child_conn = Mailbox(condition, responses, requests, closed, 1)
+
+    # Preserve the pinned Initialize/Exchange and RpcCommunicator
+    # handshake, timeout, port ownership and shutdown logic. The original
+    # servicer methods transfer message ownership exactly once.
+    rpc_communicator.UnityToExternalServicerImplementation = Servicer
+
+
 def communicator(conn, steps, factory_bytes, worker_id, engine_config,
                  analytics_messages, log_level, timer_interval, shared, generation):
     # The pinned ROCm-next gRPC wheel honors this per-process reserve.
@@ -88,6 +149,7 @@ def communicator(conn, steps, factory_bytes, worker_id, engine_config,
 
     logging_util.set_log_level(log_level)
     _install_native_float_observations()
+    _install_in_process_rpc_mailbox()
     logger = logging_util.get_logger(__name__)
     env = None
     try:
