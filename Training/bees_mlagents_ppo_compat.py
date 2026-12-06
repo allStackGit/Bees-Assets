@@ -2622,9 +2622,12 @@ def _evaluate_poca_trajectory_batch(
                             [current_obs] + groupmate_obs, memories=None,
                             sequence_length=merged.num_experiences)
                     with learner_stage("trajectory.critic_baseline"):
-                        baseline_estimates, _ = trainer.optimizer.critic.baseline(
-                            current_obs, (groupmate_obs, groupmate_actions),
-                            memories=None, sequence_length=merged.num_experiences)
+                        if _poca_shared_duel_value(trainer.optimizer.critic, groupmate_obs, groupmate_actions):
+                            baseline_estimates = value_estimates
+                        else:
+                            baseline_estimates, _ = trainer.optimizer.critic.baseline(
+                                current_obs, (groupmate_obs, groupmate_actions),
+                                memories=None, sequence_length=merged.num_experiences)
                 finally:
                     _POCA_GROUP_BATCH_STATE.dedup_plan = prior_dedup
                     reset_training_packed_entity_plan(token)
@@ -2654,12 +2657,15 @@ def _evaluate_poca_trajectory_batch(
                         sequence_length=merged.num_experiences,
                     )
                 with learner_stage("trajectory.critic_baseline"):
-                    baseline_estimates, _ = trainer.optimizer.critic.baseline(
-                        current_obs,
-                        (groupmate_obs, groupmate_actions),
-                        memories=None,
-                        sequence_length=merged.num_experiences,
-                    )
+                    if _poca_shared_duel_value(trainer.optimizer.critic, groupmate_obs, groupmate_actions):
+                        baseline_estimates = value_estimates
+                    else:
+                        baseline_estimates, _ = trainer.optimizer.critic.baseline(
+                            current_obs,
+                            (groupmate_obs, groupmate_actions),
+                            memories=None,
+                            sequence_length=merged.num_experiences,
+                        )
 
             # The current group inputs have served both critic passes.
             # Drop CPU staging before the bootstrap pass.
@@ -3006,6 +3012,21 @@ def _poca_normalize_staged_focal(parts, vectors):
     return True
 
 
+def _poca_shared_duel_value(critic, group_obs, group_actions, value_memories=None,
+                            baseline_memories=None):
+    """Stock POCA uses the same network body and heads for both empty-group passes."""
+    from mlagents.trainers.poca.optimizer_torch import TorchPOCAOptimizer
+
+    return (
+        type(critic) is TorchPOCAOptimizer.POCAValueNetwork
+        and not critic.memory_size
+        and not group_obs
+        and not group_actions
+        and (value_memories is None or isinstance(value_memories, list) and not value_memories)
+        and (baseline_memories is None or isinstance(baseline_memories, list) and not baseline_memories)
+    )
+
+
 def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers):
     """Finish a CPU-materialized trajectory batch once the learner model is available."""
 
@@ -3083,6 +3104,9 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers):
             parts if prepared_current_limits is not None else None,
         )
     normalization_inputs.clear()
+    for part in parts:
+        if part is not None:
+            part.pop("normalization_moments", None)
     evaluate_seconds = time.perf_counter() - evaluate_started
 
     complete_started = time.perf_counter()
@@ -7050,8 +7074,11 @@ def _poca_dual_device_forward(
                     [observations] + group, memories=[], sequence_length=1)
                 baselines = None
                 if group_actions is not None:
-                    baselines, _ = self.critic.baseline(
-                        observations, (group, group_actions), memories=[], sequence_length=1)
+                    if _poca_shared_duel_value(self.critic, group, group_actions):
+                        baselines = values
+                    else:
+                        baselines, _ = self.critic.baseline(
+                            observations, (group, group_actions), memories=[], sequence_length=1)
                 return (None if actor is None else actor["log_probs"],
                         None if actor is None else actor["entropy"], values, baselines)
             finally:
@@ -7859,12 +7886,15 @@ def _poca_parallel_forward(
                     )
                     try:
                         baseline_marker = _poca_cuda_timing_begin("baseline")
-                        baselines, _ = optimizer.critic.baseline(
-                            obs,
-                            (group_obs, shard_group_act),
-                            memories=[],
-                            sequence_length=optimizer.policy.sequence_length,
-                        )
+                        if _poca_shared_duel_value(optimizer.critic, group_obs, shard_group_act):
+                            baselines = values
+                        else:
+                            baselines, _ = optimizer.critic.baseline(
+                                obs,
+                                (group_obs, shard_group_act),
+                                memories=[],
+                                sequence_length=optimizer.policy.sequence_length,
+                            )
                         _poca_cuda_timing_end(baseline_marker)
                     finally:
                         reset_training_faction_rows(faction_token)
@@ -7903,12 +7933,15 @@ def _poca_parallel_forward(
                         _poca_cuda_timing_end(critic_marker)
 
                         baseline_marker = _poca_cuda_timing_begin("baseline")
-                        baselines, _ = optimizer.critic.baseline(
-                            obs,
-                            (group_obs, shard_group_act),
-                            memories=[],
-                            sequence_length=optimizer.policy.sequence_length,
-                        )
+                        if _poca_shared_duel_value(optimizer.critic, group_obs, shard_group_act):
+                            baselines = values
+                        else:
+                            baselines, _ = optimizer.critic.baseline(
+                                obs,
+                                (group_obs, shard_group_act),
+                                memories=[],
+                                sequence_length=optimizer.policy.sequence_length,
+                            )
                         _poca_cuda_timing_end(baseline_marker)
                     finally:
                         reset_training_faction_rows(faction_token)
@@ -9046,15 +9079,18 @@ def _poca_full_cuda_graph_update(
             memories=[],
             sequence_length=poca_optimizer.policy.sequence_length,
         )
-        baselines, _ = poca_optimizer.critic.baseline(
-            static["current_obs"],
-            (
-                static["groupmate_obs"],
-                static["groupmate_actions"],
-            ),
-            memories=[],
-            sequence_length=poca_optimizer.policy.sequence_length,
-        )
+        if _poca_shared_duel_value(poca_optimizer.critic, static["groupmate_obs"], static["groupmate_actions"]):
+            baselines = values
+        else:
+            baselines, _ = poca_optimizer.critic.baseline(
+                static["current_obs"],
+                (
+                    static["groupmate_obs"],
+                    static["groupmate_actions"],
+                ),
+                memories=[],
+                sequence_length=poca_optimizer.policy.sequence_length,
+            )
         value_loss, baseline_loss = _poca_value_losses(
             values, baselines, static["old_values"], static["old_baselines"],
             static["returns"], static["coefficients"], static["loss_masks"],
@@ -12250,15 +12286,18 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                         memories=None,
                         sequence_length=batch.num_experiences,
                     )
-                    baseline_estimates, _ = self.critic.baseline(
-                        current_obs,
-                        (
-                            groupmate_obs,
-                            groupmate_actions,
-                        ),
-                        memories=None,
-                        sequence_length=batch.num_experiences,
-                    )
+                    if _poca_shared_duel_value(self.critic, groupmate_obs, groupmate_actions):
+                        baseline_estimates = value_estimates
+                    else:
+                        baseline_estimates, _ = self.critic.baseline(
+                            current_obs,
+                            (
+                                groupmate_obs,
+                                groupmate_actions,
+                            ),
+                            memories=None,
+                            sequence_length=batch.num_experiences,
+                        )
             finally:
                 reset_factorized_group_valid_rows(
                     current_group_token
@@ -12726,12 +12765,15 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             cuda_timing = _poca_cuda_timing_begin("baseline")
             nvtx = _poca_nsight_begin("Bees:critic_baseline")
             try:
-                baselines, _ = self.critic.baseline(
-                    current_obs,
-                    (groupmate_obs, groupmate_actions),
-                    memories=baseline_memories,
-                    sequence_length=self.policy.sequence_length,
-                )
+                if _poca_shared_duel_value(self.critic, groupmate_obs, groupmate_actions, value_memories, baseline_memories):
+                    baselines = values
+                else:
+                    baselines, _ = self.critic.baseline(
+                        current_obs,
+                        (groupmate_obs, groupmate_actions),
+                        memories=baseline_memories,
+                        sequence_length=self.policy.sequence_length,
+                    )
             finally:
                 _poca_nsight_end(nvtx)
             _poca_cuda_timing_end(cuda_timing)
