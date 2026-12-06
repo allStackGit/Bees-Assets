@@ -427,6 +427,13 @@ pub struct RemotePlayMeasurements {
     pub idle_authenticated_peers_reaped: u64,
     pub orders_processed: u64,
     pub orders_rejected: u64,
+    /// Remote direct-fire requests for MapObjects, including attempts that
+    /// fail liveness, attacker-side, or authoritative fog visibility checks.
+    #[serde(default)]
+    pub map_object_fire_visibility_checks: u64,
+    /// MapObject fire requests refused by the authoritative visibility gate.
+    #[serde(default)]
+    pub map_object_fire_visibility_denied: u64,
     /// Poll intervals that deferred at least one complete authenticated
     /// request to preserve throughput fairness instead of dropping its TCP seat.
     #[serde(default)]
@@ -2289,16 +2296,24 @@ impl NativeRemotePlay {
                 (Some(&input.action), None)
             }
             NativePlayerInput::Fire(input) if input.target_map_object_id.is_some() => {
+                self.measurements.map_object_fire_visibility_checks += 1;
                 let Some(target) = input.target_map_object_id.filter(|_| input.target.is_none())
-                    else { return false };
+                    else {
+                        self.measurements.map_object_fire_visibility_denied += 1;
+                        return false;
+                    };
                 if view.demolition.is_some_and(|objective|
                     target == objective.target_map_object_id && side != objective.attacking_side) {
+                    self.measurements.map_object_fire_visibility_denied += 1;
                     return false;
                 }
                 let Some(body) = view.combat.obstacle_body(target)
                     .filter(|body| body.active &&
                         view.combat.map_object(target).is_some_and(|object| object.health > 0))
-                    else { return false };
+                    else {
+                        self.measurements.map_object_fire_visibility_denied += 1;
+                        return false;
+                    };
                 (None, Some(body.pose.position))
             }
             _ => return true,
@@ -2306,6 +2321,9 @@ impl NativeRemotePlay {
         let fog = view.player_authority.player_fog_of_war_enabled();
         // Do not use fading sources from another World/episode.
         if fog && self.last_state != Some((view.world_id.0, view.episode_revision)) {
+            if demolition_center.is_some() {
+                self.measurements.map_object_fire_visibility_denied += 1;
+            }
             return false;
         }
         let sources = if fog {
@@ -2317,8 +2335,12 @@ impl NativeRemotePlay {
             Some(sight.sources(view, &mut self.measurements))
         } else { None };
         if let Some(center) = demolition_center {
-            return sources.as_ref().is_none_or(|sight|
+            let visible = sources.as_ref().is_none_or(|sight|
                 sight.covers(center, &mut self.measurements));
+            if !visible {
+                self.measurements.map_object_fire_visibility_denied += 1;
+            }
+            return visible;
         }
         let mut ship_visible = |id: i64, friendly: bool, ship_type: Option<u8>| {
             let Some(ship) = view.combat.ship(id) else { return false };
