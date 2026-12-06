@@ -6702,13 +6702,28 @@ def _poca_build_observation_dedup_plan(cached):
     }
 
 
+class _PocaGraphPaddedInput:
+    """Immutable prefix and final graph shape, without a temporary padded tensor."""
+    def __init__(self, source, rows):
+        self.source = source
+        self.shape = (rows,*source.shape[1:])
+        self.device = source.device
+        self.dtype = source.dtype
+
+    def numel(self):
+        return math.prod(self.shape)
+
+    def element_size(self):
+        return self.source.element_size()
+
+
 def _poca_transform_selected_minibatch(value, tensor_transform):
     """Apply one tensor transform while preserving AgentAction/container shape."""
 
     from mlagents.torch_utils import torch
     from mlagents.trainers.torch_entities.agent_action import AgentAction
 
-    if isinstance(value, torch.Tensor):
+    if isinstance(value, (torch.Tensor,_PocaGraphPaddedInput)):
         return tensor_transform(value)
     if isinstance(value, _PocaPreparedGroupObs):
         fields = []
@@ -7014,7 +7029,7 @@ def _poca_device_shard_graph(optimizer, device, live, tensors, modules, counts, 
     if _POCA_OPTIMIZATIONS.graph_eager_diagnostic:
         from bees_hub_live_metrics import record_kernel_dispatch
         record_kernel_dispatch("graph_shaped_eager", device)
-        return execute(live)
+        return execute(_poca_materialize_graph_inputs(live))
     states = getattr(optimizer, "_bees_dual_graphs", None)
     if states is None:
         states = optimizer._bees_dual_graphs = {}
@@ -7078,6 +7093,7 @@ def _poca_device_shard_graph(optimizer, device, live, tensors, modules, counts, 
 
     if "warm_active" not in state:
         state["signature"] = signature
+        live = _poca_materialize_graph_inputs(live)
         stream = torch.cuda.Stream(device=device)
         stream.wait_stream(torch.cuda.current_stream(device))
         with torch.cuda.stream(stream):
@@ -7138,7 +7154,7 @@ def _poca_device_shard_graph(optimizer, device, live, tensors, modules, counts, 
     # independent graphs replay asynchronously on their respective streams.
     torch.cuda.synchronize(0)
     torch.cuda.synchronize(1)
-    static = _poca_transform_selected_minibatch(live, lambda tensor: tensor.detach().clone())
+    static = _poca_materialize_graph_inputs(live,own=True)
     for parameter in parameters:
         parameter.grad = None
     graph = torch.cuda.CUDAGraph()
@@ -7448,8 +7464,8 @@ def _poca_dual_device_forward(
                         quantum = _poca_graph_entity_quantum(focal[0].shape[0])
                         if focal[0].shape[0]>=2048:
                             quantum *= 2
-                        graph_dedup = _poca_graph_bucket_dedup(dedup, quantum)
-                        graph_args = (*args[:5], _poca_graph_bucket_packed_plan(args[5], quantum))
+                        graph_dedup = _poca_graph_bucket_dedup(dedup, quantum,defer_device=device)
+                        graph_args = (*args[:5], _poca_graph_bucket_packed_plan(args[5], quantum,defer_device=device))
                         live = _poca_place_graph_inputs({
                             "args": graph_args, "targets": targets,
                             "dimension_mask": _POLICY_DIMENSION_MASK_STATE.mask,
@@ -8564,7 +8580,7 @@ def _poca_graph_entity_quantum(batch_size):
     return max(8, min(128, 1 << max(0, (max(1, int(batch_size) // 32)).bit_length() - 1)))
 
 
-def _poca_graph_bucket_packed_plan(plan, quantum, *, batch_size=None):
+def _poca_graph_bucket_packed_plan(plan, quantum, *, batch_size=None, defer_device=None):
     """Capture-stable occupied-slot buffers with inert finite sentinels.
 
     A wholly absent family stays absent, preserving the optimizer's
@@ -8639,6 +8655,8 @@ def _poca_graph_bucket_packed_plan(plan, quantum, *, batch_size=None):
             value = features[name]
             if size == len(value):
                 packed[name] = value
+            elif not value.requires_grad and value.device == defer_device:
+                packed[name] = _PocaGraphPaddedInput(value,size)
             elif value.requires_grad or value.device.type != "cuda":
                 packed[name] = torch.cat((value,value.new_zeros(
                     (size-len(value),*value.shape[1:]))),dim=0)
@@ -8717,7 +8735,7 @@ def _poca_graph_bucket_packed_plan(plan, quantum, *, batch_size=None):
     return {"full": scope}
 
 
-def _poca_graph_bucket_dedup(dedup, quantum):
+def _poca_graph_bucket_dedup(dedup, quantum, *, defer_device=None):
     """Pad unique critic observations without adding any logical PPO rows."""
     from mlagents.torch_utils import torch
     if dedup is None:
@@ -8726,12 +8744,14 @@ def _poca_graph_bucket_dedup(dedup, quantum):
     count = int(unique.shape[0])
     size = ((count + quantum - 1) // quantum) * quantum
     if size > count:
-        unique = torch.cat((unique, unique.new_zeros((size - count, *unique.shape[1:]))), dim=0)
+        unique = (_PocaGraphPaddedInput(unique,size)
+                  if not unique.requires_grad and unique.device == defer_device else
+                  torch.cat((unique,unique.new_zeros((size-count,*unique.shape[1:]))),dim=0))
     return {
         "unique_obs": [unique],
         "current_inverse": dedup["current_inverse"],
         "packed_entity_plan": _poca_graph_bucket_packed_plan(
-            dedup.get("packed_entity_plan"), quantum, batch_size=size
+            dedup.get("packed_entity_plan"), quantum, batch_size=size, defer_device=defer_device
         ),
     }
 
@@ -8803,7 +8823,7 @@ def _poca_graph_inputs_layout(value, tensors):
     from mlagents.torch_utils import torch
     from mlagents.trainers.torch_entities.agent_action import AgentAction
 
-    if isinstance(value, torch.Tensor):
+    if isinstance(value, (torch.Tensor,_PocaGraphPaddedInput)):
         tensors.append(value)
         return ("tensor", tuple(value.shape), value.dtype, value.device)
     if isinstance(value, AgentAction):
@@ -8824,13 +8844,41 @@ def _poca_copy_full_cuda_graph_inputs(static_tensors, live_tensors) -> None:
     # The complete structural signature was matched before this call.
     # Coalesce small index/action/target copies by dtype and device.
     buckets = defaultdict(lambda: ([], []))
+    zeros = defaultdict(list)
     with torch.no_grad():
         for target, source in zip(static_tensors, live_tensors):
-            destinations, sources = buckets[(target.device, target.dtype)]
-            destinations.append(target)
-            sources.append(source)
+            key = (target.device,target.dtype)
+            if isinstance(source,_PocaGraphPaddedInput):
+                prefix = source.source
+                zeros[key].append(target[len(prefix):])
+                target,source = target[:len(prefix)],prefix
+            if source.numel():
+                destinations, sources = buckets[key]
+                destinations.append(target)
+                sources.append(source)
         for destinations, sources in buckets.values():
             torch._foreach_copy_(destinations, sources)
+        for tails in zeros.values():
+            torch._foreach_zero_(tails)
+
+
+def _poca_materialize_graph_inputs(live, *, own=False):
+    """Only admitted captures/warmups allocate padded tensors; replay writes in place."""
+    destinations,sources = [],[]
+    def allocate(value):
+        if isinstance(value,_PocaGraphPaddedInput):
+            result = value.source.new_empty(value.shape)
+        elif own:
+            from mlagents.torch_utils import torch
+            result = torch.empty_like(value,memory_format=torch.preserve_format)
+        else:
+            return value
+        destinations.append(result)
+        sources.append(value)
+        return result
+    result = _poca_transform_selected_minibatch(live,allocate)
+    _poca_copy_full_cuda_graph_inputs(destinations,sources)
+    return result
 
 
 def _poca_release_full_cuda_graph(optimizer, *, synchronized=False) -> None:
@@ -9029,7 +9077,7 @@ def _poca_full_cuda_graph_update(
     device = current_obs[0].device
     quantum = _poca_graph_entity_quantum(current_obs[0].shape[0])
     packed,dedup = _poca_place_graph_inputs(
-        (_poca_graph_bucket_packed_plan(packed, quantum),dedup),device)
+        (_poca_graph_bucket_packed_plan(packed, quantum,defer_device=device),dedup),device)
     if dedup is not None:
         if (len(dedup.get("unique_obs", ())) != 1
                 or dedup["current_inverse"].numel() != current_obs[0].shape[0]):
@@ -9069,7 +9117,7 @@ def _poca_full_cuda_graph_update(
         "coefficients": _poca_graph_coefficients(current_obs[0], decay_eps, decay_bet),
         "group_plan": group_plan,
         "packed_plan": packed,
-        "dedup_plan": _poca_graph_bucket_dedup(dedup, quantum),
+        "dedup_plan": _poca_graph_bucket_dedup(dedup, quantum,defer_device=device),
     }
     live_tensors = []
     signature = (
@@ -9218,9 +9266,8 @@ def _poca_full_cuda_graph_update(
 
     # Own the capture's buffers rather than overwriting a minibatch view
     # that might alias the frozen update cache. Warmup needs no private copy.
-    static = live if graph_eager or not state["capture_warmed"] else _poca_transform_selected_minibatch(
-        live, lambda tensor: tensor.detach().clone()
-    )
+    static = _poca_materialize_graph_inputs(
+        live,own=not (graph_eager or not state["capture_warmed"]))
     previous_group_plan = getattr(
         _POCA_GROUP_BATCH_STATE,
         "graph_plan",
