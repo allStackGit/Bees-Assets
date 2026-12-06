@@ -187,6 +187,96 @@ if _PACKED_ATTENTION_TRITON:
     import triton.language as tl
     from triton.language.extra import libdevice
 
+    @triton.jit
+    def _inference_action_output(MM,MS,LOC,RHO,CM,CS,Fire,Special,Masks,
+                                 Normal,Uniform,Out,
+                                 MM0:tl.constexpr,MS0:tl.constexpr,
+                                 L0:tl.constexpr,R0:tl.constexpr,
+                                 CM0:tl.constexpr,CS0:tl.constexpr,
+                                 M0:tl.constexpr,DETERMINISTIC:tl.constexpr,
+                                 PI:tl.constexpr,EPS:tl.constexpr,
+                                 LOG_GAUSS:tl.constexpr,ENT_GAUSS:tl.constexpr,
+                                 LOG_TWO:tl.constexpr):
+        # One independent action row per workgroup. Preserve the original
+        # v28 raw/scaled action, chosen log probability and joint entropy
+        # ordering, including sampled vs expected retain/change activity.
+        row = tl.program_id(0)
+        d = tl.arange(0,16)
+        move = d<2
+        aim = (d>=2)&(d<7)
+        comm = (d>=7)&(d<11)
+        slot = d-2
+        mean = (tl.load(MM+row*MM0+d,move,0.0)
+                +tl.load(CM+row*CM0+d-7,comm,0.0))
+        std = (tl.load(MS+row*MS0+d,move,0.0)
+               +tl.load(CS+row*CS0+d-7,comm,0.0))
+        std = tl.where(move|comm,std,1.0)
+        location = tl.load(LOC+row*L0+slot,aim,0.0)
+        rho = tl.load(RHO+row*R0+slot,aim,0.0)
+        if DETERMINISTIC:
+            gaussian = mean
+            angle = location*3.0
+        else:
+            noise = tl.load(Normal+row*6+tl.where(move,d,d-5),move|comm,0.0)
+            gaussian = mean+std*noise
+            half = (tl.load(Uniform+row*16+slot,aim,0.5)-0.5)*PI
+            scale = (1.0-rho)/(1.0+rho)
+            offset = (2.0/PI)*libdevice.atan(scale*tl.sin(half)/tl.maximum(tl.cos(half),1.0e-8))
+            unwrapped = location+offset
+            angle = 3.0*(unwrapped-2.0*tl.floor((unwrapped+1.0)*0.5))
+        action = tl.where(aim,angle,gaussian)
+        # Ten equal-width categorical branches and one five-way branch.
+        p0 = tl.load(Fire+row*20+2*d,d<10,0.0)
+        p1 = tl.load(Fire+row*20+2*d+1,d<10,0.0)
+        sp_index = tl.arange(0,8)
+        sp = tl.load(Special+row*5+sp_index,sp_index<5,0.0)
+        if DETERMINISTIC:
+            binary = (p1>p0).to(tl.int32)
+            special = tl.argmax(tl.where(sp_index<5,sp,-1.0),0)
+        else:
+            binary = (tl.load(Uniform+row*16+5+d,d<10,0.0)>=p0).to(tl.int32)
+            cumulative = tl.cumsum(sp,0)
+            u = tl.load(Uniform+row*16+15)*tl.sum(sp,0)
+            special = tl.minimum(tl.sum(((u>=cumulative)&(sp_index<5)).to(tl.int32),0),4)
+            chosen = tl.load(Special+row*5+special)
+            special = tl.where(chosen>0.0,special,
+                               tl.argmax(tl.where(sp_index<5,sp,-1.0),0))
+        gate0 = tl.load(Fire+row*20+2*(5+slot),aim,0.0)
+        gate1 = tl.load(Fire+row*20+2*(5+slot)+1,aim,0.0)
+        if DETERMINISTIC:
+            changed = gate1>gate0
+        else:
+            changed = tl.load(Uniform+row*16+10+slot,aim,0.0)>=gate0
+        exists = tl.load(Masks+row*M0+11+2*slot,aim,0.0)>0.5
+        delta = gaussian-mean
+        variance = std*std
+        glog = -(delta*delta)/(2.0*variance+EPS)-tl.log(std+EPS)-LOG_GAUSS
+        gent = 0.5*tl.log(ENT_GAUSS*variance+EPS)
+        # Recompute from the actual scaled sample, exactly as the learner
+        # does when it evaluates a stored rollout action.
+        sine = tl.sin((angle/3.0-location)*(PI*0.5))
+        diff = 1.0-rho
+        normalizer = tl.log(diff)+tl.log(1.0+rho)
+        alog = normalizer-LOG_TWO-tl.log(diff*diff+4.0*rho*sine*sine)
+        aent = LOG_TWO+normalizer
+        logp = tl.where(aim,alog*(exists&changed).to(tl.float32),glog)
+        continuous_entropy = tl.where(aim,aent*exists.to(tl.float32)*gate1,gent)
+        lp0,lp1 = tl.log(p0+EPS),tl.log(p1+EPS)
+        splog = tl.log(sp+EPS)
+        discrete_entropy = tl.sum(tl.where(d<10,-p0*lp0-p1*lp1,0.0),0)
+        special_entropy = tl.sum(tl.where(sp_index<5,-sp*splog,0.0),0)
+        entropy = (tl.sum(tl.where(d<11,continuous_entropy,0.0),0)
+                   +discrete_entropy+special_entropy)
+        out = Out+row*56
+        tl.store(out+d,action,d<11)
+        tl.store(out+11+d,tl.minimum(tl.maximum(action,-3.0),3.0)/3.0,d<11)
+        tl.store(out+22+d,binary.to(tl.float32),d<10)
+        tl.store(out+32,special.to(tl.float32))
+        tl.store(out+33+d,logp,d<11)
+        tl.store(out+44+d,tl.where(binary==0,lp0,lp1),d<10)
+        tl.store(out+54,tl.log(tl.load(Special+row*5+special)+EPS))
+        tl.store(out+55,entropy)
+
     @triton.jit(do_not_specialize=["ROWS"])
     def _circular_parameters(Direction, Concentration, Location, Rho,
                              DLocation, DRho, DDirection, DConcentration, ROWS,
@@ -3886,6 +3976,60 @@ class BeesStructuredActionModel(_OriginalActionModel):
             kernel_gain=0.1,
             bias_init=Initialization.Zero,
         )
+
+    def inference_packed_output(self, inputs, masks):
+        # Rollout-only fast path. PPO, ONNX, CPU and unsupported vendor
+        # distributions retain their existing ActionModel implementation.
+        if (not _PACKED_ATTENTION_TRITON or not self._bees
+                or not self.clip_action or not torch.is_inference_mode_enabled()
+                or not _gpu_inference_plan_active() or inputs.device.type!="cuda"
+                or inputs.dtype!=torch.float32 or masks is None
+                or masks.shape!=(inputs.shape[0],25) or masks.stride(1)!=1
+                or masks.dtype!=torch.float32 or not inputs.shape[0]
+                or torch.onnx.is_in_onnx_export()):
+            return None
+        from bees_mlagents_ppo_compat import (
+            ACTION_ENTROPY_EPSILON, _POLICY_DIMENSION_MASK_STATE,
+        )
+        from mlagents.trainers.torch_entities.distributions import EPSILON
+        from bees_circular_aim import MixedAimContinuousDistribution
+        if (EPSILON!=ACTION_ENTROPY_EPSILON or
+                getattr(_POLICY_DIMENSION_MASK_STATE,"mask",None) is not None):
+            return None
+        dists = self._get_dists(inputs,masks)
+        mixed = dists.continuous
+        if (type(mixed) is not MixedAimContinuousDistribution
+                or type(mixed.movement) is not GaussianDistInstance
+                or type(mixed.communication) is not GaussianDistInstance
+                or mixed.angle_scale!=3.0 or len(dists.discrete)!=11):
+            return None
+        params = (mixed.movement.mean,mixed.movement.std,mixed.aim.location,
+                  mixed.aim.concentration,mixed.communication.mean,mixed.communication.std)
+        rows = int(inputs.shape[0])
+        if any(t.shape!=(rows,w) or t.dtype!=torch.float32 or t.device!=inputs.device
+               or t.stride(1)!=1 for t,w in zip(params,(2,2,5,5,4,4))):
+            return None
+        fire = getattr(dists.discrete[0],"batched_probs",None)
+        special = dists.discrete[-1].probs
+        if (fire is None or fire.shape!=(rows,10,2) or not fire.is_contiguous()
+                or special.shape!=(rows,5) or not special.is_contiguous()
+                or fire.dtype!=torch.float32 or special.dtype!=torch.float32
+                or not all(getattr(d,"batched_probs",None) is fire and
+                           getattr(d,"slot",None)==i for i,d in enumerate(dists.discrete[:-1]))):
+            return None
+        # Let PyTorch allocate fresh Philox counter ranges on every graph
+        # replay. No host seed, repeated random numbers or device-wide sync.
+        normal = inputs if self._deterministic else torch.randn(
+            (rows,6),dtype=torch.float32,device=inputs.device)
+        uniform = inputs if self._deterministic else torch.rand(
+            (rows,16),dtype=torch.float32,device=inputs.device)
+        output = inputs.new_empty((rows,56))
+        _inference_action_output[(rows,)](
+            *params,fire,special,masks,normal,uniform,output,
+            *(t.stride(0) for t in params),masks.stride(0),self._deterministic,
+            math.pi,EPSILON,math.log(math.sqrt(2.0*math.pi)),
+            2.0*math.pi*math.e,math.log(2.0),num_warps=1,enable_fp_fusion=False)
+        return output
 
     def _sample_action(self, dists):
         # One independent categorical draw per branch with batched tensor
