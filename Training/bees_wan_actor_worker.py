@@ -1225,6 +1225,7 @@ def run_local_inference_owner(directory: Path) -> int:
     total_model_reuses = 0
     total_snapshot_fetch_seconds = 0.0
     total_inference_seconds = 0.0
+    last_service_end = 0.0
     # IPC threads and the GPU execution thread have different ownership.
     # Thread CPU clocks exclude socket blocking and GPU synchronization.
     stage_lock=threading.Lock()
@@ -1579,11 +1580,12 @@ def run_local_inference_owner(directory: Path) -> int:
         # the inference-priority device. Idle owners still publish a heartbeat.
         if not memory_changed and now-last_metric_at<5:
             return
-        record = statistics(now)
-        signature = (record["gpu_allocator_peak_bytes"],record["gpu_allocator_reserved_bytes"],
-                     record["active_policy_versions"],record["unmanaged_gpu_provider"])
+        signature = (int(torch.cuda.max_memory_allocated(0)),
+                     int(torch.cuda.memory_reserved(0)), len(policies),
+                     any(row["kind"]=="frozen_onnx" for row in metadata.values()))
         if now-last_metric_at<5 and signature==last_memory_signature:
             return
+        record = statistics(now)
         try:
             atomic_write_text(Path(metrics_path), json.dumps(record,sort_keys=True)+"\n",encoding="utf-8")
         except OSError:
@@ -1607,14 +1609,14 @@ def run_local_inference_owner(directory: Path) -> int:
         with torch.cuda.device(execution_device):
             primary_lease.close()
 
-    def execute_wave(prepared, assembly_seconds):
+    def execute_wave(prepared, assembly_started):
         # torch.set_default_device owns a DeviceContext on older supported
         # PyTorch builds. Enter a local context instead of replacing the
         # dispatcher thread's default-device mode from this worker.
         with torch.cuda.device(execution_device), torch.device("cuda", execution_device):
-            return launch_wave(prepared, assembly_seconds)
+            return launch_wave(prepared, assembly_started)
 
-    def launch_wave(prepared, assembly_seconds):
+    def launch_wave(prepared, assembly_started):
         refusals = 0
         with primary_lease.slot() as admitted:
             if not admitted:
@@ -1622,9 +1624,8 @@ def run_local_inference_owner(directory: Path) -> int:
                     refusals += len(group)
                     for _,_,result in group:
                         respond(result,None)
-                return None, (0, 0, 0, refusals, 0.0)
+                return None, (0, 0, 0, refusals, 0.0, 0.0)
             pending_outputs = []
-            wave_started = time.perf_counter()
             failed_launch = False
             for key,group,combined,ids,host_plan in prepared:
                 try:
@@ -1665,11 +1666,10 @@ def run_local_inference_owner(directory: Path) -> int:
         # the same stream without a device-wide synchronization. Actual
         # ownership handoffs still fence all outstanding GPU work.
         graph_cache.finish_timings()
-        elapsed = assembly_seconds+time.perf_counter()-wave_started
         return completion_lane.submit(
-            complete_wave, pending_outputs, refusals, elapsed), None
+            complete_wave, pending_outputs, refusals, assembly_started), None
 
-    def complete_wave(pending_outputs, refusals, elapsed):
+    def complete_wave(pending_outputs, refusals, assembly_started):
         completed_batches = request_count = agent_count = 0
         for group,count,output in pending_outputs:
             try:
@@ -1695,12 +1695,12 @@ def run_local_inference_owner(directory: Path) -> int:
                 for _,_,result in group:
                     respond(result,error=exc)
         return (completed_batches, request_count, agent_count, refusals,
-                elapsed if completed_batches else 0.0)
+                assembly_started, time.perf_counter())
 
     def retire_wave(*, wait=False):
         nonlocal batches, requests, agents, inference_seconds
         nonlocal total_batches, total_requests, total_agents, total_refusals
-        nonlocal total_inference_seconds, recent_forward_seconds
+        nonlocal total_inference_seconds, recent_forward_seconds, last_service_end
         if not wave_futures or (not wait and not wave_futures[0].done()):
             return False
         launch = wave_futures[0]
@@ -1708,7 +1708,7 @@ def run_local_inference_owner(directory: Path) -> int:
         if completion is not None and not wait and not completion.done():
             return False
         wave_futures.popleft()
-        completed, count, rows, refused, elapsed = (
+        completed, count, rows, refused, started, finished = (
             immediate if completion is None else completion.result())
         batches += completed
         requests += count
@@ -1718,9 +1718,17 @@ def run_local_inference_owner(directory: Path) -> int:
         total_agents += rows
         total_refusals += refused
         if completed:
+            # Measure through completed D2H and reply preparation. The
+            # execution lane can return before the GPU finishes; counting
+            # only submissions would overstate owner throughput. Successive
+            # waves overlap, so accumulate the union of their service
+            # intervals rather than double-counting concurrent work.
+            elapsed = max(0., finished-max(started,last_service_end))
+            last_service_end = max(last_service_end,finished)
             inference_seconds += elapsed
             total_inference_seconds += elapsed
-            recent_forward_seconds = 0.9*recent_forward_seconds+0.1*elapsed/completed
+            recent_forward_seconds = (0.9*recent_forward_seconds
+                +0.1*max(0.,finished-started)/completed)
         return True
 
     for index in range(2):
@@ -2117,13 +2125,12 @@ def run_local_inference_owner(directory: Path) -> int:
                     except Exception as exc:
                         for _,_,result in group:
                             respond(result,error=exc)
-                assembly_seconds = time.perf_counter()-assembly_started
                 if not prepared:
                     continue
                 while len(wave_futures) >= 2:
                     retire_wave(wait=True)
                 wave_futures.append(execution_lane.submit(
-                    execute_wave, prepared, assembly_seconds))
+                    execute_wave, prepared, assembly_started))
 
             if grouped_keys:
                 used = {key for mapping in references.values() for key in mapping.values()}
