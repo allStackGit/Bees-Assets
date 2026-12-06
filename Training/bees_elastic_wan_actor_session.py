@@ -663,14 +663,13 @@ class ElasticActorSession(worker.ActorSession):
                     if not isinstance(specs,Mapping) or not self._behavior_specs_match(specs):
                         raise RuntimeError(f"new Unity worker {identifier} behavior specifications differ after reset")
                     candidate["phase"] = None
-            if any(c["phase"] is not None for c in pending["candidates"]):
+            if pending["candidates"][0]["phase"] is not None:
                 return False
 
-            # Publish one contiguous worker range, never a hole or a
-            # partially verified cohort. Existing inference waves keep
-            # their worker IDs and immutable policy versions.
+            # Publish the verified contiguous prefix immediately. A slow
+            # later candidate must not hold back already productive players.
             initial_steps = []
-            while pending["candidates"]:
+            while pending["candidates"] and pending["candidates"][0]["phase"] is None:
                 candidate = pending["candidates"][0]
                 process = candidate["worker"]
                 identifier = candidate["id"]
@@ -686,11 +685,13 @@ class ElasticActorSession(worker.ActorSession):
                 pending["candidates"].pop(0)
                 manager._bees_resize_candidate_ids.discard(identifier)
                 initial_steps.append(mapped)
-            self._pending_scale_up = None
-            manager._bees_resize_candidate_ids = set()
+            if not pending["candidates"]:
+                self._pending_scale_up = None
+                manager._bees_resize_candidate_ids = set()
             manager.process_steps(initial_steps)
             self.env_count = len(manager.env_workers)
             if not self._register_current_capacity():
+                self._cancel_pending_scale_up()
                 while len(manager.env_workers)>previous_count:
                     self._cleanup_worker_agent_state(self.worker_offset+len(manager.env_workers)-1)
                     self._close_tail_worker()
@@ -1304,9 +1305,12 @@ class ElasticActorSession(worker.ActorSession):
                 axes.append("cpu_profile")
             axes.append("inference_threads")
         axes.append("environments")
-        if self._allocation_upload_limit>1:
-            axes.append("upload_lanes")
-        axes.append("gather_window")
+        # Revisit the coupled compute allocation, not unrelated transport
+        # knobs, after the first pass.
+        if capacity["local_pass"]==0:
+            if self._allocation_upload_limit>1:
+                axes.append("upload_lanes")
+            axes.append("gather_window")
         if capacity["local_axis"] is None:
             capacity["local_axis"]=axes[0]
         axis=capacity["local_axis"]
@@ -1321,7 +1325,7 @@ class ElasticActorSession(worker.ActorSession):
             room=int(max(0,min(0.75*limit-used,available-512*1048576))/
                      max(1,capacity.get("actor_memory_bytes",used)/max(1,desired)))
             upper=min(self._allocation_env_limit,desired+room)
-            populations={desired,max(1,upper//2),max(1,3*upper//4),upper}
+            populations={desired,(desired+upper)//2,upper}
             cpus=self._effective_actor_cpus
             thread_seeds={max(1,cpus//8),max(1,cpus//4)}
             baseline=(desired,self._actual_inference_threads)
@@ -1489,7 +1493,7 @@ class ElasticActorSession(worker.ActorSession):
             safe_envs=min(self._allocation_env_limit,desired+room)
             candidate=next((index for index,(envs,_) in enumerate(capacity["cpu_profiles"])
                             if index not in rates and envs<=safe_envs),None)
-        elif capacity["local_pass"]==0:
+        elif capacity["local_pass"]==0 and axis!="environments":
             candidate=next_supply_probe(rates,current,minimum,upper)
         else:
             candidate,direction=next_population_probe(
