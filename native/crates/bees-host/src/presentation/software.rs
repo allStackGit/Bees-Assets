@@ -2225,7 +2225,7 @@ impl NativeSoftwareRenderer {
                 continue;
             }
             self.shape(&ShipShape::Circle { offset: Vec2::ZERO, radius },
-                Pose { position: fx.position, rotation_degrees: 0.0 },
+                Pose { position, rotation_degrees: 0.0 },
                 if fx.fatal { 0xff8e77 } else { 0xffe19c });
             drawn += 1;
         }
