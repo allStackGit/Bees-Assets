@@ -2207,7 +2207,7 @@ impl CombatWorld {
             recovered_spawn.fragments != authored_spawn.fragments {
             return Err(CombatWorldError::InvalidRecoveryCheckpoint);
         }
-        let physics = self.physics.restored_for_same_geometry(snapshot.physics.take()
+        let mut physics = self.physics.restored_for_same_geometry(snapshot.physics.take()
             .ok_or(CombatWorldError::InvalidRecoveryCheckpoint)?)?;
         let authored_count = self.authored_ship_recovery.as_ref()
             .map_or(self.ships.len(), |source| source.count);
@@ -2825,6 +2825,20 @@ impl CombatWorld {
             },
         )?;
 
+        // Older checkpoints have no mining sprite identity. Reuse the
+        // source scene's identity only when the same entity and authored
+        // geometry are present; saved gameplay and collider state remain
+        // authoritative for runtime-created or recycled obstacles.
+        for (body, obstacle) in physics.obstacles_mut().iter_mut().zip(&snapshot.obstacles) {
+            if obstacle.kind != ObstacleKind::MiningAsteroid ||
+                body.source_mining_prefab_number.is_some() { continue; }
+            let Some(&source_index) = self.obstacle_by_id.get(&body.id) else { continue };
+            let source = &self.physics.obstacles()[source_index];
+            if self.obstacles[source_index].kind == ObstacleKind::MiningAsteroid &&
+                body.matches_recovery_geometry(&source.recovery_geometry()) {
+                body.source_mining_prefab_number = source.source_mining_prefab_number;
+            }
+        }
         Ok(CombatWorldRecoveryPrepared {
             snapshot, physics, discovery, navigation, reservations, outcomes,
             game_queens, live_ships_by_side, live_mobile_ships_by_side,
