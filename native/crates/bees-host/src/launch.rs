@@ -1891,6 +1891,15 @@ impl RunNetwork {
                         HiveMindSocketError::SetupRejected(401),
                     ), ..
                 }) if self.steam_ticket && !self.auth_retry_attempted => {
+                    if recorded_this_poll {
+                        if let Some((trace, _)) = recording.as_mut() {
+                            let started = Instant::now();
+                            trace.sync_data()?;
+                            self.recorded_network_sync_wall_seconds += started.elapsed().as_secs_f64();
+                            self.recorded_network_syncs += 1;
+                            recorded_this_poll = false;
+                        }
+                    }
                     // The server explicitly refused authentication, so the
                     // prior initial setup is known not to have created a
                     // Game. Retire that exact checkpointed attempt before
@@ -1933,77 +1942,90 @@ impl RunNetwork {
             // Snapshot the authenticated ingress after the canonical host
             // accepted it but before consuming this event's setup/command
             // continuation. No second response decoder or game ledger.
-            let record = if recording.is_some() {
-                Some(match &event {
-                    NativeHostSocketEvent::SetupAccepted {
-                        request_hash, server_game_id,
-                    } => json!({
-                        "kind": "hivemind_setup", "request_hash": request_hash,
-                        "server_game_id": server_game_id,
-                    }),
+            let record = (|| -> io::Result<Option<Value>> {
+                Ok(if recording.is_some() {
+                    Some(match &event {
+                        NativeHostSocketEvent::SetupAccepted {
+                            request_hash, server_game_id,
+                        } => json!({
+                            "kind": "hivemind_setup", "request_hash": request_hash,
+                            "server_game_id": server_game_id,
+                        }),
+                        NativeHostSocketEvent::ServerFrame {
+                            request_hash, raw_frame, ..
+                        } => json!({
+                            "kind": "hivemind_frame", "request_hash": request_hash,
+                            "frame": std::str::from_utf8(raw_frame)
+                                .map_err(|error| contextual("HiveMind frame UTF-8", error))?,
+                        }),
+                    })
+                } else { None })
+            })();
+            let record = match record {
+                Ok(record) => record,
+                Err(error) => { poll_error = Some(error); break; }
+            };
+            let processed = (|| -> io::Result<()> {
+                match event {
+                    NativeHostSocketEvent::SetupAccepted { request_hash, server_game_id } => {
+                        if self.server_game_id.is_some_and(|old| old != server_game_id) {
+                            return Err(invalid("HiveMind reconnect acknowledged a different server Game"));
+                        }
+                        // Commit the authenticated server Game ID through the
+                        // SAME durable request-hash allocator before sending
+                        // another Level setup or advancing any physical World.
+                        let setup_commit_start = Instant::now();
+                        host.connection_mut().accept_setup(
+                            &self.run_identity, request_hash, server_game_id,
+                        ).map_err(|error| contextual("durable HiveMind setup acceptance", error))?;
+                        let durable_ack_sync_wall_seconds =
+                            setup_commit_start.elapsed().as_secs_f64();
+                        self.server_game_id = Some(server_game_id);
+                        println!("{}", json!({"kind": "hivemind_setup", "request_hash": request_hash,
+                            "game_id": server_game_id, "level_id": self.levels[self.next_level],
+                            "durable_ack_sync_wall_seconds": durable_ack_sync_wall_seconds}));
+                        self.next_level += 1;
+                        if self.next_level < self.levels.len() {
+                            self.setup_next(host.connection_mut(), SetupKind::Initial, 0)?;
+                        }
+                    }
+                    NativeHostSocketEvent::ServerFrame { request_hash,
+                        delivery: Some(bees_gameplay::level_host::NativeHiveMindFrameDelivery::StoreCommands(ack)), .. } => {
+                        // 200 and 409 have already changed the durable retry
+                        // ledger. A transient rejection leaves its ORIGINAL
+                        // payload/hash owned by the connection. Give it one
+                        // bounded retry, not a new StoreCommands reservation or
+                        // an unbounded resend loop on each poll.
+                        let transient = matches!(
+                            &ack,
+                            bees_hivemind::outcomes::StoreAcknowledgement::Rejected { status, .. }
+                                if *status == 408 || *status == 429 || *status >= 500
+                        );
+                        let retry_scheduled = transient &&
+                            self.worker.retry_transient_store_once(request_hash);
+                        println!("{}", json!({"kind": "hivemind_store_ack", "request_hash": request_hash,
+                            "acknowledgement": format!("{ack:?}"),
+                            "retry_scheduled": retry_scheduled}));
+                    }
                     NativeHostSocketEvent::ServerFrame {
-                        request_hash, raw_frame, ..
-                    } => json!({
-                        "kind": "hivemind_frame", "request_hash": request_hash,
-                        "frame": std::str::from_utf8(raw_frame)
-                            .map_err(|error| contextual("HiveMind frame UTF-8", error))?,
-                    }),
-                })
-            } else { None };
-            match event {
-                NativeHostSocketEvent::SetupAccepted { request_hash, server_game_id } => {
-                    if self.server_game_id.is_some_and(|old| old != server_game_id) {
-                        return Err(invalid("HiveMind reconnect acknowledged a different server Game"));
+                        delivery: Some(
+                            bees_gameplay::level_host::NativeHiveMindFrameDelivery::Strategy(_) |
+                            bees_gameplay::level_host::NativeHiveMindFrameDelivery::Targeting(_)
+                        ), ..
+                    } if self.issue_source_commands => {
+                        // The SAME authoritative Level driver has already
+                        // installed the selection and retained learning credit.
                     }
-                    // Commit the authenticated server Game ID through the
-                    // SAME durable request-hash allocator before sending
-                    // another Level setup or advancing any physical World.
-                    let setup_commit_start = Instant::now();
-                    host.connection_mut().accept_setup(
-                        &self.run_identity, request_hash, server_game_id,
-                    ).map_err(|error| contextual("durable HiveMind setup acceptance", error))?;
-                    let durable_ack_sync_wall_seconds =
-                        setup_commit_start.elapsed().as_secs_f64();
-                    self.server_game_id = Some(server_game_id);
-                    println!("{}", json!({"kind": "hivemind_setup", "request_hash": request_hash,
-                        "game_id": server_game_id, "level_id": self.levels[self.next_level],
-                        "durable_ack_sync_wall_seconds": durable_ack_sync_wall_seconds}));
-                    self.next_level += 1;
-                    if self.next_level < self.levels.len() {
-                        self.setup_next(host.connection_mut(), SetupKind::Initial, 0)?;
-                    }
+                    // Reject every other message rather than losing a setting,
+                    // unowned response or unresolved server reservation.
+                    NativeHostSocketEvent::ServerFrame { request_hash, delivery, .. } =>
+                        return Err(invalid(format!("unowned HiveMind feature reply {request_hash}: {delivery:?}"))),
                 }
-                NativeHostSocketEvent::ServerFrame { request_hash,
-                    delivery: Some(bees_gameplay::level_host::NativeHiveMindFrameDelivery::StoreCommands(ack)), .. } => {
-                    // 200 and 409 have already changed the durable retry
-                    // ledger. A transient rejection leaves its ORIGINAL
-                    // payload/hash owned by the connection. Give it one
-                    // bounded retry, not a new StoreCommands reservation or
-                    // an unbounded resend loop on each poll.
-                    let transient = matches!(
-                        &ack,
-                        bees_hivemind::outcomes::StoreAcknowledgement::Rejected { status, .. }
-                            if *status == 408 || *status == 429 || *status >= 500
-                    );
-                    let retry_scheduled = transient &&
-                        self.worker.retry_transient_store_once(request_hash);
-                    println!("{}", json!({"kind": "hivemind_store_ack", "request_hash": request_hash,
-                        "acknowledgement": format!("{ack:?}"),
-                        "retry_scheduled": retry_scheduled}));
-                }
-                NativeHostSocketEvent::ServerFrame {
-                    delivery: Some(
-                        bees_gameplay::level_host::NativeHiveMindFrameDelivery::Strategy(_) |
-                        bees_gameplay::level_host::NativeHiveMindFrameDelivery::Targeting(_)
-                    ), ..
-                } if self.issue_source_commands => {
-                    // The SAME authoritative Level driver has already
-                    // installed the selection and retained learning credit.
-                }
-                // Reject every other message rather than losing a setting,
-                // unowned response or unresolved server reservation.
-                NativeHostSocketEvent::ServerFrame { request_hash, delivery, .. } =>
-                    return Err(invalid(format!("unowned HiveMind feature reply {request_hash}: {delivery:?}"))),
+                Ok(())
+            })();
+            if let Err(error) = processed {
+                poll_error = Some(error);
+                break;
             }
             if let (Some(record), Some((trace, round))) = (record, recording.as_mut()) {
                 let mut record = record;
