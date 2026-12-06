@@ -1876,6 +1876,7 @@ impl RunNetwork {
         mut recording: Option<(&mut fs::File, u64)>,
     ) -> io::Result<()> {
         let mut recorded_this_poll = false;
+        let mut poll_error = None;
         for _ in 0..16 {
             let result = if self.issue_source_commands {
                 host.poll_network_and_continue_source_commands(&mut self.worker)
@@ -1924,7 +1925,10 @@ impl RunNetwork {
                     #[cfg(not(feature = "client"))]
                     return Err(invalid("Steam ticket refresh is unavailable in this build"));
                 }
-                Err(error) => return Err(contextual("HiveMind network", error)),
+                Err(error) => {
+                    poll_error = Some(contextual("HiveMind network", error));
+                    break;
+                }
             };
             // Snapshot the authenticated ingress after the canonical host
             // accepted it but before consuming this event's setup/command
@@ -2009,19 +2013,6 @@ impl RunNetwork {
                 recorded_this_poll = true;
             }
         }
-        // The worker has no reconnect path after a terminal close. Do not
-        // advance an initialized Level with an absent command authority or
-        // spin at round zero waiting for setup that can never complete.
-        if self.worker.closed() {
-            return Err(invalid(if self.next_level < self.levels.len() {
-                "HiveMind socket closed before all native Levels finished setup"
-            } else {
-                "HiveMind socket closed during native Level play"
-            }));
-        }
-        if self.next_level == self.levels.len() && !self.worker.ready() {
-            return Err(invalid("HiveMind transport lost readiness during native Level play"));
-        }
         // A single sync amortizes disk barriers across up to sixteen
         // authenticated HiveMind ingress events at this fixed boundary.
         // The actual Level and durable request ledger already own their
@@ -2035,6 +2026,19 @@ impl RunNetwork {
                 self.recorded_network_syncs += 1;
                 synced?;
             }
+        }
+        if let Some(error) = poll_error { return Err(error); }
+        // Preserve every accepted ingress record before reporting a socket
+        // failure. The worker has no reconnect path after terminal close.
+        if self.worker.closed() {
+            return Err(invalid(if self.next_level < self.levels.len() {
+                "HiveMind socket closed before all native Levels finished setup"
+            } else {
+                "HiveMind socket closed during native Level play"
+            }));
+        }
+        if self.next_level == self.levels.len() && !self.worker.ready() {
+            return Err(invalid("HiveMind transport lost readiness during native Level play"));
         }
         Ok(())
     }
