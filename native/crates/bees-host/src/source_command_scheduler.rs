@@ -34,6 +34,12 @@ pub struct NativeSourceScheduleMeasurements {
     pub skipped_overdue_beats: u64,
     /// Episode-boundary clock reinitializations.
     pub episode_clock_resets: u64,
+    /// Render frames which did not advance Unity's scaled Level clock.
+    #[serde(default)]
+    pub rendered_paused_frames: u64,
+    /// Render frames blocked before all HiveMind Levels were connected.
+    #[serde(default)]
+    pub rendered_disconnected_frames: u64,
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
@@ -282,6 +288,17 @@ impl NativeSourceCommandScheduler {
     {
         if !delta_seconds.is_finite() || delta_seconds < 0.0 {
             return Err(invalid("rendered HiveMind timer delta must be finite and nonnegative"));
+        }
+        // Level.Update skips UpdateTimers while paused or disconnected.
+        // A zero-delta frame must not drain a callback left overdue by a
+        // long prior frame, and a disconnected frame must not age the timer.
+        if delta_seconds == 0.0 {
+            self.schedule_measurements.rendered_paused_frames += 1;
+            return Ok(Vec::new());
+        }
+        if !worker.ready() || !setup_complete {
+            self.schedule_measurements.rendered_disconnected_frames += 1;
+            return Ok(Vec::new());
         }
         self.issue_due_with_clock(host, worker.ready(), setup_complete, Some(delta_seconds))
     }
