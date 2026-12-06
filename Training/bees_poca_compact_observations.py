@@ -9,6 +9,7 @@ selected wide observations locally without transferring padded zeros.
 from __future__ import annotations
 
 import os
+import weakref
 import numpy as np
 from mlagents.torch_utils import torch
 from bees_poca_device_exchange import transfer_tensor
@@ -72,6 +73,7 @@ class CompactObservationPool:
         self.feature_counts = None
         self._device_offsets = None
         self._device_positions = None
+        self._row_owner_ref = None
 
     @property
     def shape(self):
@@ -471,17 +473,38 @@ class CompactObservationPool:
 
 
 
+class _CompactRowOwner:
+    """One redirectable reference per staged pool, not per observation."""
+
+    def __init__(self, pool):
+        self.pool = pool
+        self.mapping = None
+
+
 class CompactObservationRow:
     """Immutable CPU row reference used only in completed PPO buffers.
 
     The same lossless block storage supplies the fast tensor cache and the
     NumPy fallback. Materialize one row at a time when the latter needs it.
     """
-    __slots__ = ("pool", "index")
+    __slots__ = ("_owner", "_index")
 
     def __init__(self, pool, index):
-        self.pool = pool
-        self.index = index
+        owner = pool._row_owner_ref() if pool._row_owner_ref is not None else None
+        if owner is None:
+            owner = _CompactRowOwner(pool)
+            pool._row_owner_ref = weakref.ref(owner)
+        self._owner = owner
+        self._index = index
+
+    @property
+    def pool(self):
+        return self._owner.pool
+
+    @property
+    def index(self):
+        mapping = self._owner.mapping
+        return self._index if mapping is None else int(mapping[self._index])
 
     @property
     def shape(self):
@@ -819,7 +842,7 @@ class PreparedObservationChunks:
                 "row_maps":row_maps}
 
 
-def rebase_completed_observation_rows(buffer, pool, row_maps):
+def rebase_completed_observation_rows(buffer, pool, row_maps, *, source_pools=None):
     """Share one compact pool with the cache without expanding any rows.
 
     Only references into known source pools are replaced. Unmatched bootstrap
@@ -828,6 +851,19 @@ def rebase_completed_observation_rows(buffer, pool, row_maps):
     from mlagents.trainers.trajectory import ObsUtil, GroupObsUtil
 
     if not getattr(buffer,"_bees_compact_buffer_rows",False):
+        return
+    if source_pools is not None:
+        # Redirect the shared owners after the final pool and all mappings
+        # are complete. Existing focal, group and next-row aliases remain
+        # exact, and their old compressed storage can be released at once.
+        # This costs O(chunks), rather than scanning every buffer field and
+        # allocating another Python object for each PPO experience.
+        for source in source_pools:
+            mapping = row_maps.get(id(source))
+            owner = source._row_owner_ref() if source._row_owner_ref is not None else None
+            if owner is not None and mapping is not None:
+                owner.mapping = mapping
+                owner.pool = pool
         return
     references = {}
     def rebase(value):

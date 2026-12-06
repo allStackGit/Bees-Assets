@@ -1679,11 +1679,11 @@ def main():
     inference_gpu_lock = root/"inference-gpu"
     secondary_share_path = root/"secondary-learner-share"
     if dual_enabled:
-        # Automatic dual-GPU jobs begin with a provisional balanced route.
-        # The first update still establishes the single-device workspace
-        # reference before memory admission allows secondary work. After the
-        # initial population search, compare all routes including zero share.
-        secondary_share_path.write_text("50\n" if overflow_enabled else "0\n",encoding="ascii")
+        # Start with independent devices: inference on its own GPU and the
+        # optimizer on the other. This avoids cross-device model/gradient
+        # transfers and inference lease contention during population search.
+        # The measured GPU placement search can still enable sharing later.
+        secondary_share_path.write_text("0\n",encoding="ascii")
         child_env["BEES_SECONDARY_LEARNER_GPU_LOCK"]=str(inference_gpu_lock)
         child_env["BEES_SECONDARY_LEARNER_SHARE"]=str(secondary_share_path)
     if overflow_enabled:
@@ -1838,8 +1838,8 @@ def main():
     def decode_gpu_route(index):
         share_index, overflow_count=divmod(index,gpu_route_width)
         return gpu_shares[share_index],overflow_count
-    # Share otherwise idle learner compute from the first collection wave.
-    initial_gpu_route = (gpu_route_width + max(1, collectors//2)) if overflow_enabled else 0
+    # Measure the contention-free route before borrowing either device.
+    initial_gpu_route = 0
     gpu_trial={"count":initial_gpu_route,"best_count":initial_gpu_route,"best_rate":None,"best_cost":None,
                "sample":None,"deadline":0.0,"settled":True,"retry_at":0.0,"trial_started":None,
                "rates":{},"reason":None,"population":None,"recheck_rate":None}

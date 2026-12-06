@@ -3898,7 +3898,10 @@ def _take_prepared_poca_observations(policy, buffer, size, groupmate_counts):
     if result is None or not np.array_equal((result["groups"]>=0).sum(axis=1),groupmate_counts):
         return None
     try:
-        rebase_completed_observation_rows(buffer,result["pool"],result.pop("row_maps"))
+        rebase_completed_observation_rows(
+            buffer, result["pool"], result.pop("row_maps"),
+            source_pools=(part["pool"] for part in prepared.chunks),
+        )
     except MemoryError:
         # Partial rebasing is lossless. Keep the valid compact optimizer
         # cache instead of allocating a wide fallback under memory pressure.
