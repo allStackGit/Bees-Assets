@@ -2001,12 +2001,15 @@ impl RunNetwork {
                 recorded_this_poll = true;
             }
         }
-        // The transport can finish without another event (for example,
-        // after a graceful close). Setup readiness cannot then become true.
-        // Do not spin at round zero or advance an uninitialized HiveMind
-        // Level indefinitely if its authoritative socket has closed.
-        if self.next_level < self.levels.len() && self.worker.closed() {
-            return Err(invalid("HiveMind socket closed before all native Levels finished setup"));
+        // The worker has no reconnect path after a terminal close. Do not
+        // advance an initialized Level with an absent command authority or
+        // spin at round zero waiting for setup that can never complete.
+        if self.worker.closed() {
+            return Err(invalid(if self.next_level < self.levels.len() {
+                "HiveMind socket closed before all native Levels finished setup"
+            } else {
+                "HiveMind socket closed during native Level play"
+            }));
         }
         // A single sync amortizes disk barriers across up to sixteen
         // authenticated HiveMind ingress events at this fixed boundary.
