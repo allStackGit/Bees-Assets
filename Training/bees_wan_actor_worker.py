@@ -2964,9 +2964,12 @@ class BrokerClient:
                 return
             with self._encoding_lock:
                 self._encoding_totals["upload_admission_checks_total"] += 1
+            cached = getattr(self._upload_connections,"encoded_cohort",None)
+            body_bytes = len(cached[1]) if cached is not None and cached[0] is payload else 0
             self._request("GET", "/upload-ready", query={
                 "session": payload["session_id"],
                 "steps": _trajectory_step_count(payload["trajectories"]),
+                "bytes": body_bytes,
                 "wait": min(2.0, self.timeout / 4),
             })
             self._admission_pressure = False

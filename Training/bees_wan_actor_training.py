@@ -636,7 +636,10 @@ class WanActorBroker:
                         if not 0 <= steps <= 100000000:
                             raise ValueError("Invalid requested experience count.")
                         wait_seconds = min(2.0, max(0.0, float(query.get("wait", ["0"])[0])))
-                        rejection = broker.wait_upload_admission(steps, wait_seconds)
+                        body_bytes = int(query.get("bytes", ["0"])[0])
+                        if not 0 <= body_bytes <= MAX_COMPRESSED_PAYLOAD_BYTES:
+                            raise ValueError("Invalid requested upload size.")
+                        rejection = broker.wait_upload_admission(steps, wait_seconds, body_bytes)
                         if rejection is not None:
                             self._error(429, "backpressure", f"Broker upload admission: {rejection}.")
                         else:
@@ -1120,12 +1123,14 @@ class WanActorBroker:
                 return "broker_queue"
             return None
 
-    def wait_upload_admission(self, incoming_steps, wait_seconds):
+    def wait_upload_admission(self, incoming_steps, wait_seconds, body_bytes=0):
         """Wait on real capacity changes without reserving bytes or a decoder."""
         deadline = time.monotonic() + wait_seconds
         with self._condition:
             while True:
                 reason = self.upload_admission_failure(incoming_steps)
+                if reason is None and self._upload_buffered_body_bytes + body_bytes > MAX_BUFFERED_UPLOAD_BODY_BYTES:
+                    reason = "upload_body_memory"
                 remaining = deadline - time.monotonic()
                 if reason is None or reason == "broker_closed" or remaining <= 0:
                     return reason
