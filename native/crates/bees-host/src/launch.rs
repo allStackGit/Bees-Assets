@@ -18620,6 +18620,13 @@ fn run_battle(
         "navigation_current_episodes": status.navigation_workers,
         "navigation_raster_work_current_episodes": status.navigation_rasters,
         "scripted_command_work_current_episodes": status.scripted_queues,
+        "player_chase_work_current_episodes": {
+            "timer_callbacks": status.player_chase.timer_callbacks,
+            "eligible_squads": status.player_chase.eligible_squads,
+            "visible_targets": status.player_chase.visible_targets,
+            "sight_pairs_checked": status.player_chase.sight_pairs_checked,
+            "commands_started": status.player_chase.commands_started,
+        },
         "guard_speed_changes_current_episodes": status.guard_speed_changes,
         "held_fire_claims_retired_current_episodes": (0..host.simulation().world_count())
             .filter_map(|index| host.simulation().world(index))
