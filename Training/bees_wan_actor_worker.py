@@ -1182,7 +1182,7 @@ def run_local_inference_owner(directory: Path) -> int:
     from concurrent.futures import ThreadPoolExecutor
     from multiprocessing.connection import Listener
     from mlagents.torch_utils import torch, set_torch_config
-    from bees_hub_live_metrics import try_overflow_gpu
+    from bees_hub_live_metrics import try_overflow_gpu, PrimaryInferenceLease
     torch.set_num_threads(1)
     if torch.get_num_interop_threads() != 1:
         torch.set_num_interop_threads(1)
@@ -1601,6 +1601,11 @@ def run_local_inference_owner(directory: Path) -> int:
     completion_lane = ThreadPoolExecutor(max_workers=1,
         thread_name_prefix="bees-inference-complete")
     wave_futures = collections.deque()
+    primary_lease = PrimaryInferenceLease()
+
+    def close_primary_lease():
+        with torch.cuda.device(execution_device):
+            primary_lease.close()
 
     def execute_wave(prepared, assembly_seconds):
         # torch.set_default_device owns a DeviceContext on older supported
@@ -1611,7 +1616,7 @@ def run_local_inference_owner(directory: Path) -> int:
 
     def launch_wave(prepared, assembly_seconds):
         refusals = 0
-        with try_overflow_gpu() as admitted:
+        with primary_lease.slot() as admitted:
             if not admitted:
                 for _,group,_,_,_ in prepared:
                     refusals += len(group)
@@ -1656,9 +1661,9 @@ def run_local_inference_owner(directory: Path) -> int:
                 graph_cache.stream.synchronize()
             if shared_primary or overflow:
                 publish_statistics(time.monotonic(),memory_changed=True)
-        # On a leased device the guard synchronized the submitted work.
-        # A dedicated device can already launch the next wave while the
-        # completion lane waits on this wave's independent copy events.
+        # A retained inference lease keeps subsequent graph replays on
+        # the same stream without a device-wide synchronization. Actual
+        # ownership handoffs still fence all outstanding GPU work.
         graph_cache.finish_timings()
         elapsed = assembly_seconds+time.perf_counter()-wave_started
         return completion_lane.submit(
@@ -1758,12 +1763,18 @@ def run_local_inference_owner(directory: Path) -> int:
                 pass
             try:
                 if carried_item is None:
-                    first = pending.get(timeout=0.01 if wave_futures else 5)
+                    first = pending.get(timeout=0.002 if primary_lease.guard is not None
+                                        else 0.01 if wave_futures else 5)
                 else:
                     first,carried_item = carried_item,None
             except queue.Empty:
                 while retire_wave():
                     pass
+                # No additional launch is queued. Release on the owning
+                # thread, even if the completion lane is still decoding.
+                if (primary_lease.guard is not None
+                        and all(future.done() for future in wave_futures)):
+                    execution_lane.submit(close_primary_lease).result()
                 if not wave_futures:
                     graph_cache.finish_timings()
                     publish_statistics(time.monotonic())
@@ -1773,6 +1784,7 @@ def run_local_inference_owner(directory: Path) -> int:
             if first[1][0] != "infer":
                 while retire_wave(wait=True):
                     pass
+                execution_lane.submit(close_primary_lease).result()
                 graph_cache.finish_timings()
                 identities_dirty = True
             elif identities_dirty:
@@ -2120,6 +2132,7 @@ def run_local_inference_owner(directory: Path) -> int:
                 if retire:
                     while retire_wave(wait=True):
                         pass
+                    execution_lane.submit(close_primary_lease).result()
                     collect_unused()
                     identities_dirty = True
             now = time.monotonic()
@@ -2139,9 +2152,12 @@ def run_local_inference_owner(directory: Path) -> int:
                 batches = requests = agents = 0
                 inference_seconds = 0.0
     finally:
-        execution_lane.shutdown(wait=True)
-        completion_lane.shutdown(wait=True)
-        listener.close()
+        try:
+            execution_lane.submit(close_primary_lease).result()
+        finally:
+            execution_lane.shutdown(wait=True)
+            completion_lane.shutdown(wait=True)
+            listener.close()
     return 0
 
 

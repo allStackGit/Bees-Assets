@@ -301,6 +301,19 @@ def try_gpu_slot(path, device_index=None):
                 torch.cuda.synchronize(device_index)
 
 
+@contextmanager
+def secondary_gpu_priority(path):
+    """Announce a blocking learner acquisition before waiting on inference."""
+    import fcntl
+    with open(path + ".learner-demand", "a+b") as demand:
+        fcntl.flock(demand, fcntl.LOCK_SH)
+        with gpu_priority(path, 1):
+            # Demand is needed only until ownership transfers. Inference
+            # uses its own demand marker to request the reverse handoff.
+            fcntl.flock(demand, fcntl.LOCK_UN)
+            yield
+
+
 class SecondaryLearnerLease:
     """Bounded consecutive-minibatch lease within one frozen PPO update.
 
@@ -346,7 +359,7 @@ class SecondaryLearnerLease:
         if self.guard is not None and self._inference_waiting():
             self.close()
         if self.guard is None:
-            guard = gpu_priority(self.path, 1)
+            guard = secondary_gpu_priority(self.path)
             guard.__enter__()
             self.guard = guard
             self.started = time.monotonic()
@@ -376,7 +389,7 @@ def secondary_learner_slot(lease=None):
     if not path:
         yield False
         return
-    with gpu_priority(path, 1):
+    with secondary_gpu_priority(path):
         yield True
 
 
@@ -404,6 +417,70 @@ def try_overflow_gpu():
                 fcntl.flock(demand, fcntl.LOCK_SH)
                 with gpu_priority(path, 0):
                     yield True
+
+
+class PrimaryInferenceLease:
+    """Keep consecutive inference waves ordered on one retained device lease.
+
+    Only the GPU submission lane may enter/exit it. Release before policy
+    control, on idle, or at the next wave boundary when PPO requests access.
+    The bounded idle-demand burst also leaves opportunities for nonblocking
+    value-only borrowers, without a device-wide fence for every graph replay.
+    """
+    MAX_WAVES = 8
+    MAX_SECONDS = 0.05
+
+    def __init__(self):
+        self.path = os.environ.get("BEES_PRIMARY_INFERENCE_GPU_LOCK")
+        self.guard = None
+        self.count = 0
+        self.started = 0.0
+
+    def _learner_waiting(self):
+        import fcntl
+        with open(self.path + ".learner-demand", "a+b") as demand:
+            try:
+                fcntl.flock(demand, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            return False
+
+    def close(self):
+        if self.guard is not None:
+            guard, self.guard = self.guard, None
+            self.count = 0
+            guard.__exit__(None, None, None)
+
+    @contextmanager
+    def slot(self):
+        if not self.path:
+            with try_overflow_gpu() as admitted:
+                yield admitted
+            return
+        if self.guard is not None and self._learner_waiting():
+            self.close()
+        if self.guard is None:
+            guard = try_overflow_gpu()
+            admitted = guard.__enter__()
+            if not admitted:
+                guard.__exit__(None, None, None)
+                yield False
+                return
+            self.guard = guard
+            self.started = time.monotonic()
+            self.count = 0
+        try:
+            yield True
+        except BaseException:
+            self.close()
+            raise
+        finally:
+            if self.guard is not None:
+                self.count += 1
+                if (self.count >= self.MAX_WAVES
+                        or time.monotonic()-self.started >= self.MAX_SECONDS
+                        or self._learner_waiting()):
+                    self.close()
 
 
 def secondary_learner_share():
