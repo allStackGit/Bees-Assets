@@ -4641,6 +4641,9 @@ class ActorSession:
                     if graph_cache is not None and any(
                         key[0] == id(template) for key in graph_cache.entries) else None)
                 template.load_weights(weights)
+                # A direct actor may batch current self-play roles only
+                # after both templates have loaded the exact same wire.
+                template._bees_direct_wire_identity = payload["_bees_wire_sha256"]
                 if previous_storage is not None:
                     if previous_storage == graph_cache.storage_signature(template):
                         graph_cache.snapshot_reuses += 1

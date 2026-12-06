@@ -1039,9 +1039,36 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                 for _,_,steps,_ in cohorts:
                     profiler.observe_inference_batch(len(steps))
 
-        for behavior_name, entries in behavior_entries.items():
-            if behavior_name in shared_batches:
+        # Independent CPU actors otherwise run two tiny copies of the
+        # same self-play network on every ready wave. Coalesce exact wire
+        # identities, preserving each role's agent IDs and action records.
+        local_cohorts = []
+        direct = {}
+        if cpu_actor_cache is None and os.environ.get("BEES_HUB_REMOTE_LEASE") == "1":
+            from bees_wan_actor_worker import _structured_graph_eligible
+            from bees_wan_actor_training import _behavior_spec_signature
+        for name, entries in behavior_entries.items():
+            if name in shared_batches:
                 continue
+            policy = self.policies[name]
+            identity = getattr(policy, "_bees_direct_wire_identity", None)
+            key = None
+            if (cpu_actor_cache is None and os.environ.get("BEES_HUB_REMOTE_LEASE") == "1"
+                    and identity and _structured_graph_eligible(policy)
+                    and next(policy.actor.parameters()).device.type == "cpu"):
+                key = (name.partition("?")[0], identity,
+                       _behavior_spec_signature(policy.behavior_spec))
+            cohort = direct.get(key) if key is not None else None
+            if cohort is not None and self.policies[cohort[0]].network_settings == policy.network_settings:
+                cohort[1].extend((name, worker, steps) for worker, steps in entries)
+            else:
+                cohort = (name, [(name, worker, steps) for worker, steps in entries])
+                local_cohorts.append(cohort)
+                if key is not None:
+                    direct[key] = cohort
+
+        for behavior_name, tagged_entries in local_cohorts:
+            entries = [(worker, steps) for _, worker, steps in tagged_entries]
             policy = self.policies[behavior_name]
             if not isinstance(policy, TorchPolicy):
                 if getattr(policy, "bees_batch_inference_safe", False) and len(entries) > 1:
@@ -1083,9 +1110,9 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                 global_agent_ids = []
                 ranges = []
                 start = 0
-                for worker, decision_steps in entries:
+                for role, worker, decision_steps in tagged_entries:
                     end = start + len(decision_steps)
-                    ranges.append((worker, decision_steps, start, end))
+                    ranges.append((role, worker, decision_steps, start, end))
                     global_agent_ids.extend(
                         get_global_agent_id(worker.worker_id, int(agent_id))
                         for agent_id in decision_steps.agent_id
@@ -1128,13 +1155,17 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                         "policy_inference", time.perf_counter() - inference_started
                     )
 
-            policy.save_memories(global_agent_ids, run_out.get("memory_out"))
+            # Merged direct cohorts are feed-forward, so no recurrent
+            # state is shared between roles. Keep vendor memory bookkeeping
+            # on each original policy for the unmerged/recurrent path.
+            if len({role for role, _, _ in tagged_entries}) == 1:
+                policy.save_memories(global_agent_ids, run_out.get("memory_out"))
             policy.check_nan_action(run_out.get("action"))
 
             with hierarchical_timer("BeesBatch.split"):
-                for worker, decision_steps, start, end in ranges:
+                for role, worker, decision_steps, start, end in ranges:
                     local_outputs = split_outputs(run_out, start, end)
-                    worker_actions[worker.worker_id][behavior_name] = ActionInfo(
+                    worker_actions[worker.worker_id][role] = ActionInfo(
                         action=local_outputs.get("action", ActionTuple()),
                         env_action=local_outputs.get("env_action", ActionTuple()),
                         outputs=local_outputs,
