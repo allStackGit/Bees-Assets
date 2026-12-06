@@ -41,6 +41,8 @@ internal static class RlOneVsOneTrainingBootstrap
     internal const ConfigData.ShipTypes HumanShipType = ConfigData.ShipTypes.Gunship;
 
     private static RlOneVsOneTrainingOptions _runtimeOptions;
+    private static int? _trainingSceneHandle;
+    private static bool _trainingSceneMatches;
 
     internal const string CurriculumStageParameter = "bees_curriculum_stage";
     internal const string CurriculumReplayParameter = "bees_curriculum_replay_probability";
@@ -121,6 +123,7 @@ internal static class RlOneVsOneTrainingBootstrap
     private static void ResetTrainingOptions()
     {
         _runtimeOptions = null;
+        _trainingSceneHandle = null;
         _curriculum = null;
         _curriculumOptions = null;
         _curriculumRootSeed = 0;
@@ -299,8 +302,22 @@ internal static class RlOneVsOneTrainingBootstrap
         }
     }
 
-    internal static bool IsDedicatedTrainingRuntime =>
-        ShouldApply(SceneManager.GetActiveScene().name);
+    internal static bool IsDedicatedTrainingRuntime
+    {
+        get
+        {
+            Scene scene = SceneManager.GetActiveScene();
+            // The scene name is a native-to-managed string conversion on
+            // every access. Controller and ship checks run many times per
+            // fixed step; classify once per active scene handle instead.
+            if (_trainingSceneHandle != scene.handle)
+            {
+                _trainingSceneMatches = ShouldApply(scene.name);
+                _trainingSceneHandle = scene.handle;
+            }
+            return _trainingSceneMatches;
+        }
+    }
 
     internal static bool ObserveVisibleObstaclesRequested =>
         HasCommandLineFlag(ObserveVisibleObstaclesFlag);
