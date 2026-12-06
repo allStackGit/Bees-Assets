@@ -262,7 +262,7 @@ namespace Assets.Scripts.Levels
                     Collider2D sightCollider = obstacle.ClearanceMappingCollider != null
                         ? obstacle.ClearanceMappingCollider
                         : obstacle.Collider;
-                    if (sight.CanSee(sightCollider, obstacle.Transform))
+                    if (sight.CanSee(sightCollider, obstacle.transform))
                     {
                         RecordHiveMindObstacleSighting(observer, obstacle);
                     }
