@@ -9,7 +9,10 @@ const ratios={
     timeout_rate:['timeout_count','episodes','ratio'],
     mean_episode_duration_seconds:['duration_sum','episodes','seconds'],
 };
-const counts={training_completed_episodes:'episodes'};
+const counts={training_completed_episodes:'episodes',
+    bee_wins:'bee_wins',human_wins:'human_wins',
+    bee_losses:'human_wins',human_losses:'bee_wins',
+    draw_count:'draw_count',timeout_count:'timeout_count'};
 for(const side of ['bee','human']) {
     counts[side+'_shots']=side+'_shots';
     counts[side+'_hits']=side+'_hits';
@@ -45,6 +48,29 @@ for(const side of ['bee','human']) {
 const RAW_KEYS=new Set(['epoch',...Object.values(counts),
     ...Object.values(ratios).flatMap(([n,d])=>[n,d])]);
 const GAMEPLAY_METRICS=Object.freeze([...Object.keys(ratios),...Object.keys(counts)]);
+// Single launch-level bitmask matching RlEpisodeLogCategory in Unity.
+// Bit 7 enables completed-episode records; lower bits select categories.
+// All presently supported gameplay metrics derive from outcome, combat
+// or aim/policy fields. A loss is an opposing win, excluding draws/timeouts.
+function gameplayLoggingMask(selection=null) {
+    const selected=selection===null?GAMEPLAY_METRICS:selection;
+    if(!Array.isArray(selected)||selected.some(name=>typeof name!=='string'))
+        throw Error('Invalid Bees metric selection.');
+    let mask=0;
+    for(const name of selected) {
+        if(!GAMEPLAY_METRICS.includes(name))continue;
+        mask|=128;
+        const metric=name.replace(/^(bee|human)_/,'');
+        if(/^(shots|hits|hit_rate|miss|near_miss|completed_shots|missed_shots)/.test(metric))
+            mask|=1; // Combat.
+        else if(!['wins','losses','win_rate','draw_rate','timeout_rate','draw_count',
+                  'timeout_count','mean_episode_duration_seconds','training_completed_episodes'].includes(metric)) {
+            mask|=2; // Aim, including intercept/range measurements.
+            if(/requested|known_enemy|held_aim/.test(metric))mask|=64;
+        }
+    }
+    return mask;
+}
 function gameplayMetrics(metrics) {
     return Object.fromEntries([...RAW_KEYS].filter(key=>metrics?.[PREFIX+key])
         .map(key=>[PREFIX+key,metrics[PREFIX+key]]));
@@ -128,4 +154,4 @@ function chartGameplayPoints(points) {
             break_before:point.break_before||Boolean(result.reset)};
     });
 }
-module.exports={GAMEPLAY_METRICS,gameplayMetrics,withoutRaw,withoutGameplay,pooledGameplayMetrics,intervalMetrics,chartGameplayPoints};
+module.exports={GAMEPLAY_METRICS,gameplayLoggingMask,gameplayMetrics,withoutRaw,withoutGameplay,pooledGameplayMetrics,intervalMetrics,chartGameplayPoints};

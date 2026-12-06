@@ -165,6 +165,21 @@ def verify_pinned_runtime(job: dict) -> None:
         if candidate.parent!=source_root or candidate.name not in names:
             raise ValueError("Training or evaluation source escaped the pinned runtime.")
 
+METRIC_LOGGING_FLAG = "--bees-metric-logging-mask="
+_LEGACY_METRIC_LOG_FLAGS = frozenset("--rl-log-" + name for name in (
+    "episodes", "combat", "aim", "aim-directions", "visibility", "environment", "rewards", "policy"
+))
+
+
+def _curriculum_without_metric_logging(plan):
+    if plan is None:
+        return None
+    return dict(plan, stages=[dict(stage, environment_args=[
+        arg for arg in stage["environment_args"]
+        if arg.split("=", 1)[0].lower() not in _LEGACY_METRIC_LOG_FLAGS
+    ]) for stage in plan["stages"]])
+
+
 def inspect_job(filename: Path, *, evaluation_only=False) -> dict:
     if not filename.is_absolute() or filename.is_symlink() or filename.stat().st_size > 65536:
         raise ValueError("Job definition must be a small regular private file.")
@@ -186,7 +201,7 @@ def inspect_job(filename: Path, *, evaluation_only=False) -> dict:
                 "wan_key_fingerprint", "wan_release_sha256"}
     optional_keys = {"checkpoint_interval", "evaluation_schedule", "evaluation_seed", "evaluation_definition", "evaluation_outcomes_only", "historical_opponents", "curriculum",
                      "game_payload_sha256", "game_identity_version", "local_collectors",
-                     "inference_device", "max_policy_lag", "cpu_quota", "auto_envs", "wan_actor_slots", "wan_actor_capacity"}
+                     "inference_device", "max_policy_lag", "cpu_quota", "auto_envs", "wan_actor_slots", "wan_actor_capacity", "metric_logging_mask"}
     actual_keys = set(job) - optional_keys if isinstance(job, dict) else set()
     if not isinstance(job, dict) or (
         job.get("schema_version") == 1 and actual_keys != keys
@@ -297,6 +312,10 @@ def inspect_job(filename: Path, *, evaluation_only=False) -> dict:
             ):
                 raise ValueError("Bees WAN broker key differs from enrollment.")
 
+    if "metric_logging_mask" in job:
+        mask = job["metric_logging_mask"]
+        if type(mask) is not int or not 0 <= mask <= 255 or (mask and not mask & 128):
+            raise ValueError("Invalid frozen Bees metric logging mask.")
     args = job["environment_args"]
     if not isinstance(args,list) or len(args) > 32 or any(
         not isinstance(arg,str) or len(arg)>256 or not arg.startswith("--rl-")
@@ -440,7 +459,8 @@ def stage_parent_checkpoint(root: Path, job: dict) -> bool:
         previous.get("wan_key_fingerprint") != job.get("wan_key_fingerprint")
     ):
         raise ValueError("Bees WAN checkpoint continuation requires the same complete Unity player and trusted broker.")
-    if previous.get("curriculum") != job.get("curriculum"):
+    if (_curriculum_without_metric_logging(previous.get("curriculum")) !=
+            _curriculum_without_metric_logging(job.get("curriculum"))):
         raise ValueError("Bees checkpoint continuation must preserve the frozen curriculum.")
     if previous.get("hyperparameters", {}) != job["hyperparameters"]:
         raise ValueError("Parent Bees PPO hyperparameters changed across exact checkpoint continuation.")
@@ -1567,6 +1587,10 @@ def main():
     if broker_enabled and not training_script.is_file():
         raise ValueError("Frozen Bees runtime lacks the elastic WAN learner.")
     environment_args = list(job["environment_args"])
+    if "metric_logging_mask" in job:
+        # This non-scenario flag travels with the learner RunOptions to all
+        # collectors and survives Unity's curriculum-stage option rebuild.
+        environment_args.append(METRIC_LOGGING_FLAG + str(job["metric_logging_mask"]))
     if "curriculum" in job:
         from bees_wan_transport import encode_curriculum_argument
         environment_args.append(encode_curriculum_argument(job["curriculum"], job["seed"], initial_step))

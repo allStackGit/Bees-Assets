@@ -18,7 +18,7 @@ const {evaluationPolicy,monitoringPolicy,compatibleMonitoringStop,activeEvaluati
 const {ProgressHistory}=require('./experiment_hub_history');
 const {EvaluationHistory}=require('./experiment_hub_evaluation_history');
 const {validateCatalog,supportsDesign}=require('./experiment_hub_design_fields');
-const {validateEnvironmentArgs,resolveCurriculum}=require('./experiment_hub_bees_environment');
+const {validateEnvironmentArgs,resolveCurriculum,stripMetricLoggingArgs,stripMetricLoggingCurriculum}=require('./experiment_hub_bees_environment');
 const {SUITES:BEES_EVALUATION_SUITES,validateDefinition:validateBeesEvaluation,
     validateHistoricalOpponents}=require('./experiment_hub_bees_evaluation');
 const beesTrainerSettings=require('./experiment_hub_bees_hyperparameters');
@@ -549,8 +549,8 @@ function object(value) {
     return value && typeof value === 'object' && !Array.isArray(value);
 }
 function copy(value) { return JSON.parse(JSON.stringify(value)); }
-// Preferred metrics are a display-priority list, never extra trainer
-// measurements or a modification of the frozen optimizer configuration.
+// Metrics are a job-level observation selection, independent of the
+// frozen optimizer and simulation configuration.
 function metricSelection(value) {
     if(!Array.isArray(value)||
         value.some(key=>typeof key!=='string'||
@@ -1267,8 +1267,10 @@ function validateBeesContinuation(parent,frozen) {
     if(parent.frozen_parameters?.curriculum||frozen.curriculum) {
         const old=parent.frozen_parameters;
         if(!old?.curriculum||!frozen.curriculum||
-            JSON.stringify(resolveCurriculum(old.environment_args??[],old.curriculum))!==
-            JSON.stringify(resolveCurriculum(frozen.environment_args??[],frozen.curriculum)))
+            JSON.stringify(resolveCurriculum(stripMetricLoggingArgs(old.environment_args??[]),
+                stripMetricLoggingCurriculum(old.curriculum)))!==
+            JSON.stringify(resolveCurriculum(stripMetricLoggingArgs(frozen.environment_args??[]),
+                stripMetricLoggingCurriculum(frozen.curriculum))))
             throw Error('Checkpoint continuation must preserve the original frozen Bees curriculum.');
     }
     if((parent.frozen_parameters?.wan_actors||0)>0||
@@ -6306,6 +6308,8 @@ class ExperimentHub {
                     ...(job.continuation_mode?{continuation_mode:job.continuation_mode}:{}),
                     artifact_lineage_root_id:job.artifact_lineage_root_id||job.id,
                     resources:copy(job.resources),
+                    ...(action==='start'&&job.project_id==='bees_native'
+                        ?{metric_selection:copy(job.metric_selection??null)}:{}),
                     ...(action==='inspect'&&job.checkpoint_reinspection_requested_at
                         ?{reverify_checkpoint:true}:{}),
                     ...(job.evaluation_stop?{evaluation_stop:copy(job.evaluation_stop)}:{}),
@@ -7334,8 +7338,14 @@ class ExperimentHub {
             ?tinyBrainsDesignParameters(value.parameters):config(value.parameters);
         if(project.id==='bees_native') {
             params.evaluation_seed??=42;
-            if(params.curriculum!==undefined)
+            if(params.environment_args!==undefined)
+                params.environment_args=stripMetricLoggingArgs(params.environment_args);
+            if(params.evaluation_definition&&Object.hasOwn(params.evaluation_definition,'environment_args'))
+                params.evaluation_definition.environment_args=stripMetricLoggingArgs(params.evaluation_definition.environment_args);
+            if(params.curriculum!==undefined) {
+                params.curriculum=stripMetricLoggingCurriculum(params.curriculum);
                 params.max_steps=resolveCurriculum(params.environment_args??[],params.curriculum).total_steps;
+            }
         }
         validateBeesNativeDefinition(project.id,params);
         if(project.id==='bees_native') {

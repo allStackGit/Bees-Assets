@@ -58,6 +58,9 @@ internal sealed class RlOneVsOneTrainingOptions
     internal const string EnvironmentLoggingFlag = "--rl-log-environment";
     internal const string RewardsLoggingFlag = "--rl-log-rewards";
     internal const string PolicyLoggingFlag = "--rl-log-policy";
+    // Hub-controlled instrumentation, not an RL environment override.
+    internal const string MetricLoggingMaskFlag = "--bees-metric-logging-mask";
+    private const int MetricEpisodeBit = 1 << 7;
     internal const string ValidationOnlyFlag = "--rl-validate-options-only";
     internal const string HybridSelfPlayLatestRatioFlag = "--bees-hybrid-self-play-latest-ratio";
 
@@ -184,6 +187,7 @@ internal sealed class RlOneVsOneTrainingOptions
             return options;
         }
 
+        int? metricLoggingMask = null;
         for (int i = 0; i < args.Length; i++)
         {
             string argument = args[i];
@@ -196,6 +200,16 @@ internal sealed class RlOneVsOneTrainingOptions
             if (TryReadOption(argument, HealthRatioFlag, args, ref i, out value))
             {
                 options.HealthRatio = ParseFloat(value, HealthRatioFlag);
+            }
+            else if (TryReadOption(argument, MetricLoggingMaskFlag, args, ref i, out value))
+            {
+                int mask = ParseInt(value, MetricLoggingMaskFlag);
+                if (metricLoggingMask.HasValue || mask < 0 || mask > 255 ||
+                    (mask != 0 && (mask & MetricEpisodeBit) == 0))
+                {
+                    throw new ArgumentException("Invalid Bees metric logging mask.");
+                }
+                metricLoggingMask = mask;
             }
             else if (TryReadOption(argument, HybridSelfPlayLatestRatioFlag, args, ref i, out value))
             {
@@ -333,6 +347,14 @@ internal sealed class RlOneVsOneTrainingOptions
             }
         }
 
+        // Apply after all legacy flags, including curriculum-stage overrides.
+        // Communication logging deliberately remains independent.
+        if (metricLoggingMask.HasValue)
+        {
+            int mask = metricLoggingMask.Value;
+            options.EpisodeLoggingEnabled = (mask & MetricEpisodeBit) != 0;
+            options.EpisodeLogCategories = (RlEpisodeLogCategory)(mask & (int)RlEpisodeLogCategory.All);
+        }
         options.ApplySampledRosterDefaults();
         options.Validate();
         return options;

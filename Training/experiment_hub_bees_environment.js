@@ -23,11 +23,26 @@ const fields=Object.freeze([
     field('disable_agent_movement','Disable learner movement','boolean',false),
     field('disable_opponent_movement','Disable opponent movement','boolean',false),
     field('log_communications','Communication logging','boolean',false),
+]);
+// Old frozen jobs and standalone recipes remain readable. These flags
+// are no longer Design controls; the Hub's metric selection owns them.
+const legacyLoggingFields=[
     field('log_episodes','Episode logging','boolean',true),
     ...['combat','aim','aim_directions','visibility','environment','rewards','policy']
         .map(key=>field('log_'+key,'Log '+key.replaceAll('_',' '),'boolean',true)),
-]);
-const byFlag=new Map(fields.map(f=>['--rl-'+f.key.split('.')[1].replaceAll('_','-'),f]));
+];
+const flagFor=f=>'--rl-'+f.key.split('.')[1].replaceAll('_','-');
+const legacyLoggingFlags=new Set(legacyLoggingFields.map(flagFor));
+const byFlag=new Map([...fields,...legacyLoggingFields].map(f=>[flagFor(f),f]));
+function stripMetricLoggingArgs(args) {
+    if(!Array.isArray(args))return args;
+    return args.filter(arg=>typeof arg!=='string'||!legacyLoggingFlags.has(arg.split('=')[0].toLowerCase()));
+}
+function stripMetricLoggingCurriculum(plan) {
+    if(!plan||!Array.isArray(plan.stages))return plan;
+    return {...plan,stages:plan.stages.map(stage=>stage&&Object.hasOwn(stage,'environment_args')
+        ?{...stage,environment_args:stripMetricLoggingArgs(stage.environment_args)}:stage)};
+}
 const bools={true:true,on:true,yes:true,'1':true,false:false,off:false,no:false,'0':false};
 const numeric=/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i;
 const rosterNames={
@@ -158,4 +173,5 @@ function resolveCurriculum(base,plan) {
     return result;
 }
 
-module.exports={fields,validateEnvironmentArgs,mergeEnvironmentArgs,resolveCurriculum};
+module.exports={fields,validateEnvironmentArgs,mergeEnvironmentArgs,resolveCurriculum,
+    stripMetricLoggingArgs,stripMetricLoggingCurriculum};

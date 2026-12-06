@@ -214,6 +214,7 @@ function validateLocalInput(job,lease,machineId,adapters,hostOs=os,gpuEnabled=fa
         ...(job.project_id==='bees_native'?{
             evaluation_monitor:job.evaluation_monitor||null,
             evaluation_stop:job.evaluation_stop||null,
+            metric_selection:job.metric_selection??null,
         }:{}),
         continuation_mode:continuationMode,
         artifact_lineage_root_id:lineageRoot,

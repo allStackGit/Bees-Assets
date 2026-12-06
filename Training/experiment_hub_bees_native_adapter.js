@@ -8,7 +8,7 @@ const path=require('node:path');
 const crypto=require('node:crypto');
 const {spawnSync}=require('node:child_process');
 const {validateProgress,MAX_PROGRESS_BYTES}=require('./experiment_hub_progress');
-const {fields:environmentFields,validateEnvironmentArgs,resolveCurriculum}=require('./experiment_hub_bees_environment');
+const {fields:environmentFields,validateEnvironmentArgs,resolveCurriculum,stripMetricLoggingCurriculum}=require('./experiment_hub_bees_environment');
 const trainerSettings=require('./experiment_hub_bees_hyperparameters');
 const {SUITES:BEES_FINAL_SUITES,validateDefinition,validateHistoricalOpponents,
     canonicalConditions,casesFor,hasPendingExternalEvaluation}=require('./experiment_hub_bees_evaluation');
@@ -221,7 +221,7 @@ const DESIGN_FIELDS=Object.freeze([
 // Post-training benchmark suites are independent of PPO. The native runner
 // publishes these only after it has frozen the final ONNX checkpoint.
 
-const {GAMEPLAY_METRICS}=require('./experiment_hub_bees_gameplay_metrics');
+const {GAMEPLAY_METRICS,gameplayLoggingMask}=require('./experiment_hub_bees_gameplay_metrics');
 const METRICS=Object.freeze(['training_steps','training_steps_this_job','elapsed_training_seconds',
     'learner_progress_age_seconds','mean_group_reward','extrinsic_value_estimate','extrinsic_baseline_estimate',
     'ppo_updates_this_job','ppo_total_seconds','ppo_total_minibatches','ppo_update_seconds',
@@ -493,7 +493,8 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                 parent.wan_release_sha256!==approved.wan_release_sha256||
                 parent.wan_key_fingerprint!==approved.wan_key_fingerprint))
             throw Error('Bees parent Unity binary, learner runtime or seed differs from the approved continuation.');
-        if(JSON.stringify(parent.curriculum??null)!==JSON.stringify(frozen.curriculum??null))
+        if(JSON.stringify(stripMetricLoggingCurriculum(parent.curriculum??null))!==
+            JSON.stringify(stripMetricLoggingCurriculum(frozen.curriculum??null)))
             throw Error('Bees checkpoint continuation must preserve the frozen curriculum.');
         const previous=parent.hyperparameters||{};
         if([...new Set([...Object.keys(previous),...Object.keys(frozen.hyperparameters)])]
@@ -926,6 +927,9 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                 fileHash(evaluatorCore)!==approved.evaluator_core_sha256||
                 fileHash(opponentScript)!==approved.opponent_script_sha256)
                 throw Error('Installed Bees Unity worker or trainer changed after native adapter enrollment.');
+            if(!fs.readFileSync(runner,'utf8').includes('METRIC_LOGGING_FLAG = '))
+                throw Error('Activate a current Bees worker release with metric-controlled gameplay logging.');
+            const metricLoggingMask=gameplayLoggingMask(context.metric_selection??null);
             const parent=continuation(context,frozen);
             const monitor=context.evaluation_monitor,stop=context.evaluation_stop;
             const policy=monitor||stop;
@@ -983,6 +987,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                 hyperparameters:frozen.hyperparameters,
                 ...(frozen.historicalOpponents.length?{historical_opponents:frozen.historicalOpponents}:{}),
                 environment_args:frozen.environmentArgs,
+                metric_logging_mask:metricLoggingMask,
                 ...(frozen.curriculum?{curriculum:frozen.curriculum}:{}),
                 expected_gpu_pci:context.gpu_pci_addresses??context.gpu_pci_address??null,
                 ...(wan?{wan_actors:frozen.wanActors,wan_actor_slots:frozen.wanActorSlots,
