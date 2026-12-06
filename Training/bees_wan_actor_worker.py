@@ -1076,14 +1076,14 @@ def _prepare_structured_inference(policy, decisions, graph_cache=None, *, allow_
     if use_graph and (compact_rows or len(observations)==1) and count<=128:
         bucket = 1 << (count-1).bit_length()
         if bucket>count:
-            if not compact_rows:
-                observations = [np.pad(observations[0],((0,bucket-count),(0,0)))]
+            # Only the compact transfer plan needs inert feature rows.
+            # Avoid copying and zero-padding the full dense observation ABI.
             allowed = np.pad(allowed,((0,bucket-count),(0,0)),constant_values=1)
     prepared = prepare_packed_inference(
         policy, observations, compact=True, graph_buckets=use_graph,
         action_mask=allowed if use_graph else None,
         compact_observations=decisions.observations if compact_rows else None,
-        padded_batch_size=bucket if compact_rows else None,
+        padded_batch_size=bucket,
         allow_cpu=allow_cpu)
     return (use_graph, allowed, prepared)
 
