@@ -993,9 +993,10 @@ class EventProgress:
                         coverage=row["processes"]
                         if (type(value) in (int,float) and math.isfinite(value) and 0<=value<=1e12
                                 and type(coverage) is int and coverage>0):
-                            # Wall seconds summed across concurrent processes
-                            # are not CPU cores. Keep their units and names
-                            # distinct from process-role CPU attribution.
+                            # Unity legacy *_seconds values are elapsed
+                            # wall time; *_main_thread_cpu_seconds values
+                            # advance only while the main thread executes.
+                            # Nested wall timings are not CPU attribution.
                             metrics["runtime_"+name+"_per_second"]={"value":value,"unit":"rate"}
                             metrics["runtime_"+name+"_processes"]={"value":coverage,"unit":"count"}
         except (OSError,ValueError,TypeError,KeyError,AttributeError):
@@ -2887,6 +2888,8 @@ def main():
                                     "arena_confinement_seconds","arena_confinement_calls",
                                     "physics_step_seconds","physics_step_calls","fixed_scripts_seconds","fixed_scripts_calls",
                                     "update_scripts_seconds","update_scripts_calls","late_scripts_seconds","late_scripts_calls",
+                                    "physics_step_main_thread_cpu_seconds","fixed_scripts_main_thread_cpu_seconds",
+                                    "update_scripts_main_thread_cpu_seconds","late_scripts_main_thread_cpu_seconds",
                                     "step_wall_seconds","step_cpu_seconds","step_calls",
                                     "get_steps_wall_seconds","get_steps_cpu_seconds","get_steps_calls")
                                     or type(value) not in (int,float) or type(prior) not in (int,float)
