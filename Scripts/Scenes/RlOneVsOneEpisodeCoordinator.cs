@@ -1697,16 +1697,73 @@ internal sealed class RlOneVsOneEpisodeCoordinator : MonoBehaviour
         return seconds < 0f ? null : (object)seconds;
     }
 
+    private Dictionary<string, object> BuildMetricEpisodeSideData(
+        Level level, int sideIndex, RlEpisodeLogCategory categories)
+    {
+        var side = new Dictionary<string, object>();
+        if ((categories & RlEpisodeLogCategory.Combat) != 0)
+        {
+            var combat = new Dictionary<string, object>
+            {
+                ["shots"] = sideIndex == 0 ? _beeShotsThisEpisode : _humanShotsThisEpisode
+            };
+            RlProjectileNearMissTelemetry.AppendEpisodeData(level, sideIndex, combat);
+            side["combat"] = combat;
+            side["projectiles_hit"] = RlOneVsOneCombatTelemetry.GetProjectileHitCount(level, sideIndex);
+        }
+        if ((categories & (RlEpisodeLogCategory.Aim | RlEpisodeLogCategory.Policy)) != 0)
+        {
+            var aim = RlOneVsOneCombatTelemetry.BuildAimData(level, sideIndex);
+            // The additive metric reader uses the full policy decision
+            // sample, not a second copy of the stationary-only subsection.
+            aim.Remove("stationary_decisions");
+            side["aim"] = aim;
+        }
+        return side;
+    }
+
     private void WriteUnifiedEpisodeRecord(
         Level level,
         EpisodeResult result,
         float mapSize)
     {
+        var options = RlOneVsOneTrainingBootstrap.OptionsFor(level);
+        int beeSide = ConfigData.Configuration.BeeSide;
+        var record = new Dictionary<string, object>
+        {
+            ["schema"] = 1,
+            ["episode"] = result.EpisodeNumber,
+            ["arena"] = GetArenaIndex(),
+            ["duration_s"] = result.DurationSeconds,
+            ["map_size"] = mapSize,
+            ["curriculum"] = RlOneVsOneTrainingBootstrap.HasCurriculum
+                ? new Dictionary<string, object>
+                {
+                    ["scheduled_stage"] = RlOneVsOneTrainingBootstrap.CurriculumScheduledStageFor(level),
+                    ["scenario_stage"] = RlOneVsOneTrainingBootstrap.CurriculumScenarioFor(level),
+                    ["replay"] = RlOneVsOneTrainingBootstrap.CurriculumScenarioFor(level) !=
+                                 RlOneVsOneTrainingBootstrap.CurriculumScheduledStageFor(level),
+                    ["replay_probability"] = RlOneVsOneTrainingBootstrap.CurriculumBattleProbabilityFor(level)
+                }
+                : null,
+            ["outcome"] = result.TimedOut ? "timeout"
+                : result.WinningSide == 0 ? "draw"
+                : result.WinningSide == beeSide ? "bee" : "human"
+        };
+        if (options.MetricLoggingControlled)
+        {
+            // Managed training only needs additive gameplay counters.
+            // Avoid assembling the full research/standalone episode archive.
+            record["bee"] = BuildMetricEpisodeSideData(level, 0, options.EpisodeLogCategories);
+            record["human"] = BuildMetricEpisodeSideData(level, 1, options.EpisodeLogCategories);
+            RlEpisodeRecordWriter.WriteForArena(record, options.EpisodeLogCategories);
+            return;
+        }
+
         Dictionary<string, object> diagnostic = RlOneVsOneEpisodeDiagnostics.BuildEpisodeData(level);
         var bee = (Dictionary<string, object>)diagnostic["bee"];
         var human = (Dictionary<string, object>)diagnostic["human"];
         var elimination = new Dictionary<string, object>();
-        int beeSide = ConfigData.Configuration.BeeSide;
         int humanSide = ConfigData.Configuration.HumanSide;
         if (level.State.IsSideKilled(beeSide))
         {
@@ -1727,31 +1784,11 @@ internal sealed class RlOneVsOneEpisodeCoordinator : MonoBehaviour
             };
         }
 
-        RlEpisodeRecordWriter.WriteForArena(new Dictionary<string, object>
-        {
-            ["schema"] = 1,
-            ["episode"] = result.EpisodeNumber,
-            ["arena"] = GetArenaIndex(),
-            ["duration_s"] = result.DurationSeconds,
-            ["map_size"] = mapSize,
-            ["curriculum"] = RlOneVsOneTrainingBootstrap.HasCurriculum
-                ? new Dictionary<string, object>
-                {
-                    ["scheduled_stage"] = RlOneVsOneTrainingBootstrap.CurriculumScheduledStageFor(level),
-                    ["scenario_stage"] = RlOneVsOneTrainingBootstrap.CurriculumScenarioFor(level),
-                    ["replay"] = RlOneVsOneTrainingBootstrap.CurriculumScenarioFor(level) !=
-                                 RlOneVsOneTrainingBootstrap.CurriculumScheduledStageFor(level),
-                    ["replay_probability"] = RlOneVsOneTrainingBootstrap.CurriculumBattleProbabilityFor(level)
-                }
-                : null,
-            ["outcome"] = result.TimedOut ? "timeout"
-                : result.WinningSide == 0 ? "draw"
-                : result.WinningSide == beeSide ? "bee" : "human",
-            ["final_elimination"] = elimination,
-            ["environment"] = diagnostic["environment"],
-            ["bee"] = BuildUnifiedSideData(true, result, bee),
-            ["human"] = BuildUnifiedSideData(false, result, human)
-        }, RlOneVsOneTrainingBootstrap.OptionsFor(level).EpisodeLogCategories);
+        record["final_elimination"] = elimination;
+        record["environment"] = diagnostic["environment"];
+        record["bee"] = BuildUnifiedSideData(true, result, bee);
+        record["human"] = BuildUnifiedSideData(false, result, human);
+        RlEpisodeRecordWriter.WriteForArena(record, options.EpisodeLogCategories);
     }
 
     private int GetRetainedMiningTsvForWinningSide(int side, int winningSide)

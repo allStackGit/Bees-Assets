@@ -36,13 +36,16 @@ internal static class RlEpisodeRecordWriter
     {
         "samples", "error_sum_deg", "within_5deg",
         "first_fire_distance", "first_hit_distance", "shot_distance_samples", "shot_distance_sum",
-        "turret_alignment_samples", "turret_aligned"
+        "turret_alignment_samples", "turret_aligned",
+        "intercept_range_samples", "no_reachable_center_intercept",
+        "intercept_angle_samples", "intercept_error_sum_deg", "intercept_within_5deg"
     };
     private static readonly string[] DecisionAimFields =
     {
         "requested_samples", "fresh_aim_samples", "held_aim_samples",
         "requested_error_sum_deg", "requested_within_5deg",
-        "requested_within_15deg", "requested_within_30deg"
+        "requested_within_15deg", "requested_within_30deg",
+        "nearest_known_enemy_range_samples", "nearest_known_enemy_within_range"
     };
     private static readonly string[] DirectionFields =
     {

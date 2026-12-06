@@ -151,6 +151,7 @@ internal sealed class RlOneVsOneTrainingOptions
     internal bool MiningAsteroidsEnabled { get; private set; }
     internal bool CommunicationLoggingEnabled { get; private set; }
     internal bool EpisodeLoggingEnabled { get; private set; }
+    internal bool MetricLoggingControlled { get; private set; }
     internal RlEpisodeLogCategory EpisodeLogCategories { get; private set; }
     internal RlOneVsOneMatchupMode MatchupMode { get; private set; }
     internal IReadOnlyList<ConfigData.ShipTypes> BeeShipTypes => _beeShipTypes;
@@ -352,6 +353,7 @@ internal sealed class RlOneVsOneTrainingOptions
         if (metricLoggingMask.HasValue)
         {
             int mask = metricLoggingMask.Value;
+            options.MetricLoggingControlled = true;
             options.EpisodeLoggingEnabled = (mask & MetricEpisodeBit) != 0;
             options.EpisodeLogCategories = (RlEpisodeLogCategory)(mask & (int)RlEpisodeLogCategory.All);
         }
