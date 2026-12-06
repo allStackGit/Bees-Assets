@@ -8671,13 +8671,10 @@ def _poca_graph_bucket_packed_plan(plan, quantum, *, batch_size=None):
 
     scope = {"graph_padded": True}
     features = source.get("features")
+    feature_sizes = {}
     if features is not None:
-        scope["features"] = {}
         for name in ("fixed", "self_weapons", "faction"):
-            value = features[name]
-            if batch_size is not None and len(value) < batch_size:
-                value = torch.cat((value, value.new_zeros((batch_size-len(value), *value.shape[1:]))), dim=0)
-            scope["features"][name] = value
+            feature_sizes[name] = max(len(features[name]),batch_size or 0)
     old_sizes, new_sizes = {}, {}
     for name in names:
         entry = dict(source[name])
@@ -8690,8 +8687,7 @@ def _poca_graph_bucket_packed_plan(plan, quantum, *, batch_size=None):
             value = features[name]
             if len(value) != count:
                 raise RuntimeError("Compact graph features do not match occupied slots.")
-            scope["features"][name] = (value if size == count else
-                torch.cat((value, value.new_zeros((size-count, *value.shape[1:]))), dim=0))
+            feature_sizes[name] = size
         if batch_size is not None:
             entry["batch_size"] = int(batch_size)
         entry["single_occupied"] = False
@@ -8713,6 +8709,41 @@ def _poca_graph_bucket_packed_plan(plan, quantum, *, batch_size=None):
                 entry["attention_segments"] = (offsets, tile)
                 entry["attention_padding"] = quantum
         scope[name] = entry
+    if features is not None:
+        # Allocate the final padded feature layouts together. One batched
+        # copy and one batched zero replace per-family zero allocations
+        # and concatenation launches; unchanged families retain their view.
+        from collections import defaultdict
+        grouped = defaultdict(list)
+        packed = {}
+        for name,size in feature_sizes.items():
+            value = features[name]
+            if size == len(value):
+                packed[name] = value
+            elif value.requires_grad or value.device.type != "cuda":
+                packed[name] = torch.cat((value,value.new_zeros(
+                    (size-len(value),*value.shape[1:]))),dim=0)
+            else:
+                grouped[(value.device,value.dtype)].append((name,value,size))
+        with torch.no_grad():
+            for entries in grouped.values():
+                lengths = [size*math.prod(value.shape[1:]) for _,value,size in entries]
+                storage = entries[0][1].new_empty(sum(lengths))
+                offset = 0
+                prefixes,sources,tails = [],[],[]
+                for (name,value,size),length in zip(entries,lengths):
+                    destination = storage[offset:offset+length].view(size,*value.shape[1:])
+                    packed[name] = destination
+                    if len(value):
+                        prefixes.append(destination[:len(value)])
+                        sources.append(value)
+                    tails.append(destination[len(value):])
+                    offset += length
+                if prefixes:
+                    torch._foreach_copy_(prefixes,sources)
+                if tails:
+                    torch._foreach_zero_(tails)
+        scope["features"] = packed
     weapon = source.get("entity_weapon_sets")
     if weapon is not None:
         family_names = ("parent", "allies", "enemies")
