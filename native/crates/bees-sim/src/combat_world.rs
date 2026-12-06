@@ -451,6 +451,7 @@ pub enum CombatEvent {
         ship_id: i64,
         asteroid_damage: AsteroidDamage,
     },
+    AsteroidPlume { obstacle_id: i64, prefab_number: u8, position: Vec2 },
     AsteroidShardSpawned {
         parent_id: i64,
         shard_id: i64,
@@ -986,8 +987,16 @@ struct CombatWorldAsteroidPoolCheckpoint {
     free_piece_slots: Vec<usize>,
     pooled_pieces: Vec<FragmentPrototype>,
     delayed_kills: HashMap<i64, ScaledTimer>,
+    #[serde(default)]
+    pending_plumes: HashMap<i64, PendingAsteroidPlume>,
     pending_breakups: Vec<PendingAsteroidBreakup>,
     expired_asteroid_ids: Vec<i64>,
+}
+
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+struct PendingAsteroidPlume {
+    timer: ScaledTimer,
+    partner: Option<i64>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -1412,6 +1421,7 @@ pub struct CombatWorld {
     free_piece_slots: Vec<usize>,
     pooled_piece_prototypes: Vec<FragmentPrototype>,
     asteroid_delayed_kills: HashMap<i64, ScaledTimer>,
+    asteroid_pending_plumes: HashMap<i64, PendingAsteroidPlume>,
     expired_asteroid_ids: Vec<i64>,
     fleet_id_by_ship: HashMap<i64, i64>,
     /// Authoritative per-ship Bomb.Power, also for non-policy Fire Barges.
@@ -1623,6 +1633,7 @@ impl CombatWorld {
             free_piece_slots: Vec::new(),
             pooled_piece_prototypes: Vec::new(),
             asteroid_delayed_kills: HashMap::new(),
+            asteroid_pending_plumes: HashMap::new(),
             expired_asteroid_ids: Vec::new(),
             fleet_id_by_ship: HashMap::new(),
             fire_barge_bomb_powers: HashMap::new(),
@@ -2110,6 +2121,7 @@ impl CombatWorld {
                 free_piece_slots: self.free_piece_slots.clone(),
                 pooled_pieces: self.pooled_piece_prototypes.clone(),
                 delayed_kills: self.asteroid_delayed_kills.clone(),
+                pending_plumes: self.asteroid_pending_plumes.clone(),
                 pending_breakups: self.pending_asteroid_breakups.clone(),
                 expired_asteroid_ids: self.expired_asteroid_ids.clone(),
             },
@@ -2546,6 +2558,10 @@ impl CombatWorld {
                 id <= 0 || !active_obstacle_ids.contains(&id) ||
                 !timer.valid_recovery()
             ) ||
+            pools.pending_plumes.iter().any(|(&id, plume)|
+                id <= 0 || !pools.delayed_kills.contains_key(&id) ||
+                !plume.timer.valid_recovery() || plume.partner.is_some_and(|partner| partner <= 0)
+            ) ||
             pools.shard_families.iter().any(|(&id, &parent)|
                 id <= 0 || parent <= 0 || !pools.active_shards.contains_key(&id)
             ) ||
@@ -2938,6 +2954,7 @@ impl CombatWorld {
         self.free_piece_slots = pools.free_piece_slots;
         self.pooled_piece_prototypes = pools.pooled_pieces;
         self.asteroid_delayed_kills = pools.delayed_kills;
+        self.asteroid_pending_plumes = pools.pending_plumes;
         self.pending_asteroid_breakups = pools.pending_breakups;
         self.expired_asteroid_ids = pools.expired_asteroid_ids;
         let movement = snapshot.movement;
@@ -6121,6 +6138,15 @@ impl CombatWorld {
         let Some((first_damage, second_damage)) = resolve_asteroid_pair_damage(
             first_vitals, first.size_class, second_vitals, second.size_class,
         ) else { return };
+        let second_claims = second_damage.killed && (!first_damage.killed ||
+            second.size_class > first.size_class ||
+            (second.size_class == first.size_class && first_eligible));
+        let owner = if second_claims { second_id } else { first_id };
+        let partner = (second_claims == first_eligible).then_some(
+            if second_claims { first_id } else { second_id });
+        self.asteroid_pending_plumes.insert(owner, PendingAsteroidPlume {
+            timer: ScaledTimer::new(0.25, false, false), partner,
+        });
         self.events.push(CombatEvent::AsteroidsCollided {
             first_obstacle_id: first_id,
             second_obstacle_id: second_id,
@@ -6223,6 +6249,9 @@ impl CombatWorld {
                 }
             }
             if asteroid_damage.killed {
+                self.asteroid_pending_plumes.insert(asteroid_id, PendingAsteroidPlume {
+                    timer: ScaledTimer::new(0.15, false, false), partner: None,
+                });
                 // GotKilledInShipCollision uses the same 0.35s death timer.
                 self.asteroid_delayed_kills.entry(asteroid_id)
                     .or_insert_with(|| ScaledTimer::new(0.35, false, false));
@@ -6259,6 +6288,24 @@ impl CombatWorld {
     /// Sort due IDs because HashMap iteration order must never change the
     /// simulation's observable destruction/fragment event order.
     fn advance_asteroid_deaths(&mut self, dt: f32) {
+        let mut due_plumes = Vec::new();
+        for (&id, plume) in &mut self.asteroid_pending_plumes {
+            if let Some(due) = plume.timer.begin_update(dt) {
+                plume.timer.finish_update(due);
+                due_plumes.push(id);
+            }
+        }
+        due_plumes.sort_unstable();
+        for id in due_plumes {
+            let Some(plume) = self.asteroid_pending_plumes.remove(&id) else { continue };
+            let Some(body) = self.obstacle_body(id) else { continue };
+            let Some(prefab_number) = body.source_asteroid_prefab_number else { continue };
+            let mut position = body.pose.position;
+            if let Some(partner) = plume.partner.and_then(|id| self.obstacle_body(id)) {
+                position = (position + partner.pose.position) * 0.5;
+            }
+            self.events.push(CombatEvent::AsteroidPlume { obstacle_id: id, prefab_number, position });
+        }
         self.expired_asteroid_ids.clear();
         for (&entity_id, timer) in &mut self.asteroid_delayed_kills {
             if let Some(due) = timer.begin_update(dt) {
@@ -6318,6 +6365,7 @@ impl CombatWorld {
             self.pooled_shard_prototypes.push(prototype);
         }
         self.asteroid_delayed_kills.remove(&entity_id);
+        self.asteroid_pending_plumes.remove(&entity_id);
         self.nearby_asteroid_pairs.retain(|&(source, target)| {
             source != entity_id && target != entity_id
         });

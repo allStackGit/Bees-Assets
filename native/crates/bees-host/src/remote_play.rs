@@ -3119,7 +3119,7 @@ fn collect_remote_audio(
         let mut impact = None;
         let mut asteroid_plume = None;
         let (effect, point) = match event {
-            CombatEvent::AsteroidsCollided { .. } | CombatEvent::AsteroidHitShip { .. } => {
+            CombatEvent::AsteroidPlume { .. } => {
                 let cue: Option<crate::presentation::AsteroidPlumeCue> =
                     crate::presentation::asteroid_plume_cue(view.combat, event);
                 let Some(plume) = cue else { continue };

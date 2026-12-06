@@ -1691,47 +1691,14 @@ pub(crate) struct AsteroidPlumeCue {
 }
 
 pub(crate) fn asteroid_plume_cue(
-    combat: &CombatWorld, event: &CombatEvent,
+    _combat: &CombatWorld, event: &CombatEvent,
 ) -> Option<AsteroidPlumeCue> {
     match event {
-        CombatEvent::AsteroidsCollided {
-            first_obstacle_id, second_obstacle_id, first_damage, second_damage, first_initiated,
-        } if first_damage.killed || second_damage.killed => {
-            let first = combat.obstacle_body(*first_obstacle_id)?;
-            let second = combat.obstacle_body(*second_obstacle_id)?;
-            // A dying asteroid claims the plume when its partner survives,
-            // or when it is at least as large as its dying partner. Equal
-            // sizes use the partner's first callback.
-            let first_size = combat.obstacle(*first_obstacle_id)?.size_class;
-            let second_size = combat.obstacle(*second_obstacle_id)?.size_class;
-            let second_claims = second_damage.killed && (!first_damage.killed ||
-                second_size > first_size || (second_size == first_size && *first_initiated));
-            let (asteroid_id, prefab) = if second_claims {
-                (*second_obstacle_id, second.source_asteroid_prefab_number)
-            } else {
-                (*first_obstacle_id, first.source_asteroid_prefab_number)
-            };
+        CombatEvent::AsteroidPlume { obstacle_id, prefab_number, position } =>
             Some(AsteroidPlumeCue {
-                asteroid_id,
-                // The initiating asteroid clears LastHitAsteroid before
-                // the timer fires; its partner retains the midpoint target.
-                position: if second_claims == *first_initiated {
-                    (first.pose.position + second.pose.position) * 0.5
-                } else if second_claims { second.pose.position } else { first.pose.position },
-                clip: asteroid_plume_for_prefab(prefab?)?,
-                delay_seconds: 0.25,
-            })
-        }
-        CombatEvent::AsteroidHitShip { obstacle_id, asteroid_damage, .. }
-            if asteroid_damage.killed => {
-            let body = combat.obstacle_body(*obstacle_id)?;
-            Some(AsteroidPlumeCue {
-                asteroid_id: *obstacle_id,
-                position: body.pose.position,
-                clip: asteroid_plume_for_prefab(body.source_asteroid_prefab_number?)?,
-                delay_seconds: 0.15,
-            })
-        }
+                asteroid_id: *obstacle_id, position: *position,
+                clip: asteroid_plume_for_prefab(*prefab_number)?, delay_seconds: 0.0,
+            }),
         _ => None,
     }
 }
