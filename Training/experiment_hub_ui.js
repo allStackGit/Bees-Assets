@@ -2898,9 +2898,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     (identity.runtimeShas.length>1
                         ?' · compare matching evaluator groups only.':''); 
                 option.title=option.dataset.description;
-            }else option.dataset.category=(knownLearningMetrics.includes(key)||key.startsWith('group_')&&knownLearningMetrics.includes(key.slice(6)))
-                ?'Learning outcomes':knownPerformanceMetrics.includes(key)
-                    ?'Performance and resources':'Other recorded metrics';
+            }else option.dataset.category=metricCategory(key,'Other recorded metrics');
             return option;
         }));
         const keep=oldMetrics.filter(key=>metricOptions.some(m=>m.key===key));
@@ -6489,6 +6487,18 @@ document.addEventListener('DOMContentLoaded', () => {
         'mean_group_reward','mean_episode_steps','self_play_elo','self_play_win_rate',
         'policy_entropy','extrinsic_value_estimate','extrinsic_baseline_estimate',
         'evaluation_win_rate','evaluation_score_rate','evaluation_timeout_rate'];
+    // Use the same semantic families in Train and Compare. Adapter catalogs
+    // and recorded data still determine availability; categories do not.
+    function metricCategory(key, other) {
+        const name=key.startsWith('group_')?key.slice(6):key;
+        if(knownLearningMetrics.includes(key)||knownLearningMetrics.includes(name)||
+            /^(?:bee_|human_|eval_|evaluation_(?:win|score|timeout)_rate(?:_|$)|policy_entropy_|gradient_noise_|(?:actor|critic)_gradient_|policy_lag_|curriculum_|self_play_)/.test(name))
+            return 'Learning outcomes';
+        if(knownPerformanceMetrics.includes(key)||knownPerformanceMetrics.includes(name)||
+            Boolean(hubBeesDiagnosticMetricDescription(key)))
+            return 'Performance and resources';
+        return other;
+    }
     const knownPerformanceMetrics=[
         'total_ppo_updates','update_wall_time','elapsed_training_seconds',
         'training_steps_this_job','ppo_updates_this_job','environment_steps_per_second',
@@ -6860,9 +6870,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 :observed.has(key)?'Previously recorded by this saved configuration revision.'
                 :'Supported for this configuration; an individual run may not emit it.');
             option.selected=requested.has(key);
-            option.dataset.category=key.startsWith('eval_')||(knownLearningMetrics.includes(key)||key.startsWith('group_')&&knownLearningMetrics.includes(key.slice(6)))
-                ?'Learning outcomes':knownPerformanceMetrics.includes(key)||Boolean(hubBeesDiagnosticMetricDescription(key))
-                    ?'Performance and resources':'Other supported metrics';
+            option.dataset.category=metricCategory(key,'Other supported metrics');
             return option;
         }),force===true);
         if(changed)renderMetricPicker('hub-job-metrics','hub-job-metric-picker');
