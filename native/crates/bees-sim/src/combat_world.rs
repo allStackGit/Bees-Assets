@@ -892,6 +892,44 @@ struct AsteroidFragmentPoolWork {
     reused_piece_profiles: u64,
 }
 
+/// Source GameState registries preserve append order, which determines the
+/// order Stage.Pool receives objects during reset. Runtime IDs are not that
+/// order: authored IDs are arbitrary and recycled physics slots can move.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ActiveProfileOrder {
+    next_order: u64,
+    order_by_id: HashMap<i64, u64>,
+}
+
+impl ActiveProfileOrder {
+    fn insert(&mut self, id: i64) {
+        if self.order_by_id.contains_key(&id) { return; }
+        let order = self.next_order;
+        self.next_order = self.next_order.saturating_add(1);
+        self.order_by_id.insert(id, order);
+    }
+
+    fn remove(&mut self, id: i64) {
+        self.order_by_id.remove(&id);
+    }
+
+    fn ordered_ids(&self) -> Vec<i64> {
+        let mut ordered: Vec<_> = self.order_by_id.iter()
+            .map(|(&id, &order)| (order, id)).collect();
+        ordered.sort_unstable_by_key(|&(order, _)| order);
+        ordered.into_iter().map(|(_, id)| id).collect()
+    }
+
+    fn matches_ids(&self, ids: impl IntoIterator<Item = i64>) -> bool {
+        let ids: HashSet<_> = ids.into_iter().collect();
+        ids.len() == self.order_by_id.len() &&
+            ids.iter().all(|id| self.order_by_id.contains_key(id)) &&
+            self.order_by_id.values().copied().collect::<HashSet<_>>().len() == ids.len() &&
+            self.order_by_id.values().all(|&order| order < self.next_order)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StageAsteroidPoolCarryover {
     pub full_asteroid_profiles: usize,
@@ -1006,12 +1044,18 @@ struct CombatWorldPolicyCheckpoint {
 #[serde(deny_unknown_fields)]
 struct CombatWorldAsteroidPoolCheckpoint {
     active_full: HashMap<i64, FullAsteroidPrototype>,
+    #[serde(default)]
+    full_order: ActiveProfileOrder,
     pooled_full: Vec<FullAsteroidPrototype>,
     full_work: FullAsteroidPoolMeasurements,
     active_shards: HashMap<i64, FragmentPrototype>,
+    #[serde(default)]
+    shard_order: ActiveProfileOrder,
     pooled_shards: Vec<FragmentPrototype>,
     shard_families: HashMap<i64, i64>,
     pieces: Vec<AsteroidPieceState>,
+    #[serde(default)]
+    piece_order: ActiveProfileOrder,
     free_piece_slots: Vec<usize>,
     pooled_pieces: Vec<FragmentPrototype>,
     #[serde(default)]
@@ -1449,12 +1493,15 @@ pub struct CombatWorld {
     fragmentation: Option<AsteroidFragmentationConfig>,
     full_asteroid_stage: Option<FullAsteroidStage>,
     active_full_asteroid_profiles: HashMap<i64, FullAsteroidPrototype>,
+    full_asteroid_profile_order: ActiveProfileOrder,
     pooled_full_asteroid_profiles: Vec<FullAsteroidPrototype>,
     full_asteroid_pool_work: FullAsteroidPoolMeasurements,
     pending_asteroid_breakups: Vec<PendingAsteroidBreakup>,
     active_shard_prototypes: HashMap<i64, FragmentPrototype>,
+    shard_profile_order: ActiveProfileOrder,
     pooled_shard_prototypes: Vec<FragmentPrototype>,
     pieces: Vec<AsteroidPieceState>,
+    piece_profile_order: ActiveProfileOrder,
     free_piece_slots: Vec<usize>,
     pooled_piece_prototypes: Vec<FragmentPrototype>,
     fragment_pool_work: AsteroidFragmentPoolWork,
@@ -1663,12 +1710,15 @@ impl CombatWorld {
             fragmentation: None,
             full_asteroid_stage: None,
             active_full_asteroid_profiles: HashMap::new(),
+            full_asteroid_profile_order: ActiveProfileOrder::default(),
             pooled_full_asteroid_profiles: Vec::new(),
             full_asteroid_pool_work: FullAsteroidPoolMeasurements::default(),
             pending_asteroid_breakups: Vec::new(),
             active_shard_prototypes: HashMap::new(),
+            shard_profile_order: ActiveProfileOrder::default(),
             pooled_shard_prototypes: Vec::new(),
             pieces: Vec::new(),
+            piece_profile_order: ActiveProfileOrder::default(),
             free_piece_slots: Vec::new(),
             pooled_piece_prototypes: Vec::new(),
             fragment_pool_work: AsteroidFragmentPoolWork::default(),
@@ -2108,7 +2158,7 @@ impl CombatWorld {
 
     pub fn recovery_owners_checkpoint(&self) -> CombatWorldRecoveryOwnersCheckpoint {
         CombatWorldRecoveryOwnersCheckpoint {
-            schema_version: 18,
+            schema_version: 19,
             physics: Some(self.physics.checkpoint()),
             next_entity_id: self.next_entity_id,
             ships: self.ships.clone(),
@@ -2153,12 +2203,15 @@ impl CombatWorld {
             },
             asteroid_pools: CombatWorldAsteroidPoolCheckpoint {
                 active_full: self.active_full_asteroid_profiles.clone(),
+                full_order: self.full_asteroid_profile_order.clone(),
                 pooled_full: self.pooled_full_asteroid_profiles.clone(),
                 full_work: self.full_asteroid_pool_work,
                 active_shards: self.active_shard_prototypes.clone(),
+                shard_order: self.shard_profile_order.clone(),
                 pooled_shards: self.pooled_shard_prototypes.clone(),
                 shard_families: self.asteroid_shard_family.clone(),
                 pieces: self.pieces.clone(),
+                piece_order: self.piece_profile_order.clone(),
                 free_piece_slots: self.free_piece_slots.clone(),
                 pooled_pieces: self.pooled_piece_prototypes.clone(),
                 fragment_work: self.fragment_pool_work,
@@ -2243,7 +2296,7 @@ impl CombatWorld {
     pub fn prepare_recovery_owners(
         &self, mut snapshot: CombatWorldRecoveryOwnersCheckpoint,
     ) -> Result<CombatWorldRecoveryPrepared, CombatWorldError> {
-        if snapshot.schema_version != 18 {
+        if snapshot.schema_version != 19 {
             return Err(CombatWorldError::InvalidRecoveryCheckpoint);
         }
         if snapshot.surrendered_side.is_some_and(|side| !(1..=2).contains(&side)) ||
@@ -2587,16 +2640,20 @@ impl CombatWorld {
             pools.active_full.iter().any(|(&id, &profile)|
                 !active_obstacle_ids.contains(&id) || !full_valid(profile)
             ) ||
+            !pools.full_order.matches_ids(pools.active_full.keys().copied()) ||
             pools.pooled_full.iter().any(|&profile| !full_valid(profile)) ||
             pools.active_shards.iter().any(|(&id, &profile)|
                 !active_obstacle_ids.contains(&id) || !shard_valid(profile)
             ) ||
+            !pools.shard_order.matches_ids(pools.active_shards.keys().copied()) ||
             pools.pooled_shards.iter().any(|&profile| !shard_valid(profile)) ||
             pools.pooled_pieces.iter().any(|&profile|
                 profile.prefab_number == 0 || profile.prefab_number > 18 ||
                 profile.speed < 2
             ) ||
             pools.pieces.iter().any(|piece| !piece.valid_recovery()) ||
+            !pools.piece_order.matches_ids(pools.pieces.iter()
+                .filter(|piece| piece.active).map(|piece| piece.entity_id)) ||
             pools.delayed_kills.iter().any(|(&id, timer)|
                 id <= 0 || !active_obstacle_ids.contains(&id) ||
                 !timer.valid_recovery()
@@ -2993,12 +3050,15 @@ impl CombatWorld {
         self.automatic_weapon_measurements = snapshot.automatic_weapon_measurements;
         let pools = snapshot.asteroid_pools;
         self.active_full_asteroid_profiles = pools.active_full;
+        self.full_asteroid_profile_order = pools.full_order;
         self.pooled_full_asteroid_profiles = pools.pooled_full;
         self.full_asteroid_pool_work = pools.full_work;
         self.active_shard_prototypes = pools.active_shards;
+        self.shard_profile_order = pools.shard_order;
         self.pooled_shard_prototypes = pools.pooled_shards;
         self.asteroid_shard_family = pools.shard_families;
         self.pieces = pools.pieces;
+        self.piece_profile_order = pools.piece_order;
         self.free_piece_slots = pools.free_piece_slots;
         self.pooled_piece_prototypes = pools.pooled_pieces;
         self.fragment_pool_work = pools.fragment_work;
@@ -3464,8 +3524,8 @@ impl CombatWorld {
     /// Carry the real Stage's pooled asteroid instances into a newly
     /// assembled episode before its initial asteroids are spawned. Profiles
     /// retain their Create-time prefab and speed; the new Level still owns
-    /// map-local movement and health settings. Sorting active runtime IDs
-    /// reproduces the source obstacle-list release order before LIFO reuse.
+    /// map-local movement and health settings. Active objects are returned in
+    /// their original Stage registry order before the pool's LIFO reuse.
     pub fn inherit_stage_asteroid_pools(
         &mut self, previous: &Self,
     ) -> StageAsteroidPoolCarryover {
@@ -3482,11 +3542,10 @@ impl CombatWorld {
             self.full_asteroid_pool_work = previous.full_asteroid_pool_work;
             self.pooled_full_asteroid_profiles
                 .extend(previous.pooled_full_asteroid_profiles.iter().copied());
-            let mut active: Vec<_> = previous.active_full_asteroid_profiles
-                .iter().map(|(&id, &profile)| (id, profile)).collect();
-            active.sort_unstable_by_key(|(id, _)| *id);
             self.pooled_full_asteroid_profiles
-                .extend(active.into_iter().map(|(_, profile)| profile));
+                .extend(previous.full_asteroid_profile_order.ordered_ids()
+                    .into_iter().filter_map(|id|
+                        previous.active_full_asteroid_profiles.get(&id).copied()));
             carried.full_asteroid_profiles = self.pooled_full_asteroid_profiles.len();
         }
 
@@ -3503,20 +3562,19 @@ impl CombatWorld {
             self.fragment_pool_work = previous.fragment_pool_work;
             self.pooled_shard_prototypes
                 .extend(previous.pooled_shard_prototypes.iter().copied());
-            let mut active: Vec<_> = previous.active_shard_prototypes
-                .iter().map(|(&id, &profile)| (id, profile)).collect();
-            active.sort_unstable_by_key(|(id, _)| *id);
             self.pooled_shard_prototypes
-                .extend(active.into_iter().map(|(_, profile)| profile));
+                .extend(previous.shard_profile_order.ordered_ids()
+                    .into_iter().filter_map(|id|
+                        previous.active_shard_prototypes.get(&id).copied()));
 
             self.pooled_piece_prototypes
                 .extend(previous.pooled_piece_prototypes.iter().copied());
-            let mut active_pieces: Vec<_> = previous.pieces.iter()
+            let active_pieces: HashMap<_, _> = previous.pieces.iter()
                 .filter(|piece| piece.active)
                 .map(|piece| (piece.entity_id, piece.prototype)).collect();
-            active_pieces.sort_unstable_by_key(|(id, _)| *id);
             self.pooled_piece_prototypes
-                .extend(active_pieces.into_iter().map(|(_, profile)| profile));
+                .extend(previous.piece_profile_order.ordered_ids()
+                    .into_iter().filter_map(|id| active_pieces.get(&id).copied()));
             carried.shard_profiles = self.pooled_shard_prototypes.len();
             carried.piece_profiles = self.pooled_piece_prototypes.len();
         }
@@ -3579,6 +3637,7 @@ impl CombatWorld {
             self.full_asteroid_pool_work.created_profiles += 1;
         }
         self.active_full_asteroid_profiles.insert(id, profile);
+        self.full_asteroid_profile_order.insert(id);
         self.full_asteroid_pool_work.total_destination_draws +=
             u64::from(motion.destination_attempts);
         if !motion.destination_accepted {
@@ -4867,6 +4926,7 @@ impl CombatWorld {
             angular_velocity_degrees, Some(effective_max_health),
         )?;
         self.active_full_asteroid_profiles.insert(entity_id, profile);
+        self.full_asteroid_profile_order.insert(entity_id);
         Ok(())
     }
 
@@ -6527,9 +6587,11 @@ impl CombatWorld {
         // reactivation gives the profile a new world-local runtime ID.
         if let Some(prototype) = self.active_full_asteroid_profiles.remove(&entity_id) {
             self.pooled_full_asteroid_profiles.push(prototype);
+            self.full_asteroid_profile_order.remove(entity_id);
         }
         if let Some(prototype) = self.active_shard_prototypes.remove(&entity_id) {
             self.pooled_shard_prototypes.push(prototype);
+            self.shard_profile_order.remove(entity_id);
         }
         self.asteroid_delayed_kills.remove(&entity_id);
         self.asteroid_pending_plumes.remove(&entity_id);
@@ -6591,6 +6653,7 @@ impl CombatWorld {
             self.pieces[index].advance(dt);
             if !self.pieces[index].active {
                 let piece = &self.pieces[index];
+                self.piece_profile_order.remove(piece.entity_id);
                 self.pooled_piece_prototypes.push(piece.prototype);
                 self.free_piece_slots.push(index);
                 self.events.push(CombatEvent::AsteroidPieceEnded {
@@ -6668,6 +6731,7 @@ impl CombatWorld {
                     border.has_touched_map_border = true;
                 }
                 self.active_shard_prototypes.insert(shard_id, profile);
+                self.shard_profile_order.insert(shard_id);
                 self.events.push(CombatEvent::AsteroidShardSpawned {
                     parent_id: parent.parent_id,
                     shard_id,
@@ -6703,6 +6767,7 @@ impl CombatWorld {
                 } else {
                     self.pieces.push(piece);
                 }
+                self.piece_profile_order.insert(piece_id);
                 self.events.push(CombatEvent::AsteroidPieceSpawned {
                     parent_id: parent.parent_id,
                     piece_id,
