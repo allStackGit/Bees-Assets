@@ -435,6 +435,30 @@ if _PACKED_ATTENTION_TRITON:
             dw,db=partial.sum(dim=0).unbind(0)
             return dx,dw,db,None
 
+    @triton.jit
+    def _inference_small_mlp_fp32(X, W1, B1, W2, B2, Out,
+                                 STRIDE: tl.constexpr, K: tl.constexpr,
+                                 H: tl.constexpr, BK: tl.constexpr,
+                                 BH: tl.constexpr, S1: tl.constexpr,
+                                 S2: tl.constexpr):
+        # One row per workgroup. Keep both layers and their activations in
+        # registers; no hidden tensor or separate BLAS/activation launches.
+        row = tl.program_id(0)
+        k = tl.arange(0, BK)
+        h = tl.arange(0, BH)
+        x = tl.load(X + row*STRIDE + k, k<K, 0.0)
+        w1 = tl.load(W1 + h[:,None]*K + k[None,:],
+                     (h[:,None]<H)&(k[None,:]<K), 0.0)
+        b1 = tl.load(B1+h,h<H,0.0)
+        hidden = tl.sum(w1*x[None,:],1)+b1
+        hidden = tl.where(hidden>0.0,hidden,hidden*S1)
+        hidden = tl.where(h<H,hidden,0.0)
+        w2 = tl.load(W2 + h[:,None]*H + h[None,:],
+                     (h[:,None]<H)&(h[None,:]<H),0.0)
+        b2 = tl.load(B2+h,h<H,0.0)
+        output = tl.sum(w2*hidden[None,:],1)+b2
+        tl.store(Out+row*H+h,tl.where(output>0.0,output,output*S2),h<H)
+
     @triton.jit(do_not_specialize=["ROWS"])
     def _small_mlp_forward(X, W1, B1, W2, B2, HIDDEN, OUT, ROWS,
                            X_STRIDE: tl.constexpr, K: tl.constexpr, H: tl.constexpr,
@@ -691,6 +715,16 @@ if _PACKED_ATTENTION_TRITON:
                 if needs[2]:
                     db1 = d1.sum(dim=1).float()
             return dx,dw1,db1,dw2,db2
+
+    @triton.jit
+    def _singleton_inference_pool(X, Offsets, Out, WIDTH: tl.constexpr,
+                                  F: tl.constexpr):
+        row = tl.program_id(0)
+        start = tl.load(Offsets + row)
+        end = tl.load(Offsets + row + 1)
+        f = tl.arange(0, F)
+        value = tl.load(X + start * WIDTH + f, (end > start) & (f < WIDTH), 0.0)
+        tl.store(Out + row * WIDTH + f, value, f < WIDTH)
 
     @triton.jit
     def _packed_attention_forward_tile(
@@ -1302,7 +1336,7 @@ def prepare_packed_inference(policy, observations, *, compact=False, graph_bucke
     # Sparse family encoders otherwise evaluate at least two padded rows
     # per observation even when a family is empty. Retain geometric graph
     # buckets and the inert sentinel, but halve the minimum padded work.
-    quantum = max(4, batch_size)
+    quantum = max(4, batch_size // 4)
     scope = {"graph_padded": True} if graph_buckets else {}
     arrays = []
     segments = []
@@ -1336,9 +1370,11 @@ def prepare_packed_inference(policy, observations, *, compact=False, graph_bucke
         # graph for every four entities in each of six independent families.
         # The parent has at most one entity per observation.
         padding = 0
-        if graph_buckets:
-            minimum = batch_size+1 if name=="parent" else min(batch_size*count+1,quantum)
-            capacity = minimum
+        if graph_buckets and len(active):
+            # Empty families have their own zero-row graph layout: no dummy
+            # encoder, weapon, or attention work. Sparse nonempty families
+            # retain a bounded geometric capacity and a zero sentinel.
+            capacity = min(batch_size*count+1, quantum)
             while capacity <= len(active):
                 capacity *= 2
             capacity = min(capacity,batch_size*count+1)
@@ -1348,9 +1384,10 @@ def prepare_packed_inference(policy, observations, *, compact=False, graph_bucke
             graph_index_lengths[name] = index_length
         arrays.append((name, active))
         scope[name] = {"batch_size":batch_size, "slot_count":count,
-                       "single_occupied":bool(not graph_buckets and
-                                              (len(rows)<2 or np.all(rows[1:]!=rows[:-1])))}
-        if _PACKED_ATTENTION_TRITON and device.type == "cuda" and name != "parent" and (len(rows) or graph_buckets):
+                       "single_occupied":bool(
+                           (len(rows)<2 or np.all(rows[1:]!=rows[:-1]))
+                           and (not graph_buckets or np.all(selected[:,0]==1.0)))}
+        if _PACKED_ATTENTION_TRITON and device.type == "cuda" and name != "parent" and len(rows):
             counts = np.bincount(rows,minlength=batch_size)
             offsets = np.empty(batch_size+1,dtype=np.int64)
             offsets[0] = 0
@@ -1745,6 +1782,34 @@ def learner_linear_encoder(module, values):
 
 class _LearnerMLP(nn.Sequential):
     def forward(self, values):
+        if (_PACKED_ATTENTION_TRITON and _gpu_inference_plan_active()
+                and not torch.is_grad_enabled() and not torch.onnx.is_in_onnx_export()
+                and values.device.type=="cuda" and values.dtype==torch.float32
+                and values.ndim in (2,3) and values.stride(-1)==1
+                and (values.ndim==2 or values.is_contiguous())
+                and len(self)==4 and type(self[0]) is nn.Linear
+                and type(self[1]) is nn.LeakyReLU and type(self[2]) is nn.Linear
+                and type(self[3]) is nn.LeakyReLU
+                and all(layer.bias is not None and layer.weight.is_contiguous()
+                        and layer.bias.is_contiguous()
+                        and layer.weight.dtype==layer.bias.dtype==torch.float32
+                        for layer in (self[0],self[2]))
+                and self[0].in_features==values.shape[-1]
+                and 0<self[0].in_features<=64
+                and self[0].out_features==self[2].in_features==self[2].out_features
+                and 0<self[0].out_features<=64
+                and 0<values.numel()//values.shape[-1]<=128):
+            first,second = self[0],self[2]
+            flat = values if values.ndim==2 else values.reshape(-1,values.shape[-1])
+            rows,k = flat.shape
+            h = first.out_features
+            output = flat.new_empty((rows,h))
+            _inference_small_mlp_fp32[(rows,)](
+                flat,first.weight,first.bias,second.weight,second.bias,output,
+                flat.stride(0),k,h,triton.next_power_of_2(k),triton.next_power_of_2(h),
+                self[1].negative_slope,self[3].negative_slope,
+                num_warps=4,enable_fp_fusion=False)
+            return output.reshape(*values.shape[:-1],h)
         if (_PACKED_ATTENTION_TRITON and _LEARNER_BF16
                 and values.device.type == "cuda" and values.dtype == torch.float32
                 and torch.is_grad_enabled() and not torch.onnx.is_in_onnx_export()
@@ -2029,6 +2094,20 @@ class _MaskedAttentionPool(nn.Module):
             return entities.new_zeros(
                 (batch_size, entities.shape[1])
             )
+
+        # The host plan proves at most one binary-present entity per row.
+        # Softmax of one element is one: skip both learned projections and
+        # the attention reduction. The graph layout distinguishes this case.
+        if (_gpu_inference_plan_active() and padded and single_occupied
+                and _PACKED_ATTENTION_TRITON and segments is not None
+                and entities.device.type == "cuda" and entities.is_contiguous()):
+            offsets, _, _ = segments
+            width = int(entities.shape[1])
+            output = entities.new_empty((batch_size, width))
+            _singleton_inference_pool[(batch_size,)](
+                entities, offsets, output, width, triton.next_power_of_2(width),
+                num_warps=4)
+            return output
 
         q = (learner_linear(query, self.query.weight, self.query.bias)
              if projected_query is None else projected_query)
@@ -3039,7 +3118,9 @@ class BeesStructuredObservationEncoder(nn.Module):
                         and int(entry.get("batch_size", -1)) == raw.shape[0]
                         and int(entry.get("slot_count", -1)) == _slot_limit(name, full_count)
                         and isinstance(entry.get("active"), torch.Tensor)
-                        and not entry["active"].numel()):
+                        and (not entry["active"].numel() or
+                             (_gpu_inference_plan_active() and graph_padded
+                              and _PACKED_ATTENTION_TRITON and entry.get("single_occupied")))):
                     continue
                 layers.append((name, pool.query))
             if len(layers) > 1 and all(type(layer) is nn.Linear and layer.bias is not None
