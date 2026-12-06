@@ -84,6 +84,7 @@ class LocalInferencePool:
         self.overflow_fraction = 0.0
         self.owner_samples = {}
         self.owner_rates = {}
+        self.owner_latencies = {}
         self.routed_agents = 0
         self.overflow_agents = 0
         self.routes = {}
@@ -214,7 +215,7 @@ class LocalInferencePool:
         self.route_credit += self.overflow_fraction*count
         bound = max(16,count)
         self.route_credit = min(bound,self.route_credit)
-        if self.route_credit < max(8,count)*0.5:
+        if self.route_credit <= 0:
             return []
         # A busy priority owner is already a definitive negative admission
         # signal. Apply the same backoff as a refused RPC, rather than
@@ -229,14 +230,42 @@ class LocalInferencePool:
                       for wave in self._async_waves.values())
         if pending >= 2:
             return []
+        # Route each indivisible exact-policy cohort against the work
+        # already outstanding on both devices, not an all-or-nothing wave.
+        # The supervisor's measured route fraction remains a budget.
+        primary_rows = secondary_rows = 0
+        for wave in self._async_waves.values():
+            for i,owner in wave["owners"].items():
+                rows = len(wave["requests"][i][1])
+                if owner is self.primary:
+                    primary_rows += rows
+                else:
+                    secondary_rows += rows
+        primary_rate = max(1., self.owner_rates.get("primary", 1.))
+        secondary_rate = max(1., self.owner_rates.get("secondary", primary_rate))
         selected = []
+        # Account for the other requests in this wave as primary work
+        # until their individual routing decision proves otherwise.
+        primary_rows += sum(len(requests[i][1]) for i in range(start,stop))
         for i in eligible:
             key,steps,_ = requests[i]
+            rows = len(steps)
+            if self.route_credit < rows*0.5:
+                continue
+            p = self.owner_latencies.get("primary",0.) + primary_rows/primary_rate
+            q = self.owner_latencies.get("secondary",0.) + (secondary_rows+rows)/secondary_rate
+            # Retain occasional budgeted samples of an idle borrower;
+            # otherwise a stale slow sample can permanently exclude it.
+            probe = not secondary_rows and self.route_credit >= rows
+            if not probe and q >= p:
+                continue
             if not self._secondary_ready(key):
                 continue
             selected.append(i)
-            self.route_credit -= len(steps)
-            self.overflow_agents += len(steps)
+            primary_rows -= rows
+            secondary_rows += rows
+            self.route_credit -= rows
+            self.overflow_agents += rows
         self.route_credit = max(-bound,self.route_credit)
         return selected
 
@@ -338,8 +367,9 @@ class LocalInferencePool:
         self._async_next += 1
         owners = {i:self.secondary if i in selected else self.primary
                   for i in range(len(requests))}
+        now = time.monotonic()
         self._async_waves[wave_id] = {"requests":requests,"owners":owners,
-                                     "started":time.monotonic()}
+                                     "started":now,"submitted":{i:now for i in owners}}
         for client in (self.primary,self.secondary):
             if client is None:
                 continue
@@ -408,8 +438,13 @@ class LocalInferencePool:
                     self.retry_secondary[request[0][1]] = time.monotonic()+0.05
                     self._overflow_refused()
                     wave["owners"][index] = self.primary
+                    wave["submitted"][index] = time.monotonic()
                     self.primary.submit("infer-async",wave_id,((index,request),))
                     continue
+                name = "secondary" if client is self.secondary else "primary"
+                elapsed = max(0.,time.monotonic()-wave["submitted"].pop(index))
+                previous = self.owner_latencies.get(name,elapsed)
+                self.owner_latencies[name] = 0.85*previous+0.15*elapsed
                 if client is self.secondary:
                     self.overflow_retry_delay = 0.025
                 del wave["owners"][index]

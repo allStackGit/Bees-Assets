@@ -1371,8 +1371,10 @@ class ElasticWanBroker(base.WanActorBroker):
             reason = self.upload_admission_failure(incoming_steps)
             if reason is not None:
                 return None, reason
-            if not self.threaded_mode or self.max_policy_lag <= 0 or incoming_steps <= 0:
-                return None, None
+            # Every decoder claims a queue slot, even when an older
+            # sender omits the step-count header or policy lag is strict.
+            # Otherwise concurrent decoders can all pass admission and
+            # spend CPU validating payloads that cannot enter the queue.
             token = object()
             self._decode_admissions[token] = incoming_steps
             self._decoding_experiences += incoming_steps
@@ -1571,7 +1573,8 @@ class ElasticWanBroker(base.WanActorBroker):
                 item["policy_lag_at_submit"] = int(policy_lag)
                 item["collection_learner_update"] = self._collection_learner_update_locked(item["policy_versions"])
                 if decode_admission is not None:
-                    if self._decode_admissions.get(decode_admission) != step_count:
+                    claimed_steps = self._decode_admissions.get(decode_admission)
+                    if claimed_steps is None or (claimed_steps and claimed_steps != step_count):
                         raise ValueError("Upload experience count differs from decode admission.")
                     # Transfer the claim atomically into the accepted queue.
                     # The HTTP finally block safely releases unused claims.

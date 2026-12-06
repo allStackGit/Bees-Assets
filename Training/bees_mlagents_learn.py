@@ -855,8 +855,10 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
             if waves and len(waves)>=self._bees_inference_client.max_pending_waves:
                 return
         pending = getattr(self,"_bees_inference_workers",set())
+        retiring = getattr(self,"_bees_retiring_worker_id",None)
         idle_workers = [worker for worker in self.env_workers
-                        if not worker.waiting and worker.worker_id not in pending]
+                        if not worker.waiting and worker.worker_id not in pending
+                        and worker.worker_id != retiring]
         if not idle_workers:
             return
 

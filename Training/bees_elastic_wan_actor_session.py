@@ -713,7 +713,7 @@ class ElasticActorSession(worker.ActorSession):
         manager = self.manager
         local_worker_id = len(manager.env_workers) - 1
         target = manager.env_workers[local_worker_id]
-        if target.waiting:
+        if target.waiting or local_worker_id in getattr(manager,"_bees_inference_workers",()):
             return False
 
         previous_count = int(self.env_count)
@@ -762,11 +762,10 @@ class ElasticActorSession(worker.ActorSession):
         return True
 
     def _allow_early_dispatch(self):
-        return (self._desired_env_count()==self.env_count
-                and self._pending_scale_up is None
-                and self._pending_retirement is None
-                and not self._downscale_registration_pending
-                and not self._capacity_registration_pending)
+        # Existing workers are already registered and remain valid while
+        # a new candidate starts or an inactive tail is being reclaimed.
+        # A retiring tail is excluded from new dispatch separately.
+        return not self._capacity_registration_pending
 
     def _reconcile_env_count(self) -> bool:
         # A topology-only notification changes segmentation, not the live
@@ -781,16 +780,13 @@ class ElasticActorSession(worker.ActorSession):
         if self.manager is None or self._env_target_path is None:
             return False
         desired = self._desired_env_count()
-        if (desired!=self.env_count or self._pending_scale_up is not None
-                or self._pending_retirement is not None
-                or self._downscale_registration_pending
-                or self._capacity_registration_pending):
-            # An unsent action is not a Unity step, so the stock waiting
-            # flag cannot protect a worker that still owns an inference wave.
-            # Drain before altering the worker range or reusing a worker ID.
-            finish = getattr(self.manager,"_bees_finish_inference",None)
-            if finish is not None:
-                finish()
+        # Quiesce only the tail being retired. It remains in the active
+        # manager until its outstanding inference/step has completed and
+        # its completed trajectories have been queued. Appending a new
+        # worker does not invalidate existing workers' immutable waves.
+        self.manager._bees_retiring_worker_id = (
+            self.env_count-1 if desired<self.env_count and self.env_count>1 else None
+        )
         if self._pending_scale_up is not None and desired <= self.env_count:
             self._cancel_pending_scale_up()
         if not self._poll_retirement():
