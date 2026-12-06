@@ -464,6 +464,31 @@ impl NativeSceneAssets {
     where
         M: NativeLevelCommandContext + NativeLevelRewardMetadata,
     {
+        self.build_level_inner(authored, None)
+    }
+
+    /// Rebuild a completed Level while retaining its Stage-owned asteroid
+    /// pools. Carryover happens after the new map's settings are installed
+    /// but before its initial asteroids consume prefab or speed randomness.
+    pub fn build_level_with_stage_pools<M, A>(
+        &self,
+        authored: NativeAuthoredLevel<M, A>,
+        previous: &CombatWorld,
+    ) -> Result<World<NativeLevelState<M, A>>, NativeSceneBuildError>
+    where
+        M: NativeLevelCommandContext + NativeLevelRewardMetadata,
+    {
+        self.build_level_inner(authored, Some(previous))
+    }
+
+    fn build_level_inner<M, A>(
+        &self,
+        authored: NativeAuthoredLevel<M, A>,
+        previous: Option<&CombatWorld>,
+    ) -> Result<World<NativeLevelState<M, A>>, NativeSceneBuildError>
+    where
+        M: NativeLevelCommandContext + NativeLevelRewardMetadata,
+    {
         if authored.entities.is_empty() {
             return Err(NativeSceneBuildError::EmptyScene);
         }
@@ -477,6 +502,9 @@ impl NativeSceneAssets {
             &mut combat, authored.spawn_map_geometry,
         )
             .map_err(NativeSceneBuildError::Combat)?;
+        if let Some(previous) = previous {
+            combat.inherit_stage_asteroid_pools(previous);
+        }
         combat.shots_harmless = authored.shots_harmless;
         combat.configure_map_border_behavior(
             authored.lethal_map_borders, authored.constrain_map_borders,

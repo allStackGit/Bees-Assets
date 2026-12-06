@@ -872,6 +872,34 @@ pub struct FullAsteroidPoolMeasurements {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AsteroidFragmentPoolMeasurements {
+    pub active_shards: usize,
+    pub inactive_shards: usize,
+    pub active_pieces: usize,
+    pub inactive_pieces: usize,
+    pub created_shard_profiles: u64,
+    pub reused_shard_profiles: u64,
+    pub created_piece_profiles: u64,
+    pub reused_piece_profiles: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AsteroidFragmentPoolWork {
+    created_shard_profiles: u64,
+    reused_shard_profiles: u64,
+    created_piece_profiles: u64,
+    reused_piece_profiles: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StageAsteroidPoolCarryover {
+    pub full_asteroid_profiles: usize,
+    pub shard_profiles: usize,
+    pub piece_profiles: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AsteroidBorderState {
     pub has_touched_map_border: bool,
     pub has_entered_map: bool,
@@ -986,6 +1014,8 @@ struct CombatWorldAsteroidPoolCheckpoint {
     pieces: Vec<AsteroidPieceState>,
     free_piece_slots: Vec<usize>,
     pooled_pieces: Vec<FragmentPrototype>,
+    #[serde(default)]
+    fragment_work: AsteroidFragmentPoolWork,
     delayed_kills: HashMap<i64, ScaledTimer>,
     #[serde(default)]
     pending_plumes: HashMap<i64, PendingAsteroidPlume>,
@@ -1427,6 +1457,7 @@ pub struct CombatWorld {
     pieces: Vec<AsteroidPieceState>,
     free_piece_slots: Vec<usize>,
     pooled_piece_prototypes: Vec<FragmentPrototype>,
+    fragment_pool_work: AsteroidFragmentPoolWork,
     asteroid_delayed_kills: HashMap<i64, ScaledTimer>,
     asteroid_pending_plumes: HashMap<i64, PendingAsteroidPlume>,
     expired_asteroid_ids: Vec<i64>,
@@ -1640,6 +1671,7 @@ impl CombatWorld {
             pieces: Vec::new(),
             free_piece_slots: Vec::new(),
             pooled_piece_prototypes: Vec::new(),
+            fragment_pool_work: AsteroidFragmentPoolWork::default(),
             asteroid_delayed_kills: HashMap::new(),
             asteroid_pending_plumes: HashMap::new(),
             expired_asteroid_ids: Vec::new(),
@@ -2129,6 +2161,7 @@ impl CombatWorld {
                 pieces: self.pieces.clone(),
                 free_piece_slots: self.free_piece_slots.clone(),
                 pooled_pieces: self.pooled_piece_prototypes.clone(),
+                fragment_work: self.fragment_pool_work,
                 delayed_kills: self.asteroid_delayed_kills.clone(),
                 pending_plumes: self.asteroid_pending_plumes.clone(),
                 pending_breakups: self.pending_asteroid_breakups.clone(),
@@ -2968,6 +3001,7 @@ impl CombatWorld {
         self.pieces = pools.pieces;
         self.free_piece_slots = pools.free_piece_slots;
         self.pooled_piece_prototypes = pools.pooled_pieces;
+        self.fragment_pool_work = pools.fragment_work;
         self.asteroid_delayed_kills = pools.delayed_kills;
         self.asteroid_pending_plumes = pools.pending_plumes;
         self.pending_asteroid_breakups = pools.pending_breakups;
@@ -3425,6 +3459,83 @@ impl CombatWorld {
         }
         self.full_asteroid_stage = Some(stage);
         Ok(())
+    }
+
+    /// Carry the real Stage's pooled asteroid instances into a newly
+    /// assembled episode before its initial asteroids are spawned. Profiles
+    /// retain their Create-time prefab and speed; the new Level still owns
+    /// map-local movement and health settings. Sorting active runtime IDs
+    /// reproduces the source obstacle-list release order before LIFO reuse.
+    pub fn inherit_stage_asteroid_pools(
+        &mut self, previous: &Self,
+    ) -> StageAsteroidPoolCarryover {
+        let mut carried = StageAsteroidPoolCarryover::default();
+        let full_compatible = self.full_asteroid_stage.as_ref().zip(
+            previous.full_asteroid_stage.as_ref(),
+        ).is_some_and(|(next, prior)|
+            Arc::ptr_eq(&next.catalog, &prior.catalog) &&
+            next.prefabs == prior.prefabs &&
+            next.settings.asteroid_max_speed_exclusive ==
+                prior.settings.asteroid_max_speed_exclusive
+        );
+        if full_compatible {
+            self.full_asteroid_pool_work = previous.full_asteroid_pool_work;
+            self.pooled_full_asteroid_profiles
+                .extend(previous.pooled_full_asteroid_profiles.iter().copied());
+            let mut active: Vec<_> = previous.active_full_asteroid_profiles
+                .iter().map(|(&id, &profile)| (id, profile)).collect();
+            active.sort_unstable_by_key(|(id, _)| *id);
+            self.pooled_full_asteroid_profiles
+                .extend(active.into_iter().map(|(_, profile)| profile));
+            carried.full_asteroid_profiles = self.pooled_full_asteroid_profiles.len();
+        }
+
+        let fragment_compatible = self.fragmentation.as_ref().zip(
+            previous.fragmentation.as_ref(),
+        ).is_some_and(|(next, prior)|
+            Arc::ptr_eq(&next.catalog, &prior.catalog) &&
+            next.palette.shard_prefabs() == prior.palette.shard_prefabs() &&
+            next.palette.piece_prefabs() == prior.palette.piece_prefabs() &&
+            next.settings.asteroid_max_speed_exclusive ==
+                prior.settings.asteroid_max_speed_exclusive
+        );
+        if fragment_compatible {
+            self.fragment_pool_work = previous.fragment_pool_work;
+            self.pooled_shard_prototypes
+                .extend(previous.pooled_shard_prototypes.iter().copied());
+            let mut active: Vec<_> = previous.active_shard_prototypes
+                .iter().map(|(&id, &profile)| (id, profile)).collect();
+            active.sort_unstable_by_key(|(id, _)| *id);
+            self.pooled_shard_prototypes
+                .extend(active.into_iter().map(|(_, profile)| profile));
+
+            self.pooled_piece_prototypes
+                .extend(previous.pooled_piece_prototypes.iter().copied());
+            let mut active_pieces: Vec<_> = previous.pieces.iter()
+                .filter(|piece| piece.active)
+                .map(|piece| (piece.entity_id, piece.prototype)).collect();
+            active_pieces.sort_unstable_by_key(|(id, _)| *id);
+            self.pooled_piece_prototypes
+                .extend(active_pieces.into_iter().map(|(_, profile)| profile));
+            carried.shard_profiles = self.pooled_shard_prototypes.len();
+            carried.piece_profiles = self.pooled_piece_prototypes.len();
+        }
+        carried
+    }
+
+    pub fn asteroid_fragment_pool_measurements(&self)
+        -> AsteroidFragmentPoolMeasurements
+    {
+        AsteroidFragmentPoolMeasurements {
+            active_shards: self.active_shard_prototypes.len(),
+            inactive_shards: self.pooled_shard_prototypes.len(),
+            active_pieces: self.pieces.iter().filter(|piece| piece.active).count(),
+            inactive_pieces: self.pooled_piece_prototypes.len(),
+            created_shard_profiles: self.fragment_pool_work.created_shard_profiles,
+            reused_shard_profiles: self.fragment_pool_work.reused_shard_profiles,
+            created_piece_profiles: self.fragment_pool_work.created_piece_profiles,
+            reused_piece_profiles: self.fragment_pool_work.reused_piece_profiles,
+        }
     }
 
     /// Source Stage.Pool.GetCollisionAsteroidFromPool() followed by Setup.
@@ -6528,10 +6639,12 @@ impl CombatWorld {
             let breakup = AsteroidBreakup::for_size_class(parent.size_class);
             for _ in 0..breakup.collision_asteroid_shards {
                 let profile = if let Some(old) = self.pooled_shard_prototypes.pop() {
+                    self.fragment_pool_work.reused_shard_profiles += 1;
                     old
                 } else {
                     let palette = &self.fragmentation.as_ref()
                         .expect("validated fragmentation config").palette;
+                    self.fragment_pool_work.created_shard_profiles += 1;
                     new_shard_prototype(palette, settings, rng)
                 };
                 let (pose, velocity, angular_velocity) = spawn_fragment_motion(
@@ -6564,10 +6677,12 @@ impl CombatWorld {
 
             for _ in 0..breakup.asteroid_pieces {
                 let profile = if let Some(old) = self.pooled_piece_prototypes.pop() {
+                    self.fragment_pool_work.reused_piece_profiles += 1;
                     old
                 } else {
                     let palette = &self.fragmentation.as_ref()
                         .expect("validated fragmentation config").palette;
+                    self.fragment_pool_work.created_piece_profiles += 1;
                     new_piece_prototype(palette, settings, rng)
                 };
                 let (pose, velocity, angular_velocity) = spawn_fragment_motion(

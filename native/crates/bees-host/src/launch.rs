@@ -17829,19 +17829,21 @@ fn run_battle(
                 )?;
                 let authored = scene.into_exported_policy_only_level(setup)
                     .map_err(|error| contextual("replayed Level source", error))?;
-                let mut replacement = assets.build_level(authored)
-                    .map_err(|error| contextual("replayed Level assembly", error))?
-                    .state;
-                if let Some(workers) = navigation_workers {
-                    replacement.metadata.enable_navigation_workers(workers)
-                        .map_err(|error| contextual("episode navigation worker startup", error))?;
-                }
                 let old_world = host.simulation().world(index)
                     .ok_or_else(|| invalid("recycled world disappeared"))?;
                 let prior_reinforcements = old_world.state.events.reinforcement_arrivals();
                 let prior_idle_ticks = old_world.state.metadata.reinforcement_idle_ticks_skipped;
                 let prior_wakeup_scans = old_world.state.metadata.reinforcement_wakeup_scans;
                 let prior_queens = old_world.state.metadata.queen_controller_measurements;
+                let mut replacement = assets.build_level_with_stage_pools(
+                    authored, &old_world.state.combat,
+                )
+                    .map_err(|error| contextual("replayed Level assembly", error))?
+                    .state;
+                if let Some(workers) = navigation_workers {
+                    replacement.metadata.enable_navigation_workers(workers)
+                        .map_err(|error| contextual("episode navigation worker startup", error))?;
+                }
                 host.reset_world(index, seed, replacement)
                     .map_err(|error| contextual("guarded Level reset", error))?;
                 // Count only a successful ownership transfer. If reset

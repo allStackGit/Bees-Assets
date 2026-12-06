@@ -580,8 +580,8 @@ pub struct NativeRuntimeStatus {
     pub pending_hivemind_requests: usize,
     pub pending_store_commands: usize,
     pub pending_store_reconciliations: usize,
-    /// Current episode's ordinary asteroid pool, shared between game and RL.
-    /// These are gauges/cumulative episode counts, NOT global lifetime rates.
+    /// Stage-owned asteroid pool gauges. Work counts survive episode turnover
+    /// when the recreated Level uses the same Stage pool configuration.
     pub full_asteroids_active: usize,
     pub collision_asteroid_timer_spawns: u64,
     pub full_asteroid_profiles_cached: usize,
@@ -589,6 +589,16 @@ pub struct NativeRuntimeStatus {
     pub full_asteroid_profiles_reused: u64,
     pub full_asteroid_destination_draws: u64,
     pub full_asteroid_destination_exhaustions: u64,
+    /// Stage-owned fragment pools survive episode turnover; work counters
+    /// continue across those turnovers while active/inactive values are gauges.
+    pub asteroid_shards_active: usize,
+    pub asteroid_shards_cached: usize,
+    pub asteroid_shard_profiles_created: u64,
+    pub asteroid_shard_profiles_reused: u64,
+    pub asteroid_pieces_active: usize,
+    pub asteroid_pieces_cached: usize,
+    pub asteroid_piece_profiles_created: u64,
+    pub asteroid_piece_profiles_reused: u64,
 }
 
 /// Summary of one explicit bounded native rollout window, using the
@@ -1455,6 +1465,14 @@ impl NativeLevelBatchDriver {
             full_asteroid_profiles_reused: 0,
             full_asteroid_destination_draws: 0,
             full_asteroid_destination_exhaustions: 0,
+            asteroid_shards_active: 0,
+            asteroid_shards_cached: 0,
+            asteroid_shard_profiles_created: 0,
+            asteroid_shard_profiles_reused: 0,
+            asteroid_pieces_active: 0,
+            asteroid_pieces_cached: 0,
+            asteroid_piece_profiles_created: 0,
+            asteroid_piece_profiles_reused: 0,
         };
         for (index, slot) in self.worlds.iter().enumerate() {
             let world = simulation.world(index)
@@ -1547,6 +1565,15 @@ impl NativeLevelBatchDriver {
             status.full_asteroid_destination_draws += asteroids.total_destination_draws;
             status.full_asteroid_destination_exhaustions +=
                 asteroids.exhausted_destination_searches;
+            let fragments = world.state.combat.asteroid_fragment_pool_measurements();
+            status.asteroid_shards_active += fragments.active_shards;
+            status.asteroid_shards_cached += fragments.inactive_shards;
+            status.asteroid_shard_profiles_created += fragments.created_shard_profiles;
+            status.asteroid_shard_profiles_reused += fragments.reused_shard_profiles;
+            status.asteroid_pieces_active += fragments.active_pieces;
+            status.asteroid_pieces_cached += fragments.inactive_pieces;
+            status.asteroid_piece_profiles_created += fragments.created_piece_profiles;
+            status.asteroid_piece_profiles_reused += fragments.reused_piece_profiles;
             status.active_commands += events.active_command_count();
             status.queued_notifications +=
                 events.pending_notifications().len();

@@ -76,6 +76,14 @@ pub struct NativeHostGauges {
     pub full_asteroid_profiles_reused: u64,
     pub full_asteroid_destination_draws: u64,
     pub full_asteroid_destination_exhaustions: u64,
+    pub asteroid_shards_active: usize,
+    pub asteroid_shards_cached: usize,
+    pub asteroid_shard_profiles_created: u64,
+    pub asteroid_shard_profiles_reused: u64,
+    pub asteroid_pieces_active: usize,
+    pub asteroid_pieces_cached: usize,
+    pub asteroid_piece_profiles_created: u64,
+    pub asteroid_piece_profiles_reused: u64,
 }
 
 impl From<&NativeRuntimeStatus> for NativeHostGauges {
@@ -126,6 +134,14 @@ impl From<&NativeRuntimeStatus> for NativeHostGauges {
             full_asteroid_destination_draws: value.full_asteroid_destination_draws,
             full_asteroid_destination_exhaustions:
                 value.full_asteroid_destination_exhaustions,
+            asteroid_shards_active: value.asteroid_shards_active,
+            asteroid_shards_cached: value.asteroid_shards_cached,
+            asteroid_shard_profiles_created: value.asteroid_shard_profiles_created,
+            asteroid_shard_profiles_reused: value.asteroid_shard_profiles_reused,
+            asteroid_pieces_active: value.asteroid_pieces_active,
+            asteroid_pieces_cached: value.asteroid_pieces_cached,
+            asteroid_piece_profiles_created: value.asteroid_piece_profiles_created,
+            asteroid_piece_profiles_reused: value.asteroid_piece_profiles_reused,
         }
     }
 }
