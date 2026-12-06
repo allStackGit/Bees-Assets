@@ -877,7 +877,7 @@ class EventProgress:
                     ("graph_replays","count"),("graph_eager","count"),
                     ("graph_failures","count"),("graph_entries","count"),
                     ("graph_snapshot_reuses","count"),("graph_evictions","count"),
-                    ("graph_memory_skips","count"),("graph_capture_seconds","seconds"),
+                    ("graph_memory_skips","count"),("graph_admission_skips","count"),("graph_capture_seconds","seconds"),
                     ("graph_replay_gpu_seconds_sampled","seconds"),
                     ("graph_replay_samples","count"),("queue_depth","count"),
                     ("gpu_allocator_allocated_bytes","count"),

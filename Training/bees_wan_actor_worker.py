@@ -70,9 +70,9 @@ class LocalInferencePool:
     """
 
     def __init__(self, directory: Path):
-        self.primary = LocalInferenceClient(directory)
+        self.primary = LocalInferenceClient(directory, async_receive=True)
         secondary = os.environ.get("BEES_LOCAL_INFERENCE_OVERFLOW")
-        self.secondary = LocalInferenceClient(Path(secondary)) if secondary else None
+        self.secondary = LocalInferenceClient(Path(secondary), async_receive=True) if secondary else None
         control = os.environ.get("BEES_LOCAL_INFERENCE_ROUTE")
         self.control = Path(control) if control else None
         self.index = int(os.environ.get("BEES_LOCAL_INFERENCE_COLLECTOR_INDEX", "0"))
@@ -346,7 +346,7 @@ class LocalInferencePool:
         reader = getattr(step_queue,"_reader",None)
         if reader is None:
             return None
-        active = [client.connection for client in (self.primary,self.secondary)
+        active = [client.reply_ready for client in (self.primary,self.secondary)
                   if client is not None and self._owner_pending(client)]
         ready = wait([reader,*active],timeout=max(0.0,timeout))
         # An action reply immediately unblocks simulation. Do not let a
@@ -354,7 +354,7 @@ class LocalInferencePool:
         return reader in ready and not any(conn in ready for conn in active)
 
     def has_ready_reply(self):
-        return any(client.connection.poll(0)
+        return any(client.reply_ready.poll(0)
                    for client in (self.primary,self.secondary)
                    if client is not None and self._owner_pending(client))
 
@@ -371,7 +371,7 @@ class LocalInferencePool:
             now = time.monotonic()
             if any(now-wave["started"]>120 for wave in self._async_waves.values()):
                 raise TimeoutError("Local GPU inference wave stalled.")
-            active = {client.connection:client for client in (self.primary,self.secondary)
+            active = {client.reply_ready:client for client in (self.primary,self.secondary)
                       if client is not None and self._owner_pending(client)}
             if not active:
                 raise RuntimeError("Outstanding inference wave has no owner.")
@@ -417,7 +417,7 @@ class LocalInferencePool:
                 if not indices:
                     continue
                 client.submit("infer-stream",tuple(requests[i] for i in indices))
-                outstanding[client.connection] = (client,indices,set(range(len(indices))))
+                outstanding[client.reply_ready] = (client,indices,set(range(len(indices))))
             error = None
             while outstanding:
                 ready = wait(list(outstanding),timeout=120)
@@ -502,11 +502,22 @@ _INFERENCE_SHARED_MIN_BYTES = 16 * 1024
 class LocalInferenceClient:
     """Private job-local IPC with bounded asynchronous shared observation slots."""
 
-    def __init__(self, directory: Path):
+    def __init__(self, directory: Path, *, async_receive=False):
         from multiprocessing.connection import Client
 
         address, family, key = local_inference_endpoint(directory)
         self.connection = Client(address, family=family, authkey=key)
+        self.reply_ready = self.connection
+        self._receiver = None
+        if async_receive:
+            from multiprocessing import Pipe
+            self.reply_ready, self._reply_signal = Pipe(duplex=False)
+            self._reply_lock = threading.Lock()
+            self._received = collections.deque()
+            self._receive_stop = threading.Event()
+            self._receiver = threading.Thread(target=self._receive_loop, daemon=True,
+                                              name="bees-inference-receiver")
+            self._receiver.start()
         self._shared_path = None
         self._shared_mapping = None
         self._shared_waves = {}
@@ -558,10 +569,44 @@ class LocalInferenceClient:
         # Small requests and nonlocal platforms keep the single socket frame.
         self.connection.send_bytes(pickle.dumps(message, protocol=5))
 
+    def _receive_loop(self):
+        # Drain socket frames even while the rollout thread handles Unity
+        # steps or trajectories. Only that rollout thread applies replies
+        # and releases the original shared observation slots. The existing
+        # wave/cohort credits bound the number of outstanding replies.
+        while not self._receive_stop.is_set():
+            try:
+                if not self.connection.poll(0.1):
+                    continue
+                reply = pickle.loads(self.connection.recv_bytes(wan.MAX_DECOMPRESSED_PAYLOAD_BYTES))
+                error = None
+            except Exception as exc:
+                reply, error = None, exc
+            with self._reply_lock:
+                if self._receive_stop.is_set():
+                    return
+                was_empty = not self._received
+                self._received.append((reply, error))
+                if was_empty:
+                    # One readiness token per nonempty queue, not one per
+                    # message. A busy rollout cannot fill the signal pipe.
+                    self._reply_signal.send_bytes(b"r")
+            if error is not None:
+                return
+
     def receive(self):
-        if not self.connection.poll(120):
+        if not self.reply_ready.poll(120):
             raise TimeoutError("Local GPU inference owner did not respond.")
-        ok, result = pickle.loads(self.connection.recv_bytes(wan.MAX_DECOMPRESSED_PAYLOAD_BYTES))
+        if self._receiver is None:
+            ok, result = pickle.loads(self.connection.recv_bytes(wan.MAX_DECOMPRESSED_PAYLOAD_BYTES))
+        else:
+            with self._reply_lock:
+                reply, error = self._received.popleft()
+                if not self._received:
+                    self.reply_ready.recv_bytes()
+            if error is not None:
+                raise error
+            ok, result = reply
         if not ok:
             raise RuntimeError("Local GPU inference: " + result)
         if (isinstance(result, tuple) and len(result) == 4
@@ -585,8 +630,16 @@ class LocalInferenceClient:
 
     def close(self):
         try:
+            if self._receiver is not None:
+                self._receive_stop.set()
+                self._receiver.join(timeout=0.25)
             self.connection.close()
         finally:
+            if self._receiver is not None:
+                with self._reply_lock:
+                    self.reply_ready.close()
+                    self._reply_signal.close()
+                    self._received.clear()
             if self._shared_mapping is not None:
                 self._shared_mapping.close()
                 self._shared_mapping = None
@@ -721,7 +774,10 @@ class _InferenceGraphCache:
         self.enabled = True
         self.captures = self.replays = self.eager = self.failures = 0
         self.snapshot_reuses = 0
-        self.evictions = self.memory_skips = 0
+        self.evictions = self.memory_skips = self.admission_skips = 0
+        self.accesses = 0
+        self.last_used = {}
+        self.next_pressure_probe = 0
         self.capture_seconds = 0.0
         self.replay_gpu_seconds = 0.0
         self.replay_samples = 0
@@ -740,6 +796,7 @@ class _InferenceGraphCache:
             for key in tuple(mapping):
                 if key[0] == id(policy):
                     del mapping[key]
+                    self.last_used.pop(key,None)
 
     def stage(self, policy, layout, indices, features, device):
         torch = self.torch
@@ -776,8 +833,10 @@ class _InferenceGraphCache:
             self.eager += 1
             return forward(packed,masks),None
         inputs = plan["graph_inputs"]
+        self.accesses += 1
         entry = self.entries.get(key)
         if entry is not None:
+            self.last_used[key] = self.accesses
             graph,static,output,host = entry
             self.entries.move_to_end(key)
             # CPU staging already copied directly into the captured inputs.
@@ -800,12 +859,22 @@ class _InferenceGraphCache:
             self.candidates.popitem(last=False)
         pressure = (len(self.entries)>=self.max_entries
                     or torch.cuda.memory_reserved()>self.max_reserved)
-        # Cache pressure includes bytes as well as entry count. Requiring
-        # only four hits while byte-limited made layouts repeatedly evict
-        # one another even when the nominal entry limit was never reached.
-        if visits<(16 if pressure else 4):
+        # Protect the working set: accumulated misses alone are not proof
+        # that a new layout is worth destroying a frequently replayed graph.
+        # Limit expensive allocator trims/replacements to one per 256 calls
+        # under pressure, and replace only a genuinely cold LRU entry.
+        if visits<(32 if pressure else 4):
             self.eager += 1
             return forward(packed,masks),None
+        if pressure:
+            victim = next(iter(self.entries),None)
+            if (self.accesses<self.next_pressure_probe
+                    or (victim is not None and
+                        self.accesses-self.last_used[victim]<256)):
+                self.admission_skips += 1
+                self.eager += 1
+                return forward(packed,masks),None
+            self.next_pressure_probe = self.accesses+256
         # Retain bounded private pools on the borrowed GPU; the owner's
         # process allocator is also capped independently by the supervisor.
         # Capture only with physical room for a new graph and the existing
@@ -826,7 +895,8 @@ class _InferenceGraphCache:
                 self.eager += 1
                 return forward(packed,masks),None
             self.stream.synchronize()
-            self.entries.popitem(last=False)
+            victim,_ = self.entries.popitem(last=False)
+            self.last_used.pop(victim,None)
             self.evictions += 1
             torch.cuda.empty_cache()
             if torch.cuda.memory_reserved()>self.max_reserved:
@@ -850,6 +920,7 @@ class _InferenceGraphCache:
             self.enabled = False
             self.entries.clear()
             self.candidates.clear()
+            self.last_used.clear()
             print("[Bees local inference] Graph capture unavailable: "+str(exc)[:500],flush=True)
             self.eager += 1
             return forward(packed,masks),None
@@ -858,6 +929,7 @@ class _InferenceGraphCache:
         self.capture_seconds += time.perf_counter()-capture_started
         host = torch.empty(output.shape,dtype=output.dtype,device="cpu",pin_memory=True)
         self.entries[key] = (graph,inputs,output,host)
+        self.last_used[key] = self.accesses
         self.candidates.pop(key,None)
         return output,host
 
@@ -1307,6 +1379,7 @@ def run_local_inference_owner(directory: Path) -> int:
             "graph_snapshot_reuses": graph_cache.snapshot_reuses if graph_cache else 0,
             "graph_evictions": graph_cache.evictions,
             "graph_memory_skips": graph_cache.memory_skips,
+            "graph_admission_skips": graph_cache.admission_skips,
             "graph_capture_seconds": graph_cache.capture_seconds,
             "graph_replay_gpu_seconds_sampled": graph_cache.replay_gpu_seconds,
             "graph_replay_samples": graph_cache.replay_samples,

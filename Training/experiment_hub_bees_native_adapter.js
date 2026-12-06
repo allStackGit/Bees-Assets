@@ -256,7 +256,7 @@ const METRICS=Object.freeze(['training_steps','training_steps_this_job','elapsed
     ...['shared_inference','overflow_inference'].flatMap(prefix=>[
         'snapshot_fetches','snapshot_reuses','model_reuses','snapshot_fetch_seconds','spare_models',
         'graph_captures','graph_replays','graph_eager','graph_failures','graph_entries',
-        'graph_snapshot_reuses','graph_evictions','graph_memory_skips','graph_capture_seconds',
+        'graph_snapshot_reuses','graph_evictions','graph_memory_skips','graph_admission_skips','graph_capture_seconds',
         'graph_replay_gpu_seconds_sampled','graph_replay_samples','queue_depth',
         'gpu_allocator_allocated_bytes','gpu_allocator_reserved_bytes','gpu_allocator_peak_bytes',
         'request_decode_cpu_seconds','request_wire_bytes','request_messages','reply_encode_cpu_seconds',
