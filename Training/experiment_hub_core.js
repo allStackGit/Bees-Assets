@@ -1263,7 +1263,25 @@ function candidateEvaluationPolicy(job) {
 // Only compare policies that have actually been evaluated and remain the
 // exact bytes used for native checkpoint continuation. Training charts and
 // a checkpoint-ready flag alone cannot select a winning model.
-function validateBeesContinuation(parent,frozen) {
+function validateBeesContinuation(parent,frozen,machines=[]) {
+    const previousPins=parent.frozen_parameters||{};
+    const changedRuntime=['worker_sha256','worker_payload_sha256','runtime_version','wan_release_sha256']
+        .some(key=>previousPins[key]!==frozen[key]);
+    if(changedRuntime) {
+        // Upgrades are allowed only on the original connected learner,
+        // which advertises compatible immutable installed policy ABIs.
+        // Native launch independently verifies both runtime manifests.
+        const owner=machines.find(machine=>machine.id===parent.assigned_machine_id);
+        const entry=owner?.design_catalog?.bees_native;
+        if(owner?.status!=='connected'||entry?.worker_sha256!==frozen.worker_sha256||
+            entry.worker_payload_sha256!==frozen.worker_payload_sha256||
+            entry.runtime_version!==frozen.runtime_version||
+            entry.trainer_sha256!==frozen.trainer_sha256||
+            (frozen.wan_actors>0&&entry.wan_release_sha256!==frozen.wan_release_sha256)||
+            !Array.isArray(entry.compatible_opponent_runtimes)||
+            !entry.compatible_opponent_runtimes.includes(previousPins.runtime_version))
+            throw Error('Bees checkpoint upgrade requires the original connected learner and an installed compatible policy ABI.');
+    }
     if(parent.frozen_parameters?.curriculum||frozen.curriculum) {
         const old=parent.frozen_parameters;
         if(!old?.curriculum||!frozen.curriculum||
@@ -1276,14 +1294,12 @@ function validateBeesContinuation(parent,frozen) {
     if((parent.frozen_parameters?.wan_actors||0)>0||
         (frozen.wan_actors||0)>0) {
         if(!(parent.frozen_parameters?.wan_actors>0&&frozen.wan_actors>0)||
-            parent.frozen_parameters.worker_payload_sha256!==frozen.worker_payload_sha256||
-            parent.frozen_parameters.wan_release_sha256!==frozen.wan_release_sha256||
             parent.frozen_parameters.wan_key_fingerprint!==frozen.wan_key_fingerprint)
-            throw Error('WAN checkpoint continuation must keep identical Unity content and broker key across the original lineage.');
+            throw Error('WAN checkpoint continuation must preserve WAN mode and the trusted broker key.');
     }
-    for(const key of ['worker_sha256','worker_payload_sha256','trainer_sha256','runtime_version','seed']) {
+    for(const key of ['trainer_sha256','seed']) {
         if(parent.frozen_parameters?.[key]!==frozen[key])
-            throw Error('Bees checkpoint continuation must preserve the approved Unity executable, learner runtime, trainer and seed: '+key);
+            throw Error('Bees checkpoint continuation must preserve the trainer and seed: '+key);
     }
     // An inherited optimizer can retain its previous effective
     // learning-rate and momentum state. Do not advertise a new
@@ -9287,7 +9303,7 @@ class ExperimentHub {
                     {...selected.parameters,...beesWinnerOptimizer(candidate,value)},budget,
                     this.state.jobs,candidate.assigned_machine_id);
                 validateBeesNativeDefinition('bees_native',parameters,budget);
-                validateBeesContinuation(candidate,parameters);
+                validateBeesContinuation(candidate,parameters,this.snapshot().machines);
                 if(reuseWan) {
                     if(candidate.frozen_parameters.wan_actors!==selected.parameters.wan_actors)
                         throw Error('Every WAN candidate must have the same actor count as the continuation configuration.');
@@ -9585,7 +9601,7 @@ class ExperimentHub {
                 throw Error('This predecessor already has an active or unresolved successor.');
         }
         if(parent) {
-            if(project.id==='bees_native')validateBeesContinuation(parent,frozen);
+            if(project.id==='bees_native')validateBeesContinuation(parent,frozen,this.snapshot().machines);
             if(project.id==='courier'&&(
                 (parent.frozen_parameters?.shared_policy===true)!==(frozen.shared_policy===true)||
                 frozen.shared_policy===true&&parent.frozen_parameters?.seed!==frozen.seed))
