@@ -1292,6 +1292,7 @@ pub struct NativeLevelState<M, A> {
     /// timers while remaining queued for command timers at the next tick.
     scheduled_frame_deferred_asteroid_seconds: f32,
     scheduled_frame_deferred_chase_seconds: f32,
+    scheduled_frame_deferred_level_timer_seconds: f32,
     /// Reused sparse per-ship mining credit transaction. Events may contain
     /// multiple extractions for the same ship during one combat phase.
     mining_credit_totals: HashMap<i64, i32>,
@@ -1520,6 +1521,7 @@ impl<M, A> NativeLevelState<M, A> {
             scheduled_frame_fixed_elapsed_seconds: 0.0,
             scheduled_frame_deferred_asteroid_seconds: 0.0,
             scheduled_frame_deferred_chase_seconds: 0.0,
+            scheduled_frame_deferred_level_timer_seconds: 0.0,
             mining_credit_totals: HashMap::new(),
             mining_credit_order: Vec::new(),
         }
@@ -1600,11 +1602,118 @@ impl<M, A> NativeLevelState<M, A> {
         if !terminal && !self.scheduled_frame_has_physics_steps &&
             !self.events.is_failed()
         {
+            let timer_dt = self.scheduled_frame_current_delta_seconds;
+            self.command_input_measurements.level_timer_callbacks =
+                self.command_input_measurements.level_timer_callbacks.saturating_add(1);
+            self.command_input_measurements.level_timer_elapsed_microseconds =
+                self.command_input_measurements.level_timer_elapsed_microseconds
+                    .saturating_add((f64::from(timer_dt) * 1_000_000.0).round() as u64);
+            self.scheduled_frame_deferred_level_timer_seconds += timer_dt;
+
+            if self.events.has_active_commands() && !self.events.completed() {
+                if self.combat.uses_obstacle_navigation() &&
+                    self.events.commands().needs_live_formation_clearance_on_update(timer_dt)
+                {
+                    let asteroids = self.metadata.collision_asteroids_enabled();
+                    let navigation = self.metadata.navigation_mut();
+                    let static_changed = self.combat.static_navigation_needs_refresh(navigation);
+                    self.combat.refresh_world_navigation(navigation, static_changed, asteroids)
+                        .map_err(|error| format!("native no-step command navigation: {error:?}"))?;
+                    self.command_input_measurements.formation_clearance_refreshes += 1;
+                }
+                self.command_friendlies.clear();
+                if self.events.needs_live_command_friendlies_on_update(timer_dt) {
+                    self.metadata.collect_live_friendlies(
+                        &self.combat, self.events.roster(), self.events.commands(),
+                        &mut self.command_friendlies,
+                    ).map_err(|error| format!("native no-step command friendlies: {error:?}"))?;
+                    self.command_input_measurements.friendly_snapshots += 1;
+                    self.command_input_measurements.friendly_entries_supplied +=
+                        self.command_friendlies.len() as u64;
+                }
+                let previous_event_count = self.combat.events().len();
+                let previous_finished_count = self.events.latest_finished_commands().len();
+                let metadata = &self.metadata;
+                self.events.advance_timed_commands_for_rendered_frame(
+                    completed_tick, &mut self.combat, metadata.navigation(),
+                    &self.command_friendlies, random, timer_dt,
+                    |owner, enemy, combat, roster| metadata.circle_command_snapshot(combat, roster, owner, enemy),
+                    |owner, enemy, combat, roster, need| metadata.swipe_command_snapshot(combat, roster, owner, enemy, need),
+                    |owner, enemy, combat, roster, phase| metadata.aggressive_command_snapshot(combat, roster, owner, enemy, phase),
+                    |owner, enemy, combat, roster, need| metadata.bombing_command_snapshot(combat, roster, owner, enemy, need),
+                    |owner, enemy, combat, roster, need| metadata.charge_command_snapshot(combat, roster, owner, enemy, need),
+                    |owner, combat, squad| metadata.scouting_command_center(combat, owner, squad),
+                ).map_err(|error| format!("native no-step timed commands: {error:?}"))?;
+                if self.combat.events().len() > previous_event_count {
+                    self.metadata.register_scout_beacons(
+                        &self.combat, &self.combat.events()[previous_event_count..],
+                    ).map_err(|error| format!("native no-step scout beacon registration: {error:?}"))?;
+                    self.credit_mining_since(previous_event_count)
+                        .map_err(|error| format!("native no-step mining credit: {error:?}"))?;
+                }
+                let allocate_late_minion = &mut self.allocate_minion;
+                self.events.publish_timed_command_events_for_rendered_frame(
+                    completed_tick, &self.combat,
+                    &self.combat.events()[previous_event_count..],
+                    |mother, beacon| allocate_late_minion(mother, beacon),
+                ).map_err(|error| format!("native no-step timed command publication: {error:?}"))?;
+                for finished in &self.events.latest_finished_commands()[previous_finished_count..] {
+                    if !self.events.commands().has_active(finished.owner) {
+                        self.metadata.player_command_finished(finished.owner);
+                    }
+                }
+                if !self.events.completed() {
+                    use crate::commands::{CommandFinishCause, NativeCommandOrigin, NativeLocalCommandSource};
+                    use bees_hivemind::dispatch::LocalCommandKind;
+                    let withdrawal_finished = self.campaign_dialogue.as_ref().and_then(|dialogue|
+                        dialogue.withdrawing_pluto_scout().and_then(|scout| {
+                            let owner = self.events.roster().owning_squad(scout)?;
+                            self.events.latest_finished_commands()[previous_finished_count..]
+                                .iter().find(|order| order.owner == owner &&
+                                    order.selection.kind() == LocalCommandKind::MoveToPoint &&
+                                    matches!(order.selection.origin(), NativeCommandOrigin::Local(identity)
+                                        if identity.source == NativeLocalCommandSource::Scripted) &&
+                                    matches!(order.cause,
+                                        CommandFinishCause::ReachedSpecifiedDestination |
+                                        CommandFinishCause::MovementRouteUnavailable |
+                                        CommandFinishCause::Timeout))
+                                .map(|order| (scout, order.cause))
+                        }));
+                    if let Some((scout, cause)) = withdrawal_finished {
+                        let reached_exit = cause == CommandFinishCause::ReachedSpecifiedDestination &&
+                            self.combat.ship_cleared_south_edge(scout);
+                        if reached_exit {
+                            if let Some(dialogue) = &mut self.campaign_dialogue {
+                                dialogue.record_pluto_scout_arrival();
+                            }
+                        } else {
+                            self.combat.stop_ship_game_movement(scout)
+                                .map_err(|error| format!("native no-step Pluto scout stop: {error:?}"))?;
+                            if let Some(dialogue) = &mut self.campaign_dialogue {
+                                let cue = dialogue.begin_pluto_scout_report();
+                                dialogue.set_cue(cue);
+                                self.events.queue_campaign_dialogue(completed_tick, cue)
+                                    .map_err(|error| format!("native no-step Pluto dialogue: {error:?}"))?;
+                            }
+                        }
+                    }
+                }
+                if !self.events.completed() {
+                    let withdrawing = self.campaign_dialogue.as_ref().and_then(|dialogue|
+                        dialogue.withdrawing_pluto_scout().map(|scout|
+                            (scout, dialogue.pluto_scout_alarm_active(completed_tick))));
+                    self.metadata.advance_scripted_commands(
+                        &mut self.combat, &mut self.events, random,
+                        completed_tick, withdrawing,
+                    ).map_err(|error| format!("native no-step scripted commands: {error:?}"))?;
+                }
+                environment_changed = true;
+            }
             let chase_commands_attempted = self.metadata.advance_player_chase(
                 &mut self.combat, &mut self.events, random,
                 completed_tick, self.scheduled_frame_current_delta_seconds,
             ).map_err(|error| format!("native no-step player chase timer: {error:?}"))?;
-            environment_changed = chase_commands_attempted > 0;
+            environment_changed |= chase_commands_attempted > 0;
             if environment_changed {
                 self.apply_command_squad_speeds();
             }
@@ -1620,6 +1729,7 @@ impl<M, A> NativeLevelState<M, A> {
             self.scheduled_frame_elapsed_seconds = 0.0;
             self.scheduled_frame_deferred_asteroid_seconds = 0.0;
             self.scheduled_frame_deferred_chase_seconds = 0.0;
+            self.scheduled_frame_deferred_level_timer_seconds = 0.0;
         }
         Ok(environment_changed)
     }
@@ -1909,6 +2019,15 @@ where
                 delta
             }
         });
+        let level_timer_delta = timer_update_delta.map(|delta| {
+            if state.rendered_frame_clock_active {
+                (delta - std::mem::take(
+                    &mut state.scheduled_frame_deferred_level_timer_seconds,
+                )).max(0.0)
+            } else {
+                delta
+            }
+        });
         let player_chase_delta = timer_update_delta.map(|delta| {
             if state.rendered_frame_clock_active {
                 (delta - std::mem::take(
@@ -1918,7 +2037,7 @@ where
                 delta
             }
         });
-        if let Some(delta) = timer_update_delta {
+        if let Some(delta) = level_timer_delta {
             state.command_input_measurements.level_timer_callbacks =
                 state.command_input_measurements.level_timer_callbacks.saturating_add(1);
             state.command_input_measurements.level_timer_elapsed_microseconds =
@@ -2209,10 +2328,10 @@ where
                 owner, &state.survivor_offsets,
             );
         }
-        if timer_update_delta.is_some() && state.events.has_active_commands() &&
+        if level_timer_delta.is_some() && state.events.has_active_commands() &&
             !state.events.completed()
         {
-            let timer_dt = timer_update_delta.expect("checked frame timer update");
+            let timer_dt = level_timer_delta.expect("checked frame timer update");
             // Formation clearance is needed before destination planning,
             // even when no ship has submitted a pathfinding job yet.
             if state.combat.uses_obstacle_navigation() &&

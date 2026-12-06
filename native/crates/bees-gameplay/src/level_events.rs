@@ -1833,6 +1833,54 @@ impl NativeLevelEventProcessor {
     /// command needs a new random destination. No fake hull-derived
     /// Squad.GetPosition is allowed in the native game.
     pub fn advance_timed_commands_with_scouting_center(
+        &mut self, completed_tick: u64, world: &mut CombatWorld,
+        navigation: &NavigationRuntime, friendlies: &[NativeFriendlySquad],
+        random: &mut RandomStream, dt: f32,
+        circle_snapshot: impl FnMut(SquadLifetime, SquadLifetime, &mut CombatWorld, &NativeSquadRoster)
+            -> Result<NativeCircleCommandSnapshot, GameCommandError>,
+        swipe_snapshot: impl FnMut(SquadLifetime, SquadLifetime, &mut CombatWorld, &NativeSquadRoster, bool)
+            -> Result<NativeSwipeCommandSnapshot, GameCommandError>,
+        aggressive_snapshot: impl FnMut(SquadLifetime, SquadLifetime, &mut CombatWorld, &NativeSquadRoster, NativeAggressiveSnapshotPhase)
+            -> Result<NativeAggressiveCommandSnapshot, GameCommandError>,
+        bombing_snapshot: impl FnMut(SquadLifetime, SquadLifetime, &CombatWorld, &NativeSquadRoster, bool)
+            -> Result<NativeBombingTimerSnapshot, GameCommandError>,
+        charge_snapshot: impl FnMut(SquadLifetime, SquadLifetime, &CombatWorld, &NativeSquadRoster, bool)
+            -> Result<NativeChargeTimerSnapshot, GameCommandError>,
+        scouting_center: impl FnMut(SquadLifetime, &CombatWorld, &crate::squads::NativeSquadEntry)
+            -> Result<Vec2, GameCommandError>,
+    ) -> Result<(), NativeLevelEventError> {
+        self.advance_timed_commands_internal(
+            completed_tick, world, navigation, friendlies, random, dt,
+            circle_snapshot, swipe_snapshot, aggressive_snapshot,
+            bombing_snapshot, charge_snapshot, scouting_center, false,
+        )
+    }
+
+    pub(crate) fn advance_timed_commands_for_rendered_frame(
+        &mut self, completed_tick: u64, world: &mut CombatWorld,
+        navigation: &NavigationRuntime, friendlies: &[NativeFriendlySquad],
+        random: &mut RandomStream, dt: f32,
+        circle_snapshot: impl FnMut(SquadLifetime, SquadLifetime, &mut CombatWorld, &NativeSquadRoster)
+            -> Result<NativeCircleCommandSnapshot, GameCommandError>,
+        swipe_snapshot: impl FnMut(SquadLifetime, SquadLifetime, &mut CombatWorld, &NativeSquadRoster, bool)
+            -> Result<NativeSwipeCommandSnapshot, GameCommandError>,
+        aggressive_snapshot: impl FnMut(SquadLifetime, SquadLifetime, &mut CombatWorld, &NativeSquadRoster, NativeAggressiveSnapshotPhase)
+            -> Result<NativeAggressiveCommandSnapshot, GameCommandError>,
+        bombing_snapshot: impl FnMut(SquadLifetime, SquadLifetime, &CombatWorld, &NativeSquadRoster, bool)
+            -> Result<NativeBombingTimerSnapshot, GameCommandError>,
+        charge_snapshot: impl FnMut(SquadLifetime, SquadLifetime, &CombatWorld, &NativeSquadRoster, bool)
+            -> Result<NativeChargeTimerSnapshot, GameCommandError>,
+        scouting_center: impl FnMut(SquadLifetime, &CombatWorld, &crate::squads::NativeSquadEntry)
+            -> Result<Vec2, GameCommandError>,
+    ) -> Result<(), NativeLevelEventError> {
+        self.advance_timed_commands_internal(
+            completed_tick, world, navigation, friendlies, random, dt,
+            circle_snapshot, swipe_snapshot, aggressive_snapshot,
+            bombing_snapshot, charge_snapshot, scouting_center, true,
+        )
+    }
+
+    fn advance_timed_commands_internal(
         &mut self,
         completed_tick: u64,
         world: &mut CombatWorld,
@@ -1858,6 +1906,7 @@ impl NativeLevelEventProcessor {
         scouting_center: impl FnMut(
             SquadLifetime, &CombatWorld, &crate::squads::NativeSquadEntry,
         ) -> Result<Vec2, GameCommandError>,
+        allow_same_tick: bool,
     ) -> Result<(), NativeLevelEventError> {
         if self.is_failed() {
             return Err(NativeLevelEventError::FailedLevel);
@@ -1866,7 +1915,7 @@ impl NativeLevelEventProcessor {
         // once-per-step ordering here too, not only in the caller's
         // Simulation/GameRules integration.
         if completed_tick.checked_add(1) != Some(self.next_tick) ||
-            self.last_advanced_command_tick == Some(completed_tick) {
+            (!allow_same_tick && self.last_advanced_command_tick == Some(completed_tick)) {
             self.failed = true;
             return Err(NativeLevelEventError::MissingOrRepeatedTick {
                 expected: self.next_tick.saturating_sub(1),
@@ -1906,15 +1955,36 @@ impl NativeLevelEventProcessor {
     pub fn publish_timed_command_events(
         &mut self, completed_tick: u64, world: &CombatWorld,
         events: &[CombatEvent],
+        allocate_minion: impl FnMut(SquadLifetime, i64) -> Result<SquadLifetime, SquadRosterError>,
+    ) -> Result<(), NativeLevelEventError> {
+        self.publish_timed_command_events_internal(
+            completed_tick, world, events, allocate_minion, false,
+        )
+    }
+
+    pub(crate) fn publish_timed_command_events_for_rendered_frame(
+        &mut self, completed_tick: u64, world: &CombatWorld,
+        events: &[CombatEvent],
+        allocate_minion: impl FnMut(SquadLifetime, i64) -> Result<SquadLifetime, SquadRosterError>,
+    ) -> Result<(), NativeLevelEventError> {
+        self.publish_timed_command_events_internal(
+            completed_tick, world, events, allocate_minion, true,
+        )
+    }
+
+    fn publish_timed_command_events_internal(
+        &mut self, completed_tick: u64, world: &CombatWorld,
+        events: &[CombatEvent],
         mut allocate_minion: impl FnMut(SquadLifetime, i64)
             -> Result<SquadLifetime, SquadRosterError>,
+        allow_same_tick: bool,
     ) -> Result<(), NativeLevelEventError> {
         if self.is_failed() || self.completed() {
             return Err(NativeLevelEventError::FailedLevel);
         }
         if completed_tick.checked_add(1) != Some(self.next_tick) ||
             self.last_advanced_command_tick != Some(completed_tick) ||
-            self.last_published_timed_tick == Some(completed_tick) {
+            (!allow_same_tick && self.last_published_timed_tick == Some(completed_tick)) {
             self.failed = true;
             return Err(NativeLevelEventError::MissingOrRepeatedTick {
                 expected: self.next_tick.saturating_sub(1),
