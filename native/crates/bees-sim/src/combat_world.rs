@@ -997,6 +997,8 @@ struct CombatWorldAsteroidPoolCheckpoint {
 struct PendingAsteroidPlume {
     timer: ScaledTimer,
     partner: Option<i64>,
+    #[serde(default)]
+    retired_partner_position: Option<Vec2>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -2560,7 +2562,8 @@ impl CombatWorld {
             ) ||
             pools.pending_plumes.iter().any(|(&id, plume)|
                 id <= 0 || !pools.delayed_kills.contains_key(&id) ||
-                !plume.timer.valid_recovery() || plume.partner.is_some_and(|partner| partner <= 0)
+                !plume.timer.valid_recovery() || plume.partner.is_some_and(|partner| partner <= 0) ||
+                plume.retired_partner_position.is_some_and(|point| !point.is_finite())
             ) ||
             pools.shard_families.iter().any(|(&id, &parent)|
                 id <= 0 || parent <= 0 || !pools.active_shards.contains_key(&id)
@@ -6145,7 +6148,7 @@ impl CombatWorld {
         let partner = (second_claims == first_eligible).then_some(
             if second_claims { first_id } else { second_id });
         self.asteroid_pending_plumes.insert(owner, PendingAsteroidPlume {
-            timer: ScaledTimer::new(0.25, false, false), partner,
+            timer: ScaledTimer::new(0.25, false, false), partner, retired_partner_position: None,
         });
         self.events.push(CombatEvent::AsteroidsCollided {
             first_obstacle_id: first_id,
@@ -6251,6 +6254,7 @@ impl CombatWorld {
             if asteroid_damage.killed {
                 self.asteroid_pending_plumes.insert(asteroid_id, PendingAsteroidPlume {
                     timer: ScaledTimer::new(0.15, false, false), partner: None,
+                    retired_partner_position: None,
                 });
                 // GotKilledInShipCollision uses the same 0.35s death timer.
                 self.asteroid_delayed_kills.entry(asteroid_id)
@@ -6302,8 +6306,10 @@ impl CombatWorld {
             let Some(body) = self.obstacle_body(id) else { continue };
             let Some(prefab_number) = body.source_asteroid_prefab_number else { continue };
             let mut position = body.pose.position;
-            if let Some(partner) = plume.partner.and_then(|id| self.obstacle_body(id)) {
-                position = (position + partner.pose.position) * 0.5;
+            let partner_position = plume.partner.and_then(|id| self.obstacle_body(id))
+                .map(|body| body.pose.position).or(plume.retired_partner_position);
+            if let Some(partner_position) = partner_position {
+                position = (position + partner_position) * 0.5;
             }
             self.events.push(CombatEvent::AsteroidPlume { obstacle_id: id, prefab_number, position });
         }
@@ -6347,6 +6353,12 @@ impl CombatWorld {
         let obstacle = &mut self.obstacles[index];
         let entity_id = obstacle.entity_id;
         let size_class = obstacle.size_class;
+        let position = self.physics.obstacles()[index].pose.position;
+        for plume in self.asteroid_pending_plumes.values_mut() {
+            if plume.partner == Some(entity_id) {
+                plume.retired_partner_position = Some(position);
+            }
+        }
         if let Some(vitals) = &mut obstacle.vitals {
             vitals.is_dead = true;
         }
