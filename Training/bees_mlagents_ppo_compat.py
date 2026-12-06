@@ -4487,6 +4487,37 @@ def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
     return cache, result
 
 
+def _poca_pack_resident_scalar_fields(cache):
+    """Keep homogeneous PPO targets contiguous in a single gather source."""
+    from mlagents.torch_utils import torch
+
+    if cache is None or cache.get("storage") != "cuda":
+        return
+    fields = [(cache, key) for key in ("advantages", "movement_activity")]
+    fields += [(cache[key], name) for key in ("returns", "old_values", "old_baselines")
+               for name in cache[key]]
+    fields = [(owner, name, owner[name]) for owner, name in fields
+              if owner[name] is not None and owner[name].device.type == "cuda"
+              and owner[name].dtype == torch.float32
+              and owner[name].ndim == 1 and len(owner[name]) == cache["size"]]
+    if len(fields) < 2 or len({value.device for _, _, value in fields}) != 1:
+        return
+    # All these fields are read-only for the frozen update. Preserve their
+    # original contiguous 1-D shape, including on the stock cache readers.
+    # One row-index selection now gathers every scalar reward head and
+    # advantage/movement field across every epoch.
+    try:
+        packed = torch.stack([value for _, _, value in fields])
+    except torch.cuda.OutOfMemoryError:
+        return
+    rows = {}
+    for index, (owner, name, _) in enumerate(fields):
+        value = packed[index]
+        owner[name] = value
+        rows[id(value)] = index
+    cache["_resident_scalar_pack"] = (packed, rows)
+
+
 def _poca_resident_observation_shard(cache, indices, device, budget):
     """Retain immutable focal rows and the exact unique group pool on one GPU.
 
@@ -5615,12 +5646,26 @@ def _select_poca_update_tensor_cache(
     # Mixed CPU/GPU caches need at most one shuffled row-index tensor per
     # device, not a synchronous index transfer for every action/reward head.
     device_indices = {index_device: index_tensor}
-    def take(tensor):
-        local_index = device_indices.get(tensor.device)
+    scalar_pack = cache.get("_resident_scalar_pack")
+    selected_scalars = None
+
+    def index_on(target):
+        local_index = device_indices.get(target)
         if local_index is None:
-            local_index = device_indices[tensor.device] = torch.as_tensor(
-                indices, dtype=torch.long, device=tensor.device)
-        selected = tensor.index_select(0, local_index)
+            local_index = device_indices[target] = torch.as_tensor(
+                indices, dtype=torch.long, device=target)
+        return local_index
+
+    def take(tensor):
+        nonlocal selected_scalars
+        if scalar_pack is not None and id(tensor) in scalar_pack[1]:
+            if selected_scalars is None:
+                backing = scalar_pack[0]
+                selected_scalars = transfer_tensor(
+                    backing.index_select(1, index_on(backing.device)),
+                    device, non_blocking=non_blocking)
+            return selected_scalars[scalar_pack[1][id(tensor)]]
+        selected = tensor.index_select(0, index_on(tensor.device))
         if selected.device == device:
             return selected
         if (
@@ -11008,6 +11053,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 ),
             )
         from mlagents.torch_utils import default_device, torch
+        _poca_pack_resident_scalar_fields(tensor_cache)
         workspace_baseline = None
         if workspace_shape is not None and default_device().type == "cuda":
             workspace_baseline = int(torch.cuda.memory_allocated())
