@@ -821,7 +821,8 @@ fn source_terrain_layers() -> Option<&'static Vec<(usize, SourceTerrainLayer)>> 
         let catalog: serde_json::Value = serde_json::from_str(include_str!(
             "../../../../assets/unity-freeplay-environment.json")).ok()?;
         let forest = catalog.get("layouts")?.get("Forest")?.as_array()?;
-        let children = forest.iter().find_map(|item| item.get("visual_children"))?.clone();
+        let children = forest.iter().find(|item| item.get("visual_prefab_guid").and_then(|value| value.as_str()) ==
+            Some("ae1039ce8a41d7444af952a5f2b8d702"))?.get("visual_children")?.clone();
         let mut layers: Vec<SourceTerrainLayer> = serde_json::from_value(children).ok()?;
         if layers.len() != 26 || layers.iter().any(|layer|
             layer.scale != [1.0, 1.0, 0.0] || layer.color != [1.0; 4] ||

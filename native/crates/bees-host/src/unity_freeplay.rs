@@ -355,6 +355,8 @@ struct LegacyStaticObstacle {
     shape: LegacyStaticShape,
     #[serde(default)]
     visual_children: Vec<serde_json::Value>,
+    #[serde(default)]
+    visual_prefab_guid: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -426,11 +428,12 @@ fn add_named_terrain(
     for obstacle in source.walls {
         let entity_id = next_identity(last_id)?;
         wall_ids.push(entity_id);
-        let LegacyStaticObstacle { position, rotation_degrees, health, shape, visual_children } = obstacle;
-        let visual = if visual_children.is_empty() { None } else if visual_children.len() == 26 {
-            Some(1)
-        } else {
-            return Err(invalid("unknown composite terrain artwork"));
+        let LegacyStaticObstacle { position, rotation_degrees, health, shape, visual_children,
+            visual_prefab_guid } = obstacle;
+        let visual = match (visual_prefab_guid.as_deref(), visual_children.len()) {
+            (None, 0) => None,
+            (Some("ae1039ce8a41d7444af952a5f2b8d702"), 26) => Some(1),
+            _ => return Err(invalid("unknown composite terrain artwork")),
         };
         match shape {
             LegacyStaticShape::Box { corners } if visual.is_none() => layout.add_static_boxes.push(NativePlacedStaticBox {

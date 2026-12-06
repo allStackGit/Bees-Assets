@@ -3766,7 +3766,6 @@ fn current_state(
             "mining_prefab": if object.kind == ObstacleKind::MiningAsteroid {
                 body.source_mining_prefab_number
             } else { None },
-            "terrain_visual": body.source_terrain_visual,
             "health": if map.is_some() && !disclose_health {
                 None
             } else {
@@ -3776,6 +3775,11 @@ fn current_state(
             "max_health": map.filter(|_| disclose_health).map(|object| object.max_health),
             "range_visible": range_visible,
         });
+        // Only the composite source terrain carries this cosmetic identity.
+        // Avoid adding a null field to every asteroid and wall on each frame.
+        if let Some(visual) = body.source_terrain_visual {
+            projection["terrain_visual"] = json!(visual);
+        }
         if object.kind == ObstacleKind::CollisionAsteroid &&
             object.vitals.is_some_and(|vitals|
                 (vitals.health as f32 / vitals.effective_max_health as f32) < 0.5)

@@ -129,7 +129,7 @@ function staticObstacle(guid, layout) {
     }
     const visualChildren = parent ? [] : childSprites(source, name);
     return { ...asset.default_pose, health: asset.authored_health, shape,
-        ...(visualChildren.length ? { visual_children: visualChildren } : {}) };
+        ...(visualChildren.length ? { visual_prefab_guid: guid, visual_children: visualChildren } : {}) };
 }
 
 function stageNumber(property) {
