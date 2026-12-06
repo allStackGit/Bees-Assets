@@ -6980,9 +6980,9 @@ document.addEventListener('DOMContentLoaded', () => {
         saveView();
         return true;
     }
-    // Shared inventory: only verified immutable checkpoints from the same
-    // player release, never mutable latest-model paths or optimizer state.
-    async function beesFrozenCheckpointChoices(payload) {
+    // Shared inventory: verified immutable checkpoints whose source policy
+    // ABI is approved by the machine that owns their model bytes.
+    async function beesFrozenCheckpointChoices(parameters) {
         const response=await fetch('/api/hub/progress?project_id=bees_native',{cache:'no-store'});
         const data=await response.json();
         if(!response.ok)throw Error(data.error||'Checkpoint history unavailable');
@@ -6994,8 +6994,17 @@ document.addEventListener('DOMContentLoaded', () => {
             const coordinate=step===0?'checkpoint 0 (untrained)':'checkpoint '+(step??'?');
             choices.push(new Option(hubJobLabel(job)+' · '+coordinate+' · '+sha.slice(0,8)+' · '+job.assigned_machine_id,JSON.stringify(pin)));
         };
-        for(const job of state.jobs.filter(j=>j.project_id==='bees_native'&&
-            payload&&j.frozen_parameters?.worker_payload_sha256===payload)) {
+        for(const job of state.jobs.filter(j=>{
+            if(j.project_id!=='bees_native'||!parameters?.worker_payload_sha256)return false;
+            const source=j.frozen_parameters||{};
+            const owner=state.machines.find(machine=>machine.id===j.assigned_machine_id);
+            const entry=owner?.design_catalog?.bees_native;
+            const current=owner?.status==='connected'&&entry?.runtime_version===parameters.runtime_version&&
+                entry.worker_payload_sha256===parameters.worker_payload_sha256;
+            return current&&Array.isArray(entry.compatible_opponent_runtimes)
+                ?entry.compatible_opponent_runtimes.includes(source.runtime_version)
+                :source.worker_payload_sha256===parameters.worker_payload_sha256;
+        })) {
             const baseline=job.bees_baseline_checkpoint;
             if(baseline)add(job,baseline.checkpoint_sha256,baseline.steps_completed);
             if(job.checkpoint_ready_verified||job.checkpoint_stop_verified)
@@ -7064,7 +7073,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 loadedRevision=null;save.disabled=true;
                 if(!config){roster.replaceChildren();message.textContent='Save a Bees Design first.';return;}
                 try {
-                    const choices=await beesFrozenCheckpointChoices(config.parameters.worker_payload_sha256);
+                    const choices=await beesFrozenCheckpointChoices(config.parameters);
                     if(id!==serial)return;
                     const selected=config.parameters.historical_opponents||[];
                     const wanted=new Set(selected.map(key));
@@ -7089,7 +7098,9 @@ document.addEventListener('DOMContentLoaded', () => {
         refreshSelectOptions(target,configs.map(c=>new Option(c.name+' · revision '+c.revision,c.id)));
         if(configs.some(c=>c.id===prior))target.value=prior;
         const config=configs.find(c=>c.id===target.value);
-        const revision=config?config.id+':'+config.revision:null;
+        const revision=config?JSON.stringify([config.id,config.revision,state.machines.map(machine=>
+            [machine.id,machine.status,machine.design_catalog?.bees_native?.runtime_version,
+                machine.design_catalog?.bees_native?.compatible_opponent_runtimes])]):null;
         if(panel.beesRevision!==revision) {
             panel.beesRevision=revision;
             void panel.beesRefresh();
@@ -7146,8 +7157,8 @@ document.addEventListener('DOMContentLoaded', () => {
             const refresh=async()=>{
                 const serial=++refreshSerial;
                 try {
-                    const payload=state.configurations.find(c=>c.id===target.value)?.parameters?.worker_payload_sha256;
-                    const frozen=await beesFrozenCheckpointChoices(payload);
+                    const parameters=state.configurations.find(c=>c.id===target.value)?.parameters;
+                    const frozen=await beesFrozenCheckpointChoices(parameters);
                     if(serial!==refreshSerial)return;
                     const selected=new Set([...roster.selectedOptions].map(o=>o.value));
                     const choices=[...['pursuit','strafe','stationary'].map(name=>new Option('Scripted '+name,'scripted:'+name)),...frozen];
@@ -7203,8 +7214,11 @@ document.addEventListener('DOMContentLoaded', () => {
         refreshSelectOptions(reuse,[new Option('Create new definition',''),...configs.filter(c=>
             c.parameters?.evaluation_profile==='design-v1').map(c=>new Option(c.name+' · revision '+c.revision,c.id))]);
         if([...reuse.options].some(o=>o.value===prior))reuse.value=prior;
-        const payload=configs.find(c=>c.id===$('hub-bees-suite-target').value)?.parameters?.worker_payload_sha256;
-        const inventory=JSON.stringify([payload,...state.jobs.filter(j=>j.project_id==='bees_native').map(j=>
+        const parameters=configs.find(c=>c.id===$('hub-bees-suite-target').value)?.parameters;
+        const capabilities=state.machines.map(machine=>[machine.id,machine.status,
+            machine.design_catalog?.bees_native?.runtime_version,
+            machine.design_catalog?.bees_native?.compatible_opponent_runtimes]);
+        const inventory=JSON.stringify([parameters?.worker_payload_sha256,parameters?.runtime_version,capabilities,...state.jobs.filter(j=>j.project_id==='bees_native').map(j=>
             [j.id,j.bees_baseline_checkpoint?.checkpoint_sha256,j.checkpoint_model_sha256,
                 j.checkpoint_ready_verified,j.checkpoint_stop_verified,j.evaluation_archive_ack])]);
         if(editor.beesInventory!==inventory) {

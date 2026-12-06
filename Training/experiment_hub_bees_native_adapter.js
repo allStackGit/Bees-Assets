@@ -37,6 +37,46 @@ function fileHash(source) {
     }finally{fs.closeSync(fd);}
     return digest.digest('hex');
 }
+// Recover the semantic policy ABI from the source job's content-addressed
+// installed runtime, not from the mutable checkout or the current player hash.
+function installedPolicyAbi(root,installedRoot,expectedVersion=null) {
+    if(path.dirname(root)!==installedRoot||fs.realpathSync(root)!==root)
+        throw Error('Frozen Bees runtime is missing or redirected.');
+    const read=(name,limit)=>{
+        const file=path.join(root,name);
+        if(fs.realpathSync(file)!==file||!fs.statSync(file).isFile()||
+            fs.statSync(file).size>limit)throw Error('Invalid frozen Bees runtime metadata.');
+        return fs.readFileSync(file);
+    };
+    const manifest=JSON.parse(read('bees-runtime-manifest.json',2*1024*1024));
+    const version=manifest.runtime_version;
+    if(manifest.schema_version!==1||!SHA.test(String(version||''))||
+        expectedVersion!==null&&version!==expectedVersion||
+        read('bees-runtime-version.txt',128).toString('ascii').trim()!==version||
+        !Array.isArray(manifest.files)||manifest.files.some(entry=>
+            !entry||typeof entry.path!=='string'||!/^[A-Za-z0-9_.-]+$/.test(entry.path)||
+            !SHA.test(String(entry.sha256||''))||!Number.isSafeInteger(entry.size)||entry.size<0))
+        throw Error('Invalid frozen Bees runtime identity.');
+    // Match bees_release_runtime.py's canonical, sorted-key manifest digest.
+    const files=manifest.files.map(({path,sha256,size})=>({path,sha256,size}));
+    if(new Set(files.map(file=>file.path)).size!==files.length||
+        crypto.createHash('sha256').update(JSON.stringify({files})).digest('hex')!==version)
+        throw Error('Frozen Bees runtime manifest failed integrity verification.');
+    const file=files.find(entry=>entry.path==='continual_learning_config.json');
+    const bytes=read('continual_learning_config.json',1024*1024);
+    if(!file||file.size!==bytes.length||
+        crypto.createHash('sha256').update(bytes).digest('hex')!==file.sha256)
+        throw Error('Frozen Bees policy ABI configuration failed integrity verification.');
+    const config=JSON.parse(bytes);
+    const keys=['policy_abi_version','observation_schema_version','action_schema_version'];
+    if(config.behavior_name!=='BeesRL1v1'||keys.some(key=>
+        !Number.isSafeInteger(config[key])||config[key]<1)||
+        typeof config.policy_signature!=='string'||config.policy_signature.length>12000||
+        !config.policy_signature.startsWith('bees-rl-v'+config.policy_abi_version+'|'))
+        throw Error('Missing frozen Bees policy ABI.');
+    return {version,abi:JSON.stringify([config.behavior_name,...keys.map(key=>config[key]),
+        config.policy_signature])};
+}
 function trustedFile(raw,description,executable=false,preservePath=false) {
     if(typeof raw!=='string'||!path.isAbsolute(raw)||!SAFE_PATH.test(raw))
         throw Error(description+' requires a safe, absolute installed path.');
@@ -321,6 +361,16 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
         project,python,artifactRoot:artifacts,workerSha:fileHash(worker),
         runtimeArchive,runtimeSha256,runtimeVersion,runtimeBuildId,
     });
+    const installedRoot=path.join(artifacts,'_immutable_runtime','installed');
+    const currentPolicyAbi=installedPolicyAbi(pinned.root,installedRoot,pinned.runtimeVersion).abi;
+    const compatibleOpponentRuntimes=new Set([pinned.runtimeVersion]);
+    for(const entry of fs.readdirSync(installedRoot,{withFileTypes:true})) {
+        if(!entry.isDirectory())continue;
+        try {
+            const source=installedPolicyAbi(path.join(installedRoot,entry.name),installedRoot);
+            if(source.abi===currentPolicyAbi)compatibleOpponentRuntimes.add(source.version);
+        }catch { /* Older, incomplete or incompatible cache entries are not advertised. */ }
+    }
     const trainer=trustedFile(pinned.trainer,'Frozen Bees trainer YAML');
     const training=trustedFile(pinned.training,'Frozen Bees ML-Agents learner');
     const runner=trustedFile(pinned.runner,'Frozen Bees native Hub runner');
@@ -467,8 +517,12 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
             if(fs.realpathSync(sourceJob)!==sourceJob||fs.statSync(sourceJob).size>65536)
                 throw Error('Frozen opponent job definition is unavailable.');
             const job=JSON.parse(fs.readFileSync(sourceJob,'utf8'));
-            if(job.job_id!==opponent.job_id||job.game_payload_sha256!==approved.worker_payload_sha256)
-                throw Error('Frozen opponent belongs to an incompatible Unity release.');
+            if(job.job_id!==opponent.job_id||!SHA.test(String(job.runtime_version||''))||
+                typeof job.trainer_source!=='string')
+                throw Error('Frozen opponent job identity or immutable runtime is unavailable.');
+            const sourceAbi=installedPolicyAbi(path.dirname(job.trainer_source),installedRoot,job.runtime_version);
+            if(sourceAbi.abi!==currentPolicyAbi)
+                throw Error('Frozen opponent belongs to an incompatible Bees observation/action policy ABI.');
             const completed=path.join(sourceRoot,'checkpoint-evaluations','completed',opponent.model_sha256,'model.onnx');
             const baseline=path.join(sourceRoot,'checkpoint-evaluations','baseline','model.onnx');
             let source=[completed,baseline].find(file=>fs.existsSync(file)&&
@@ -554,6 +608,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
             runtime_version:approved.runtime_version,
             trainer_sha256:approved.trainer_sha256,
             worker_payload_sha256:approved.worker_payload_sha256,
+            compatible_opponent_runtimes:[...compatibleOpponentRuntimes].sort(),
             ...(historicalCheckpointPool?{historical_checkpoint_pool:true}:{}),
             ...(factionEvaluation?{faction_balanced_evaluation:true}:{}),
             ...(curriculumSampling?{curriculum_experience_sampling:true}:{}),

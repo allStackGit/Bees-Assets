@@ -7345,9 +7345,18 @@ class ExperimentHub {
             ]) {
                 if(typeof opponent==='string')continue;
                 const job=this.state.jobs.find(j=>j.id===opponent.job_id&&j.project_id==='bees_native');
-                if(!job||job.assigned_machine_id!==opponent.machine_id||
-                    job.frozen_parameters?.worker_payload_sha256!==params.worker_payload_sha256)
-                    throw Error('Frozen Bees opponent must belong to a compatible, locally owned source job.');
+                if(!job||job.assigned_machine_id!==opponent.machine_id)
+                    throw Error('Frozen Bees opponent must belong to its locally owned source job.');
+                const source=job.frozen_parameters||{};
+                const owner=this.snapshot().machines.find(machine=>machine.id===opponent.machine_id);
+                const entry=owner?.design_catalog?.bees_native;
+                const current=owner?.status==='connected'&&entry?.runtime_version===params.runtime_version&&
+                    entry.worker_payload_sha256===params.worker_payload_sha256;
+                const compatible=current&&Array.isArray(entry.compatible_opponent_runtimes)
+                    ?entry.compatible_opponent_runtimes.includes(source.runtime_version)
+                    :source.worker_payload_sha256===params.worker_payload_sha256;
+                if(!compatible)
+                    throw Error('Frozen Bees opponent requires a compatible policy ABI on its connected learner.');
                 const final=job.checkpoint_model_sha256===opponent.model_sha256&&
                     (job.checkpoint_ready_verified===true||job.checkpoint_stop_verified===true);
                 const evaluated=this.evaluationHistory.load(job.id,job.project_id).records.some(

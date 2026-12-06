@@ -313,7 +313,14 @@ function validateCatalog(raw,installed=[],approved={}) {
             throw Error('Invalid Bees curriculum sampling capability.');
         if(entry.faction_balanced_evaluation!==undefined&&typeof entry.faction_balanced_evaluation!=='boolean')
             throw Error('Invalid Bees faction-balanced evaluation capability.');
+        const compatibleRuntimes=entry.compatible_opponent_runtimes;
+        if(compatibleRuntimes!==undefined&&(!Array.isArray(compatibleRuntimes)||
+            new Set(compatibleRuntimes).size!==compatibleRuntimes.length||
+            !compatibleRuntimes.includes(entry.runtime_version)||
+            compatibleRuntimes.some(version=>typeof version!=='string'||!(/^[0-9a-f]{64}$/).test(version))))
+            throw Error('Invalid compatible Bees opponent runtime catalogue.');
         result.bees_native={...validateFields(entry),...unityActivation(entry),
+            ...(compatibleRuntimes?{compatible_opponent_runtimes:compatibleRuntimes.slice()}:{}),
             ...(entry.faction_balanced_evaluation===true?{faction_balanced_evaluation:true}:{}),
             ...(entry.curriculum_experience_sampling===true?{curriculum_experience_sampling:true}:{}),
             ...(entry.historical_checkpoint_pool===true?{historical_checkpoint_pool:true}:{}),
