@@ -526,6 +526,26 @@ if _PACKED_ATTENTION_TRITON:
             return dx,dw,db,None
 
     @triton.jit
+    def _inference_projection_fp32(X,W,B,Out,XS:tl.constexpr,WS:tl.constexpr,
+                                    K:tl.constexpr,N:tl.constexpr,BK:tl.constexpr,
+                                    BN:tl.constexpr,HAS_BIAS:tl.constexpr,
+                                    LEAKY:tl.constexpr,SLOPE:tl.constexpr):
+        # Vector/matrix rather than a padded matrix/matrix launch for small
+        # cohorts. Distribute output tiles over compute units even at one row.
+        row = tl.program_id(0)
+        n = tl.program_id(1)*BN+tl.arange(0,BN)
+        k = tl.arange(0,BK)
+        x = tl.load(X+row*XS+k,k<K,0.0)
+        w = tl.load(W+n[:,None]*WS+k[None,:],
+                    (n[:,None]<N)&(k[None,:]<K),0.0)
+        y = tl.sum(w*x[None,:],1)
+        if HAS_BIAS:
+            y += tl.load(B+n,n<N,0.0)
+        if LEAKY:
+            y = tl.where(y>0.0,y,y*SLOPE)
+        tl.store(Out+row*N+n,y,n<N)
+
+    @triton.jit
     def _inference_small_mlp_fp32(X, W1, B1, W2, B2, Out,
                                  STRIDE: tl.constexpr, K: tl.constexpr,
                                  H: tl.constexpr, BK: tl.constexpr,
@@ -1808,13 +1828,46 @@ def _learner_bf16_supported(device):
     return supported
 
 
+def _inference_projection(values,weight,bias=None,slope=None):
+    if (not _PACKED_ATTENTION_TRITON or not _gpu_inference_plan_active()
+            or torch.is_grad_enabled() or torch.onnx.is_in_onnx_export()
+            or values.device.type!="cuda" or values.dtype!=torch.float32
+            or values.ndim not in (2,3) or values.stride(-1)!=1
+            or (values.ndim==3 and not values.is_contiguous())
+            or weight.ndim!=2 or weight.dtype!=torch.float32
+            or weight.device!=values.device or weight.stride(1)!=1
+            or weight.shape[1]!=values.shape[-1]
+            or not 0<weight.shape[1]<=1024 or not 0<weight.shape[0]<=512
+            or not 0<values.numel()//values.shape[-1]<=32
+            or (bias is not None and (bias.shape!=(weight.shape[0],)
+                or bias.dtype!=torch.float32 or bias.device!=values.device
+                or not bias.is_contiguous()))):
+        return None
+    flat = values if values.ndim==2 else values.reshape(-1,values.shape[-1])
+    rows,k = flat.shape
+    n = int(weight.shape[0])
+    out = flat.new_empty((rows,n))
+    bk = triton.next_power_of_2(k)
+    bn = 4 if bk>=512 else 8
+    _inference_projection_fp32[(rows,triton.cdiv(n,bn))](
+        flat,weight,weight if bias is None else bias,out,
+        flat.stride(0),weight.stride(0),k,n,bk,bn,bias is not None,
+        slope is not None,0.0 if slope is None else float(slope),
+        num_warps=4 if bk>=128 else 2,enable_fp_fusion=False)
+    return out.reshape(*values.shape[:-1],n)
+
+
 def learner_linear(values, weight, bias=None):
-    """Native BF16 GEMM only for sufficiently large aligned learner work.
+    """Use low-latency FP32 inference or native BF16 aligned learner work.
 
     Master weights, nonlinearities, normalization, masks, attention scores,
     action distributions and PPO losses remain FP32. Never retain autocast
     weights across a replica refresh or optimizer step.
     """
+    if _gpu_inference_plan_active() and not torch.is_grad_enabled():
+        projected = _inference_projection(values,weight,bias)
+        if projected is not None:
+            return projected
     if _learner_bf16_eligible(values, weight):
         padding = (-weight.shape[1]) % 8
         with torch.autocast(device_type="cuda", dtype=torch.bfloat16, cache_enabled=False):
@@ -1851,7 +1904,15 @@ def _learner_sequence(layers, values):
             record_kernel_dispatch("fused_layernorm_silu",values.device)
             index += 2
             continue
-        if type(layer) is nn.Linear and _LEARNER_BF16:
+        if (type(layer) is nn.Linear and _gpu_inference_plan_active()
+                and index+1<len(layers) and type(layers[index+1]) is nn.LeakyReLU):
+            projected = _inference_projection(
+                values,layer.weight,layer.bias,layers[index+1].negative_slope)
+            if projected is not None:
+                values = projected
+                index += 2
+                continue
+        if type(layer) is nn.Linear and (_LEARNER_BF16 or _gpu_inference_plan_active()):
             values = learner_linear(values, layer.weight, layer.bias)
         elif type(layer) is Swish:
             # ML-Agents Swish is x * sigmoid(x). The native operation fuses
@@ -1900,6 +1961,8 @@ class _LearnerMLP(nn.Sequential):
                 self[1].negative_slope,self[3].negative_slope,
                 num_warps=4,enable_fp_fusion=False)
             return output.reshape(*values.shape[:-1],h)
+        if _gpu_inference_plan_active() and not torch.is_grad_enabled():
+            return _learner_sequence(self,values)
         if (_PACKED_ATTENTION_TRITON and _LEARNER_BF16
                 and values.device.type == "cuda" and values.dtype == torch.float32
                 and torch.is_grad_enabled() and not torch.onnx.is_in_onnx_export()
@@ -4131,10 +4194,10 @@ class BeesStructuredActionModel(_OriginalActionModel):
             )
             global_bias = torch.cat([layer.bias for layer in (*global_layers, *weapon_layers)])
             movement_mean, communication_mean, special_logits, weapon_global = (
-                torch.nn.functional.linear(shared_input, global_weight, global_bias)
+                learner_linear(shared_input, global_weight, global_bias)
                 .split((2, 4, 5, 7), dim=1)
             )
-            weapon_local = torch.nn.functional.linear(
+            weapon_local = learner_linear(
                 weapon_embeddings, weapon_weight[:, global_width:]
             )
             location, concentration, change, fire = (
