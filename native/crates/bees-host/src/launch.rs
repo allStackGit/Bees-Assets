@@ -2019,6 +2019,9 @@ impl RunNetwork {
                 "HiveMind socket closed during native Level play"
             }));
         }
+        if self.next_level == self.levels.len() && !self.worker.ready() {
+            return Err(invalid("HiveMind transport lost readiness during native Level play"));
+        }
         // A single sync amortizes disk barriers across up to sixteen
         // authenticated HiveMind ingress events at this fixed boundary.
         // The actual Level and durable request ledger already own their
@@ -16964,11 +16967,11 @@ fn run_battle(
         }
         // Setup acknowledgment owns the original server Game ID and each
         // imported Level. Never advance physics while a Level has not
-        // joined HiveMind or the authenticated transport is unavailable.
+        // joined HiveMind. Poll reports lost readiness after setup.
         // For recoverable gameplay, the same initial zero-round checkpoint
         // must also be durable before the first player command or tick.
         if network.as_ref().is_some_and(|session|
-            session.next_level != session.levels.len() || !session.worker.ready()) ||
+            session.next_level != session.levels.len()) ||
             host_checkpoint_file.is_some() && checkpointed_round.is_none()
         {
             std::thread::sleep(Duration::from_millis(1));
