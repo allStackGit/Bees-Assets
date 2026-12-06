@@ -42,6 +42,8 @@ struct SourceCommandClock {
     revision: u64,
     next_due_tick: u64,
     next_due_seconds: f64,
+    #[serde(default)]
+    elapsed_seconds: Option<f64>,
 }
 
 /// Registration and its timer always move together, including append-only
@@ -133,6 +135,8 @@ impl NativeSourceCommandScheduler {
                     clock.next_due_tick == 0 || clock.revision == u64::MAX ||
                     !clock.next_due_seconds.is_finite() ||
                     clock.next_due_seconds < 0.0 ||
+                    clock.elapsed_seconds.is_some_and(|seconds|
+                        !seconds.is_finite() || seconds < 0.0) ||
                     source_command_ticks(clock.next_due_seconds, current.fixed_dt)
                         .map_or(true, |tick| tick != clock.next_due_tick)))
         {
@@ -209,6 +213,7 @@ impl NativeSourceCommandScheduler {
             let next_due_tick = source_command_ticks(initial, fixed_dt)?;
             self.worlds[index].clock = Some(SourceCommandClock {
                 revision, next_due_tick, next_due_seconds: initial,
+                elapsed_seconds: Some(0.0),
             });
         }
         Ok(())
@@ -250,6 +255,47 @@ impl NativeSourceCommandScheduler {
         B: NativePolicyInference,
         S: NativeLevelNotificationSink,
     {
+        self.issue_due_with_clock(host, transport_ready, setup_complete, None)
+            .map(|_| ())
+    }
+
+    /// Advance Unity's ScaledTimer once for the rendered Level frame. The
+    /// returned Level IDs are timer callbacks that were ready to dispatch;
+    /// callers recording live network play persist this event for playback.
+    pub fn issue_rendered_frame<M, A, B, S>(
+        &mut self,
+        host: &mut NativeHostRuntime<M, A, B, S>,
+        worker: &NativeSocketWorker,
+        setup_complete: bool,
+        delta_seconds: f32,
+    ) -> io::Result<Vec<i32>>
+    where
+        M: NativeLevelRewardMetadata + NativeLevelActivationContext +
+            NativeLevelObservationContext,
+        A: FnMut(SquadLifetime, i64) -> Result<SquadLifetime, SquadRosterError>,
+        B: NativePolicyInference,
+        S: NativeLevelNotificationSink,
+    {
+        if !delta_seconds.is_finite() || delta_seconds < 0.0 {
+            return Err(invalid("rendered HiveMind timer delta must be finite and nonnegative"));
+        }
+        self.issue_due_with_clock(host, worker.ready(), setup_complete, Some(delta_seconds))
+    }
+
+    fn issue_due_with_clock<M, A, B, S>(
+        &mut self,
+        host: &mut NativeHostRuntime<M, A, B, S>,
+        transport_ready: bool,
+        setup_complete: bool,
+        rendered_delta: Option<f32>,
+    ) -> io::Result<Vec<i32>>
+    where
+        M: NativeLevelRewardMetadata + NativeLevelActivationContext +
+            NativeLevelObservationContext,
+        A: FnMut(SquadLifetime, i64) -> Result<SquadLifetime, SquadRosterError>,
+        B: NativePolicyInference,
+        S: NativeLevelNotificationSink,
+    {
         if host.simulation().world_count() != self.worlds.len() {
             return Err(invalid("source HiveMind scheduler World count changed"));
         }
@@ -274,7 +320,29 @@ impl NativeSourceCommandScheduler {
             let level_id = self.worlds[index].level_id;
             let fixed_dt = self.worlds[index].fixed_dt;
             let clock = self.worlds[index].clock.as_mut().expect("initialized source clock");
-            if tick >= clock.next_due_tick {
+            let elapsed = match rendered_delta {
+                Some(delta) => {
+                    let current = clock.elapsed_seconds.unwrap_or(
+                        tick as f64 * f64::from(fixed_dt),
+                    ) + f64::from(delta);
+                    if !current.is_finite() {
+                        return Err(invalid("rendered HiveMind timer overflowed"));
+                    }
+                    clock.elapsed_seconds = Some(current);
+                    current
+                }
+                None => {
+                    let current = tick as f64 * f64::from(fixed_dt);
+                    clock.elapsed_seconds = Some(current);
+                    current
+                }
+            };
+            let due = if rendered_delta.is_some() {
+                elapsed > clock.next_due_seconds
+            } else {
+                tick >= clock.next_due_tick
+            };
+            if due {
                 self.schedule_measurements.due_beats += 1;
                 let active = !world.is_failed() && !world.state.events.is_failed() &&
                     !world.state.events.completed() && !world.state.events.was_aborted();
@@ -288,7 +356,6 @@ impl NativeSourceCommandScheduler {
                 }
                 // Accumulate the original fractional timer duration and
                 // skip overdue callbacks without duplicating requests.
-                let elapsed = tick as f64 * f64::from(fixed_dt);
                 let overdue = (elapsed - clock.next_due_seconds).max(0.0);
                 let periods = (overdue / 0.25).floor() + 1.0;
                 self.schedule_measurements.skipped_overdue_beats +=
@@ -299,21 +366,22 @@ impl NativeSourceCommandScheduler {
                 )?.max(tick.saturating_add(1));
             }
         }
-        if self.due_levels.is_empty() { return Ok(()); }
-        let result = host.issue_due_source_targeting_when_ready(
-            transport_ready, usize::MAX, |id| self.due_levels.contains(&id),
-        ).map_err(|error| io::Error::other(format!(
-            "source HiveMind command pulse: {error:?}",
-        )))?;
-        self.measurements.eligible += result.eligible;
-        self.measurements.issued += result.issued;
-        self.measurements.out_of_bounds += result.out_of_bounds;
-        self.measurements.home_moves += result.home_moves;
-        self.measurements.home_unreachable += result.home_unreachable;
-        self.measurements.unauthored_minions += result.unauthored_minions;
-        self.measurements.enemy_type_scans += result.enemy_type_scans;
-        self.measurements.enemy_type_scan_reuses += result.enemy_type_scan_reuses;
-        Ok(())
+        if !self.due_levels.is_empty() {
+            let result = host.issue_due_source_targeting_when_ready(
+                transport_ready, usize::MAX, |id| self.due_levels.contains(&id),
+            ).map_err(|error| io::Error::other(format!(
+                "source HiveMind command pulse: {error:?}",
+            )))?;
+            self.measurements.eligible += result.eligible;
+            self.measurements.issued += result.issued;
+            self.measurements.out_of_bounds += result.out_of_bounds;
+            self.measurements.home_moves += result.home_moves;
+            self.measurements.home_unreachable += result.home_unreachable;
+            self.measurements.unauthored_minions += result.unauthored_minions;
+            self.measurements.enemy_type_scans += result.enemy_type_scans;
+            self.measurements.enemy_type_scan_reuses += result.enemy_type_scan_reuses;
+        }
+        Ok(self.due_levels.iter().filter_map(|id| i32::try_from(*id).ok()).collect())
     }
 
     /// Cap a synchronous inference window at the next source command

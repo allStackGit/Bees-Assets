@@ -1833,6 +1833,29 @@ impl RunNetwork {
             self.next_level == self.levels.len())
     }
 
+    fn issue_rendered_source_commands(
+        &mut self, host: &mut RolloutHost, delta_seconds: f32,
+        before_checkpoint: bool,
+        mut recording: Option<(&mut fs::File, u64)>,
+    ) -> io::Result<()> {
+        if !self.issue_source_commands { return Ok(()); }
+        let timer_levels = self.scheduler.issue_rendered_frame(
+            host, &self.worker, self.next_level == self.levels.len(), delta_seconds,
+        )?;
+        if timer_levels.is_empty() { return Ok(()); }
+        if let Some((trace, round)) = recording.as_mut() {
+            writeln!(**trace, "{}", json!({
+                "kind": "hivemind_timer",
+                "round": *round,
+                "level_ids": timer_levels,
+                "before_checkpoint": before_checkpoint,
+            }))?;
+            trace.sync_data()?;
+            self.recorded_network_events += 1;
+        }
+        Ok(())
+    }
+
     fn rounds_until_next_source_pulse(&mut self, host: &RolloutHost) -> io::Result<u64> {
         if !self.issue_source_commands || !self.worker.ready() {
             return Ok(u64::MAX);
@@ -2017,11 +2040,12 @@ struct RecordedNetwork {
     /// subsequently added Level to share exactly that server Game.
     server_game_id: Option<i64>,
     issue_source_commands: bool,
+    source_timer_rendered: bool,
 }
 
 impl RecordedNetwork {
     fn start(config: &HiveMindConfig, levels: &[LevelConfig],
-        fixed_dt: &[f32], host: &mut RolloutHost,
+        fixed_dt: &[f32], host: &mut RolloutHost, source_timer_rendered: bool,
     ) -> io::Result<Self> {
         let identities = levels.iter().map(|level| i32::try_from(level.level_id)
             .map_err(|_| invalid("recorded HiveMind LevelId is outside int32")))
@@ -2033,6 +2057,7 @@ impl RecordedNetwork {
             scheduler, levels: identities.len(), next_level: 0,
             pending_setup_hash, server_game_id: config.reconnect_game_id,
             issue_source_commands: config.issue_source_commands,
+            source_timer_rendered,
         })
     }
 
@@ -2088,12 +2113,25 @@ impl RecordedNetwork {
                     _ => return Err(invalid("unowned recorded HiveMind response")),
                 }
             }
+            NativeTraceNetworkEvent::SourceTimer { level_ids, .. } => {
+                if !self.issue_source_commands || !self.source_timer_rendered ||
+                    self.pending_setup_hash.is_some()
+                {
+                    return Err(invalid("recorded rendered HiveMind timer is not owned by this session"));
+                }
+                let due: std::collections::HashSet<_> =
+                    level_ids.into_iter().map(i64::from).collect();
+                host.issue_due_source_targeting_when_ready(
+                    true, usize::MAX, |id| due.contains(&id),
+                ).map_err(|error| contextual("recorded rendered HiveMind timer", error))?;
+            }
         }
         Ok(())
     }
 
     fn issue_due(&mut self, host: &mut RolloutHost) -> io::Result<u64> {
         if !self.issue_source_commands { return Ok(u64::MAX); }
+        if self.source_timer_rendered { return Ok(u64::MAX); }
         let ready = self.pending_setup_hash.is_none();
         self.scheduler.issue_due_with_readiness(host, ready, ready)?;
         if ready {
@@ -16189,8 +16227,10 @@ fn run_battle(
                 .open(path)?;
             writeln!(trace, "{}", json!({
                 "kind": "player_input_trace",
-                "schema_version": 5,
+                "schema_version": 6,
                 "hivemind_start_checkpoint_sha256": hivemind_start_checkpoint_sha256,
+                "source_timer_rendered": view && network.as_ref()
+                    .is_some_and(|network| network.issue_source_commands),
                 "run_id": config.run_id,
                 "run_config_sha256": config_digest,
                 "gameplay_config_sha256": gameplay_digest,
@@ -16205,6 +16245,7 @@ fn run_battle(
         .filter(|_| playback.is_some())
         .map(|settings| RecordedNetwork::start(
             settings, &config.levels, &source_fixed_dt_by_level, &mut host,
+            playback.as_ref().is_some_and(|trace| trace.source_timer_rendered),
         )).transpose()?;
     let mut network = config.hivemind.as_ref()
         .filter(|_| playback.is_none())
@@ -16773,6 +16814,26 @@ fn run_battle(
                 ));
                 break 'battle;
             }
+            while trace.actions.front().is_some_and(|action|
+                matches!(action, NativeTraceAction::Network(
+                    NativeTraceNetworkEvent::SourceTimer {
+                        before_checkpoint: true, ..
+                    },
+                ))
+            ) {
+                let NativeTraceAction::Network(event) = trace.actions.pop_front()
+                    .expect("checked pre-checkpoint HiveMind timer") else {
+                    unreachable!("checked HiveMind timer event");
+                };
+                let Some(replayer) = &mut replay_network else {
+                    failed_window = Some("recorded HiveMind timer has no connection".into());
+                    break 'battle;
+                };
+                if let Err(error) = replayer.accept(&mut host, event) {
+                    failed_window = Some(format!("recorded HiveMind timer: {error}"));
+                    break 'battle;
+                }
+            }
             while trace.checkpoints.front().is_some_and(|entry| entry.round == rounds) {
                 let entry = trace.checkpoints.pop_front()
                     .expect("checked next physical checkpoint");
@@ -17065,6 +17126,8 @@ fn run_battle(
             }
         }
         #[cfg(feature = "client")]
+        let mut rendered_source_timer_delta_seconds = 0.0f32;
+        #[cfg(feature = "client")]
         if let Some(client) = &mut client {
             let recovered_release = recovered_local_fire.pop();
             let releasing_recovered_fire = recovered_release.is_some();
@@ -17114,6 +17177,7 @@ fn run_battle(
             };
             let rendered_delta = if releasing_recovered_fire { 0.0 }
                 else { client.rendered_frame_delta_seconds() };
+            rendered_source_timer_delta_seconds = rendered_delta;
             let timer_callback_deferred = !matches!(&action,
                 Ok(bees_host::client::NativeClientAction::Step) |
                 Ok(bees_host::client::NativeClientAction::Inputs { step: true, .. })
@@ -17132,6 +17196,15 @@ fn run_battle(
                     if let Err(error) = host.finish_rendered_frame(client.selected_world()) {
                         failed_window = Some(format!("native rendered frame completion: {error}"));
                         break 'battle;
+                    }
+                    if let Some(network) = &mut network {
+                        if let Err(error) = network.issue_rendered_source_commands(
+                            &mut host, rendered_delta, false,
+                            input_trace.as_mut().map(|trace| (trace, rounds)),
+                        ) {
+                            failed_window = Some(format!("native rendered HiveMind timer: {error}"));
+                            break 'battle;
+                        }
                     }
                     continue;
                 },
@@ -17196,6 +17269,15 @@ fn run_battle(
                             failed_window = Some(format!("native rendered frame completion: {error}"));
                             break 'battle;
                         }
+                        if let Some(network) = &mut network {
+                            if let Err(error) = network.issue_rendered_source_commands(
+                                &mut host, rendered_delta, false,
+                                input_trace.as_mut().map(|trace| (trace, rounds)),
+                            ) {
+                                failed_window = Some(format!("native rendered HiveMind timer: {error}"));
+                                break 'battle;
+                            }
+                        }
                         continue;
                     }
                     client_step_budget = client.pending_steps();
@@ -17205,6 +17287,15 @@ fn run_battle(
                     if let Err(error) = host.finish_rendered_frame(client.selected_world()) {
                         failed_window = Some(format!("native rendered frame completion: {error}"));
                         break 'battle;
+                    }
+                    if let Some(network) = &mut network {
+                        if let Err(error) = network.issue_rendered_source_commands(
+                            &mut host, rendered_delta, false,
+                            input_trace.as_mut().map(|trace| (trace, rounds)),
+                        ) {
+                            failed_window = Some(format!("native rendered HiveMind timer: {error}"));
+                            break 'battle;
+                        }
                     }
                     continue;
                 },
@@ -17310,6 +17401,7 @@ fn run_battle(
         let remaining = (config.max_rounds - rounds)
             .min(until_update - rounds);
         let source_pulse_limit = if let Some(network) = &mut network {
+            if view { u64::MAX } else {
             let scheduling = network.issue_due_source_commands(&mut host)
                 .and_then(|()| network.rounds_until_next_source_pulse(&host));
             match scheduling {
@@ -17318,6 +17410,7 @@ fn run_battle(
                     failed_window = Some(error.to_string());
                     break;
                 }
+            }
             }
         } else if let Some(replayer) = &mut replay_network {
             match replayer.issue_due(&mut host) {
@@ -17392,6 +17485,18 @@ fn run_battle(
             }
         };
         rounds += u64::from(counts.rounds);
+        #[cfg(feature = "client")]
+        if view {
+            if let Some(network) = &mut network {
+                if let Err(error) = network.issue_rendered_source_commands(
+                    &mut host, rendered_source_timer_delta_seconds, true,
+                    input_trace.as_mut().map(|trace| (trace, rounds)),
+                ) {
+                    failed_window = Some(format!("native rendered HiveMind timer: {error}"));
+                    break 'battle;
+                }
+            }
+        }
         if let Some(path) = fish_tank_unlock_path.filter(|_| view || remote.is_some()) {
             if let Some(live) = host.render_world(0) {
                 use bees_gameplay::campaign_dialogue::CampaignObjectiveKind as Story;

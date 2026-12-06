@@ -110,12 +110,16 @@ enum TraceRecord {
         levels: Vec<NativeTraceLevel>,
         #[serde(default)]
         hivemind_start_checkpoint_sha256: Option<String>,
+        /// Schema6 live HiveMind requests follow rendered Level timer pulses.
+        #[serde(default)]
+        source_timer_rendered: bool,
     },
     /// Exact side-effecting authenticated ingress at the same physical
     /// boundary as player input. The initial connection checkpoint and
     /// source scheduler reconstruct the outgoing request identities.
     HivemindSetup { round: u64, request_hash: i64, server_game_id: i64 },
     HivemindFrame { round: u64, request_hash: i64, frame: String },
+    HivemindTimer { round: u64, level_ids: Vec<i32>, before_checkpoint: bool },
     PlayerInput {
         round: u64, tick: u64, action: NativePlayerInput,
         /// Absent in old/local traces. Replayed remote orders use the
@@ -161,12 +165,14 @@ pub struct NativeTraceCheckpoint {
 pub enum NativeTraceNetworkEvent {
     Setup { round: u64, request_hash: i64, server_game_id: i64 },
     Frame { round: u64, request_hash: i64, frame: String },
+    SourceTimer { round: u64, level_ids: Vec<i32>, before_checkpoint: bool },
 }
 
 impl NativeTraceNetworkEvent {
     fn round(&self) -> u64 {
         match self {
-            Self::Setup { round, .. } | Self::Frame { round, .. } => *round,
+            Self::Setup { round, .. } | Self::Frame { round, .. } |
+            Self::SourceTimer { round, .. } => *round,
         }
     }
 }
@@ -213,6 +219,7 @@ pub struct NativePlayerTrace {
     pub end_round: u64,
     pub policy_actions_sha256: Option<String>,
     pub hivemind_start_checkpoint_sha256: Option<String>,
+    pub source_timer_rendered: bool,
     reader: BufReader<File>,
     line: String,
     next: Option<TraceRecord>,
@@ -263,19 +270,20 @@ impl NativePlayerTrace {
     ) -> io::Result<Self> {
         let mut reader = BufReader::new(File::open(path)?);
         let mut line = String::new();
-        let (schema_version, hivemind_start_checkpoint_sha256) =
+        let (schema_version, hivemind_start_checkpoint_sha256, source_timer_rendered) =
             match read_record(&mut reader, &mut line)? {
             Some(TraceRecord::PlayerInputTrace { schema_version, run_config_sha256,
                 gameplay_config_sha256, policy_manifest_sha256, levels,
-                hivemind_start_checkpoint_sha256 })
-                if (1..=5).contains(&schema_version) &&
+                hivemind_start_checkpoint_sha256, source_timer_rendered })
+                if (1..=6).contains(&schema_version) &&
                     run_config_sha256 == config_sha256 &&
                     gameplay_config_sha256 == gameplay_sha256 && levels == expected_levels &&
                     policy_manifest_sha256.as_deref() == expected_model &&
                     hivemind_start_checkpoint_sha256.is_some() == expected_hivemind &&
                     hivemind_start_checkpoint_sha256.as_deref().is_none_or(valid_sha256) &&
-                    (!expected_hivemind || schema_version == 5) =>
-                    (schema_version, hivemind_start_checkpoint_sha256),
+                    (!expected_hivemind || schema_version >= 5) &&
+                    (!source_timer_rendered || (schema_version >= 6 && expected_hivemind)) =>
+                    (schema_version, hivemind_start_checkpoint_sha256, source_timer_rendered),
             _ => return Err(trace_error(
                 "player trace does not match the offline battle configuration",
             )),
@@ -332,6 +340,17 @@ impl NativePlayerTrace {
                     previous_round = round;
                     measurements.validated_network_events += 1;
                 }
+                Some(TraceRecord::HivemindTimer { round, level_ids, .. })
+                    if schema_version >= 6 && expected_hivemind && source_timer_rendered &&
+                        round >= previous_round && !level_ids.is_empty() && {
+                            let mut seen = HashSet::with_capacity(level_ids.len());
+                            level_ids.iter().all(|id| *id > 0 && seen.insert(*id) &&
+                                expected_levels.iter().any(|level|
+                                    i64::from(*id) == level.level_id))
+                        } => {
+                    previous_round = round;
+                    measurements.validated_network_events += 1;
+                }
                 Some(TraceRecord::PlayerInputTraceEnd {
                     rounds, failed_window: None, user_closed: false,
                     policy_actions_sha256,
@@ -362,6 +381,7 @@ impl NativePlayerTrace {
                         end_round: rounds,
                         policy_actions_sha256,
                         hivemind_start_checkpoint_sha256,
+                        source_timer_rendered,
                         reader,
                         line: String::new(),
                         next: None,
@@ -405,7 +425,8 @@ impl NativePlayerTrace {
                 TraceRecord::PlayerInput { round, .. } |
                 TraceRecord::PhysicalStateCheckpoint { round, .. } |
                 TraceRecord::HivemindSetup { round, .. } |
-                TraceRecord::HivemindFrame { round, .. } => *round,
+                TraceRecord::HivemindFrame { round, .. } |
+                TraceRecord::HivemindTimer { round, .. } => *round,
                 TraceRecord::PlayerInputTraceEnd { .. } => {
                     self.reached_end = true;
                     break;
@@ -445,6 +466,14 @@ impl NativePlayerTrace {
                 TraceRecord::HivemindFrame { round, request_hash, frame } => {
                     self.actions.push_back(NativeTraceAction::Network(
                         NativeTraceNetworkEvent::Frame { round, request_hash, frame },
+                    ));
+                    self.measurements.loaded_network_events += 1;
+                }
+                TraceRecord::HivemindTimer { round, level_ids, before_checkpoint } => {
+                    self.actions.push_back(NativeTraceAction::Network(
+                        NativeTraceNetworkEvent::SourceTimer {
+                            round, level_ids, before_checkpoint,
+                        },
                     ));
                     self.measurements.loaded_network_events += 1;
                 }
