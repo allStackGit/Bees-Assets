@@ -1954,7 +1954,9 @@ class ElasticWanBroker(base.WanActorBroker):
             # tiny incoming WAN batches even when hundreds were queued.
             # Bound each shared-memory transfer to one existing POCA critic
             # batch (2048 experiences) and its estimated observation memory.
-            max_steps = 2048
+            # Under backlog amortize Python handoff overhead across two
+            # critic batches without increasing the shared-memory byte cap.
+            max_steps = 4096 if self.threaded_mode and self.max_policy_lag > 0 and len(candidates)>=8 else 2048
             max_bytes = 64 * 1024 * 1024
             while len(chosen) < maximum:
                 progressed = False

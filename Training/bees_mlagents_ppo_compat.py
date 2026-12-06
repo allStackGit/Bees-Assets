@@ -8294,7 +8294,7 @@ def _poca_release_full_cuda_graph(optimizer, *, synchronized=False) -> None:
 
 
 def _poca_update_graph_lifetime(poca_optimizer, shape, secondary_share, *, finished=False):
-    """Keep only a used, compatible capture with room for ordinary work.
+    """Keep compatible captures with bounded idle retention and workspace room.
 
     The previous update has completed before entry. On a successful exit,
     all borrowed GPU leases and the primary update barrier have completed.
@@ -8308,9 +8308,16 @@ def _poca_update_graph_lifetime(poca_optimizer, shape, secondary_share, *, finis
     previous = getattr(poca_optimizer, "_bees_single_device_workspace", None)
 
     def keep(state, index, mode):
-        if (not enabled or not mode or not state or state.get("graph") is None
-                or (finished and not state.get("used_in_update"))):
+        if not enabled or not mode or not state or state.get("graph") is None:
             return False
+        if finished:
+            # One atypical frozen batch should not destroy a compatible
+            # capture that may recur on the following update. Bound idle
+            # retention and keep all existing physical-memory admission.
+            state["idle_updates"] = (0 if state.get("used_in_update")
+                                     else state.get("idle_updates",0)+1)
+            if state["idle_updates"] >= 2:
+                return False
         free, total = torch.cuda.mem_get_info(index)
         reserve, comparable = _poca_workspace_reserve(previous, shape, total)
         if index == 1:
@@ -10022,32 +10029,31 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     staged.append((trajectory, buffer))
                     staged_experiences += len(trajectory.steps)
 
-                parallel = False
+                width = 1
                 if (factorized or compact) and len(trajectories) >= 2 and sum(
                         len(trajectory.steps) for trajectory in trajectories) >= 512:
                     cpu_capacity, available = _poca_cpu_resources()
-                    parallel = (cpu_capacity >= 8 and available is not None
-                                and available >= POCA_PACKED_GROUP_CACHE_MIN_RAM_RESERVE_BYTES + 1024**3)
-                if parallel:
+                    if (cpu_capacity >= 8 and available is not None
+                            and available >= POCA_PACKED_GROUP_CACHE_MIN_RAM_RESERVE_BYTES + 1024**3):
+                        width = (4 if cpu_capacity >= 16 and available >=
+                                 POCA_PACKED_GROUP_CACHE_MIN_RAM_RESERVE_BYTES + 3*1024**3 else 2)
+                if width > 1:
                     from concurrent.futures import ThreadPoolExecutor
-                    # Bound both transient dense allocations and queued results.
-                    # Preserve queue order and never hand broker/normalizer/state
-                    # ownership to preparation workers.
-                    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="bees-poca-trajectory") as executor:
-                        for start in range(0, len(trajectories), 2):
-                            pair = trajectories[start:start + 2]
-                            first = materialize_poca_trajectory(pair[0])
-                            if len(pair) == 1:
-                                append_prepared(pair[0], prepare(first))
+                    # Parallelize native NumPy packing over independent
+                    # trajectories, preserving FIFO and bounded temporary
+                    # memory. Never concurrently prepare aliases of a buffer.
+                    with ThreadPoolExecutor(max_workers=width-1, thread_name_prefix="bees-poca-trajectory") as executor:
+                        for start in range(0, len(trajectories), width):
+                            wave = trajectories[start:start + width]
+                            buffers = [materialize_poca_trajectory(trajectory) for trajectory in wave]
+                            if len({id(buffer) for buffer in buffers}) != len(buffers):
+                                for trajectory, buffer in zip(wave, buffers):
+                                    append_prepared(trajectory, prepare(buffer))
                                 continue
-                            second = materialize_poca_trajectory(pair[1])
-                            if first is second:
-                                append_prepared(pair[0], prepare(first))
-                                append_prepared(pair[1], prepare(second))
-                                continue
-                            pending = executor.submit(prepare, second)
-                            append_prepared(pair[0], prepare(first))
-                            append_prepared(pair[1], pending.result())
+                            pending = [executor.submit(prepare, buffer) for buffer in buffers[1:]]
+                            append_prepared(wave[0], prepare(buffers[0]))
+                            for trajectory, future in zip(wave[1:], pending):
+                                append_prepared(trajectory, future.result())
                 else:
                     for trajectory in trajectories:
                         append_prepared(trajectory, prepare(materialize_poca_trajectory(trajectory)))

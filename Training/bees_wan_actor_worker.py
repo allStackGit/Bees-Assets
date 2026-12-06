@@ -214,7 +214,20 @@ class LocalInferencePool:
         self.route_credit += self.overflow_fraction*count
         bound = max(16,count)
         self.route_credit = min(bound,self.route_credit)
-        if self.route_credit < max(8,count)*0.5 or not self._overflow_priority_available():
+        if self.route_credit < max(8,count)*0.5:
+            return []
+        # A busy priority owner is already a definitive negative admission
+        # signal. Apply the same backoff as a refused RPC, rather than
+        # polling the lock on every ready Unity wave.
+        if not self._overflow_priority_available():
+            self._overflow_refused()
+            return []
+        # Bound speculative overflow waves while retaining cross-collector
+        # batching. An outstanding refusal must not trigger a burst of
+        # additional work for an unavailable device.
+        pending = sum(any(owner is self.secondary for owner in wave["owners"].values())
+                      for wave in self._async_waves.values())
+        if pending >= 2:
             return []
         selected = []
         for i in eligible:

@@ -207,8 +207,11 @@ class ZeroLocalElasticWanEnvManagerMixin(elastic.ElasticWanEnvManagerMixin):
         self._bees_last_progress_report = 0.0
         self._bees_ingress_thread = None
         self._bees_ingress_stop = threading.Event()
-        self._bees_ingress_ready = queue.Queue(maxsize=1)
-        self._bees_ingress_slot = threading.BoundedSemaphore(1)
+        # One decoded cohort can be queued while the next is mapped and
+        # decoded. The broker's experience/byte reservations still bound
+        # the complete pipeline and the receiver preserves FIFO.
+        self._bees_ingress_ready = queue.Queue(maxsize=2)
+        self._bees_ingress_slot = threading.BoundedSemaphore(2)
         self._bees_ingress_error = None
         self._bees_abandoned_reservations = queue.SimpleQueue()
         self._bees_ghost_steps = queue.SimpleQueue()
@@ -539,9 +542,9 @@ class ZeroLocalElasticWanEnvManagerMixin(elastic.ElasticWanEnvManagerMixin):
     def _prefetch_remote_batches(self):
         """Only the receiver thread maps and decodes remote shared memory.
 
-        The slot covers the complete fetch/decode/ready lifecycle. It is
-        acquired before draining, so the broker never exports a second
-        prefetched cohort while the first remains queued on the learner.
+        A slot covers the complete fetch/decode/ready lifecycle. At most
+        two cohorts are queued or being decoded, with only one active
+        shared-memory mapping at any time.
         """
         maximum = self._bees_wan_options.max_queued_batches
         while not self._bees_ingress_stop.is_set():

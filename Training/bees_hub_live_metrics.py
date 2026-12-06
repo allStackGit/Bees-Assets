@@ -311,7 +311,11 @@ class SecondaryLearnerLease:
     arrives just after a check. Only actual handoff synchronizes the device.
     """
     MAX_MINIBATCHES = 4
-    MAX_SUBMISSION_SECONDS = 0.05
+    # A 50 ms cap can force a full GPU synchronization after almost every
+    # minibatch even with no competing inference. Demand is still checked
+    # at both boundaries, so an actual inference waiter gets the next
+    # handoff regardless of the longer idle-only burst cap.
+    MAX_SUBMISSION_SECONDS = 0.20
 
     def __init__(self):
         self.path = os.environ.get("BEES_SECONDARY_LEARNER_GPU_LOCK")
