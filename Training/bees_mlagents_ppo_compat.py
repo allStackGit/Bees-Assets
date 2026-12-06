@@ -13578,10 +13578,18 @@ def install_continuous_sigma_guard(
         if any(type(dist) is not GaussianDistribution or dist.conditional_sigma
                for dist in distributions):
             raise ValueError("Packed Gaussian means require unconditional sigma.")
-        with torch.no_grad():
-            for dist in distributions:
-                dist.log_sigma.clamp_(max=max_log_sigma)
-        sigma = torch.cat([dist.log_sigma for dist in distributions], dim=1)
+        from bees_mlagents_structured_policy import _gpu_inference_plan_active
+        if _gpu_inference_plan_active() and not torch.is_grad_enabled():
+            # Independent inference graphs can read the same immutable
+            # actor concurrently. Never record a parameter write inside
+            # one of those graphs; project the value out of place.
+            sigma = torch.cat([dist.log_sigma.clamp(max=max_log_sigma)
+                               for dist in distributions], dim=1)
+        else:
+            with torch.no_grad():
+                for dist in distributions:
+                    dist.log_sigma.clamp_(max=max_log_sigma)
+            sigma = torch.cat([dist.log_sigma for dist in distributions], dim=1)
         return torch.exp(mean * 0 + sigma)
 
     guarded_forward._bees_projected_std = projected_std
