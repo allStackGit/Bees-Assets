@@ -3817,6 +3817,35 @@ def _take_prepared_poca_observations(policy, buffer, size, groupmate_counts):
     return result
 
 
+def _prepare_poca_action_chunk(buffer):
+    """Tensorize immutable action fields while trajectories are staged."""
+    import numpy as np
+    from mlagents.trainers.buffer import BufferKey
+
+    rows = buffer.num_experiences
+    fixed = {}
+    for key, dtype in ((BufferKey.CONTINUOUS_ACTION, np.float32),
+                       (BufferKey.DISCRETE_ACTION, np.int64),
+                       (BufferKey.ACTION_MASK, np.float32),
+                       (BufferKey.MASKS, np.bool_),
+                       (BufferKey.CONTINUOUS_LOG_PROBS, np.float32),
+                       (BufferKey.DISCRETE_LOG_PROBS, np.float32)):
+        if key not in buffer or len(buffer[key]) != rows:
+            continue
+        field = buffer[key]
+        array = getattr(field, "_bees_typed_array", None)
+        if array is None or len(array) != rows:
+            array = field
+        fixed[key] = np.ascontiguousarray(array, dtype=dtype)
+    grouped = {}
+    for key, dtype in ((BufferKey.GROUP_CONTINUOUS_ACTION, np.float32),
+                       (BufferKey.GROUP_DISCRETE_ACTION, np.int64)):
+        if key in buffer and len(buffer[key]) == rows:
+            grouped[key] = tuple(np.ascontiguousarray(array, dtype=dtype)
+                                 for array in buffer[key].padded_to_batch(dtype=dtype))
+    return rows, fixed, grouped
+
+
 def _build_poca_update_tensor_cache(optimizer, buffer):
     """Tensorize fixed PPO fields once while retaining group observations ragged."""
 
@@ -3884,7 +3913,14 @@ def _build_poca_update_tensor_cache(optimizer, buffer):
                 current_obs=current_obs,
             )
 
+    chunks = getattr(buffer, "_bees_action_chunks", None)
+    buffer._bees_action_chunks = None
+    if chunks is not None and sum(part[0] for part in chunks) != size:
+        chunks = None
+
     def field_tensor(key, dtype):
+        if chunks and all(key in part[1] for part in chunks):
+            return _poca_cpu_tensor(np.concatenate([part[1][key] for part in chunks]), dtype)
         # This cache only supports sequence_length=1 and consumes the whole
         # frozen field. Vendor get_batch() would copy the complete list
         # (including another AgentBufferField wrapper) without padding.
@@ -3923,22 +3959,25 @@ def _build_poca_update_tensor_cache(optimizer, buffer):
             else torch.cat(old_log_prob_parts, dim=1)
         )
 
-        group_continuous = []
-        if BufferKey.GROUP_CONTINUOUS_ACTION in buffer:
-            group_continuous = [
-                _poca_cpu_tensor(arr, torch.float32)
-                for arr in buffer[
-                    BufferKey.GROUP_CONTINUOUS_ACTION
-                ].padded_to_batch()
-            ]
-        group_discrete = []
-        if BufferKey.GROUP_DISCRETE_ACTION in buffer:
-            group_discrete = [
-                _poca_cpu_tensor(arr, torch.long)
-                for arr in buffer[
-                    BufferKey.GROUP_DISCRETE_ACTION
-                ].padded_to_batch(dtype=np.int64)
-            ]
+        def group_tensors(key, numpy_dtype, torch_dtype):
+            if key not in buffer:
+                return []
+            # Reuse stock padding performed per trajectory only if every
+            # chunk has matching position count and trailing action shape.
+            if chunks and all(key in part[2] for part in chunks):
+                groups = [part[2][key] for part in chunks]
+                if all(len(group) == len(groups[0]) for group in groups):
+                    if all(all(group[i].shape[1:] == groups[0][i].shape[1:]
+                               and len(group[i]) == part[0]
+                               for i in range(len(group)))
+                           for group, part in zip(groups, chunks)):
+                        return [_poca_cpu_tensor(np.concatenate([group[i] for group in groups]), torch_dtype)
+                                for i in range(len(groups[0]))]
+            return [_poca_cpu_tensor(arr, torch_dtype)
+                    for arr in buffer[key].padded_to_batch(dtype=numpy_dtype)]
+
+        group_continuous = group_tensors(BufferKey.GROUP_CONTINUOUS_ACTION, np.float32, torch.float32)
+        group_discrete = group_tensors(BufferKey.GROUP_DISCRETE_ACTION, np.int64, torch.long)
 
     with learner_stage("ppo.cache.returns_and_values"):
         returns = {}
@@ -9848,8 +9887,22 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 and trainer.trainer_settings.network_settings.memory is None
                 and trajectory_buffer.check_length(list(trajectory_buffer.keys()))):
             if trainer.should_still_train:
+                target = trainer.update_buffer
+                before = target.num_experiences
                 for key, field in trajectory_buffer.items():
-                    trainer.update_buffer[key].extend(field)
+                    target[key].extend(field)
+                if _can_stage_compact_observations(trainer):
+                    chunks = [] if before == 0 else getattr(target, "_bees_action_chunks", None)
+                    if chunks is not None:
+                        part = getattr(trajectory_buffer, "_bees_prepared_actions", None)
+                        if part is None:
+                            part = _prepare_poca_action_chunk(trajectory_buffer)
+                        if part[0] == target.num_experiences - before:
+                            chunks.append(part)
+                        else:
+                            chunks = None
+                    target._bees_action_chunks = chunks
+                    trajectory_buffer._bees_prepared_actions = None
             return None
         return original_poca_append_update_buffer(trainer, trajectory_buffer)
 
@@ -9960,6 +10013,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                         buffer._bees_prepared_observations = (
                             _prepare_staged_compact_observations(policy, buffer)
                             if compact else None)
+                        if compact:
+                            buffer._bees_prepared_actions = _prepare_poca_action_chunk(buffer)
                     return buffer
 
                 def append_prepared(trajectory, buffer):

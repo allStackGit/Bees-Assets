@@ -227,7 +227,59 @@ _FRAME_LENGTH = struct.Struct("!Q")
 _MIN_EXTERNAL_BUFFER = 4096
 
 
-def encode_trajectory_frame(payload):
+def _restore_typed_action_field(field_type, state, array, lengths):
+    # Restore the stock list-compatible field. NumPy rows share one
+    # protocol-5 allocation, rather than individual pickle records.
+    field = field_type.__new__(field_type)
+    field.__dict__.update(state)
+    if lengths is None:
+        list.extend(field, array)
+        field._bees_typed_array = array
+    else:
+        start = 0
+        for count in lengths:
+            end = start + int(count)
+            list.append(field, list(array[start:end]))
+            start = end
+    return field
+
+
+def _typed_action_reductions(payload):
+    import numpy as np
+    from mlagents.trainers.buffer import BufferKey
+
+    reductions = {}
+    fixed = (BufferKey.CONTINUOUS_ACTION, BufferKey.DISCRETE_ACTION,
+             BufferKey.NEXT_CONT_ACTION, BufferKey.NEXT_DISC_ACTION,
+             BufferKey.CONTINUOUS_LOG_PROBS, BufferKey.DISCRETE_LOG_PROBS,
+             BufferKey.ACTION_MASK)
+    ragged = (BufferKey.GROUP_CONTINUOUS_ACTION, BufferKey.GROUP_DISCRETE_ACTION,
+              BufferKey.GROUP_NEXT_CONT_ACTION, BufferKey.GROUP_NEXT_DISC_ACTION)
+    for trajectory in payload.get("trajectories", ()):
+        if not isinstance(trajectory, PreparedPocaTrajectory):
+            continue
+        for key in fixed + ragged:
+            field = trajectory.buffer.get(key)
+            if not isinstance(field, list) or not field or not hasattr(field, "__dict__"):
+                continue
+            if key in ragged and not all(type(row) is list for row in field):
+                continue
+            rows = [item for row in field for item in row] if key in ragged else field
+            if not rows or type(rows[0]) is not np.ndarray:
+                continue
+            first = rows[0]
+            if (first.dtype.hasobject or not all(type(row) is np.ndarray and
+                    row.shape == first.shape and row.dtype == first.dtype for row in rows)):
+                continue
+            array = np.stack(rows)
+            lengths = np.asarray([len(row) for row in field], dtype=np.int32) if key in ragged else None
+            state = {name: value for name, value in vars(field).items() if name != "_bees_typed_array"}
+            reductions[id(field)] = (_restore_typed_action_field,
+                                      (type(field), state, array, lengths))
+    return reductions
+
+
+def encode_trajectory_frame(payload, *, typed_actions=False):
     chunks = []
 
     def externalize(buffer):
@@ -237,7 +289,19 @@ def encode_trajectory_frame(payload):
         chunks.append(view)
         return False
 
-    metadata = pickle.dumps(payload, protocol=5, buffer_callback=externalize)
+    if typed_actions:
+        import io
+        reductions = _typed_action_reductions(payload)
+
+        class TypedActionPickler(pickle.Pickler):
+            def reducer_override(self, value):
+                return reductions.get(id(value), NotImplemented)
+
+        stream = io.BytesIO()
+        TypedActionPickler(stream, protocol=5, buffer_callback=externalize).dump(payload)
+        metadata = stream.getvalue()
+    else:
+        metadata = pickle.dumps(payload, protocol=5, buffer_callback=externalize)
     if not chunks:
         return metadata
     table = b"".join(_FRAME_LENGTH.pack(chunk.nbytes) for chunk in chunks)

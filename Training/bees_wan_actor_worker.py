@@ -2304,6 +2304,7 @@ class BrokerClient:
         self._upload_receipts_enabled = False
         self._prepared_poca_behaviors = frozenset()
         self._external_trajectory_buffers = False
+        self._typed_trajectory_actions = False
         self._demand_admission = False
         self._admission_pressure = False
         self._admission_retry_at = 0.0
@@ -2587,6 +2588,7 @@ class BrokerClient:
             self._encoding_session = value.get("session_id")
         self._upload_receipts_enabled = value.get("idempotent_trajectory_upload") is True
         self._external_trajectory_buffers = value.get("external_trajectory_buffers") is True
+        self._typed_trajectory_actions = value.get("typed_trajectory_actions") is True
         self._demand_admission = (value.get("demand_upload_admission") is True
                                   and os.environ.get("BEES_HUB_REMOTE_LEASE") == "1")
         self._admission_pressure = False
@@ -2743,7 +2745,7 @@ class BrokerClient:
                 wire=dict(wire,upload_lane=int(getattr(local,"lane",0)),upload_sequence=sequence)
             if self._external_trajectory_buffers:
                 from bees_wan_transport import encode_trajectory_frame
-                serialized = encode_trajectory_frame(wire)
+                serialized = encode_trajectory_frame(wire, typed_actions=self._typed_trajectory_actions)
             else:
                 serialized = pickle.dumps(wire,protocol=pickle.HIGHEST_PROTOCOL)
             # Prepared arrays and their source cohort need not coexist with

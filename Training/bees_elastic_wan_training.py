@@ -624,6 +624,7 @@ class ElasticWanBroker(base.WanActorBroker):
             "explicit_actor_retirement": True,
             "prepared_poca_trajectories": self.threaded_mode,
             "external_trajectory_buffers": self.threaded_mode,
+            "typed_trajectory_actions": self.threaded_mode,
             "mlagents_version": base.EXPECTED_MLAGENTS_VERSION,
             "session_id": self.session_id,
             "max_actors": self.options.max_actors,
