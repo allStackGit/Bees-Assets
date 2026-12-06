@@ -19036,6 +19036,8 @@ fn run_battle(
             "ship_art_types_loaded": client.ship_art_types_loaded,
             "asteroid_sprite_draws": client.asteroid_sprite_draws,
             "cracked_asteroid_sprite_draws": client.cracked_asteroid_sprite_draws,
+            "mining_asteroid_sprite_draws": client.mining_asteroid_sprite_draws,
+            "mining_asteroid_art_types_loaded": client.mining_asteroid_art_types_loaded,
             "asteroid_piece_sprite_draws": client.asteroid_piece_sprite_draws,
             "asteroid_fallback_hulls": client.asteroid_fallback_hulls,
             "asteroid_art_types_loaded": client.asteroid_art_types_loaded,

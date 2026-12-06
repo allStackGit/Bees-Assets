@@ -230,6 +230,7 @@ struct WireCounts {
     tinted_beam_draws: u64,
     asteroid_sprite_draws: u64,
     cracked_asteroid_sprite_draws: u64,
+    mining_asteroid_sprite_draws: u64,
     asteroid_piece_sprite_draws: u64,
     asteroid_piece_fallback_draws: u64,
     asteroid_pieces_viewport_culled: u64,
@@ -467,6 +468,12 @@ impl RemoteArtwork {
                     Pose { position: point, rotation_degrees: angle }, visual_seconds) {
                     self.fire_tanks.insert(id);
                     stats.fire_tank_sprite_draws += 1;
+                }
+            } else if let Some(prefab) = obstacle["mining_prefab"].as_u64()
+                .and_then(|value| u8::try_from(value).ok()) {
+                if self.raster.draw_mining_asteroid_art(prefab, point, angle) {
+                    self.asteroids.insert(id);
+                    stats.mining_asteroid_sprite_draws += 1;
                 }
             } else if let Some(prefab) = obstacle["asteroid_prefab"].as_u64()
                 .and_then(|id| u8::try_from(id).ok()) {
@@ -6918,6 +6925,7 @@ pub fn connect_remote_with_trust(
         "ship_deaths_received":peer.metrics.ship_deaths_received,
         "combat_impacts_received":peer.metrics.combat_impacts_received,
         "combat_impact_visual_draws":peer.metrics.combat_impact_visual_draws,
+        "mining_asteroid_sprite_draws":peer.metrics.mining_asteroid_sprite_draws,
         "asteroid_plumes_received":peer.metrics.asteroid_plumes_received,
         "asteroid_plume_draws":peer.metrics.asteroid_plume_draws,
         "asteroid_plumes_dropped":peer.metrics.asteroid_plumes_dropped,

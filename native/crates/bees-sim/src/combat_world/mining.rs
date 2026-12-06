@@ -26,10 +26,21 @@ impl CombatWorld {
     pub fn spawn_mining_asteroid(
         &mut self, pose: Pose, layer: u8, health: i32, outline: Arc<[Vec2]>,
     ) -> Result<(), CombatWorldError> {
+        self.spawn_authored_mining_asteroid(pose, layer, health, outline, None)
+    }
+
+    pub fn spawn_authored_mining_asteroid(
+        &mut self, pose: Pose, layer: u8, health: i32, outline: Arc<[Vec2]>,
+        prefab_number: Option<u8>,
+    ) -> Result<(), CombatWorldError> {
+        if prefab_number.is_some_and(|number| !(1..=6).contains(&number)) {
+            return Err(CombatWorldError::InvalidObstacle);
+        }
         let id = self.reserve_entity_ids(1)?;
         let vitals = ObstacleVitals::new(health, health)
             .ok_or(CombatWorldError::InvalidObstacle)?;
-        let body = ObstacleBody::new(id, pose, layer, ShipShape::Polygon(outline), Vec2::ZERO, 0.0)?;
+        let mut body = ObstacleBody::new(id, pose, layer, ShipShape::Polygon(outline), Vec2::ZERO, 0.0)?;
+        body.source_mining_prefab_number = prefab_number;
         self.add_obstacle(CombatObstacle {
             entity_id: id, kind: ObstacleKind::MiningAsteroid, vitals: Some(vitals), size_class: 0,
         }, body)

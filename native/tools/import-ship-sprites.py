@@ -173,6 +173,37 @@ SHIP_REMAINS = (
 ASTEROID_IMAGES = (None,) + tuple(f"Asteroid {n}.png" for n in range(1, 29))
 CRACKED_ASTEROID_IMAGES = (None,) + tuple(
     f"Asteroid {n} Cracked.png" for n in range(1, 29))
+MINING_ASTEROID_IMAGES = (None,
+    "resource_asteroid_1_512.png", "resource_asteroid_2_512.png",
+    "resource_Asteroid_yet_again.png", "resource_asteroid_yet_yet_again.png",
+    "mineral_asteroid_second_to_last.png", "last_resource_asteroid.png",
+)
+
+
+def pack_mining_asteroids():
+    # Validate the Stage's prefab order and each prefab's SpriteRenderer
+    # reference before assigning native atlas numbers 1..6.
+    stage = (ROOT / "Scenes/Space.unity").read_text(encoding="utf-8")
+    block = re.search(r"^  MiningAsteroidPrefabs:\n((?:  - [^\n]+\n)+)", stage, re.MULTILINE)
+    guids = re.findall(r"guid: ([0-9a-f]{32})", block[1]) if block else []
+    directory = ROOT / "Prefabs/Entities/Obstacles/Mining Asteroids"
+    prefabs = {
+        re.search(r"^guid: ([0-9a-f]{32})$", meta.read_text(), re.MULTILINE)[1]:
+            meta.with_suffix("")
+        for meta in directory.glob("*.prefab.meta")
+    }
+    if len(guids) != 6 or len(prefabs) != 6:
+        raise ValueError("Unexpected source mining prefab catalog")
+    images = ROOT / "Sprites/Asteroids/Mining Asteroids"
+    for guid, name in zip(guids, MINING_ASTEROID_IMAGES[1:], strict=True):
+        prefab = prefabs.get(guid)
+        sprite = re.search(r"m_Sprite: \{fileID: [^,]+, guid: ([0-9a-f]{32})",
+                           prefab.read_text()) if prefab else None
+        metadata = (images / name).with_suffix(".png.meta").read_text()
+        image_guid = re.search(r"^guid: ([0-9a-f]{32})$", metadata, re.MULTILINE)
+        if not sprite or not image_guid or sprite[1] != image_guid[1]:
+            raise ValueError(f"Source mining sprite does not match {prefab}")
+    return pack(MINING_ASTEROID_IMAGES, images, b"BMS1", False)
 
 # ConfigData.ProjectileTypes. Some explosion/beam visuals require custom
 # source timing or geometry; leave their authoritative collider outlines
@@ -692,6 +723,8 @@ def main():
                         default=ROOT / "native/assets/asteroid-sprites.rgba")
     parser.add_argument("--cracked-asteroid-output", type=Path,
                         default=ROOT / "native/assets/asteroid-cracked-sprites.rgba")
+    parser.add_argument("--mining-asteroid-output", type=Path,
+                        default=ROOT / "native/assets/mining-asteroid-sprites.rgba")
     parser.add_argument("--asteroid-plume-output", type=Path,
                         default=ROOT / "native/assets/asteroid-plumes.rgba")
     parser.add_argument("--asteroid-plume-768-output", type=Path,
@@ -745,6 +778,7 @@ def main():
     cracked_asteroids, cracked_asteroid_count = pack(
         CRACKED_ASTEROID_IMAGES, ROOT / "Sprites/Asteroids/Cracked Asteroids", b"BAS1", False,
     )
+    mining_asteroids, mining_asteroid_count = pack_mining_asteroids()
     asteroid_plumes, asteroid_plume_count = pack_asteroid_plumes()
     plume_768, _ = pack_large_asteroid_plume(6, "768-plume.png", "768 Plume.anim")
     plume_1024, _ = pack_large_asteroid_plume(7, "1024_asteroid_plume.png", "1024 Plume.anim")
@@ -757,6 +791,7 @@ def main():
     write_atomic(args.projectile_impact_output, impacts)
     asteroids_path = write_atomic(args.asteroid_output, asteroids)
     cracked_asteroids_path = write_atomic(args.cracked_asteroid_output, cracked_asteroids)
+    mining_asteroids_path = write_atomic(args.mining_asteroid_output, mining_asteroids)
     asteroid_plumes_path = write_atomic(args.asteroid_plume_output, asteroid_plumes)
     plume_768_path = write_atomic(args.asteroid_plume_768_output, plume_768)
     plume_1024_path = write_atomic(args.asteroid_plume_1024_output, plume_1024)
@@ -789,6 +824,8 @@ def main():
           f"{len(asteroids)} bytes at {asteroids_path}")
     print(f"Cracked asteroid sprites: {cracked_asteroid_count} types, "
           f"{len(cracked_asteroids)} bytes at {cracked_asteroids_path}")
+    print(f"Mining asteroid sprites: {mining_asteroid_count} types, "
+          f"{len(mining_asteroids)} bytes at {mining_asteroids_path}")
     print(f"Asteroid plume clips: {asteroid_plume_count} types, "
           f"{len(asteroid_plumes)} bytes at {asteroid_plumes_path}")
     print(f"Large asteroid plumes: {len(plume_768)} bytes at {plume_768_path}, "

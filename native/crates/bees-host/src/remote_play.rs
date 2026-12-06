@@ -3752,6 +3752,9 @@ fn current_state(
             "asteroid_prefab": if object.kind == ObstacleKind::CollisionAsteroid {
                 body.source_asteroid_prefab_number
             } else { None },
+            "mining_prefab": if object.kind == ObstacleKind::MiningAsteroid {
+                body.source_mining_prefab_number
+            } else { None },
             "health": if map.is_some() && !disclose_health {
                 None
             } else {

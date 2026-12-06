@@ -19,6 +19,7 @@ struct MiningPrefab {
 }
 
 struct MiningPrototype {
+    prefab_number: u8,
     layer: u8,
     health: i32,
     rotation_degrees: f32,
@@ -32,7 +33,8 @@ fn load_palette() -> Option<Vec<MiningPrototype>> {
     if prefabs.is_empty() {
         return None;
     }
-    prefabs.into_iter().map(|prefab| {
+    if prefabs.len() > 6 { return None; }
+    prefabs.into_iter().enumerate().map(|(index, prefab)| {
         let outline = prefab.vertices.into_iter()
             .map(|[x, y]| Vec2::new(x, y)).collect::<Vec<_>>();
         if outline.len() < 3 || outline.iter().any(|point| !point.is_finite()) ||
@@ -41,10 +43,23 @@ fn load_palette() -> Option<Vec<MiningPrototype>> {
             return None;
         }
         Some(MiningPrototype {
+            prefab_number: (index + 1) as u8,
             layer: prefab.layer, health: prefab.health,
             rotation_degrees: prefab.rotation_degrees, outline: outline.into(),
         })
     }).collect()
+}
+
+/// Identify an imported source prefab by its exact authored local polygon.
+/// Unknown or ambiguous mining geometry keeps its hull presentation.
+pub(crate) fn source_prefab_for_polygon(health: i32, vertices: &[[f32; 2]]) -> Option<u8> {
+    let palette = PALETTE.get_or_init(load_palette).as_ref()?;
+    let mut matches = palette.iter().filter(|prefab|
+        prefab.health == health && prefab.outline.len() == vertices.len() &&
+        prefab.outline.iter().zip(vertices).all(|(point, &[x, y])|
+            (point.x - x).abs() <= 0.0001 && (point.y - y).abs() <= 0.0001));
+    let number = matches.next()?.prefab_number;
+    matches.next().is_none().then_some(number)
 }
 
 pub(super) fn spawn(
@@ -58,9 +73,10 @@ pub(super) fn spawn(
     for _ in 0..count {
         let prototype = &palette[random.unity_next(palette.len() as u32) as usize];
         let position = random_coordinate(random, bounds, inset);
-        world.spawn_mining_asteroid(
+        world.spawn_authored_mining_asteroid(
             Pose { position, rotation_degrees: prototype.rotation_degrees },
             prototype.layer, prototype.health, Arc::clone(&prototype.outline),
+            Some(prototype.prefab_number),
         )?;
         discovery = discovery.checked_add(prototype.health).ok_or(CombatWorldError::InvalidObstacle)?;
     }

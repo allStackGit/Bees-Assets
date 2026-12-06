@@ -313,10 +313,12 @@ pub struct NativeRenderCounts {
     pub ship_art_types_loaded: usize,
     pub asteroid_sprite_draws: usize,
     pub cracked_asteroid_sprite_draws: usize,
+    pub mining_asteroid_sprite_draws: usize,
     pub asteroid_piece_sprite_draws: usize,
     pub asteroid_fallback_hulls: usize,
     pub asteroid_art_types_loaded: usize,
     pub cracked_asteroid_art_types_loaded: usize,
+    pub mining_asteroid_art_types_loaded: usize,
     pub asteroid_plumes_observed: usize,
     pub asteroid_plume_draws: usize,
     pub asteroid_plumes_dropped: usize,
@@ -1737,12 +1739,22 @@ struct SourceAsteroidAtlas {
 
 impl SourceAsteroidAtlas {
     fn decode(bytes: &[u8]) -> io::Result<Self> {
+        Self::decode_with_magic(bytes, false)
+    }
+
+    fn decode_mining(bytes: &[u8]) -> io::Result<Self> {
+        Self::decode_with_magic(bytes, true)
+    }
+
+    fn decode_with_magic(bytes: &[u8], mining: bool) -> io::Result<Self> {
         let invalid = || io::Error::new(io::ErrorKind::InvalidData,
             "invalid native asteroid sprite atlas");
-        if bytes.get(..4) != Some(&b"BAS1"[..]) { return Err(invalid()); }
+        let magic = if mining { b"BMS1" } else { b"BAS1" };
+        if bytes.get(..4) != Some(&magic[..]) { return Err(invalid()); }
         let mut at = 4usize;
         let count = source_art_u16(bytes, &mut at).ok_or_else(invalid)?;
-        if count > 28 { return Err(invalid()); }
+        let max_prefab = if mining { 6 } else { 28 };
+        if count > max_prefab { return Err(invalid()); }
         let mut sprites = std::array::from_fn(|_| None);
         for _ in 0..count {
             let prefab = usize::from(*bytes.get(at).ok_or_else(invalid)?);
@@ -1750,7 +1762,7 @@ impl SourceAsteroidAtlas {
             let ppu = source_art_u16(bytes, &mut at).ok_or_else(invalid)?;
             let width = source_art_u16(bytes, &mut at).ok_or_else(invalid)?;
             let height = source_art_u16(bytes, &mut at).ok_or_else(invalid)?;
-            if prefab == 0 || prefab >= SOURCE_ASTEROID_PREFABS ||
+            if prefab == 0 || prefab > max_prefab ||
                 sprites[prefab].is_some() || ppu == 0 ||
                 width == 0 || height == 0 || width > 2048 || height > 2048 {
                 return Err(invalid());
@@ -1777,6 +1789,19 @@ fn source_cracked_asteroid_art() -> Option<&'static SourceAsteroidAtlas> {
     ATLAS.get_or_init(|| load_source_art(
         "asteroid-cracked-sprites.rgba", SourceAsteroidAtlas::decode,
     )).as_ref()
+}
+
+static SOURCE_MINING_ASTEROID_ATLAS: OnceLock<Option<SourceAsteroidAtlas>> = OnceLock::new();
+
+fn source_mining_asteroid_art() -> Option<&'static SourceAsteroidAtlas> {
+    SOURCE_MINING_ASTEROID_ATLAS.get_or_init(|| load_source_art(
+        "mining-asteroid-sprites.rgba", SourceAsteroidAtlas::decode_mining,
+    )).as_ref()
+}
+
+fn loaded_mining_asteroid_art_classes() -> usize {
+    SOURCE_MINING_ASTEROID_ATLAS.get()
+        .and_then(Option::as_ref).map_or(0, |atlas| atlas.loaded)
 }
 
 fn asteroid_sprite(atlas: Option<&'static SourceAsteroidAtlas>, prefab: u8)
@@ -2967,6 +2992,13 @@ impl NativeSoftwareRenderer {
         )
     }
 
+    pub(super) fn draw_mining_asteroid_art(&mut self, prefab: u8, point: Vec2,
+        rotation_degrees: f32) -> bool {
+        let Some(art) = asteroid_sprite(source_mining_asteroid_art(), prefab) else { return false };
+        self.draw_sprite(&art.sprite, point, rotation_degrees.to_radians(),
+            self.camera.pixels_per_unit / art.pixels_per_unit, 1.0)
+    }
+
     /// Draw the original fragment fallback only when texture art is not
     /// available. This is render-only; no client-side fragment motion.
     pub(super) fn draw_asteroid_piece(&mut self, prefab: u8, pose: Pose,
@@ -3785,6 +3817,10 @@ impl NativeSoftwareRenderer {
             if let Some(tank) = object.filter(|_| is_fire_tank) {
                 self.draw_fire_tank(tank.entity_id, tank.health, tank.max_health,
                     body.pose, view.tick as f32 * view.fixed_step_seconds);
+            } else if obstacle.kind == bees_sim::obstacle::ObstacleKind::MiningAsteroid &&
+                body.source_mining_prefab_number.is_some_and(|prefab|
+                    self.draw_mining_asteroid_art(prefab, body.pose.position, body.pose.rotation_degrees)) {
+                counts.mining_asteroid_sprite_draws += 1;
             } else if let Some(art) = body.source_asteroid_prefab_number
                 .filter(|_| obstacle.kind == bees_sim::obstacle::ObstacleKind::CollisionAsteroid)
                 .and_then(|prefab| {
@@ -3829,6 +3865,7 @@ impl NativeSoftwareRenderer {
                 }
             }
         }
+        counts.mining_asteroid_art_types_loaded = loaded_mining_asteroid_art_classes();
         for piece in view.combat.render_asteroid_pieces() {
             counts.pieces += 1;
             let position = piece.pose.position;

@@ -38,6 +38,7 @@ use crate::scene_assets::NativeSceneAssets;
 
 mod freeplay_terrain;
 mod mining_field;
+pub(crate) use mining_field::source_prefab_for_polygon as source_mining_prefab_for_polygon;
 
 /// Exactly the values obtained from a live authored ship. The original
 /// health can differ from a training-adjusted MaxHealth. A controller

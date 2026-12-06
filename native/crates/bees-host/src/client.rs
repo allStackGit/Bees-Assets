@@ -420,6 +420,8 @@ pub struct NativeClient {
     pub ship_art_types_loaded: usize,
     pub asteroid_sprite_draws: u64,
     pub cracked_asteroid_sprite_draws: u64,
+    pub mining_asteroid_sprite_draws: u64,
+    pub mining_asteroid_art_types_loaded: usize,
     pub asteroid_piece_sprite_draws: u64,
     pub asteroid_fallback_hulls: u64,
     pub asteroid_art_types_loaded: usize,
@@ -581,6 +583,7 @@ impl NativeClient {
             sprite_raster_candidate_pixels: 0, ship_fallback_hulls: 0, ship_art_types_loaded: 0,
             sprite_axis_aligned_fast_draws: 0,
             asteroid_sprite_draws: 0, cracked_asteroid_sprite_draws: 0,
+            mining_asteroid_sprite_draws: 0, mining_asteroid_art_types_loaded: 0,
             asteroid_piece_sprite_draws: 0, asteroid_fallback_hulls: 0,
             asteroid_art_types_loaded: 0, cracked_asteroid_art_types_loaded: 0,
             projectile_sprite_draws: 0, tinted_beam_draws: 0, projectile_explosion_sprite_draws: 0,
@@ -3104,6 +3107,9 @@ impl NativeClient {
             .saturating_add(counts.asteroid_sprite_draws as u64);
         self.cracked_asteroid_sprite_draws = self.cracked_asteroid_sprite_draws
             .saturating_add(counts.cracked_asteroid_sprite_draws as u64);
+        self.mining_asteroid_sprite_draws = self.mining_asteroid_sprite_draws
+            .saturating_add(counts.mining_asteroid_sprite_draws as u64);
+        self.mining_asteroid_art_types_loaded = counts.mining_asteroid_art_types_loaded;
         self.asteroid_piece_sprite_draws = self.asteroid_piece_sprite_draws
             .saturating_add(counts.asteroid_piece_sprite_draws as u64);
         self.asteroid_fallback_hulls = self.asteroid_fallback_hulls

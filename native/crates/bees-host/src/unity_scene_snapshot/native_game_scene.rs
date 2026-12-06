@@ -580,6 +580,8 @@ struct GameBeacon {
 #[serde(deny_unknown_fields)]
 struct GameMiningAsteroid {
     entity_id: i64,
+    #[serde(default)]
+    prefab_number: Option<u8>,
     position: [f32; 2],
     rotation_degrees: f32,
     layer: u8,
@@ -1455,16 +1457,27 @@ impl NativePhysicalScene {
             {
                 return Err(invalid("invalid native mining asteroid identity, health or pose"));
             }
+            let prefab_number = resource.prefab_number.or_else(|| {
+                if resource.local_paths.is_empty() {
+                    crate::scene_builder::source_mining_prefab_for_polygon(
+                        resource.health, &resource.local_vertices,
+                    )
+                } else { None }
+            });
+            if prefab_number.is_some_and(|number| !(1..=6).contains(&number)) {
+                return Err(invalid("native mining asteroid has invalid source prefab"));
+            }
             let paths = if resource.local_paths.is_empty() {
                 vec![resource.local_vertices]
             } else { resource.local_paths };
             let shape = polygon_paths_into_shape(paths)
                 .ok_or(invalid("native mining asteroid has invalid collider paths"))?;
-            let body = ObstacleBody::new(id,
+            let mut body = ObstacleBody::new(id,
                 Pose { position, rotation_degrees: resource.rotation_degrees },
                 resource.layer, shape,
                 velocity, resource.angular_velocity_degrees,
             ).map_err(|_| invalid("invalid native mining asteroid physical collider"))?;
+            body.source_mining_prefab_number = prefab_number;
             let vitals = ObstacleVitals::new(resource.health, resource.health)
                 .ok_or(invalid("invalid native resource health"))?;
             entities.push(NativeAuthoredEntity::MiningAsteroid {
