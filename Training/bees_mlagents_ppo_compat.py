@@ -6655,8 +6655,8 @@ def _poca_graph_candidate_ready(state, signature):
     return False, False
 
 
-def _poca_publish_graph_gradients(gradients):
-    """Expose fresh eager-owned gradients, never graph-private storage.
+def _poca_publish_graph_gradients(gradients, *, owned_buffers=None):
+    """Expose eager-owned gradients, never graph-private storage.
 
     The captured backward returns explicit gradient tensors. Reduction,
     Adam, and intervening eager minibatches must not mutate or take
@@ -6685,7 +6685,11 @@ def _poca_publish_graph_gradients(gradients):
                     f"gradient={grad.shape}/{grad.dtype}/{grad.device}/{grad.layout}, "
                     f"parameter={parameter.shape}/{parameter.dtype}/{parameter.device}/{parameter.layout}"
                 )
-            owned = torch.empty_like(parameter, memory_format=torch.preserve_format)
+            owned = None if owned_buffers is None else owned_buffers.get(id(parameter))
+            if owned is None:
+                owned = torch.empty_like(parameter, memory_format=torch.preserve_format)
+                if owned_buffers is not None:
+                    owned_buffers[id(parameter)] = owned
             if owned.layout == torch.strided:
                 targets, sources = copies[(owned.device, owned.dtype)]
                 targets.append(owned)
@@ -8797,7 +8801,11 @@ def _poca_full_cuda_graph_update(
         )
         replay_started = time.perf_counter()
         state["graph"].replay()
-        _poca_publish_graph_gradients(state["grads"])
+        # The single-device graph and eager Adam use the same ordered
+        # stream. Reuse independent, parameter-shaped gradient storage;
+        # zero_grad(set_to_none=True) only drops the parameter reference.
+        _poca_publish_graph_gradients(
+            state["grads"], owned_buffers=state.setdefault("owned_gradients", {}))
         state["used_in_update"] = True
         _poca_optimizer_step(optimizer, graph_eligible=False)
         _POCA_TIMING_STATE.graph_replays = int(
@@ -9038,7 +9046,8 @@ def _poca_full_cuda_graph_update(
         optimizer._bees_full_cuda_graph_disabled = True
         return None
     graph.replay()
-    _poca_publish_graph_gradients(gradients)
+    _poca_publish_graph_gradients(
+        gradients, owned_buffers=state.setdefault("owned_gradients", {}))
     _poca_optimizer_step(optimizer, graph_eligible=False)
     state["graph"] = graph
     state["used_in_update"] = True

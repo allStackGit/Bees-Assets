@@ -3428,6 +3428,7 @@ def _policy_versions_within_lag(current, supplied, max_lag):
 def _compact_observation_manager_type(base):
     """Pack only the retained per-agent views, not live inference batches."""
     from bees_wan_transport import CollectorObservation
+    from mlagents_envs.base_env import DecisionStep, TerminalStep
 
     class CompactObservationManager(base):
         def __init__(self, *args, compact_observations=False, **kwargs):
@@ -3455,6 +3456,16 @@ def _compact_observation_manager_type(base):
 
         def add_experiences(self, decision_steps, terminal_steps, worker_id, previous_action):
             try:
+                if self._compact_observations:
+                    for step_type, steps in ((DecisionStep, decision_steps),
+                                             (TerminalStep, terminal_steps)):
+                        if len(steps) < 4:
+                            continue
+                        columns = [CollectorObservation.pack_rows(matrix)
+                                   for matrix in steps.obs]
+                        self._compact_step_rows.update(
+                            ((step_type, int(agent)), list(obs))
+                            for agent, obs in zip(steps.agent_id, zip(*columns)))
                 return super().add_experiences(decision_steps, terminal_steps, worker_id, previous_action)
             finally:
                 self._compact_step_rows.clear()

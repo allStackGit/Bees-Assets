@@ -536,6 +536,39 @@ class CollectorObservation:
         return cls(row.size, np.packbits(mask, bitorder="little").tobytes(),
                    bits[mask].tobytes())
 
+    @classmethod
+    def pack_rows(cls, matrix):
+        """Pack a ready Unity decision wave once instead of per agent."""
+        import numpy as np
+
+        if (not isinstance(matrix, np.ndarray) or matrix.dtype != np.float32
+                or matrix.ndim != 2 or matrix.shape[1] < 256 or len(matrix) < 4):
+            return [cls.pack(row) for row in matrix]
+        result = []
+        width = matrix.shape[1]
+        # Bound masks and temporary values to one modest native array.
+        for start in range(0, len(matrix), 128):
+            rows = matrix[start:start+128]
+            bits = np.ascontiguousarray(rows).view(np.uint32)
+            mask = bits != 0
+            counts = mask.sum(axis=1, dtype=np.int64)
+            sparse = ((width+7)//8 + counts*4 + 128 < width*4)
+            if not sparse.any():
+                result.extend(row.copy() for row in rows)
+                continue
+            packed_masks = np.packbits(mask[sparse], axis=1, bitorder="little")
+            packed_values = bits[sparse][mask[sparse]].tobytes()
+            offset = cursor = 0
+            for index, count in enumerate(counts):
+                if sparse[index]:
+                    end = offset + int(count)*4
+                    result.append(cls(width, packed_masks[cursor].tobytes(),
+                                      packed_values[offset:end]))
+                    offset, cursor = end, cursor+1
+                else:
+                    result.append(rows[index].copy())
+        return result
+
     @property
     def shape(self):
         return (self.width,)
