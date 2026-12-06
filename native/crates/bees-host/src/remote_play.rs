@@ -3746,7 +3746,7 @@ fn current_state(
             "range_visible": range_visible,
         });
         if object.kind == ObstacleKind::CollisionAsteroid &&
-            object.vitals.is_some_and(|vitals| vitals.health > 0 &&
+            object.vitals.is_some_and(|vitals|
                 (vitals.health as f32 / vitals.effective_max_health as f32) < 0.5)
         {
             projection["asteroid_cracked"] = json!(true);

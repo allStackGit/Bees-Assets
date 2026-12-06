@@ -3630,7 +3630,7 @@ impl NativeSoftwareRenderer {
             };
             let is_fire_tank = object.is_some_and(|object| object.kind == bees_sim::map_object::MapObjectKind::FireTank);
             let cracked = obstacle.kind == bees_sim::obstacle::ObstacleKind::CollisionAsteroid &&
-                obstacle.vitals.is_some_and(|vitals| vitals.health > 0 &&
+                obstacle.vitals.is_some_and(|vitals|
                     (vitals.health as f32 / vitals.effective_max_health as f32) < 0.5);
             if let Some(tank) = object.filter(|_| is_fire_tank) {
                 self.draw_fire_tank(tank.entity_id, tank.health, tank.max_health,
