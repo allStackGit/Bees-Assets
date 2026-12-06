@@ -1416,6 +1416,7 @@ def _poca_inverse_group_size_weight_array(
     batch,
     batch_size,
     groupmate_counts=None,
+    loss_masks=None,
 ):
     """Return exact 1/N active-group weights as a NumPy vector."""
 
@@ -1431,7 +1432,8 @@ def _poca_inverse_group_size_weight_array(
         return None
 
     weights = 1.0 / np.maximum(counts.astype(np.float32) + 1.0, 1.0)
-    loss_masks = np.asarray(batch[BufferKey.MASKS].get_batch(), dtype=np.float32)
+    loss_masks = np.asarray(batch[BufferKey.MASKS].get_batch() if loss_masks is None
+                            else loss_masks, dtype=np.float32)
     if loss_masks.shape[0] == batch_size:
         weights *= (loss_masks > 0.0).astype(np.float32)
     return weights
@@ -1454,16 +1456,21 @@ def _poca_inverse_group_size_weights(
     return None if weights is None else reference.new_tensor(weights)
 
 
-def _normalize_poca_advantages(policy, batch):
+def _normalize_poca_advantages(policy, batch, *, write_back=True):
     """Standardize advantages with the same 1/N team-timestep weighting as the loss."""
 
     import numpy as np
     from mlagents.trainers.buffer import BufferKey
 
-    advantages = np.asarray(
-        batch[BufferKey.ADVANTAGES].get_batch(),
-        dtype=np.float32,
-    )
+    chunks = getattr(batch, "_bees_action_chunks", None)
+    def staged(key):
+        if (chunks and sum(part[0] for part in chunks)==batch.num_experiences
+                and all(key in part[1] for part in chunks)):
+            return np.concatenate([part[1][key] for part in chunks])
+        return None
+    advantages = staged(BufferKey.ADVANTAGES)
+    if advantages is None:
+        advantages = np.asarray(batch[BufferKey.ADVANTAGES].get_batch(),dtype=np.float32)
     if advantages.size == 0:
         return advantages
 
@@ -1471,6 +1478,7 @@ def _normalize_poca_advantages(policy, batch):
         policy,
         batch,
         int(advantages.shape[0]),
+        loss_masks=staged(BufferKey.MASKS),
     )
     if weights is None:
         weights = np.ones(advantages.shape[0], dtype=np.float32)
@@ -1484,7 +1492,8 @@ def _normalize_poca_advantages(policy, batch):
         variance = float(np.sum(weights * centered * centered) / weight_sum)
         normalized = centered / (math.sqrt(max(0.0, variance)) + 1e-10)
 
-    batch[BufferKey.ADVANTAGES].set(normalized)
+    if write_back:
+        batch[BufferKey.ADVANTAGES].set(normalized)
     return normalized
 
 
@@ -2706,6 +2715,7 @@ def _complete_poca_trajectory(
         return np.asarray(values if len(field) == len(values) else field, dtype=dtype)
 
     tmp_advantages = []
+    finalized_targets = {}
     for name in trainer.optimizer.reward_signals:
         local_rewards = reuse_array(
             RewardSignalUtil.rewards_key(name), evaluated_rewards[name], np.float32)
@@ -2760,6 +2770,11 @@ def _complete_poca_trajectory(
             local_advantage
         )
         tmp_advantages.append(local_advantage)
+        # Reuse the exact arrays already used by stock trajectory bookkeeping.
+        # The update cache need not reconstruct these scalars from Python lists.
+        finalized_targets[RewardSignalUtil.returns_key(name)] = np.ascontiguousarray(lambd_returns,dtype=np.float32)
+        finalized_targets[RewardSignalUtil.value_estimates_key(name)] = np.ascontiguousarray(v_estimates,dtype=np.float32)
+        finalized_targets[RewardSignalUtil.baseline_estimates_key(name)] = np.ascontiguousarray(baseline_estimate,dtype=np.float32)
 
     global_advantages = (
         np.asarray(tmp_advantages[0], dtype=np.float32)
@@ -2767,6 +2782,8 @@ def _complete_poca_trajectory(
         else np.mean(np.asarray(tmp_advantages, dtype=np.float32), axis=0)
     )
     agent_buffer_trajectory[BufferKey.ADVANTAGES].set(global_advantages)
+    finalized_targets[BufferKey.ADVANTAGES] = np.ascontiguousarray(global_advantages,dtype=np.float32)
+    agent_buffer_trajectory._bees_finalized_targets = finalized_targets
     before = trainer.update_buffer.num_experiences
     trainer._append_to_update_buffer(agent_buffer_trajectory)
     after = trainer.update_buffer.num_experiences
@@ -3892,7 +3909,7 @@ def _prepare_poca_action_chunk(buffer):
     return rows, fixed, grouped
 
 
-def _build_poca_update_tensor_cache(optimizer, buffer):
+def _build_poca_update_tensor_cache(optimizer, buffer, *, normalized_advantages=None):
     """Tensorize fixed PPO fields once while retaining group observations ragged."""
 
     import numpy as np
@@ -3986,7 +4003,9 @@ def _build_poca_update_tensor_cache(optimizer, buffer):
         )
         action_masks = field_tensor(BufferKey.ACTION_MASK, torch.float32)
         loss_masks = field_tensor(BufferKey.MASKS, torch.bool)
-        advantages = field_tensor(BufferKey.ADVANTAGES, torch.float32)
+        advantages = (field_tensor(BufferKey.ADVANTAGES, torch.float32)
+                      if normalized_advantages is None else
+                      _poca_cpu_tensor(normalized_advantages,torch.float32))
 
         old_log_prob_parts = []
         if BufferKey.CONTINUOUS_LOG_PROBS in buffer:
@@ -9991,11 +10010,16 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                         if part is None:
                             part = _prepare_poca_action_chunk(trajectory_buffer)
                         if part[0] == target.num_experiences - before:
+                            targets = getattr(trajectory_buffer,"_bees_finalized_targets",{})
+                            for key,array in targets.items():
+                                if len(array)==part[0] and len(trajectory_buffer[key])==part[0]:
+                                    part[1][key] = array
                             chunks.append(part)
                         else:
                             chunks = None
                     target._bees_action_chunks = chunks
                     trajectory_buffer._bees_prepared_actions = None
+                    trajectory_buffer._bees_finalized_targets = None
             return None
         return original_poca_append_update_buffer(trainer, trajectory_buffer)
 
@@ -10565,7 +10589,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
 
         normalization_started = time.perf_counter()
         with learner_stage("ppo.advantage_normalization"):
-            _normalize_poca_advantages(self.policy, update_buffer)
+            normalized_advantages = _normalize_poca_advantages(
+                self.policy, update_buffer, write_back=False)
         _poca_record_timing(
             "advantage_normalization",
             time.perf_counter() - normalization_started,
@@ -10576,8 +10601,11 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             tensor_cache = _build_poca_update_tensor_cache(
                 self.optimizer,
                 update_buffer,
+                normalized_advantages=normalized_advantages,
             )
         if tensor_cache is None:
+            from mlagents.trainers.buffer import BufferKey
+            update_buffer[BufferKey.ADVANTAGES].set(normalized_advantages)
             # The legacy optimizer expects actual vendor ndarray fields.
             # The packed and ragged cache paths can reconstruct bounded rows
             # from compact references without restoring a second full buffer.
