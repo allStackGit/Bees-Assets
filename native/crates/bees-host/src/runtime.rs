@@ -711,10 +711,13 @@ where
     /// post-physics timer callback.
     pub fn accumulate_rendered_frame_time(
         &mut self, index: usize, delta_seconds: f32,
+        timer_callback_deferred: bool,
     ) -> Result<(), &'static str> {
         let world = self.simulation.world_mut(index)
             .ok_or("rendered frame selected a missing Level")?;
-        world.state.accumulate_rendered_frame_time(delta_seconds)
+        world.state.accumulate_rendered_frame_time(
+            delta_seconds, timer_callback_deferred,
+        )
     }
 
     /// Close the client frame after its simulation window. A terminal or

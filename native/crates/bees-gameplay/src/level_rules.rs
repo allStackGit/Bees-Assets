@@ -1058,6 +1058,13 @@ pub struct NativeCommandInputMeasurements {
     pub level_timer_callbacks: u64,
     #[serde(default)]
     pub level_timer_elapsed_microseconds: u64,
+    /// Rendered frames that had no due fixed step, so their Level timer
+    /// delta waits for the next safe post-physics callback boundary.
+    #[serde(default)]
+    pub level_timer_deferred_frames: u64,
+    /// Scaled timer time accumulated by those no-step rendered frames.
+    #[serde(default)]
+    pub level_timer_deferred_microseconds: u64,
     /// Authored contact projections are requested only when an active
     /// BombingRun has a live, ready Striker or Yellow Jacket with a target.
     pub bomber_contact_snapshots: u64,
@@ -1532,7 +1539,7 @@ impl<M, A> NativeLevelState<M, A> {
     /// Accumulate scaled client time even on rendered frames without a
     /// physics step. The next safe post-physics timer boundary consumes it.
     pub fn accumulate_rendered_frame_time(
-        &mut self, delta_seconds: f32,
+        &mut self, delta_seconds: f32, timer_callback_deferred: bool,
     ) -> Result<(), &'static str> {
         if !delta_seconds.is_finite() || delta_seconds < 0.0 {
             return Err("rendered frame delta must be finite and nonnegative");
@@ -1543,6 +1550,13 @@ impl<M, A> NativeLevelState<M, A> {
         }
         self.rendered_frame_clock_active = true;
         self.scheduled_frame_elapsed_seconds = accumulated;
+        if timer_callback_deferred {
+            self.command_input_measurements.level_timer_deferred_frames =
+                self.command_input_measurements.level_timer_deferred_frames.saturating_add(1);
+            self.command_input_measurements.level_timer_deferred_microseconds =
+                self.command_input_measurements.level_timer_deferred_microseconds
+                    .saturating_add((f64::from(delta_seconds) * 1_000_000.0).round() as u64);
+        }
         Ok(())
     }
 

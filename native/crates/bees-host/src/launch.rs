@@ -17114,8 +17114,12 @@ fn run_battle(
             };
             let rendered_delta = if releasing_recovered_fire { 0.0 }
                 else { client.rendered_frame_delta_seconds() };
+            let timer_callback_deferred = !matches!(&action,
+                Ok(bees_host::client::NativeClientAction::Step) |
+                Ok(bees_host::client::NativeClientAction::Inputs { step: true, .. })
+            );
             if let Err(error) = host.accumulate_rendered_frame_time(
-                client.selected_world(), rendered_delta,
+                client.selected_world(), rendered_delta, timer_callback_deferred,
             ) {
                 failed_window = Some(format!("native rendered frame clock: {error}"));
                 break;
@@ -18618,6 +18622,16 @@ fn run_battle(
                 .filter_map(|index| host.simulation().world(index))
                 .map(|world| world.state.command_input_measurements()
                     .level_timer_elapsed_microseconds)
+                .sum::<u64>(),
+        "level_timer_deferred_frames_current_episodes": (0..host.simulation().world_count())
+            .filter_map(|index| host.simulation().world(index))
+            .map(|world| world.state.command_input_measurements().level_timer_deferred_frames)
+            .sum::<u64>(),
+        "level_timer_deferred_microseconds_current_episodes":
+            (0..host.simulation().world_count())
+                .filter_map(|index| host.simulation().world(index))
+                .map(|world| world.state.command_input_measurements()
+                    .level_timer_deferred_microseconds)
                 .sum::<u64>(),
         "scripted_command_plan": {
             "worlds_with_orders": config.levels.iter()
