@@ -556,8 +556,12 @@ class CollectorObservation:
             if not sparse.any():
                 result.extend(row.copy() for row in rows)
                 continue
-            packed_masks = np.packbits(mask[sparse], axis=1, bitorder="little")
-            packed_values = bits[sparse][mask[sparse]].tobytes()
+            if sparse.all():
+                packed_masks = np.packbits(mask, axis=1, bitorder="little")
+                packed_values = bits[mask].tobytes()
+            else:
+                packed_masks = np.packbits(mask[sparse], axis=1, bitorder="little")
+                packed_values = bits[sparse][mask[sparse]].tobytes()
             offset = cursor = 0
             for index, count in enumerate(counts):
                 if sparse[index]:

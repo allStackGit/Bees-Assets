@@ -1725,19 +1725,47 @@ def run_local_inference_owner(directory: Path) -> int:
     atomic_write_text(directory / "ready", "ready\n", encoding="ascii")
     print("[Bees local inference] Shared GPU owner ready.", flush=True)
     carried_item = None
+    identities_dirty = True
+    batch_identities = {}
+    representatives = {}
+
+    def refresh_batch_identities():
+        # Only policy-control operations can change these immutable keys.
+        # Do not rebuild behavior spec signatures and scan installed actors
+        # on every inference request or graph replay.
+        batch_identities.clear()
+        representatives.clear()
+        identical = {}
+        for key in sorted(policies):
+            policy = policies[key]
+            identity = metadata[key].get("inference_identity")
+            batch_key = key
+            if identity and _structured_graph_eligible(policy):
+                batch_key = (key[0], key[1].split("?")[0], identity,
+                             wan._behavior_spec_signature(policy.behavior_spec))
+            batch_identities[key] = batch_key
+            candidates = identical.setdefault(batch_key, [])
+            representative = next((other for other in candidates
+                if policies[other].network_settings == policy.network_settings), None)
+            if representative is None:
+                representative = key
+                candidates.append(key)
+            representatives[key] = representative
+
     try:
         while True:
             while retire_wave():
                 pass
             try:
                 if carried_item is None:
-                    first = pending.get(timeout=5)
+                    first = pending.get(timeout=0.01 if wave_futures else 5)
                 else:
                     first,carried_item = carried_item,None
             except queue.Empty:
                 while retire_wave():
                     pass
                 if not wave_futures:
+                    graph_cache.finish_timings()
                     publish_statistics(time.monotonic())
                 continue
             # A policy bind, retirement or snapshot replacement cannot
@@ -1746,21 +1774,15 @@ def run_local_inference_owner(directory: Path) -> int:
                 while retire_wave(wait=True):
                     pass
                 graph_cache.finish_timings()
+                identities_dirty = True
+            elif identities_dirty:
+                refresh_batch_identities()
+                identities_dirty = False
             items = [first]
-            # Batch by verified model identity, not merely the number of
-            # clients that have sent a message. With asynchronous collectors
-            # a client can submit several independent waves. Seeing one
-            # request from each client does not establish a full batch.
-            def batch_identity(key):
-                row = metadata.get(key,{})
-                identity = row.get("inference_identity")
-                if identity and key in policies and _structured_graph_eligible(policies[key]):
-                    return (key[0],key[1].split("?")[0],identity,
-                            wan._behavior_spec_signature(policies[key].behavior_spec))
-                return key
             first_key = first[1][1] if first[1][0]=="infer" else None
-            first_identity = batch_identity(first_key) if first_key is not None else None
+            first_identity = batch_identities.get(first_key, first_key)
             gathered_agents = len(first[1][2]) if first_key is not None else 0
+            wave_agents = gathered_agents
             # Use a larger target on the dedicated GPU; the borrower must
             # remain latency-bounded so it cannot hold up PPO. Never wait
             # to fill a batch behind a queued control operation. The time
@@ -1777,24 +1799,30 @@ def run_local_inference_owner(directory: Path) -> int:
             if first_key is not None and gathered_agents < target_agents:
                 # Gathering precedes the learner-priority lease, so the
                 # borrower can combine bursts without holding that lease idle.
-                gather = (min(0.004,max(0.001,recent_forward_seconds*1.25))
-                          if overflow else
-                          min(0.006,max(0.001,recent_forward_seconds*1.5)))
+                # Wait for a fuller cohort only while a prior wave is
+                # already in flight. An idle device must start useful work
+                # promptly, especially on small CPU/remote populations.
+                gather = (min(0.004, recent_forward_seconds) if wave_futures
+                          else 0.00025)
             deadline = time.monotonic()+gather
             # A queued policy bind/load or other control operation is a
             # FIFO barrier. Finish previously accepted inference before
             # dispatching control; do not hold old replies behind model
             # construction, lease acquisition, or snapshot activation.
-            while first_key is not None and len(items)<64:
+            while (first_key is not None and len(items)<64
+                    and gathered_agents < target_agents
+                    and wave_agents < target_agents * (1 if overflow else 2)):
                 try:
-                    remaining = deadline-time.monotonic() if gathered_agents<target_agents else 0.0
+                    remaining = deadline-time.monotonic()
                     item = pending.get(timeout=remaining) if remaining>0 else pending.get_nowait()
                     if item[1][0]!="infer":
                         carried_item = item
                         break
                     items.append(item)
-                    if batch_identity(item[1][1])==first_identity:
-                        gathered_agents += len(item[1][2])
+                    rows = len(item[1][2])
+                    wave_agents += rows
+                    if batch_identities.get(item[1][1], item[1][1]) == first_identity:
+                        gathered_agents += rows
                 except queue.Empty:
                     break
 
@@ -2044,23 +2072,8 @@ def run_local_inference_owner(directory: Path) -> int:
             # request arrival order changes or only one role has decisions.
             # Otherwise each role captures the same graph shapes separately.
             execution = {}
-            identical = {}
-            for key in sorted(policies):
-                weight_identity = metadata[key].get("inference_identity")
-                policy = policies[key]
-                if weight_identity and _structured_graph_eligible(policy):
-                    identity = batch_identity(key)
-                    identical.setdefault(identity,[]).append(key)
             for key,group in grouped.items():
-                policy = policies[key]
-                representative = key
-                weight_identity = metadata[key].get("inference_identity")
-                if weight_identity and _structured_graph_eligible(policy):
-                    for other in identical.get(batch_identity(key),()):
-                        if policies[other].network_settings == policy.network_settings:
-                            representative = other
-                            break
-                execution.setdefault(representative,[]).extend(group)
+                execution.setdefault(representatives.get(key,key),[]).extend(group)
 
             # Pipeline two cohorts at most under one inference-priority lease.
             # The learner-priority GPU retains its per-cohort admission rule.
@@ -2105,7 +2118,10 @@ def run_local_inference_owner(directory: Path) -> int:
                 retire = not grouped_keys.issubset(used)
                 grouped_keys.clear()
                 if retire:
+                    while retire_wave(wait=True):
+                        pass
                     collect_unused()
+                    identities_dirty = True
             now = time.monotonic()
             if not wave_futures:
                 publish_statistics(now)
