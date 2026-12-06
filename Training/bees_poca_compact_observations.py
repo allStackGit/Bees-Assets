@@ -135,10 +135,14 @@ class CompactObservationPool:
         # second pass reads only selected nonzero blocks and never rescans
         # the complete ABI or pads every dense observation.
         mask_bytes = (blocks + 7) // 8
-        temporary_bytes = rows * mask_bytes
+        # The collector may already supply an exact immutable block mask.
+        # Borrow it for both passes rather than packing it into a second
+        # bitmap and immediately unpacking it during the value copy.
+        temporary_bytes = rows * mask_bytes if block_presence is None else 0
         if temporary_bytes + (rows + 1) * 8 > max_bytes:
             return None
-        occupancy = np.empty((rows, mask_bytes), dtype=np.uint8)
+        occupancy = (np.empty((rows, mask_bytes), dtype=np.uint8)
+                     if block_presence is None else None)
 
         def chunks():
             for tensor, ids in sources:
@@ -169,7 +173,8 @@ class CompactObservationPool:
                     present[:, -1] = np.bitwise_or.reduce(
                         selected[:, full_blocks * BLOCK:].view(np.uint32), axis=1
                     ) != 0
-            occupancy[row:end] = np.packbits(present, axis=1, bitorder="little")
+            if occupancy is not None:
+                occupancy[row:end] = np.packbits(present, axis=1, bitorder="little")
             np.cumsum(present.sum(axis=1), dtype=np.int64, out=offsets[row + 1:end + 1])
             offsets[row + 1:end + 1] += offsets[row]
             row = end
@@ -184,8 +189,9 @@ class CompactObservationPool:
         cursor = row = 0
         for selected in chunks():
             end_row = row + len(selected)
-            present = np.unpackbits(occupancy[row:end_row], axis=1,
-                                    count=blocks, bitorder="little")
+            present = (block_presence[row:end_row] if occupancy is None else
+                       np.unpackbits(occupancy[row:end_row], axis=1,
+                                     count=blocks, bitorder="little"))
             local_rows, local_positions = np.nonzero(present)
             end = cursor + len(local_positions)
             if not tail:
@@ -246,11 +252,16 @@ class CompactObservationPool:
         value_ids = np.empty(len(packed_ids) + 1, dtype=np.int64)
         value_ids[:-1] = packed_ids
         value_ids[-1] = len(self.positions)
-        values = self.values.index_select(
-            0, torch.as_tensor(value_ids, dtype=torch.long, device=self.device)
-        )
-        if pin and values.device.type == "cpu" and not values.is_pinned():
-            values = values.pin_memory()
+        value_indices = torch.as_tensor(value_ids, dtype=torch.long, device=self.device)
+        if pin and self.device.type == "cpu":
+            # Gather immutable compact blocks straight into pinned storage.
+            # Avoid a pageable selected pool plus a second complete copy.
+            values = torch.empty((len(value_ids), BLOCK), dtype=self.values.dtype,
+                                 device="cpu", pin_memory=True)
+            with torch.no_grad():
+                torch.index_select(self.values, 0, value_indices, out=values)
+        else:
+            values = self.values.index_select(0, value_indices)
         if device is not None:
             values = transfer_tensor(values, device, non_blocking=pin)
         result = type(self)(self.width, offsets, positions, values)
