@@ -9,6 +9,9 @@ including live resize, restart, timer sampling and shutdown.
 from __future__ import annotations
 
 import multiprocessing as mp
+from collections import deque
+from multiprocessing.connection import wait
+from queue import Empty
 import os
 import pickle
 import secrets
@@ -134,11 +137,11 @@ def communicator(conn, steps, factory_bytes, worker_id, engine_config,
                             for view, size in zip(views, sizes):
                                 destination[cursor:cursor+size] = view
                                 cursor += size
-                        steps.put(("STEP_SHARED", worker_id, (generation, metadata, sizes)))
+                        steps.send(("STEP_SHARED", worker_id, (generation, metadata, sizes)))
                     else:
-                        steps.put(("STEP", worker_id, payload))
+                        steps.send(("STEP", worker_id, payload))
                 else:
-                    steps.put(("STEP", worker_id, payload))
+                    steps.send(("STEP", worker_id, payload))
                 if sampled:
                     reset_timers()
             elif command == "BEHAVIOR_SPECS":
@@ -157,8 +160,8 @@ def communicator(conn, steps, factory_bytes, worker_id, engine_config,
                 raise RuntimeError(f"Unknown Unity worker command: {command}")
     except (KeyboardInterrupt, Exception) as exc:
         logger.exception("Unity communicator %s stopping", worker_id)
-        steps.put(("ENV_EXITED", worker_id, exc))
         try:
+            steps.send(("ENV_EXITED", worker_id, exc))
             conn.send(("ENV_EXITED", worker_id, exc))
         except (EOFError, OSError):
             pass
@@ -168,8 +171,12 @@ def communicator(conn, steps, factory_bytes, worker_id, engine_config,
                 env.close()
         finally:
             conn.close()
-            steps.put(("CLOSED", worker_id, generation))
-            steps.close()
+            try:
+                steps.send(("CLOSED", worker_id, generation))
+            except (EOFError, OSError):
+                pass
+            finally:
+                steps.close()
 
 
 def create_manager(factory, options, count, timer_interval):
@@ -198,68 +205,124 @@ def create_manager(factory, options, count, timer_interval):
         return EnvironmentResponse(command, worker_id, payload)
 
     class StepQueue:
+        """One direct response pipe per Unity worker; no shared feeder threads."""
+
         def __init__(self):
-            self.raw = ctx.Queue()
             self.shared = {}
+            self.connections = {}
+            self.ready = deque()
+            self.local = deque()
+            self.failed = set()
 
         def allocate(self, worker_id):
+            previous = self.shared.get(worker_id)
+            if previous is not None:
+                self.release(worker_id, previous[0])
+            # Replacements cannot receive notifications from retired
+            # generations, including synthetic EOF shutdown messages.
+            self.local = deque(row for row in self.local if row.worker_id != worker_id)
             generation = secrets.token_hex(8)
             shared = ctx.RawArray("B", _STEP_SHARED_BYTES)
-            self.shared[worker_id] = (generation, shared)
-            return generation, shared
+            reader, writer = ctx.Pipe(duplex=False)
+            self.shared[worker_id] = (generation, shared, reader)
+            self.connections[reader] = (worker_id, generation)
+            return generation, shared, writer
 
         def release(self, worker_id, generation):
             current = self.shared.get(worker_id)
             if current is not None and current[0] == generation:
                 del self.shared[worker_id]
+                reader = current[2]
+                self.connections.pop(reader, None)
+                self.failed.discard(reader)
+                reader.close()
 
         @property
-        def _reader(self):
-            return self.raw._reader
+        def wait_readers(self):
+            return tuple(self.connections)
 
-        def get(self, *args, **kwargs):
-            response = self.raw.get(*args, **kwargs)
-            name, worker_id, payload = response
-            if name == "STEP_SHARED":
-                generation, metadata, sizes = payload
-                current = self.shared.get(worker_id)
-                if (current is None or generation != current[0]
-                        or not _STEP_SHARED_MIN_BYTES <= sum(sizes) <= _STEP_SHARED_BYTES):
-                    raise UnityCommunicationException("Stale shared Unity step response.")
-                cursor = 0
-                buffers = []
-                # The shared slot is writable again as soon as the next
-                # STEP command reaches the child. Preserve the actual
-                # trajectory's lifetime using collector-owned bytearrays.
-                with memoryview(current[1]).cast("B") as source:
-                    for size in sizes:
-                        buffers.append(bytearray(source[cursor:cursor+size]))
-                        cursor += size
-                response = ("STEP", worker_id, pickle.loads(metadata, buffers=buffers))
-            elif name == "CLOSED" and payload is not None:
-                self.release(worker_id, payload)
-                response = ("CLOSED", worker_id, None)
-            return decode(response)
+        @property
+        def has_buffered(self):
+            return bool(self.local or self.ready)
+
+        def get(self, block=True, timeout=None):
+            import time
+            deadline = None if timeout is None else time.monotonic()+max(0.,timeout)
+            while True:
+                if self.local:
+                    return self.local.popleft()
+                if not self.ready:
+                    if not self.connections:
+                        raise Empty
+                    remaining = (0. if not block else None if deadline is None
+                                 else max(0.,deadline-time.monotonic()))
+                    self.ready.extend(wait(self.wait_readers, timeout=remaining))
+                    if not self.ready:
+                        raise Empty
+                reader = self.ready.popleft()
+                identity = self.connections.get(reader)
+                if identity is None:
+                    continue
+                worker_id, generation = identity
+                try:
+                    response = reader.recv()
+                except (EOFError, OSError):
+                    already_failed = reader in self.failed
+                    self.release(worker_id, generation)
+                    closed = decode(("CLOSED", worker_id, None))
+                    if already_failed:
+                        return closed
+                    self.local.append(closed)
+                    return decode(("ENV_EXITED", worker_id,
+                        UnityCommunicationException("Unity communicator response pipe closed.")))
+                name, sender, payload = response
+                if sender != worker_id:
+                    raise UnityCommunicationException("Mismatched Unity response pipe identity.")
+                if name == "STEP_SHARED":
+                    token, metadata, sizes = payload
+                    current = self.shared.get(worker_id)
+                    if (current is None or token != generation
+                            or not _STEP_SHARED_MIN_BYTES <= sum(sizes) <= _STEP_SHARED_BYTES):
+                        raise UnityCommunicationException("Stale shared Unity step response.")
+                    cursor = 0
+                    buffers = []
+                    # The next STEP releases the worker's current shared
+                    # slot. Retain independently owned observation bytes.
+                    with memoryview(current[1]).cast("B") as source:
+                        for size in sizes:
+                            buffers.append(bytearray(source[cursor:cursor+size]))
+                            cursor += size
+                    response = ("STEP", worker_id, pickle.loads(metadata, buffers=buffers))
+                elif name == "ENV_EXITED":
+                    self.failed.add(reader)
+                elif name == "CLOSED":
+                    if payload != generation:
+                        raise UnityCommunicationException("Stale Unity shutdown response.")
+                    self.release(worker_id, generation)
+                    response = ("CLOSED", worker_id, None)
+                return decode(response)
 
         def get_nowait(self):
             return self.get(False)
 
         def put(self, response):
-            # Resize/restart paths can put already-decoded responses back.
-            payload = response.payload
-            if response.cmd == EnvironmentCommand.STEP:
-                payload = tuple(payload)
-            self.raw.put((response.cmd.name, response.worker_id, payload))
+            # Requeued resize/recovery messages already belong to the
+            # collector; do not serialize them through an OS pipe again.
+            self.local.append(response)
 
         def empty(self):
-            return self.raw.empty()
+            return not self.has_buffered and not (
+                self.connections and wait(self.wait_readers, timeout=0))
 
         def close(self):
-            self.raw.close()
+            for worker_id, (generation, _, _) in tuple(self.shared.items()):
+                self.release(worker_id, generation)
+            self.ready.clear()
+            self.local.clear()
 
         def join_thread(self):
-            self.raw.join_thread()
-            self.shared.clear()
+            # The direct transport has no feeder thread.
+            pass
 
     class Worker(UnityEnvWorker):
         def __init__(self, process, worker_id, conn, analytics):
@@ -331,9 +394,9 @@ def create_manager(factory, options, count, timer_interval):
         def create_worker(worker_id, step_queue, env_factory, run_options):
             parent, child = ctx.Pipe()
             process = None
-            generation = None
+            generation = writer = None
             try:
-                generation, shared = step_queue.allocate(worker_id)
+                generation, shared, writer = step_queue.allocate(worker_id)
                 settings = run_options.engine_settings
                 engine = EngineConfig(*(getattr(settings, name) for name in EngineConfig._fields))
                 analytics = TrainingAnalyticsSideChannel() if worker_id == 0 else None
@@ -345,7 +408,7 @@ def create_manager(factory, options, count, timer_interval):
                 process = ctx.Process(
                     target=communicator,
                     name=f"bees-unity-communicator-{worker_id}",
-                    args=(child, step_queue.raw, cloudpickle.dumps(env_factory),
+                    args=(child, writer, cloudpickle.dumps(env_factory),
                           worker_id, engine, messages, logger.level, timer_interval,
                           shared, generation),
                 )
@@ -361,5 +424,7 @@ def create_manager(factory, options, count, timer_interval):
                 raise
             finally:
                 child.close()
+                if writer is not None:
+                    writer.close()
 
     return Manager()

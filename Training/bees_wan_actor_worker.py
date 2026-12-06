@@ -386,15 +386,23 @@ class LocalInferencePool:
         queue implementation (the manager retains its bounded fallback).
         """
         from multiprocessing.connection import wait
-        reader = getattr(step_queue,"_reader",None)
-        if reader is None:
-            return None
+        readers = getattr(step_queue,"wait_readers",None)
+        if readers is None:
+            reader = getattr(step_queue,"_reader",None)
+            if reader is None:
+                return None
+            readers = (reader,)
         active = [client.reply_ready for client in (self.primary,self.secondary)
                   if client is not None and self._owner_pending(client)]
-        ready = wait([reader,*active],timeout=max(0.0,timeout))
+        buffered = bool(getattr(step_queue,"has_buffered",False))
+        if buffered:
+            return not any(conn.poll(0) for conn in active)
+        if not readers and not active:
+            return False
+        ready = wait([*readers,*active],timeout=max(0.0,timeout))
         # An action reply immediately unblocks simulation. Do not let a
         # continuously readable Unity queue starve completed inference.
-        return reader in ready and not any(conn in ready for conn in active)
+        return any(conn in ready for conn in readers) and not any(conn in ready for conn in active)
 
     def has_ready_reply(self):
         return any(client.reply_ready.poll(0)
