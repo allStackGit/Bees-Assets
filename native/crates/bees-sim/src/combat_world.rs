@@ -1037,6 +1037,8 @@ struct CombatWorldMovementCheckpoint {
     support_zones: Vec<SupportZoneCheckpoint>,
     mining_obstacle_ids: Vec<i64>,
     nearby_asteroids_by_ship: HashMap<i64, Vec<i64>>,
+    #[serde(default)]
+    asteroid_ship_contacts_consumed: HashSet<(i64, i64)>,
     asteroid_navigation_refresh: HashMap<i64, ScaledTimer>,
     asteroid_border_states: HashMap<i64, AsteroidBorderState>,
     nearby_asteroid_pairs: HashSet<(i64, i64)>,
@@ -1387,6 +1389,9 @@ pub struct CombatWorld {
     ship_collision_profiles: HashMap<i64, ShipCollisionProfile>,
     /// Collision-asteroid proximity contacts in entry order for each ship.
     nearby_asteroids_by_ship: HashMap<i64, Vec<i64>>,
+    /// Pairs removed from the asteroid's NearbyShips after a hull hit,
+    /// while the ship still retains its own navigation reference.
+    asteroid_ship_contacts_consumed: HashSet<(i64, i64)>,
     /// Reuse the per-tick impacted-ship list across asteroid-heavy frames.
     /// Deduplication still happens in canonical ID order before path replans.
     newly_nearby_asteroid_ships: Vec<i64>,
@@ -1613,6 +1618,7 @@ impl CombatWorld {
             latest_game_point_orders: HashMap::new(),
             ship_collision_profiles: HashMap::new(),
             nearby_asteroids_by_ship: HashMap::new(),
+            asteroid_ship_contacts_consumed: HashSet::new(),
             newly_nearby_asteroid_ships: Vec::new(),
             asteroid_navigation_refresh: HashMap::new(),
             obstacle_by_id: HashMap::new(),
@@ -1951,6 +1957,7 @@ impl CombatWorld {
         self.latest_game_point_orders.remove(&victim_id);
         self.asteroid_navigation_refresh.remove(&victim_id);
         self.nearby_asteroids_by_ship.remove(&victim_id);
+        self.asteroid_ship_contacts_consumed.retain(|&(ship, _)| ship != victim_id);
         // Keep all cascading deaths inside the same real fixed tick and
         // source kill attribution, with no fabricated projectile/HitEvent.
         // The original hive is already retired from physics, so cyclic
@@ -2152,6 +2159,7 @@ impl CombatWorld {
                 },
                 mining_obstacle_ids: self.mining_obstacle_ids.clone(),
                 nearby_asteroids_by_ship: self.nearby_asteroids_by_ship.clone(),
+                asteroid_ship_contacts_consumed: self.asteroid_ship_contacts_consumed.clone(),
                 asteroid_navigation_refresh: self.asteroid_navigation_refresh.clone(),
                 asteroid_border_states: self.asteroid_border_states.clone(),
                 nearby_asteroid_pairs: self.nearby_asteroid_pairs.clone(),
@@ -2681,6 +2689,10 @@ impl CombatWorld {
                 !registered_ship(id) || !timer.valid_recovery()
             ) ||
             movement.nearby_asteroids_by_ship.keys().any(|id| !registered_ship(*id)) ||
+            movement.asteroid_ship_contacts_consumed.iter().any(|&(ship, asteroid)|
+                !registered_ship(ship) || !movement.nearby_asteroids_by_ship.get(&ship)
+                    .is_some_and(|nearby| nearby.contains(&asteroid))
+            ) ||
             movement.pending_contacts.iter().chain(&movement.processing_contacts).any(|pair|
                 pair.ship_id <= 0 || pair.projectile_id <= 0
             ) ||
@@ -2989,6 +3001,7 @@ impl CombatWorld {
         ).collect();
         self.mining_obstacle_ids = movement.mining_obstacle_ids;
         self.nearby_asteroids_by_ship = movement.nearby_asteroids_by_ship;
+        self.asteroid_ship_contacts_consumed = movement.asteroid_ship_contacts_consumed;
         self.asteroid_navigation_refresh = movement.asteroid_navigation_refresh;
         self.asteroid_border_states = movement.asteroid_border_states;
         self.nearby_asteroid_pairs = movement.nearby_asteroid_pairs;
@@ -6175,7 +6188,11 @@ impl CombatWorld {
         let exiting = self.physics.proximity_ship_exits().len();
         for index in 0..exiting {
             let contact = self.physics.proximity_ship_exits()[index];
-            self.remove_nearby_asteroid(contact.ship_id, contact.obstacle_id);
+            // A collision removes the asteroid's NearbyShips entry, but
+            // Ship.NearbyAsteroids survives until the asteroid dies.
+            if !self.asteroid_ship_contacts_consumed.remove(&(contact.ship_id, contact.obstacle_id)) {
+                self.remove_nearby_asteroid(contact.ship_id, contact.obstacle_id);
+            }
             if !self.nearby_asteroids_by_ship.contains_key(&contact.ship_id) {
                 self.asteroid_navigation_refresh.remove(&contact.ship_id);
             }
@@ -6192,13 +6209,14 @@ impl CombatWorld {
                 let nearby = self.nearby_asteroids_by_ship.entry(contact.ship_id).or_default();
                 if !nearby.contains(&contact.obstacle_id) {
                     nearby.push(contact.obstacle_id);
-                    let motion = &self.physics.ships()[ship_index].motion;
-                    if motion.mobile && self.ships[ship_index].ship_type != 17 &&
-                        (!motion.is_policy_controlled || motion.user_controlled) {
-                        self.newly_nearby_asteroid_ships.push(contact.ship_id);
-                        self.asteroid_navigation_refresh.entry(contact.ship_id)
-                            .or_insert_with(|| ScaledTimer::new(1.0, true, false));
-                    }
+                }
+                self.asteroid_ship_contacts_consumed.remove(&(contact.ship_id, contact.obstacle_id));
+                let motion = &self.physics.ships()[ship_index].motion;
+                if motion.mobile && self.ships[ship_index].ship_type != 17 &&
+                    (!motion.is_policy_controlled || motion.user_controlled) {
+                    self.newly_nearby_asteroid_ships.push(contact.ship_id);
+                    self.asteroid_navigation_refresh.entry(contact.ship_id)
+                        .or_insert_with(|| ScaledTimer::new(1.0, true, false));
                 }
             }
         }
@@ -6206,6 +6224,20 @@ impl CombatWorld {
             let contact = self.physics.ship_obstacle_entries()[index];
             let asteroid_id = contact.obstacle_id;
             let ship_id = contact.ship_id;
+            if self.asteroid_ship_contacts_consumed.remove(&(ship_id, asteroid_id)) {
+                // The source's next hull entry finds the pair absent from
+                // NearbyShips and registers it again instead of hitting.
+                if let Some(&ship_index) = self.ship_by_id.get(&ship_id) {
+                    let motion = &self.physics.ships()[ship_index].motion;
+                    if motion.mobile && self.ships[ship_index].ship_type != 17 &&
+                        (!motion.is_policy_controlled || motion.user_controlled) {
+                        self.newly_nearby_asteroid_ships.push(ship_id);
+                        self.asteroid_navigation_refresh.entry(ship_id)
+                            .or_insert_with(|| ScaledTimer::new(1.0, true, false));
+                    }
+                }
+                continue;
+            }
             if !self.nearby_asteroids_by_ship.get(&ship_id)
                 .is_some_and(|nearby| nearby.contains(&asteroid_id))
             {
@@ -6235,7 +6267,7 @@ impl CombatWorld {
                     asteroid_vitals, asteroid_size_class, profile.size_class,
                     profile.original_health, ship_health,
                 ) else { continue };
-            self.remove_nearby_asteroid(ship_id, asteroid_id);
+            self.asteroid_ship_contacts_consumed.insert((ship_id, asteroid_id));
             self.events.push(CombatEvent::AsteroidHitShip {
                 obstacle_id: asteroid_id, ship_id, asteroid_damage,
             });
@@ -6382,6 +6414,7 @@ impl CombatWorld {
         self.nearby_asteroid_pairs.retain(|&(source, target)| {
             source != entity_id && target != entity_id
         });
+        self.asteroid_ship_contacts_consumed.retain(|&(_, asteroid)| asteroid != entity_id);
         self.nearby_asteroids_by_ship.retain(|_, nearby| {
             nearby.retain(|&id| id != entity_id);
             !nearby.is_empty()
