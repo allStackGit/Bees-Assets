@@ -2412,22 +2412,90 @@ def _poca_staged_value_source(parts, counts, limits):
                 "_dual_focal_presence": {name:mask[:size] for name,mask in presence.items()},
                 "groupmate_obs": _PocaPackedGroupObs(
                     (fields,), groups.nbytes, focal_ids=np.arange(size, dtype=np.int32))}
-    selections = [(part, 0, part["rows"]) for part in parts]
-    selections += [(part, part["rows"], len(part["pool"])) for part in parts
-                   if len(part["pool"]) > part["rows"]]
     try:
-        # Every selection is a contiguous interval in a staged pool.
-        # Rebase its existing prefix sums directly and allocate only the
-        # final observation and presence arrays, not temporary row counts.
-        total_rows = sum(hi-lo for _,lo,hi in selections)
+        # The same ship observation often occurs as a focal sample in
+        # one trajectory and a groupmate in another. The staging worker
+        # already computed lossless fingerprints. Intern only referenced
+        # group identities against focal rows and earlier extras before
+        # allocating the value union; retain every focal training sample.
+        from bees_poca_compact_observations import PreparedObservationChunks
+        selections = [(part, np.arange(part["rows"],dtype=np.int64)) for part in parts]
+        groups = np.full((size, maximum), -1, dtype=np.int32)
+        bases = np.cumsum([0,*[part["rows"] for part in parts]],dtype=np.int64)
+        fingerprints = [part.get("fingerprints") for part in parts]
+        referenced = [np.unique(part["groups"][part["groups"]>=0])
+                      for part in parts]
+        needed = {keys[int(row)] for keys,refs in zip(fingerprints,referenced)
+                  if keys is not None for row in refs}
+        candidates = {}
+
+        def intern(part_index, row, proposed):
+            keys = fingerprints[part_index]
+            if keys is None:
+                return proposed
+            key = keys[row]
+            if key not in needed:
+                return proposed
+            matches = candidates.setdefault(key, [])
+            pool = parts[part_index]["pool"]
+            for other_index,other_row,identity in matches:
+                if ((other_index == part_index and other_row == row)
+                        or PreparedObservationChunks._equal(
+                            parts[other_index]["pool"],other_row,pool,row)):
+                    return identity
+            matches.append((part_index,row,proposed))
+            return proposed
+
+        if needed:
+            for i,part in enumerate(parts):
+                keys = fingerprints[i]
+                if keys is not None:
+                    for row,key in enumerate(keys[:part["rows"]]):
+                        if key in needed:
+                            intern(i,row,int(bases[i])+row)
+        total_rows = size
+        for i,part in enumerate(parts):
+            lo,hi = int(bases[i]),int(bases[i+1])
+            lookup = part["groups"]
+            mapping = np.full(len(part["pool"]),-1,dtype=np.int32)
+            mapping[:part["rows"]] = np.arange(lo,hi,dtype=np.int32)
+            extras = []
+            for row in referenced[i]:
+                row = int(row)
+                proposed = lo+row if row<part["rows"] else total_rows
+                identity = intern(i,row,proposed)
+                mapping[row] = identity
+                if row>=part["rows"] and identity==total_rows:
+                    extras.append(row)
+                    total_rows += 1
+            if extras:
+                selections.append((part,np.asarray(extras,dtype=np.int64)))
+            destination = groups[lo:hi,:lookup.shape[1]]
+            valid = lookup>=0
+            destination[valid] = mapping[lookup[valid]]
+        if not np.array_equal((groups >= 0).sum(axis=1), counts):
+            return None
+
+        # Most focal and group selections are contiguous; rebase prefix
+        # offsets directly. Gather only the noncontiguous unique extras.
+        def contiguous(rows):
+            return int(rows[-1])-int(rows[0]) == len(rows)-1
         offsets = np.empty(total_rows+1, dtype=np.int64)
         offsets[0] = 0
         row_cursor = 0
-        for part,lo,hi in selections:
+        for part,rows in selections:
+            if not len(rows):
+                continue
             source = part["pool"].offsets
-            end_row = row_cursor+hi-lo
-            offsets[row_cursor+1:end_row+1] = source[lo+1:hi+1]
-            offsets[row_cursor+1:end_row+1] += offsets[row_cursor]-source[lo]
+            end_row = row_cursor+len(rows)
+            destination = offsets[row_cursor+1:end_row+1]
+            if contiguous(rows):
+                lo,hi = int(rows[0]),int(rows[-1])+1
+                destination[:] = source[lo+1:hi+1]
+                destination += offsets[row_cursor]-source[lo]
+            else:
+                np.cumsum(source[rows+1]-source[rows],out=destination)
+                destination += offsets[row_cursor]
             row_cursor = end_row
         positions = np.empty(int(offsets[-1]), dtype=np.uint16)
         values = np.empty((len(positions)+1, BLOCK), dtype=np.float32)
@@ -2436,33 +2504,27 @@ def _poca_staged_value_source(parts, counts, limits):
                                    dtype=mask.dtype)
                     for name,mask in parts[0]["presence"].items()}
         cursor = row_cursor = 0
-        for part, lo, hi in selections:
+        for part,rows in selections:
+            if not len(rows):
+                continue
             pool = part["pool"]
-            start, stop = pool.offsets[lo], pool.offsets[hi]
-            end = cursor + stop - start
-            end_row = row_cursor+hi-lo
-            positions[cursor:end] = pool.positions[start:stop]
-            values[cursor:end] = pool.values.detach().numpy()[start:stop]
+            end_row = row_cursor+len(rows)
+            end = int(offsets[end_row])
+            if contiguous(rows):
+                lo,hi = int(rows[0]),int(rows[-1])+1
+                row_selection = slice(lo,hi)
+                selected = slice(int(pool.offsets[lo]),int(pool.offsets[hi]))
+            else:
+                row_selection = rows
+                _,_,selected = pool._selection(rows)
+            positions[cursor:end] = pool.positions[selected]
+            values[cursor:end] = pool.values.detach().numpy()[selected]
             for name,dest in presence.items():
-                dest[row_cursor:end_row] = part["presence"][name][lo:hi,:dest.shape[1]]
+                dest[row_cursor:end_row] = part["presence"][name][row_selection,:dest.shape[1]]
             cursor = end
             row_cursor = end_row
         pool = CompactObservationPool(BEES_OBSERVATION_SIZE, offsets, positions,
                                       torch.from_numpy(values))
-        groups = np.full((size, maximum), -1, dtype=np.int32)
-        focal_offset, extra_offset = 0, size
-        for part in parts:
-            rows = part["rows"]
-            lookup = part["groups"]
-            destination = groups[focal_offset:focal_offset+rows, :lookup.shape[1]]
-            valid = lookup >= 0
-            ids = lookup[valid]
-            destination[valid] = np.where(ids < rows, ids + focal_offset,
-                                          ids - rows + extra_offset)
-            focal_offset += rows
-            extra_offset += len(part["pool"]) - rows
-        if not np.array_equal((groups >= 0).sum(axis=1), counts):
-            return None
         fields = tuple(_PocaPackedGroupPosition(
             np.ascontiguousarray(groups[:, i]), pool, presence)
             for i in range(maximum))
