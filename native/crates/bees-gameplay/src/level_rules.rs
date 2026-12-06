@@ -1053,6 +1053,11 @@ pub struct NativeCommandInputMeasurements {
     /// Fixed steps that requested clearance for a due formation command.
     #[serde(default)]
     pub formation_clearance_refreshes: u64,
+    /// Level-owned timer update callbacks and their consumed scaled time.
+    #[serde(default)]
+    pub level_timer_callbacks: u64,
+    #[serde(default)]
+    pub level_timer_elapsed_microseconds: u64,
     /// Authored contact projections are requested only when an active
     /// BombingRun has a live, ready Striker or Yellow Jacket with a target.
     pub bomber_contact_snapshots: u64,
@@ -1799,6 +1804,13 @@ where
                 }
             }
         };
+        if let Some(delta) = timer_update_delta {
+            state.command_input_measurements.level_timer_callbacks =
+                state.command_input_measurements.level_timer_callbacks.saturating_add(1);
+            state.command_input_measurements.level_timer_elapsed_microseconds =
+                state.command_input_measurements.level_timer_elapsed_microseconds
+                    .saturating_add((f64::from(delta) * 1_000_000.0).round() as u64);
+        }
         // Unity's Level timer spawns pooled CollisionAsteroids in the real
         // physical World at a fixed interval sampled when the Stage opens.
         // This callback is independent of all policy/human actions, but

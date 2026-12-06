@@ -18609,6 +18609,16 @@ fn run_battle(
             .filter_map(|index| host.simulation().world(index))
             .map(|world| world.state.command_input_measurements().point_fire_orders_retired)
             .sum::<u64>(),
+        "level_timer_callbacks_current_episodes": (0..host.simulation().world_count())
+            .filter_map(|index| host.simulation().world(index))
+            .map(|world| world.state.command_input_measurements().level_timer_callbacks)
+            .sum::<u64>(),
+        "level_timer_elapsed_microseconds_current_episodes":
+            (0..host.simulation().world_count())
+                .filter_map(|index| host.simulation().world(index))
+                .map(|world| world.state.command_input_measurements()
+                    .level_timer_elapsed_microseconds)
+                .sum::<u64>(),
         "scripted_command_plan": {
             "worlds_with_orders": config.levels.iter()
                 .filter(|level| !level.scripted_queues.is_empty()).count(),
