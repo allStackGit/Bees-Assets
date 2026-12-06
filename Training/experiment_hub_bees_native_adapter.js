@@ -8,7 +8,7 @@ const path=require('node:path');
 const crypto=require('node:crypto');
 const {spawnSync}=require('node:child_process');
 const {validateProgress,MAX_PROGRESS_BYTES}=require('./experiment_hub_progress');
-const {fields:environmentFields,validateEnvironmentArgs,resolveCurriculum,stripMetricLoggingCurriculum}=require('./experiment_hub_bees_environment');
+const {fields:environmentFields,validateEnvironmentArgs,resolveCurriculum,stripMetricLoggingCurriculum,curriculumExtends}=require('./experiment_hub_bees_environment');
 const trainerSettings=require('./experiment_hub_bees_hyperparameters');
 const {SUITES:BEES_FINAL_SUITES,validateDefinition,validateHistoricalOpponents,
     canonicalConditions,casesFor,hasPendingExternalEvaluation}=require('./experiment_hub_bees_evaluation');
@@ -499,9 +499,8 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                 installedPolicyAbi(path.dirname(parent.trainer_source),installedRoot,parent.runtime_version).abi!==currentPolicyAbi)
                 throw Error('Bees checkpoint upgrade requires an identical frozen policy ABI.');
         }
-        if(JSON.stringify(stripMetricLoggingCurriculum(parent.curriculum??null))!==
-            JSON.stringify(stripMetricLoggingCurriculum(frozen.curriculum??null)))
-            throw Error('Bees checkpoint continuation must preserve the frozen curriculum.');
+        if(!curriculumExtends(parent.curriculum??null,frozen.curriculum??null))
+            throw Error('Bees checkpoint continuation may extend the curriculum but cannot rewrite existing stages.');
         const previous=parent.hyperparameters||{};
         if([...new Set([...Object.keys(previous),...Object.keys(frozen.hyperparameters)])]
             .some(key=>previous[key]!==frozen.hyperparameters[key]))
