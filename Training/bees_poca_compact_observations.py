@@ -712,9 +712,12 @@ class PreparedObservationChunks:
         extras = [[] for _ in self.chunks]
         next_row = self.rows
         # Order extras by backing chunk so block copies are vectorized.
-        for identity,(chunk,row) in enumerate(self.canonical):
-            if remap[identity] < 0:
-                extras[chunk].append((identity,row))
+        # Only unmatched canonical observations need an extra row.
+        # Do not iterate the potentially much larger set already resolved
+        # to a focal sample in Python.
+        for identity in np.flatnonzero(remap < 0):
+            chunk,row = self.canonical[identity]
+            extras[chunk].append((identity,row))
         selections = [(chunk,np.arange(part["rows"],dtype=np.int64))
                       for chunk,part in enumerate(self.chunks)]
         for chunk,items in enumerate(extras):
@@ -725,9 +728,9 @@ class PreparedObservationChunks:
                 selections.append((chunk,rows))
 
         width = self.chunks[0]["pool"].width
-        def prefix(rows):
+        def contiguous(rows):
             # Selections are ordered and contain no duplicate row IDs.
-            return bool(len(rows) and rows[0] == 0 and rows[-1] == len(rows)-1)
+            return bool(len(rows) and rows[-1]-rows[0] == len(rows)-1)
 
         # Assemble final row offsets directly, without first concatenating
         # a second count array or gathering the focal prefixes by index.
@@ -737,8 +740,10 @@ class PreparedObservationChunks:
         for i,rows in selections:
             source = self.chunks[i]["pool"].offsets
             end = row_cursor+len(rows)
-            if prefix(rows):
-                offsets[row_cursor+1:end+1] = source[1:len(rows)+1]+offsets[row_cursor]
+            if contiguous(rows):
+                lo,hi = int(rows[0]),int(rows[-1])+1
+                offsets[row_cursor+1:end+1] = source[lo+1:hi+1]
+                offsets[row_cursor+1:end+1] += offsets[row_cursor]-source[lo]
             else:
                 counts = source[rows+1]-source[rows]
                 np.cumsum(counts,out=offsets[row_cursor+1:end+1])
@@ -760,7 +765,7 @@ class PreparedObservationChunks:
                           for name,ids in self.chunks[0]["weapon_ids"].items()}
         # Prefix offsets already establish disjoint destination ranges.
         # Copy large native arrays in parallel, bounded by the actual job
-        # CPU lease. Extras retain serial gathering to bound temporary RAM.
+        # CPU lease. Noncontiguous extras retain serial gathering to bound RAM.
         copies = []
         row_cursor = 0
         for i,rows in selections:
@@ -773,9 +778,10 @@ class PreparedObservationChunks:
                 pool = part["pool"]
                 row_end = row_cursor+len(rows)
                 cursor,end = int(offsets[row_cursor]),int(offsets[row_end])
-                if prefix(rows):
-                    row_selection = slice(0,len(rows))
-                    selected = slice(0,int(pool.offsets[len(rows)]))
+                if contiguous(rows):
+                    lo,hi = int(rows[0]),int(rows[-1])+1
+                    row_selection = slice(lo,hi)
+                    selected = slice(int(pool.offsets[lo]),int(pool.offsets[hi]))
                 else:
                     row_selection = rows
                     _,_,selected = pool._selection(rows)
@@ -786,24 +792,28 @@ class PreparedObservationChunks:
                 for name,dest in weapon_ids.items():
                     dest[row_cursor:row_end] = part["weapon_ids"][name][row_selection,:dest.shape[1]]
 
-        focal_copies = copies[:len(self.chunks)]
+        # Both focal prefixes and contiguous group-only ranges are direct
+        # copies. They can share the bounded worker pool without allocating
+        # any gathered feature matrix. Keep scattered extras serial.
+        direct_copies = [work for work in copies if contiguous(work[1])]
+        scattered_copies = [work for work in copies if not contiguous(work[1])]
         from bees_runtime_capacity import cpu_and_memory
         cpus,available = cpu_and_memory()
-        workers = min(4,cpus//4,len(focal_copies))
+        workers = min(4,cpus//4,len(direct_copies))
         if (workers>1 and values.nbytes>=64*1024**2
                 and available is not None and available>=256*1024**2):
             from concurrent.futures import ThreadPoolExecutor
             # Interleave trajectory chunks to balance independent copies;
             # no worker writes the same row or packed-block range.
             with ThreadPoolExecutor(max_workers=workers-1,thread_name_prefix="bees-ppo-copy") as executor:
-                pending = [executor.submit(copy_rows,focal_copies[i::workers])
+                pending = [executor.submit(copy_rows,direct_copies[i::workers])
                            for i in range(1,workers)]
-                copy_rows(focal_copies[::workers])
+                copy_rows(direct_copies[::workers])
                 for future in pending:
                     future.result()
         else:
-            copy_rows(focal_copies)
-        copy_rows(copies[len(self.chunks):])
+            copy_rows(direct_copies)
+        copy_rows(scattered_copies)
         pool = CompactObservationPool(width,offsets,positions,torch.from_numpy(values))
         pool.prepare_feature_counts(presence)
 
