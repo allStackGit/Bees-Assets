@@ -35,6 +35,7 @@ namespace Assets.Scripts.Entities.Projectiles
         // Bypasses all additional per-frame work outside tracked RL turret shots.
         internal bool RlTrackShot { get; set; }
         private Vector2 _previousRlShotPosition;
+        private bool _rlTravelComplete;
         private ShipDamageStatus _damageReservation;
         private int _reservedDamageAmount;
 
@@ -111,6 +112,7 @@ namespace Assets.Scripts.Entities.Projectiles
             CommandOutcomeId = 0;
             RlRootProjectileId = 0;
             RlTrackShot = false;
+            _rlTravelComplete = false;
             _damageReservation = null;
             _reservedDamageAmount = 0;
         }
@@ -224,10 +226,13 @@ namespace Assets.Scripts.Entities.Projectiles
                 return;
             }
 
-            if (RlTrackShot)
+            if (RlTrackShot && !_rlTravelComplete)
             {
-                global::RlProjectileNearMissTelemetry.Travel(this, _previousRlShotPosition);
-                _previousRlShotPosition = GetPosition();
+                _rlTravelComplete = !global::RlProjectileNearMissTelemetry.Travel(this, _previousRlShotPosition);
+                if (!_rlTravelComplete)
+                {
+                    _previousRlShotPosition = GetPosition();
+                }
             }
 
             if (CollidingQueue.Count > 0)

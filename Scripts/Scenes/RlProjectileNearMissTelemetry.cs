@@ -93,24 +93,29 @@ internal static class RlProjectileNearMissTelemetry
         }
     }
 
-    internal static void Travel(Projectile projectile, Vector2 lastLocalPosition)
+    // False means the root outcome can no longer benefit from geometry.
+    // The projectile still participates in root lifetime/hit accounting.
+    internal static bool Travel(Projectile projectile, Vector2 lastLocalPosition)
     {
         using var profile = RlTrainingStageProfile.Measure(RlTrainingStageProfile.Stage.ProjectileNearMiss);
-        if (projectile == null || projectile.Shooter == null || projectile.Collider == null ||
-            projectile.Level == null || projectile.Level.Map == null ||
-            projectile.Level.State == null ||
+        if (projectile == null || projectile.Level == null ||
             !Arenas.TryGetValue(projectile.Level, out Arena arena) ||
             !arena.Shots.TryGetValue(projectile.RlRootProjectileId, out Shot shot) ||
             shot.Near || shot.Contact)
         {
-            return;
+            return false;
+        }
+        if (projectile.Shooter == null || projectile.Collider == null ||
+            projectile.Level.Map == null || projectile.Level.State == null)
+        {
+            return true;
         }
 
         int enemySide = shot.SideIndex == 0 ? arena.HumanSide : arena.BeeSide;
         List<Ship> enemies = projectile.Level.State.GetShips(enemySide);
         if (enemies.Count == 0)
         {
-            return;
+            return true;
         }
 
         Vector2 start = projectile.Level.Map.Transform.TransformPoint(lastLocalPosition);
@@ -157,9 +162,10 @@ internal static class RlProjectileNearMissTelemetry
                 projectile.Collider.Distance(enemy.Collider).distance <= nearDistance)
             {
                 shot.Near = true;
-                return;
+                return false;
             }
         }
+        return true;
     }
 
     internal static void Ended(Projectile projectile)
