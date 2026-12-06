@@ -227,6 +227,42 @@ _FRAME_LENGTH = struct.Struct("!Q")
 _MIN_EXTERNAL_BUFFER = 4096
 
 
+def _validate_typed_group_lengths(array, lengths):
+    import numpy as np
+    if (type(lengths) is not np.ndarray or lengths.ndim != 1
+            or lengths.dtype != np.int32 or np.any(lengths < 0)
+            or int(lengths.sum(dtype=np.int64)) != len(array)):
+        raise ValueError("Malformed typed group action field.")
+
+
+class _AdmissionActionField:
+    """A validated row count, deliberately not a trainable AgentBufferField."""
+    __slots__ = ("count",)
+
+    def __init__(self, count):
+        self.count = count
+
+    def __len__(self):
+        return self.count
+
+
+def _admit_typed_action_field(field_type, state, array, lengths):
+    import numpy as np
+    from mlagents.trainers.buffer import AgentBufferField
+
+    if (not isinstance(field_type, type) or not issubclass(field_type, AgentBufferField)
+            or not isinstance(state, dict) or type(array) is not np.ndarray
+            or array.ndim < 1 or array.dtype.hasobject):
+        raise ValueError("Malformed typed action field.")
+    if lengths is not None:
+        _validate_typed_group_lengths(array, lengths)
+    # Admission validates the exact field lengths and terminal reward
+    # metadata, not per-step action values. Only the learner may expand
+    # these arrays into stock fields. The broker forwards the original
+    # verified serialized bytes and cannot train with these placeholders.
+    return _AdmissionActionField(len(array) if lengths is None else len(lengths))
+
+
 def _restore_typed_action_field(field_type, state, array, lengths):
     # Restore the stock list-compatible field. NumPy rows share one
     # protocol-5 allocation, rather than individual pickle records.
@@ -236,11 +272,7 @@ def _restore_typed_action_field(field_type, state, array, lengths):
         list.extend(field, array)
         field._bees_typed_array = array
     else:
-        import numpy as np
-        if (type(lengths) is not np.ndarray or lengths.ndim != 1
-                or lengths.dtype != np.int32 or np.any(lengths < 0)
-                or int(lengths.sum(dtype=np.int64)) != len(array)):
-            raise ValueError("Malformed typed group action field.")
+        _validate_typed_group_lengths(array, lengths)
         start = 0
         for count in lengths:
             end = start + int(count)
@@ -348,6 +380,15 @@ def _restore_typed_compact_observation(table,index):
     return table.row(index)
 
 
+def _admit_typed_observation(table, index):
+    # Construction of the table already validates every bitmap and value
+    # extent. Check each reference without creating a row object or two
+    # memoryviews which admission would immediately discard.
+    if type(table) is not _TypedObservationTable or type(index) is not int or not 0 <= index < len(table.occupancy):
+        raise ValueError("Invalid typed observation row index.")
+    return None
+
+
 def _typed_observation_reductions(payload):
     import numpy as np
     from mlagents.trainers.trajectory import ObsUtil, GroupObsUtil
@@ -427,14 +468,23 @@ def encode_trajectory_frame(payload, *, typed_actions=False, typed_observations=
     ))
 
 
-def decode_trajectory_frame(data, *, own_buffers=False, preserve_compact=False):
+def decode_trajectory_frame(data, *, own_buffers=False, preserve_compact=False,
+                            admission_only=False):
     # Admission needs trajectory metadata and terminal rewards, not a dense
     # observation matrix. Only use this resolver for brokers that forward the
     # original serialized frame to the learner.
     import io
 
+    if admission_only and (own_buffers or not preserve_compact):
+        raise ValueError("Admission-only trajectory decoding cannot own learner buffers.")
+
     class AdmissionUnpickler(pickle.Unpickler):
         def find_class(self, module, name):
+            if admission_only and module == __name__:
+                if name == "_restore_typed_action_field":
+                    return _admit_typed_action_field
+                if name == "_restore_typed_observation":
+                    return _admit_typed_observation
             if module == __name__ and name == "_restore_collector_observation":
                 return _validated_collector_observation
             if module == __name__ and name == "_restore_typed_observation":
