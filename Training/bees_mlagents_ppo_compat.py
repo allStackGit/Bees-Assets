@@ -1317,6 +1317,13 @@ def _poca_groupmate_counts(policy, batch, batch_size):
     if len(group_field) != batch_size:
         return None
 
+    # Prepared chunks already contain the exact row-aligned group
+    # membership. Avoid traversing a quarter-million Python row objects
+    # during both advantage normalization and frozen cache construction.
+    staged = getattr(batch,"_bees_observation_chunks",None)
+    if staged is not None and staged.rows == batch_size:
+        return np.concatenate([np.count_nonzero(part["groups"]>=0,axis=1).astype(np.int32,copy=False)
+                               for part in staged.chunks])
     try:
         counts = np.fromiter(
             (len(group_entry) for group_entry in group_field),

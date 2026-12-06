@@ -24,6 +24,20 @@ if _PACKED_FEATURE_TRITON:
     import triton
     import triton.language as tl
 
+    @triton.jit
+    def _scatter_compact_row_lookup(row_ids, offsets, positions, lookup,
+                                    blocks: tl.constexpr, tile: tl.constexpr):
+        # Each row owns a disjoint lookup slice. The caller initializes
+        # missing blocks to the positive-zero sentinel before this launch.
+        row = tl.program_id(0)
+        source = tl.load(row_ids + row)
+        lo = tl.load(offsets + source)
+        hi = tl.load(offsets + source + 1)
+        block = lo + tl.arange(0, tile)
+        valid = block < hi
+        position = tl.load(positions + block, mask=valid, other=0).to(tl.int32)
+        tl.store(lookup + row * blocks + position, block.to(tl.int32), mask=valid)
+
     @triton.jit(do_not_specialize=["rows"])
     def _gather_compact_features(lookup, values, indices, columns, output,
                                  rows, width: tl.constexpr, blocks: tl.constexpr,
@@ -55,6 +69,8 @@ class CompactObservationPool:
         self.values = values
         self.weapon_index = None
         self.feature_counts = None
+        self._device_offsets = None
+        self._device_positions = None
 
     @property
     def shape(self):
@@ -72,9 +88,16 @@ class CompactObservationPool:
     def nbytes(self):
         return self.offsets.nbytes + self.positions.nbytes + self.values.numel() * self.values.element_size()
 
+    def _device_index_eligible(self):
+        return (_PACKED_FEATURE_TRITON and self.blocks <= 32767
+                and self.values.numel() < 2**31)
+
     @property
     def device_bytes(self):
-        return self.values.numel() * self.values.element_size()
+        # Include prospective GPU index residency in promotion/shard
+        # admission rather than allocating it outside the VRAM budget.
+        metadata = self.offsets.nbytes + self.positions.nbytes if self._device_index_eligible() else 0
+        return self.values.numel() * self.values.element_size() + metadata
 
     def __len__(self):
         return len(self.offsets) - 1
@@ -178,6 +201,13 @@ class CompactObservationPool:
         result = type(self)(self.width, self.offsets, self.positions, transfer_tensor(self.values, device))
         result.weapon_index = self.weapon_index
         result.feature_counts = self.feature_counts
+        if result.device.type == "cuda" and result._device_index_eligible():
+            # The immutable row index is small relative to the packed
+            # values. Upload it once instead of reconstructing and pinning
+            # a dense block map for every shuffled minibatch and epoch.
+            result._device_offsets = transfer_tensor(torch.from_numpy(self.offsets), result.device)
+            result._device_positions = transfer_tensor(
+                torch.from_numpy(self.positions.view(np.int16)), result.device)
         return result
 
     def _selection(self, ids):
@@ -251,25 +281,39 @@ class CompactObservationPool:
         )
 
         scope = plan["full"]
-        if ids is None:
-            n = len(self)
-            counts = np.diff(self.offsets)
-            packed_ids = np.arange(len(self.positions), dtype=np.int64)
-        else:
-            if self.device != device:
-                raise ValueError("Indexed compact feature gathering requires local backing.")
-            n = len(ids)
-            counts, _, packed_ids = self._selection(ids)
-        table = np.full((n, self.blocks), len(self.positions), dtype=np.int32)
-        rows = np.repeat(np.arange(n, dtype=np.int64), counts)
-        table[rows, self.positions[packed_ids]] = packed_ids.astype(np.int32, copy=False)
-        lookup = torch.from_numpy(table)
+        if ids is not None and self.device != device:
+            raise ValueError("Indexed compact feature gathering requires local backing.")
+        n = len(self) if ids is None else len(ids)
         values = self.values
-        if device.type == "cuda":
-            if values.device.type == "cpu" and not values.is_pinned():
-                values = values.pin_memory()
-            lookup = lookup.pin_memory()
-        lookup = lookup.to(device=device, non_blocking=True)
+        if (device.type == "cuda" and self.device == device
+                and self._device_offsets is not None):
+            row_ids = (torch.arange(n, device=device, dtype=torch.int64) if ids is None
+                       else transfer_tensor(torch.from_numpy(np.asarray(ids,dtype=np.int64)),
+                                            device, non_blocking=True))
+            lookup = torch.full((n,self.blocks),len(self.positions),
+                                dtype=torch.int32,device=device)
+            if n:
+                with torch.cuda.device(device):
+                    _scatter_compact_row_lookup[(n,)](
+                        row_ids, self._device_offsets, self._device_positions, lookup,
+                        self.blocks, triton.next_power_of_2(self.blocks), num_warps=4)
+                from bees_hub_live_metrics import record_kernel_dispatch
+                record_kernel_dispatch("compact_row_lookup", device)
+        else:
+            if ids is None:
+                counts = np.diff(self.offsets)
+                packed_ids = np.arange(len(self.positions), dtype=np.int64)
+            else:
+                counts, _, packed_ids = self._selection(ids)
+            table = np.full((n, self.blocks), len(self.positions), dtype=np.int32)
+            rows = np.repeat(np.arange(n, dtype=np.int64), counts)
+            table[rows, self.positions[packed_ids]] = packed_ids.astype(np.int32, copy=False)
+            lookup = torch.from_numpy(table)
+            if device.type == "cuda":
+                if values.device.type == "cpu" and not values.is_pinned():
+                    values = values.pin_memory()
+                lookup = lookup.pin_memory()
+            lookup = lookup.to(device=device, non_blocking=True)
         values = transfer_tensor(values, device, non_blocking=True)
         values = values.reshape(-1)
 
@@ -661,31 +705,52 @@ class PreparedObservationChunks:
         if self.weapon_keys is not None:
             weapon_ids = {name:np.empty((next_row,limits.get(name,ids.shape[1])),dtype=ids.dtype)
                           for name,ids in self.chunks[0]["weapon_ids"].items()}
-        cursor = row_cursor = 0
+        # Prefix offsets already establish disjoint destination ranges.
+        # Copy large native arrays in parallel, bounded by the actual job
+        # CPU lease. Extras retain serial gathering to bound temporary RAM.
+        copies = []
+        row_cursor = 0
         for i,rows in selections:
-            part = self.chunks[i]
-            pool = part["pool"]
-            # Focal prefixes are contiguous by construction. Copy their
-            # compact blocks directly instead of creating gather indices and
-            # a second temporary copy of most of the packed payload.
-            if prefix(rows):
-                row_selection = slice(0,len(rows))
-                selected = slice(0,int(pool.offsets[len(rows)]))
-                blocks = selected.stop
-            else:
-                row_selection = rows
-                _,_,selected = pool._selection(rows)
-                blocks = len(selected)
-            end = cursor+blocks
-            positions[cursor:end] = pool.positions[selected]
-            values[cursor:end] = pool.values.numpy()[selected]
-            cursor = end
-            row_end = row_cursor+len(rows)
-            for name,dest in presence.items():
-                dest[row_cursor:row_end] = part["presence"][name][row_selection,:dest.shape[1]]
-            for name,dest in weapon_ids.items():
-                dest[row_cursor:row_end] = part["weapon_ids"][name][row_selection,:dest.shape[1]]
-            row_cursor = row_end
+            copies.append((i,rows,row_cursor))
+            row_cursor += len(rows)
+
+        def copy_rows(work):
+            for i,rows,row_cursor in work:
+                part = self.chunks[i]
+                pool = part["pool"]
+                row_end = row_cursor+len(rows)
+                cursor,end = int(offsets[row_cursor]),int(offsets[row_end])
+                if prefix(rows):
+                    row_selection = slice(0,len(rows))
+                    selected = slice(0,int(pool.offsets[len(rows)]))
+                else:
+                    row_selection = rows
+                    _,_,selected = pool._selection(rows)
+                positions[cursor:end] = pool.positions[selected]
+                values[cursor:end] = pool.values.numpy()[selected]
+                for name,dest in presence.items():
+                    dest[row_cursor:row_end] = part["presence"][name][row_selection,:dest.shape[1]]
+                for name,dest in weapon_ids.items():
+                    dest[row_cursor:row_end] = part["weapon_ids"][name][row_selection,:dest.shape[1]]
+
+        focal_copies = copies[:len(self.chunks)]
+        from bees_runtime_capacity import cpu_and_memory
+        cpus,available = cpu_and_memory()
+        workers = min(4,cpus//4,len(focal_copies))
+        if (workers>1 and values.nbytes>=64*1024**2
+                and available is not None and available>=256*1024**2):
+            from concurrent.futures import ThreadPoolExecutor
+            # Interleave trajectory chunks to balance independent copies;
+            # no worker writes the same row or packed-block range.
+            with ThreadPoolExecutor(max_workers=workers-1,thread_name_prefix="bees-ppo-copy") as executor:
+                pending = [executor.submit(copy_rows,focal_copies[i::workers])
+                           for i in range(1,workers)]
+                copy_rows(focal_copies[::workers])
+                for future in pending:
+                    future.result()
+        else:
+            copy_rows(focal_copies)
+        copy_rows(copies[len(self.chunks):])
         pool = CompactObservationPool(width,offsets,positions,torch.from_numpy(values))
         pool.prepare_feature_counts(presence)
 
