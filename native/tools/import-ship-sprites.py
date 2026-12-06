@@ -474,6 +474,16 @@ def pack_asteroid_plumes():
     return pack_projectile_clips(entries, one_shot=True, magic=b"BAP1")
 
 
+def pack_large_asteroid_plume(kind, image, clip):
+    # Keep these clips separate so the renderer loads their source-keyed
+    # frames only when a collision actually uses that prefab size.
+    return pack_projectile_clips(
+        [(kind, f"Asteroids/Collision Plumes/{image}",
+          f"Asteroids/Collision Plumes/{clip}")],
+        one_shot=True, magic=b"BAP1",
+    )
+
+
 def pack_ship_effects():
     data, count = pack(SHIP_EFFECT_IMAGES, ROOT, b"BSS1", False)
     ppu, fps, loop, frames = source_sprite_clip("UI/commands.png", "UI/Targeting Squad.anim")
@@ -684,6 +694,10 @@ def main():
                         default=ROOT / "native/assets/asteroid-cracked-sprites.rgba")
     parser.add_argument("--asteroid-plume-output", type=Path,
                         default=ROOT / "native/assets/asteroid-plumes.rgba")
+    parser.add_argument("--asteroid-plume-768-output", type=Path,
+                        default=ROOT / "native/assets/asteroid-plume-768.rgba")
+    parser.add_argument("--asteroid-plume-1024-output", type=Path,
+                        default=ROOT / "native/assets/asteroid-plume-1024.rgba")
     parser.add_argument("--animation-output", type=Path,
                         default=ROOT / "native/assets/ship-animations.rgba")
     parser.add_argument("--remains-output", type=Path,
@@ -732,6 +746,8 @@ def main():
         CRACKED_ASTEROID_IMAGES, ROOT / "Sprites/Asteroids/Cracked Asteroids", b"BAS1", False,
     )
     asteroid_plumes, asteroid_plume_count = pack_asteroid_plumes()
+    plume_768, _ = pack_large_asteroid_plume(6, "768-plume.png", "768 Plume.anim")
+    plume_1024, _ = pack_large_asteroid_plume(7, "1024_asteroid_plume.png", "1024 Plume.anim")
     backgrounds_path = write_atomic(args.map_background_output, backgrounds)
     fog_path = write_atomic(args.map_fog_output, fog)
     portrait_path = write_atomic(args.portrait_output, portrait_art)
@@ -742,6 +758,8 @@ def main():
     asteroids_path = write_atomic(args.asteroid_output, asteroids)
     cracked_asteroids_path = write_atomic(args.cracked_asteroid_output, cracked_asteroids)
     asteroid_plumes_path = write_atomic(args.asteroid_plume_output, asteroid_plumes)
+    plume_768_path = write_atomic(args.asteroid_plume_768_output, plume_768)
+    plume_1024_path = write_atomic(args.asteroid_plume_1024_output, plume_1024)
     animations_path = write_atomic(args.animation_output, animations)
     remains_path = write_atomic(args.remains_output, remains)
     decks_path = write_atomic(args.deck_output, decks)
@@ -773,6 +791,8 @@ def main():
           f"{len(cracked_asteroids)} bytes at {cracked_asteroids_path}")
     print(f"Asteroid plume clips: {asteroid_plume_count} types, "
           f"{len(asteroid_plumes)} bytes at {asteroid_plumes_path}")
+    print(f"Large asteroid plumes: {len(plume_768)} bytes at {plume_768_path}, "
+          f"{len(plume_1024)} bytes at {plume_1024_path}")
 
 
 if __name__ == "__main__":

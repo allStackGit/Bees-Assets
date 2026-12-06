@@ -3113,7 +3113,16 @@ fn collect_remote_audio(
         let mut source_sound_variant = false;
         let mut retired_launch = false;
         let mut impact = None;
+        let mut asteroid_plume = None;
         let (effect, point) = match event {
+            CombatEvent::AsteroidsCollided { .. } | CombatEvent::AsteroidHitShip { .. } => {
+                let cue: Option<crate::presentation::AsteroidPlumeCue> =
+                    crate::presentation::asteroid_plume_cue(view.combat, event);
+                let Some(plume) = cue else { continue };
+                let point = plume.position;
+                asteroid_plume = Some(plume);
+                ("asteroid_plume", Some(point))
+            },
             CombatEvent::Hit(hit) if hit.delta.applied_damage > 0 => {
                 // No separate hit simulation on LAN clients. Send only
                 // authenticated host damage with the same fog predicate as
@@ -3308,6 +3317,13 @@ fn collect_remote_audio(
                     cue["combat_impact"]["projectile_type"] = json!(kind);
                     cue["combat_impact"]["position"] = json!([origin.x, origin.y]);
                 }
+            }
+            if let Some(plume) = asteroid_plume {
+                cue["asteroid_plume"] = json!({
+                    "id": plume.asteroid_id,
+                    "clip": plume.clip,
+                    "delay_seconds": plume.delay_seconds,
+                });
             }
             // The host already buffers these side-filtered audio cues
             // across its five-tick state cadence. Attach an optional

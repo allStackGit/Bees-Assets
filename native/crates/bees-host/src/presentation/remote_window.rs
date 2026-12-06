@@ -246,6 +246,9 @@ struct WireCounts {
     ship_deaths_received: u64,
     combat_impacts_received: u64,
     combat_impact_visual_draws: u64,
+    asteroid_plumes_received: u64,
+    asteroid_plume_draws: u64,
+    asteroid_plumes_dropped: u64,
     healing_crosses_received: u64,
     healing_crosses_drawn: u64,
     healing_crosses_dropped: u64,
@@ -635,6 +638,21 @@ impl RemoteArtwork {
                 stats.combat_impacts_received += u64::from(admitted);
                 stats.combat_impact_visuals_dropped += u64::from(dropped);
             }
+            let plume = &cue["asteroid_plume"];
+            if let (Some(id), Some(clip), Some(delay), Some(x), Some(y), Some(born_tick)) = (
+                plume["id"].as_i64(),
+                plume["clip"].as_u64().and_then(|value| u8::try_from(value).ok()),
+                plume["delay_seconds"].as_f64().map(|value| value as f32),
+                cue["x"].as_f64().map(|value| value as f32),
+                cue["y"].as_f64().map(|value| value as f32),
+                cue["tick"].as_u64(),
+            ) {
+                let (admitted, dropped) = self.raster.record_asteroid_plume(
+                    id, born_tick, Vec2::new(x, y), clip, delay,
+                );
+                stats.asteroid_plumes_received += u64::from(admitted);
+                stats.asteroid_plumes_dropped += u64::from(dropped);
+            }
             let death = &cue["ship_death"];
             let (Some(id), Some(kind), Some(side), Some(x), Some(y),
                  Some(rotation), Some(radius), Some(born_tick)) = (
@@ -672,6 +690,7 @@ impl RemoteArtwork {
         let attachment_ship_poses = &self.attachment_ship_poses;
         stats.combat_impact_visual_draws += self.raster.draw_combat_impact_visuals(clock,
             |id| attachment_ship_poses.get(&id).copied()) as u64;
+        stats.asteroid_plume_draws += self.raster.draw_asteroid_plumes(clock) as u64;
         stats.healing_crosses_drawn +=
             self.raster.draw_healing_cross_visuals(clock) as u64;
         if !self.selected_ships.is_empty() {
@@ -6899,6 +6918,9 @@ pub fn connect_remote_with_trust(
         "ship_deaths_received":peer.metrics.ship_deaths_received,
         "combat_impacts_received":peer.metrics.combat_impacts_received,
         "combat_impact_visual_draws":peer.metrics.combat_impact_visual_draws,
+        "asteroid_plumes_received":peer.metrics.asteroid_plumes_received,
+        "asteroid_plume_draws":peer.metrics.asteroid_plume_draws,
+        "asteroid_plumes_dropped":peer.metrics.asteroid_plumes_dropped,
         "healing_crosses_received":peer.metrics.healing_crosses_received,
         "healing_crosses_drawn":peer.metrics.healing_crosses_drawn,
         "healing_crosses_dropped":peer.metrics.healing_crosses_dropped,

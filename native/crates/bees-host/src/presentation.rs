@@ -221,7 +221,7 @@ pub use battle_menu::{
     enter_commander_name,
 };
 pub use software::{NativeCamera, NativeSoftwareRenderer, NativeRenderCounts};
-pub(crate) use software::projectile_splash;
+pub(crate) use software::{asteroid_plume_cue, AsteroidPlumeCue, projectile_splash};
 pub use selection::{NativeSquadSelection, NativeSupportMode};
 pub use tactical_hud::HudAction;
 #[cfg(feature = "client")]

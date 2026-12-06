@@ -408,6 +408,9 @@ pub struct NativeClient {
     pub combat_impacts_observed: u64,
     pub combat_impact_visual_draws: u64,
     pub combat_impact_visuals_dropped: u64,
+    pub asteroid_plumes_observed: u64,
+    pub asteroid_plume_draws: u64,
+    pub asteroid_plumes_dropped: u64,
     pub custom_ship_color_draws: u64,
     pub ship_color_cache_misses: u64,
     pub ship_color_cache_variants: usize,
@@ -571,6 +574,8 @@ impl NativeClient {
             queen_explosion_layer_draws: 0,
             combat_impacts_observed: 0, combat_impact_visual_draws: 0,
             combat_impact_visuals_dropped: 0,
+            asteroid_plumes_observed: 0, asteroid_plume_draws: 0,
+            asteroid_plumes_dropped: 0,
             custom_ship_color_draws: 0, ship_color_cache_misses: 0,
             ship_color_cache_variants: 0,
             sprite_raster_candidate_pixels: 0, ship_fallback_hulls: 0, ship_art_types_loaded: 0,
@@ -3078,6 +3083,12 @@ impl NativeClient {
             .saturating_add(counts.combat_impact_visual_draws as u64);
         self.combat_impact_visuals_dropped = self.combat_impact_visuals_dropped
             .saturating_add(counts.combat_impact_visuals_dropped as u64);
+        self.asteroid_plumes_observed = self.asteroid_plumes_observed
+            .saturating_add(counts.asteroid_plumes_observed as u64);
+        self.asteroid_plume_draws = self.asteroid_plume_draws
+            .saturating_add(counts.asteroid_plume_draws as u64);
+        self.asteroid_plumes_dropped = self.asteroid_plumes_dropped
+            .saturating_add(counts.asteroid_plumes_dropped as u64);
         self.custom_ship_color_draws = self.custom_ship_color_draws
             .saturating_add(counts.custom_ship_color_draws as u64);
         self.ship_color_cache_misses = self.ship_color_cache_misses

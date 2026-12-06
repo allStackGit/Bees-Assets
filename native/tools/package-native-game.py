@@ -50,6 +50,8 @@ ARTWORK_ATLASES = (
     ("asteroid", "asteroid-sprites.rgba", b"BAS1"),
     ("asteroid-cracked", "asteroid-cracked-sprites.rgba", b"BAS1"),
     ("asteroid-plumes", "asteroid-plumes.rgba", b"BAP1"),
+    ("asteroid-plume-768", "asteroid-plume-768.rgba", b"BAP1"),
+    ("asteroid-plume-1024", "asteroid-plume-1024.rgba", b"BAP1"),
     ("animation", "ship-animations.rgba", b"BSA1"),
     ("remains", "ship-remains.rgba", b"BSR1"),
     ("deck", "carrier-decks.rgba", b"BCD1"),

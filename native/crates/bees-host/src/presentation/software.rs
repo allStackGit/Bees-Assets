@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::sync::{Arc, OnceLock};
 use bees_sim::collision::{Aabb, Pose};
-use bees_sim::combat_world::CombatWorld;
+use bees_sim::combat_world::{CombatEvent, CombatWorld};
 use bees_gameplay::squads::NativeSquadRoster;
 use bees_gameplay::player_inputs::NativePlayerAuthority;
 use bees_sim::geometry::Vec2;
@@ -317,6 +317,9 @@ pub struct NativeRenderCounts {
     pub asteroid_fallback_hulls: usize,
     pub asteroid_art_types_loaded: usize,
     pub cracked_asteroid_art_types_loaded: usize,
+    pub asteroid_plumes_observed: usize,
+    pub asteroid_plume_draws: usize,
+    pub asteroid_plumes_dropped: usize,
     pub projectile_sprite_draws: usize,
     pub tinted_beam_draws: usize,
     /// Real Rocket / Fire Barge explosion sprite draws (a subset of projectiles).
@@ -467,6 +470,7 @@ pub struct NativeSoftwareRenderer {
     last_visual_event_batch: Option<(WorldId, u64, u64)>,
     death_effects: Vec<ShipDeathVisual>,
     impact_effects: Vec<CombatImpactVisual>,
+    asteroid_plumes: Vec<AsteroidPlumeVisual>,
     healing_crosses: Vec<HealingCrossVisual>,
     /// Cosmetic first-seen ticks belong to the displayed world and
     /// episode. No world model state or RNG changes when sprites animate.
@@ -536,6 +540,17 @@ struct CombatImpactVisual {
     fatal: bool,
     projectile_type: Option<u8>,
     target_local_offset: Option<Vec2>,
+}
+
+/// Unity starts this cosmetic clip after the collision death timer, while
+/// the physical asteroid remains authoritative through its delayed kill.
+#[derive(Clone, Copy)]
+struct AsteroidPlumeVisual {
+    asteroid_id: i64,
+    born_tick: u64,
+    position: Vec2,
+    clip: u8,
+    delay_seconds: f32,
 }
 
 /// Pure rendering of the source Beehive.SpawnHealingCross callback. The
@@ -1148,11 +1163,20 @@ struct SourceProjectileAtlas {
 
 impl SourceProjectileAtlas {
     fn decode(bytes: &[u8]) -> io::Result<Self> {
+        Self::decode_with_magic(bytes, false)
+    }
+
+    fn decode_asteroid_plumes(bytes: &[u8]) -> io::Result<Self> {
+        Self::decode_with_magic(bytes, true)
+    }
+
+    fn decode_with_magic(bytes: &[u8], asteroid_plumes: bool) -> io::Result<Self> {
         let invalid = || io::Error::new(io::ErrorKind::InvalidData,
             "invalid native projectile sprite atlas");
-        let legacy = match bytes.get(..4) {
-            Some(signature) if signature == b"BPS1" => true,
-            Some(signature) if signature == b"BPS2" => false,
+        let legacy = match (asteroid_plumes, bytes.get(..4)) {
+            (false, Some(signature)) if signature == b"BPS1" => true,
+            (false, Some(signature)) if signature == b"BPS2" => false,
+            (true, Some(signature)) if signature == b"BAP1" => false,
             _ => return Err(invalid()),
         };
         let mut at = 4usize;
@@ -1626,6 +1650,79 @@ fn source_projectile_art() -> Option<&'static SourceProjectileAtlas> {
     )).as_ref()
 }
 
+fn source_asteroid_plume(clip: u8) -> Option<&'static SourceProjectileArt> {
+    static SMALL: OnceLock<Option<SourceProjectileAtlas>> = OnceLock::new();
+    static PLUME_768: OnceLock<Option<SourceProjectileAtlas>> = OnceLock::new();
+    static PLUME_1024: OnceLock<Option<SourceProjectileAtlas>> = OnceLock::new();
+    let atlas = match clip {
+        6 => PLUME_768.get_or_init(|| load_source_art(
+            "asteroid-plume-768.rgba", SourceProjectileAtlas::decode_asteroid_plumes,
+        )),
+        7 => PLUME_1024.get_or_init(|| load_source_art(
+            "asteroid-plume-1024.rgba", SourceProjectileAtlas::decode_asteroid_plumes,
+        )),
+        _ => SMALL.get_or_init(|| load_source_art(
+            "asteroid-plumes.rgba", SourceProjectileAtlas::decode_asteroid_plumes,
+        )),
+    };
+    atlas.as_ref()?.sprites.get(usize::from(clip))?.as_ref()
+}
+
+fn asteroid_plume_for_prefab(prefab: u8) -> Option<u8> {
+    // Prefab ExplosionAnimation references, including Asteroid 1 inheritance.
+    match prefab {
+        1..=6 | 19 => Some(4),
+        12..=18 => Some(2),
+        11 | 20..=22 | 24 | 26..=28 => Some(6),
+        7..=10 | 23 | 25 => Some(7),
+        _ => None,
+    }
+}
+
+/// One presentation receipt from a physical lethal collision. Both local and
+/// LAN clients use this source mapping; only the host may send it through fog.
+pub(crate) struct AsteroidPlumeCue {
+    pub asteroid_id: i64,
+    pub position: Vec2,
+    pub clip: u8,
+    pub delay_seconds: f32,
+}
+
+pub(crate) fn asteroid_plume_cue(
+    combat: &CombatWorld, event: &CombatEvent,
+) -> Option<AsteroidPlumeCue> {
+    match event {
+        CombatEvent::AsteroidsCollided {
+            first_obstacle_id, second_obstacle_id, first_damage, second_damage,
+        } if first_damage.killed || second_damage.killed => {
+            let first = combat.obstacle_body(*first_obstacle_id)?;
+            let second = combat.obstacle_body(*second_obstacle_id)?;
+            let (asteroid_id, prefab) = if first_damage.killed {
+                (*first_obstacle_id, first.source_asteroid_prefab_number)
+            } else {
+                (*second_obstacle_id, second.source_asteroid_prefab_number)
+            };
+            Some(AsteroidPlumeCue {
+                asteroid_id,
+                position: (first.pose.position + second.pose.position) * 0.5,
+                clip: asteroid_plume_for_prefab(prefab?)?,
+                delay_seconds: 0.25,
+            })
+        }
+        CombatEvent::AsteroidHitShip { obstacle_id, asteroid_damage, .. }
+            if asteroid_damage.killed => {
+            let body = combat.obstacle_body(*obstacle_id)?;
+            Some(AsteroidPlumeCue {
+                asteroid_id: *obstacle_id,
+                position: body.pose.position,
+                clip: asteroid_plume_for_prefab(body.source_asteroid_prefab_number?)?,
+                delay_seconds: 0.15,
+            })
+        }
+        _ => None,
+    }
+}
+
 /// Original Asteroid 1..28 PNGs, indexed by the same prefab numbers
 /// as the physical collision catalog. No visual-only asteroid inventory.
 struct SourceAsteroidArt {
@@ -1747,7 +1844,8 @@ impl NativeSoftwareRenderer {
             pending_visual_event_counts: NativeRenderCounts::default(),
             last_visual_event_batch: None,
             death_effects: Vec::new(),
-            impact_effects: Vec::new(), healing_crosses: Vec::new(),
+            impact_effects: Vec::new(), asteroid_plumes: Vec::new(),
+            healing_crosses: Vec::new(),
             projectile_art_owner: None, projectile_art_ticks: HashMap::new(),
             tinted_beam_frames: HashMap::new(),
         })
@@ -1766,6 +1864,14 @@ impl NativeSoftwareRenderer {
     ) {
         if !self.begin_combat_visual_event_batch(world, revision, tick) { return; }
         for event in combat.events() {
+            if let Some(plume) = asteroid_plume_cue(combat, event) {
+                let (admitted, dropped) = self.record_asteroid_plume(
+                    plume.asteroid_id, tick, plume.position, plume.clip,
+                    plume.delay_seconds,
+                );
+                counts.asteroid_plumes_observed += usize::from(admitted);
+                counts.asteroid_plumes_dropped += usize::from(dropped);
+            }
             if let bees_sim::combat_world::CombatEvent::CommandHealingCross {
                 beehive_id, source_ship_id,
             } = event {
@@ -1912,6 +2018,7 @@ impl NativeSoftwareRenderer {
             self.death_owner = Some(owner);
             self.death_effects.clear();
             self.impact_effects.clear();
+            self.asteroid_plumes.clear();
             self.healing_crosses.clear();
         }
     }
@@ -1962,6 +2069,49 @@ impl NativeSoftwareRenderer {
             target_local_offset: target_local_offset.filter(|point| point.is_finite()),
         });
         (true, dropped)
+    }
+
+    pub(super) fn record_asteroid_plume(&mut self, asteroid_id: i64,
+        born_tick: u64, position: Vec2, clip: u8, delay_seconds: f32,
+    ) -> (bool, bool) {
+        if !position.is_finite() || !(1..=7).contains(&clip) ||
+            !delay_seconds.is_finite() || !(0.0..=1.0).contains(&delay_seconds) ||
+            self.asteroid_plumes.iter().any(|plume|
+                plume.asteroid_id == asteroid_id && plume.born_tick == born_tick)
+        {
+            return (false, false);
+        }
+        let dropped = if self.asteroid_plumes.len() == 512 {
+            self.asteroid_plumes.remove(0);
+            true
+        } else { false };
+        self.asteroid_plumes.push(AsteroidPlumeVisual {
+            asteroid_id, born_tick, position, clip, delay_seconds,
+        });
+        (true, dropped)
+    }
+
+    pub(super) fn draw_asteroid_plumes(&mut self, clock: VisualClock) -> usize {
+        if !clock.is_valid() || self.asteroid_plumes.is_empty() { return 0; }
+        self.asteroid_plumes.retain(|plume| {
+            let Some(age) = clock.age(plume.born_tick) else { return false };
+            if age < plume.delay_seconds { return true }
+            let duration = source_asteroid_plume(plume.clip)
+                .map_or(1.6, |art| art.frames.len() as f32 / art.frames_per_second);
+            age < plume.delay_seconds + duration
+        });
+        let mut drawn = 0;
+        for index in 0..self.asteroid_plumes.len() {
+            let plume = self.asteroid_plumes[index];
+            let Some(age) = clock.age(plume.born_tick) else { continue };
+            if age < plume.delay_seconds { continue; }
+            let Some(art) = source_asteroid_plume(plume.clip) else { continue };
+            drawn += usize::from(self.draw_sprite(
+                art.frame(age - plume.delay_seconds), plume.position, 0.0,
+                self.camera.pixels_per_unit / art.pixels_per_unit, 1.0,
+            ));
+        }
+        drawn
     }
 
     #[cfg(feature = "client")]
@@ -4071,6 +4221,7 @@ impl NativeSoftwareRenderer {
                     position: body.motion.position, rotation_degrees: body.motion.rotation_degrees,
                 })
             });
+        counts.asteroid_plume_draws = self.draw_asteroid_plumes(clock);
         counts.healing_crosses_drawn =
             self.draw_healing_cross_visuals(clock);
         // Overlay the selected weapons after all battle sprites and before fog.
