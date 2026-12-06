@@ -229,11 +229,11 @@ fn unity_key(code: u16) -> Option<UnityInput> {
         303 => UnityInput::Key(Key::RightShift), 304 => UnityInput::Key(Key::LeftShift),
         305 => UnityInput::Key(Key::RightCtrl), 306 => UnityInput::Key(Key::LeftCtrl),
         307 => UnityInput::Key(Key::RightAlt), 308 => UnityInput::Key(Key::LeftAlt),
-        // Preserve Unity Command/Windows chords across macOS and PC key
-        // names; minifb exposes the same physical keys as Super modifiers.
-        309 | 312 => UnityInput::Key(Key::RightSuper),
-        310 | 311 => UnityInput::Key(Key::LeftSuper),
-        313 => UnityInput::Key(Key::RightAlt),
+        // Unity distinguishes left/right Command, Apple and Windows keys.
+        // The native client exposes these as Super modifiers, so preserve
+        // the side instead of swapping Command or turning RightApple into Alt.
+        309 | 310 | 311 => UnityInput::Key(Key::LeftSuper),
+        312 | 313 | 314 => UnityInput::Key(Key::RightSuper),
         319 => UnityInput::Key(Key::Menu),
         323 => UnityInput::Mouse(MouseButton::Left),
         324 => UnityInput::Mouse(MouseButton::Right),
