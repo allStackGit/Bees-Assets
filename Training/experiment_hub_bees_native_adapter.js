@@ -274,6 +274,8 @@ const METRICS=Object.freeze(['training_steps','training_steps_this_job','elapsed
         'mean_batch_service_seconds','agents_per_service_second','mean_graph_replay_gpu_seconds',
         'compact_observation_saved_fraction','graph_replay_fraction',
         'mean_reply_send_seconds','mean_reply_queue_wait_seconds','mean_replies_per_wire_frame',
+        'mean_request_queue_wait_seconds','mean_async_reply_ready_seconds',
+        'async_reply_over_100ms_fraction','async_reply_over_1s_fraction','mean_control_dispatch_seconds',
     ].map(key=>prefix+'_'+key)),
     'shared_inference_batches','shared_inference_requests','shared_inference_agents',
     'shared_inference_forward_seconds','shared_inference_policy_loads',

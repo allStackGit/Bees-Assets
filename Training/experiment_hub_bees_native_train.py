@@ -917,7 +917,12 @@ class EventProgress:
                     ("graph_replay_gpu_seconds_sampled","graph_replay_samples",
                      "mean_graph_replay_gpu_seconds","seconds"),
                     ("reply_send_wall_seconds","reply_messages","mean_reply_send_seconds","seconds"),
-                    ("reply_queue_wait_wall_seconds","reply_wire_frames","mean_reply_queue_wait_seconds","seconds"),
+                    ("reply_queue_wait_wall_seconds","reply_messages","mean_reply_queue_wait_seconds","seconds"),
+                    ("request_queue_wait_wall_seconds","async_request_samples","mean_request_queue_wait_seconds","seconds"),
+                    ("async_reply_ready_wall_seconds","async_reply_samples","mean_async_reply_ready_seconds","seconds"),
+                    ("async_replies_over_100ms","async_reply_samples","async_reply_over_100ms_fraction","ratio"),
+                    ("async_replies_over_1s","async_reply_samples","async_reply_over_1s_fraction","ratio"),
+                    ("control_dispatch_wall_seconds","control_dispatch_calls","mean_control_dispatch_seconds","seconds"),
                     ("reply_messages","reply_wire_frames","mean_replies_per_wire_frame","scalar"),
                 ):
                     n,d=inference.get(numerator),inference.get(denominator)
@@ -2123,10 +2128,6 @@ def main():
                 return
             if not stable and not emergency:
                 return
-            # During provisional discovery, admit two actor targets in
-            # parallel if measured RAM/VRAM leave substantial headroom.
-            # Each actor still serializes its own worker starts; retain the
-            # ordinary single-actor transition near resource limits.
             # Launch independent collector transitions together when
             # measured headroom is substantial. Near limits keep the
             # serialized admission path and all emergency protections.
