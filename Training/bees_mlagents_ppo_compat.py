@@ -2364,27 +2364,37 @@ def _poca_staged_value_source(parts, counts, limits):
     selections += [(part, part["rows"], len(part["pool"])) for part in parts
                    if len(part["pool"]) > part["rows"]]
     try:
-        lengths = np.concatenate([np.diff(part["pool"].offsets)[lo:hi]
-                                  for part, lo, hi in selections])
-        offsets = np.empty(len(lengths)+1, dtype=np.int64)
+        # Every selection is a contiguous interval in a staged pool.
+        # Rebase its existing prefix sums directly and allocate only the
+        # final observation and presence arrays, not temporary row counts.
+        total_rows = sum(hi-lo for _,lo,hi in selections)
+        offsets = np.empty(total_rows+1, dtype=np.int64)
         offsets[0] = 0
-        np.cumsum(lengths, out=offsets[1:])
+        row_cursor = 0
+        for part,lo,hi in selections:
+            source = part["pool"].offsets
+            end_row = row_cursor+hi-lo
+            offsets[row_cursor+1:end_row+1] = source[lo+1:hi+1]
+            offsets[row_cursor+1:end_row+1] += offsets[row_cursor]-source[lo]
+            row_cursor = end_row
         positions = np.empty(int(offsets[-1]), dtype=np.uint16)
         values = np.empty((len(positions)+1, BLOCK), dtype=np.float32)
         values[-1].fill(0)
-        masks = {name: [] for name in parts[0]["presence"]}
-        cursor = 0
+        presence = {name: np.empty((total_rows,limits.get(name,mask.shape[1])),
+                                   dtype=mask.dtype)
+                    for name,mask in parts[0]["presence"].items()}
+        cursor = row_cursor = 0
         for part, lo, hi in selections:
             pool = part["pool"]
             start, stop = pool.offsets[lo], pool.offsets[hi]
             end = cursor + stop - start
+            end_row = row_cursor+hi-lo
             positions[cursor:end] = pool.positions[start:stop]
             values[cursor:end] = pool.values.detach().numpy()[start:stop]
+            for name,dest in presence.items():
+                dest[row_cursor:end_row] = part["presence"][name][lo:hi,:dest.shape[1]]
             cursor = end
-            for name, mask in part["presence"].items():
-                masks[name].append(mask[lo:hi, :limits.get(name, mask.shape[1])])
-        presence = {name: np.concatenate(chunks, axis=0)
-                    for name, chunks in masks.items()}
+            row_cursor = end_row
         pool = CompactObservationPool(BEES_OBSERVATION_SIZE, offsets, positions,
                                       torch.from_numpy(values))
         groups = np.full((size, maximum), -1, dtype=np.int32)
