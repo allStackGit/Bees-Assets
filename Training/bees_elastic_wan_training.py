@@ -1295,6 +1295,8 @@ class ElasticWanBroker(base.WanActorBroker):
                 f"from {self._pending_experiences}"
             )
         self._pending_experiences -= step_count
+        if step_count:
+            self._condition.notify_all()
 
     def _discard_queued_batches_locked(self) -> None:
         # Control resets remove batches before injection; they must also release
@@ -1952,6 +1954,7 @@ class ElasticWanBroker(base.WanActorBroker):
                     self._release_pending_experiences_locked(discarded)
 
             if not candidates:
+                self._condition.notify_all()
                 return ()
 
             by_actor: Dict[int, Deque[Tuple[int, Mapping[str, Any]]]] = (
@@ -2037,6 +2040,9 @@ class ElasticWanBroker(base.WanActorBroker):
                     self._record_policy_lag_locked('discarded', batch.get('policy_versions'), discarded)
                     self._record_duration_batch_locked('discarded', batch)
                     self._release_pending_experiences_locked(discarded)
+            # Publish capacity only after restoring the unselected prefix;
+            # waiters must not observe transient free slots during the scan.
+            self._condition.notify_all()
             return tuple(retained)
 
     def validate_handoff_batches(self, records):

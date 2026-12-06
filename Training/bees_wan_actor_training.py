@@ -631,7 +631,8 @@ class WanActorBroker:
                         steps = int(query.get("steps", ["0"])[0])
                         if not 0 <= steps <= 100000000:
                             raise ValueError("Invalid requested experience count.")
-                        rejection = broker.upload_admission_failure(steps)
+                        wait_seconds = min(0.5, max(0.0, float(query.get("wait", ["0"])[0])))
+                        rejection = broker.wait_upload_admission(steps, wait_seconds)
                         if rejection is not None:
                             self._error(429, "backpressure", f"Broker upload admission: {rejection}.")
                         else:
@@ -1105,6 +1106,20 @@ class WanActorBroker:
             if self._trajectory_batches.full():
                 return "broker_queue"
             return None
+
+    def wait_upload_admission(self, incoming_steps, wait_seconds):
+        """Wait on real capacity changes without reserving bytes or a decoder."""
+        deadline = time.monotonic() + wait_seconds
+        with self._condition:
+            while True:
+                reason = self.upload_admission_failure(incoming_steps)
+                remaining = deadline - time.monotonic()
+                if reason is None or reason == "broker_closed" or remaining <= 0:
+                    return reason
+                # Strict/legacy consumers do not all notify this condition.
+                # Bound the fallback poll, while elastic consumers wake it
+                # immediately after actually freeing a reservation.
+                self._condition.wait(min(remaining, 0.05))
 
     def reserve_decode_admission(self, incoming_steps):
         return None, self.upload_admission_failure(incoming_steps)

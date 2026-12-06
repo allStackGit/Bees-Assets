@@ -227,10 +227,14 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
                         pending = len(incoming.queue)
                         if pending >= batch_target:
                             break
-                        experiences = sum(int(batch.get("step_count", 0))
-                                          for batch in incoming.queue)
-                        volume = sum(int(batch.get("estimated_bytes", 1024))
-                                     for batch in incoming.queue)
+                        # This loop is only reached below the 16-batch
+                        # target. Count both thresholds in one bounded scan.
+                        experiences = volume = 0
+                        for batch in incoming.queue:
+                            experiences += int(batch.get("step_count", 0))
+                            volume += int(batch.get("estimated_bytes", 1024))
+                            if experiences >= 512 or volume >= 16 * 1024**2:
+                                break
                         if experiences >= 512 or volume >= 16 * 1024**2:
                             break
                         remaining = deadline - time.monotonic()

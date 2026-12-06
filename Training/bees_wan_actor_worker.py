@@ -2906,10 +2906,11 @@ class BrokerClient:
             self._request("GET", "/upload-ready", query={
                 "session": payload["session_id"],
                 "steps": _trajectory_step_count(payload["trajectories"]),
+                "wait": min(0.5, self.timeout / 4),
             })
             self._admission_pressure = False
         except BrokerBackpressure:
-            self._admission_retry_at = time.monotonic() + (0.025 if self._raw_trajectory_upload else 0.25)
+            self._admission_retry_at = time.monotonic() + 0.025
             with self._encoding_lock:
                 self._encoding_totals["upload_admission_deferrals_total"] += 1
             raise
@@ -2982,7 +2983,7 @@ class BrokerClient:
         except BrokerBackpressure:
             if self._demand_admission:
                 self._admission_pressure = True
-                self._admission_retry_at = time.monotonic() + (0.025 if self._raw_trajectory_upload else 0.25)
+                self._admission_retry_at = time.monotonic() + 0.025
             raise
         except BrokerUnavailable:
             if raw:
@@ -5024,7 +5025,9 @@ class ActorSession:
                         except BrokerBackpressure:
                             # Local capacity can free in milliseconds; don't
                             # idle a ready collector for a WAN-scale interval.
-                            self._upload_stop.wait(0.025 if self.client._raw_trajectory_upload else 0.25)
+                            self._upload_stop.wait(0.025 if (
+                                self.client._raw_trajectory_upload or self.client._demand_admission
+                            ) else 0.25)
                         except BrokerStaleActor:
                             self._record_discarded_trajectories('upload_rejected', trajectories)
                             self._stale.set()
