@@ -2636,13 +2636,20 @@ def main():
         route(following,"measure combined inference and optimizer placement")
 
     def external_topology():
-        if not native_wan:
+        # A local-only job still uses the broker and may change curriculum
+        # stages. Do not compare optimizer samples across those boundaries.
+        if not native_wan and not job.get("curriculum"):
             return None,()
         try:
             snapshot=json.loads((root/"wan-status.json").read_text())
             if (snapshot.get("job_id")!=job["job_id"] or
                 not 0<=time.time()*1000-snapshot["reported_at_unix_ms"]<=30000):
                 return None
+            stage=snapshot.get("curriculum_stage")
+            if job.get("curriculum") and (type(stage) is not int or stage<1):
+                return None
+            if not native_wan:
+                return stage,()
             registered=snapshot["registered_env_counts"]
             local_ids=set()
             for index in range(collectors):
@@ -2658,9 +2665,6 @@ def main():
             if (not isinstance(profiles,dict) or not isinstance(revisions,dict)
                     or any(not profiles.get(key) or type(revisions.get(key)) is not int
                            for key in remote_ids)):
-                return None
-            stage=snapshot.get("curriculum_stage")
-            if job.get("curriculum") and (type(stage) is not int or stage<1):
                 return None
             return stage,tuple(sorted((key,registered[key],tuple(profiles[key]),revisions[key])
                                       for key in remote_ids))
