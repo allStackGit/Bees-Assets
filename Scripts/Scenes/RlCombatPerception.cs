@@ -178,6 +178,7 @@ internal sealed class RlCombatPerception
     private readonly List<ObservedMapObject> _mapObjectCandidates = new List<ObservedMapObject>();
     private readonly List<ObservedCollisionAsteroid> _collisionAsteroidCandidates = new List<ObservedCollisionAsteroid>();
     private readonly float[] _navigationOccupancy = new float[NavigationGridCellCount];
+    private readonly float[] _policyNavigationOccupancy = new float[NavigationGridCellCount];
 
     // Each team uses one of four quarter-turn frames for its entire episode.
     // Precompute the exact existing policy-to-world slot permutations rather
@@ -797,10 +798,13 @@ internal sealed class RlCombatPerception
     {
         int normalizedTurns = ((frameQuarterTurns % 4) + 4) % 4;
         int[] indices = NavigationPolicyToWorld[normalizedTurns];
-        for (int policyIndex = 0; policyIndex < _navigationOccupancy.Length; policyIndex++)
+        // Occupancy contains only zero and one. Reorder into reusable scratch
+        // and append in bulk without repeated scalar sensor validation.
+        for (int policyIndex = 0; policyIndex < _policyNavigationOccupancy.Length; policyIndex++)
         {
-            sensor.AddObservation(_navigationOccupancy[indices[policyIndex]]);
+            _policyNavigationOccupancy[policyIndex] = _navigationOccupancy[indices[policyIndex]];
         }
+        AddObservationRange(sensor, _policyNavigationOccupancy, true);
     }
 
     private static void AddExplorationGridObservations(
@@ -821,10 +825,8 @@ internal sealed class RlCombatPerception
 
         int normalizedTurns = ((frameQuarterTurns % 4) + 4) % 4;
         int[] indices = ExplorationPolicyToWorld[normalizedTurns];
-        for (int policyIndex = 0; policyIndex < ExplorationGridCellCount; policyIndex++)
-        {
-            sensor.AddObservation(grid.GetFreshness(indices[policyIndex], progress));
-        }
+        float[] freshness = grid.GetPolicyFreshness(indices, progress, out bool finite);
+        AddObservationRange(sensor, freshness, finite);
     }
 
     // The global exploration grid is even-sized, so rotate around the intersection between its
@@ -1203,35 +1205,57 @@ internal sealed class RlCombatPerception
     private static readonly ICollection<float>[] ZeroObservationSegments =
         new ICollection<float>[RlPolicySchema.ExpectedObservationSize + 1];
 
+    private static List<float> GetObservationList(VectorSensor sensor)
+    {
+        if (VectorObservationList == null ||
+            VectorObservationList.FieldType != typeof(List<float>) ||
+            sensor.GetType() != typeof(VectorSensor))
+        {
+            return null;
+        }
+        if (!ObservationLists.TryGetValue(sensor, out List<float> observations))
+        {
+            observations = VectorObservationList.GetValue(sensor) as List<float>;
+            if (observations != null)
+            {
+                ObservationLists.Add(sensor, observations);
+            }
+        }
+        return observations;
+    }
+
+    private static void AddObservationRange(VectorSensor sensor, float[] values, bool finite)
+    {
+        List<float> observations = finite ? GetObservationList(sensor) : null;
+        if (observations != null)
+        {
+            observations.AddRange(values);
+            return;
+        }
+        for (int i = 0; i < values.Length; i++)
+        {
+            sensor.AddObservation(values[i]);
+        }
+    }
+
     internal static void AddZeroObservations(VectorSensor sensor, int count)
     {
         if (count <= 0)
         {
             return;
         }
-        if (count <= ZeroObservationBuffer.Length && VectorObservationList != null &&
-            VectorObservationList.FieldType == typeof(List<float>) &&
-            sensor.GetType() == typeof(VectorSensor))
+        List<float> observations = count <= ZeroObservationBuffer.Length
+            ? GetObservationList(sensor) : null;
+        if (observations != null)
         {
-            if (!ObservationLists.TryGetValue(sensor, out List<float> observations))
+            ICollection<float> zeros = ZeroObservationSegments[count];
+            if (zeros == null)
             {
-                observations = VectorObservationList.GetValue(sensor) as List<float>;
-                if (observations != null)
-                {
-                    ObservationLists.Add(sensor, observations);
-                }
+                zeros = new System.ArraySegment<float>(ZeroObservationBuffer, 0, count);
+                ZeroObservationSegments[count] = zeros;
             }
-            if (observations != null)
-            {
-                ICollection<float> zeros = ZeroObservationSegments[count];
-                if (zeros == null)
-                {
-                    zeros = new System.ArraySegment<float>(ZeroObservationBuffer, 0, count);
-                    ZeroObservationSegments[count] = zeros;
-                }
-                observations.AddRange(zeros);
-                return;
-            }
+            observations.AddRange(zeros);
+            return;
         }
         for (int i = 0; i < count; i++)
         {
