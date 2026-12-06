@@ -712,11 +712,11 @@ where
     pub fn accumulate_rendered_frame_time(
         &mut self, index: usize, delta_seconds: f32,
         timer_callback_deferred: bool,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), String> {
         let world = self.simulation.world_mut(index)
-            .ok_or("rendered frame selected a missing Level")?;
+            .ok_or_else(|| "rendered frame selected a missing Level".to_owned())?;
         world.state.accumulate_rendered_frame_time(
-            delta_seconds, timer_callback_deferred,
+            delta_seconds, timer_callback_deferred, &mut world.random,
         )
     }
 

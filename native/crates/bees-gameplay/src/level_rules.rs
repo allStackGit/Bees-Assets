@@ -1065,6 +1065,11 @@ pub struct NativeCommandInputMeasurements {
     /// Scaled timer time accumulated by those no-step rendered frames.
     #[serde(default)]
     pub level_timer_deferred_microseconds: u64,
+    /// Autonomous collision-asteroid timer callbacks, including no-step frames.
+    #[serde(default)]
+    pub collision_asteroid_timer_callbacks: u64,
+    #[serde(default)]
+    pub collision_asteroid_timer_elapsed_microseconds: u64,
     /// Authored contact projections are requested only when an active
     /// BombingRun has a live, ready Striker or Yellow Jacket with a target.
     pub bomber_contact_snapshots: u64,
@@ -1279,6 +1284,9 @@ pub struct NativeLevelState<M, A> {
     scheduled_frame_steps_remaining: u32,
     scheduled_frame_elapsed_seconds: f32,
     scheduled_frame_fixed_elapsed_seconds: f32,
+    /// Scaled no-step frame time already delivered to autonomous Level
+    /// timers while remaining queued for command timers at the next tick.
+    scheduled_frame_deferred_asteroid_seconds: f32,
     /// Reused sparse per-ship mining credit transaction. Events may contain
     /// multiple extractions for the same ship during one combat phase.
     mining_credit_totals: HashMap<i64, i32>,
@@ -1503,6 +1511,7 @@ impl<M, A> NativeLevelState<M, A> {
             scheduled_frame_steps_remaining: 0,
             scheduled_frame_elapsed_seconds: 0.0,
             scheduled_frame_fixed_elapsed_seconds: 0.0,
+            scheduled_frame_deferred_asteroid_seconds: 0.0,
             mining_credit_totals: HashMap::new(),
             mining_credit_order: Vec::new(),
         }
@@ -1536,21 +1545,31 @@ impl<M, A> NativeLevelState<M, A> {
         Ok(())
     }
 
-    /// Accumulate scaled client time even on rendered frames without a
-    /// physics step. The next safe post-physics timer boundary consumes it.
+    /// Keep scaled time for command callbacks that require a physics-owned
+    /// boundary. Autonomous collision-asteroid timers still receive every
+    /// no-step frame immediately, on the same shared World and RNG.
     pub fn accumulate_rendered_frame_time(
         &mut self, delta_seconds: f32, timer_callback_deferred: bool,
-    ) -> Result<(), &'static str> {
+        random: &mut RandomStream,
+    ) -> Result<(), String> {
         if !delta_seconds.is_finite() || delta_seconds < 0.0 {
-            return Err("rendered frame delta must be finite and nonnegative");
+            return Err("rendered frame delta must be finite and nonnegative".to_owned());
         }
         let accumulated = self.scheduled_frame_elapsed_seconds + delta_seconds;
         if !accumulated.is_finite() {
-            return Err("rendered frame timer accumulation overflowed");
+            return Err("rendered frame timer accumulation overflowed".to_owned());
         }
         self.rendered_frame_clock_active = true;
         self.scheduled_frame_elapsed_seconds = accumulated;
         if timer_callback_deferred {
+            if !self.events.completed() && !self.events.is_failed() {
+                let collision_timer_active = self.collision_asteroid_timer.is_some();
+                self.advance_collision_asteroid_timer(delta_seconds, random)
+                    .map_err(|error| format!("native no-step collision asteroid timer: {error:?}"))?;
+                if collision_timer_active {
+                    self.scheduled_frame_deferred_asteroid_seconds += delta_seconds;
+                }
+            }
             self.command_input_measurements.level_timer_deferred_frames =
                 self.command_input_measurements.level_timer_deferred_frames.saturating_add(1);
             self.command_input_measurements.level_timer_deferred_microseconds =
@@ -1566,7 +1585,33 @@ impl<M, A> NativeLevelState<M, A> {
         if terminal {
             self.rendered_frame_clock_active = false;
             self.scheduled_frame_elapsed_seconds = 0.0;
+            self.scheduled_frame_deferred_asteroid_seconds = 0.0;
         }
+    }
+
+    fn advance_collision_asteroid_timer(
+        &mut self, delta_seconds: f32, random: &mut RandomStream,
+    ) -> Result<(), CombatWorldError> {
+        if self.collision_asteroid_timer.is_none() {
+            return Ok(());
+        }
+        self.command_input_measurements.collision_asteroid_timer_callbacks =
+            self.command_input_measurements.collision_asteroid_timer_callbacks
+                .saturating_add(1);
+        self.command_input_measurements.collision_asteroid_timer_elapsed_microseconds =
+            self.command_input_measurements.collision_asteroid_timer_elapsed_microseconds
+                .saturating_add((f64::from(delta_seconds) * 1_000_000.0).round() as u64);
+        let timer = self.collision_asteroid_timer.as_mut()
+            .expect("timer presence checked above");
+        timer.elapsed_seconds += delta_seconds;
+        // Source ScaledTimer.Update uses a strict threshold and invokes a
+        // recurring action at most once per rendered frame.
+        if timer.elapsed_seconds > timer.interval_seconds {
+            self.combat.spawn_next_full_collision_asteroid(random)?;
+            timer.elapsed_seconds -= timer.interval_seconds;
+            timer.spawned = timer.spawned.saturating_add(1);
+        }
+        Ok(())
     }
 
     pub fn configure_campaign_dialogue(
@@ -1793,9 +1838,10 @@ where
             &LevelAutomaticWeapons { metadata: &state.metadata, roster: events.roster(), commands: events.commands() },
         )?;
         // Headless simulation retains one timer callback per fixed tick.
-        // A live client may group several catch-up ticks into one rendered
-        // frame; accumulate their elapsed simulation time and update Level
-        // timers only after that frame's final physics transaction.
+        // A live client groups catch-up ticks into one rendered frame;
+        // command timers consume queued frame time after the final physics
+        // transaction. Autonomous asteroid timers already consumed no-step
+        // frames and subtract that time from this catch-up callback.
         let timer_update_delta = if !state.rendered_frame_clock_active {
             Some(dt_seconds)
         } else {
@@ -1818,6 +1864,15 @@ where
                 }
             }
         };
+        let collision_asteroid_delta = timer_update_delta.map(|delta| {
+            if state.rendered_frame_clock_active {
+                (delta - std::mem::take(
+                    &mut state.scheduled_frame_deferred_asteroid_seconds,
+                )).max(0.0)
+            } else {
+                delta
+            }
+        });
         if let Some(delta) = timer_update_delta {
             state.command_input_measurements.level_timer_callbacks =
                 state.command_input_measurements.level_timer_callbacks.saturating_add(1);
@@ -1831,19 +1886,8 @@ where
         // uses exactly CombatWorld's established source asteroid pool.
         // Run it after the physics contacts for this tick and before vision
         // so every side sees the new obstacle at the next shared boundary.
-        if let (Some(delta), Some(timer)) =
-            (timer_update_delta, state.collision_asteroid_timer.as_mut())
-        {
-            timer.elapsed_seconds += delta;
-            // Source ScaledTimer.Update uses a strict > Length threshold
-            // and invokes a recurring action only once per Update(). Do not
-            // emit multiple asteroids for one long frame; retain the
-            // remainder so later fixed steps catch up in source order.
-            if timer.elapsed_seconds > timer.interval_seconds {
-                state.combat.spawn_next_full_collision_asteroid(&mut world.random)?;
-                timer.elapsed_seconds -= timer.interval_seconds;
-                timer.spawned = timer.spawned.saturating_add(1);
-            }
+        if let Some(delta) = collision_asteroid_delta {
+            state.advance_collision_asteroid_timer(delta, &mut world.random)?;
         }
         // CombatWorld returns its counts before Level-owned vision,
         // reinforcement orders and timed command callbacks run. Those
