@@ -3758,11 +3758,19 @@ def _prepare_poca_observation_chunk(policy, buffer):
     # Rebuilding a missing sidecar must not first expand the whole PPO
     # buffer. Each bounded chunk can contain dense or already packed rows.
     dense = np.empty((len(rows),BEES_OBSERVATION_SIZE),dtype=np.float32)
+    block_presence = None
     if all(isinstance(row, np.ndarray) for row in rows):
         np.stack(rows, axis=0, out=dense)
     else:
         # Unpack compact bitmaps in bounded native NumPy batches rather
         # than dispatching unpackbits and boolean assignment once per row.
+        from bees_poca_compact_observations import BLOCK
+        blocks = (BEES_OBSERVATION_SIZE+BLOCK-1)//BLOCK
+        # The current ABI's scalar occupancy bitmap occupies exactly four
+        # bytes per storage block, including its padded final byte.
+        if ((BEES_OBSERVATION_SIZE+7)//8 == blocks*(BLOCK//8)
+                and all(isinstance(row,CollectorObservation) for row in rows)):
+            block_presence = np.empty((len(rows),blocks),dtype=np.bool_)
         for start in range(0,len(rows),128):
             block = rows[start:start+128]
             if all(isinstance(row,CollectorObservation) for row in block):
@@ -3772,7 +3780,17 @@ def _prepare_poca_observation_chunk(policy, buffer):
                                      bitorder="little").view(np.bool_)
                 target = dense[start:start+len(block)].view(np.uint32)
                 target.fill(0)
-                target[mask] = np.frombuffer(b"".join(row.values for row in block),dtype=np.uint32)
+                bits = np.frombuffer(b"".join(row.values for row in block),dtype=np.uint32)
+                target[mask] = bits
+                if block_presence is not None:
+                    # Incoming bitmaps may legally include explicit positive
+                    # zeros. Preserve canonical pool fingerprints by falling
+                    # back to the dense scan if such a row is encountered.
+                    if not bits.all():
+                        block_presence = None
+                    else:
+                        block_presence[start:start+len(block)] = np.bitwise_or.reduce(
+                            occupancy.reshape(len(block),blocks,BLOCK//8),axis=2) != 0
             else:
                 for index,row in enumerate(block,start):
                     if isinstance(row,CollectorObservation):
@@ -3782,7 +3800,8 @@ def _prepare_poca_observation_chunk(policy, buffer):
     if dense.shape!=(len(rows),BEES_OBSERVATION_SIZE):
         return None
     tensor = torch.from_numpy(dense)
-    pool = CompactObservationPool.build([(tensor,None)],max_bytes=bound)
+    pool = CompactObservationPool.build([(tensor,None)],max_bytes=bound,
+                                        block_presence=block_presence)
     if pool is None:
         return None
     limits = _structured_training_slot_limits(

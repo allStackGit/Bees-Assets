@@ -103,7 +103,7 @@ class CompactObservationPool:
         return len(self.offsets) - 1
 
     @classmethod
-    def build(cls, sources, *, max_bytes):
+    def build(cls, sources, *, max_bytes, block_presence=None):
         """Pack (CPU tensor, optional row IDs) sources without a wide union copy.
 
         Two bounded passes determine the exact allocation before retaining it.
@@ -125,6 +125,9 @@ class CompactObservationPool:
             return None
 
         full_blocks, tail = divmod(width, BLOCK)
+        if block_presence is not None and (block_presence.shape != (rows, blocks)
+                                          or block_presence.dtype != np.bool_):
+            raise ValueError("Invalid precomputed compact block occupancy.")
         # Cache a bit per block, not a second wide observation copy. The
         # second pass reads only selected nonzero blocks and never rescans
         # the complete ABI or pads every dense observation.
@@ -148,16 +151,21 @@ class CompactObservationPool:
         row = 0
         for selected in chunks():
             end = row + len(selected)
-            present = np.empty((len(selected), blocks), dtype=np.bool_)
-            if full_blocks:
-                bits = selected[:, :full_blocks * BLOCK].view(np.uint32)
-                present[:, :full_blocks] = np.bitwise_or.reduce(
-                    bits.reshape(len(selected), full_blocks, BLOCK), axis=2
-                ) != 0
-            if tail:
-                present[:, -1] = np.bitwise_or.reduce(
-                    selected[:, full_blocks * BLOCK:].view(np.uint32), axis=1
-                ) != 0
+            if block_presence is not None:
+                # The caller has already verified the exact nonzero-bit
+                # bitmap while unpacking canonical collector rows.
+                present = block_presence[row:end]
+            else:
+                present = np.empty((len(selected), blocks), dtype=np.bool_)
+                if full_blocks:
+                    bits = selected[:, :full_blocks * BLOCK].view(np.uint32)
+                    present[:, :full_blocks] = np.bitwise_or.reduce(
+                        bits.reshape(len(selected), full_blocks, BLOCK), axis=2
+                    ) != 0
+                if tail:
+                    present[:, -1] = np.bitwise_or.reduce(
+                        selected[:, full_blocks * BLOCK:].view(np.uint32), axis=1
+                    ) != 0
             occupancy[row:end] = np.packbits(present, axis=1, bitorder="little")
             np.cumsum(present.sum(axis=1), dtype=np.int64, out=offsets[row + 1:end + 1])
             offsets[row + 1:end + 1] += offsets[row]
@@ -183,13 +191,20 @@ class CompactObservationPool:
             else:
                 complete = local_positions < full_blocks
                 destination = values[cursor:end]
-                if complete.any():
+                if complete.all():
+                    # Common sparse case: the final ABI block is absent.
+                    # Avoid a boolean gather and scatter of every full block.
                     block_values = selected[:, :full_blocks * BLOCK].reshape(
                         len(selected), full_blocks, BLOCK)
-                    destination[complete] = block_values[local_rows[complete], local_positions[complete]]
-                if (~complete).any():
-                    destination[~complete, :tail] = selected[local_rows[~complete], full_blocks * BLOCK:]
-                    destination[~complete, tail:] = 0.0
+                    destination[:] = block_values[local_rows, local_positions]
+                else:
+                    if complete.any():
+                        block_values = selected[:, :full_blocks * BLOCK].reshape(
+                            len(selected), full_blocks, BLOCK)
+                        destination[complete] = block_values[local_rows[complete], local_positions[complete]]
+                    if (~complete).any():
+                        destination[~complete, :tail] = selected[local_rows[~complete], full_blocks * BLOCK:]
+                        destination[~complete, tail:] = 0.0
             positions[cursor:end] = local_positions
             cursor = end
             row = end_row
