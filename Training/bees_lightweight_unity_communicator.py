@@ -135,11 +135,46 @@ def _install_in_process_rpc_mailbox():
     rpc_communicator.UnityToExternalServicerImplementation = Servicer
 
 
+def _install_loopback_rpc_server():
+    """Keep the older private gRPC library unreachable from other machines."""
+    from concurrent.futures import ThreadPoolExecutor
+    from mlagents_envs import rpc_communicator
+
+    def create_server(self):
+        self.check_port(self.port)
+        try:
+            self.server = rpc_communicator.grpc.server(
+                thread_pool=ThreadPoolExecutor(max_workers=2),
+                options=(("grpc.so_reuseport", 0),),
+            )
+            self.unity_to_external = rpc_communicator.UnityToExternalServicerImplementation()
+            rpc_communicator.add_UnityToExternalProtoServicer_to_server(
+                self.unity_to_external, self.server)
+            # Unity's C# client dials localhost. Both sides run in the
+            # same native worker's network namespace; no remote client
+            # or container port mapping is required on this path.
+            if self.server.add_insecure_port("127.0.0.1:" + str(self.port)) != self.port:
+                raise RuntimeError("Unity loopback gRPC port could not be bound.")
+            self.server.start()
+            self.is_open = True
+        except Exception as exc:
+            if self.server is not None:
+                self.server.stop(0)
+            raise rpc_communicator.UnityWorkerInUseException(self.worker_id) from exc
+
+    rpc_communicator.RpcCommunicator.create_server = create_server
+
+
 def communicator(conn, steps, factory_bytes, worker_id, engine_config,
                  analytics_messages, log_level, timer_interval, shared, generation):
-    # The pinned ROCm-next gRPC wheel honors this per-process reserve.
-    # Set it before creating the sole server; other stock wheels ignore it.
+    # Halifax uses the patched native wheel. Hub remote actors supply
+    # a separately provisioned official low-thread wheel, loaded only
+    # in this process before any ML-Agents imports.
     os.environ["BEES_GRPC_SMALL_EVENT_ENGINE"] = "1"
+    from bees_unity_grpc_runtime import RUNTIME_ENV, activate
+    private_grpc = os.environ.get(RUNTIME_ENV)
+    if private_grpc:
+        activate(private_grpc)
     from mlagents_envs import logging_util
     from mlagents_envs.side_channel import DefaultTrainingAnalyticsSideChannel
     from mlagents_envs.side_channel.engine_configuration_channel import EngineConfigurationChannel
@@ -150,6 +185,8 @@ def communicator(conn, steps, factory_bytes, worker_id, engine_config,
     logging_util.set_log_level(log_level)
     _install_native_float_observations()
     _install_in_process_rpc_mailbox()
+    if private_grpc:
+        _install_loopback_rpc_server()
     logger = logging_util.get_logger(__name__)
     env = None
     try:

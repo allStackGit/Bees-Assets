@@ -312,6 +312,14 @@ def main(argv=None) -> int:
     })
     # Lock one machine-local communicator port block for the actor lifetime.
     root = Path(job["output_root"])
+    # Install the small platform-specific wheel in the machine's private
+    # artifact cache, never in the configured CPU/CUDA Python environment.
+    # Spawned Unity communicators alone load it; WAN actors and the learner
+    # retain their existing gRPC installation.
+    from bees_unity_grpc_runtime import prepare as prepare_unity_grpc, RUNTIME_ENV
+    grpc_site = prepare_unity_grpc(root.parent / "_unity_grpc")
+    os.environ[RUNTIME_ENV] = str(grpc_site)
+    print("[Bees WAN] Verified private Unity gRPC 1.50.0 runtime.", flush=True)
     adaptive = job.get("auto_envs") is True
     # The Hub's environment count remains a physical Unity player count.
     # Automatic reservations choose a conservative initial population;
