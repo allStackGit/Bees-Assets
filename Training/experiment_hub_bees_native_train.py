@@ -2123,8 +2123,12 @@ def main():
             # parallel if measured RAM/VRAM leave substantial headroom.
             # Each actor still serializes its own worker starts; retain the
             # ordinary single-actor transition near resource limits.
-            parallel = (2 if not state["bootstrap_done"] and
-                        memory_ratio<0.60 and vram_ratio is not None and vram_ratio<0.80
+            # Launch independent collector transitions together when
+            # measured headroom is substantial. Near limits keep the
+            # serialized admission path and all emergency protections.
+            parallel = (min(collectors,4) if memory_ratio<0.50 and
+                        vram_ratio is not None and vram_ratio<0.70 else
+                        2 if memory_ratio<0.60 and vram_ratio is not None and vram_ratio<0.80
                         else 1)
             changed=0
             for index,path in enumerate(adaptive_targets):

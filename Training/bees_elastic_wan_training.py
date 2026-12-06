@@ -1696,6 +1696,7 @@ class ElasticWanBroker(base.WanActorBroker):
             discarded_count = discarded_steps = 0
             delivered_steps = release_steps = 0
             lag_observations = []
+            curriculum_cache = {}
             curriculum_steps = collections.Counter()
             curriculum_weighted_steps = collections.Counter()
             for request in requests:
@@ -1752,8 +1753,11 @@ class ElasticWanBroker(base.WanActorBroker):
                         delivered_steps += steps
                         if self._curriculum:
                             from bees_wan_transport import curriculum_battle_weight
-                            stage, replay, weight = curriculum_battle_weight(
-                                self._curriculum, curriculum_identity, curriculum_probability)
+                            provenance = (curriculum_identity,curriculum_probability)
+                            if provenance not in curriculum_cache:
+                                curriculum_cache[provenance] = curriculum_battle_weight(
+                                    self._curriculum, curriculum_identity, curriculum_probability)
+                            stage, replay, weight = curriculum_cache[provenance]
                             if stage > self._curriculum_stage:
                                 raise ValueError("Future curriculum trajectory reached PPO.")
                             curriculum_steps[(stage, replay)] += steps
@@ -1763,10 +1767,22 @@ class ElasticWanBroker(base.WanActorBroker):
             # The only operation that may reject accounting happens before
             # any counters are updated. A bad cohort cannot partially commit.
             self._release_pending_experiences_locked(release_steps)
-            from bees_hub_live_metrics import battle_duration_bucket
+            from bees_hub_live_metrics import battle_duration_bucket, policy_lag_bucket
+            lag_buckets = {}
+            lag_totals = collections.Counter()
+            duration_totals = collections.Counter()
             for kind, versions, steps, duration in lag_observations:
-                self._record_policy_lag_locked(kind, versions, steps)
-                self._record_duration_steps_locked(kind, {battle_duration_bucket(duration): steps})
+                identity = (frozenset(versions.items()) if isinstance(versions,Mapping)
+                            and all(type(k) is str and type(v) is int for k,v in versions.items())
+                            else None)
+                if identity not in lag_buckets:
+                    collected = self._collection_learner_update_locked(versions)
+                    lag = None if collected is None else self._published_learner_update-collected
+                    lag_buckets[identity] = policy_lag_bucket(lag)
+                lag_totals[kind,lag_buckets[identity]] += steps
+                duration_totals[kind,battle_duration_bucket(duration)] += steps
+            self._policy_lag_steps.update(lag_totals)
+            self._battle_duration_steps.update(duration_totals)
             for actor_id, steps in actor_steps.items():
                 self._consumed_steps_by_actor[actor_id] += steps
             for group, steps in group_steps.items():

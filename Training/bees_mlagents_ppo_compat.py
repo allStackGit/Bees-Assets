@@ -2650,6 +2650,7 @@ def _complete_poca_trajectory(
     value_estimates,
     baseline_estimates,
     value_next,
+    prepared_rewards=None,
 ):
     """Finish stock ML-Agents 1.1.0 POCA bookkeeping after batched value inference."""
 
@@ -2689,10 +2690,8 @@ def _complete_poca_trajectory(
 
     evaluated_rewards = {}
     for name, reward_signal in trainer.optimizer.reward_signals.items():
-        evaluate_result = (
-            reward_signal.evaluate(agent_buffer_trajectory)
-            * reward_signal.strength
-        )
+        evaluate_result = (prepared_rewards[name] if prepared_rewards is not None else
+                           reward_signal.evaluate(agent_buffer_trajectory)*reward_signal.strength)
         agent_buffer_trajectory[RewardSignalUtil.rewards_key(name)].extend(
             evaluate_result
         )
@@ -2971,6 +2970,20 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers):
     evaluate_seconds = time.perf_counter() - evaluate_started
 
     complete_started = time.perf_counter()
+    # Exact stock extrinsic evaluation is row-local. Evaluate the complete
+    # merged batch once; preserve episode, checkpoint and summary ordering
+    # below. Custom providers retain their original per-trajectory calls.
+    from mlagents.trainers.buffer import BufferKey
+    from mlagents.trainers.torch_entities.components.reward_providers.extrinsic_reward_provider import ExtrinsicRewardProvider
+    reward_fields = (BufferKey.ENVIRONMENT_REWARDS,BufferKey.GROUP_REWARD,BufferKey.GROUPMATE_REWARDS)
+    batch_rewards = None
+    if (all(type(provider) is ExtrinsicRewardProvider
+            and getattr(provider.evaluate,"__func__",None) is ExtrinsicRewardProvider.evaluate
+            for provider in trainer.optimizer.reward_signals.values())
+            and all(all((key in buffer)==(key in merged) for key in reward_fields)
+                    for buffer in buffers)):
+        batch_rewards = {name:provider.evaluate(merged)*provider.strength
+                         for name,provider in trainer.optimizer.reward_signals.items()}
     with learner_stage("trajectory.complete_bookkeeping"):
         offset = 0
         for trajectory_index, (trajectory, buffer) in enumerate(
@@ -3015,6 +3028,8 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers):
                 trajectory_values,
                 trajectory_baselines,
                 trajectory_next,
+                prepared_rewards=(None if batch_rewards is None else
+                                  {name:array[offset:end] for name,array in batch_rewards.items()}),
             )
             offset = end
 

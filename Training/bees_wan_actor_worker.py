@@ -45,7 +45,7 @@ import bees_wan_actor_training as wan
 DEFAULT_RECONNECT_SECONDS = 5.0
 DEFAULT_LOCAL_UPLOAD_QUEUE = 8
 DEFAULT_UPLOAD_WORKERS = 1 if os.name == "nt" else 2
-MAX_COALESCED_UPLOAD_BATCHES = 8
+MAX_COALESCED_UPLOAD_BATCHES = 16
 MAX_COALESCED_UPLOAD_STEPS = 2048
 READY_GATHER_MICROSECONDS = (0,100,250,500,1000,2000,4000)
 DEFAULT_STATE_WAIT_SECONDS = 20.0
@@ -4746,6 +4746,9 @@ class ActorSession:
     def _upload_loop(self, index=0) -> None:
         self.client._upload_connections.lane=index
         carried: Optional[Mapping[str, Any]] = None
+        # Adapt the gather window to actual upload service time. Slow or
+        # low-volume workers still flush within a bounded latency budget.
+        recent_upload_seconds = 0.01
         try:
             # Only close() owns uploader cancellation. A producer stop can
             # precede an intentional drain of queued and in-flight requests.
@@ -4774,7 +4777,8 @@ class ActorSession:
                 # at a time. Give its exact cohort a short, bounded window
                 # to amortize serialization, TCP and broker admission. Do
                 # not delay an already substantial request or shutdown.
-                coalesce_deadline = time.monotonic() + 0.005
+                coalesce_window = min(0.05,max(0.005,recent_upload_seconds*0.5))
+                coalesce_deadline = time.monotonic() + coalesce_window
                 while len(batches) < MAX_COALESCED_UPLOAD_BATCHES:
                     try:
                         candidate = self._upload_queue.get_nowait()
@@ -4811,7 +4815,10 @@ class ActorSession:
                 try:
                     while not self._upload_stop.is_set():
                         try:
+                            upload_started = time.monotonic()
                             self.client.trajectories(payload)
+                            recent_upload_seconds = (0.8*recent_upload_seconds+
+                                                     0.2*(time.monotonic()-upload_started))
                             self._record_accepted_trajectories(
                                 trajectories, original_batches=len(batches)
                             )
