@@ -173,5 +173,24 @@ function resolveCurriculum(base,plan) {
     return result;
 }
 
+// Both inputs are resolved, validated schedules. Retain all existing
+// stage boundaries except the final end, which may move forward. A new
+// suffix can then extend training without reinterpreting the old schedule.
+function curriculumExtends(previous,current) {
+    if(previous==null||current==null)return previous==null&&current==null;
+    const old=stripMetricLoggingCurriculum(previous);
+    const next=stripMetricLoggingCurriculum(current);
+    if(!old.stages.length||next.stages.length<old.stages.length||
+        next.total_steps<old.total_steps)return false;
+    return old.stages.every((stage,i)=>{
+        const candidate=next.stages[i];
+        if(i!==old.stages.length-1)
+            return JSON.stringify(stage)===JSON.stringify(candidate);
+        if(candidate.steps<stage.steps||candidate.end_step<stage.end_step)return false;
+        return JSON.stringify(stage)===JSON.stringify({...candidate,
+            steps:stage.steps,end_step:stage.end_step});
+    });
+}
+
 module.exports={fields,validateEnvironmentArgs,mergeEnvironmentArgs,resolveCurriculum,
-    stripMetricLoggingArgs,stripMetricLoggingCurriculum};
+    stripMetricLoggingArgs,stripMetricLoggingCurriculum,curriculumExtends};
