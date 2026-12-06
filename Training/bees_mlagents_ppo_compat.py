@@ -2421,58 +2421,59 @@ def _poca_staged_value_source(parts, counts, limits):
         from bees_poca_compact_observations import PreparedObservationChunks
         selections = [(part, np.arange(part["rows"],dtype=np.int64)) for part in parts]
         groups = np.full((size, maximum), -1, dtype=np.int32)
-        bases = np.cumsum([0,*[part["rows"] for part in parts]],dtype=np.int64)
-        fingerprints = [part.get("fingerprints") for part in parts]
-        referenced = [np.unique(part["groups"][part["groups"]>=0])
-                      for part in parts]
-        needed = {keys[int(row)] for keys,refs in zip(fingerprints,referenced)
-                  if keys is not None for row in refs}
-        candidates = {}
-
-        def intern(part_index, row, proposed):
-            keys = fingerprints[part_index]
-            if keys is None:
-                return proposed
-            key = keys[row]
-            if key not in needed:
-                return proposed
-            matches = candidates.setdefault(key, [])
-            pool = parts[part_index]["pool"]
-            for other_index,other_row,identity in matches:
-                if ((other_index == part_index and other_row == row)
-                        or PreparedObservationChunks._equal(
-                            parts[other_index]["pool"],other_row,pool,row)):
-                    return identity
-            matches.append((part_index,row,proposed))
-            return proposed
-
-        if needed:
-            for i,part in enumerate(parts):
-                keys = fingerprints[i]
-                if keys is not None:
-                    for row,key in enumerate(keys[:part["rows"]]):
-                        if key in needed:
-                            intern(i,row,int(bases[i])+row)
         total_rows = size
-        for i,part in enumerate(parts):
-            lo,hi = int(bases[i]),int(bases[i+1])
-            lookup = part["groups"]
-            mapping = np.full(len(part["pool"]),-1,dtype=np.int32)
-            mapping[:part["rows"]] = np.arange(lo,hi,dtype=np.int32)
-            extras = []
-            for row in referenced[i]:
-                row = int(row)
-                proposed = lo+row if row<part["rows"] else total_rows
-                identity = intern(i,row,proposed)
-                mapping[row] = identity
-                if row>=part["rows"] and identity==total_rows:
-                    extras.append(row)
-                    total_rows += 1
-            if extras:
-                selections.append((part,np.asarray(extras,dtype=np.int64)))
-            destination = groups[lo:hi,:lookup.shape[1]]
-            valid = lookup>=0
-            destination[valid] = mapping[lookup[valid]]
+        if maximum:
+            bases = np.cumsum([0,*[part["rows"] for part in parts]],dtype=np.int64)
+            fingerprints = [part.get("fingerprints") for part in parts]
+            referenced = [np.unique(part["groups"][part["groups"]>=0])
+                          for part in parts]
+            needed = {keys[int(row)] for keys,refs in zip(fingerprints,referenced)
+                      if keys is not None for row in refs}
+            candidates = {}
+
+            def intern(part_index, row, proposed):
+                keys = fingerprints[part_index]
+                if keys is None:
+                    return proposed
+                key = keys[row]
+                if key not in needed:
+                    return proposed
+                matches = candidates.setdefault(key, [])
+                pool = parts[part_index]["pool"]
+                for other_index,other_row,identity in matches:
+                    if ((other_index == part_index and other_row == row)
+                            or PreparedObservationChunks._equal(
+                                parts[other_index]["pool"],other_row,pool,row)):
+                        return identity
+                matches.append((part_index,row,proposed))
+                return proposed
+
+            if needed:
+                for i,part in enumerate(parts):
+                    keys = fingerprints[i]
+                    if keys is not None:
+                        for row,key in enumerate(keys[:part["rows"]]):
+                            if key in needed:
+                                intern(i,row,int(bases[i])+row)
+            for i,part in enumerate(parts):
+                lo,hi = int(bases[i]),int(bases[i+1])
+                lookup = part["groups"]
+                mapping = np.full(len(part["pool"]),-1,dtype=np.int32)
+                mapping[:part["rows"]] = np.arange(lo,hi,dtype=np.int32)
+                extras = []
+                for row in referenced[i]:
+                    row = int(row)
+                    proposed = lo+row if row<part["rows"] else total_rows
+                    identity = intern(i,row,proposed)
+                    mapping[row] = identity
+                    if row>=part["rows"] and identity==total_rows:
+                        extras.append(row)
+                        total_rows += 1
+                if extras:
+                    selections.append((part,np.asarray(extras,dtype=np.int64)))
+                destination = groups[lo:hi,:lookup.shape[1]]
+                valid = lookup>=0
+                destination[valid] = mapping[lookup[valid]]
         if not np.array_equal((groups >= 0).sum(axis=1), counts):
             return None
 
