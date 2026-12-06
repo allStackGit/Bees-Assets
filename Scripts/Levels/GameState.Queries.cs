@@ -200,11 +200,13 @@ namespace Assets.Scripts.Levels
             {
                 Ship observer = observers[observerIndex];
                 if (observer == null || observer.IsDead || !observer.IsHiveMindControlled ||
-                    observer.HiveMindVision == null || !observer.HiveMindVision.enabled)
+                    observer.HiveMindVision == null ||
+                    !observer.HiveMindVision.TryPrepareSight(out var sight))
                 {
                     continue;
                 }
 
+                HivemindShips[sideIndex].TryGetValue(observer.Id, out HashSet<Ship> knownShips);
                 // Enemy ships, including immobile target ships such as HumanTarget, use the same
                 // sight mechanic as ordinary combat ships.
                 for (int shipIndex = 0; shipIndex < Ships.Count; shipIndex++)
@@ -215,7 +217,17 @@ namespace Assets.Scripts.Levels
                     {
                         continue;
                     }
-                    if (observer.HiveMindVision.CanSee(spotted.Collider, spotted.GetPosition()))
+                    // A known observer/target relationship needs no further
+                    // geometric check once any live enemy has been seen this
+                    // refresh. Preserve both the per-observer memory and the
+                    // separate current-visibility boolean.
+                    if (HiveMindLiveEnemyVisible[sideIndex] &&
+                        knownShips != null && knownShips.Contains(spotted) &&
+                        VisionCache[sideIndex].Contains(spotted))
+                    {
+                        continue;
+                    }
+                    if (sight.CanSee(spotted.Collider, spotted.Transform))
                     {
                         HiveMindLiveEnemyVisible[sideIndex] = true;
                         RecordHiveMindSighting(observer, spotted);
@@ -227,26 +239,30 @@ namespace Assets.Scripts.Levels
                     _hiveMindObstacleQuery.Clear();
                     Level.Map.Transform.GetComponentsInChildren<Obstacle>(
                         false, _hiveMindObstacleQuery);
+                    // Resolve the original first-component semantics once,
+                    // not separately for every observing ship.
+                    for (int i = 0; i < _hiveMindObstacleQuery.Count; i++)
+                    {
+                        Obstacle queried = _hiveMindObstacleQuery[i];
+                        _hiveMindObstacleQuery[i] = queried != null
+                            ? queried.gameObject.GetComponent<Obstacle>() : null;
+                    }
                     collectedObstacles = true;
                 }
                 for (int obstacleIndex = 0; obstacleIndex < _hiveMindObstacleQuery.Count; obstacleIndex++)
                 {
-                    // Preserve the original GameObject.GetComponent<Obstacle>
-                    // behavior even if an authored GameObject has multiple
-                    // Obstacle components; only the temporary query storage
-                    // and LINQ array construction are eliminated.
-                    Obstacle queried = _hiveMindObstacleQuery[obstacleIndex];
-                    Obstacle obstacle = queried != null
-                        ? queried.gameObject.GetComponent<Obstacle>()
-                        : null;
-                    if (obstacle == null || obstacle.IsDead || obstacle.Level != observer.Level)
+                    Obstacle obstacle = _hiveMindObstacleQuery[obstacleIndex];
+                    if (obstacle == null || obstacle.IsDead || obstacle.Level != observer.Level ||
+                        (HiveMindObstacleCache[sideIndex].Contains(obstacle) &&
+                         (!(obstacle is MiningAsteroid mining) ||
+                          HiveMindMiningAsteroidCache[sideIndex].Contains(mining))))
                     {
                         continue;
                     }
                     Collider2D sightCollider = obstacle.ClearanceMappingCollider != null
                         ? obstacle.ClearanceMappingCollider
                         : obstacle.Collider;
-                    if (observer.HiveMindVision.CanSee(sightCollider, obstacle.GetPosition()))
+                    if (sight.CanSee(sightCollider, obstacle.Transform))
                     {
                         RecordHiveMindObstacleSighting(observer, obstacle);
                     }
@@ -262,12 +278,12 @@ namespace Assets.Scripts.Levels
                 for (int objectIndex = 0; objectIndex < _hiveMindMapObjectQuery.Count; objectIndex++)
                 {
                     MapObject mapObject = _hiveMindMapObjectQuery[objectIndex];
-                    if (mapObject == null || mapObject.IsDead || mapObject.Level != observer.Level)
+                    if (mapObject == null || mapObject.IsDead || mapObject.Level != observer.Level ||
+                        HiveMindMapObjectCache[sideIndex].Contains(mapObject))
                     {
                         continue;
                     }
-                    Vector2 position = mapObject.transform.localPosition;
-                    if (observer.HiveMindVision.CanSee(mapObject.Collider, position))
+                    if (sight.CanSee(mapObject.Collider, mapObject.transform))
                     {
                         RecordHiveMindMapObjectSighting(observer, mapObject);
                     }

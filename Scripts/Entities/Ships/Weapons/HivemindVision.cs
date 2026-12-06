@@ -42,22 +42,64 @@ namespace Assets.Scripts.Entities.Ships.Weapons
         /// </summary>
         public bool CanSee(Collider2D targetCollider, Vector2 fallbackLevelPosition)
         {
+            return TryPrepareSight(out SightQuery query) &&
+                query.CanSee(targetCollider, fallbackLevelPosition);
+        }
+
+        internal bool TryPrepareSight(out SightQuery query)
+        {
             if (Ship == null || Ship.IsDead || Ship.Level == null || !enabled ||
                 Collider == null || !Collider.enabled || Range <= 0)
             {
+                query = default;
                 return false;
             }
 
-            Vector2 observerPosition = Ship.GetPosition();
-            Vector2 targetPosition = fallbackLevelPosition;
-            if (targetCollider != null && targetCollider.enabled)
+            query = new SightQuery(Ship.Level, Ship.GetPosition(), Range);
+            return true;
+        }
+
+        // The entire synchronous visibility pass uses the same observer
+        // position and range. Avoid repeated native transform reads and
+        // world-coordinate conversions for every target.
+        internal readonly struct SightQuery
+        {
+            private readonly Level _level;
+            private readonly Vector2 _position;
+            private readonly Vector2 _worldPosition;
+            private readonly int _rangeSquared;
+
+            internal SightQuery(Level level, Vector2 position, int range)
             {
-                Vector2 observerWorldPosition = PathfinderObstacleScope.LevelToWorld(Ship.Level, observerPosition);
-                Vector2 closestWorldPoint = targetCollider.ClosestPoint(observerWorldPosition);
-                targetPosition = PathfinderObstacleScope.WorldToLevel(Ship.Level, closestWorldPoint);
+                _level = level;
+                _position = position;
+                _worldPosition = PathfinderObstacleScope.LevelToWorld(level, position);
+                _rangeSquared = range * range;
             }
 
-            return (targetPosition - observerPosition).sqrMagnitude <= Range * Range;
+            internal bool CanSee(Collider2D targetCollider, Vector2 fallbackLevelPosition)
+            {
+                Vector2 target = targetCollider != null && targetCollider.enabled
+                    ? Closest(targetCollider)
+                    : fallbackLevelPosition;
+                return (target - _position).sqrMagnitude <= _rangeSquared;
+            }
+
+            internal bool CanSee(Collider2D targetCollider, Transform fallbackTransform)
+            {
+                // Only read the target transform if collider geometry is
+                // unavailable; the geometric path never uses the center.
+                Vector2 target = targetCollider != null && targetCollider.enabled
+                    ? Closest(targetCollider)
+                    : (Vector2)fallbackTransform.localPosition;
+                return (target - _position).sqrMagnitude <= _rangeSquared;
+            }
+
+            private Vector2 Closest(Collider2D collider)
+            {
+                return PathfinderObstacleScope.WorldToLevel(
+                    _level, collider.ClosestPoint(_worldPosition));
+            }
         }
 
         private Ship _shipEnter;
