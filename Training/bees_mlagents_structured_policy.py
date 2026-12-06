@@ -1169,16 +1169,21 @@ class CompactInferenceObservations:
     def merge(cls,parts):
         if len(parts)==1:
             return parts[0]
+        import numpy as np
         families={}
         for name,_,slots,_ in _INFERENCE_ENTITY_FAMILIES:
-            indices,rows=[],[]
-            offset=0
-            for part in parts:
-                local,values=part.families[name]
-                indices.append(local+offset*slots)
-                rows.append(values)
+            sources=[part.families[name] for part in parts]
+            # Offset each sparse index directly into its final merged
+            # allocation instead of materializing one shifted array per
+            # collector and then concatenating them.
+            indices=np.empty(sum(len(local) for local,_ in sources),dtype=np.int32)
+            offset=cursor=0
+            for part,(local,_) in zip(parts,sources):
+                end=cursor+len(local)
+                np.add(local,offset*slots,out=indices[cursor:end])
+                cursor=end
                 offset+=part.count
-            families[name]=(_inference_concat(indices),_inference_concat(rows))
+            families[name]=(indices,_inference_concat([values for _,values in sources]))
         return cls(sum(p.count for p in parts),_inference_concat([p.fixed for p in parts]),
                    _inference_concat([p.self_weapons for p in parts]),
                    _inference_concat([p.faction for p in parts]),families)
@@ -1304,6 +1309,7 @@ def prepare_packed_inference(policy, observations, *, compact=False, graph_bucke
     weapons = []
     features = {}
     graph_shapes = {}
+    graph_index_lengths = {}
     for name, start, count, width in families:
         if compact_observations is not None:
             indices,wire_rows=compact_observations.families[name]
@@ -1337,10 +1343,9 @@ def prepare_packed_inference(policy, observations, *, compact=False, graph_bucke
                 capacity *= 2
             capacity = min(capacity,batch_size*count+1)
             padding = capacity-len(active)
-        if padding:
-            padded_indices = np.full(capacity,-1,dtype=active.dtype)
-            padded_indices[:len(active)] = active
-            active = padded_indices
+        index_length = len(active)+padding
+        if graph_buckets:
+            graph_index_lengths[name] = index_length
         arrays.append((name, active))
         scope[name] = {"batch_size":batch_size, "slot_count":count,
                        "single_occupied":bool(not graph_buckets and
@@ -1355,13 +1360,13 @@ def prepare_packed_inference(policy, observations, *, compact=False, graph_bucke
                 # The CSR kernel selects its actual tile from end-start
                 # at runtime. Fix the upper bound to the capacity, not to
                 # whichever observation happened to have the most entities.
-                maximum = 1 << (min(count,len(active))-1).bit_length()
-                scope[name]["attention_padding"] = len(active)
+                maximum = 1 << (min(count,index_length)-1).bit_length()
+                scope[name]["attention_padding"] = index_length
             segments.append((name,offsets,maximum))
         if compact:
             features[name] = selected
             if graph_buckets:
-                graph_shapes[name] = (len(active), width)
+                graph_shapes[name] = (index_length, width)
         if name in ("parent","allies","enemies"):
             weapons.append(selected[:,ENTITY_BASE_SIZE:ENEMY_SIZE:OBSERVED_WEAPON_SIZE])
     # Graphs use the dense five-weapon encoder. Validate the real weapon
@@ -1383,7 +1388,27 @@ def prepare_packed_inference(policy, observations, *, compact=False, graph_bucke
     # CPU inference can borrow the individual arrays directly. Flattening
     # and copying every family only amortizes transfer overhead on a GPU.
     cpu_direct = device.type == "cpu"
-    if not cpu_direct:
+    if graph_buckets:
+        # The index segments use the same final-buffer strategy as feature
+        # rows. Only real indices are copied; sentinel tails are filled in
+        # place. Shaped views preserve graph layout and replay addresses.
+        index_values = np.empty(sum(graph_index_lengths.get(name,len(a))
+                                    for name,a in arrays)
+                                +sum(len(a) for _,a,_ in segments),dtype=np.int64)
+        offset = 0
+        for i,(name,array) in enumerate(arrays):
+            length = graph_index_lengths.get(name,len(array))
+            destination = index_values[offset:offset+length]
+            destination[:len(array)] = array
+            destination[len(array):].fill(-1)
+            arrays[i] = (name,destination)
+            offset += length
+        for i,(name,array,maximum) in enumerate(segments):
+            destination = index_values[offset:offset+len(array)]
+            destination[:] = array
+            segments[i] = (name,destination,maximum)
+            offset += len(array)
+    elif not cpu_direct:
         index_values = np.concatenate([a for _,a in arrays]+[a for _,a,_ in segments])
     if compact:
         if compact_observations is not None:
