@@ -1797,7 +1797,7 @@ def main():
     initial_gpu_route = (gpu_route_width + max(1, collectors//2)) if overflow_enabled else 0
     gpu_trial={"count":initial_gpu_route,"best_count":initial_gpu_route,"best_rate":None,"best_cost":None,
                "sample":None,"deadline":0.0,"settled":True,"retry_at":0.0,"trial_started":None,
-               "rates":{},"reason":None,"population":None}
+               "rates":{},"reason":None,"population":None,"recheck_rate":None}
     local_workers=[]
     adaptive_targets=[]
     local_arenas_per_process=1
@@ -1809,6 +1809,7 @@ def main():
                     "transition_started":None,"transition_seconds":0.0,
                     "measured_route":initial_gpu_route,"trial_started":None,
                     "rates":{},"reason":None,"external_topology":None,
+                    "curriculum_stage":None,"recheck_rate":None,
                     "telemetry_lost_at":None,"telemetry_retry_at":0.0,
                     "bootstrap_done":False,"bootstrap_sample":None,
                     "bootstrap_rates":{},"bootstrap_finished":False,
@@ -2028,7 +2029,8 @@ def main():
             temp.write_text(str(value)+"\n",encoding="ascii")
             os.replace(temp,path)
         now=time.monotonic()
-        gpu_trial.update(count=index,sample=None,deadline=now+30,trial_started=now)
+        gpu_trial.update(count=index,sample=None,deadline=now+30,trial_started=now,
+                         recheck_rate=None)
         log(f"[Bees GPU placement] secondary_ppo_percent={share} overflow_request_slots={overflow_count}/{collectors}: {reason}",flush=True)
 
     def adapt_environments(safety_only=False):
@@ -2075,7 +2077,7 @@ def main():
                          baseline=None,settled=False,best_rate=None,best_count=None,
                          rates={},direction=1,trial_started=None,deadline=now+30,reason=None,
                          bootstrap_sample=None,bootstrap_rates={},bootstrap_rate_windows={},bootstrap_finished=False,
-                         bootstrap_route_rates={},bootstrap_route_finished=False)
+                         bootstrap_route_rates={},bootstrap_route_finished=False,recheck_rate=None)
         count=sum(targets)
         vram_ratio=leased_vram_ratio(leased_pcis)
         if vram_ratio is None:
@@ -2132,7 +2134,7 @@ def main():
                 return
             state.update(planned_targets=planned,transition_started=now,
                          baseline=None,peak_ratio=0.0,peak_vram=0.0,trial_started=None,
-                         bootstrap_sample=None,bootstrap_route_rates={},
+                         recheck_rate=None,bootstrap_sample=None,bootstrap_route_rates={},
                          bootstrap_route_finished=False)
             log(f"[Bees adaptive collectors] {count}->{total} environments: {reason}",flush=True)
             advance_transition(emergency=emergency)
@@ -2188,12 +2190,17 @@ def main():
         if state["settled"]:
             if now<state["retry_at"]:
                 return
-            # Re-measure the current topology because model progress, remote
-            # actor rates, and other resource demands can change.
-            state.update(settled=False,best_rate=None,best_count=None,
-                         baseline=None,peak_ratio=0.0,peak_vram=0.0,
-                         direction=1,start_count=None,trial_started=None,
-                         deadline=now+30,rates={},reason=None)
+            # First remeasure the retained population. Model progress can
+            # change the cost of a decision even at unchanged topology.
+            # Do not resize a settled population just because a timer fired.
+            recheck=(state["best_rate"] if state["best_count"]==count
+                     and state["reason"]=="measured neighboring populations exhausted"
+                     else None)
+            state.update(settled=False,baseline=None,peak_ratio=0.0,peak_vram=0.0,
+                         trial_started=None,deadline=now+30,recheck_rate=recheck)
+            if recheck is None:
+                state.update(best_rate=None,best_count=None,direction=1,
+                             start_count=None,rates={},reason=None)
         if vram_ratio is None:
             # A missing sensor must not retain the shared local/remote trial
             # lock indefinitely. Retain the measured safe topology if known.
@@ -2382,6 +2389,20 @@ def main():
             state.update(settled=True,retry_at=now+1800,reason="GPU memory headroom")
             set_count(state["best_count"],"leased GPU memory headroom")
             return
+        if state["recheck_rate"] is not None:
+            reference=state["recheck_rate"]
+            state["recheck_rate"]=None
+            if abs(rate/reference-1)<=0.10:
+                # Keep the original search evidence rather than combining
+                # stale alternative measurements with a new incumbent rate.
+                state.update(settled=True,retry_at=now+1800,trial_started=None)
+                log(f"[Bees adaptive collectors] retained population recheck: "
+                    f"{rate/reference:.1%} of qualified rate; no resize.",flush=True)
+                return
+            log(f"[Bees adaptive collectors] workload drift: "
+                f"{rate/reference:.1%} of qualified rate; reopen population search.",flush=True)
+            rates.clear()
+            state.update(best_rate=None,best_count=None,direction=1,reason=None)
         rates[count]=rate
         best_count=best_population(rates)
         state.update(best_rate=rates[best_count],best_count=best_count,trial_started=None)
@@ -2391,7 +2412,8 @@ def main():
         if peak>=0.75 or peak_vram>=0.90:
             upper=count
         target,direction=next_population_probe(
-            rates,count,collectors,upper,state["direction"],step_floor=collectors)
+            rates,count,collectors,upper,state["direction"],step_floor=collectors,
+            min_relative_gain=0.03,refinement_floor=max(1,best_count//20))
         state["direction"]=direction
         if target is None:
             state.update(settled=True,retry_at=now+1800,
@@ -2448,12 +2470,17 @@ def main():
         if state["settled"]:
             if now<state["retry_at"] and state["population"]==population:
                 return
-            # Start at the currently operating route. Measure it before
-            # changing placement, then compare the dedicated baseline and
-            # alternatives without unnecessarily resetting the working split.
-            state.update(best_count=state["count"],best_rate=None,best_cost=None,settled=False,
-                         sample=None,trial_started=now,deadline=now+30,rates={},reason=None,
-                         population=population)
+            # Periodic reevaluation need not repeat every placement trial.
+            # Only reuse the search when the population and route match.
+            recheck=(state["best_rate"] if state["population"]==population
+                     and state["count"]==state["best_count"]
+                     and state["reason"]=="measured neighboring GPU routes exhausted"
+                     else None)
+            state.update(settled=False,sample=None,trial_started=now,
+                         deadline=now+30,population=population,recheck_rate=recheck)
+            if recheck is None:
+                state.update(best_count=state["count"],best_rate=None,best_cost=None,
+                             rates={},reason=None)
         if state["population"] is None:
             state["population"]=population
         if now<state["deadline"]:
@@ -2504,6 +2531,16 @@ def main():
               f"overflow_request_slots={overflow_count}/{collectors} completed_minibatches_per_second={rate:.2f} "
               f"ppo_seconds_per_minibatch={cost:.6f} leased_vram={ratio:.1%} "
               f"secondary_minibatches={dual_batches}/{minibatches}",flush=True)
+        if state["recheck_rate"] is not None:
+            reference=state["recheck_rate"]
+            state["recheck_rate"]=None
+            if abs(rate/reference-1)<=0.10 and (not requested_share or dual_batches>0):
+                state.update(settled=True,retry_at=now+1800,trial_started=None)
+                log(f"[Bees GPU placement] retained route recheck: "
+                    f"{rate/reference:.1%} of qualified rate; no placement change.",flush=True)
+                return
+            state.update(best_count=state["count"],best_rate=None,best_cost=None,
+                         rates={},reason=None)
         # A nonzero request that never executed any secondary work is not
         # evidence of a working two-device arrangement.
         state["rates"][state["count"]]={"rate":rate,"cost":cost,
@@ -2551,7 +2588,7 @@ def main():
 
     def external_topology():
         if not native_wan:
-            return ()
+            return None,()
         try:
             snapshot=json.loads((root/"wan-status.json").read_text())
             if (snapshot.get("job_id")!=job["job_id"] or
@@ -2573,8 +2610,11 @@ def main():
                     or any(not profiles.get(key) or type(revisions.get(key)) is not int
                            for key in remote_ids)):
                 return None
-            return tuple(sorted((key,registered[key],tuple(profiles[key]),revisions[key])
-                                for key in remote_ids))
+            stage=snapshot.get("curriculum_stage")
+            if job.get("curriculum") and (type(stage) is not int or stage<1):
+                return None
+            return stage,tuple(sorted((key,registered[key],tuple(profiles[key]),revisions[key])
+                                      for key in remote_ids))
         except (OSError,ValueError,KeyError,TypeError):
             return None
 
@@ -2592,10 +2632,14 @@ def main():
             gpu_trial.update(sample=None)
             release_capacity_trial()
             return
-        if adaptive_state["external_topology"]!=topology:
-            # A remote actor may join, leave, or shrink for safety even
-            # during a local trial. All previous marginal rates are invalid.
-            adaptive_state.update(external_topology=topology,settled=False,
+        stage,remote_topology=topology
+        if (adaptive_state["external_topology"]!=remote_topology
+                or adaptive_state["curriculum_stage"]!=stage):
+            # A curriculum boundary changes episode lengths and inference
+            # shapes, just as a remote topology change changes supply.
+            # Never compare a candidate against a different workload stage.
+            adaptive_state.update(external_topology=remote_topology,curriculum_stage=stage,
+                recheck_rate=None,settled=False,
                 best_rate=None,best_count=None,rates={},baseline=None,
                 direction=1,trial_started=None,deadline=now+30,
                 measured_route=gpu_trial["count"],reason=None,
@@ -2603,7 +2647,7 @@ def main():
                 bootstrap_route_rates={},bootstrap_route_finished=False)
             gpu_trial.update(settled=True,best_count=gpu_trial["count"],
                 best_rate=None,best_cost=None,rates={},sample=None,
-                retry_at=0.0,population=None,reason=None)
+                retry_at=0.0,population=None,reason=None,recheck_rate=None)
         # Safety remains independent of which optimization phase currently
         # owns the trial. A RAM contraction invalidates a GPU comparison.
         if adaptive_state["settled"] and adaptive_state["planned_targets"] is None:
@@ -2643,7 +2687,7 @@ def main():
             adaptive_state.update(settled=False,best_rate=None,best_count=None,
                                   baseline=None,direction=1,start_count=None,
                                   trial_started=None,deadline=now+30,rates={},reason=None,
-                                  measured_route=gpu_trial["best_count"])
+                                  measured_route=gpu_trial["best_count"],recheck_rate=None)
             due_env=True
             gpu_active=False
         if not gpu_active and due_env:
@@ -2889,7 +2933,8 @@ def main():
             record={"schema_version":1,"job_id":job["job_id"],"sampled_monotonic":now,
                     "settled":settled,"search_complete":complete,
                     "environment":environment,"gpu":gpu,
-                    "external_topology":adaptive_state["external_topology"]}
+                    "external_topology":adaptive_state["external_topology"],
+                    "curriculum_stage":adaptive_state["curriculum_stage"]}
             temporary=root/"capacity-live.tmp"
             temporary.write_text(json.dumps(record,separators=(",",":"),allow_nan=False)+"\n")
             os.replace(temporary,root/"capacity-live.json")

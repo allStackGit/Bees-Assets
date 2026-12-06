@@ -12,7 +12,8 @@ def best_population(rates):
     return max(rates, key=lambda count: (rates[count], -count))
 
 
-def next_population_probe(rates, current, minimum, upper, direction, step_floor=1):
+def next_population_probe(rates, current, minimum, upper, direction, step_floor=1,
+                          min_relative_gain=0.0, refinement_floor=1):
     """Return (next_count or None, direction), without inventing observations.
 
     Walk upward in coarse increments while observed throughput improves.
@@ -28,7 +29,7 @@ def next_population_probe(rates, current, minimum, upper, direction, step_floor=
     best = best_population(rates)
     if direction > 0:
         previous = max((count for count in rates if count < current), default=None)
-        improving = previous is None or rates[current] > rates[previous]
+        improving = previous is None or rates[current] > rates[previous]*(1+min_relative_gain)
         if current == max(rates) and improving:
             candidate = min(upper, current + max(step_floor, current // 4))
             if candidate > current and candidate not in rates:
@@ -46,7 +47,7 @@ def next_population_probe(rates, current, minimum, upper, direction, step_floor=
     above = min((count for count in rates if count > best), default=best)
     candidates = []
     for left, right in ((below, best), (best, above)):
-        if right - left > 1:
+        if right - left > max(1, refinement_floor):
             candidate = min(upper, (left + right) // 2)
             if left < candidate < right and candidate not in rates:
                 candidates.append((right - left, candidate))
