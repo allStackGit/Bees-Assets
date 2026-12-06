@@ -6638,7 +6638,10 @@ def _poca_publish_graph_gradients(gradients):
     # order instead. Fused Adam requires matching parameter/gradient/moment
     # layouts. Copy into parameter-shaped storage, not derivative-shaped
     # storage, while keeping graph-private outputs completely independent.
+    from collections import defaultdict
+
     with torch.no_grad():
+        copies = defaultdict(lambda: ([], []))
         for parameter, grad in gradients:
             if grad is None:
                 parameter.grad = None
@@ -6651,8 +6654,15 @@ def _poca_publish_graph_gradients(gradients):
                     f"parameter={parameter.shape}/{parameter.dtype}/{parameter.device}/{parameter.layout}"
                 )
             owned = torch.empty_like(parameter, memory_format=torch.preserve_format)
-            owned.copy_(grad)
+            if owned.layout == torch.strided:
+                targets, sources = copies[(owned.device, owned.dtype)]
+                targets.append(owned)
+                sources.append(grad)
+            else:
+                owned.copy_(grad)
             parameter.grad = owned
+        for targets, sources in copies.values():
+            torch._foreach_copy_(targets, sources)
 
 
 def _poca_device_shard_graph(optimizer, device, live, tensors, modules, counts, execute, *, allow_capture=True):
@@ -7278,6 +7288,20 @@ def _poca_dual_device_forward(
             _POCA_UPDATE_CACHE_STATE.secondary_gradients = (pairs, packed_secondary_gradients)
             # Contributions to one objective, never independently normalized.
             return tuple(a+b for a,b in zip(left,right))
+
+        if actions is None and not torch.is_grad_enabled():
+            # Value-only shards return immutable reward-head outputs. Pack
+            # them before crossing devices to amortize non-peer D2H fences.
+            from bees_poca_device_exchange import transfer_readonly_tensors
+            heads = [(index, name, value)
+                     for index in (2, 3) if right[index] is not None
+                     for name, value in right[index].items()]
+            received = transfer_readonly_tensors(
+                [value for _, _, value in heads], primary)
+            right = (right[0], right[1], dict(right[2]),
+                     None if right[3] is None else dict(right[3]))
+            for (index, name, _), value in zip(heads, received):
+                right[index][name] = value
 
         def join(a, b):
             if a is None and b is None:
