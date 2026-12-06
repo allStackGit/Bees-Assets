@@ -442,6 +442,8 @@ pub enum CombatEvent {
         second_obstacle_id: i64,
         first_damage: AsteroidDamage,
         second_damage: AsteroidDamage,
+        /// Older checkpoints predate callback orientation metadata.
+        #[serde(default)]
         first_initiated: bool,
     },
     AsteroidHitShip {
