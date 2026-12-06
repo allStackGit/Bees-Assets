@@ -220,10 +220,10 @@ impl NativePolicyOnlyMetadata {
         }
         self.chase_elapsed_seconds += dt_seconds;
         // Unity ScaledTimer.Update fires only when Elapsed > Length,
-        // then preserves the remainder of the recurring interval. Its
-        // Squad.Setup call used isRecurring=true, not startImmediate.
+        // invokes at most once per update, then subtracts one Length. Keep
+        // any additional elapsed intervals for subsequent rendered frames.
         if self.chase_elapsed_seconds <= 1.0 { return Ok(0); }
-        self.chase_elapsed_seconds %= 1.0;
+        self.chase_elapsed_seconds -= 1.0;
         self.chase_measurements.timer_callbacks += 1;
         if self.player.chasing.is_empty() ||
             !self.player.chasing.iter().any(|&owner|
