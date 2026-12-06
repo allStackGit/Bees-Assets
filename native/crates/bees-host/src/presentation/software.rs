@@ -312,9 +312,11 @@ pub struct NativeRenderCounts {
     /// Loaded source-art types, not the number of active ship entities.
     pub ship_art_types_loaded: usize,
     pub asteroid_sprite_draws: usize,
+    pub cracked_asteroid_sprite_draws: usize,
     pub asteroid_piece_sprite_draws: usize,
     pub asteroid_fallback_hulls: usize,
     pub asteroid_art_types_loaded: usize,
+    pub cracked_asteroid_art_types_loaded: usize,
     pub projectile_sprite_draws: usize,
     pub tinted_beam_draws: usize,
     /// Real Rocket / Fire Barge explosion sprite draws (a subset of projectiles).
@@ -1673,6 +1675,19 @@ fn source_asteroid_art() -> Option<&'static SourceAsteroidAtlas> {
     )).as_ref()
 }
 
+fn source_cracked_asteroid_art() -> Option<&'static SourceAsteroidAtlas> {
+    static ATLAS: OnceLock<Option<SourceAsteroidAtlas>> = OnceLock::new();
+    ATLAS.get_or_init(|| load_source_art(
+        "asteroid-cracked-sprites.rgba", SourceAsteroidAtlas::decode,
+    )).as_ref()
+}
+
+fn asteroid_sprite(atlas: Option<&'static SourceAsteroidAtlas>, prefab: u8)
+    -> Option<&'static SourceAsteroidArt>
+{
+    atlas?.sprites.get(usize::from(prefab))?.as_ref()
+}
+
 fn fire_tank_debris_atlas() -> &'static SpriteAtlas {
     static ATLAS: OnceLock<SpriteAtlas> = OnceLock::new();
     ATLAS.get_or_init(|| SpriteAtlas::decode(include_bytes!("../../../../assets/fire-tank-debris.rgba")))
@@ -2790,10 +2805,11 @@ impl NativeSoftwareRenderer {
     /// pivot, physical scale and the authoritative fragment opacity.
     pub(super) fn draw_asteroid_art(
         &mut self, prefab: u8, point: Vec2, rotation_degrees: f32, opacity: f32,
+        cracked: bool,
     ) -> bool {
-        let Some(art) = source_asteroid_art()
-            .and_then(|atlas| atlas.sprites.get(usize::from(prefab)))
-            .and_then(Option::as_ref)
+        let Some(art) = (if cracked {
+            asteroid_sprite(source_cracked_asteroid_art(), prefab)
+        } else { None }).or_else(|| asteroid_sprite(source_asteroid_art(), prefab))
         else { return false };
         self.draw_sprite(
             &art.sprite, point, rotation_degrees.to_radians(),
@@ -2807,7 +2823,7 @@ impl NativeSoftwareRenderer {
         opacity: f32) -> bool {
         if !opacity.is_finite() || opacity <= 0.0 { return false; }
         if self.draw_asteroid_art(prefab, pose.position, pose.rotation_degrees,
-            opacity.clamp(0.0, 1.0)) { return true; }
+            opacity.clamp(0.0, 1.0), false) { return true; }
         let c = (opacity.clamp(0.0, 1.0) * 160.0) as u32;
         self.cross(pose.position, 1.0, c * 0x010101);
         false
@@ -3587,7 +3603,9 @@ impl NativeSoftwareRenderer {
                 Pose { position: Vec2::ZERO, rotation_degrees: 0.0 }, 0x75dbab);
         }
         let asteroid_art = source_asteroid_art();
+        let cracked_asteroid_art = source_cracked_asteroid_art();
         counts.asteroid_art_types_loaded = asteroid_art.map_or(0, |art| art.loaded);
+        counts.cracked_asteroid_art_types_loaded = cracked_asteroid_art.map_or(0, |art| art.loaded);
         for (obstacle, body) in view.combat.render_obstacles() {
             counts.obstacles += 1;
             if body.primary_bounds().is_some_and(|hull| !hull.overlaps(viewport)) {
@@ -3611,19 +3629,27 @@ impl NativeSoftwareRenderer {
                 view.combat.range_visible_map_object_ids().contains(&obstacle.entity_id)
             };
             let is_fire_tank = object.is_some_and(|object| object.kind == bees_sim::map_object::MapObjectKind::FireTank);
+            let cracked = obstacle.kind == bees_sim::obstacle::ObstacleKind::CollisionAsteroid &&
+                obstacle.vitals.is_some_and(|vitals| vitals.health > 0 &&
+                    (vitals.health as f32 / vitals.effective_max_health as f32) < 0.5);
             if let Some(tank) = object.filter(|_| is_fire_tank) {
                 self.draw_fire_tank(tank.entity_id, tank.health, tank.max_health,
                     body.pose, view.tick as f32 * view.fixed_step_seconds);
-            } else if let Some(art) = asteroid_art
+            } else if let Some(art) = body.source_asteroid_prefab_number
                 .filter(|_| obstacle.kind == bees_sim::obstacle::ObstacleKind::CollisionAsteroid)
-                .and_then(|atlas| body.source_asteroid_prefab_number
-                    .and_then(|prefab| atlas.sprites.get(usize::from(prefab))))
-                .and_then(Option::as_ref)
+                .and_then(|prefab| {
+                    (if cracked { asteroid_sprite(cracked_asteroid_art, prefab) }
+                        else { None }).or_else(|| asteroid_sprite(asteroid_art, prefab))
+                })
             {
                 if self.draw_sprite(&art.sprite, body.pose.position,
                     body.pose.rotation_degrees.to_radians(),
                     self.camera.pixels_per_unit / art.pixels_per_unit, 1.0) {
                     counts.asteroid_sprite_draws += 1;
+                    if cracked && body.source_asteroid_prefab_number
+                        .is_some_and(|prefab| asteroid_sprite(cracked_asteroid_art, prefab).is_some()) {
+                        counts.cracked_asteroid_sprite_draws += 1;
+                    }
                 } else {
                     counts.asteroid_fallback_hulls += 1;
                     self.shape(body.shape(), body.pose, 0x758496);

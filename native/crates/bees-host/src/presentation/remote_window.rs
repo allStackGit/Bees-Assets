@@ -229,6 +229,7 @@ struct WireCounts {
     attached_bomb_draws: u64,
     tinted_beam_draws: u64,
     asteroid_sprite_draws: u64,
+    cracked_asteroid_sprite_draws: u64,
     asteroid_piece_sprite_draws: u64,
     asteroid_piece_fallback_draws: u64,
     asteroid_pieces_viewport_culled: u64,
@@ -466,9 +467,13 @@ impl RemoteArtwork {
                 }
             } else if let Some(prefab) = obstacle["asteroid_prefab"].as_u64()
                 .and_then(|id| u8::try_from(id).ok()) {
-                if self.raster.draw_asteroid_art(prefab, point, angle, 1.0) {
+                if self.raster.draw_asteroid_art(prefab, point, angle, 1.0,
+                    obstacle["asteroid_cracked"].as_bool() == Some(true)) {
                     self.asteroids.insert(id);
                     stats.asteroid_sprite_draws += 1;
+                    if obstacle["asteroid_cracked"].as_bool() == Some(true) {
+                        stats.cracked_asteroid_sprite_draws += 1;
+                    }
                 }
             }
         }
@@ -6908,6 +6913,7 @@ pub fn connect_remote_with_trust(
         "attached_bomb_draws":peer.metrics.attached_bomb_draws,
         "tinted_beam_draws":peer.metrics.tinted_beam_draws,
         "asteroid_sprite_draws":peer.metrics.asteroid_sprite_draws,
+        "cracked_asteroid_sprite_draws":peer.metrics.cracked_asteroid_sprite_draws,
         "asteroid_piece_sprite_draws":peer.metrics.asteroid_piece_sprite_draws,
         "asteroid_piece_fallback_draws":peer.metrics.asteroid_piece_fallback_draws,
         "asteroid_pieces_viewport_culled":peer.metrics.asteroid_pieces_viewport_culled,

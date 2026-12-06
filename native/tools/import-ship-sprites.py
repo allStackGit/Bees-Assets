@@ -171,6 +171,8 @@ SHIP_REMAINS = (
 # Source CollisionAsteroidCatalog prefab numbers 1..28. Slot zero is
 # unused, so native sprites retain the real authored asteroid identities.
 ASTEROID_IMAGES = (None,) + tuple(f"Asteroid {n}.png" for n in range(1, 29))
+CRACKED_ASTEROID_IMAGES = (None,) + tuple(
+    f"Asteroid {n} Cracked.png" for n in range(1, 29))
 
 # ConfigData.ProjectileTypes. Some explosion/beam visuals require custom
 # source timing or geometry; leave their authoritative collider outlines
@@ -662,6 +664,8 @@ def main():
                         default=ROOT / "native/assets/projectile-impacts.rgba")
     parser.add_argument("--asteroid-output", type=Path,
                         default=ROOT / "native/assets/asteroid-sprites.rgba")
+    parser.add_argument("--cracked-asteroid-output", type=Path,
+                        default=ROOT / "native/assets/asteroid-cracked-sprites.rgba")
     parser.add_argument("--animation-output", type=Path,
                         default=ROOT / "native/assets/ship-animations.rgba")
     parser.add_argument("--remains-output", type=Path,
@@ -706,6 +710,9 @@ def main():
     asteroids, asteroid_count = pack(
         ASTEROID_IMAGES, ROOT / "Sprites/Asteroids", b"BAS1", False,
     )
+    cracked_asteroids, cracked_asteroid_count = pack(
+        CRACKED_ASTEROID_IMAGES, ROOT / "Sprites/Asteroids/Cracked Asteroids", b"BAS1", False,
+    )
     backgrounds_path = write_atomic(args.map_background_output, backgrounds)
     fog_path = write_atomic(args.map_fog_output, fog)
     portrait_path = write_atomic(args.portrait_output, portrait_art)
@@ -714,6 +721,7 @@ def main():
     projectiles_path = write_atomic(args.projectile_output, projectiles)
     write_atomic(args.projectile_impact_output, impacts)
     asteroids_path = write_atomic(args.asteroid_output, asteroids)
+    cracked_asteroids_path = write_atomic(args.cracked_asteroid_output, cracked_asteroids)
     animations_path = write_atomic(args.animation_output, animations)
     remains_path = write_atomic(args.remains_output, remains)
     decks_path = write_atomic(args.deck_output, decks)
@@ -741,6 +749,8 @@ def main():
           f"{len(projectiles)} bytes at {projectiles_path}")
     print(f"Asteroid sprites: {asteroid_count} types, "
           f"{len(asteroids)} bytes at {asteroids_path}")
+    print(f"Cracked asteroid sprites: {cracked_asteroid_count} types, "
+          f"{len(cracked_asteroids)} bytes at {cracked_asteroids_path}")
 
 
 if __name__ == "__main__":
