@@ -510,6 +510,18 @@ class LocalInferenceClient:
         self.reply_ready = self.connection
         self._receiver = None
         if async_receive:
+            # Negotiate one connection-local capability before the receiver
+            # starts. Synchronous clients continue to receive single replies.
+            try:
+                self.connection.send_bytes(pickle.dumps(("reply-batching",),protocol=5))
+                if not self.connection.poll(120):
+                    raise TimeoutError("Local GPU inference reply negotiation stalled.")
+                ok,ready=pickle.loads(self.connection.recv_bytes(wan.MAX_DECOMPRESSED_PAYLOAD_BYTES))
+                if not ok or ready is not True:
+                    raise RuntimeError("Local GPU inference owner lacks batched reply support.")
+            except BaseException:
+                self.connection.close()
+                raise
             from multiprocessing import Pipe
             self.reply_ready, self._reply_signal = Pipe(duplex=False)
             self._reply_lock = threading.Lock()
@@ -578,15 +590,23 @@ class LocalInferenceClient:
             try:
                 if not self.connection.poll(0.1):
                     continue
-                reply = pickle.loads(self.connection.recv_bytes(wan.MAX_DECOMPRESSED_PAYLOAD_BYTES))
+                frame = pickle.loads(self.connection.recv_bytes(wan.MAX_DECOMPRESSED_PAYLOAD_BYTES))
+                if isinstance(frame,tuple) and len(frame)==2 and frame[0]=="reply-batch":
+                    replies=frame[1]
+                    if (not isinstance(replies,tuple) or not 2<=len(replies)<=16
+                            or any(not isinstance(reply,tuple) or len(reply)!=2
+                                   or type(reply[0]) is not bool for reply in replies)):
+                        raise RuntimeError("Invalid local inference reply batch.")
+                else:
+                    replies=(frame,)
                 error = None
             except Exception as exc:
-                reply, error = None, exc
+                replies, error = (None,), exc
             with self._reply_lock:
                 if self._receive_stop.is_set():
                     return
                 was_empty = not self._received
-                self._received.append((reply, error))
+                self._received.extend((reply,error) for reply in replies)
                 if was_empty:
                     # One readiness token per nonempty queue, not one per
                     # message. A busy rollout cannot fill the signal pipe.
@@ -1125,17 +1145,32 @@ def run_local_inference_owner(directory: Path) -> int:
             self.done.put((self.index,*outcome))
 
     class AsyncReply:
-        def __init__(self, replies, wave_id, index):
+        def __init__(self, replies, wave_id, index, batched=False):
             self.replies,self.wave_id,self.index = replies,wave_id,index
+            self.batched = batched
+
+        def frame(self, outcome):
+            return (True,(self.wave_id,self.index,*outcome))
 
         def put(self, outcome):
-            self.replies.put((True,(self.wave_id,self.index,*outcome)))
+            self.replies.put(self.frame(outcome))
+
+    class ReplyQueue:
+        def __init__(self):
+            self.queue=queue.Queue()
+
+        def put(self, frame):
+            self.queue.put((time.perf_counter(),frame))
+
+        def get(self):
+            return self.queue.get()
 
     def serve(connection, owner):
         # The socket reader never waits for a GPU result in asynchronous
         # mode. A single writer serializes all reply frames, so a slow
         # collector cannot stall the execution owner or other collectors.
-        replies = queue.Queue()
+        replies = ReplyQueue()
+        batch_replies = False
         shared_mapping = None
         shared_name = None
 
@@ -1182,9 +1217,11 @@ def run_local_inference_owner(directory: Path) -> int:
         def send_replies():
             try:
                 while True:
-                    reply = replies.get()
+                    queued_at,reply = replies.get()
                     if reply is None:
                         return
+                    logical_count=len(reply[1]) if reply[0]=="reply-batch" else 1
+                    queue_wait=(time.perf_counter()-queued_at)*logical_count
                     start=time.thread_time()
                     payload=pickle.dumps(reply,protocol=5)
                     encode=time.thread_time()-start
@@ -1192,7 +1229,9 @@ def run_local_inference_owner(directory: Path) -> int:
                     connection.send_bytes(payload)
                     add_stage(reply_encode_cpu_seconds=encode,
                               reply_send_wall_seconds=time.perf_counter()-wall,
-                              reply_wire_bytes=len(payload),reply_messages=1)
+                              reply_queue_wait_wall_seconds=queue_wait,
+                              reply_wire_bytes=len(payload),reply_messages=logical_count,
+                              reply_wire_frames=1)
             except (EOFError,OSError):
                 connection.close()
         writer = threading.Thread(target=send_replies,daemon=True,
@@ -1207,6 +1246,10 @@ def run_local_inference_owner(directory: Path) -> int:
                     message = read_shared(message)
                 add_stage(request_decode_cpu_seconds=time.thread_time()-start,
                           request_wire_bytes=len(payload),request_messages=1)
+                if message == ("reply-batching",):
+                    batch_replies = True
+                    replies.put((True,True))
+                    continue
                 if message[0] == "infer-async":
                     _,wave_id,cohorts = message
                     if (type(wave_id) is not int or not isinstance(cohorts,tuple)
@@ -1216,7 +1259,8 @@ def run_local_inference_owner(directory: Path) -> int:
                         replies.put((False,"Invalid asynchronous inference wave."))
                         continue
                     for index,cohort in cohorts:
-                        pending.put((owner,("infer",*cohort),AsyncReply(replies,wave_id,index)))
+                        pending.put((owner,("infer",*cohort),
+                                     AsyncReply(replies,wave_id,index,batch_replies)))
                     continue
                 if message[0] == "infer-stream":
                     cohorts = message[1]
@@ -1349,6 +1393,21 @@ def run_local_inference_owner(directory: Path) -> int:
 
     def respond(result, value=None, error=None):
         result.put((error is None, value if error is None else str(error)[:1000]))
+
+    def respond_completed(replies):
+        # All these cohorts have already finished the same forward pass.
+        # Deliver one bounded frame per client without waiting for future
+        # GPU work. Each logical reply retains its exact wave/cohort index.
+        by_client={}
+        for result,value in replies:
+            if isinstance(result,AsyncReply) and result.batched:
+                by_client.setdefault(result.replies,[]).append(result.frame((True,value)))
+            else:
+                respond(result,value)
+        for destination,frames in by_client.items():
+            for start in range(0,len(frames),16):
+                chunk=tuple(frames[start:start+16])
+                destination.put(chunk[0] if len(chunk)==1 else ("reply-batch",chunk))
 
     def statistics(now):
         gpu_capacity = {}
@@ -1816,8 +1875,7 @@ def run_local_inference_owner(directory: Path) -> int:
                                 replies.append((result,{name:_slice_local_inference(value,offset,end)
                                                         for name,value in output.items()}))
                                 offset = end
-                            for result,reply in replies:
-                                respond(result,reply)
+                            respond_completed(replies)
                             add_stage(reply_split_cpu_seconds=time.thread_time()-stage_cpu)
                         except Exception as exc:
                             failed_launch = True
