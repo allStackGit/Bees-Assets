@@ -4387,6 +4387,31 @@ def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
         return cache, result
 
     if cache_bytes > max(0, int(free_bytes) - int(reserve_bytes)):
+        # A wide compact pool need not force the small action, return and
+        # mask tensors back through PCIe every epoch. Preserve the immutable
+        # CPU observation pool and its group aliases; promote only fixed
+        # fields when the measured workspace leaves room.
+        if isinstance(cache["current_obs"][0], CompactObservationPool):
+            fixed = {key: cache[key] for key in (
+                "continuous_actions", "discrete_actions", "group_continuous",
+                "group_discrete", "action_masks", "loss_masks", "advantages",
+                "old_log_probs", "returns", "old_values", "old_baselines",
+                "movement_activity",
+            )}
+            fixed_bytes = _poca_tensor_cache_nbytes(fixed)
+            if 0 < fixed_bytes <= max(0, int(free_bytes) - int(reserve_bytes)):
+                started = time.perf_counter()
+                try:
+                    resident = _poca_move_cache_tensors(fixed, device)
+                except torch.cuda.OutOfMemoryError:
+                    torch.cuda.empty_cache()
+                else:
+                    cache.update(resident)
+                    cache["storage"] = "cuda"
+                    result.update(storage="cuda", bytes=fixed_bytes,
+                                  copy_seconds=time.perf_counter()-started,
+                                  fixed_cache_reason="fixed-only-headroom",
+                                  group_promotion_reason="physical-vram-headroom")
         return cache, result
 
     started = time.perf_counter()
@@ -5587,10 +5612,14 @@ def _select_poca_update_tensor_cache(
         device=index_device,
     )
 
+    # Mixed CPU/GPU caches need at most one shuffled row-index tensor per
+    # device, not a synchronous index transfer for every action/reward head.
+    device_indices = {index_device: index_tensor}
     def take(tensor):
-        local_index = index_tensor
-        if tensor.device != index_device:
-            local_index = transfer_tensor(index_tensor, tensor.device)
+        local_index = device_indices.get(tensor.device)
+        if local_index is None:
+            local_index = device_indices[tensor.device] = torch.as_tensor(
+                indices, dtype=torch.long, device=tensor.device)
         selected = tensor.index_select(0, local_index)
         if selected.device == device:
             return selected
@@ -8781,12 +8810,16 @@ def _poca_full_cuda_graph_update(
             "cuda_graph_replay_submit",
             time.perf_counter() - replay_started,
         )
-        policy_loss, value_loss, baseline_loss, *entropy_stats = state["outputs"]
+        # All outputs are graph-private scalars overwritten on replay.
+        # One stack snapshots them together instead of launching a separate
+        # clone for every metric on each minibatch.
+        policy_loss, value_loss, baseline_loss, *entropy_stats = torch.stack(
+            [value.detach() for value in state["outputs"]]).unbind()
         return {
-            "Losses/Policy Loss": torch.abs(policy_loss).detach().clone(),
-            "Losses/Value Loss": value_loss.detach().clone(),
-            "Losses/Baseline Loss": baseline_loss.detach().clone(),
-            **_poca_entropy_stat_dict(entropy_stats, clone=True),
+            "Losses/Policy Loss": torch.abs(policy_loss),
+            "Losses/Value Loss": value_loss,
+            "Losses/Baseline Loss": baseline_loss,
+            **_poca_entropy_stat_dict(entropy_stats),
             "Policy/Learning Rate": decay_lr,
             "Policy/Epsilon": decay_eps,
             **_entropy_coefficient_stats(decay_bet),
