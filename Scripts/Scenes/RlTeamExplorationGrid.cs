@@ -14,6 +14,10 @@ internal sealed class RlTeamExplorationGrid
     internal const int CellCount = Size * Size;
 
     private readonly float[] _lastSeenProgress = new float[CellCount];
+    private readonly float[] _policyFreshness = new float[CellCount];
+    private int[] _cachedPolicyIndices;
+    private float _cachedProgress;
+    private bool _cachedFreshnessFinite;
 
     internal RlTeamExplorationGrid()
     {
@@ -22,6 +26,7 @@ internal sealed class RlTeamExplorationGrid
 
     internal void Reset()
     {
+        _cachedPolicyIndices = null;
         for (int i = 0; i < _lastSeenProgress.Length; i++)
         {
             _lastSeenProgress[i] = -1f;
@@ -40,6 +45,7 @@ internal sealed class RlTeamExplorationGrid
         float cellWidth = width / Size;
         float cellHeight = height / Size;
 
+        bool changed = false;
         for (int shipIndex = 0; shipIndex < ships.Count; shipIndex++)
         {
             Ship ship = ships[shipIndex];
@@ -66,16 +72,47 @@ internal sealed class RlTeamExplorationGrid
                 float centerY = level.MinY + (y + 0.5f) * cellHeight;
                 for (int x = minX; x <= maxX; x++)
                 {
+                    int index = y * Size + x;
+                    if (_lastSeenProgress[index] == episodeProgress)
+                    {
+                        continue;
+                    }
                     float centerX = level.MinX + (x + 0.5f) * cellWidth;
                     float dx = centerX - position.x;
                     float dy = centerY - position.y;
                     if (dx * dx + dy * dy <= sightSquared)
                     {
-                        _lastSeenProgress[y * Size + x] = episodeProgress;
+                        _lastSeenProgress[index] = episodeProgress;
+                        changed = true;
                     }
                 }
             }
         }
+        if (changed)
+        {
+            _cachedPolicyIndices = null;
+        }
+    }
+
+    // All agents observing this side at the same progress and coordinate frame
+    // receive the same grid. Keep the existing scalar calculation as the source
+    // of truth and invalidate on every actual change to the underlying cells.
+    internal float[] GetPolicyFreshness(int[] policyToWorld, float episodeProgress, out bool finite)
+    {
+        if (!ReferenceEquals(_cachedPolicyIndices, policyToWorld) || _cachedProgress != episodeProgress)
+        {
+            _cachedFreshnessFinite = true;
+            for (int i = 0; i < CellCount; i++)
+            {
+                float value = GetFreshness(policyToWorld[i], episodeProgress);
+                _policyFreshness[i] = value;
+                _cachedFreshnessFinite &= !float.IsNaN(value) && !float.IsInfinity(value);
+            }
+            _cachedPolicyIndices = policyToWorld;
+            _cachedProgress = episodeProgress;
+        }
+        finite = _cachedFreshnessFinite;
+        return _policyFreshness;
     }
 
     internal float GetFreshness(int worldIndex, float episodeProgress)
