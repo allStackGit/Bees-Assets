@@ -57,6 +57,12 @@ class BufferMessage:
         self.offset += 4
         return value
 
+    def read_string(self):
+        length = self.read_int32()
+        value = self.data[self.offset:self.offset + length].decode('utf-8')
+        self.offset += length
+        return value
+
     def read_bool(self):
         value = struct.unpack_from("<?", self.data, self.offset)[0]
         self.offset += 1
@@ -75,6 +81,9 @@ def encoded_result(*, version=EVALUATION_PROTOCOL_VERSION, winner_team=0, timed_
     payload += struct.pack("<?", timed_out)
     payload += struct.pack("<f", 12.5)
     payload += b"".join(struct.pack("<i", value) for value in ints_after_float)
+    if version == 2:
+        for name, shots, hits in ((b"Wasp", 4, 2), (b"Gunship", 3, 1)):
+            payload += struct.pack("<ii", 1, len(name)) + name + struct.pack("<ii", shots, hits)
     return payload
 
 

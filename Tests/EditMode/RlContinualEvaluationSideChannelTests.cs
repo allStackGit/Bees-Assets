@@ -113,9 +113,15 @@ namespace Bees.Tests.EditMode
                 10f,
                 0.2f,
                 -0.1f,
+                0f,
+                0f,
                 -10f,
                 -0.2f,
                 0f,
+                0f,
+                0f,
+                null,
+                null,
             });
         }
 
