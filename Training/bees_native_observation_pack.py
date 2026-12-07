@@ -109,6 +109,7 @@ def _library():
         native.pack.argtypes=[_PTR,_I64,_I64,_I64,_PTR,_INT,_PTR,_PTR,_PTR,_PTR,
                               _PTR,_INT,_PTR,_I64,_I64,_I64,_PTR,_I64,_PTR]
         native.pack.restype=None
+        print("[Bees native packing] C observation packer enabled.",flush=True)
         return native
     except (OSError,subprocess.SubprocessError) as exc:
         print("[Bees native packing] using NumPy: "+str(exc)[:300],flush=True)
@@ -132,7 +133,8 @@ def pack_parts(parts, *, width, families, ranges, weapon_start, weapon_slots,
     if native is None or not parts:
         return None
     if any(not isinstance(p,np.ndarray) or p.dtype!=np.float32
-           or p.ndim!=2 or p.shape[1]!=width or not p.flags.c_contiguous
+           or p.ndim!=2 or p.shape[1]!=width
+           or not p.flags.c_contiguous or not p.flags.aligned
            for p in parts):
         return None
     n=sum(map(len,parts))
