@@ -1242,7 +1242,7 @@ def run_local_inference_owner(directory: Path) -> int:
     Independent collectors keep CPU Unity IPC and trajectory ownership. The
     service is private to the container and never accepts WAN traffic.
     """
-    from concurrent.futures import ThreadPoolExecutor, wait as wait_futures, FIRST_COMPLETED
+    from concurrent.futures import Future, ThreadPoolExecutor, wait as wait_futures, FIRST_COMPLETED
     from multiprocessing.connection import Listener
     from mlagents.torch_utils import torch, set_torch_config
     from bees_hub_live_metrics import try_overflow_gpu, PrimaryInferenceLease
@@ -1656,10 +1656,16 @@ def run_local_inference_owner(directory: Path) -> int:
         last_memory_signature = signature
         last_metric_at = now
 
-    # One submission owner preserves model/lease lifecycle ordering, but
-    # submits independent cohorts to distinct GPU streams. CPU assembly
-    # and completion proceed independently of the submission owner.
-    max_waves = 2 if overflow else 2*len(graph_cache.streams)
+    # Bound independent cohorts, not waves. A slow preparation or reply
+    # cannot occupy the completion credit of unrelated policies. The GPU
+    # submission owner alone still changes graph/cache/lease state.
+    lanes = len(graph_cache.streams)
+    max_waves = 2 if overflow else 2*lanes
+    from bees_runtime_capacity import cpu_and_memory
+    available_cpus,_ = cpu_and_memory()
+    preparation_lane = ThreadPoolExecutor(
+        max_workers=1 if overflow else min(lanes,max(1,available_cpus//4)),
+        thread_name_prefix="bees-inference-prepare")
     execution_device = torch.cuda.current_device()
     execution_lane = ThreadPoolExecutor(max_workers=1,
         thread_name_prefix="bees-inference-execute")
@@ -1671,6 +1677,55 @@ def run_local_inference_owner(directory: Path) -> int:
     def close_primary_lease():
         with torch.cuda.device(execution_device):
             primary_lease.close()
+
+    def prepare_cohort(key,group):
+        # Policy storage remains immutable until the dispatcher's control
+        # barrier drains every submitted cohort, including preparation.
+        policy = policies[key]
+        stage_cpu=time.thread_time()
+        from bees_mlagents_structured_policy import CompactLocalDecisions, BEES_OBSERVATION_SIZE
+        compact_requests=[steps for steps,_,_ in group if isinstance(steps,CompactLocalDecisions)]
+        if compact_requests:
+            add_stage(compact_requests=len(compact_requests),
+                      compact_agents=sum(len(steps) for steps in compact_requests),
+                      compact_observation_bytes=sum(steps.observations.nbytes for steps in compact_requests),
+                      compact_observation_dense_bytes=sum(len(steps)*BEES_OBSERVATION_SIZE*4 for steps in compact_requests))
+        combined = _merge_local_decisions(group,policy.behavior_spec.action_spec)
+        ids = [agent for _,local_ids,_ in group for agent in local_ids]
+        add_stage(merge_cpu_seconds=time.thread_time()-stage_cpu)
+        stage_cpu=time.thread_time()
+        # All explicit input allocations are CPU pinned; set the device
+        # only for the thread-local pinned allocator, not a global default.
+        with torch.cuda.device(execution_device), torch.inference_mode():
+            host_plan = (None if getattr(policy,"bees_batch_inference_safe",False)
+                         else _prepare_structured_inference(policy,combined,graph_cache))
+        add_stage(host_plan_cpu_seconds=time.thread_time()-stage_cpu)
+        return key,group,combined,ids,host_plan
+
+    def submit_cohort(key,group,assembly_started):
+        # The tracked future covers preparation AND GPU submission. Ready
+        # preparations enter the sole GPU owner in completion order, not
+        # the order of an arbitrary multi-policy gather wave.
+        launch = Future()
+        def prepared_done(future):
+            try:
+                prepared = future.result()
+            except Exception as exc:
+                for _,_,result in group:
+                    respond(result,error=exc)
+                launch.set_result((None,(0,0,0,0,assembly_started,time.perf_counter())))
+                return
+            def launched_done(result):
+                try:
+                    launch.set_result(result.result())
+                except BaseException as exc:
+                    launch.set_exception(exc)
+            try:
+                execution_lane.submit(execute_wave,[prepared],assembly_started).add_done_callback(launched_done)
+            except BaseException as exc:
+                launch.set_exception(exc)
+        wave_futures.append((launch,assembly_started))
+        preparation_lane.submit(prepare_cohort,key,group).add_done_callback(prepared_done)
 
     def execute_wave(prepared, assembly_started):
         # torch.set_default_device owns a DeviceContext on older supported
@@ -2190,42 +2245,14 @@ def run_local_inference_owner(directory: Path) -> int:
             for key,group in grouped.items():
                 execution.setdefault(representatives.get(key,key),[]).extend(group)
 
-            # Issue one independently stored cohort per available GPU lane.
-            # The learner-priority GPU retains its per-cohort admission rule.
-            work = list(execution.items())
-            width = len(graph_cache.streams)
-            for start in range(0,len(work),width):
-                wave = work[start:start+width]
+            # Dispatch each exact-policy cohort immediately to independent
+            # preparation. The first ready plan can launch without waiting
+            # for the last plan in this gathered set. Bound the entire path
+            # through reply completion, including the preparation queue.
+            for key,group in execution.items():
                 while len(wave_futures) >= max_waves:
                     retire_wave(wait=True)
-                prepared = []
-                assembly_started = time.perf_counter()
-                # CPU-only assembly neither owns nor touches the GPU.
-                # Let PPO run while the owner packs the admitted cohorts.
-                for key,group in wave:
-                    try:
-                        policy = policies[key]
-                        stage_cpu=time.thread_time()
-                        from bees_mlagents_structured_policy import CompactLocalDecisions, BEES_OBSERVATION_SIZE
-                        compact_requests=[steps for steps,_,_ in group if isinstance(steps,CompactLocalDecisions)]
-                        if compact_requests:
-                            add_stage(compact_requests=len(compact_requests),
-                                      compact_agents=sum(len(steps) for steps in compact_requests),
-                                      compact_observation_bytes=sum(steps.observations.nbytes for steps in compact_requests),
-                                      compact_observation_dense_bytes=sum(len(steps)*BEES_OBSERVATION_SIZE*4 for steps in compact_requests))
-                        combined = _merge_local_decisions(group,policy.behavior_spec.action_spec)
-                        ids = [agent for _,local_ids,_ in group for agent in local_ids]
-                        add_stage(merge_cpu_seconds=time.thread_time()-stage_cpu)
-                        host_plan = (None if getattr(policy,"bees_batch_inference_safe",False)
-                                     else _prepare_structured_inference(policy,combined,graph_cache))
-                        prepared.append((key,group,combined,ids,host_plan))
-                    except Exception as exc:
-                        for _,_,result in group:
-                            respond(result,error=exc)
-                if not prepared:
-                    continue
-                wave_futures.append((execution_lane.submit(
-                    execute_wave, prepared, assembly_started),assembly_started))
+                submit_cohort(key,group,time.perf_counter())
 
             if grouped_keys:
                 used = {key for mapping in references.values() for key in mapping.values()}
@@ -2255,6 +2282,9 @@ def run_local_inference_owner(directory: Path) -> int:
                 inference_seconds = 0.0
     finally:
         try:
+            # Preparation callbacks can submit GPU work. Stop them before
+            # fencing the device and closing the downstream executors.
+            preparation_lane.shutdown(wait=True)
             execution_lane.submit(close_primary_lease).result()
         finally:
             execution_lane.shutdown(wait=True)
