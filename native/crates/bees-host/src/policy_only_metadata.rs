@@ -523,8 +523,15 @@ pub struct NativePolicySourceLedgerPrepared {
 impl NativePolicyOnlyMetadata {
     pub fn configure_decision_periods_by_model_slot(
         &mut self, periods: BTreeMap<u32, NonZeroU32>,
-    ) {
+    ) -> Result<(), PolicyOnlyMetadataError> {
+        let available = self.agents.values()
+            .map(|agent| agent.route.model_slot)
+            .collect::<BTreeSet<_>>();
+        if periods.keys().any(|slot| !available.contains(slot)) {
+            return Err(PolicyOnlyMetadataError::InvalidSource);
+        }
         self.decision_period_by_model_slot = periods;
+        Ok(())
     }
 
     fn decision_period_for_policy_ship(&self, ship_id: i64) -> Option<NonZeroU32> {

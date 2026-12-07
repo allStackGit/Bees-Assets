@@ -6324,7 +6324,7 @@ impl NativePhysicalScene {
         ).map_err(NativePolicyOnlyLevelError::Metadata)?;
         metadata.configure_decision_periods_by_model_slot(
             setup.decision_period_by_model_slot,
-        );
+        ).map_err(NativePolicyOnlyLevelError::Metadata)?;
         metadata.install_queen_templates(queen_templates)
             .map_err(NativePolicyOnlyLevelError::Metadata)?;
         metadata.set_campaign_codex(setup.campaign_codex);
