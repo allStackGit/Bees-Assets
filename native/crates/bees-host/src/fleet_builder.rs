@@ -3799,14 +3799,14 @@ pub(super) fn archive(
                 "native polygon terrain needs a 512+ arena and at most 16 ships per side",
             ).into());
         }
-        // The original 208-vertex source PolygonCollider2D is already
-        // imported and validated by NativeLevelLayout. Both separated
-        // copies retain exactly its physical outline and navigation
-        // behavior in windowed, headless and PPO battles.
+        // Exercise both shipped concave source families in this terrain:
+        // the standalone 208-vertex obstacle and Forest's 18-vertex block.
+        // Their exact outlines flow through the same windowed, headless,
+        // and PPO world builder.
         cloned.add_static_polygons.extend([
             NativePlacedStaticPolygon {
                 entity_id:20_301, position:[0.0,-100.0],
-                rotation_degrees:0.0,prefab_name:None,local_vertices:None,
+                rotation_degrees:0.0,prefab_name:Some("Block (2)".into()),local_vertices:None,
                 local_scale: None, kills_ships_on_contact: false, authored_health: None,
                 source_terrain_visual: None,
             },
