@@ -1028,6 +1028,7 @@ def _dynamic_trajectories(rollout, horizon, behavior_id, measurements=None):
         # Cache only for this decision tick; older frames are never held
         # as a second cross-episode observation store.
         group_status_cache = {}
+        interval_reward_cache = {}
         next_group_cache = {}
         next_group_observation_cache = {}
         for agent, row in frame.items():
@@ -1072,10 +1073,22 @@ def _dynamic_trajectories(rollout, horizon, behavior_id, measurements=None):
             masks = [np.array([False, not bit]) for bit in row["fire_allowed"]]
             masks.append(row["special_allowed"] == 0)
             reward_ticks, reward_amounts = prefixes[team]
-            reward = float(
-                reward_amounts[bisect_right(reward_ticks, next_tick)] -
-                reward_amounts[bisect_right(reward_ticks, tick)]
-            )
+            reward_key = team, next_tick
+            reward = interval_reward_cache.get(reward_key)
+            if reward is None:
+                reward = float(
+                    reward_amounts[bisect_right(reward_ticks, next_tick)] -
+                    reward_amounts[bisect_right(reward_ticks, tick)]
+                )
+                interval_reward_cache[reward_key] = reward
+                if measurements is not None:
+                    measurements["dynamic_interval_reward_cache_builds"] = (
+                        measurements.get("dynamic_interval_reward_cache_builds", 0) + 1
+                    )
+            elif measurements is not None:
+                measurements["dynamic_interval_reward_cache_hits"] = (
+                    measurements.get("dynamic_interval_reward_cache_hits", 0) + 1
+                )
             steps = experiences[agent]
             steps.append(AgentExperience(
                 [row["observations"]], 0.0, done, actions,
@@ -2097,6 +2110,10 @@ def main():
             capture_stats.get("dynamic_next_group_observation_members_scanned", 0),
         "dynamic_next_group_observation_cache_hits":
             capture_stats.get("dynamic_next_group_observation_cache_hits", 0),
+        "dynamic_interval_reward_cache_builds":
+            capture_stats.get("dynamic_interval_reward_cache_builds", 0),
+        "dynamic_interval_reward_cache_hits":
+            capture_stats.get("dynamic_interval_reward_cache_hits", 0),
         "reward_journal_events": capture_stats.get("reward_journal_events", 0),
         "reward_journal_payload_bytes": capture_stats.get("reward_journal_payload_bytes", 0),
         "training_outcomes": {
