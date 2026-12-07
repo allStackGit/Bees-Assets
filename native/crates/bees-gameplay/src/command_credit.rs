@@ -212,6 +212,50 @@ impl NativeCommandCreditLedger {
         Ok(())
     }
 
+    /// Apply one combat event's credits as a single transaction. A hit can
+    /// affect two different commands, or both sides can belong to the same
+    /// command. Validate every resulting total before changing either entry
+    /// so an overflow cannot leave a half-applied damage event in a checkpoint.
+    fn credit_hit(
+        &mut self, attacker: Option<i64>, defender: Option<i64>,
+        attacker_delta: i64, defender_delta: i64,
+    ) -> Result<(), CommandCreditError> {
+        let mut updates = [(0_i64, 0_i64, 0_i64); 2];
+        let mut update_count = 0;
+        for (id, command_delta, shooting_delta) in [
+            (attacker, attacker_delta, attacker_delta),
+            (defender, defender_delta, defender_delta),
+        ] {
+            let Some(id) = id else { continue };
+            if self.closed { return Err(CommandCreditError::AlreadyClosed); }
+            if id <= 0 { return Err(CommandCreditError::InvalidOutcomeId(id)); }
+            let (command_tsv, shooting_tsv) = updates[..update_count].iter()
+                .find(|(updated_id, _, _)| *updated_id == id)
+                .map(|(_, command_tsv, shooting_tsv)| (*command_tsv, *shooting_tsv))
+                .unwrap_or_else(|| self.commands.get(&id)
+                    .map_or((0, 0), |entry| (entry.command_tsv, entry.shooting_tsv)));
+            let command_tsv = command_tsv.checked_add(command_delta)
+                .ok_or(CommandCreditError::ArithmeticOverflow(id))?;
+            let shooting_tsv = shooting_tsv.checked_add(shooting_delta)
+                .ok_or(CommandCreditError::ArithmeticOverflow(id))?;
+            if let Some((_, saved_command, saved_shooting)) = updates[..update_count].iter_mut()
+                .find(|(updated_id, _, _)| *updated_id == id)
+            {
+                *saved_command = command_tsv;
+                *saved_shooting = shooting_tsv;
+            } else {
+                updates[update_count] = (id, command_tsv, shooting_tsv);
+                update_count += 1;
+            }
+        }
+        for &(id, command_tsv, shooting_tsv) in &updates[..update_count] {
+            let entry = self.commands.entry(id).or_default();
+            entry.command_tsv = command_tsv;
+            entry.shooting_tsv = shooting_tsv;
+        }
+        Ok(())
+    }
+
     /// Source Ship.LogHitStats: shots add signed TSV to their original
     /// command and shooting strategy. A target with an active command loses
     /// TSV in BOTH categories. Friendly fire can penalize both owners.
@@ -222,8 +266,10 @@ impl NativeCommandCreditLedger {
         let attacker_tsv_delta = i64::from(attacker_tsv_delta);
         let damage = i64::from(tsv_loss);
         // If attacker and defender share one command, both deltas apply.
-        self.credit(attacker_command, attacker_tsv_delta, attacker_tsv_delta)?;
-        self.credit(defender_command, -damage, -damage)
+        self.credit_hit(
+            attacker_command, defender_command,
+            attacker_tsv_delta, -damage,
+        )
     }
 
     /// Source Ship.LogDamage: an unattributed collision reduces the victim
@@ -255,14 +301,13 @@ impl NativeCommandCreditLedger {
             return Ok(()); // Local gameplay has no server reservation.
         };
         if id <= 0 { return Err(CommandCreditError::InvalidOutcomeId(id)); }
-        let entry = self.commands.entry(id).or_default();
-        if entry.finished.is_some() {
+        if self.commands.get(&id).is_some_and(|entry| entry.finished.is_some()) {
             return Err(CommandCreditError::DuplicateFinished(id));
         }
         if command.targeting.is_some_and(|selection| !self.targeting.contains(&selection.outcome_id)) {
             return Err(CommandCreditError::InvalidOutcomeId(command.targeting.unwrap().outcome_id));
         }
-        entry.finished = Some(command.clone());
+        self.commands.entry(id).or_default().finished = Some(command.clone());
         Ok(())
     }
 
