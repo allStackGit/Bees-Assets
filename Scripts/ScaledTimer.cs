@@ -75,14 +75,16 @@ namespace Assets.Scripts
         /// Checks how much time has passed and calls the action if necessary. Must be called from outside of the method since it's not directly tied to Update()
         /// Returns true when the action has completed. Runs in scaled time.
         /// </summary>
-        public bool Update()
+        public bool Update() => Update(Time.deltaTime);
+
+        internal bool Update(float deltaTime)
         {
             if (IsCanceled)
             {
                 return false;
             }
 
-            Elapsed += Time.deltaTime;
+            Elapsed += deltaTime;
 
             if (StartImmediate)
             {
