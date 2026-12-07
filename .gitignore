@@ -25,3 +25,6 @@ __pycache__.meta
 # Generated Windows coordinator/agent service build output.
 /Training/experiment_hub_windows_service/bin/
 /Training/experiment_hub_windows_service/obj/
+
+# JetBrains IDE workspace metadata is machine-local.
+**/.idea/
