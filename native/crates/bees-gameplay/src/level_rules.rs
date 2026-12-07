@@ -1037,12 +1037,19 @@ impl NativeDecisionCadence {
                 *period, next_tick % u64::from(period.get()),
             )).into_iter().flat_map(|members| members.iter()))
             .filter_map(move |&(id, bound_at)| {
-                ((fully_bound || self.due_from_binding(bound_at, next_tick)) &&
-                    self.is_due(id, next_tick)).then_some(id)
+                (fully_bound || self.due_from_binding(bound_at, next_tick))
+                    .then_some(id)
             })
     }
 
     pub fn due_count(&self, next_tick: u64) -> usize {
+        if next_tick > self.latest_binding_tick {
+            return self.active_periods.iter().map(|period|
+                self.due_by_phase.get(&(
+                    *period, next_tick % u64::from(period.get()),
+                )).map_or(0, Vec::len)
+            ).sum();
+        }
         self.due_agent_ids(next_tick).count()
     }
 
