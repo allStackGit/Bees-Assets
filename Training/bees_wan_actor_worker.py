@@ -1090,21 +1090,38 @@ def _structured_graph_eligible(policy):
             and actor.action_model._bees)
 
 
+class _CompactInferenceCohort:
+    """Original compact requests; merge only if the native graph path fails."""
+    def __init__(self,group,action_spec,scratch):
+        self.group=group
+        self.action_spec=action_spec
+        self.scratch=scratch
+        self.parts=tuple(steps for steps,_,_ in group)
+        self.count=sum(map(len,self.parts))
+
+    def __len__(self):
+        return self.count
+
+    def materialize(self):
+        return _merge_local_decisions(self.group,self.action_spec,scratch=self.scratch)
+
+
 def _prepare_structured_inference(policy, decisions, graph_cache=None, *, allow_cpu=False,
                                   host_buffers=None):
     """Build the immutable host inputs before the inference-priority lock."""
     from bees_mlagents_structured_policy import prepare_packed_inference, CompactLocalDecisions
     if not _structured_graph_eligible(policy):
         return None
+    cohort=isinstance(decisions,_CompactInferenceCohort)
     compact_rows = isinstance(decisions,CompactLocalDecisions)
     # A bounded power-of-two batch dimension improves graph reuse across
     # fluctuating readiness. Padding adds independent, discarded rows only.
     count = len(decisions)
     width = sum(policy.behavior_spec.action_spec.discrete_branches)
     use_graph = graph_cache is not None and graph_cache.enabled
-    observations = None if compact_rows else decisions.obs
+    observations = None if compact_rows or cohort else decisions.obs
     bucket=count
-    if use_graph and (compact_rows or len(observations)==1) and count<=512:
+    if use_graph and (compact_rows or cohort or len(observations)==1) and count<=512:
         bucket = 1 << (count-1).bit_length()
     # Write branch masks into the final float32 matrix without an
     # intermediate concatenation, integer conversion, or np.pad.
@@ -1116,23 +1133,26 @@ def _prepare_structured_inference(policy, decisions, graph_cache=None, *, allow_
             storage=np.empty((bucket,width),dtype=np.float32)
             host_buffers["allowed"]=storage
         allowed=storage[:bucket]
-    if decisions.action_mask is None:
-        allowed.fill(1)
-    else:
-        offset=0
-        for mask in decisions.action_mask:
-            end=offset+mask.shape[1]
-            np.subtract(1,mask,out=allowed[:count,offset:end],casting="unsafe")
-            offset=end
-        if offset!=width:
-            raise ValueError("Invalid inference action mask width.")
-        allowed[count:].fill(1)
+    allowed.fill(1)
+    row=0
+    for part in decisions.parts if cohort else (decisions,):
+        stop=row+len(part)
+        if part.action_mask is not None:
+            offset=0
+            for mask in part.action_mask:
+                end=offset+mask.shape[1]
+                np.subtract(1,mask,out=allowed[row:stop,offset:end],casting="unsafe")
+                offset=end
+            if offset!=width:
+                raise ValueError("Invalid inference action mask width.")
+        row=stop
     prepared = prepare_packed_inference(
         policy, observations, compact=True, graph_buckets=use_graph,
         action_mask=allowed if use_graph else None,
         compact_observations=decisions.observations if compact_rows else None,
         padded_batch_size=bucket,
-        allow_cpu=allow_cpu,host_buffers=host_buffers)
+        allow_cpu=allow_cpu,host_buffers=host_buffers,
+        compact_parts=tuple(part.observations for part in decisions.parts) if cohort else None)
     return (use_graph, allowed, prepared)
 
 
@@ -1148,6 +1168,10 @@ def _evaluate_structured_inference(policy, decisions, ids, graph_cache=None, *, 
     from bees_mlagents_structured_policy import packed_gpu_inference, CompactLocalDecisions
 
     actor = getattr(policy,"actor",None)
+    if isinstance(decisions,_CompactInferenceCohort) and (
+            prepared is None or prepared[2] is None or graph_cache is None or not graph_cache.enabled):
+        decisions=decisions.materialize()
+        prepared=None
     compact_rows=isinstance(decisions,CompactLocalDecisions)
     if not _structured_graph_eligible(policy):
         if compact_rows:
@@ -1175,6 +1199,9 @@ def _evaluate_structured_inference(policy, decisions, ids, graph_cache=None, *, 
                               graph_staging=graph_cache.stage if use_graph else None,
                               prepared=host_plan) as packed:
         if packed is None:
+            if isinstance(decisions,_CompactInferenceCohort):
+                decisions=decisions.materialize()
+                compact_rows=isinstance(decisions,CompactLocalDecisions)
             return policy.evaluate(decisions.dense() if compact_rows else decisions,ids)
         if use_graph:
             from bees_mlagents_structured_policy import _training_packed_entity_plan
@@ -2272,14 +2299,27 @@ def run_local_inference_owner(directory: Path) -> int:
                     used_slots={item[6] for item in active.values()}
                     input_slot=next(i for i in range(len(input_slots)) if i not in used_slots)
                     scratch=input_slots[input_slot].setdefault("merge",{})
-                    combined=_merge_local_decisions(group,policy.behavior_spec.action_spec,
-                                                    scratch=scratch)
+                    direct=(graph_cache.enabled and len(compact_requests)==len(group)
+                            and _structured_graph_eligible(policy))
+                    if direct:
+                        combined=_CompactInferenceCohort(group,policy.behavior_spec.action_spec,scratch)
+                    else:
+                        combined=_merge_local_decisions(group,policy.behavior_spec.action_spec,
+                                                        scratch=scratch)
                     ids=[agent for _,local_ids,_ in group for agent in local_ids]
                     add_stage(merge_cpu_seconds=time.thread_time()-stage_cpu)
                     plan_cpu=time.thread_time()
                     host_plan=(None if getattr(policy,"bees_batch_inference_safe",False)
                                else _prepare_structured_inference(policy,combined,graph_cache,
                                      host_buffers=input_slots[input_slot]))
+                    if direct:
+                        if host_plan is not None and host_plan[2] is not None:
+                            add_stage(native_plan_batches=1,native_plan_agents=len(combined))
+                        else:
+                            combined=combined.materialize()
+                            host_plan=_prepare_structured_inference(policy,combined,graph_cache,
+                                         host_buffers=input_slots[input_slot])
+                            add_stage(native_plan_fallback_batches=1)
                     add_stage(host_plan_cpu_seconds=time.thread_time()-plan_cpu)
                     add_stage(batch_assembly_wall_seconds=time.perf_counter()-assembly_started,
                               batch_assembly_count=1)
