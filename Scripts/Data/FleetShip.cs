@@ -46,7 +46,7 @@ namespace Assets.Scripts.Data
             BattlesFought = battlesFought;
             BattlesWon = battlesWon;
             MineralsMined = mineralsMined;
-            Side = Utilities.ConvertShipTypeToSide.GetValueOrDefault(Type);
+            Side = Utilities.ConvertShipTypeToSide.TryGetValue(Type, out int side) ? side : 0;
             GetStats();
         }
         public string GenerateShipName()

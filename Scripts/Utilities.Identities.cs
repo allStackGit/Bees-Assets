@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Collections.ObjectModel;
 
 namespace Assets.Scripts
 {
@@ -10,7 +11,7 @@ namespace Assets.Scripts
     /// </summary>
     public static partial class Utilities
     {
-        public static readonly Dictionary<ConfigData.ShipTypeLetters, ConfigData.ShipTypes> ConvertShipTypeLetterToShipType = new Dictionary<ConfigData.ShipTypeLetters, ConfigData.ShipTypes>()
+        public static readonly IReadOnlyDictionary<ConfigData.ShipTypeLetters, ConfigData.ShipTypes> ConvertShipTypeLetterToShipType = new ReadOnlyDictionary<ConfigData.ShipTypeLetters, ConfigData.ShipTypes>(new Dictionary<ConfigData.ShipTypeLetters, ConfigData.ShipTypes>
         {
             {ConfigData.ShipTypeLetters.A, ConfigData.ShipTypes.Queen },
             {ConfigData.ShipTypeLetters.B, ConfigData.ShipTypes.Hornet },
@@ -36,8 +37,8 @@ namespace Assets.Scripts
             {ConfigData.ShipTypeLetters.V, ConfigData.ShipTypes.WarpGate },
             {ConfigData.ShipTypeLetters.W, ConfigData.ShipTypes.Beacon },
             {ConfigData.ShipTypeLetters.X, ConfigData.ShipTypes.HumanTarget },
-        };
-        public static readonly Dictionary<ConfigData.ShipTypeLetters, char> ConvertShipTypeLetterToCharacter = new Dictionary<ConfigData.ShipTypeLetters, char>()
+        });
+        public static readonly IReadOnlyDictionary<ConfigData.ShipTypeLetters, char> ConvertShipTypeLetterToCharacter = new ReadOnlyDictionary<ConfigData.ShipTypeLetters, char>(new Dictionary<ConfigData.ShipTypeLetters, char>
         {
             {ConfigData.ShipTypeLetters.A, 'A' },
             {ConfigData.ShipTypeLetters.B, 'B' },
@@ -63,8 +64,8 @@ namespace Assets.Scripts
             {ConfigData.ShipTypeLetters.V, 'V' },
             {ConfigData.ShipTypeLetters.W, 'W' },
             {ConfigData.ShipTypeLetters.X, 'X' },
-        };
-        public static readonly Dictionary<ConfigData.ShipTypes, char> ConvertShipTypeToCharacter = new Dictionary<ConfigData.ShipTypes, char>()
+        });
+        public static readonly IReadOnlyDictionary<ConfigData.ShipTypes, char> ConvertShipTypeToCharacter = new ReadOnlyDictionary<ConfigData.ShipTypes, char>(new Dictionary<ConfigData.ShipTypes, char>
         {
             {ConfigData.ShipTypes.Queen, 'A' },
             {ConfigData.ShipTypes.Hornet, 'B' },
@@ -90,8 +91,8 @@ namespace Assets.Scripts
             {ConfigData.ShipTypes.WarpGate, 'V' },
             {ConfigData.ShipTypes.Beacon, 'W' },
             {ConfigData.ShipTypes.HumanTarget, 'X' },
-        };
-        public static readonly Dictionary<ConfigData.ShipTypes, ConfigData.ShipTypeLetters> ConvertShipTypeToShipTypeLetter = new Dictionary<ConfigData.ShipTypes, ConfigData.ShipTypeLetters>()
+        });
+        public static readonly IReadOnlyDictionary<ConfigData.ShipTypes, ConfigData.ShipTypeLetters> ConvertShipTypeToShipTypeLetter = new ReadOnlyDictionary<ConfigData.ShipTypes, ConfigData.ShipTypeLetters>(new Dictionary<ConfigData.ShipTypes, ConfigData.ShipTypeLetters>
         {
             {ConfigData.ShipTypes.Queen, ConfigData.ShipTypeLetters.A },
             {ConfigData.ShipTypes.Hornet, ConfigData.ShipTypeLetters.B },
@@ -117,9 +118,9 @@ namespace Assets.Scripts
             {ConfigData.ShipTypes.WarpGate, ConfigData.ShipTypeLetters.V },
             {ConfigData.ShipTypes.Beacon, ConfigData.ShipTypeLetters.W },
             {ConfigData.ShipTypes.HumanTarget, ConfigData.ShipTypeLetters.X },
-        };
+        });
 
-        public static readonly Dictionary<ConfigData.ShipTypes, int> ConvertShipTypeToSide = new Dictionary<ConfigData.ShipTypes, int>()
+        public static readonly IReadOnlyDictionary<ConfigData.ShipTypes, int> ConvertShipTypeToSide = new ReadOnlyDictionary<ConfigData.ShipTypes, int>(new Dictionary<ConfigData.ShipTypes, int>
         {
             {ConfigData.ShipTypes.Queen, 1 },
             {ConfigData.ShipTypes.Hornet, 1 },
@@ -145,9 +146,9 @@ namespace Assets.Scripts
             {ConfigData.ShipTypes.WarpGate, 2 },
             {ConfigData.ShipTypes.Beacon, 2 },
             {ConfigData.ShipTypes.HumanTarget, 2 }
-        };
+        });
 
-        public static readonly Dictionary<ConfigData.ProjectileTypes, int> ConvertProjectileTypeToSide = new Dictionary<ConfigData.ProjectileTypes, int>()
+        public static readonly IReadOnlyDictionary<ConfigData.ProjectileTypes, int> ConvertProjectileTypeToSide = new ReadOnlyDictionary<ConfigData.ProjectileTypes, int>(new Dictionary<ConfigData.ProjectileTypes, int>
         {
             {ConfigData.ProjectileTypes.BeeSmall, 1 },
             {ConfigData.ProjectileTypes.BeeMedium, 1 },
@@ -164,8 +165,8 @@ namespace Assets.Scripts
             {ConfigData.ProjectileTypes.RocketExplosion, 2 },
             {ConfigData.ProjectileTypes.FireBargeExplosion, 2 },
             {ConfigData.ProjectileTypes.FireTankExplosion, 2 },
-        };
-        public static Dictionary<ConfigData.ShipTypes, string> ConvertShipTypeToName = new Dictionary<ConfigData.ShipTypes, string>
+        });
+        public static readonly IReadOnlyDictionary<ConfigData.ShipTypes, string> ConvertShipTypeToName = new ReadOnlyDictionary<ConfigData.ShipTypes, string>(new Dictionary<ConfigData.ShipTypes, string>
         {
             {ConfigData.ShipTypes.Barge, "Barge"},
             {ConfigData.ShipTypes.Beacon, "Beacon"},
@@ -191,9 +192,9 @@ namespace Assets.Scripts
             {ConfigData.ShipTypes.Wasp, "Wasp"},
             {ConfigData.ShipTypes.YellowJacket, "Yellow Jacket"},
             {ConfigData.ShipTypes.HumanTarget, "Human Target"},
-        };
+        });
 
-        public static Dictionary<string, ConfigData.ShipTypes> ConvertShipNameToShipType = new Dictionary<string, ConfigData.ShipTypes>
+        public static readonly IReadOnlyDictionary<string, ConfigData.ShipTypes> ConvertShipNameToShipType = new ReadOnlyDictionary<string, ConfigData.ShipTypes>(new Dictionary<string, ConfigData.ShipTypes>
         {
             {"Barge", ConfigData.ShipTypes.Barge},
             {"Beacon", ConfigData.ShipTypes.Beacon},
@@ -219,9 +220,9 @@ namespace Assets.Scripts
             {"Wasp", ConfigData.ShipTypes.Wasp},
             {"Yellow Jacket", ConfigData.ShipTypes.YellowJacket},
             {"Human Target", ConfigData.ShipTypes.HumanTarget},
-        };
+        });
 
-        public static Dictionary<string, ConfigData.ShipTypes> ConvertPluralNameToShipType = new Dictionary<string, ConfigData.ShipTypes>
+        public static readonly IReadOnlyDictionary<string, ConfigData.ShipTypes> ConvertPluralNameToShipType = new ReadOnlyDictionary<string, ConfigData.ShipTypes>(new Dictionary<string, ConfigData.ShipTypes>
         {
             {"Barges", ConfigData.ShipTypes.Barge},
             {"Beacons", ConfigData.ShipTypes.Beacon},
@@ -247,9 +248,9 @@ namespace Assets.Scripts
             {"Wasps", ConfigData.ShipTypes.Wasp},
             {"Yellow Jackets", ConfigData.ShipTypes.YellowJacket},
             {"Human Targets", ConfigData.ShipTypes.HumanTarget},
-        };
+        });
 
-        public static Dictionary<ConfigData.ShipTypes, string> ConvertShipTypeToPluralName = new Dictionary<ConfigData.ShipTypes, string>
+        public static readonly IReadOnlyDictionary<ConfigData.ShipTypes, string> ConvertShipTypeToPluralName = new ReadOnlyDictionary<ConfigData.ShipTypes, string>(new Dictionary<ConfigData.ShipTypes, string>
         {
             {ConfigData.ShipTypes.Barge, "Barges"},
             {ConfigData.ShipTypes.Beacon, "Beacons"},
@@ -275,9 +276,9 @@ namespace Assets.Scripts
             {ConfigData.ShipTypes.Wasp, "Wasps"},
             {ConfigData.ShipTypes.YellowJacket, "Yellow Jackets"},
             {ConfigData.ShipTypes.HumanTarget, "Human Targets"},
-        };
+        });
 
-        public static Dictionary<string, ConfigData.CommandTypes> ConvertCommandNameToType = new Dictionary<string, ConfigData.CommandTypes>
+        public static readonly IReadOnlyDictionary<string, ConfigData.CommandTypes> ConvertCommandNameToType = new ReadOnlyDictionary<string, ConfigData.CommandTypes>(new Dictionary<string, ConfigData.CommandTypes>
         {
             {"Aggressive", ConfigData.CommandTypes.Aggressive },
             {"Bombing Run", ConfigData.CommandTypes.BombingRun },
@@ -297,9 +298,9 @@ namespace Assets.Scripts
             {"Hold", ConfigData.CommandTypes.Hold },
             {"Heal", ConfigData.CommandTypes.Heal },
             {"Move To Point", ConfigData.CommandTypes.MoveToPoint },
-        };
+        });
 
-        public static Dictionary<ConfigData.CommandTypes, string> ConvertCommandTypeToName = new Dictionary<ConfigData.CommandTypes, string>
+        public static readonly IReadOnlyDictionary<ConfigData.CommandTypes, string> ConvertCommandTypeToName = new ReadOnlyDictionary<ConfigData.CommandTypes, string>(new Dictionary<ConfigData.CommandTypes, string>
         {
             {ConfigData.CommandTypes.Aggressive, "Aggressive" },
             {ConfigData.CommandTypes.BombingRun, "Bombing Run" },
@@ -319,8 +320,8 @@ namespace Assets.Scripts
             {ConfigData.CommandTypes.Hold, "Hold" },
             {ConfigData.CommandTypes.Heal, "Heal" },
             {ConfigData.CommandTypes.MoveToPoint, "Move To Point" },
-        };
-        public static Dictionary<ConfigData.MatchupStrategyTypes, ConfigData.ShipTypes> ConvertMatchupStrategyToShipType = new Dictionary<ConfigData.MatchupStrategyTypes, ConfigData.ShipTypes>
+        });
+        public static readonly IReadOnlyDictionary<ConfigData.MatchupStrategyTypes, ConfigData.ShipTypes> ConvertMatchupStrategyToShipType = new ReadOnlyDictionary<ConfigData.MatchupStrategyTypes, ConfigData.ShipTypes>(new Dictionary<ConfigData.MatchupStrategyTypes, ConfigData.ShipTypes>
         {
             { ConfigData.MatchupStrategyTypes.TypeA, ConfigData.ShipTypes.Queen },
             { ConfigData.MatchupStrategyTypes.TypeB, ConfigData.ShipTypes.Hornet },
@@ -347,9 +348,9 @@ namespace Assets.Scripts
             { ConfigData.MatchupStrategyTypes.TypeW, ConfigData.ShipTypes.Beacon },
             { ConfigData.MatchupStrategyTypes.TypeX, ConfigData.ShipTypes.HumanTarget },
 
-        };
+        });
 
-        public static Dictionary<string, ConfigData.MatchupStrategyTypes> ConvertMatchupStrategyNameToType = new Dictionary<string, ConfigData.MatchupStrategyTypes>
+        public static readonly IReadOnlyDictionary<string, ConfigData.MatchupStrategyTypes> ConvertMatchupStrategyNameToType = new ReadOnlyDictionary<string, ConfigData.MatchupStrategyTypes>(new Dictionary<string, ConfigData.MatchupStrategyTypes>
         {
             { "Random", ConfigData.MatchupStrategyTypes.Random },
             { "Revenge", ConfigData.MatchupStrategyTypes.Revenge },
@@ -394,9 +395,9 @@ namespace Assets.Scripts
             { "Type X", ConfigData.MatchupStrategyTypes.TypeX },
 
 
-        };
+        });
 
-        public static Dictionary<ConfigData.ShootingStrategyTypes, ConfigData.ShipTypes> ConvertShootingStrategyToShipType = new Dictionary<ConfigData.ShootingStrategyTypes, ConfigData.ShipTypes>
+        public static readonly IReadOnlyDictionary<ConfigData.ShootingStrategyTypes, ConfigData.ShipTypes> ConvertShootingStrategyToShipType = new ReadOnlyDictionary<ConfigData.ShootingStrategyTypes, ConfigData.ShipTypes>(new Dictionary<ConfigData.ShootingStrategyTypes, ConfigData.ShipTypes>
         {
             { ConfigData.ShootingStrategyTypes.TypeA, ConfigData.ShipTypes.Queen },
             { ConfigData.ShootingStrategyTypes.TypeB, ConfigData.ShipTypes.Hornet },
@@ -423,9 +424,9 @@ namespace Assets.Scripts
             { ConfigData.ShootingStrategyTypes.TypeW, ConfigData.ShipTypes.Beacon },
             { ConfigData.ShootingStrategyTypes.TypeX, ConfigData.ShipTypes.HumanTarget },
 
-        };
+        });
 
-        public static Dictionary<string, ConfigData.ShootingStrategyTypes> ConvertShootingStrategyNameToType = new Dictionary<string, ConfigData.ShootingStrategyTypes>
+        public static readonly IReadOnlyDictionary<string, ConfigData.ShootingStrategyTypes> ConvertShootingStrategyNameToType = new ReadOnlyDictionary<string, ConfigData.ShootingStrategyTypes>(new Dictionary<string, ConfigData.ShootingStrategyTypes>
         {
             { "First Seen", ConfigData.ShootingStrategyTypes.FirstSeen},
             { "Random", ConfigData.ShootingStrategyTypes.Random},
@@ -467,9 +468,9 @@ namespace Assets.Scripts
             { "Type V", ConfigData.ShootingStrategyTypes.TypeV},
             { "Type W", ConfigData.ShootingStrategyTypes.TypeW},
             { "Type X", ConfigData.ShootingStrategyTypes.TypeX},
-        };
+        });
 
-        public static Dictionary<ConfigData.ShootingStrategyTypes, string> ConvertShootingStrategyTypeToName = new Dictionary<ConfigData.ShootingStrategyTypes, string>
+        public static readonly IReadOnlyDictionary<ConfigData.ShootingStrategyTypes, string> ConvertShootingStrategyTypeToName = new ReadOnlyDictionary<ConfigData.ShootingStrategyTypes, string>(new Dictionary<ConfigData.ShootingStrategyTypes, string>
         {
             { ConfigData.ShootingStrategyTypes.FirstSeen, "First Seen" },
             { ConfigData.ShootingStrategyTypes.Random, "Random" },
@@ -511,9 +512,9 @@ namespace Assets.Scripts
             { ConfigData.ShootingStrategyTypes.TypeV, "Type V" },
             { ConfigData.ShootingStrategyTypes.TypeW, "Type W" },
             { ConfigData.ShootingStrategyTypes.TypeX, "Type X" },
-        };
+        });
 
-        public static Dictionary<string, ConfigData.SquadActions> ConvertSquadActionNameToType = new Dictionary<string, ConfigData.SquadActions>
+        public static readonly IReadOnlyDictionary<string, ConfigData.SquadActions> ConvertSquadActionNameToType = new ReadOnlyDictionary<string, ConfigData.SquadActions>(new Dictionary<string, ConfigData.SquadActions>
         {
             { "IsMatchingSpeed", ConfigData.SquadActions.IsMatchingSpeed },
             { "CeaseFire", ConfigData.SquadActions.CeaseFire },
@@ -522,9 +523,9 @@ namespace Assets.Scripts
             { "Guard", ConfigData.SquadActions.Guard },
             { "Chase", ConfigData.SquadActions.Chase },
             { "Hold", ConfigData.SquadActions.Hold },
-        };
+        });
 
-        public static Dictionary<string, ConfigData.WeaponTypes> ConvertWeaponNameToType = new Dictionary<string, ConfigData.WeaponTypes>
+        public static readonly IReadOnlyDictionary<string, ConfigData.WeaponTypes> ConvertWeaponNameToType = new ReadOnlyDictionary<string, ConfigData.WeaponTypes>(new Dictionary<string, ConfigData.WeaponTypes>
         {
             { "Bomb", ConfigData.WeaponTypes.Bomb },
             { "Beam Cannon", ConfigData.WeaponTypes.BeamCannon },
@@ -536,9 +537,9 @@ namespace Assets.Scripts
             { "Eye", ConfigData.WeaponTypes.Eye },
             { "Queen Eye", ConfigData.WeaponTypes.QueenEye },
             { "Split Shot", ConfigData.WeaponTypes.SplitShot },
-        };
+        });
 
-        public static Dictionary<string, ConfigData.WeaponSoundTypes> ConvertWeaponSoundNameToType = new Dictionary<string, ConfigData.WeaponSoundTypes>
+        public static readonly IReadOnlyDictionary<string, ConfigData.WeaponSoundTypes> ConvertWeaponSoundNameToType = new ReadOnlyDictionary<string, ConfigData.WeaponSoundTypes>(new Dictionary<string, ConfigData.WeaponSoundTypes>
         {
             { "None", ConfigData.WeaponSoundTypes.None },
             { "Small Laser", ConfigData.WeaponSoundTypes.SmallLaser },
@@ -552,9 +553,9 @@ namespace Assets.Scripts
             { "Rocket Launch", ConfigData.WeaponSoundTypes.RocketLaunch },
             { "Bomb", ConfigData.WeaponSoundTypes.Bomb },
             { "Fire Barge Bomb", ConfigData.WeaponSoundTypes.FireBargeBomb },
-        };
+        });
 
-        public static Dictionary<string, ConfigData.ProjectileTypes> ConvertProjectileNameToType = new Dictionary<string, ConfigData.ProjectileTypes>
+        public static readonly IReadOnlyDictionary<string, ConfigData.ProjectileTypes> ConvertProjectileNameToType = new ReadOnlyDictionary<string, ConfigData.ProjectileTypes>(new Dictionary<string, ConfigData.ProjectileTypes>
         {
             { "None", ConfigData.ProjectileTypes.None },
             { "Bee Small", ConfigData.ProjectileTypes.BeeSmall },
@@ -572,9 +573,9 @@ namespace Assets.Scripts
             { "Rocket Explosion", ConfigData.ProjectileTypes.RocketExplosion },
             { "Fire Barge Explosion", ConfigData.ProjectileTypes.FireBargeExplosion },
             { "Fire Tank Explosion", ConfigData.ProjectileTypes.FireTankExplosion },
-        };
+        });
 
-        public static Dictionary<string, ConfigData.RequestTypes> ConvertNameToRequestType = new Dictionary<string, ConfigData.RequestTypes>
+        public static readonly IReadOnlyDictionary<string, ConfigData.RequestTypes> ConvertNameToRequestType = new ReadOnlyDictionary<string, ConfigData.RequestTypes>(new Dictionary<string, ConfigData.RequestTypes>
         {
             {"get-matchup-strategy", ConfigData.RequestTypes.GetMatchupStrategy },
             {"get-strategy", ConfigData.RequestTypes.GetStrategy },
@@ -585,9 +586,9 @@ namespace Assets.Scripts
             {"get-user-data", ConfigData.RequestTypes.GetUserData },
             {"store-user-data", ConfigData.RequestTypes.StoreUserData },
             {"get-settings", ConfigData.RequestTypes.GetSettings }
-        };
+        });
 
-        public static Dictionary<ConfigData.RequestTypes, string> ConvertRequestTypeToName = new Dictionary<ConfigData.RequestTypes, string>
+        public static readonly IReadOnlyDictionary<ConfigData.RequestTypes, string> ConvertRequestTypeToName = new ReadOnlyDictionary<ConfigData.RequestTypes, string>(new Dictionary<ConfigData.RequestTypes, string>
         {
             { ConfigData.RequestTypes.GetMatchupStrategy, "get-matchup-strategy" },
             { ConfigData.RequestTypes.GetStrategy, "get-strategy" },
@@ -598,6 +599,6 @@ namespace Assets.Scripts
             { ConfigData.RequestTypes.GetUserData, "get-user-data" },
             { ConfigData.RequestTypes.StoreUserData, "store-user-data" },
             { ConfigData.RequestTypes.GetSettings, "get-settings" }
-        };
+        });
     }
 }
