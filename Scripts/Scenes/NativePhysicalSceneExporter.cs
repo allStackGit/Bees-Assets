@@ -1113,6 +1113,16 @@ internal static class NativePhysicalSceneExporter
                 turrets = ExportTurrets(ship)
             });
         }
+        var capturedShipsById = new Dictionary<long, SourceShip>(snapshot.ships.Count);
+        foreach (SourceShip capturedShip in snapshot.ships)
+        {
+            if (capturedShip.entity_id <= 0 ||
+                capturedShipsById.ContainsKey(capturedShip.entity_id))
+                throw new InvalidOperationException(
+                    "Cannot index duplicate or invalid captured ship identity: " +
+                    capturedShip.entity_id);
+            capturedShipsById.Add(capturedShip.entity_id, capturedShip);
+        }
         if (snapshot.has_policy_episode)
         {
             if (!RlOneVsOneEpisodeCoordinator.TryReadNativeEpisodeNumber(
@@ -1137,8 +1147,7 @@ internal static class NativePhysicalSceneExporter
                 }
                 if (member.BoundShipId != 0)
                 {
-                    SourceShip bound = snapshot.ships.Find(ship =>
-                        ship.entity_id == member.BoundShipId);
+                    capturedShipsById.TryGetValue(member.BoundShipId, out SourceShip bound);
                     if (bound == null || !bound.has_bound_policy ||
                         bound.side != member.Side ||
                         bound.policy_team_id != member.TeamId ||
@@ -1536,17 +1545,6 @@ internal static class NativePhysicalSceneExporter
                 throw new InvalidOperationException(
                     "MapObject belongs to a different Level: " + obj.name);
             AddMapObject(level, snapshot, obj, exportedIds);
-        }
-
-        var capturedShipsById = new Dictionary<long, SourceShip>(snapshot.ships.Count);
-        foreach (SourceShip capturedShip in snapshot.ships)
-        {
-            if (capturedShip.entity_id <= 0 ||
-                capturedShipsById.ContainsKey(capturedShip.entity_id))
-                throw new InvalidOperationException(
-                    "Cannot index duplicate or invalid captured ship identity: " +
-                    capturedShip.entity_id);
-            capturedShipsById.Add(capturedShip.entity_id, capturedShip);
         }
 
         foreach (Projectile projectile in level.State.Projectiles)
