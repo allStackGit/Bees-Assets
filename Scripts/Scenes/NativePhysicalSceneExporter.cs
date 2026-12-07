@@ -269,6 +269,7 @@ internal static class NativePhysicalSceneExporter
         public int initial_charge_phase;
         public float initial_charge_elapsed_seconds;
         public List<long> initial_charge_hit_ship_ids = new List<long>();
+        public bool initial_charge_queued;
         public long carrier_id;
         public Vector2 last_carrier_position;
         public Vector2 offset_from_center;
@@ -618,7 +619,7 @@ internal static class NativePhysicalSceneExporter
     [Serializable]
     private sealed class PhysicalScene
     {
-        public int schema_version = 50;
+        public int schema_version = 51;
         public SourceTargetingContext targeting_context;
         public int source_frame_count = Time.frameCount;
         // Stage.Pool.ItemCount is the source's shared next-identity
@@ -999,7 +1000,7 @@ internal static class NativePhysicalSceneExporter
                 !ship.IsRlPolicyControlled && !ship.Squad.HasCommand &&
                 !ship.Squad.HasCommandQueue && ship.Squad.CommandQueue.Count == 0 &&
                 ship.Squad.CommandQueueEmptyAction == null &&
-                barge.TryCopyNativeManualChargeState(out int chargePhase, out _) &&
+                barge.TryCopyNativeManualChargeState(out int chargePhase, out _, out _) &&
                 chargePhase == 2 && barge.IsCharging && barge.HasStartedCharging;
             if ((!ship.IsRlPolicyControlled || ship.IsUserControlled) &&
                 ship.IsMoving && !ship.HasTargetCoordinates &&
@@ -2617,7 +2618,8 @@ internal static class NativePhysicalSceneExporter
         }
         else if (ship is Barge barge)
         {
-            if (!barge.TryCopyNativeManualChargeState(out int chargePhase, out float chargeElapsed) ||
+            if (!barge.TryCopyNativeManualChargeState(
+                    out int chargePhase, out float chargeElapsed, out bool queuedCharge) ||
                 (chargePhase == 0 && (barge.IsCharging || barge.HasStartedCharging)) ||
                 (chargePhase == 1 && (barge.IsCharging || barge.HasStartedCharging)) ||
                 (chargePhase == 2 && (!barge.IsCharging || !barge.HasStartedCharging)) ||
@@ -2631,6 +2633,7 @@ internal static class NativePhysicalSceneExporter
             result.can_override_bounds = barge.CanOverrideBounds;
             result.initial_charge_phase = chargePhase;
             result.initial_charge_elapsed_seconds = chargeElapsed;
+            result.initial_charge_queued = queuedCharge;
             if (chargePhase == 2 &&
                 !barge.TryCopyNativeChargeHitShipIds(result.initial_charge_hit_ship_ids))
                 throw new InvalidOperationException("Cannot export Barge charge contact history: " + ship.Id);

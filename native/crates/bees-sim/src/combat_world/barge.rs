@@ -60,6 +60,8 @@ pub struct GameBargeChargeInitialState {
     pub phase: u8,
     pub elapsed_seconds: f32,
     #[serde(default)]
+    pub queued_charge: bool,
+    #[serde(default)]
     pub hit_ship_ids: Vec<i64>,
 }
 
@@ -147,6 +149,7 @@ impl CombatWorld {
     ) -> Result<(), CombatWorldError> {
         if !(1..=3).contains(&initial.phase) ||
             !initial.elapsed_seconds.is_finite() || initial.elapsed_seconds < 0.0 ||
+            (initial.phase == 0 && initial.queued_charge) ||
             (initial.phase != 2 && !initial.hit_ship_ids.is_empty()) {
             return Err(CombatWorldError::InvalidPolicyBarge);
         }
@@ -184,7 +187,7 @@ impl CombatWorld {
             can_override_bounds,
             power,
             command_outcome_id: None,
-            waiting_for_new_charge: false,
+            waiting_for_new_charge: initial.queued_charge,
             pending_rendered_transitions: 0,
         });
         self.barge_charge_hits.extend(

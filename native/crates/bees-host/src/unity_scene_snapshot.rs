@@ -78,7 +78,7 @@ mod saved_squad_formation;
 mod native_squad_merge;
 pub use saved_squad_formation::{NativeSavedSquadFormation, NativeSquadFormationKind};
 
-const SNAPSHOT_VERSION: u32 = 50;
+const SNAPSHOT_VERSION: u32 = 51;
 
 /// Uranus II scripts six physical MiningAsteroids and then moves each
 /// source-owned collider to a particular location before play. Use the
@@ -861,6 +861,7 @@ struct UnityShipSpecial {
     initial_charge_elapsed_seconds: Option<f32>,
     #[serde(default)]
     initial_charge_hit_ship_ids: Vec<i64>,
+    initial_charge_queued: Option<bool>,
     carrier_id: i64,
     #[serde(default)]
     last_carrier_position: Option<UnityVec2>,
@@ -914,13 +915,17 @@ impl UnityShipSpecial {
             let hit_ship_ids = if schema >= 50 {
                 self.initial_charge_hit_ship_ids.clone()
             } else { Vec::new() };
+            let queued_charge = if schema >= 51 {
+                self.initial_charge_queued.ok_or_else(invalid)?
+            } else { false };
             if (phase != 2 && !hit_ship_ids.is_empty()) ||
+                (phase == 0 && queued_charge) ||
                 hit_ship_ids.iter().any(|&id| id <= 0) ||
                 hit_ship_ids.windows(2).any(|pair| pair[0] >= pair[1]) {
                 return Err(invalid());
             }
             (phase != 0).then_some(bees_sim::combat_world::GameBargeChargeInitialState {
-                phase, elapsed_seconds, hit_ship_ids,
+                phase, elapsed_seconds, queued_charge, hit_ship_ids,
             })
         } else { None };
         let special = match (self.kind.as_str(), ship_type) {
