@@ -448,14 +448,16 @@ class CompactObservationPool:
         result = type(self)(self.width, self.offsets, self.positions, transfer_tensor(self.values, device))
         result.weapon_index = self.weapon_index
         result.feature_counts = self.feature_counts
-        if result.device.type == "cuda" and result._device_index_eligible():
-            # The immutable row index is small relative to the packed
-            # values. Upload it once instead of reconstructing and pinning
-            # a dense block map for every shuffled minibatch and epoch.
-            result._device_offsets = transfer_tensor(torch.from_numpy(self.offsets), result.device)
-            result._device_positions = transfer_tensor(
-                torch.from_numpy(self.positions.view(np.int16)), result.device)
+        result._prepare_resident_index()
         return result
+
+    def _prepare_resident_index(self):
+        if self.device.type == "cuda" and self._device_index_eligible():
+            # Upload immutable indices once for both contiguous and
+            # segmented-derived resident pools.
+            self._device_offsets = transfer_tensor(torch.from_numpy(self.offsets),self.device)
+            self._device_positions = transfer_tensor(
+                torch.from_numpy(self.positions.view(np.int16)),self.device)
 
     def _selection(self, ids):
         ids = np.asarray(ids, dtype=np.int64)
@@ -804,32 +806,72 @@ class SegmentedCompactObservationPool(CompactObservationPool):
         values = torch.empty((len(positions)+1,BLOCK),dtype=torch.float32,
                              device=target,pin_memory=pin and target.type=="cpu")
         values[-1].zero_()
-        owners = self.source[ids]
-        order = np.argsort(owners,kind="stable")
-        boundaries = np.flatnonzero(np.diff(owners[order]))+1
-        for group in np.split(order,boundaries):
-            if not len(group):
-                continue
-            pool = self.pools[int(owners[group[0]])]
-            for start in range(0,len(group),CHUNK_ROWS):
-                selected = group[start:start+CHUNK_ROWS]
-                local = self.rows[ids[selected]]
-                sizes,local_offsets,packed = pool._selection(local)
-                destination = np.repeat(offsets[selected]-local_offsets[:-1],sizes)
-                destination += np.arange(len(packed),dtype=np.int64)
-                positions[destination] = pool.positions[packed]
-                if target.type=="cpu":
-                    values.numpy()[destination] = pool.values.detach().numpy()[packed]
-                else:
-                    source = pool.values.index_select(0,torch.from_numpy(packed))
-                    values.index_copy_(0,torch.from_numpy(destination).to(target),
-                                       transfer_tensor(source,target))
+
+        def gather(first,last,destination_values):
+            # All destinations are relative to one contiguous output slab.
+            # Group only this slab's rows by source, not the entire update.
+            base = int(offsets[first])
+            selected_ids = ids[first:last]
+            owners = self.source[selected_ids]
+            local_rows = self.rows[selected_ids]
+            order = np.argsort(owners,kind="stable")
+            boundaries = np.flatnonzero(np.diff(owners[order]))+1
+            for group in np.split(order,boundaries):
+                if not len(group):
+                    continue
+                pool = self.pools[int(owners[group[0]])]
+                source_values = pool.values.detach().numpy()
+                for start in range(0,len(group),CHUNK_ROWS):
+                    selected = group[start:start+CHUNK_ROWS]
+                    local = local_rows[selected]
+                    # The common residency case retains consecutive rows
+                    # from each trajectory. Copy its block range directly.
+                    if (int(selected[-1])-int(selected[0])+1==len(selected)
+                            and int(local[-1])-int(local[0])+1==len(local)
+                            and np.all(np.diff(local)==1)):
+                        lo,hi = int(pool.offsets[local[0]]),int(pool.offsets[local[-1]+1])
+                        out = int(offsets[first+selected[0]])-base
+                        positions[base+out:base+out+hi-lo] = pool.positions[lo:hi]
+                        destination_values[out:out+hi-lo] = source_values[lo:hi]
+                    else:
+                        sizes,local_offsets,packed = pool._selection(local)
+                        destination = np.repeat(offsets[first+selected]-base-local_offsets[:-1],sizes)
+                        destination += np.arange(len(packed),dtype=np.int64)
+                        positions[base+destination] = pool.positions[packed]
+                        destination_values[destination] = source_values[packed]
+
+        if target.type=="cpu":
+            gather(0,len(ids),values.numpy())
+        else:
+            # Assemble bounded contiguous slabs and transfer each once.
+            # Avoid one GPU allocation, index transfer, scatter and
+            # synchronization per trajectory. Never allocate another
+            # full-size host pool merely to establish GPU residency.
+            slab_blocks = max(1,(32*1024**2)//(BLOCK*4))
+            first = 0
+            while first<len(ids):
+                lo = int(offsets[first])
+                last = max(first+1,min(len(ids),int(np.searchsorted(
+                    offsets,lo+slab_blocks,side="right"))-1))
+                hi = int(offsets[last])
+                if hi>lo:
+                    try:
+                        slab = torch.empty((hi-lo,BLOCK),dtype=torch.float32,
+                                           device="cpu",pin_memory=True)
+                    except RuntimeError:
+                        slab = torch.empty((hi-lo,BLOCK),dtype=torch.float32,device="cpu")
+                    gather(first,last,slab.numpy())
+                    # Blocking copy bounds the pinned allocation lifetime;
+                    # no stream can still use a slab after it is released.
+                    values[lo:hi].copy_(slab)
+                first = last
         result = CompactObservationPool(self.width,offsets,positions,values)
         if keep_metadata:
             if self.weapon_index is not None:
                 result.weapon_index = self.weapon_index.subset(ids)
             if self.feature_counts is not None:
                 result.feature_counts = self.feature_counts[ids]
+            result._prepare_resident_index()
         return result
 
     def to(self, device):
