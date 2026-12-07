@@ -895,17 +895,21 @@ class _InferenceGraphCache:
                     del mapping[key]
                     self.last_used.pop(key,None)
 
-    def select_stream(self, policy, prepared):
+    def select_stream(self, policy, prepared, available=None):
         if len(self.streams) == 1:
             return self.stream
         host_plan = None if prepared is None else prepared[2]
         if host_plan is None:
-            self.lane = 0
-            self.stream = self.streams[0]
+            self.lane = 0 if available is None else min(available)
+            self.stream = self.streams[self.lane]
             return self.stream
         layout = host_plan[-1]
         order = [(self.next_lane+i)%len(self.streams) for i in range(len(self.streams))]
-        idle = [i for i in order if self.streams[i].query()]
+        if available is not None:
+            order = [i for i in order if i in available]
+            if not order:
+                raise RuntimeError("Inference launch without an available execution slot.")
+        idle = order if available is not None else [i for i in order if self.streams[i].query()]
         # Reuse a ready captured layout first. If busy, use another
         # lane rather than serializing unrelated or same-shaped cohorts.
         cached = [i for i in order if (id(policy),layout,i) in self.entries]
@@ -1244,6 +1248,7 @@ def _finish_structured_inference(policy, count, output, host, *, defer, independ
                 array = array[:count].copy()
             return decode(array)
         if defer:
+            complete.ready = event.query
             return complete
         return complete()
     return decode(output.detach().cpu().numpy())
@@ -1255,7 +1260,6 @@ def run_local_inference_owner(directory: Path) -> int:
     Independent collectors keep CPU Unity IPC and trajectory ownership. The
     service is private to the container and never accepts WAN traffic.
     """
-    from concurrent.futures import ThreadPoolExecutor, wait as wait_futures, FIRST_COMPLETED
     from multiprocessing.connection import Listener
     from mlagents.torch_utils import torch, set_torch_config
     from bees_hub_live_metrics import try_overflow_gpu, PrimaryInferenceLease
@@ -1686,165 +1690,20 @@ def run_local_inference_owner(directory: Path) -> int:
         last_memory_signature = signature
         last_metric_at = now
 
-    # One submission owner preserves model/lease lifecycle ordering, but
-    # submits independent cohorts to distinct GPU streams. CPU assembly
-    # and completion proceed independently of the submission owner.
-    max_waves = 2 if overflow else 2*len(graph_cache.streams)
-    execution_device = torch.cuda.current_device()
-    execution_lane = ThreadPoolExecutor(max_workers=1,
-        thread_name_prefix="bees-inference-execute")
-    completion_lane = ThreadPoolExecutor(max_workers=2*len(graph_cache.streams),
-        thread_name_prefix="bees-inference-complete")
-    wave_futures = collections.deque()
+    # The dispatcher itself owns GPU submission and completion. There is
+    # no executor queue of prepared work and no thread per pending event.
+    # Each stream has at most one outstanding cohort. Its storage remains
+    # owned until the D2H completion event has been observed and decoded.
+    active = {}
     primary_lease = PrimaryInferenceLease()
 
     def close_primary_lease():
-        with torch.cuda.device(execution_device):
-            primary_lease.close()
+        primary_lease.close()
 
-    def execute_wave(prepared, assembly_started, queued_for_device):
-        add_stage(device_submission_queue_wall_seconds=time.perf_counter()-queued_for_device,
-                  device_submission_queue_count=1)
-        # torch.set_default_device owns a DeviceContext on older supported
-        # PyTorch builds. Enter a local context instead of replacing the
-        # dispatcher thread's default-device mode from this worker.
-        with torch.cuda.device(execution_device), torch.device("cuda", execution_device):
-            return launch_wave(prepared, assembly_started)
-
-    def launch_wave(prepared, assembly_started):
-        refusals = 0
-        lease_started=time.perf_counter()
-        with primary_lease.slot() as admitted:
-            lease_entered=time.perf_counter()
-            add_stage(device_lease_wait_wall_seconds=lease_entered-lease_started,
-                      device_lease_wait_count=1)
-            if not admitted:
-                for _,group,_,_,_ in prepared:
-                    refusals += len(group)
-                    for _,_,result in group:
-                        respond(result,None)
-                return None, (0, 0, 0, refusals, 0.0, 0.0)
-            completions = []
-            failed_launch = False
-            for key,group,combined,ids,host_plan in prepared:
-                try:
-                    policy = policies[key]
-                    stage_cpu=time.thread_time()
-                    with torch.inference_mode():
-                        if getattr(policy,"bees_batch_inference_safe",False):
-                            info = policy.get_action(combined.dense() if isinstance(combined,CompactLocalDecisions) else combined,0)
-                            output = {**info.outputs,"action":info.action,"env_action":info.env_action}
-                        elif graph_cache is not None:
-                            stream = graph_cache.select_stream(policy,host_plan)
-                            stream.wait_stream(torch.cuda.current_stream())
-                            with torch.cuda.stream(stream):
-                                output = _evaluate_structured_inference(
-                                    policy,combined,ids,graph_cache,defer=True,
-                                    prepared=host_plan, independent_output=True)
-                        else:
-                            output = _evaluate_structured_inference(
-                                policy,combined,ids,prepared=host_plan)
-                    add_stage(prepare_forward_cpu_seconds=time.thread_time()-stage_cpu)
-                    # D2H is already ordered on this cohort's stream.
-                    # Register its completion immediately: another role's
-                    # graph capture, launch, or GPU lease handoff must not
-                    # hold an action that is already available.
-                    completions.append(completion_lane.submit(
-                        complete_wave,[(group,len(combined),output)],0,
-                        assembly_started,time.perf_counter()))
-                except torch.cuda.OutOfMemoryError as exc:
-                    failed_launch = True
-                    if overflow:
-                        refusals += len(group)
-                        torch.cuda.empty_cache()
-                    for _,_,result in group:
-                        respond(result,None,error=None if overflow else exc)
-                except Exception as exc:
-                    failed_launch = True
-                    for _,_,result in group:
-                        respond(result,error=exc)
-            if graph_cache is not None and failed_launch:
-                # Drain partial work before releasing a lease on error.
-                graph_cache.synchronize()
-            if shared_primary or overflow:
-                publish_statistics(time.monotonic(),memory_changed=True)
-            release_started=time.perf_counter()
-            add_stage(device_launch_wall_seconds=release_started-lease_entered,
-                      device_launch_count=1)
-        add_stage(device_lease_release_wall_seconds=time.perf_counter()-release_started,
-                  device_lease_release_count=1)
-        # A retained lease permits overlapping graph replays on all lanes.
-        # Actual GPU ownership handoffs still fence every stream.
-        graph_cache.finish_timings()
-        return tuple(completions),(0,0,0,refusals,assembly_started,time.perf_counter())
-
-    def complete_wave(pending_outputs, refusals, assembly_started, completion_enqueued):
-        add_stage(completion_queue_wait_wall_seconds=time.perf_counter()-completion_enqueued,
-                  completion_queue_wait_count=1)
-        completed_batches = request_count = agent_count = 0
-        for group,count,output in pending_outputs:
-            try:
-                if callable(output):
-                    stage_wall,stage_cpu=time.perf_counter(),time.thread_time()
-                    output = output()
-                    add_stage(output_wait_wall_seconds=time.perf_counter()-stage_wall,
-                              output_wait_cpu_seconds=time.thread_time()-stage_cpu)
-                completed_batches += 1
-                request_count += len(group)
-                agent_count += count
-                stage_cpu=time.thread_time()
-                offset = 0
-                replies = []
-                for steps,_,result in group:
-                    end = offset+len(steps)
-                    replies.append((result,{name:_slice_local_inference(value,offset,end)
-                                            for name,value in output.items()}))
-                    offset = end
-                respond_completed(replies)
-                add_stage(reply_split_cpu_seconds=time.thread_time()-stage_cpu)
-            except Exception as exc:
-                for _,_,result in group:
-                    respond(result,error=exc)
-        return (completed_batches, request_count, agent_count, refusals,
-                assembly_started, time.perf_counter())
-
-    def retire_wave(*, wait=False):
+    def account(completed,count,rows,refused,started,finished):
         nonlocal batches, requests, agents, inference_seconds
         nonlocal total_batches, total_requests, total_agents, total_refusals
         nonlocal total_inference_seconds, recent_forward_seconds
-        if not wave_futures:
-            return False
-        # A slow cohort must not occupy the dispatcher capacity of every
-        # subsequent completed wave. Wait for any outstanding launch or
-        # completion, not the FIFO head. Exact reply IDs are independent.
-        while True:
-            waiters = []
-            ready = None
-            for launch,started_at in wave_futures:
-                if not launch.done():
-                    waiters.append(launch)
-                    continue
-                completions,immediate = launch.result()
-                outstanding = [future for future in (completions or ()) if not future.done()]
-                if outstanding:
-                    waiters.extend(outstanding)
-                    continue
-                ready = (launch,started_at)
-                completed,count,rows,refused,started,finished = immediate
-                for future in completions or ():
-                    cb,cr,ca,cf,cs,ce = future.result()
-                    completed += cb
-                    count += cr
-                    rows += ca
-                    refused += cf
-                    started,finished = min(started,cs),max(finished,ce)
-                break
-            if ready is not None:
-                wave_futures.remove(ready)
-                break
-            if not wait:
-                return False
-            wait_futures(waiters,return_when=FIRST_COMPLETED)
         batches += completed
         requests += count
         agents += rows
@@ -1853,14 +1712,6 @@ def run_local_inference_owner(directory: Path) -> int:
         total_agents += rows
         total_refusals += refused
         if completed:
-            # Measure through completed D2H and reply preparation. The
-            # execution lane can return before the GPU finishes; counting
-            # only submissions would overstate owner throughput. Successive
-            # waves overlap, so accumulate the union of their service
-            # intervals rather than double-counting concurrent work.
-            # Retirement can be out of order. Add only the previously
-            # uncovered portion of this interval, keeping a bounded union
-            # until all earlier submitted waves have retired.
             elapsed = max(0.,finished-started)
             merged = []
             left,right = started,finished
@@ -1874,11 +1725,100 @@ def run_local_inference_owner(directory: Path) -> int:
             service_intervals[:] = sorted(merged)
             inference_seconds += max(0.,elapsed)
             total_inference_seconds += max(0.,elapsed)
-            recent_forward_seconds = (0.9*recent_forward_seconds
-                +0.1*max(0.,finished-started)/completed)
-        oldest = min((start for _,start in wave_futures),default=time.perf_counter())
+            recent_forward_seconds = 0.9*recent_forward_seconds+0.1*max(0.,finished-started)
+        oldest = min((item[3] for item in active.values()),default=time.perf_counter())
         service_intervals[:] = [(max(a,oldest),b) for a,b in service_intervals if b>oldest]
-        return True
+
+    def deliver(group,count,output,started,submitted):
+        try:
+            if callable(output):
+                stage_wall,stage_cpu=time.perf_counter(),time.thread_time()
+                output=output()
+                add_stage(output_wait_wall_seconds=time.perf_counter()-stage_wall,
+                          output_wait_cpu_seconds=time.thread_time()-stage_cpu)
+            stage_cpu=time.thread_time()
+            offset=0
+            replies=[]
+            for steps,_,result in group:
+                end=offset+len(steps)
+                replies.append((result,{name:_slice_local_inference(value,offset,end)
+                                        for name,value in output.items()}))
+                offset=end
+            respond_completed(replies)
+            add_stage(reply_split_cpu_seconds=time.thread_time()-stage_cpu)
+            account(1,len(group),count,0,started,time.perf_counter())
+        except Exception as exc:
+            for _,_,result in group:
+                respond(result,error=exc)
+
+    def retire_wave(*, wait=False):
+        # Check each outstanding stream once; an unrelated slow stream
+        # cannot prevent the release of a completed execution slot.
+        while active:
+            for lane,(group,count,output,started,submitted,retained) in tuple(active.items()):
+                if not output.ready():
+                    continue
+                del active[lane]
+                deliver(group,count,output,started,submitted)
+                return True
+            if not wait:
+                break
+            time.sleep(0.00005)
+        return False
+
+    def launch_cohort(key,group,combined,ids,host_plan,assembly_started):
+        lease_started=time.perf_counter()
+        try:
+            with primary_lease.slot() as admitted:
+                lease_entered=time.perf_counter()
+                add_stage(device_lease_wait_wall_seconds=lease_entered-lease_started,
+                          device_lease_wait_count=1,
+                          device_submission_queue_wall_seconds=0.0,
+                          device_submission_queue_count=1)
+                if not admitted:
+                    for _,_,result in group:
+                        respond(result,None)
+                    account(0,0,0,len(group),assembly_started,time.perf_counter())
+                    return
+                policy=policies[key]
+                stage_cpu=time.thread_time()
+                with torch.inference_mode():
+                    if getattr(policy,"bees_batch_inference_safe",False):
+                        info=policy.get_action(combined.dense() if isinstance(combined,CompactLocalDecisions) else combined,0)
+                        output={**info.outputs,"action":info.action,"env_action":info.env_action}
+                    else:
+                        available=set(range(len(graph_cache.streams)))-active.keys()
+                        stream=graph_cache.select_stream(policy,host_plan,available)
+                        stream.wait_stream(torch.cuda.current_stream())
+                        with torch.cuda.stream(stream):
+                            output=_evaluate_structured_inference(
+                                policy,combined,ids,graph_cache,defer=True,
+                                prepared=host_plan,independent_output=True)
+                add_stage(prepare_forward_cpu_seconds=time.thread_time()-stage_cpu)
+                submitted=time.perf_counter()
+                add_stage(device_launch_wall_seconds=submitted-lease_entered,
+                          device_launch_count=1)
+                if callable(output) and hasattr(output,"ready"):
+                    active[graph_cache.lane]=(group,len(combined),output,
+                                              assembly_started,submitted,host_plan)
+                else:
+                    deliver(group,len(combined),output,assembly_started,submitted)
+                release_started=time.perf_counter()
+            add_stage(device_lease_release_wall_seconds=time.perf_counter()-release_started,
+                      device_lease_release_count=1)
+        except Exception as exc:
+            # Do not release an input/output address while a partial GPU
+            # operation may still be using it.
+            graph_cache.synchronize()
+            if isinstance(exc,torch.cuda.OutOfMemoryError) and overflow:
+                torch.cuda.empty_cache()
+                account(0,0,0,len(group),assembly_started,time.perf_counter())
+                for _,_,result in group:
+                    respond(result,None)
+            else:
+                for _,_,result in group:
+                    respond(result,error=exc)
+        graph_cache.finish_timings()
 
     for index in range(2):
         threading.Thread(target=fetch_snapshots, daemon=True,
@@ -1920,19 +1860,16 @@ def run_local_inference_owner(directory: Path) -> int:
                 pass
             try:
                 if carried_item is None:
-                    first = take_pending(timeout=0.002 if primary_lease.guard is not None
-                                         else 0.01 if wave_futures else 5)
+                    first = take_pending(timeout=0.0001 if active else
+                                         0.002 if primary_lease.guard is not None else 5)
                 else:
                     first,carried_item = carried_item,None
             except queue.Empty:
                 while retire_wave():
                     pass
-                # No additional launch is queued. Release on the owning
-                # thread, even if the completion lane is still decoding.
-                if (primary_lease.guard is not None
-                        and all(future.done() for future,_ in wave_futures)):
-                    execution_lane.submit(close_primary_lease).result()
-                if not wave_futures:
+                if not active and primary_lease.guard is not None:
+                    close_primary_lease()
+                if not active:
                     graph_cache.finish_timings()
                     publish_statistics(time.monotonic())
                 continue
@@ -1941,7 +1878,7 @@ def run_local_inference_owner(directory: Path) -> int:
             if first[1][0] != "infer":
                 while retire_wave(wait=True):
                     pass
-                execution_lane.submit(close_primary_lease).result()
+                close_primary_lease()
                 graph_cache.finish_timings()
                 identities_dirty = True
             elif identities_dirty:
@@ -1951,9 +1888,9 @@ def run_local_inference_owner(directory: Path) -> int:
             # Requests arriving while all credits are occupied then join
             # the next batch, instead of waiting behind a fragmented wave.
             # Retain the first message and the existing control FIFO order.
-            if first[1][0]=="infer" and len(wave_futures)>=max_waves:
+            if first[1][0]=="infer" and len(active)>=len(graph_cache.streams):
                 capacity_started=time.perf_counter()
-                while len(wave_futures)>=max_waves:
+                while len(active)>=len(graph_cache.streams):
                     retire_wave(wait=True)
                 add_stage(dispatch_capacity_wait_wall_seconds=time.perf_counter()-capacity_started,
                           dispatch_capacity_wait_count=1)
@@ -1976,7 +1913,7 @@ def run_local_inference_owner(directory: Path) -> int:
             # short batch arriving at an idle owner still launches promptly.
             # A full compatible cohort needs no additional gather delay.
             gather = (min(0.001,recent_forward_seconds*0.5)
-                      if wave_futures and not overflow and wave_agents<target_agents
+                      if active and not overflow and wave_agents<target_agents
                       else 0.0)
             deadline = time.monotonic()+gather
             while (first_key is not None and len(items)<64
@@ -2249,45 +2186,39 @@ def run_local_inference_owner(directory: Path) -> int:
             for key,group in grouped.items():
                 execution.setdefault(representatives.get(key,key),[]).extend(group)
 
-            # Issue one independently stored cohort per available GPU lane.
-            # The learner-priority GPU retains its per-cohort admission rule.
-            work = list(execution.items())
-            width = len(graph_cache.streams)
-            for start in range(0,len(work),width):
-                wave = work[start:start+width]
-                while len(wave_futures) >= max_waves:
-                    retire_wave(wait=True)
-                prepared = []
-                assembly_started = time.perf_counter()
-                # CPU-only assembly neither owns nor touches the GPU.
-                # Let PPO run while the owner packs the admitted cohorts.
-                for key,group in wave:
-                    try:
-                        policy = policies[key]
-                        stage_cpu=time.thread_time()
-                        from bees_mlagents_structured_policy import CompactLocalDecisions, BEES_OBSERVATION_SIZE
-                        compact_requests=[steps for steps,_,_ in group if isinstance(steps,CompactLocalDecisions)]
-                        if compact_requests:
-                            add_stage(compact_requests=len(compact_requests),
-                                      compact_agents=sum(len(steps) for steps in compact_requests),
-                                      compact_observation_bytes=sum(steps.observations.nbytes for steps in compact_requests),
-                                      compact_observation_dense_bytes=sum(len(steps)*BEES_OBSERVATION_SIZE*4 for steps in compact_requests))
-                        combined = _merge_local_decisions(group,policy.behavior_spec.action_spec)
-                        ids = [agent for _,local_ids,_ in group for agent in local_ids]
-                        add_stage(merge_cpu_seconds=time.thread_time()-stage_cpu)
-                        host_plan = (None if getattr(policy,"bees_batch_inference_safe",False)
-                                     else _prepare_structured_inference(policy,combined,graph_cache))
-                        prepared.append((key,group,combined,ids,host_plan))
-                    except Exception as exc:
-                        for _,_,result in group:
-                            respond(result,error=exc)
-                if not prepared:
-                    continue
-                queued_for_device=time.perf_counter()
-                add_stage(batch_assembly_wall_seconds=queued_for_device-assembly_started,
-                          batch_assembly_count=1)
-                wave_futures.append((execution_lane.submit(
-                    execute_wave, prepared, assembly_started,queued_for_device),assembly_started))
+            # Prepare only when there is a free execution slot. Submit
+            # directly, then return to gathering or retiring completed work.
+            for key,group in execution.items():
+                while retire_wave():
+                    pass
+                if len(active)>=len(graph_cache.streams):
+                    capacity_started=time.perf_counter()
+                    while len(active)>=len(graph_cache.streams):
+                        retire_wave(wait=True)
+                    add_stage(dispatch_capacity_wait_wall_seconds=time.perf_counter()-capacity_started,
+                              dispatch_capacity_wait_count=1)
+                assembly_started=time.perf_counter()
+                try:
+                    policy=policies[key]
+                    stage_cpu=time.thread_time()
+                    from bees_mlagents_structured_policy import CompactLocalDecisions, BEES_OBSERVATION_SIZE
+                    compact_requests=[steps for steps,_,_ in group if isinstance(steps,CompactLocalDecisions)]
+                    if compact_requests:
+                        add_stage(compact_requests=len(compact_requests),
+                                  compact_agents=sum(len(steps) for steps in compact_requests),
+                                  compact_observation_bytes=sum(steps.observations.nbytes for steps in compact_requests),
+                                  compact_observation_dense_bytes=sum(len(steps)*BEES_OBSERVATION_SIZE*4 for steps in compact_requests))
+                    combined=_merge_local_decisions(group,policy.behavior_spec.action_spec)
+                    ids=[agent for _,local_ids,_ in group for agent in local_ids]
+                    add_stage(merge_cpu_seconds=time.thread_time()-stage_cpu)
+                    host_plan=(None if getattr(policy,"bees_batch_inference_safe",False)
+                               else _prepare_structured_inference(policy,combined,graph_cache))
+                    add_stage(batch_assembly_wall_seconds=time.perf_counter()-assembly_started,
+                              batch_assembly_count=1)
+                    launch_cohort(key,group,combined,ids,host_plan,assembly_started)
+                except Exception as exc:
+                    for _,_,result in group:
+                        respond(result,error=exc)
 
             if grouped_keys:
                 used = {key for mapping in references.values() for key in mapping.values()}
@@ -2296,12 +2227,11 @@ def run_local_inference_owner(directory: Path) -> int:
                 if retire:
                     while retire_wave(wait=True):
                         pass
-                    execution_lane.submit(close_primary_lease).result()
+                    close_primary_lease()
                     collect_unused()
                     identities_dirty = True
             now = time.monotonic()
-            if not wave_futures:
-                publish_statistics(now)
+            publish_statistics(now,memory_changed=shared_primary or overflow)
             if now - window_start >= 30:
                 print(f"[Bees local inference] window={now-window_start:.2f}s "
                       f"batches={batches} requests={requests} agents={agents} "
@@ -2317,10 +2247,10 @@ def run_local_inference_owner(directory: Path) -> int:
                 inference_seconds = 0.0
     finally:
         try:
-            execution_lane.submit(close_primary_lease).result()
+            while retire_wave(wait=True):
+                pass
+            close_primary_lease()
         finally:
-            execution_lane.shutdown(wait=True)
-            completion_lane.shutdown(wait=True)
             listener.close()
     return 0
 
