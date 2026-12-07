@@ -117,6 +117,9 @@ function toAsset(name,src) {
         fail(name,'invalid 2D unit quaternion');
     return {
         name,
+        // Kept only while composing prefab variants. Unity's root scale
+        // override replaces this value; it does not multiply it again.
+        source_root_scale: [...src.scale],
         obstacle_type:src.kind,
         layer:src.layer,
         authored_health:src.health,
@@ -248,9 +251,14 @@ export function appendNestedBoxVariants(assets, nested) {
             value('m_LocalPosition.x', basePosition[0]),
             value('m_LocalPosition.y', basePosition[1])
         ];
-        const scale = [value('m_LocalScale.x', 1), value('m_LocalScale.y', 1)];
+        const parentScale = parent.source_root_scale ?? [1, 1];
+        const scale = [
+            value('m_LocalScale.x', parentScale[0]),
+            value('m_LocalScale.y', parentScale[1]),
+        ];
         if (scale.some(component => component <= 0))
             fail(name, 'nested collider scale must be positive');
+        const scaleRatio = scale.map((component, axis) => component / parentScale[axis]);
         const baseHalfRadians = parent.default_pose.rotation_degrees * Math.PI / 360;
         const z = value('m_LocalRotation.z', Math.sin(baseHalfRadians));
         const w = value('m_LocalRotation.w', Math.cos(baseHalfRadians));
@@ -268,9 +276,10 @@ export function appendNestedBoxVariants(assets, nested) {
             default_pose: {position, rotation_degrees},
             shape: {
                 kind: 'box',
-                offset: parent.shape.offset.map((value, axis) => value * scale[axis]),
-                half_extents: parent.shape.half_extents.map((value, axis) => value * scale[axis])
+                offset: parent.shape.offset.map((value, axis) => value * scaleRatio[axis]),
+                half_extents: parent.shape.half_extents.map((value, axis) => value * scaleRatio[axis])
             },
+            source_root_scale: scale,
         });
     }
     return result;

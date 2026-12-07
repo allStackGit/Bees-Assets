@@ -103,7 +103,7 @@ if (parsed.length !== expectedNames.length ||
 const data = JSON.stringify({
     schema_version: 1,
     source: 'Prefabs/Entities/Obstacles root, Map Borders, The Wall, Forest, Maze, Resources/Obstacles/_Obstacle Prefab',
-    obstacles: parsed,
+    obstacles: parsed.map(({source_root_scale, ...asset}) => asset),
 }, null, 2) + '\n';
 
 if (process.argv.includes('--check')) {
