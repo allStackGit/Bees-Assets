@@ -10613,11 +10613,22 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             int(trainer.hyperparameters.buffer_size)
             + POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES
         )
+        update_future = getattr(trainer, "_bees_poca_update_future", None)
+        if trainer.threaded and update_future is None:
+            # When the model is idle, feed it incrementally instead of
+            # spending an entire update's worth of time staging first.
+            # During an optimizer update the full next-batch allowance
+            # remains available for overlapping CPU-only preparation.
+            staging_limit = min(staging_limit, 4 * POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES)
         queried = False
         for trajectory_queue in trainer.trajectory_queues:
+            if update_future is not None and update_future.done():
+                break
             remaining = trajectory_queue.qsize()
             drain = getattr(trajectory_queue, "_bees_drain_trajectories", None)
             while remaining > 0 and staged_experiences < staging_limit:
+                if update_future is not None and update_future.done():
+                    break
                 if drain is None:
                     try:
                         trajectories = [trajectory_queue.get_nowait()]
@@ -10625,9 +10636,13 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                         break
                     removed = 1
                 else:
-                    trajectories, removed = drain(
-                        remaining, staging_limit - staged_experiences,
-                    )
+                    # Bound work between optimizer-completion checks. Keep
+                    # the entire dequeued cohort; do not interrupt preparation
+                    # after its reservations have already been released.
+                    experience_budget = staging_limit - staged_experiences
+                    if trainer.threaded:
+                        experience_budget = min(experience_budget, 8 * POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES)
+                    trajectories, removed = drain(remaining, experience_budget)
                     if not removed:
                         break
                 remaining -= removed
@@ -10685,9 +10700,21 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                                 append_prepared(trajectory, prepare(buffer))
                             continue
                         pending = [executor.submit(prepare, buffer) for buffer in buffers[1:]]
-                        append_prepared(wave[0], prepare(buffers[0]))
-                        for trajectory, future in zip(wave[1:], pending):
-                            append_prepared(trajectory, future.result())
+                        try:
+                            append_prepared(wave[0], prepare(buffers[0]))
+                            for trajectory, future in zip(wave[1:], pending):
+                                append_prepared(trajectory, future.result())
+                        except BaseException:
+                            # A persistent pool must not leave failed-cohort
+                            # preparations running against buffers after an error.
+                            for future in pending:
+                                future.cancel()
+                            for future in pending:
+                                try:
+                                    future.result()
+                                except BaseException:
+                                    pass
+                            raise
                 else:
                     for trajectory in trajectories:
                         append_prepared(trajectory, prepare(materialize_poca_trajectory(trajectory)))
@@ -10922,6 +10949,10 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         queried = False
         with hierarchical_timer("process_trajectory"):
             queried = _stage_poca_trajectories(self)
+            if self.threaded:
+                # Staging can finish after the optimizer; publish completion
+                # and resume value evaluation on this advance, not the next.
+                _finish_poca_async_update(self)
 
             # The optimizer owns the policy/critic while it updates a frozen buffer.
             # Keep doing CPU-only trajectory materialization, but do not mutate
