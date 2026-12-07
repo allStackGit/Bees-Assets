@@ -35,7 +35,9 @@ pub struct NativeSourceScheduleMeasurements {
     pub inactive_level_beats: u64,
     /// Additional periods skipped when a caller advances past a pulse.
     pub skipped_overdue_beats: u64,
-    /// Episode-boundary clock reinitializations.
+    /// Source HiveMind clock initializations after a new episode or an
+    /// inactive-to-active Stage transition. The serialized field name is
+    /// retained for existing schedule receipts.
     pub episode_clock_resets: u64,
     /// Render frames which did not advance Unity's scaled Level clock.
     #[serde(default)]
