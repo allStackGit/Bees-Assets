@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import contextvars
 from contextlib import contextmanager
+from functools import lru_cache
 import math
 import os
 from typing import Mapping, Optional
@@ -1451,6 +1452,63 @@ class CompactLocalDecisions:
                     _inference_concat([row.group_reward for row in steps],scratch,"group_reward")])
 
 
+@lru_cache(maxsize=1024)
+def _native_graph_layout(batch_size,capacities,singleton,segment_specs,fixed_shapes,mask_shape):
+    # Only immutable dimensions and execution-path flags enter the key.
+    scope=[("graph_padded",True)]
+    arrays=[]
+    segments=[]
+    features=[]
+    segment_map=dict(segment_specs)
+    for f,(name,_,slots,width) in enumerate(_INFERENCE_ENTITY_FAMILIES):
+        cap=capacities[f]
+        meta={"batch_size":batch_size,"slot_count":slots,"single_occupied":singleton[f]}
+        if f in segment_map:
+            meta["attention_padding"]=cap
+        scope.append((name,tuple(sorted(meta.items()))))
+        arrays.append((name,cap))
+        features.append((name,(cap,width)))
+    for f,maximum in segment_specs:
+        segments.append((_INFERENCE_ENTITY_FAMILIES[f][0],batch_size+1,maximum))
+    features.extend((name,(batch_size,*shape)) for name,shape in
+                    zip(("fixed","self_weapons","faction"),fixed_shapes))
+    if mask_shape is not None:
+        features.append(("action_mask",mask_shape))
+    return tuple(scope),tuple(arrays),tuple(segments),tuple(features)
+
+
+class _NativeCompactGraphPlan:
+    """Graph hits need only two pinned tensors and an immutable layout key."""
+    __slots__=("device","indices","flat","layout")
+
+    def __init__(self,device,indices,flat,layout):
+        self.device,self.indices,self.flat,self.layout=device,indices,flat,layout
+
+    def materialize(self):
+        # A new capture or eager miss needs the vendor's shaped views.
+        # Do not allocate these Python objects on every graph replay.
+        scope_spec,array_spec,segment_spec,feature_spec=self.layout
+        scope={name:dict(meta) if isinstance(meta,tuple) else meta for name,meta in scope_spec}
+        iv,fv=self.indices.numpy(),self.flat.numpy()
+        arrays=[]
+        segments=[]
+        features={}
+        offset=0
+        for name,size in array_spec:
+            arrays.append((name,iv[offset:offset+size]))
+            offset+=size
+        for name,size,maximum in segment_spec:
+            segments.append((name,iv[offset:offset+size],maximum))
+            offset+=size
+        offset=0
+        for name,shape in feature_spec:
+            size=math.prod(shape)
+            features[name]=fv[offset:offset+size].reshape(shape)
+            offset+=size
+        return (self.device,scope,arrays,segments,features,True,False,
+                self.indices,self.flat,self.layout)
+
+
 def _native_compact_graph_plan(device,parts,batch_size,action_mask,host_buffers,pinned):
     from bees_native_observation_pack import prepare_graph_parts
     result=prepare_graph_parts(parts,families=_INFERENCE_ENTITY_FAMILIES,
@@ -1463,40 +1521,9 @@ def _native_compact_graph_plan(device,parts,batch_size,action_mask,host_buffers,
     if result is None:
         return None
     indices,flat,capacities,singleton,segment_specs,fixed_shapes=result
-    iv,fv=indices.numpy(),flat.numpy()
-    scope={"graph_padded":True}
-    arrays=[]
-    segments=[]
-    features={}
-    segment_map=dict(segment_specs)
-    io=fo=0
-    for f,(name,_,slots,width) in enumerate(_INFERENCE_ENTITY_FAMILIES):
-        cap=capacities[f]
-        scope[name]={"batch_size":batch_size,"slot_count":slots,
-                     "single_occupied":singleton[f]}
-        if f in segment_map:
-            scope[name]["attention_padding"]=cap
-        arrays.append((name,iv[io:io+cap]))
-        features[name]=fv[fo:fo+cap*width].reshape(cap,width)
-        io+=cap
-        fo+=cap*width
-    for f,maximum in segment_specs:
-        name=_INFERENCE_ENTITY_FAMILIES[f][0]
-        segments.append((name,iv[io:io+batch_size+1],maximum))
-        io+=batch_size+1
-    for name,shape in zip(("fixed","self_weapons","faction"),fixed_shapes):
-        shape=(batch_size,*shape)
-        size=math.prod(shape)
-        features[name]=fv[fo:fo+size].reshape(shape)
-        fo+=size
-    if action_mask is not None:
-        features["action_mask"]=fv[fo:].reshape(action_mask.shape)
-    layout=(tuple((name,tuple(sorted(meta.items())) if isinstance(meta,dict) else meta)
-                  for name,meta in scope.items()),
-            tuple((name,len(array)) for name,array in arrays),
-            tuple((name,len(array),maximum) for name,array,maximum in segments),
-            tuple((name,value.shape) for name,value in features.items()))
-    return (device,scope,arrays,segments,features,True,False,indices,flat,layout)
+    layout=_native_graph_layout(batch_size,capacities,singleton,segment_specs,
+                                fixed_shapes,None if action_mask is None else action_mask.shape)
+    return _NativeCompactGraphPlan(device,indices,flat,layout)
 
 
 def prepare_packed_inference(policy, observations, *, compact=False, graph_buckets=False,
@@ -1756,6 +1783,8 @@ def packed_gpu_inference(policy, observations, *, compact=False, graph_buckets=F
     if prepared is None:
         yield
         return
+    if isinstance(prepared,_NativeCompactGraphPlan):
+        prepared=prepared.materialize()
     (device, scope, arrays, segments, features, graph_buckets, cpu_direct,
      index_values, flat_values, layout) = prepared
     graph_key = None
