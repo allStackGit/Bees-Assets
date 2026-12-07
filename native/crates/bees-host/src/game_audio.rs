@@ -1315,11 +1315,17 @@ impl NativeGameAudio {
                     (*origin).or_else(|| combat.ship_body(*target_id)
                         .map(|body| body.motion.position)),
                 ),
-                CombatEvent::ShipWarped { ship_id, .. } => (
-                    Effect::Warp,
-                    combat.ship_body(*ship_id)
-                        .map(|body| body.motion.position),
-                ),
+                CombatEvent::ShipWarped { gate_id, .. } => {
+                    // FullRetreat.WarpKill plays EnteringWarpGateSound
+                    // from the destination gate only when that gate is
+                    // player controlled. AI and policy gate exits are
+                    // silent in the source client.
+                    let Some(gate) = combat.ship_body(*gate_id)
+                        .filter(|body| body.motion.user_controlled) else {
+                            continue;
+                        };
+                    (Effect::Warp, Some(gate.motion.position))
+                },
                 // Source Barge charging has no authenticated sound
                 // identity. Do not impersonate the Fire Barge UI click.
                 _ => continue,
