@@ -1348,6 +1348,9 @@ pub struct CombatWorld {
     /// Interactive rendered Levels opt in; headless/training Worlds retain
     /// the fixed-step clock.
     realtime_game_scout_clock: bool,
+    /// Interactive ordinary-game turret timers advance once per rendered
+    /// scaled frame; policy and headless mounts remain fixed-step driven.
+    rendered_game_weapon_clock: bool,
     /// Player-initiated specials execute after the next fixed-step event
     /// buffer reset. Do not spawn physical ships from an idle UI frame.
     pending_player_scout_beacons: Vec<i64>,
@@ -1643,6 +1646,7 @@ impl CombatWorld {
             queen_spawn_measurements: QueenSpawnMeasurements::default(),
             game_scout_runtime: HashMap::new(),
             realtime_game_scout_clock: false,
+            rendered_game_weapon_clock: false,
             pending_player_scout_beacons: Vec::new(),
             navigation_requests: NavigationRequests::new(),
             game_ship_steering: HashMap::new(),

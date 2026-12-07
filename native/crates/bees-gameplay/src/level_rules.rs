@@ -1577,6 +1577,15 @@ impl<M, A> NativeLevelState<M, A> {
         if !delta_seconds.is_finite() || delta_seconds < 0.0 {
             return Err("rendered frame delta must be finite and nonnegative".to_owned());
         }
+        if !self.events.completed() && !self.events.is_failed() &&
+            self.combat.surrendered_side().is_none()
+        {
+            // Unity Turret.TargetingSequence is a recurring Level Update
+            // timer, not a FixedUpdate timer. Queue its callback at this
+            // rendered boundary; the physical fire transaction waits for
+            // the next canonical CombatWorld step.
+            self.combat.advance_rendered_game_weapon_timers(delta_seconds);
+        }
         let accumulated = self.scheduled_frame_elapsed_seconds + delta_seconds;
         if !accumulated.is_finite() {
             return Err("rendered frame timer accumulation overflowed".to_owned());

@@ -703,7 +703,7 @@ where
     ) -> Result<(), &'static str> {
         let world = self.simulation.world_mut(index)
             .ok_or("rendered frame selected a missing Level")?;
-        world.state.combat.use_realtime_game_scout_clock();
+        world.state.combat.use_rendered_game_clocks();
         world.state.schedule_rendered_frame(fixed_steps)
     }
 

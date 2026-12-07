@@ -184,8 +184,9 @@ impl CombatWorld {
     /// Time.realtimeSinceStartup outside training. The host advances this
     /// clock once per rendered frame, including while the simulation is
     /// paused; fixed-step training and headless Worlds keep scaled time.
-    pub fn use_realtime_game_scout_clock(&mut self) {
+    pub fn use_rendered_game_clocks(&mut self) {
         self.realtime_game_scout_clock = true;
+        self.rendered_game_weapon_clock = true;
     }
 
     /// Advance only non-policy gameplay Scouts on Unity's wall clock.

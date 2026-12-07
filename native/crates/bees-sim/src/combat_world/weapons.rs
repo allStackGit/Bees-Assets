@@ -212,6 +212,11 @@ pub(super) struct MountedTurret {
     pub(super) aim_at_front_of_ship: Option<bool>,
     pub(super) state: TurretState,
     pub(super) timer: ScaledTimer,
+    /// Source Update-timer callbacks queued between rendered frames and
+    /// the next safe physics boundary. Persisted so a host restart cannot
+    /// lose an already-due fire pass.
+    #[serde(default)]
+    pending_game_targeting_passes: u32,
     /// Active authored charging clip, shared by game and policy control.
     /// A policy targeting pass cannot restart an already queued clip.
     pub(super) charge_elapsed_seconds: Option<f32>,
@@ -297,6 +302,7 @@ impl MountedTurret {
                 spec.initial_rotation_degrees, spec.rotation_rate,
             ),
             timer: ScaledTimer::new(spec.rate_of_fire / 3.0, true, false),
+            pending_game_targeting_passes: 0,
             charge_elapsed_seconds: None,
             game_charge_paused: false,
             active_beam_projectile_id: None,
@@ -408,6 +414,28 @@ impl PendingTurretShot {
 }
 
 impl CombatWorld {
+    /// Advance ordinary mounted weapons on Unity's rendered Level clock.
+    /// Timer callbacks only queue a pass here; aim, target validation and
+    /// projectile creation remain on the owning simulation thread at its
+    /// next fixed-step boundary.
+    pub fn advance_rendered_game_weapon_timers(&mut self, dt_seconds: f32) {
+        if !self.rendered_game_weapon_clock || !dt_seconds.is_finite() ||
+            dt_seconds < 0.0 {
+            return;
+        }
+        let policy_owners = &self.policy_ship_runtime;
+        for (&ship_id, owner) in &mut self.ship_weapons {
+            if policy_owners.contains_key(&ship_id) { continue; }
+            for mount in owner.turrets.iter_mut().flatten() {
+                if let Some(due) = mount.timer.begin_update(dt_seconds) {
+                    mount.timer.finish_update(due);
+                    mount.pending_game_targeting_passes =
+                        mount.pending_game_targeting_passes.saturating_add(1);
+                }
+            }
+        }
+    }
+
     /// Restore Unity's recurring Turret.TargetingSequence phase and mutable
     /// fire latch at a scene handoff, preserving the next shot opportunity.
     pub fn restore_turret_targeting_state(
@@ -1165,7 +1193,22 @@ impl CombatWorld {
                 if launch_now && automatic && manual_point.is_none() {
                     target_ship_at_launch = mount.automatic_state().target;
                 }
-                if let Some(due) = mount.timer.begin_update(dt) {
+                let rendered_game_timer = self.rendered_game_weapon_clock &&
+                    !policy_controlled;
+                let timer_due = if rendered_game_timer {
+                    None
+                } else {
+                    mount.timer.begin_update(dt)
+                };
+                let timer_callback_due = if rendered_game_timer {
+                    if mount.pending_game_targeting_passes > 0 {
+                        mount.pending_game_targeting_passes -= 1;
+                        true
+                    } else { false }
+                } else {
+                    timer_due.is_some()
+                };
+                if timer_callback_due {
                     let may_fire = match mount.spec.fire_pattern {
                         NativeFirePattern::FullShipTurret => true,
                         _ => mount.state.is_aligned_with_target,
@@ -1212,7 +1255,9 @@ impl CombatWorld {
                             launch_now = true;
                         }
                     }
-                    mount.timer.finish_update(due);
+                    if let Some(due) = timer_due {
+                        mount.timer.finish_update(due);
+                    }
                 }
                 if launch_now &&
                     !(matches!(mount.spec.fire_pattern,
