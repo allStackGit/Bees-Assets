@@ -211,15 +211,58 @@ def expand_rollout_worlds(config: dict, requested_worlds: int, world_start: int 
 
 
 def run_stage(command, diagnostic_path):
+    def run_owned(stdout):
+        if os.name == "nt":
+            process = subprocess.Popen(
+                command, stdout=stdout,
+                stderr=subprocess.STDOUT if stdout is not None else None,
+                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+            )
+            try:
+                job = NativeWindowsRolloutJob(process)
+            except BaseException:
+                stop_unassigned_windows_process(process)
+                raise
+            try:
+                return process.wait()
+            finally:
+                # The learner may launch torchrun workers. Closing the job
+                # retires every remaining descendant after the leader exits.
+                job.close()
+                process.wait()
+
+        process = subprocess.Popen(
+            command, stdout=stdout,
+            stderr=subprocess.STDOUT if stdout is not None else None,
+            start_new_session=True,
+        )
+        try:
+            if all(hasattr(os, name) for name in (
+                    "waitid", "P_PID", "WEXITED", "WNOWAIT")):
+                # Keep the group leader unreaped until descendants have
+                # been retired, so its process-group ID cannot be reused.
+                os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
+            else:
+                process.wait()
+        finally:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
+        return process.returncode
+
     if diagnostic_path is None:
-        subprocess.run(command, check=True)
+        code = run_owned(None)
     else:
         with diagnostic_path.open("x", encoding="utf-8") as stream:
             try:
-                subprocess.run(command, check=True, stdout=stream, stderr=subprocess.STDOUT)
+                code = run_owned(stream)
             except Exception:
                 traceback.print_exc(file=stream)
                 raise
+    if code:
+        raise subprocess.CalledProcessError(code, command)
 
 
 def rollout_metrics(summary_path, config, manifest_sha):
