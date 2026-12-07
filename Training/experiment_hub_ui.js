@@ -2479,6 +2479,46 @@ document.addEventListener('DOMContentLoaded', () => {
         setGlobalChartSetting('samples',count);
     });
     let lastComparisonChart=null,lastComparisonChartWidth=0;
+    const comparisonChartQueries=new Map();
+    const chartSearchToolbar=document.createElement('div');
+    chartSearchToolbar.className='hub-metric-toolbar';
+    const chartSearch=document.createElement('input');
+    chartSearch.id='hub-compare-chart-search';
+    chartSearch.type='search';
+    chartSearch.placeholder='Search selected charts by metric name or unit';
+    chartSearch.setAttribute('aria-label','Search comparison charts');
+    chartSearch.style.flex='1 1 240px';
+    chartSearch.style.minWidth='0';
+    const chartSearchClear=document.createElement('button');
+    chartSearchClear.type='button';
+    chartSearchClear.textContent='Clear';
+    const chartSearchCount=document.createElement('span');
+    chartSearchCount.setAttribute('role','status');
+    chartSearchToolbar.append(chartSearch,chartSearchClear,chartSearchCount);
+    $('hub-compare-plots').before(chartSearchToolbar);
+    function updateChartSearch() {
+        comparisonChartQueries.set(project,chartSearch.value);
+        if(lastComparisonChart)
+            drawComparisonCharts(lastComparisonChart.runs,
+                lastComparisonChart.keys,lastComparisonChart.xKey);
+    }
+    chartSearch.addEventListener('input',updateChartSearch);
+    chartSearchClear.addEventListener('click',()=>{
+        chartSearch.value='';
+        updateChartSearch();
+        chartSearch.focus();
+    });
+    function chartSearchMatches(key,title,option,query) {
+        const normalize=value=>String(value||'').toLowerCase().replace(/[_-]+/g,' ');
+        const text=normalize([key.replace(/^metric:/,''),title,option?.textContent,
+            option?.dataset.category,option?.dataset.displayName,option?.dataset.displayNote].join(' '));
+        return normalize(query).trim().split(/\s+/).every(term=>text.includes(term));
+    }
+    function updateChartSearchCount(visible,total) {
+        chartSearchClear.disabled=!chartSearch.value;
+        chartSearchCount.textContent=visible+' of '+total+' charts shown'+
+            (total>0&&visible===0?' · No charts match this search.':'');
+    }
     let compareSerial=0;
     const compareColor=i=>'hsl('+((i*137.508+211)%360).toFixed(2)+' 65% 38%)';
     function addComparisonSlot() {
@@ -3673,7 +3713,10 @@ document.addEventListener('DOMContentLoaded', () => {
         const container=$('hub-compare-plots');
         lastComparisonChart={runs,keys,xKey};
         lastComparisonChartWidth=container.clientWidth;
+        const query=comparisonChartQueries.get(project)||'';
+        if(chartSearch.value!==query)chartSearch.value=query;
         if(!runs.length||!keys.length) {
+            updateChartSearchCount(0,0);
             const notice=document.createElement('p');
             notice.className='hub-notice';
             notice.textContent=!runs.length
@@ -3790,11 +3833,20 @@ document.addEventListener('DOMContentLoaded', () => {
         if(sections.length!==container.children.length||
             sections.some((element,i)=>container.children[i]!==element))
             container.replaceChildren(...sections);
+        const metricOptions=new Map([...$('hub-compare-metric').options].map(option=>[option.value,option]));
+        let shown=0;
         for(const section of sections) {
             const chart=section._hubChart;
             chart.runs=runs;chart.xKey=xKey;
             const metricKey=chart.key.slice(7);
             const identity=hubEvaluationMetricPresentation(runs,metricKey);
+            const title=identity?.title||metricKey.replaceAll('_',' ');
+            const matches=chartSearchMatches(chart.key,title,metricOptions.get(chart.key),query);
+            section.hidden=!matches;
+            // Explicit display override also works with plot styles that set display.
+            section.style.display=matches?'':'none';
+            if(!matches)continue;
+            shown++;
             const mixed=Boolean(identity&&identity.runtimeShas.length>1);
             for(const control of [chart.average,chart.rolling,chart.rollingSize]) {
                 control.disabled=mixed;
@@ -3828,6 +3880,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 Number(chart.rollingSize.value));
             chart.signature=signature;chart.width=width;
         }
+        updateChartSearchCount(shown,sections.length);
         syncGlobalChartControls();
     }
     function drawComparisonChart(runs,key,xKey,svg,legend,tooltip,showAverage,showRolling,rollingSamples=50) {
