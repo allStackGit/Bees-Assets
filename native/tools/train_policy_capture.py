@@ -51,6 +51,26 @@ def publish_immutable_optimizer_artifact(destination, writer, *, binary=False):
             temporary.unlink(missing_ok=True)
 
 
+def _agent_decision_periods(context, agents):
+    """Resolve captured per-agent clocks, retaining the legacy episode default."""
+    default = context.get("decision_period")
+    if type(default) is not int or default <= 0:
+        raise ValueError("native episode has an invalid default decision period")
+    configured = context.get("decision_period_by_agent", {})
+    if not isinstance(configured, dict):
+        raise ValueError("native episode has an invalid per-agent decision period map")
+    allowed = {int(agent) for agent in agents}
+    periods = {}
+    for agent in allowed:
+        value = configured.get(str(agent), configured.get(agent, default))
+        if type(value) is not int or value <= 0:
+            raise ValueError("native episode has an invalid per-agent decision period")
+        periods[agent] = value
+    if any(not str(key).isdigit() or int(key) not in allowed for key in configured):
+        raise ValueError("native episode period map references an unknown group Agent")
+    return periods
+
+
 # Non-learner controllers need only lifetime/side validation. This
 # packed representation retains named field access without one Python
 # dict (and three boxed integers) per opponent decision.
@@ -92,7 +112,7 @@ class GroupRewardSeries:
 
 def split_rebound_policy_lifetimes(
     ticks, boundaries, terminal, retirements, admissions, rebindings, learning_agents,
-    measurements=None,
+    measurements=None, decision_periods=None,
 ):
     """Give each authenticated physical Agent lifetime a separate PPO trajectory.
 
@@ -108,6 +128,7 @@ def split_rebound_policy_lifetimes(
         for agent in members
     }
     teams = dict(source_teams)
+    effective_periods = dict(decision_periods or {})
     next_lifetime = max(teams, default=0) + 1
     observed = defaultdict(dict)
     rebound_agents = {record[0] for record in rebindings}
@@ -173,6 +194,8 @@ def split_rebound_policy_lifetimes(
             lifetime = next_lifetime
             next_lifetime += 1
             teams[lifetime] = source_teams[agent]
+            if agent in effective_periods:
+                effective_periods[lifetime] = effective_periods[agent]
             enrolled[lifetime] = (ship, revision, side, joined)
             if agent in learning_agents:
                 learners.add(lifetime)
@@ -224,7 +247,7 @@ def split_rebound_policy_lifetimes(
             measurements.get("rebound_policy_rows_examined", 0) + policy_rows_examined
         )
     return (
-        ticks, boundaries, enrolled, teams, learners,
+        ticks, boundaries, enrolled, teams, learners, effective_periods,
     )
 
 
@@ -434,18 +457,28 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
             completed.add(key)
             learning_agents = learner_agents_by_episode.pop(key)
             enrolled = admissions.get(key, {})
+            effective_periods = None
             if rebindings.get(key):
-                ticks, episode_boundaries, enrolled, effective_teams, learning_agents = (
+                source_agents = {
+                    int(agent) for members in
+                    terminals[key]["evaluation_context"]["group_agents_by_team"].values()
+                    for agent in members
+                }
+                source_periods = _agent_decision_periods(
+                    terminals[key]["evaluation_context"], source_agents,
+                )
+                (ticks, episode_boundaries, enrolled, effective_teams,
+                 learning_agents, effective_periods) = (
                     split_rebound_policy_lifetimes(
                         ticks, episode_boundaries, terminals[key],
                         retirements[key], enrolled, rebindings[key], learning_agents,
-                        stats,
+                        stats, source_periods,
                     )
                 )
                 rollout = _validate_dynamic_episode(
                     key, ticks, episode_boundaries, terminals, ended_teams,
                     retirements, rewards, learning_agents, journal_id,
-                    enrolled, effective_teams,
+                    enrolled, effective_teams, effective_periods,
                 )
                 if stats is not None:
                     stats["recycled_policy_bindings"] = (
@@ -532,10 +565,22 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
                         stats.get("dynamic_policy_admissions_without_decisions", 0) +
                         len(enrolled.keys() - decided)
                     )
+                    period_context = terminals[key]["evaluation_context"]
+                    phase_agents = {
+                        int(agent) for members in
+                        period_context["group_agents_by_team"].values()
+                        for agent in members
+                    } | {
+                        int(agent) for frame in ticks.values() for agent in frame
+                    }
+                    phase_periods = _agent_decision_periods(period_context, phase_agents)
+                    if effective_periods is not None:
+                        phase_periods.update(effective_periods)
                     stats["dynamic_policy_decision_phases_max"] = max(
                         stats.get("dynamic_policy_decision_phases_max", 0),
-                        len({tick % terminals[key]["evaluation_context"]["decision_period"]
-                             for tick in ticks}),
+                        len({(phase_periods[int(agent)],
+                              tick % phase_periods[int(agent)])
+                             for tick, frame in ticks.items() for agent in frame}),
                     )
                     stats["dynamic_policy_decision_rows"] = (
                         stats.get("dynamic_policy_decision_rows", 0) +
@@ -812,7 +857,8 @@ def _validate_completed_episode(
     initial_agents = {int(agent) for members in initial_groups.values()
                       for agent in members}
     first_frame = next(iter(episode_ticks.values()), {})
-    if admissions or not episode_ticks or first_frame.keys() != initial_agents:
+    if (admissions or not episode_ticks or first_frame.keys() != initial_agents or
+            context.get("decision_period_by_agent")):
         return _validate_dynamic_episode(
             key, episode_ticks, episode_boundaries, terminals, ended_teams,
             retirements, rewards, learning_agents, journal_id, admissions or {},
@@ -883,7 +929,7 @@ def _validate_completed_episode(
 def _validate_dynamic_episode(
     key, episode_ticks, episode_boundaries, terminals, ended_teams,
     retirements, rewards, learning_agents, journal_id, admissions,
-    effective_teams=None,
+    effective_teams=None, effective_periods=None,
 ):
     """Validate the *real* variable cohort and each controller's own clock.
 
@@ -902,8 +948,12 @@ def _validate_dynamic_episode(
         for agent in members
     }
     teams = effective_teams if effective_teams is not None else source_teams
-    if period <= 0 or not teams:
+    if type(period) is not int or period <= 0 or not teams:
         raise ValueError("dynamic MA-POCA episode has no authenticated cohort")
+    periods = effective_periods or _agent_decision_periods(context, teams)
+    if (not set(periods).issubset(teams) or
+            any(type(value) is not int or value <= 0 for value in periods.values())):
+        raise ValueError("dynamic MA-POCA episode has invalid per-controller clocks")
     if (len(source_teams) != sum(len(members) for members in
                                 context["group_agents_by_team"].values()) or
             any(teams.get(agent) != team for agent, team in source_teams.items())):
@@ -959,14 +1009,15 @@ def _validate_dynamic_episode(
             raise ValueError("policy controller retired before joining its group")
         closing[agent] = end
         decisions = by_agent.get(agent, ())
-        first_due = start + period - 1
+        agent_period = periods.get(agent, period)
+        first_due = start + agent_period - 1
         if not decisions:
             if end > first_due:
                 raise ValueError("active group agent omitted its due policy decision")
             continue
         if decisions[0] != first_due or decisions[-1] >= end or (
-            any(b - a != period for a, b in zip(decisions, decisions[1:]))
-        ) or not 0 < end - decisions[-1] <= period:
+            any(b - a != agent_period for a, b in zip(decisions, decisions[1:]))
+        ) or not 0 < end - decisions[-1] <= agent_period:
             raise ValueError("dynamic policy decision schedule differs from binding clock")
 
     # A terminal boundary and one full-cohort snapshot at each retirement

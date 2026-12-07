@@ -877,6 +877,10 @@ impl NativeDecisionCadence {
         self.measurements
     }
 
+    pub fn period_for_agent(&self, ship_id: i64) -> NonZeroU32 {
+        self.agent_periods.get(&ship_id).copied().unwrap_or(self.period)
+    }
+
     /// Persist exactly the live controller's original binding clocks.
     /// Recomputable due-phase groups never become a second source of truth.
     pub fn checkpoint(&self) -> NativeDecisionCadenceCheckpoint {

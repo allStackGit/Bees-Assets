@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use bees_gameplay::inference::{NativePolicyInference, NativePolicyRoute};
 use bees_gameplay::group_rewards::{team_id_for_side, NativeGroupRewardDelivery};
-use bees_gameplay::level_host::NativeLevelStopKind;
+use bees_gameplay::level_host::{NativeLevelObservationContext, NativeLevelStopKind};
 use bees_gameplay::squads::SquadRosterError;
 use bees_hivemind::session::SquadLifetime;
 use bees_host::durable_connection::DurableHiveMindConnection;
@@ -1685,6 +1685,19 @@ fn bind_evaluation_episode(
     let group_agents_by_team = world.state.events.group_delivery()
         .map(|group| group.participants_by_team())
         .unwrap_or_default();
+    let mut decision_period_by_agent = BTreeMap::new();
+    for (ship_id, _) in world.state.combat.bound_policy_agent_bindings() {
+        let Some(group_agent) = world.state.metadata.group_agent_for_ship(ship_id)
+            .map_err(|error| invalid(format!("evaluation policy identity: {error:?}")))?
+        else { continue };
+        let period = world.state.decisions.period_for_agent(ship_id).get();
+        if period != decision_period {
+            if decision_period_by_agent.insert(group_agent, period)
+                .is_some_and(|previous| previous != period) {
+                return Err(invalid("one source group Agent has conflicting decision periods"));
+            }
+        }
+    }
     let context = EpisodeEvaluationContext {
         level_id: level.level_id,
         seed,
@@ -1700,6 +1713,7 @@ fn bind_evaluation_episode(
         group_team_by_side,
         group_agents_by_team,
         decision_period,
+        decision_period_by_agent,
     };
     host.sink_mut().bind_evaluation_episode(id, revision, context)
 }

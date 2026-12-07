@@ -352,6 +352,10 @@ pub struct EpisodeEvaluationContext {
     pub group_team_by_side: BTreeMap<i32, u8>,
     pub group_agents_by_team: BTreeMap<u8, BTreeSet<u64>>,
     pub decision_period: u32,
+    /// Non-default DecisionRequester periods keyed by source MA-POCA Agent.
+    /// Empty on legacy and uniform-period episodes.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub decision_period_by_agent: BTreeMap<u64, u32>,
 }
 
 /// The exact committed journal prefix and its delivery-derived summaries.
