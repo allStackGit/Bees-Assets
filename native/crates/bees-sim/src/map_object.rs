@@ -41,7 +41,7 @@ pub struct MapObjectDamage {
 }
 
 /// One live Level MapObject, paired with its collider in KinematicPhysics.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CombatMapObject {
     pub entity_id: i64,
@@ -49,6 +49,10 @@ pub struct CombatMapObject {
     pub health: i32,
     pub max_health: i32,
     pub fire_tank: Option<FireTankConfig>,
+    /// Cosmetic CanisterBomb smoke clock, advanced by the owning fixed-step
+    /// world so off-screen and remote renderers share the damage boundary.
+    #[serde(default)]
+    pub fire_tank_smoke_elapsed_seconds: Option<f32>,
 }
 
 impl CombatMapObject {
@@ -65,6 +69,7 @@ impl CombatMapObject {
         Ok(Self {
             entity_id, kind, health: max_health, max_health,
             fire_tank: None,
+            fire_tank_smoke_elapsed_seconds: None,
         })
     }
 
@@ -93,6 +98,7 @@ impl CombatMapObject {
                 explosion_power,
                 target_obstacle_id,
             }),
+            fire_tank_smoke_elapsed_seconds: None,
         })
     }
 
@@ -108,6 +114,11 @@ impl CombatMapObject {
         if !self.alive() || power < 0 { return None; }
         let before = self.health;
         self.health = self.health.saturating_sub(power);
+        if self.kind == MapObjectKind::FireTank && before == self.max_health &&
+            self.health < self.max_health
+        {
+            self.fire_tank_smoke_elapsed_seconds = Some(0.0);
+        }
         Some(MapObjectDamage {
             before, after: self.health, destroyed: self.health <= 0,
         })
@@ -115,6 +126,12 @@ impl CombatMapObject {
 
     pub fn health_fraction(&self) -> f32 {
         (self.health as f32 / self.max_health as f32).clamp(0.0, 1.0)
+    }
+
+    pub fn advance_presentation_time(&mut self, dt: f32) {
+        if let Some(elapsed) = self.fire_tank_smoke_elapsed_seconds.as_mut() {
+            *elapsed = (*elapsed + dt).min(f32::MAX);
+        }
     }
 }
 

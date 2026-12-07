@@ -7131,6 +7131,11 @@ impl CombatWorld {
                 ..StepCounts::default()
             });
         }
+        if !self.map_objects.is_empty() {
+            for object in self.map_objects.values_mut() {
+                object.advance_presentation_time(dt);
+            }
+        }
         self.navigation_geometry_epoch = self.navigation_geometry_epoch.wrapping_add(1);
         self.advance_combat_activity(dt);
         self.begin_weapon_rank_tick();

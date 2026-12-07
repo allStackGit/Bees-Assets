@@ -472,8 +472,11 @@ impl RemoteArtwork {
                         i32::try_from(obstacle["max_health"].as_i64()?).ok()?,
                     ));
                 let Some(stage) = stage else { continue };
+                let smoke_elapsed = obstacle["fire_tank_smoke_elapsed_seconds"]
+                    .as_f64().map(|seconds| seconds as f32)
+                    .unwrap_or(visual_seconds);
                 if self.raster.draw_fire_tank_stage(id, stage,
-                    Pose { position: point, rotation_degrees: angle }, visual_seconds) {
+                    Pose { position: point, rotation_degrees: angle }, smoke_elapsed) {
                     self.fire_tanks.insert(id);
                     stats.fire_tank_sprite_draws += 1;
                 }

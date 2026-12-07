@@ -3795,6 +3795,11 @@ fn current_state(
             ))
         {
             projection["fire_tank_stage"] = json!(stage);
+            if let Some(elapsed) = map.and_then(|object|
+                object.fire_tank_smoke_elapsed_seconds)
+            {
+                projection["fire_tank_smoke_elapsed_seconds"] = json!(elapsed);
+            }
         }
         Some(projection)
     }).collect();
