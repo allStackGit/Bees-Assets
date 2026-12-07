@@ -1856,6 +1856,8 @@ pub struct NativePhysicalScene {
     /// source-palette randomized physical asteroids at World creation.
     native_initial_full_asteroids: Option<usize>,
     randomize_mining_asteroids: bool,
+    #[serde(default)]
+    mining_asteroid_spawn_count_range: Option<[u8; 2]>,
     randomize_static_obstacles: bool,
     // Native authored reserve classes: complete physical source prototypes,
     // deliberately excluded from the gameplay and training World.
@@ -6336,6 +6338,7 @@ impl NativePhysicalScene {
             squads,
             initial_full_asteroids: setup.initial_full_asteroids,
             randomize_mining_asteroids: self.randomize_mining_asteroids,
+            mining_asteroid_spawn_count_range: self.mining_asteroid_spawn_count_range,
             randomize_static_obstacles: self.randomize_static_obstacles,
             rl_training_obstacle_corridor_half_width,
             rl_training_obstacle_seed: (self.source_episode.is_some() &&
@@ -8351,6 +8354,7 @@ impl NativePhysicalScene {
             native_mission,
             native_initial_full_asteroids: None,
             randomize_mining_asteroids: false,
+            mining_asteroid_spawn_count_range: None,
             randomize_static_obstacles: false,
             bee_side: raw.bee_side,
             human_side: raw.human_side,

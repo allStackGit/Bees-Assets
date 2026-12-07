@@ -65,6 +65,10 @@ struct GameScene {
     /// Ordinary FreePlay spawns one source mining field at world setup.
     #[serde(default)]
     randomize_mining_asteroids: bool,
+    /// Inclusive source Level.SpawnMiningAsteroids count range. Ordinary
+    /// FreePlay keeps the canonical 1..=5 default when this is omitted.
+    #[serde(default)]
+    mining_asteroid_spawn_count_range: Option<[u8; 2]>,
     /// Generate Unity's ordinary FreePlay rectangle field during setup.
     #[serde(default)]
     randomize_static_obstacles: bool,
@@ -1464,6 +1468,11 @@ impl NativePhysicalScene {
         if raw.randomize_mining_asteroids && (!raw.activate_mining || !raw.mining_asteroids.is_empty()) {
             return Err(invalid("random mining requires enabled mining and an unplaced field"));
         }
+        if raw.mining_asteroid_spawn_count_range.is_some_and(|[minimum, maximum]|
+            minimum > maximum || maximum > 64 || !raw.randomize_mining_asteroids
+        ) {
+            return Err(invalid("invalid authored mining asteroid spawn count range"));
+        }
         let mut world_ids = ship_sides.keys().copied().collect::<HashSet<_>>();
         world_ids.extend(special_weapon_ids.iter().copied());
         for resource in raw.mining_asteroids {
@@ -1855,6 +1864,7 @@ impl NativePhysicalScene {
             native_mission: raw.mission,
             native_initial_full_asteroids: Some(raw.initial_random_full_asteroids),
             randomize_mining_asteroids: raw.randomize_mining_asteroids,
+            mining_asteroid_spawn_count_range: raw.mining_asteroid_spawn_count_range,
             randomize_static_obstacles: raw.randomize_static_obstacles,
             fleet_templates,
             fleet_template_squads,

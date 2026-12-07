@@ -64,11 +64,19 @@ pub(crate) fn source_prefab_for_polygon(health: i32, vertices: &[[f32; 2]]) -> O
 
 pub(super) fn spawn(
     world: &mut CombatWorld, random: &mut RandomStream, bounds: Aabb, half: Vec2,
+    count_range: Option<[u8; 2]>,
 ) -> Result<i32, CombatWorldError> {
+    let [minimum, maximum] = count_range.unwrap_or([1, 5]);
+    if minimum > maximum || maximum > 64 {
+        return Err(CombatWorldError::InvalidObstacle);
+    }
+    // Unity draws the count before entering its pooled spawn loop, including
+    // for a fixed-count mission where Random.Next(1) still advances the RNG.
+    let count = minimum + random.unity_next(u32::from(maximum - minimum) + 1) as u8;
+    if count == 0 { return Ok(0); }
     let palette = PALETTE.get_or_init(load_palette).as_ref()
         .ok_or(CombatWorldError::InvalidObstacle)?;
     let inset = Vec2::new(half.x - 64.0, half.y - 64.0);
-    let count = 1 + random.unity_next(5);
     let mut discovery: i32 = 0;
     for _ in 0..count {
         let prototype = &palette[random.unity_next(palette.len() as u32) as usize];

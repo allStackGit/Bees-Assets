@@ -351,6 +351,10 @@ pub struct NativeAuthoredLevel<M, A> {
     /// Exact scenario count, not a population estimate.
     pub initial_full_asteroids: usize,
     pub randomize_mining_asteroids: bool,
+    /// Source Level.SpawnMiningAsteroids inclusive count range. Omission
+    /// keeps the ordinary 1..=5 FreePlay setup; authored campaign levels
+    /// can specify fixed fields such as Neptune's five or Uranus II's six.
+    pub mining_asteroid_spawn_count_range: Option<[u8; 2]>,
     pub randomize_static_obstacles: bool,
     /// Source dedicated-RL corner-cell layout. None keeps the ordinary
     /// FreePlay random obstacle generator and its original RNG stream.
@@ -960,7 +964,8 @@ impl NativeSceneAssets {
                 authored.broadphase_bounds,
                 (authored.broadphase_bounds.max - authored.broadphase_bounds.min) * 0.5,
             ));
-            mining_field::spawn(&mut world.state.combat, &mut world.random, bounds, half)
+            mining_field::spawn(&mut world.state.combat, &mut world.random, bounds, half,
+                authored.mining_asteroid_spawn_count_range)
                 .map_err(NativeSceneBuildError::Combat)?
         } else { 0 };
         if static_discovery != 0 || mining_discovery != 0 {
