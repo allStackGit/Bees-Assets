@@ -1591,6 +1591,7 @@ impl<M, A> NativeLevelState<M, A> {
             self.combat.advance_rendered_game_barge_timers(delta_seconds);
             self.combat.advance_rendered_game_movement_timers(delta_seconds);
             self.combat.advance_rendered_game_queen_timers(delta_seconds);
+            self.combat.advance_rendered_game_warp_gate_animations(delta_seconds);
         }
         let accumulated = self.scheduled_frame_elapsed_seconds + delta_seconds;
         if !accumulated.is_finite() {

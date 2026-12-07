@@ -243,6 +243,19 @@ impl CombatWorld {
     /// immediate contact warp, FullRetreat waits for the authored
     /// animation's ChangeSpriteLoop event on the scaled world clock.
     pub(super) fn advance_game_warp_gate_animations(&mut self, dt: f32) {
+        if self.rendered_game_clock { return; }
+        self.advance_game_warp_gate_animations_by(dt);
+    }
+
+    /// Interactive Unity animation advances from scaled rendered-frame
+    /// time. Keep readiness on the same clock as the Level command timer;
+    /// the resulting ship retirement still waits for the next fixed step.
+    pub fn advance_rendered_game_warp_gate_animations(&mut self, dt: f32) {
+        if !self.rendered_game_clock || !dt.is_finite() || dt < 0.0 { return; }
+        self.advance_game_warp_gate_animations_by(dt);
+    }
+
+    fn advance_game_warp_gate_animations_by(&mut self, dt: f32) {
         for session in self.game_warp_gate_sessions.values_mut() {
             let opening_remaining = (WARP_GATE_OPENING_SECONDS - session.elapsed).max(0.0);
             session.ready_loop_elapsed += (dt - opening_remaining).max(0.0);
