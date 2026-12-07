@@ -1,6 +1,7 @@
 #if UNITY_EDITOR
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
@@ -15,6 +16,126 @@ using Assets.Scripts.Levels.Commands;
 using Newtonsoft.Json.Linq;
 using UnityEditor;
 using UnityEngine;
+
+/// <summary>Shared source-artifact export routines used by Editor menu items and captures.</summary>
+public static class NativeEditorExportPaths
+{
+    [Serializable]
+    private sealed class Palette
+    {
+        public int schema_version = 1;
+        public string stage_name;
+        public int asteroid_max_speed_exclusive;
+        public int[] prefab_numbers;
+    }
+
+    public static string DirectoryPath
+    {
+        get
+        {
+            string configured = Environment.GetEnvironmentVariable(
+                "BEES_NATIVE_PHYSICAL_EXPORT_DIR");
+            return string.IsNullOrWhiteSpace(configured)
+                ? Path.Combine(Application.dataPath, "native", "assets")
+                : Path.GetFullPath(configured);
+        }
+    }
+
+    public static NativeEditorArtifactReference ExportPhysicsMatrix()
+    {
+        string targetDirectory = DirectoryPath;
+        Directory.CreateDirectory(targetDirectory);
+        string output = Path.Combine(targetDirectory, "unity-physics2d-matrix.json");
+        var builder = new StringBuilder(550);
+        builder.Append("{\n  \"schema_version\": 1,\n  \"rows\": [\n");
+        for (int first = 0; first < 32; first++)
+        {
+            uint mask = 0;
+            for (int second = 0; second < 32; second++)
+                if (!Physics2D.GetIgnoreLayerCollision(first, second))
+                    mask |= 1u << second;
+            builder.Append("    ").Append(mask.ToString(CultureInfo.InvariantCulture))
+                .Append(first == 31 ? "\n" : ",\n");
+        }
+        builder.Append("  ]\n}\n");
+        File.WriteAllText(output, builder.ToString(), new UTF8Encoding(false));
+        return Reference(output);
+    }
+
+    public static NativeEditorArtifactReference ExportStagePalette(
+        Stage stage, bool contentAddressed)
+    {
+        if (stage == null || stage.Prefabs == null ||
+            stage.Prefabs.CollisionAsteroidPrefabs == null ||
+            stage.Prefabs.CollisionAsteroidPrefabs.Count == 0 ||
+            stage.AsteroidMaxSpeed < 0)
+            throw new InvalidOperationException(
+                "Select an authored Stage with a valid collision-asteroid prefab palette.");
+
+        var source = stage.Prefabs.CollisionAsteroidPrefabs;
+        var numbers = new int[source.Count];
+        for (int i = 0; i < source.Count; i++)
+        {
+            GameObject prefab = source[i];
+            if (prefab == null || prefab.GetComponent<CollisionAsteroid>() == null ||
+                !prefab.name.StartsWith("Asteroid ", StringComparison.Ordinal) ||
+                !int.TryParse(prefab.name.Substring("Asteroid ".Length), out int number) ||
+                number < 1 || number > 28)
+                throw new InvalidOperationException(
+                    "Missing or unrecognized full CollisionAsteroid prefab at index " + i);
+            numbers[i] = number;
+        }
+        string stageName = stage.gameObject.name;
+        if (string.IsNullOrWhiteSpace(stageName))
+            throw new InvalidOperationException("Stage requires an authored name.");
+
+        var safe = new StringBuilder(stageName.Length);
+        foreach (char character in stageName)
+            safe.Append(char.IsLetterOrDigit(character) || character == '-' || character == '_'
+                ? character : '_');
+        string directory = DirectoryPath;
+        Directory.CreateDirectory(directory);
+        string json = JsonUtility.ToJson(new Palette {
+            stage_name = stageName,
+            asteroid_max_speed_exclusive = stage.AsteroidMaxSpeed,
+            prefab_numbers = numbers,
+        }, true) + "\n";
+        string filename = "unity-stage-asteroids-" + safe;
+        byte[] encoded = new UTF8Encoding(false).GetBytes(json);
+        byte[] digest;
+        using (var sha = SHA256.Create()) digest = sha.ComputeHash(encoded);
+        if (contentAddressed)
+            filename += "-" + BitConverter.ToString(digest, 0, 12)
+                .Replace("-", "").ToLowerInvariant();
+        string output = Path.Combine(directory, filename + ".json");
+        if (contentAddressed && File.Exists(output))
+        {
+            if (!string.Equals(File.ReadAllText(output, Encoding.UTF8), json,
+                    StringComparison.Ordinal))
+                throw new IOException("Original Stage palette hash collision: " + output);
+        }
+        else File.WriteAllBytes(output, encoded);
+        Debug.Log("Exported Stage-specific native collision asteroids: " + output);
+        return Reference(output);
+    }
+
+    private static NativeEditorArtifactReference Reference(string path)
+    {
+        byte[] digest;
+        using (var sha = SHA256.Create()) digest = sha.ComputeHash(File.ReadAllBytes(path));
+        return new NativeEditorArtifactReference {
+            file = Path.GetFileName(path),
+            sha256 = BitConverter.ToString(digest).Replace("-", "").ToLowerInvariant(),
+        };
+    }
+}
+
+[Serializable]
+public sealed class NativeEditorArtifactReference
+{
+    public string file;
+    public string sha256;
+}
 
 /// <summary>
 /// Export SOURCE-owned physical scene inputs from a live Unity Level.
@@ -546,6 +667,10 @@ internal static class NativePhysicalSceneExporter
         public string level_name;
         public string file;
         public string sha256;
+        public string physics_matrix_file;
+        public string physics_matrix_sha256;
+        public string stage_palette_file;
+        public string stage_palette_sha256;
     }
 
     [MenuItem("Bees/Native/Export Selected Level Physical Scene")]
@@ -570,9 +695,19 @@ internal static class NativePhysicalSceneExporter
             throw new InvalidOperationException("No active Level exists for native physical capture.");
         Array.Sort(levels, (left, right) =>
             StringComparer.Ordinal.Compare(left.gameObject.name, right.gameObject.name));
+        NativeEditorArtifactReference matrix = NativeEditorExportPaths.ExportPhysicsMatrix();
         var captures = new List<PhysicalCaptureReference>(levels.Length);
         foreach (var level in levels)
-            captures.Add(ExportLevel(level, contentAddressed: true));
+        {
+            NativeEditorArtifactReference palette =
+                NativeEditorExportPaths.ExportStagePalette(level.Stage, contentAddressed: true);
+            PhysicalCaptureReference capture = ExportLevel(level, contentAddressed: true);
+            capture.physics_matrix_file = matrix.file;
+            capture.physics_matrix_sha256 = matrix.sha256;
+            capture.stage_palette_file = palette.file;
+            capture.stage_palette_sha256 = palette.sha256;
+            captures.Add(capture);
+        }
         WriteCaptureIndex(captures);
         AssetDatabase.Refresh();
         Debug.Log("Exported " + levels.Length +
@@ -1569,11 +1704,7 @@ internal static class NativePhysicalSceneExporter
 
     private static string PhysicalExportDirectory()
     {
-        string overrideDirectory = Environment.GetEnvironmentVariable(
-            "BEES_NATIVE_PHYSICAL_EXPORT_DIR");
-        return string.IsNullOrWhiteSpace(overrideDirectory)
-            ? Path.Combine(Application.dataPath, "native", "assets")
-            : Path.GetFullPath(overrideDirectory);
+        return NativeEditorExportPaths.DirectoryPath;
     }
 
     private static void WriteCaptureIndex(List<PhysicalCaptureReference> captures)
@@ -1629,7 +1760,24 @@ internal static class NativePhysicalSceneExporter
         // campaign manifest can select the intended physical snapshot by
         // hash. Re-exporting identical content refreshes its one index row.
         // Uncatalogued scenes (ID -1) remain separate entries.
-        string key = capture.source_level_options_id + ":" + capture.sha256;
+        string key = capture.source_level_options_id + ":" + capture.sha256 + ":" +
+            capture.physics_matrix_sha256 + ":" + capture.stage_palette_sha256;
+        if (capture.source_level_options_id >= 0 &&
+            !string.IsNullOrEmpty(capture.physics_matrix_sha256) &&
+            !string.IsNullOrEmpty(capture.stage_palette_sha256))
+        {
+            int legacy = captures.FindIndex(previous =>
+                previous.source_level_options_id == capture.source_level_options_id &&
+                previous.sha256 == capture.sha256 &&
+                (string.IsNullOrEmpty(previous.physics_matrix_sha256) ||
+                 string.IsNullOrEmpty(previous.stage_palette_sha256)));
+            if (legacy >= 0)
+            {
+                captures[legacy] = capture;
+                positions[key] = legacy;
+                return;
+            }
+        }
         if (capture.source_level_options_id >= 0 &&
             positions.TryGetValue(key, out int position))
         {
