@@ -1725,7 +1725,7 @@ impl NativeClient {
         } else { None };
         let retreat_button = retreat_side.and_then(|_| {
             let (width, height) = self.renderer.size();
-            crate::presentation::retreat_button_rect(width, height, 54)
+            crate::presentation::retreat_button_rect(width, height, 82)
         });
         let pointer_over_retreat = retreat_button.is_some_and(|rect|
             self.window.get_mouse_pos(MouseMode::Discard).is_some_and(|(x, y)| rect.contains(x, y)));

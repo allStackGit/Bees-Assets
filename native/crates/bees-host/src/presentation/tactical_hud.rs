@@ -287,7 +287,7 @@ pub(crate) fn hud_button_clicked(pressed: &mut bool, hovered: bool,
 /// never interpret a click as a command in a spectator or inactive World.
 #[cfg(feature = "client")]
 pub(crate) fn retreat_button_rect(width: usize, height: usize, top: usize) -> Option<HudRect> {
-    if width < 760 || height < 420 || top + 27 > height { return None; }
+    if width < 760 || height < top.saturating_add(27) { return None; }
     let right = width.saturating_sub(20);
     let left = right.saturating_sub(210);
     Some(HudRect { left, top, right, bottom: top + 27 })
