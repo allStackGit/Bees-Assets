@@ -468,7 +468,7 @@ namespace Assets.Scripts.Levels
                     break;
             }
 
-            ship.transform.SetParent(Level.Map.Transform);
+            Assets.Scripts.Levels.Level.AttachArenaObject(ship.transform, Level.Map.Transform);
             return ship;
         }
     }
