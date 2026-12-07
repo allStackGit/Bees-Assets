@@ -4,14 +4,14 @@
 //!   Sprites/Projectiles/Animations/Frigate Rocket Explosion.anim
 //!   Sprites/Projectiles/Animations/Fireship Explosion.anim
 //!   Sprites/Objects/Fire Tank Explosion.anim
-//! Imported into native/assets/projectile-colliders.json. These gameplay
-//! events are not rendered animation frames: changing the collision radius,
-//! disabling damage, and ending a projectile affect both graphics and RL.
+//! Imported into native/assets/projectile-colliders.json. Gameplay advances
+//! the clip on rendered scaled time, then applies due radius, damage and end
+//! events at the next physics boundary shared with training.
 //!
 //! Each projectile keeps only a clock and an index into immutable shared
 //! events. No event lists are allocated during stepping or on each spawn.
-//! The caller uses the same simulation clock as other gameplay systems;
-//! Unity Animator.Update / FixedUpdate ordering still requires parity checks.
+//! Each projectile keeps only its clock, event index, and the small queue of
+//! animation events waiting for the next physics boundary.
 
 use std::sync::Arc;
 
@@ -35,6 +35,10 @@ pub struct ExplosionTimeline {
     events: Arc<[ExplosionEvent]>,
     elapsed_seconds: f32,
     next_event: usize,
+    #[serde(default)]
+    pending_rendered_actions: Vec<ExplosionAction>,
+    #[serde(default)]
+    pending_rendered_action_index: usize,
 }
 
 impl ExplosionTimeline {
@@ -43,6 +47,10 @@ impl ExplosionTimeline {
     pub fn valid_recovery(&self, authored: &[ExplosionEvent]) -> bool {
         self.elapsed_seconds.is_finite() && self.elapsed_seconds >= 0.0 &&
         self.next_event <= self.events.len() &&
+            self.pending_rendered_action_index <= self.pending_rendered_actions.len() &&
+            self.pending_rendered_actions.iter().all(|action|
+                self.events[..self.next_event].iter().any(|event| event.action == *action)
+            ) &&
         self.events.as_ref() == authored
     }
 
@@ -51,6 +59,8 @@ impl ExplosionTimeline {
             events,
             elapsed_seconds: 0.0,
             next_event: 0,
+            pending_rendered_actions: Vec::new(),
+            pending_rendered_action_index: 0,
         }
     }
 
@@ -69,6 +79,8 @@ impl ExplosionTimeline {
             return false;
         }
         self.elapsed_seconds = elapsed_seconds;
+        self.pending_rendered_actions.clear();
+        self.pending_rendered_action_index = 0;
         self.next_event = self.events.iter()
             // Reapplying an event on its exact timestamp is idempotent and
             // handles Unity snapshots taken before a time-zero animation
@@ -80,6 +92,28 @@ impl ExplosionTimeline {
 
     pub fn advance(&mut self, dt: f32) {
         self.elapsed_seconds += dt;
+    }
+
+    pub fn advance_rendered(&mut self, dt: f32) {
+        if self.pending_rendered_actions[self.pending_rendered_action_index..]
+            .contains(&ExplosionAction::Kill)
+        { return; }
+        self.advance(dt);
+        while let Some(action) = self.take_due() {
+            self.pending_rendered_actions.push(action);
+            if action == ExplosionAction::Kill { break; }
+        }
+    }
+
+    pub fn take_rendered_action(&mut self) -> Option<ExplosionAction> {
+        let action = self.pending_rendered_actions
+            .get(self.pending_rendered_action_index).copied()?;
+        self.pending_rendered_action_index += 1;
+        if self.pending_rendered_action_index == self.pending_rendered_actions.len() {
+            self.pending_rendered_actions.clear();
+            self.pending_rendered_action_index = 0;
+        }
+        Some(action)
     }
 
     /// Return one event at a time. The world applies each effect and may

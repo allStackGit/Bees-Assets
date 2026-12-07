@@ -739,6 +739,14 @@ impl CombatProjectile {
         }
     }
 
+    fn next_rendered_explosion_action(&mut self) -> Option<ExplosionAction> {
+        if let ImpactBehavior::Explosion { timeline, .. } = &mut self.behavior {
+            timeline.take_rendered_action()
+        } else {
+            None
+        }
+    }
+
     fn next_explosion_action(&mut self) -> Option<ExplosionAction> {
         if let ImpactBehavior::Explosion { timeline, .. } = &mut self.behavior {
             timeline.take_due()
@@ -5767,6 +5775,7 @@ impl CombatWorld {
     /// All due events are consumed in clip order; callbacks can affect
     /// broadphase contacts during the physics step immediately below.
     fn update_explosion_timelines(&mut self, dt: f32) -> Result<(), CombatWorldError> {
+        let rendered_clock = self.rendered_game_clock;
         let mut slot = 0;
         while slot < self.physics.active_projectile_indices().len() {
             let index = self.physics.active_projectile_indices()[slot];
@@ -5774,39 +5783,54 @@ impl CombatWorld {
                 slot += 1;
                 continue;
             }
-            self.projectiles[index].advance_explosion_timeline(dt);
-            while let Some(action) = self.projectiles[index].next_explosion_action() {
-                match action {
-                    ExplosionAction::SetRadius(radius) => {
-                        let offset = match self.physics.projectiles()[index].shape() {
-                            Some(ShipShape::Circle { offset, .. }) => *offset,
-                            _ => return Err(CombatWorldError::Physics(
-                                PhysicsError::InvalidCollider,
-                            )),
-                        };
-                        self.physics.projectiles_mut()[index].replace_shape(
-                            Some(ShipShape::Circle { offset, radius }),
-                        )?;
-                    }
-                    ExplosionAction::SetHarmless => {
-                        self.projectiles[index].set_explosion_harmless(true);
-                    }
-                    ExplosionAction::Kill => {
-                        // This is the same idempotent cleanup used for an
-                        // explicit end, including transferred reservations
-                        // and pooled physical/metadata storage.
-                        self.end_projectile(index);
-                        break;
-                    }
-                }
+            if !rendered_clock {
+                self.projectiles[index].advance_explosion_timeline(dt);
             }
+            let alive = self.apply_due_explosion_actions(index, rendered_clock)?;
             // Kill removes this sorted slot; visit the next element which
             // shifted into its place without skipping a live explosion.
-            if self.physics.projectiles()[index].active {
+            if alive && self.physics.projectiles()[index].active {
                 slot += 1;
             }
         }
         Ok(())
+    }
+
+    fn apply_due_explosion_actions(&mut self, index: usize, rendered_clock: bool)
+        -> Result<bool, CombatWorldError>
+    {
+        loop {
+            let action = if rendered_clock {
+                self.projectiles[index].next_rendered_explosion_action()
+            } else {
+                self.projectiles[index].next_explosion_action()
+            };
+            let Some(action) = action else { break };
+            match action {
+                ExplosionAction::SetRadius(radius) => {
+                    let offset = match self.physics.projectiles()[index].shape() {
+                        Some(ShipShape::Circle { offset, .. }) => *offset,
+                        _ => return Err(CombatWorldError::Physics(
+                            PhysicsError::InvalidCollider,
+                        )),
+                    };
+                    self.physics.projectiles_mut()[index].replace_shape(
+                        Some(ShipShape::Circle { offset, radius }),
+                    )?;
+                }
+                ExplosionAction::SetHarmless => {
+                    self.projectiles[index].set_explosion_harmless(true);
+                }
+                ExplosionAction::Kill => {
+                    // This is the same idempotent cleanup used for an
+                    // explicit end, including transferred reservations
+                    // and pooled physical/metadata storage.
+                    self.end_projectile(index);
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
 
     fn live_bomb_target_pose(&self, fuse: &StrikerBombFuse) -> Option<Pose> {
@@ -5918,7 +5942,7 @@ impl CombatWorld {
         Ok(())
     }
 
-    /// Gameplay rocket and StrikerBomb Level timers use rendered scaled
+    /// Gameplay rocket, StrikerBomb, and explosion animation timers use rendered scaled
     /// time. Their state is advanced now and applied before the next physics
     /// integration, so collision and target mutations remain centralized.
     pub fn advance_rendered_game_projectile_timers(&mut self, dt: f32) {
@@ -5932,8 +5956,11 @@ impl CombatWorld {
                     if let Some(due) = acceleration_timer.begin_update(dt) {
                         acceleration_timer.finish_update(due);
                         *pending_rendered_accelerations =
-                            pending_rendered_accelerations.saturating_add(1);
+                            (*pending_rendered_accelerations).saturating_add(1);
                     }
+                }
+                ImpactBehavior::Explosion { timeline, .. } => {
+                    timeline.advance_rendered(dt);
                 }
                 _ => {}
             }
