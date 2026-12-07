@@ -2296,13 +2296,12 @@ impl NativeRemotePlay {
         side: i32, action: &NativePlayerInput) -> bool
     {
         use bees_gameplay::player_inputs::NativePlayerSupportAction as Action;
-        let (support, demolition_center) = match action {
+        let (support, map_object_target) = match action {
             NativePlayerInput::Support(input) => {
                 if matches!(&input.action, Action::Hold | Action::Patrol { .. }) { return true; }
                 (Some(&input.action), None)
             }
             NativePlayerInput::Fire(input) if input.target_map_object_id.is_some() => {
-                self.measurements.map_object_fire_visibility_checks += 1;
                 let Some(target) = input.target_map_object_id.filter(|_| input.target.is_none())
                     else {
                         self.measurements.map_object_fire_visibility_denied += 1;
@@ -2313,24 +2312,34 @@ impl NativeRemotePlay {
                     self.measurements.map_object_fire_visibility_denied += 1;
                     return false;
                 }
-                let Some(body) = view.combat.obstacle_body(target)
+                let Some(_) = view.combat.obstacle_body(target)
                     .filter(|body| body.active &&
                         view.combat.map_object(target).is_some_and(|object| object.health > 0))
                     else {
                         self.measurements.map_object_fire_visibility_denied += 1;
                         return false;
                     };
-                (None, Some(body.pose.position))
+                (None, Some(target))
             }
             _ => return true,
         };
         let fog = view.player_authority.player_fog_of_war_enabled();
         // Do not use fading sources from another World/episode.
-        if fog && self.last_state != Some((view.world_id.0, view.episode_revision)) {
-            if demolition_center.is_some() {
+        if fog && self.last_state != Some((view.world_id.0, view.episode_revision)) &&
+            support.is_some()
+        { return false; }
+        if let Some(target) = map_object_target {
+            self.measurements.map_object_fire_visibility_checks += 1;
+            let visible = if fog {
+                view.combat.range_visible_map_objects_for_side(side)
+                    .is_some_and(|ids| ids.contains(&target))
+            } else {
+                view.combat.range_visible_map_object_ids().contains(&target)
+            };
+            if !visible {
                 self.measurements.map_object_fire_visibility_denied += 1;
             }
-            return false;
+            return visible;
         }
         let sources = if fog {
             let sight = self.fog_by_side.entry(side).or_default();
@@ -2340,14 +2349,6 @@ impl NativeRemotePlay {
             sight.advance(view, side, &mut self.measurements);
             Some(sight.sources(view, &mut self.measurements))
         } else { None };
-        if let Some(center) = demolition_center {
-            let visible = sources.as_ref().is_none_or(|sight|
-                sight.covers(center, &mut self.measurements));
-            if !visible {
-                self.measurements.map_object_fire_visibility_denied += 1;
-            }
-            return visible;
-        }
         let mut ship_visible = |id: i64, friendly: bool, ship_type: Option<u8>| {
             let Some(ship) = view.combat.ship(id) else { return false };
             let Some(body) = view.combat.ship_body(id) else { return false };
