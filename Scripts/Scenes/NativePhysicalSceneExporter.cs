@@ -2111,10 +2111,11 @@ internal static class NativePhysicalSceneExporter
                         entity.collider_paths.Add(exported);
                 }
             }
-            else if (obstacle.Collider is BoxCollider2D box)
+            else if (obstacle.Collider is BoxCollider2D ||
+                obstacle.Collider is CapsuleCollider2D)
             {
                 SourceCollider shape = ExportColliderShape(
-                    map, box, entity.position, entity.rotation_degrees);
+                    map, obstacle.Collider, entity.position, entity.rotation_degrees);
                 entity.kind = shape.kind;
                 entity.collider_vertices = shape.vertices;
                 entity.collider_paths = shape.paths;
@@ -2134,7 +2135,7 @@ internal static class NativePhysicalSceneExporter
             else
             {
                 throw new InvalidOperationException(
-                    "Only primary BoxCollider2D, PolygonCollider2D or CircleCollider2D shapes can be imported: " +
+                    "Only primary BoxCollider2D, CapsuleCollider2D, PolygonCollider2D or CircleCollider2D shapes can be imported: " +
                     obstacle.name);
             }
         }
@@ -2608,6 +2609,19 @@ internal static class NativePhysicalSceneExporter
                     rootRotation, rounded, shape.vertices);
             }
         }
+        else if (collider is CapsuleCollider2D capsule)
+        {
+            if (!IsFinite(capsule.size.x) || !IsFinite(capsule.size.y) ||
+                capsule.size.x <= 0f || capsule.size.y <= 0f ||
+                !IsFinite(capsule.offset.x) || !IsFinite(capsule.offset.y) ||
+                (capsule.direction != CapsuleDirection2D.Horizontal &&
+                 capsule.direction != CapsuleDirection2D.Vertical))
+                throw new InvalidOperationException(
+                    "Invalid authored CapsuleCollider2D dimensions or offset: " + collider.name);
+            shape.kind = "polygon";
+            ExportColliderVertices(map, capsule, rootPosition,
+                rootRotation, CapsuleColliderVertices(capsule), shape.vertices);
+        }
         else if (collider is PolygonCollider2D polygon)
         {
             if (polygon.pathCount < 1)
@@ -2692,6 +2706,44 @@ internal static class NativePhysicalSceneExporter
         if (points.Count > 1 && (points[0] - points[points.Count - 1]).sqrMagnitude <= 1e-8f)
             points.RemoveAt(points.Count - 1);
         return points.ToArray();
+    }
+
+    // CapsuleCollider2D is a straight segment swept by its perpendicular
+    // radius. Export its convex outline through the same transformed polygon
+    // path used by PolygonCollider2D; sixteen chords per semicircle keep the
+    // bounded collision error small without adding a second native shape type.
+    private static Vector2[] CapsuleColliderVertices(CapsuleCollider2D capsule)
+    {
+        Vector2 half = capsule.size * 0.5f;
+        Vector2 center = capsule.offset;
+        bool horizontal = capsule.direction == CapsuleDirection2D.Horizontal;
+        float radius = horizontal ? half.y : half.x;
+        float segment = Mathf.Max(0f, (horizontal ? half.x : half.y) - radius);
+        Vector2 firstCenter = center + (horizontal
+            ? new Vector2(segment, 0f) : new Vector2(0f, segment));
+        Vector2 secondCenter = center - (horizontal
+            ? new Vector2(segment, 0f) : new Vector2(0f, segment));
+        float firstAngle = horizontal ? -90f : 0f;
+        float secondAngle = horizontal ? 90f : 180f;
+        var points = new List<Vector2>(32);
+        AddCapsuleArc(points, firstCenter, radius, firstAngle);
+        AddCapsuleArc(points, secondCenter, radius, secondAngle);
+        if (points.Count > 1 && (points[0] - points[points.Count - 1]).sqrMagnitude <= 1e-8f)
+            points.RemoveAt(points.Count - 1);
+        return points.ToArray();
+    }
+
+    private static void AddCapsuleArc(
+        List<Vector2> points, Vector2 center, float radius, float startDegrees)
+    {
+        for (int step = 0; step <= 16; step++)
+        {
+            float angle = (startDegrees + step * 180f / 16f) * Mathf.Deg2Rad;
+            Vector2 point = center + radius *
+                new Vector2(Mathf.Cos(angle), Mathf.Sin(angle));
+            if (points.Count == 0 || (point - points[points.Count - 1]).sqrMagnitude > 1e-8f)
+                points.Add(point);
+        }
     }
 
     private static List<SourceSelfWeapon> ExportNonTurretSelfWeapons(Ship ship)
