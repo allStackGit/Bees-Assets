@@ -3116,6 +3116,11 @@ pub(super) fn archive(
     if matches!(environment.mining, MiningField::Original) {
         scene["activate_mining"] = json!(true);
         scene["randomize_mining_asteroids"] = json!(true);
+        scene["mining_asteroid_spawn_count_range"] = json!([1, 5]);
+    } else {
+        // Do not inherit an old random-field range from a copied source scene
+        // when this generated battle uses fixed or disabled mining.
+        scene["mining_asteroid_spawn_count_range"] = Value::Null;
     }
     if let MiningField::Fixed(ore_count) = environment.mining {
         // Duplicate the original authenticated physical mining collider
