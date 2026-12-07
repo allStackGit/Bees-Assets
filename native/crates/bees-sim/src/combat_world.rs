@@ -5292,6 +5292,22 @@ impl CombatWorld {
         self.add_obstacle(obstacle, body)
     }
 
+    /// Spawn live Unity-authored polygon paths without a prefab catalog entry.
+    /// Preserve every collider island, its exact source layer and obstacle kind.
+    pub fn spawn_live_polygon_obstacle(
+        &mut self, entity_id: i64, pose: Pose, layer: u8,
+        kind: ObstacleKind, paths: Vec<Vec<Vec2>>,
+    ) -> Result<(), CombatWorldError> {
+        if !matches!(kind, ObstacleKind::StaticObstacle | ObstacleKind::MapBorder) {
+            return Err(CombatWorldError::InvalidObstacle);
+        }
+        let shape = crate::polygon_obstacle_assets::live_polygon_shape(paths)
+            .map_err(|_| CombatWorldError::InvalidObstacle)?;
+        let body = ObstacleBody::new(entity_id, pose, layer, shape, Vec2::ZERO, 0.0)?;
+        let obstacle = CombatObstacle { entity_id, kind, vitals: None, size_class: 0 };
+        self.add_obstacle(obstacle, body)
+    }
+
     /// Obstacles use the same world-local geometry and collision matrix
     /// as ships and projectiles. Callers MUST supply the actual obstacle
     /// collider: this path never substitutes a bounding-circle heuristic.

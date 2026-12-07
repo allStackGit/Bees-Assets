@@ -1947,7 +1947,9 @@ impl NativePhysicalScene {
             NativeAuthoredEntity::BoxObstacle { entity_id, obstacle_kind, .. }
                 if *obstacle_kind == bees_sim::obstacle::ObstacleKind::StaticObstacle =>
                 Some(*entity_id),
-            NativeAuthoredEntity::PolygonObstacle { entity_id, .. } => Some(*entity_id),
+            NativeAuthoredEntity::PolygonObstacle { entity_id, obstacle_kind, .. }
+                if *obstacle_kind == bees_sim::obstacle::ObstacleKind::StaticObstacle =>
+                    Some(*entity_id),
             _ => None,
         }).collect::<HashSet<_>>();
         if scene.entities.iter().any(|entity| match entity {

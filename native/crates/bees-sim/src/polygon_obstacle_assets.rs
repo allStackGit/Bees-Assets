@@ -109,6 +109,8 @@ impl PolygonObstacleCatalog {
         self.health_by_name.get(name.unwrap_or("Polygon Obstacle")).copied()
     }
 
+    pub fn collision_layer(&self) -> u8 { self.collision_layer }
+
     /// All worlds share the same immutable collider vertices. The level
     /// supplies optional placement, never a substitute approximate hull.
     pub fn prepare_spawn(
@@ -175,18 +177,7 @@ impl PolygonObstacleCatalog {
     pub fn prepare_spawn_live_paths(
         &self, entity_id: i64, pose: Pose, paths: Vec<Vec<Vec2>>,
     ) -> Result<(CombatObstacle, ObstacleBody), PolygonObstacleAssetError> {
-        if paths.is_empty() || paths.iter().map(Vec::len).sum::<usize>() > 8192 ||
-            paths.iter().any(|vertices| vertices.len() < 3 ||
-                vertices.iter().any(|v| !v.is_finite()))
-        {
-            return Err(PolygonObstacleAssetError::InvalidAsset);
-        }
-        let shape = if paths.len() == 1 {
-            ShipShape::Polygon(Arc::from(paths.into_iter().next().unwrap().into_boxed_slice()))
-        } else {
-            ShipShape::CompoundPolygon(Arc::from(paths.into_iter().map(|path|
-                Arc::from(path.into_boxed_slice())).collect::<Vec<_>>().into_boxed_slice()))
-        };
+        let shape = live_polygon_shape(paths)?;
         self.prepare_spawn_with_shape(
             entity_id, Some(pose), shape,
         )
@@ -212,4 +203,19 @@ impl PolygonObstacleCatalog {
         };
         Ok((obstacle, body))
     }
+}
+
+pub fn live_polygon_shape(paths: Vec<Vec<Vec2>>) -> Result<ShipShape, PolygonObstacleAssetError> {
+    if paths.is_empty() || paths.iter().map(Vec::len).sum::<usize>() > 8192 ||
+        paths.iter().any(|vertices| vertices.len() < 3 ||
+            vertices.iter().any(|v| !v.is_finite()))
+    {
+        return Err(PolygonObstacleAssetError::InvalidAsset);
+    }
+    Ok(if paths.len() == 1 {
+        ShipShape::Polygon(Arc::from(paths.into_iter().next().unwrap().into_boxed_slice()))
+    } else {
+        ShipShape::CompoundPolygon(Arc::from(paths.into_iter().map(|path|
+            Arc::from(path.into_boxed_slice())).collect::<Vec<_>>().into_boxed_slice()))
+    })
 }

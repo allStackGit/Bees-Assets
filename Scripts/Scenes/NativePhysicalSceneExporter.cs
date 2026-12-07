@@ -1985,7 +1985,7 @@ internal static class NativePhysicalSceneExporter
             layer = obstacle.Collider.gameObject.layer,
             kills_ships_on_contact = obstacle is StaticObstacle staticObstacle &&
                 !(obstacle is MapBorder) && staticObstacle.KillsShipsOnContact,
-            is_map_border = obstacle is MapBorder
+            is_map_border = obstacle.ObstacleType == ConfigData.ObstacleTypes.MapBorder
         };
         if (obstacle is MiningAsteroid)
         {
@@ -2069,50 +2069,50 @@ internal static class NativePhysicalSceneExporter
                     entity.shard_family_id = familyId;
             }
         }
-        else if (prefab.name == "Polygon Obstacle")
+        else if (obstacle.ObstacleType == ConfigData.ObstacleTypes.StaticObstacle ||
+            obstacle.ObstacleType == ConfigData.ObstacleTypes.MapBorder)
         {
-            if (!(obstacle.Collider is PolygonCollider2D polygon) ||
-                polygon.pathCount < 1)
+            if (obstacle.Collider is PolygonCollider2D polygon)
+            {
+                if (polygon.pathCount < 1)
+                    throw new InvalidOperationException(
+                        "An actual primary PolygonCollider2D path is required: " +
+                        obstacle.name);
+                entity.kind = "polygon";
+                for (int path = 0; path < polygon.pathCount; path++)
+                {
+                    Vector2[] points = polygon.GetPath(path);
+                    for (int i = 0; i < points.Length; i++)
+                        points[i] += polygon.offset;
+                    var exported = new SourceColliderPath();
+                    ExportColliderVertices(map, polygon, entity.position,
+                        entity.rotation_degrees, points, exported.vertices);
+                    if (path == 0)
+                        entity.collider_vertices.AddRange(exported.vertices);
+                    if (polygon.pathCount > 1)
+                        entity.collider_paths.Add(exported);
+                }
+            }
+            else if (obstacle.Collider is BoxCollider2D box && box.edgeRadius == 0f)
+            {
+                entity.kind = "box";
+                Vector2 half = box.size * 0.5f;
+                Vector2 center = box.offset;
+                Vector2[] corners = {
+                    center + new Vector2(-half.x, -half.y),
+                    center + new Vector2(half.x, -half.y),
+                    center + new Vector2(half.x, half.y),
+                    center + new Vector2(-half.x, half.y)
+                };
+                ExportColliderVertices(map, box, entity.position,
+                    entity.rotation_degrees, corners, entity.collider_vertices);
+            }
+            else
             {
                 throw new InvalidOperationException(
-                    "An actual primary PolygonCollider2D path is required: " +
+                    "Only primary BoxCollider2D or PolygonCollider2D shapes can be imported: " +
                     obstacle.name);
             }
-            entity.kind = "polygon";
-            for (int path = 0; path < polygon.pathCount; path++)
-            {
-                Vector2[] points = polygon.GetPath(path);
-                for (int i = 0; i < points.Length; i++)
-                    points[i] += polygon.offset;
-                var exported = new SourceColliderPath();
-                ExportColliderVertices(map, polygon, entity.position,
-                    entity.rotation_degrees, points, exported.vertices);
-                if (path == 0)
-                    entity.collider_vertices.AddRange(exported.vertices);
-                if (polygon.pathCount > 1)
-                    entity.collider_paths.Add(exported);
-            }
-        }
-        else if (obstacle is StaticObstacle || obstacle is MapBorder)
-        {
-            if (!(obstacle.Collider is BoxCollider2D box) ||
-                box.edgeRadius != 0f)
-            {
-                throw new InvalidOperationException(
-                    "Only exact unrounded primary BoxCollider2D " +
-                    "can be imported: " + obstacle.name);
-            }
-            entity.kind = "box";
-            Vector2 half = box.size * 0.5f;
-            Vector2 center = box.offset;
-            Vector2[] corners = {
-                center + new Vector2(-half.x, -half.y),
-                center + new Vector2(half.x, -half.y),
-                center + new Vector2(half.x, half.y),
-                center + new Vector2(-half.x, half.y)
-            };
-            ExportColliderVertices(map, box, entity.position,
-                entity.rotation_degrees, corners, entity.collider_vertices);
         }
         else
         {

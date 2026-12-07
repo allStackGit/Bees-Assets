@@ -3013,31 +3013,37 @@ impl NativePhysicalScene {
         for entity in &self.entities {
             let body = match entity {
                 NativeAuthoredEntity::BoxObstacle {
-                    entity_id, prefab_name, pose, live_corners, ..
+                    entity_id, prefab_name, collision_layer, pose, live_corners, ..
                 } => {
-                    let asset = assets.box_catalog().by_name(prefab_name)
-                        .ok_or(invalid("Stage box obstacle prefab is absent"))?;
                     if let Some(corners) = live_corners {
-                        let position = pose.unwrap_or(asset.default_pose);
-                        asset.prepare_spawn_live_box(
-                            *entity_id, position, *corners,
-                        ).map_err(|_| invalid("Stage box collider is invalid"))?.1
+                        let position = pose.ok_or(invalid("Stage box lacks its world transform"))?;
+                        let shape = bees_sim::box_obstacle_assets::live_box_shape(*corners)
+                            .map_err(|_| invalid("Stage box collider is invalid"))?;
+                        bees_sim::physics::ObstacleBody::new(
+                            *entity_id, position, *collision_layer, shape,
+                            Vec2::ZERO, 0.0,
+                        ).map_err(|_| invalid("Stage box collider is invalid"))?
                     } else {
+                        let asset = assets.box_catalog().by_name(prefab_name)
+                            .ok_or(invalid("Stage box obstacle prefab is absent"))?;
                         asset.prepare_spawn(*entity_id, *pose)
                             .map_err(|_| invalid("Stage box collider is invalid"))?.1
                     }
                 }
                 NativeAuthoredEntity::PolygonObstacle {
-                    entity_id, pose, live_paths, ..
+                    entity_id, collision_layer, pose, live_paths, ..
                 } => {
                     let catalog = assets.polygon_catalog();
                     if let Some(paths) = live_paths {
                         let position = pose.ok_or(invalid(
                             "Stage polygon lacks its world transform",
                         ))?;
-                        catalog.prepare_spawn_live_paths(
-                            *entity_id, position, paths.clone(),
-                        ).map_err(|_| invalid("Stage polygon collider is invalid"))?.1
+                        let shape = bees_sim::polygon_obstacle_assets::live_polygon_shape(paths.clone())
+                            .map_err(|_| invalid("Stage polygon collider is invalid"))?;
+                        bees_sim::physics::ObstacleBody::new(
+                            *entity_id, position, *collision_layer, shape,
+                            Vec2::ZERO, 0.0,
+                        ).map_err(|_| invalid("Stage polygon collider is invalid"))?
                     } else {
                         catalog.prepare_spawn(*entity_id, *pose)
                             .map_err(|_| invalid("Stage polygon collider is invalid"))?.1
@@ -4660,7 +4666,8 @@ impl NativePhysicalScene {
             let is_static = match found {
                 Some(NativeAuthoredEntity::BoxObstacle { obstacle_kind, .. }) =>
                     *obstacle_kind == ObstacleKind::StaticObstacle,
-                Some(NativeAuthoredEntity::PolygonObstacle { .. }) => true,
+                Some(NativeAuthoredEntity::PolygonObstacle { obstacle_kind, .. }) =>
+                    *obstacle_kind == ObstacleKind::StaticObstacle,
                 _ => false,
             };
             if !is_static {
@@ -4675,6 +4682,8 @@ impl NativePhysicalScene {
             let found = self.entities.iter().find(|entity| entity.entity_id() == id);
             let is_border = match found {
                 Some(NativeAuthoredEntity::BoxObstacle { obstacle_kind, .. }) =>
+                    *obstacle_kind == ObstacleKind::MapBorder,
+                Some(NativeAuthoredEntity::PolygonObstacle { obstacle_kind, .. }) =>
                     *obstacle_kind == ObstacleKind::MapBorder,
                 _ => false,
             };
@@ -5182,6 +5191,8 @@ impl NativePhysicalScene {
                     placement.authored_health.unwrap_or(authored_health).max(1));
             self.entities.push(NativeAuthoredEntity::PolygonObstacle {
                 entity_id: placement.entity_id,
+                obstacle_kind: ObstacleKind::StaticObstacle,
+                collision_layer: polygons.collision_layer(),
                 kills_ships_on_contact: placement.kills_ships_on_contact,
                 pose: Some(Pose {
                     position: Vec2::new(placement.position[0], placement.position[1]),
@@ -7119,18 +7130,11 @@ impl NativePhysicalScene {
             {
                 return Err(NativeSnapshotError::InvalidObstacle(obstacle.entity_id));
             }
-            // Source RlOneVsOneEpisodeCoordinator uses OriginalHealth
-            // when positive, then current Health, clamped to at least one.
-            // These are reward-only immutable inputs, not duplicated
-            // mutable obstacle health or a second collision registry.
-            if matches!(obstacle.kind.as_str(), "box" | "polygon") {
-                let value = if obstacle.effective_max_health > 0 {
-                    obstacle.effective_max_health
-                } else {
-                    obstacle.health
-                }.max(1);
-                source_static_discovery_values.insert(obstacle.entity_id, value);
-            }
+            let source_static_health = if obstacle.effective_max_health > 0 {
+                obstacle.effective_max_health
+            } else {
+                obstacle.health
+            }.max(1);
             let entity = match obstacle.kind.as_str() {
                 "box" => {
                     if obstacle.collider_vertices.len() != 4 || obstacle.layer >= 32 {
@@ -7143,6 +7147,12 @@ impl NativePhysicalScene {
                             .map(|asset| asset.kind)
                             .ok_or(NativeSnapshotError::InvalidObstacle(obstacle.entity_id))?,
                     };
+                    if obstacle_kind == ObstacleKind::StaticObstacle {
+                        // Source reward health remains immutable metadata;
+                        // it is not a second mutable obstacle-health store.
+                        source_static_discovery_values
+                            .insert(obstacle.entity_id, source_static_health);
+                    }
                     let mut corners = [Vec2::ZERO; 4];
                     for (target, source) in corners.iter_mut()
                         .zip(obstacle.collider_vertices.iter())
@@ -7160,6 +7170,18 @@ impl NativePhysicalScene {
                     }
                 },
                 "polygon" => {
+                    if obstacle.layer >= 32 {
+                        return Err(NativeSnapshotError::InvalidObstacle(obstacle.entity_id));
+                    }
+                    let obstacle_kind = match obstacle.is_map_border {
+                        Some(true) => ObstacleKind::MapBorder,
+                        Some(false) => ObstacleKind::StaticObstacle,
+                        None => ObstacleKind::StaticObstacle,
+                    };
+                    if obstacle_kind == ObstacleKind::StaticObstacle {
+                        source_static_discovery_values
+                            .insert(obstacle.entity_id, source_static_health);
+                    }
                     let paths = if obstacle.collider_paths.is_empty() {
                         vec![obstacle.collider_vertices.iter()
                             .map(|point| point.into_vec()).collect()]
@@ -7177,6 +7199,8 @@ impl NativePhysicalScene {
                     }
                     NativeAuthoredEntity::PolygonObstacle {
                         entity_id: obstacle.entity_id,
+                        obstacle_kind,
+                        collision_layer: obstacle.layer,
                         pose: Some(pose),
                         live_paths: Some(paths),
                         kills_ships_on_contact: obstacle.kills_ships_on_contact,
@@ -7629,8 +7653,10 @@ impl NativePhysicalScene {
         // Never quietly point a blast at a nonexistent/other-kind entity.
         let static_obstacle_ids: HashSet<i64> = entities.iter()
             .filter_map(|entity| match entity {
-                NativeAuthoredEntity::BoxObstacle { entity_id, .. } |
-                NativeAuthoredEntity::PolygonObstacle { entity_id, .. } =>
+                NativeAuthoredEntity::BoxObstacle { entity_id, obstacle_kind, .. } |
+                NativeAuthoredEntity::PolygonObstacle { entity_id, obstacle_kind, .. }
+                    if matches!(*obstacle_kind,
+                        ObstacleKind::StaticObstacle | ObstacleKind::MapBorder) =>
                     Some(*entity_id),
                 _ => None,
             }).collect();

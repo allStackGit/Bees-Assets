@@ -155,6 +155,8 @@ pub enum NativeAuthoredEntity {
     },
     PolygonObstacle {
         entity_id: i64,
+        obstacle_kind: ObstacleKind,
+        collision_layer: u8,
         pose: Option<Pose>,
         /// Original source PolygonCollider2D paths in owning obstacle-local
         /// coordinates. Paths stay separate to preserve disjoint islands.
@@ -758,14 +760,15 @@ impl NativeSceneAssets {
                         .map_err(NativeSceneBuildError::Combat)?;
                 }
                 NativeAuthoredEntity::PolygonObstacle {
-                    entity_id, pose, live_paths, kills_ships_on_contact, source_terrain_visual,
+                    entity_id, obstacle_kind, collision_layer, pose, live_paths,
+                    kills_ships_on_contact, source_terrain_visual,
                 } => {
                     if let Some(paths) = live_paths {
                         let pose = pose.ok_or(
                             NativeSceneBuildError::MissingLivePolygonPose(entity_id)
                         )?;
-                        combat.spawn_authored_polygon_obstacle_paths(
-                            self.polygon_catalog(), entity_id, pose, paths,
+                        combat.spawn_live_polygon_obstacle(
+                            entity_id, pose, collision_layer, obstacle_kind, paths,
                         ).map_err(NativeSceneBuildError::Combat)?;
                     } else {
                         combat.spawn_polygon_obstacle(

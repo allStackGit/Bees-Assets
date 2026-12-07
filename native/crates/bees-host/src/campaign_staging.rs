@@ -118,14 +118,20 @@ pub(crate) fn authored_obstacle_bodies(
                     body
                 }
                 NativeAuthoredEntity::PolygonObstacle {
-                    entity_id, pose, live_paths, ..
+                    entity_id, obstacle_kind, collision_layer, pose, live_paths, ..
                 } => {
-                    let catalog = &polygons;
-                    let (_, body) = if let Some(paths) = live_paths {
-                        catalog.prepare_spawn_live_paths(*entity_id,
-                            pose.ok_or("Native level live polygon has no pose")?, paths.clone())
-                    } else { catalog.prepare_spawn(*entity_id, *pose) }
-                        .map_err(|_| "Native level polygon obstacle has invalid geometry")?;
+                    if *obstacle_kind != ObstacleKind::StaticObstacle { continue; }
+                    let body = if let Some(paths) = live_paths {
+                        let shape = bees_sim::polygon_obstacle_assets::live_polygon_shape(paths.clone())
+                            .map_err(|_| "Native level polygon obstacle has invalid geometry")?;
+                        let pose = pose.ok_or("Native level live polygon has no pose")?;
+                        ObstacleBody::new(*entity_id, pose, *collision_layer,
+                            shape, Vec2::ZERO, 0.0)
+                            .map_err(|_| "Native level polygon obstacle has invalid geometry")?
+                    } else {
+                        polygons.prepare_spawn(*entity_id, *pose)
+                            .map_err(|_| "Native level polygon obstacle has invalid geometry")?.1
+                    };
                     body
                 }
                 NativeAuthoredEntity::MapObject { body, .. } |
@@ -159,10 +165,12 @@ pub(crate) fn repair_titania1_fire_tank_links(
     let boxes = BoxObstacleCatalog::embedded().map_err(|_| "Invalid source box assets")?;
     let targets: HashSet<_> = entities.iter().filter_map(|entity| match entity {
         NativeAuthoredEntity::BoxObstacle { entity_id, obstacle_kind, .. } =>
-            matches!(obstacle_kind,
+            matches!(*obstacle_kind,
                 ObstacleKind::StaticObstacle | ObstacleKind::MapBorder)
                 .then_some(*entity_id),
-        NativeAuthoredEntity::PolygonObstacle { entity_id, .. } |
+        NativeAuthoredEntity::PolygonObstacle { entity_id, obstacle_kind, .. }
+            if matches!(*obstacle_kind, ObstacleKind::StaticObstacle | ObstacleKind::MapBorder) =>
+                Some(*entity_id),
         NativeAuthoredEntity::FullCollisionAsteroid { entity_id, .. } => Some(*entity_id),
         NativeAuthoredEntity::MiningAsteroid { obstacle, .. } => Some(obstacle.entity_id),
         NativeAuthoredEntity::AsteroidPiece(piece) => Some(piece.entity_id),
@@ -208,6 +216,21 @@ pub(crate) fn repair_titania1_fire_tank_links(
             asset.prepare_spawn(*entity_id, *pose)
                 .map_err(|_| "Native level border obstacle has invalid geometry")?.1
         };
+        if body.active { candidates.push((body.id, body.pose.position)); }
+    }
+    for entity in entities.iter() {
+        let NativeAuthoredEntity::PolygonObstacle {
+            entity_id, obstacle_kind, collision_layer, pose, live_paths, ..
+        } = entity else { continue; };
+        if *obstacle_kind != ObstacleKind::MapBorder { continue; }
+        let paths = live_paths.as_ref()
+            .ok_or("Native level map border lacks live polygon geometry")?;
+        let shape = bees_sim::polygon_obstacle_assets::live_polygon_shape(paths.clone())
+            .map_err(|_| "Native level border polygon has invalid geometry")?;
+        let pose = pose.ok_or("Native level border polygon has no pose")?;
+        let body = ObstacleBody::new(*entity_id, pose, *collision_layer,
+            shape, Vec2::ZERO, 0.0)
+            .map_err(|_| "Native level border polygon has invalid geometry")?;
         if body.active { candidates.push((body.id, body.pose.position)); }
     }
     for entity in entities.iter() {

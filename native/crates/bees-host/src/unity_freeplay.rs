@@ -4646,7 +4646,8 @@ fn prepare_freeplay(
                 NativeAuthoredEntity::BoxObstacle { entity_id, obstacle_kind, .. }
                     if *obstacle_kind == ObstacleKind::StaticObstacle =>
                     layout.remove_static_ids.push(*entity_id),
-                NativeAuthoredEntity::PolygonObstacle { entity_id, .. } =>
+                NativeAuthoredEntity::PolygonObstacle { entity_id, obstacle_kind, .. }
+                    if *obstacle_kind == ObstacleKind::StaticObstacle =>
                     layout.remove_static_ids.push(*entity_id),
                 NativeAuthoredEntity::MapObject { object, .. } =>
                     layout.remove_map_object_ids.push(object.entity_id),
