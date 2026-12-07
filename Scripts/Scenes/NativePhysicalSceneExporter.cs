@@ -1538,6 +1538,17 @@ internal static class NativePhysicalSceneExporter
             AddMapObject(level, snapshot, obj, exportedIds);
         }
 
+        var capturedShipsById = new Dictionary<long, SourceShip>(snapshot.ships.Count);
+        foreach (SourceShip capturedShip in snapshot.ships)
+        {
+            if (capturedShip.entity_id <= 0 ||
+                capturedShipsById.ContainsKey(capturedShip.entity_id))
+                throw new InvalidOperationException(
+                    "Cannot index duplicate or invalid captured ship identity: " +
+                    capturedShip.entity_id);
+            capturedShipsById.Add(capturedShip.entity_id, capturedShip);
+        }
+
         foreach (Projectile projectile in level.State.Projectiles)
         {
             if (projectile == null || projectile.IsDead) continue;
@@ -1622,8 +1633,7 @@ internal static class NativePhysicalSceneExporter
             };
             if (projectile.Weapon != null)
             {
-                SourceShip shooter = snapshot.ships.Find(ship =>
-                    ship.entity_id == projectile.Shooter.Id);
+                capturedShipsById.TryGetValue(projectile.Shooter.Id, out SourceShip shooter);
                 SourceTurret mount = shooter == null ? null : shooter.turrets.Find(turret =>
                     turret.weapon_id == projectile.Weapon.Id);
                 if (mount != null) captured.weapon_slot = mount.slot;
