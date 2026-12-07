@@ -1285,8 +1285,31 @@ internal static class NativePhysicalSceneExporter
                 aggressiveTargetMembers[0].ShipType == ConfigData.ShipTypes.Honeybee &&
                 squad.HasCommandQueue && squad.CommandQueue.Count == 0 &&
                 squad.CommandQueueEmptyAction != null;
+            MoveToPoint activePlutoGunshipArrivalMove = active as MoveToPoint;
+            int humanSideIndex = ConfigData.Configuration.HumanSide - 1;
+            Vector2 expectedPlutoGunshipArrival = level.StartingPositions != null &&
+                humanSideIndex >= 0 && humanSideIndex < level.StartingPositions.Length
+                ? level.Map.Transform.InverseTransformPoint(
+                    level.StartingPositions[humanSideIndex] + new Vector2(0f, 40f))
+                : Vector2.zero;
+            Vector2 actualPlutoGunshipDestination = activePlutoGunshipArrivalMove != null
+                ? level.Map.Transform.InverseTransformPoint(activePlutoGunshipArrivalMove.Destination)
+                : Vector2.zero;
+            bool nativePlutoGunshipArrivalOwnsCallback = level.CurrentLevelOptions != null &&
+                level.CurrentLevelOptions.Id == 0 &&
+                squad.Side == ConfigData.Configuration.HumanSide &&
+                members.Count == 1 && members[0].ShipType == ConfigData.ShipTypes.Gunship &&
+                activePlutoGunshipArrivalMove != null && squad.HasCommand &&
+                activePlutoGunshipArrivalMove.CommandType == ConfigData.CommandTypes.MoveToPoint &&
+                !activePlutoGunshipArrivalMove.HasEnemy && squad.HasCommandQueue &&
+                squad.CommandQueue.Count == 0 && squad.CommandQueueEmptyAction != null &&
+                level.StartingPositions != null && humanSideIndex >= 0 &&
+                humanSideIndex < level.StartingPositions.Length &&
+                Mathf.Abs(actualPlutoGunshipDestination.x - expectedPlutoGunshipArrival.x) <= 0.001f &&
+                Mathf.Abs(actualPlutoGunshipDestination.y - expectedPlutoGunshipArrival.y) <= 0.001f;
             if (!nativeUranusBargeQueueOwnsCallback &&
                 !nativePlutoGunshipAttackOwnsCallback &&
+                !nativePlutoGunshipArrivalOwnsCallback &&
                 (squad.HasCommand || active != null ||
                  squad.HasCommandQueue || squad.CommandQueue.Count > 0))
             {
