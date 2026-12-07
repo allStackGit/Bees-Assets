@@ -3193,10 +3193,15 @@ def main():
         ):
             raise ValueError("Bees evaluation Stop proof does not meet the frozen threshold.")
         return sha
-    def stop(_signum,_frame):
+    def stop(_signum,_frame,*,source=None):
         nonlocal stopped
         if stopped: return
         stopped=True
+        # Report the initiating event before interrupting any child. The
+        # learner can spend substantial time exporting or closing its broker.
+        reason = source if source is not None else signal.Signals(_signum).name
+        log("[Bees native Hub] Cooperative Stop requested: "+reason,
+            file=sys.stderr,flush=True)
         if child and child.poll() is None:
             child.send_signal(signal.SIGINT)
     def observe_stop_marker():
@@ -3221,7 +3226,7 @@ def main():
                 # Stop was in transit. Complete only its final evaluation.
                 ignore_stop_marker = True
                 return False
-            stop(signal.SIGINT,None)
+            stop(signal.SIGINT,None,source="stop.request marker")
         return True
     signal.signal(signal.SIGINT,stop)
     signal.signal(signal.SIGTERM,stop)
@@ -3282,6 +3287,10 @@ def main():
                     publish_capacity_state()
                     publish_memory_state()
             time.sleep(5)
+        # Record the learner's actual exit before its dependants are closed.
+        log(f"[Bees native Hub] Learner exited: pid={child.pid} "
+            f"returncode={child.returncode} stop_requested={stopped} "
+            f"last_reported_step={progress.steps}",file=sys.stderr,flush=True)
         progress.training_finished_at=time.monotonic()
         close_local_workers()
         close_local_inference()
@@ -3461,8 +3470,16 @@ def main():
                 return 0
         publish_policy_candidate(root,job)
         return 0
+    except BaseException as error:
+        # The outer error handler runs after cleanup, which can interrupt
+        # healthy children and obscure the original supervisor failure.
+        log(f"[Bees native Hub] Supervisor exception before cleanup: "
+            f"{type(error).__name__}: {error}",file=sys.stderr,flush=True)
+        raise
     finally:
         if child and child.poll() is None:
+            log(f"[Bees native Hub] Cleanup interrupting child pid={child.pid} "
+                f"stop_requested={stopped}",file=sys.stderr,flush=True)
             # Unity's environment manager must finish before the disposable
             # player directory can be removed. Terminate/kill if an
             # unresponsive learner ignores its normal checkpoint interrupt.
