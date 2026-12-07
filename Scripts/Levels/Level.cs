@@ -32,6 +32,9 @@ namespace Assets.Scripts.Levels
         // explicitly takes ownership of this arena's clock.
         private double? _ownedSimulationTime;
         private float _ownedSimulationDelta;
+        private int _ownedSimulationFixedUpdates;
+        internal int SimulationFixedUpdates => HasOwnedSimulationClock
+            ? _ownedSimulationFixedUpdates : Stage.FixedUpdates;
         internal bool HasOwnedSimulationClock => _ownedSimulationTime.HasValue;
         internal float SimulationTime => _ownedSimulationTime.HasValue
             ? (float)_ownedSimulationTime.Value : Time.time;
@@ -53,6 +56,7 @@ namespace Assets.Scripts.Levels
             if (!_ownedSimulationTime.HasValue)
                 throw new InvalidOperationException("Arena simulation clock is not owned.");
             _ownedSimulationTime += _ownedSimulationDelta;
+            _ownedSimulationFixedUpdates++;
         }
 
         // Use the physics world that actually owns this Level, not the
