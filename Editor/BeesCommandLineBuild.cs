@@ -50,9 +50,7 @@ internal static class BeesCommandLineBuild
         string executableName,
         StandaloneBuildSubtarget subtarget)
     {
-        bool independent = Environment.GetEnvironmentVariable("BEES_BUILD_INDEPENDENT_ARENAS") == "1";
-        if (independent)
-            ValidateIndependentArenaPackage();
+        ValidateIndependentArenaPackage();
         PluginImporter[] excludedPlugins = ExcludeDedicatedRlNativePlugins();
         try
         {
@@ -64,9 +62,7 @@ internal static class BeesCommandLineBuild
                 // App UI provides an editor-only define to exclude its
                 // managed runtime assemblies. Removing the native plugin
                 // alone leaves Platform.Initialize attempting a P/Invoke.
-                independent
-                    ? new[] { "APP_UI_EDITOR_ONLY", "BEES_INDEPENDENT_ARENA_PLAYER" }
-                    : new[] { "APP_UI_EDITOR_ONLY" });
+                new[] { "APP_UI_EDITOR_ONLY" });
         }
         finally
         {
