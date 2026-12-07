@@ -1616,8 +1616,15 @@ internal static class NativePhysicalSceneExporter
         Dictionary<string, int> positions,
         PhysicalCaptureReference capture)
     {
-        if (capture == null)
-            throw new InvalidDataException("Native physical capture index contains a null entry.");
+        if (capture == null || string.IsNullOrEmpty(capture.file) ||
+            Path.GetFileName(capture.file) != capture.file ||
+            capture.file.IndexOfAny(new[] { '/', '\\' }) >= 0 ||
+            !capture.file.EndsWith(".json", StringComparison.Ordinal) ||
+            !IsSha256(capture.sha256))
+        {
+            throw new InvalidDataException(
+                "Native physical capture index contains an invalid file or digest.");
+        }
         // Keep distinct content-addressed variants of the same mission so a
         // campaign manifest can select the intended physical snapshot by
         // hash. Re-exporting identical content refreshes its one index row.
@@ -1632,6 +1639,19 @@ internal static class NativePhysicalSceneExporter
         if (capture.source_level_options_id >= 0)
             positions.Add(key, captures.Count);
         captures.Add(capture);
+    }
+
+    private static bool IsSha256(string digest)
+    {
+        if (digest == null || digest.Length != 64)
+            return false;
+        foreach (char value in digest)
+        {
+            if (!((value >= '0' && value <= '9') ||
+                  (value >= 'a' && value <= 'f')))
+                return false;
+        }
+        return true;
     }
 
     private static void WriteSnapshotAtomically(string path, byte[] bytes, bool replaceExisting)
