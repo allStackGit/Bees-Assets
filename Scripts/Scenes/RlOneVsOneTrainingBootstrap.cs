@@ -805,7 +805,7 @@ internal sealed class RlOneVsOneTrainingRuntimeGuard : MonoBehaviour
         }
 
         Level level = _stage.PrimaryLevel;
-        if (level == null || level.State == null ||
+        if (level == null || level.HasOwnedSimulationClock || level.State == null ||
             !RlOneVsOneTrainingBootstrap.ShouldConstrainShipsToArena(
                 RlOneVsOneTrainingBootstrap.OptionsFor(level).StaticObstaclesEnabled))
         {
