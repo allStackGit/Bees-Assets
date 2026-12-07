@@ -4,6 +4,7 @@
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -11,6 +12,7 @@ use serde::{Deserialize, Serialize};
 const MAX_BACKUP_BYTES: usize = 6 * 1024 * 1024;
 const MAX_FILES: usize = 20_000;
 const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+static NEXT_STAGING_DIRECTORY: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -107,39 +109,89 @@ pub fn restore_profile(contents: &str, destination: &Path) -> io::Result<usize> 
         decoded.push((relative.to_path_buf(), bytes));
     }
 
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+    let parent = destination.parent().filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = destination.file_name()
+        .ok_or_else(|| invalid("native profile destination needs a directory name"))?
+        .to_string_lossy();
+    match fs::symlink_metadata(destination) {
+        Ok(_) => return Err(io::Error::new(io::ErrorKind::AlreadyExists,
+            "native profile destination already exists")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
     }
-    builder.create(destination)?;
+    // Build beside the destination so publication is a same-volume rename.
+    // A killed restore leaves only a private staging directory; it can never
+    // make a partial profile look like a completed restore.
+    let staging = loop {
+        let sequence = NEXT_STAGING_DIRECTORY.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{name}.restore-{}-{sequence}",
+            std::process::id()));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&candidate) {
+            Ok(()) => break candidate,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
     let result = (|| {
         for (relative, bytes) in &decoded {
-            let mut parent = destination.to_path_buf();
+            let mut directory = staging.clone();
             for component in relative.parent().into_iter().flat_map(Path::components) {
-                parent.push(component);
-                match fs::create_dir(&parent) {
+                directory.push(component);
+                match fs::create_dir(&directory) {
                     Ok(()) => {}
                     Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                        if !fs::symlink_metadata(&parent)?.file_type().is_dir() {
+                        if !fs::symlink_metadata(&directory)?.file_type().is_dir() {
                             return Err(invalid("native profile destination contains a non-directory"));
                         }
                     }
                     Err(error) => return Err(error),
                 }
             }
-            let path = destination.join(relative);
+            let path = staging.join(relative);
             let mut file = fs::OpenOptions::new().write(true).create_new(true).open(path)?;
             file.write_all(bytes)?;
             file.sync_all()?;
         }
         #[cfg(unix)]
-        fs::File::open(destination)?.sync_all()?;
+        {
+            use std::collections::BTreeSet;
+            let mut directories = BTreeSet::new();
+            directories.insert(PathBuf::new());
+            for (relative, _) in &decoded {
+                let mut relative_directory = PathBuf::new();
+                for component in relative.parent().into_iter().flat_map(Path::components) {
+                    relative_directory.push(component);
+                    directories.insert(relative_directory.clone());
+                }
+            }
+            let mut directories = directories.into_iter().collect::<Vec<_>>();
+            directories.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
+            for relative in directories {
+                fs::File::open(staging.join(relative))?.sync_all()?;
+            }
+        }
+        // Recheck immediately before publish so a destination created while
+        // files were being restored is rejected rather than replaced.
+        match fs::symlink_metadata(destination) {
+            Ok(_) => return Err(io::Error::new(io::ErrorKind::AlreadyExists,
+                "native profile destination appeared during restore")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        fs::rename(&staging, destination)?;
+        #[cfg(unix)]
+        fs::File::open(parent)?.sync_all()?;
         Ok(())
     })();
     if result.is_err() {
-        let _ = fs::remove_dir_all(destination);
+        let _ = fs::remove_dir_all(&staging);
     }
     result.map(|()| total)
 }
