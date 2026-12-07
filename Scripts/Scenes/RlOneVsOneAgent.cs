@@ -840,10 +840,12 @@ internal sealed class RlOneVsOneAgent : Agent
                ship.ShipType != ConfigData.ShipTypes.WarpGate;
     }
 
+    private float ArenaTime => _level != null ? _level.SimulationTime : Time.time;
+
     private bool CanApplyMiningActionNow()
     {
         return CanUseMiningAction(_ship) &&
-               Time.time >= _nextMiningActionTime &&
+               ArenaTime >= _nextMiningActionTime &&
                _ship.Level != null &&
                _ship.Level.State != null &&
                _ship.Collider != null &&
@@ -854,7 +856,7 @@ internal sealed class RlOneVsOneAgent : Agent
     private bool CanApplyHealingActionNow()
     {
         return CanUseHealingAction(_ship) &&
-               Time.time >= _nextHealingActionTime &&
+               ArenaTime >= _nextHealingActionTime &&
                _ship.Health < _ship.MaxHealth &&
                _ship.Level != null &&
                _ship.Level.State != null &&
@@ -874,7 +876,7 @@ internal sealed class RlOneVsOneAgent : Agent
 
     private void TryApplyMiningAction()
     {
-        if (!CanUseMiningAction(_ship) || Time.time < _nextMiningActionTime ||
+        if (!CanUseMiningAction(_ship) || ArenaTime < _nextMiningActionTime ||
             _ship.Level == null || _ship.Level.State == null || _ship.Collider == null || _ship.FleetShip == null)
         {
             return;
@@ -892,7 +894,7 @@ internal sealed class RlOneVsOneAgent : Agent
             return;
         }
 
-        _nextMiningActionTime = Time.time + MiningActionIntervalSeconds;
+        _nextMiningActionTime = ArenaTime + MiningActionIntervalSeconds;
         asteroid.Health -= amountMined;
         _ship.FleetShip.MineralsMinedThisLevel += amountMined;
         _ship.Tsv = Utilities.CalculateTsv(_ship);
@@ -930,7 +932,7 @@ internal sealed class RlOneVsOneAgent : Agent
 
     private void TryApplyHealingAction()
     {
-        if (!CanUseHealingAction(_ship) || Time.time < _nextHealingActionTime ||
+        if (!CanUseHealingAction(_ship) || ArenaTime < _nextHealingActionTime ||
             _ship.Health >= _ship.MaxHealth || _ship.Level == null || _ship.Level.State == null ||
             _ship.Collider == null || _ship.FleetShip == null)
         {
@@ -949,7 +951,7 @@ internal sealed class RlOneVsOneAgent : Agent
             return;
         }
 
-        _nextHealingActionTime = Time.time + HealingActionIntervalSeconds;
+        _nextHealingActionTime = ArenaTime + HealingActionIntervalSeconds;
         int oldTsv = _ship.Tsv;
         _ship.Health += amountHealed;
         _ship.Tsv = Utilities.CalculateTsv(_ship);
