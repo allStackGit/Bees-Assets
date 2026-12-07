@@ -26,27 +26,30 @@ from native_training_artifacts import atomic_json, file_sha256, sync_directory
 def load_manifest(path: Path) -> dict:
     manifest = json.loads(path.read_text(encoding="utf-8"))
     if (not isinstance(manifest, dict) or
-            not {"schema_version", "physics_matrix", "missions"} <= manifest.keys() or
+            not {"schema_version", "missions"} <= manifest.keys() or
             set(manifest) - {"schema_version", "physics_matrix", "missions", "stock_freeplay"} or
             manifest["schema_version"] != 1 or
-            not isinstance(manifest["physics_matrix"], str) or
-            not manifest["physics_matrix"] or
+            ("physics_matrix" in manifest and
+             (not isinstance(manifest["physics_matrix"], str) or
+              not manifest["physics_matrix"])) or
             not isinstance(manifest["missions"], list) or
             not 1 <= len(manifest["missions"]) <= 128):
         raise ValueError("Original campaign collection needs source manifest schema 1 and 1..128 missions")
-    required = {"stage_palette", "seed", "max_rounds"}
+    required = {"seed", "max_rounds"}
     optional = {"source", "source_capture", "level_contract", "hivemind_config", "ai_tactics",
                 "broadphase_cell_size", "physics_workers", "navigation_workers",
-                "deferred_hivemind"}
+                "deferred_hivemind", "stage_palette"}
     for index, mission in enumerate(manifest["missions"], start=1):
         if (not isinstance(mission, dict) or
                 not required.issubset(mission) or
                 set(mission) - required - optional or
                 (("source" in mission) == ("source_capture" in mission)) or
-                any(not isinstance(mission[field], str) or not mission[field]
-                    for field in ("stage_palette",)) or
+                ("stage_palette" in mission and
+                 (not isinstance(mission["stage_palette"], str) or
+                  not mission["stage_palette"])) or
                 ("source" in mission and
-                    (not isinstance(mission["source"], str) or not mission["source"])) or
+                    (not isinstance(mission["source"], str) or not mission["source"] or
+                     "stage_palette" not in mission)) or
                 ("source_capture" in mission and
                     (not isinstance(mission["source_capture"], dict) or
                      set(mission["source_capture"]) - {
@@ -73,6 +76,9 @@ def load_manifest(path: Path) -> dict:
                 ("deferred_hivemind" in mission and
                  type(mission["deferred_hivemind"]) is not bool)):
             raise ValueError(f"Original mission {index} lacks a required physical source or has unknown fields")
+    if "physics_matrix" not in manifest and any(
+            "source" in mission for mission in manifest["missions"]):
+        raise ValueError("Direct Unity scene sources require a source Physics2D matrix")
     if "stock_freeplay" in manifest:
         stock = manifest["stock_freeplay"]
         if (not isinstance(stock, dict) or
@@ -85,7 +91,7 @@ def load_manifest(path: Path) -> dict:
 def source_capture_path(
     base: Path, reference: dict, indexes: dict[Path, dict],
     index_digests: dict[Path, str],
-) -> tuple[Path, str, str, str, str]:
+) -> tuple[Path, str, str, str, str, Path, Path]:
     """Resolve one content-addressed Unity export through its batch index."""
     index_path = (base / reference["index"]).resolve(strict=True)
     index = indexes.get(index_path)
@@ -142,7 +148,8 @@ def source_capture_path(
             snapshot.get("source_level_map_index") != entry.get("source_level_map_index") or
             snapshot.get("source_level_options_name") != entry.get("source_level_options_name")):
         raise ValueError(f"physical capture index metadata disagrees for mission {source_id}")
-    return source, digest, file_sha256(matrix), file_sha256(palette), bundle_digest
+    return (source, digest, file_sha256(matrix), file_sha256(palette),
+            bundle_digest, matrix, palette)
 
 
 def validate_original_campaign_sources(configuration: dict, sources: list[Path]) -> None:
@@ -261,22 +268,30 @@ def author_collection(source_manifest: Path, destination: Path,
     for mission in configuration["missions"]:
         if "source" in mission:
             source = absolute(mission["source"])
-            source_inputs.append((source, file_sha256(source), None, None, None))
+            source_inputs.append((source, file_sha256(source), None, None, None, None, None))
         else:
             source_inputs.append(source_capture_path(
                 base, mission["source_capture"], capture_indexes,
                 capture_index_digests,
             ))
-    collision_matrix = absolute(configuration["physics_matrix"])
+    captured_matrix = next((row[5] for row in source_inputs if row[5] is not None), None)
+    if "physics_matrix" in configuration:
+        collision_matrix = absolute(configuration["physics_matrix"])
+    elif captured_matrix is not None:
+        collision_matrix = captured_matrix
+    else:
+        raise ValueError("Original mission collection has no source Physics2D matrix")
     collision_matrix_sha = file_sha256(collision_matrix)
-    stage_palette_sources = [
-        (absolute(mission["stage_palette"]),
-         file_sha256(absolute(mission["stage_palette"])))
-        for mission in configuration["missions"]
-    ]
+    stage_palette_sources = []
+    for mission, source_input in zip(configuration["missions"], source_inputs):
+        captured_palette = source_input[6]
+        path = absolute(mission["stage_palette"]) if "stage_palette" in mission else captured_palette
+        if path is None:
+            raise ValueError("Direct Unity scene source requires its authored Stage palette")
+        stage_palette_sources.append((path, file_sha256(path)))
     for index, (mission, source_input) in enumerate(
             zip(configuration["missions"], source_inputs), start=1):
-        _, _, captured_matrix_sha, captured_palette_sha, _ = source_input
+        _, _, captured_matrix_sha, captured_palette_sha, _, _, _ = source_input
         if captured_matrix_sha is None:
             continue
         if captured_matrix_sha != collision_matrix_sha:
@@ -306,7 +321,7 @@ def author_collection(source_manifest: Path, destination: Path,
         frozen_source_root = Path(directory) / "verified-sources"
         frozen_source_root.mkdir()
         sources = []
-        for index, (source, expected_sha256, _, _, _) in enumerate(source_inputs, start=1):
+        for index, (source, expected_sha256, _, _, _, _, _) in enumerate(source_inputs, start=1):
             raw = source.read_bytes()
             if hashlib.sha256(raw).hexdigest() != expected_sha256:
                 raise ValueError(f"original mission {index} changed before it could be frozen")
