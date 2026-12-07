@@ -127,6 +127,19 @@ impl NativeFleetCareerStats {
             combat.tsv_damage_received = combat.tsv_damage_received.saturating_add(live.tsv_damage_received);
             combat.source_kills = combat.source_kills.zip(live.source_kills)
                 .map(|(past, current)| past.saturating_add(current));
+            combat.special_actions_recorded &= live.special_actions_recorded;
+            combat.striker_bombs_dropped = combat.striker_bombs_dropped
+                .saturating_add(live.striker_bombs_dropped);
+            combat.fire_barge_explosions = combat.fire_barge_explosions
+                .saturating_add(live.fire_barge_explosions);
+            combat.yellow_jacket_detonations = combat.yellow_jacket_detonations
+                .saturating_add(live.yellow_jacket_detonations);
+            combat.barge_charges_started = combat.barge_charges_started
+                .saturating_add(live.barge_charges_started);
+            combat.scout_beacons_deployed = combat.scout_beacons_deployed
+                .saturating_add(live.scout_beacons_deployed);
+            combat.queen_minions_spawned = combat.queen_minions_spawned
+                .saturating_add(live.queen_minions_spawned);
         }
     }
 }
