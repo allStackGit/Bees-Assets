@@ -32,11 +32,29 @@ impl CombatWorld {
     }
 
     pub(super) fn advance_combat_activity(&mut self, dt: f32) {
+        if self.rendered_game_clock { return; }
         for state in self.combat_activity.values_mut() {
             if let Some(elapsed) = &mut state.elapsed_seconds {
                 *elapsed += dt;
                 // ScaledTimer.Update uses strict >, not >=.
                 if *elapsed > state.window_seconds { state.elapsed_seconds = None; }
+            }
+        }
+    }
+
+    /// Source CombatTimer is a scaled Level.Update timer in interactive
+    /// gameplay. Fixed-step training/headless worlds use the normal step
+    /// clock; rendered Levels advance this state once per scaled frame.
+    pub fn advance_rendered_combat_activity(&mut self, dt: f32) {
+        if !self.rendered_game_clock || !dt.is_finite() || dt < 0.0 {
+            return;
+        }
+        for state in self.combat_activity.values_mut() {
+            if let Some(elapsed) = &mut state.elapsed_seconds {
+                *elapsed += dt;
+                if *elapsed > state.window_seconds {
+                    state.elapsed_seconds = None;
+                }
             }
         }
     }

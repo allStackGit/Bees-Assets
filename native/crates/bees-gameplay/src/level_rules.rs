@@ -1585,6 +1585,7 @@ impl<M, A> NativeLevelState<M, A> {
             // rendered boundary; the physical fire transaction waits for
             // the next canonical CombatWorld step.
             self.combat.advance_rendered_game_weapon_timers(delta_seconds);
+            self.combat.advance_rendered_combat_activity(delta_seconds);
         }
         let accumulated = self.scheduled_frame_elapsed_seconds + delta_seconds;
         if !accumulated.is_finite() {

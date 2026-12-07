@@ -427,7 +427,7 @@ impl CombatWorld {
     /// projectile creation remain on the owning simulation thread at its
     /// next fixed-step boundary.
     pub fn advance_rendered_game_weapon_timers(&mut self, dt_seconds: f32) {
-        if !self.rendered_game_weapon_clock || !dt_seconds.is_finite() ||
+        if !self.rendered_game_clock || !dt_seconds.is_finite() ||
             dt_seconds < 0.0 {
             return;
         }
@@ -1193,7 +1193,7 @@ impl CombatWorld {
                 }
                 let mut launch_now = false;
                 let mut target_ship_at_launch = None;
-                let rendered_game_timer = self.rendered_game_weapon_clock &&
+                let rendered_game_timer = self.rendered_game_clock &&
                     !policy_controlled;
                 if rendered_game_timer && mount.pending_game_animation_shots > 0 {
                     mount.pending_game_animation_shots -= 1;

@@ -186,7 +186,7 @@ impl CombatWorld {
     /// paused; fixed-step training and headless Worlds keep scaled time.
     pub fn use_rendered_game_clocks(&mut self) {
         self.realtime_game_scout_clock = true;
-        self.rendered_game_weapon_clock = true;
+        self.rendered_game_clock = true;
     }
 
     /// Advance only non-policy gameplay Scouts on Unity's wall clock.
