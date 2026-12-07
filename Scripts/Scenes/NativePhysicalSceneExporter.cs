@@ -1248,10 +1248,28 @@ internal static class NativePhysicalSceneExporter
                 sourceSquad.queen_id = queenOwner.queenId;
                 sourceSquad.queen_wave_sequence = queenOwner.waveSequence;
             }
-            if (squad.HasCommand || squad.GetCommand() != null ||
-                squad.HasCommandQueue || squad.CommandQueue.Count > 0)
+            Command active = squad.GetCommand();
+            MoveToPoint pendingUranusBargeMove = squad.CommandQueue.Count == 1
+                ? squad.CommandQueue.Peek() as MoveToPoint
+                : null;
+            Vector2 pendingUranusBargeDestination = pendingUranusBargeMove != null
+                ? level.Map.Transform.InverseTransformPoint(pendingUranusBargeMove.Destination)
+                : Vector2.zero;
+            bool nativeUranusBargeQueueOwnsCallback = level.CurrentLevelOptions != null &&
+                level.CurrentLevelOptions.Id == 11 &&
+                squad.Side == ConfigData.Configuration.HumanSide &&
+                members.Count == 3 && members.All(ship =>
+                    ship != null && ship.ShipType == ConfigData.ShipTypes.Barge) &&
+                !squad.HasCommand && active == null && squad.HasCommandQueue &&
+                squad.CommandQueueEmptyAction != null && pendingUranusBargeMove != null &&
+                pendingUranusBargeMove.CommandType == ConfigData.CommandTypes.MoveToPoint &&
+                !pendingUranusBargeMove.HasEnemy &&
+                Mathf.Abs(pendingUranusBargeDestination.x) <= 0.001f &&
+                Mathf.Abs(pendingUranusBargeDestination.y) <= 0.001f;
+            if (!nativeUranusBargeQueueOwnsCallback &&
+                (squad.HasCommand || active != null ||
+                 squad.HasCommandQueue || squad.CommandQueue.Count > 0))
             {
-                Command active = squad.GetCommand();
                 bool isPointMove = active is MoveToPoint &&
                     active.CommandType == ConfigData.CommandTypes.MoveToPoint;
                 bool isRandomMove = active is MoveToRandom &&
