@@ -210,7 +210,7 @@ namespace Assets.Scripts.Levels
         public Projectile AddProjectile(ConfigData.ProjectileTypes type, Weapon weapon, Vector2 startingPosition, float angle)
         {
             _f_projectile = Stage.Pool.GetProjectileFromPool(type);
-            _f_projectile.transform.parent = Map.transform;
+            AttachArenaObject(_f_projectile.transform, Map.transform);
             _projectile_power = weapon.Power;
             if (weapon.Type == ConfigData.WeaponTypes.DualCannon) _projectile_power /= 2;
             _f_projectile.Setup(this, weapon, weapon.Ship, weapon.TargetShip, startingPosition, angle, weapon.Range, _projectile_power);
