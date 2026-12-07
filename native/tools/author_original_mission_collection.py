@@ -85,7 +85,7 @@ def load_manifest(path: Path) -> dict:
 def source_capture_path(
     base: Path, reference: dict, indexes: dict[Path, dict],
     index_digests: dict[Path, str],
-) -> tuple[Path, str]:
+) -> tuple[Path, str, str, str]:
     """Resolve one content-addressed Unity export through its batch index."""
     index_path = (base / reference["index"]).resolve(strict=True)
     index = indexes.get(index_path)
@@ -130,19 +130,19 @@ def source_capture_path(
     raw = source.read_bytes()
     if hashlib.sha256(raw).hexdigest() != digest:
         raise ValueError(f"physical capture for mission {source_id} changed after export")
-    if requested_bundle is not None:
-        verified_scene, _, _ = capture_from_index(
-            index_path, source_id, expected_bundle_sha256=requested_bundle,
-        )
-        if verified_scene != source:
-            raise ValueError(f"selected bundle scene disagrees for mission {source_id}")
+    bundle_digest = requested_bundle or entry.get("bundle_sha256")
+    verified_scene, matrix, palette = capture_from_index(
+        index_path, source_id, expected_bundle_sha256=bundle_digest,
+    )
+    if verified_scene != source:
+        raise ValueError(f"selected bundle scene disagrees for mission {source_id}")
     snapshot = json.loads(raw)
     if (not isinstance(snapshot, dict) or
             snapshot.get("source_level_options_id") != source_id or
             snapshot.get("source_level_map_index") != entry.get("source_level_map_index") or
             snapshot.get("source_level_options_name") != entry.get("source_level_options_name")):
         raise ValueError(f"physical capture index metadata disagrees for mission {source_id}")
-    return source, digest
+    return source, digest, file_sha256(matrix), file_sha256(palette)
 
 
 def validate_original_campaign_sources(configuration: dict, sources: list[Path]) -> None:
@@ -261,7 +261,7 @@ def author_collection(source_manifest: Path, destination: Path,
     for mission in configuration["missions"]:
         if "source" in mission:
             source = absolute(mission["source"])
-            source_inputs.append((source, file_sha256(source)))
+            source_inputs.append((source, file_sha256(source), None, None))
         else:
             source_inputs.append(source_capture_path(
                 base, mission["source_capture"], capture_indexes,
@@ -269,6 +269,24 @@ def author_collection(source_manifest: Path, destination: Path,
             ))
     collision_matrix = absolute(configuration["physics_matrix"])
     collision_matrix_sha = file_sha256(collision_matrix)
+    stage_palette_sources = [
+        (absolute(mission["stage_palette"]),
+         file_sha256(absolute(mission["stage_palette"])))
+        for mission in configuration["missions"]
+    ]
+    for index, (mission, source_input) in enumerate(
+            zip(configuration["missions"], source_inputs), start=1):
+        _, _, captured_matrix_sha, captured_palette_sha = source_input
+        if captured_matrix_sha is None:
+            continue
+        if captured_matrix_sha != collision_matrix_sha:
+            raise ValueError(
+                f"original mission {index} Physics2D matrix differs from its selected capture bundle"
+            )
+        if captured_palette_sha != stage_palette_sources[index - 1][1]:
+            raise ValueError(
+                f"original mission {index} Stage palette differs from its selected capture bundle"
+            )
     stock_assets, stock_sources = frozen_stock_freeplay(
         base, configuration["stock_freeplay"], collision_matrix,
     ) if "stock_freeplay" in configuration else ({}, {})
@@ -288,7 +306,7 @@ def author_collection(source_manifest: Path, destination: Path,
         frozen_source_root = Path(directory) / "verified-sources"
         frozen_source_root.mkdir()
         sources = []
-        for index, (source, expected_sha256) in enumerate(source_inputs, start=1):
+        for index, (source, expected_sha256, _, _) in enumerate(source_inputs, start=1):
             raw = source.read_bytes()
             if hashlib.sha256(raw).hexdigest() != expected_sha256:
                 raise ValueError(f"original mission {index} changed before it could be frozen")
@@ -311,7 +329,7 @@ def author_collection(source_manifest: Path, destination: Path,
                 stage / run_name,
                 original,
                 collision_matrix,
-                absolute(mission["stage_palette"]),
+                stage_palette_sources[index - 1][0],
                 absolute(mission["level_contract"])
                     if mission.get("level_contract") else None,
                 mission["seed"],
@@ -343,7 +361,9 @@ def author_collection(source_manifest: Path, destination: Path,
                 ),
             })
         if (file_sha256(source_manifest) != manifest_sha or
-                file_sha256(collision_matrix) != collision_matrix_sha):
+                file_sha256(collision_matrix) != collision_matrix_sha or
+                any(file_sha256(path) != digest
+                    for path, digest in stage_palette_sources)):
             raise ValueError(
                 "original campaign source manifest or collision matrix changed during authoring"
             )
@@ -437,6 +457,8 @@ def author_collection(source_manifest: Path, destination: Path,
                 )
         if (file_sha256(source_manifest) != manifest_sha or
                 file_sha256(collision_matrix) != collision_matrix_sha or
+                any(file_sha256(path) != digest
+                    for path, digest in stage_palette_sources) or
                 any(file_sha256(path) != digest
                     for path, digest in capture_index_digests.items()) or
                 any(file_sha256(path) != digest for path, digest in stock_sources.items())):
