@@ -349,7 +349,24 @@ namespace Assets.Scripts.Scenes
                 if (!IsFinalized && this is Stage trainingStage &&
                     global::RlOneVsOneTrainingBootstrap.IsActiveFor(trainingStage))
                 {
-                    FinalizeSceneWithUserData();
+                    try
+                    {
+                        FinalizeSceneWithUserData();
+                    }
+                    catch (Exception exception)
+                    {
+                        // The base finalizer marks the scene finalized before
+                        // Stage finishes setup. Never run a partial training
+                        // scene or bury the initiating failure in later ticks.
+                        IsFinalized = false;
+                        enabled = false;
+                        Debug.LogError("[Bees training] Stage initialization failed: " + exception);
+                        if (!Application.isEditor)
+                            Application.Quit(2);
+                        else
+                            throw;
+                        return;
+                    }
                 }
             }
             else if (!ConfigData.SocketManager.NetworkDisconnection.IsOpen)
