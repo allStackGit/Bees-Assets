@@ -11,7 +11,7 @@ use bees_gameplay::squads::NativeSquadRoster;
 use bees_gameplay::player_inputs::NativePlayerAuthority;
 use bees_sim::geometry::Vec2;
 use bees_sim::physics::ShipShape;
-use bees_sim::simulation::{RandomStream, WorldId};
+use bees_sim::simulation::{DotNetRandom, WorldId};
 use crate::unity_scene_snapshot::{NativeCameraMotion, NativeMapBackdrop};
 use super::{beacon_alerts_for, BeaconAlertWorkspace, NativeRenderWorldView, NativeSquadSelection,
     battle_outcome_label, battle_outcome_reason, text};
@@ -576,6 +576,11 @@ struct ObstacleDebris {
     lifetime: f32,
     scale: f32,
     sprite: usize,
+}
+
+#[inline]
+fn next_source_random_float(random: &mut DotNetRandom) -> f32 {
+    random.next_double() as f32
 }
 
 struct NativeSprite {
@@ -6363,31 +6368,40 @@ impl NativeSoftwareRenderer {
         origin: Vec2, bounds: Aabb) {
         if !origin.is_finite() || !bounds.min.is_finite() || !bounds.max.is_finite() ||
             bounds.min.x > bounds.max.x || bounds.min.y > bounds.max.y { return; }
-        // Fire Tank prefab defaults, using cosmetic RNG only.
-        let mut random = RandomStream::new((obstacle_id as u64).wrapping_mul(397) ^
-            u64::from(origin.x.to_bits()) ^ u64::from(origin.y.to_bits()));
-        let mut unit = || (random.next_u64() >> 40) as f32 / 16_777_216.0;
+        // Obstacle.BreakApart uses the original Unity/Mono System.Random
+        // sequence. Keep this isolated from all authoritative gameplay RNG.
+        let float_hash = |value: f32| if value == 0.0 { 0 } else { value.to_bits() as i32 };
+        let seed = (obstacle_id as i32).wrapping_mul(397) ^
+            float_hash(origin.x) ^ float_hash(origin.y);
+        let mut random = DotNetRandom::new(seed);
         let sprite_count = fire_tank_debris_atlas().sprites.len();
         for _ in 0..24 {
-            let sprite = (unit() * sprite_count as f32) as usize;
+            let sprite = random.next(sprite_count as u32) as usize;
             let position = bounds.min + Vec2::new(
-                (bounds.max.x - bounds.min.x) * unit(),
-                (bounds.max.y - bounds.min.y) * unit(),
+                (bounds.max.x - bounds.min.x) * next_source_random_float(&mut random),
+                (bounds.max.y - bounds.min.y) * next_source_random_float(&mut random),
             );
             let radial = position - origin;
             let direction = if radial.length_squared() < 0.01 {
-                let angle = unit() * std::f32::consts::TAU;
+                let angle = next_source_random_float(&mut random) * std::f32::consts::TAU;
                 Vec2::new(angle.cos(), angle.sin())
             } else {
                 radial * radial.length_squared().sqrt().recip()
             };
-            let spread = Vec2::new(unit() * 2.0 - 1.0, unit() * 2.0 - 1.0) * 0.35;
+            let spread = Vec2::new(
+                next_source_random_float(&mut random) * 2.0 - 1.0,
+                next_source_random_float(&mut random) * 2.0 - 1.0,
+            ) * 0.35;
             let direction = direction + spread;
-            let velocity = direction * ((4.0 + 7.0 * unit()) * direction.length_squared().sqrt().recip());
+            let direction = direction * direction.length_squared().sqrt().recip();
+            let rotation = next_source_random_float(&mut random) * 360.0;
+            let speed = 4.0 + (11.0 - 4.0) * next_source_random_float(&mut random);
+            let velocity = direction * speed;
+            let spin = -360.0 + (360.0 - -360.0) * next_source_random_float(&mut random);
+            let lifetime = 1.5 * (0.8 + (1.2 - 0.8) * next_source_random_float(&mut random));
+            let scale = 3.0 + (6.0 - 3.0) * next_source_random_float(&mut random);
             self.obstacle_debris.push(ObstacleDebris {
-                born, position, velocity,
-                rotation: unit() * 360.0, spin: (2.0 * unit() - 1.0) * 360.0,
-                lifetime: 1.5 * (0.8 + 0.4 * unit()), scale: 3.0 + 3.0 * unit(),
+                born, position, velocity, rotation, spin, lifetime, scale,
                 sprite,
             });
         }
