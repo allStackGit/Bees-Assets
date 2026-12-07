@@ -10480,6 +10480,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             )
             trainer._bees_poca_update_future = None
             trainer._bees_poca_update_deadline = None
+        if getattr(trainer, "_bees_poca_staged_trajectories", None) is None:
+            # Checkpoint saves may close the executor while already admitted
+            # trajectories remain staged. Reopening it must not drop them.
             trainer._bees_poca_staged_trajectories = deque()
             trainer._bees_poca_staged_experiences = 0
 
@@ -10667,18 +10670,24 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     # Parallelize native NumPy packing over independent
                     # trajectories, preserving FIFO and bounded temporary
                     # memory. Never concurrently prepare aliases of a buffer.
-                    with ThreadPoolExecutor(max_workers=width-1, thread_name_prefix="bees-poca-trajectory") as executor:
-                        for start in range(0, len(trajectories), width):
-                            wave = trajectories[start:start + width]
-                            buffers = [materialize_poca_trajectory(trajectory) for trajectory in wave]
-                            if len({id(buffer) for buffer in buffers}) != len(buffers):
-                                for trajectory, buffer in zip(wave, buffers):
-                                    append_prepared(trajectory, prepare(buffer))
-                                continue
-                            pending = [executor.submit(prepare, buffer) for buffer in buffers[1:]]
-                            append_prepared(wave[0], prepare(buffers[0]))
-                            for trajectory, future in zip(wave[1:], pending):
-                                append_prepared(trajectory, future.result())
+                    executor = getattr(trainer, "_bees_poca_stage_executor", None)
+                    if executor is None:
+                        # Reuse the CPU-only workers across ingress cohorts
+                        # and PPO updates. The existing width/memory limits
+                        # still bound the number of submitted preparations.
+                        executor = trainer._bees_poca_stage_executor = ThreadPoolExecutor(
+                            max_workers=3, thread_name_prefix="bees-poca-trajectory")
+                    for start in range(0, len(trajectories), width):
+                        wave = trajectories[start:start + width]
+                        buffers = [materialize_poca_trajectory(trajectory) for trajectory in wave]
+                        if len({id(buffer) for buffer in buffers}) != len(buffers):
+                            for trajectory, buffer in zip(wave, buffers):
+                                append_prepared(trajectory, prepare(buffer))
+                            continue
+                        pending = [executor.submit(prepare, buffer) for buffer in buffers[1:]]
+                        append_prepared(wave[0], prepare(buffers[0]))
+                        for trajectory, future in zip(wave[1:], pending):
+                            append_prepared(trajectory, future.result())
                 else:
                     for trajectory in trajectories:
                         append_prepared(trajectory, prepare(materialize_poca_trajectory(trajectory)))
@@ -10979,6 +10988,10 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         if executor is not None:
             executor.shutdown(wait=True)
             self._bees_poca_update_executor = None
+        staging_executor = getattr(self, "_bees_poca_stage_executor", None)
+        if staging_executor is not None:
+            staging_executor.shutdown(wait=True)
+            self._bees_poca_stage_executor = None
         started = time.perf_counter()
         print("[Bees checkpoint] beginning PyTorch save and ONNX export.", flush=True)
         try:

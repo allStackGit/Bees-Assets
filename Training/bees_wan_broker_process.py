@@ -320,7 +320,15 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
             "serialization_seconds": serialized_seconds,
         }
 
-    def drain_to_shared_memory(self, maximum: int, wait_seconds: float = 0.0):
+    def drain_to_shared_memory(self, maximum: int, wait_seconds: float = 0.0,
+                               release_token=None):
+        # The preceding drain has finished copying or privately mapping its
+        # buffers. Acknowledge it on this RPC instead of making a second
+        # round trip for every cohort. At most one token per receiver remains.
+        release_started = time.perf_counter()
+        if release_token is not None:
+            self.release_shared_memory(release_token)
+        released = time.perf_counter()
         if wait_seconds > 0:
             # Wait for data without holding the broker's policy/control lock.
             # Release the queue mutex before the fair drain takes that lock.
@@ -354,7 +362,16 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
                         if remaining <= 0:
                             break
                         incoming.not_empty.wait(remaining)
-        return self._export_to_shared_memory(self.drain_current_batches(maximum))
+        waited = time.perf_counter()
+        batches = self.drain_current_batches(maximum)
+        selected = time.perf_counter()
+        descriptor = self._export_to_shared_memory(batches)
+        descriptor.update(
+            release_seconds=released-release_started,
+            queue_wait_seconds=waited-released,
+            selection_seconds=selected-waited,
+        )
+        return descriptor
 
     def next_to_shared_memory(self, timeout_seconds: float):
         return self._export_to_shared_memory(
@@ -515,11 +532,8 @@ class IsolatedElasticWanBroker:
             and all(supports_full_team_returns(settings)
                     for settings in run_options.behaviors.values()))
         self._worker_diagnostics = bool(options.worker_diagnostics)
-        self._drain_metrics = {
-            "started": time.perf_counter(), "calls": 0, "batches": 0,
-            "bytes": 0, "rpc_seconds": 0.0,
-            "serialize_seconds": 0.0, "decode_seconds": 0.0,
-        }
+        self._drain_ack = threading.local()
+        self._drain_metrics = self._new_drain_metrics(time.perf_counter())
         # spawn is mandatory: Windows requires it, and fork after CUDA
         # initialization can poison the learner's GPU runtime.
         manager = _BrokerManager(
@@ -574,9 +588,22 @@ class IsolatedElasticWanBroker:
             cohort[name] = by_object[key]
         return self._broker.publish_policy_cohort_wire(cohort, learner_update)
 
+    @staticmethod
+    def _new_drain_metrics(started):
+        return dict(started=started, calls=0, batches=0, bytes=0,
+                    rpc_seconds=0.0, serialize_seconds=0.0, decode_seconds=0.0,
+                    frame_decode_seconds=0.0, mapping_seconds=0.0,
+                    queue_wait_seconds=0.0, selection_seconds=0.0, release_seconds=0.0)
+
     def _transfer(self, method: str, *args) -> Any:
         started = time.perf_counter()
-        descriptor = getattr(self._broker, method)(*args)
+        draining = method == "drain_to_shared_memory"
+        if draining:
+            previous = getattr(self._drain_ack, "token", None)
+            self._drain_ack.token = None
+            descriptor = self._broker.drain_to_shared_memory(*args, previous)
+        else:
+            descriptor = getattr(self._broker, method)(*args)
         rpc_elapsed = time.perf_counter() - started
         if descriptor.get("empty"):
             return ()
@@ -585,6 +612,8 @@ class IsolatedElasticWanBroker:
         view = None
         mapping = None
         decode_started = time.perf_counter()
+        completed = False
+        frame_decode_seconds = mapping_seconds = 0.0
         try:
             size = int(descriptor["bytes"])
             if os.name == "posix" and os.path.isdir("/dev/shm"):
@@ -611,6 +640,7 @@ class IsolatedElasticWanBroker:
             multiple, frames = pickle.loads(view[8:header_end])
             restored = []
             for is_worker_payload, metadata, offset, length in frames:
+                frame_started = time.perf_counter()
                 local_mapping = None
                 verified_local = False
                 if isinstance(offset,str):
@@ -637,6 +667,8 @@ class IsolatedElasticWanBroker:
                     if length <= 0 or offset < 0 or last > size:
                         raise ValueError("WAN shared-memory trajectory frame is invalid")
                     fragment = view[first:last]
+                mapped = time.perf_counter()
+                mapping_seconds += mapped-frame_started
                 try:
                     if is_worker_payload:
                         from bees_wan_transport import decode_trajectory_frame
@@ -647,6 +679,7 @@ class IsolatedElasticWanBroker:
                     else:
                         decoded = pickle.loads(fragment)
                 finally:
+                    frame_decode_seconds += time.perf_counter()-mapped
                     fragment.release()
                     if local_mapping is not None and not verified_local:
                         local_mapping.close()
@@ -661,6 +694,7 @@ class IsolatedElasticWanBroker:
                 else:
                     restored.append(decoded)
             result = tuple(restored) if multiple else restored[0]
+            completed = True
         finally:
             if view is not None:
                 view.release()
@@ -668,7 +702,10 @@ class IsolatedElasticWanBroker:
                 mapping.close()
             if shared is not None:
                 shared.close()
-            self._broker.release_shared_memory(token)
+            if draining and completed:
+                self._drain_ack.token = token
+            else:
+                self._broker.release_shared_memory(token)
 
         finished = time.perf_counter()
         elapsed = finished - started
@@ -680,6 +717,10 @@ class IsolatedElasticWanBroker:
             metrics["rpc_seconds"] += rpc_elapsed
             metrics["serialize_seconds"] += float(descriptor["serialization_seconds"])
             metrics["decode_seconds"] += finished - decode_started
+            metrics["frame_decode_seconds"] += frame_decode_seconds
+            metrics["mapping_seconds"] += mapping_seconds
+            for key in ("queue_wait_seconds", "selection_seconds", "release_seconds"):
+                metrics[key] += float(descriptor.get(key, 0.0))
             interval = finished - metrics["started"]
             if interval >= 30.0:
                 log_category("wan-pipeline",
@@ -688,14 +729,15 @@ class IsolatedElasticWanBroker:
                     f"bytes={metrics['bytes']} "
                     f"rpc_s={metrics['rpc_seconds']:.3f} "
                     f"broker_serialize_s={metrics['serialize_seconds']:.3f} "
-                    f"mapping_unpickle_release_s={metrics['decode_seconds']:.3f}",
+                    f"mapping_unpickle_release_s={metrics['decode_seconds']:.3f} "
+                    f"frame_mapping_s={metrics['mapping_seconds']:.3f} "
+                    f"frame_decode_s={metrics['frame_decode_seconds']:.3f} "
+                    f"broker_queue_wait_s={metrics['queue_wait_seconds']:.3f} "
+                    f"broker_selection_s={metrics['selection_seconds']:.3f} "
+                    f"broker_release_s={metrics['release_seconds']:.3f}",
                     flush=True,
                 )
-                self._drain_metrics = {
-                    "started": finished, "calls": 0, "batches": 0,
-                    "bytes": 0, "rpc_seconds": 0.0,
-                    "serialize_seconds": 0.0, "decode_seconds": 0.0,
-                }
+                self._drain_metrics = self._new_drain_metrics(finished)
         if self._worker_diagnostics and elapsed >= 0.5:
             log_category("wan-pipeline",
                 f"[Bees WAN IPC] operation={method} seconds={elapsed:.3f} "

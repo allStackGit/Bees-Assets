@@ -219,8 +219,8 @@ def is_current_self_play_behavior(behavior_id):
 
 # Protocol 5 separates large contiguous observation buffers from pickle's
 # object graph. The broker can validate arrays directly over the received
-# frame. The learner takes independently owned writable buffers; it does not
-# retain shared-memory mappings or entire batches through a single array.
+# frame. The learner copies reusable remote shared-memory buffers, but can
+# retain private mappings of immutable local frames through exported arrays.
 _FRAME_MAGIC = b"BEESBUF1"
 _FRAME_HEADER = struct.Struct("!8sQQ")
 _FRAME_LENGTH = struct.Struct("!Q")
@@ -335,7 +335,7 @@ class _TypedObservationTable:
 
     The pickle envelope holds row identities and references to the table,
     not a bitmap and value-bytes record for every observation. Learner
-    decoding owns the protocol-5 arrays before acknowledging shared memory.
+    decoding owns its arrays or a private mapping of the sealed local frame.
     """
     def __init__(self, width, occupancy, values, offsets):
         import numpy as np

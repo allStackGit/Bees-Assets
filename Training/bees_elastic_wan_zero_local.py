@@ -768,6 +768,7 @@ def install_elastic_wan_env_manager(
             ready = deque(
                 (q, q.qsize()) for q in trainer.trajectory_queues
             )
+            forwarded = {}
             while ready:
                 source, remaining = ready.popleft()
                 if not remaining:
@@ -782,9 +783,22 @@ def install_elastic_wan_env_manager(
                 except AgentManagerQueue.Empty:
                     continue
                 _strip_explicit_outcome_marker(trajectory)
-                trainer._internal_trajectory_queues[parsed.brain_name].put(trajectory)
+                target = trainer._internal_trajectory_queues[parsed.brain_name]
+                forwarded.setdefault(target, []).append(trajectory)
                 if remaining > 1:
                     ready.append((source, remaining - 1))
+            # Preserve the interleaved FIFO order with one queue insertion
+            # per brain rather than a lock and notification per trajectory.
+            for target, trajectories in forwarded.items():
+                inner = getattr(target, "_queue", None)
+                if isinstance(inner, queue.Queue) and inner.maxsize == 0:
+                    with inner.not_full:
+                        inner.queue.extend(trajectories)
+                        inner.unfinished_tasks += len(trajectories)
+                        inner.not_empty.notify_all()
+                else:
+                    for trajectory in trajectories:
+                        target.put(trajectory)
         finally:
             ghost_context.queues = {}
             ghost_context.cohorts = {}
