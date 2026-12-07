@@ -2042,6 +2042,7 @@ impl CombatWorld {
             }
         }
         self.ship_target_front_offsets.remove(&victim_id);
+        self.combat_activity.remove(&victim_id);
         let departed_policy = self.policy_ship_runtime.remove(&victim_id);
         if departed_policy.is_some() {
             self.policy_capability_owners.remove(&victim_id);
@@ -2586,6 +2587,10 @@ impl CombatWorld {
         ) {
             return Err(CombatWorldError::InvalidRecoveryCheckpoint);
         }
+        // Older checkpoints may retain combat timers for already retired
+        // Queen/Beacon children. They are not live Level entities and must
+        // not add work to every later fixed or rendered update.
+        snapshot.combat_activity.retain(|&id, _| live(id));
         // Beam ownership, charged clip progress and exact range-contact
         // registration are the mounted weapon's durable game state.
         // These are not reconstructed by making a new policy decision.
