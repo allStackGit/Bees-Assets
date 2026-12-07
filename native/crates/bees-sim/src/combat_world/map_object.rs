@@ -110,9 +110,15 @@ impl CombatWorld {
         // A player can keep a direct fire order after its MapObject leaves
         // the world. Retire that authority with the object so the mounted
         // weapons return to ordinary targeting and recovery has no dead ID.
-        for weapons in self.ship_weapons.values_mut() {
-            if weapons.manual_map_object == Some(entity_id) {
-                weapons.manual_map_object = None;
+        // Only a ship with a real physical turret can own a manual fire
+        // order. Policy-bound hulls without mounts still have weapon
+        // controller records, so walking the entire map here scales with
+        // the number of agents rather than with the affected weapon owners.
+        for &ship_id in &self.armed_weapon_ships {
+            if let Some(weapons) = self.ship_weapons.get_mut(&ship_id) {
+                if weapons.manual_map_object == Some(entity_id) {
+                    weapons.manual_map_object = None;
+                }
             }
         }
         self.discovery.retire(DiscoveryKind::MapObject, entity_id);

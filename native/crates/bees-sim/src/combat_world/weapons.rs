@@ -784,7 +784,8 @@ impl CombatWorld {
 
     /// Drop saved aim whose mount has no recovered player fire order.
     pub fn clear_unowned_game_manual_fire(&mut self, owned: &std::collections::HashSet<i64>) {
-        for (&id, weapons) in &mut self.ship_weapons {
+        for &id in &self.armed_weapon_ships {
+            let Some(weapons) = self.ship_weapons.get_mut(&id) else { continue };
             if owned.contains(&id) { continue; }
             weapons.manual_map_object = None;
             for mount in weapons.turrets.iter_mut().flatten() {
