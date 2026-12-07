@@ -608,7 +608,8 @@ class LocalInferenceClient:
         views = [buffer.raw() for buffer in buffers]
         sizes = tuple(view.nbytes for view in views)
         total = sum(sizes)
-        if not _INFERENCE_SHARED_MIN_BYTES <= total <= _INFERENCE_SLOT_BYTES:
+        if (total<_INFERENCE_SHARED_MIN_BYTES
+                or sum((size+7)&~7 for size in sizes)>_INFERENCE_SLOT_BYTES):
             return False
         if self._shared_mapping is None:
             fd = None
@@ -629,7 +630,7 @@ class LocalInferenceClient:
         cursor = slot * _INFERENCE_SLOT_BYTES
         for view, size in zip(views, sizes):
             self._shared_mapping[cursor:cursor+size] = view
-            cursor += size
+            cursor += (size+7)&~7
         descriptor = ("infer-shared", self._shared_path.name, slot, sizes, metadata)
         self._shared_waves[wave] = (slot, {index for index, _ in cohorts})
         self.connection.send_bytes(pickle.dumps(descriptor, protocol=5))
@@ -1439,7 +1440,8 @@ def run_local_inference_owner(directory: Path) -> int:
                     or not isinstance(sizes, tuple)
                     or not sizes or len(sizes) > 4096
                     or any(type(size) is not int or size < 0 for size in sizes)
-                    or not _INFERENCE_SHARED_MIN_BYTES <= sum(sizes) <= _INFERENCE_SLOT_BYTES
+                    or sum(sizes)<_INFERENCE_SHARED_MIN_BYTES
+                    or sum((size+7)&~7 for size in sizes)>_INFERENCE_SLOT_BYTES
                     or not isinstance(metadata, bytes)):
                 raise ValueError("Invalid shared inference descriptor.")
             if shared_mapping is None:
@@ -1465,7 +1467,7 @@ def run_local_inference_owner(directory: Path) -> int:
             source=memoryview(shared_mapping)
             for size in sizes:
                 buffers.append(source[cursor:cursor+size])
-                cursor += size
+                cursor += (size+7)&~7
             decoded = pickle.loads(metadata, buffers=buffers)
             if not isinstance(decoded, tuple) or decoded[0] != "infer-async":
                 raise ValueError("Invalid shared inference message.")
