@@ -1113,7 +1113,10 @@ impl NativeControls {
         let action = Self::name(index);
         if let Some(chord) = self.unity.binding(action) {
             if chord.is_empty() { return "Unbound".to_owned(); }
-            return chord.iter().map(|key| format!("{key:?}")).collect::<Vec<_>>().join("+");
+            return chord.iter().map(|key| match key {
+                UnityInput::EitherShift => "Shift".to_owned(),
+                _ => format!("{key:?}"),
+            }).collect::<Vec<_>>().join("+");
         }
         let Some(&key) = self.keys.get(index) else {
             return match action {
