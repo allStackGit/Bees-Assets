@@ -4281,15 +4281,15 @@ def _poca_preparation_workspace():
 
 
 def _prepare_poca_typed_cohort(policy,buffers,available):
-    """Pack same-table trajectories together without reconstructing rows.
-
-    Output parts preserve the exact existing trajectory contract; their
-    block storage is a set of nonoverlapping views into a cohort allocation.
-    """
+    """Share physical observations and derived metadata across typed trajectories."""
     import numpy as np
-    from bees_poca_compact_observations import CompactObservationPool
+    from collections import deque
+    from bees_poca_compact_observations import (
+        CompactObservationPool,SegmentedCompactObservationPool,WeaponSetIndex,
+        wire_observation_identities)
     if (len(policy.behavior_spec.observation_specs)!=1 or
-            tuple(policy.behavior_spec.observation_specs[0].shape)!=(BEES_OBSERVATION_SIZE,)):
+            tuple(policy.behavior_spec.observation_specs[0].shape)!=(BEES_OBSERVATION_SIZE,)
+            or not _is_bees_action_spec(policy.behavior_spec.action_spec)):
         return {}
     workspace = _poca_preparation_workspace()
     grouped = {}
@@ -4300,14 +4300,88 @@ def _prepare_poca_typed_cohort(policy,buffers,available):
             grouped.setdefault(table,[]).append((index,rows,lookups))
     bound = min(64*1024**2,max(0,available//4)) if available is not None else 64*1024**2
     result = {}
-    from bees_poca_compact_observations import (
-        SegmentedCompactObservationPool,WeaponSetIndex,wire_observation_identities)
-    if not _is_bees_action_spec(policy.behavior_spec.action_spec):
-        return {}
+
+    def pack(table,ids):
+        backing = CompactObservationPool.from_rows(
+            ids,BEES_OBSERVATION_SIZE,max_bytes=bound,table=table,
+            require_savings=False)
+        if backing is None:
+            return None
+        lookup = backing.cpu_lookup(workspace=workspace)
+        presence,flags,movement,faction = _poca_compact_features(
+            lambda rows,columns:backing.cpu_gather(rows,columns,lookup),
+            [len(backing)],[len(backing)],raw=True)
+        weapons = WeaponSetIndex.build([(backing,None)],presence,
+            max_bytes=min(bound,32*1024**2),retain_keys=True,compact_lookup=lookup)
+        return backing,presence,flags,movement,faction,weapons
+
+    def finish(table,records,packed,selections):
+        backing,presence,flags,movement,faction,weapons = packed
+        fallback_lookup = None
+        for (index,rows,lookups),selected in zip(records,selections):
+            n = buffers[index].num_experiences
+            selected = np.asarray(selected,dtype=np.int32)
+            pool = SegmentedCompactObservationPool(
+                [backing],np.zeros(len(selected),dtype=np.int32),selected,
+                backing.offsets[selected+1]-backing.offsets[selected])
+            masks = {name:mask[selected] for name,mask in presence.items()}
+            limits = {}
+            for name,mask in masks.items():
+                if name!="parent":
+                    occupied = np.flatnonzero(mask.any(axis=0))
+                    limits[name] = int(occupied[-1])+1 if len(occupied) else 1
+            occupied = np.flatnonzero(flags[selected].any(axis=0))
+            limits["entity_weapons"] = int(occupied[-1])+1 if len(occupied) else 1
+            if weapons is not None:
+                part_weapons = weapons.subset(selected)
+                part_weapons.keys = weapons.keys
+                part_weapons.shared_keys = True
+            else:
+                # A complete upload may exceed the bounded weapon sort
+                # even when its individual trajectories would fit. Retain
+                # their existing reuse optimization without repacking rows.
+                if fallback_lookup is None:
+                    fallback_lookup = backing.cpu_lookup(workspace=workspace)
+                part_weapons = WeaponSetIndex.build([(backing,selected)],masks,
+                    max_bytes=min(bound,32*1024**2),retain_keys=True,
+                    compact_lookup=fallback_lookup)
+            result[index] = {
+                "pool":pool,"rows":n,"groups":lookups,"limits":limits,
+                "presence":masks,"weapons":part_weapons,
+                "movement":movement[selected[:n]],"faction":faction[selected[:n]],
+                "normalization_moments":(pool.focal_moments(n)
+                    if policy.network_settings.normalize else None),
+                "wire_identities":wire_observation_identities(table,rows),
+                "fingerprints":None}
+
     for table,records in grouped.items():
-        # A cohort may contain many appearances of the same decision.
-        # Bound the unique physical allocation, not the repeated rows.
-        from collections import deque
+        try:
+            # An upload table can straddle many 2,048-experience preparation
+            # tasks. Share one bounded immutable backing across those tasks,
+            # including a task containing only one fleet trajectory. The
+            # cache is owned by the wire table, never a global row cache.
+            packed = getattr(table,"_bees_packed_upload",None)
+            table_rows = len(table.occupancy)
+            if (packed is None and any(lookups.shape[1] for _,_,lookups in records)
+                    and table_rows*BEES_OBSERVATION_SIZE*4<=4*bound
+                    and getattr(table,"_bees_pack_rejected_bound",-1)<bound):
+                lock = table.__dict__.setdefault("_bees_pack_lock",threading.Lock())
+                with lock:
+                    packed = getattr(table,"_bees_packed_upload",None)
+                    if (packed is None
+                            and getattr(table,"_bees_pack_rejected_bound",-1)<bound):
+                        packed = pack(table,np.arange(table_rows,dtype=np.int32))
+                        if packed is None:
+                            table._bees_pack_rejected_bound = bound
+                        else:
+                            table._bees_packed_upload = packed
+            if packed is not None:
+                finish(table,records,packed,(rows for _,rows,_ in records))
+                continue
+        except (MemoryError,RuntimeError):
+            # Successfully completed parts are authoritative. The remaining
+            # parts can use bounded cohort or single-trajectory preparation.
+            records = [record for record in records if record[0] not in result]
         pending = deque([records])
         while pending:
             cohort = pending.popleft()
@@ -4316,55 +4390,15 @@ def _prepare_poca_typed_cohort(policy,buffers,available):
             try:
                 row_ids = np.concatenate([rows for _,rows,_ in cohort])
                 unique,inverse = np.unique(row_ids,return_inverse=True)
-                if len(unique)*BEES_OBSERVATION_SIZE*4>4*bound:
+                packed = (pack(table,unique)
+                          if len(unique)*BEES_OBSERVATION_SIZE*4<=4*bound else None)
+                if packed is None:
                     middle = len(cohort)//2
                     pending.extendleft((cohort[middle:],cohort[:middle]))
                     continue
-                backing = CompactObservationPool.from_rows(
-                    unique,BEES_OBSERVATION_SIZE,max_bytes=bound,table=table,
-                    require_savings=False)
-                if backing is None:
-                    middle = len(cohort)//2
-                    pending.extendleft((cohort[middle:],cohort[:middle]))
-                    continue
-                lookup = backing.cpu_lookup(workspace=workspace)
-                presence,flags,movement,faction = _poca_compact_features(
-                    lambda rows,columns:backing.cpu_gather(rows,columns,lookup),
-                    [len(backing)],[len(backing)],raw=True)
-                weapons = WeaponSetIndex.build([(backing,None)],presence,
-                    max_bytes=min(bound,32*1024**2),retain_keys=True,compact_lookup=lookup)
-                cursor = 0
-                for index,rows,lookups in cohort:
-                    n = buffers[index].num_experiences
-                    selected = inverse[cursor:cursor+len(rows)].astype(np.int32,copy=False)
-                    cursor += len(rows)
-                    pool = SegmentedCompactObservationPool(
-                        [backing],np.zeros(len(selected),dtype=np.int32),selected,
-                        backing.offsets[selected+1]-backing.offsets[selected])
-                    masks = {name:mask[selected] for name,mask in presence.items()}
-                    limits = {}
-                    for name,mask in masks.items():
-                        if name!="parent":
-                            occupied = np.flatnonzero(mask.any(axis=0))
-                            limits[name] = int(occupied[-1])+1 if len(occupied) else 1
-                    occupied = np.flatnonzero(flags[selected].any(axis=0))
-                    limits["entity_weapons"] = int(occupied[-1])+1 if len(occupied) else 1
-                    part_weapons = None
-                    if weapons is not None:
-                        part_weapons = weapons.subset(selected)
-                        part_weapons.keys = weapons.keys
-                        part_weapons.shared_keys = True
-                    result[index] = {
-                        "pool":pool,"rows":n,"groups":lookups,"limits":limits,
-                        "presence":masks,"weapons":part_weapons,
-                        "movement":movement[selected[:n]],"faction":faction[selected[:n]],
-                        "normalization_moments":(pool.focal_moments(n)
-                            if policy.network_settings.normalize else None),
-                        "wire_identities":wire_observation_identities(table,rows),
-                        "fingerprints":None}
+                ends = np.cumsum([len(rows) for _,rows,_ in cohort],dtype=np.int64)
+                finish(table,cohort,packed,np.split(inverse,ends[:-1]))
             except (MemoryError,RuntimeError):
-                # Earlier completed parts remain valid; unprepared
-                # trajectories follow the existing bounded single path.
                 continue
     return result
 
