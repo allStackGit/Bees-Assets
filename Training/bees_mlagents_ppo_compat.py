@@ -2386,14 +2386,28 @@ def _poca_staged_value_source(parts, counts, limits):
         return None
     size = len(counts)
     maximum = int(counts.max()) if size else 0
-    # The normalizer still needs the dense focal rows. Bound only the extra
-    # packed union, and leave the original chunks untouched for PPO ingestion.
-    _, available = _poca_cpu_resources()
-    budget = sum(part["pool"].nbytes for part in parts)
-    if len(parts) > 1 and (available is None or budget * 3 > max(0, available - 512*1024**2)):
-        return None
     if sum(part["rows"] for part in parts) != size:
         return None
+
+    def segmented_source():
+        from bees_poca_compact_observations import PreparedObservationChunks
+        result = PreparedObservationChunks.segmented_from_parts(parts,limits=limits)
+        if not np.array_equal((result["groups"]>=0).sum(axis=1),counts):
+            return None
+        pool,presence,groups = result["pool"],result["presence"],result["groups"]
+        fields = tuple(_PocaPackedGroupPosition(
+            np.ascontiguousarray(groups[:,i]),pool,presence) for i in range(maximum))
+        return {"current_obs":[pool],"groupmate_counts":counts,
+                "_dual_focal_presence":{name:mask[:size] for name,mask in presence.items()},
+                "groupmate_obs":_PocaPackedGroupObs(
+                    (fields,),groups.nbytes,focal_ids=np.arange(size,dtype=np.int32))}
+
+    # Do not reconstruct dense critic inputs because a duplicate packed
+    # union cannot fit. Retain the immutable per-trajectory blocks.
+    _, available = _poca_cpu_resources()
+    budget = sum(part["pool"].nbytes for part in parts)
+    if len(parts)>1 and (available is None or budget*3>max(0,available-512*1024**2)):
+        return segmented_source()
     if len(parts) == 1:
         # The stager already placed focal rows first and extra group rows
         # last. For a single trajectory the value union is exactly that
@@ -2534,7 +2548,7 @@ def _poca_staged_value_source(parts, counts, limits):
                 "groupmate_obs": _PocaPackedGroupObs(
                     (fields,), groups.nbytes, focal_ids=np.arange(size, dtype=np.int32))}
     except (MemoryError, RuntimeError):
-        return None
+        return segmented_source()
 
 
 def _evaluate_poca_trajectory_batch(

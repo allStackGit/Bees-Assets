@@ -1104,22 +1104,28 @@ class PreparedObservationChunks:
             chunk.pop("weapon_ids",None)
 
     def finish_segmented(self):
+        return self.segmented_from_parts(self.chunks)
+
+    @staticmethod
+    def segmented_from_parts(parts, *, limits=None):
         """Retain the original blocks; assemble only narrow row metadata."""
-        if not self.chunks:
+        if not parts:
             return None
-        pools = [part["pool"] for part in self.chunks]
+        pools = [part["pool"] for part in parts]
         total = sum(map(len,pools))
         source = np.empty(total,dtype=np.int32)
         rows = np.empty(total,dtype=np.int32)
         counts = np.empty(total,dtype=np.int64)
-        limits = {name:max(part["limits"][name] for part in self.chunks)
-                  for name in self.chunks[0]["limits"]}
+        limits = (limits if limits is not None else
+                  {name:max(part["limits"][name] for part in parts)
+                   for name in parts[0]["limits"]})
         presence = {name:np.empty((total,limits.get(name,mask.shape[1])),dtype=mask.dtype)
-                    for name,mask in self.chunks[0]["presence"].items()}
-        maximum = max(part["groups"].shape[1] for part in self.chunks)
-        groups = np.full((self.rows,maximum),-1,dtype=np.int32)
-        focal,extra = 0,self.rows
-        for index,part in enumerate(self.chunks):
+                    for name,mask in parts[0]["presence"].items()}
+        maximum = max(part["groups"].shape[1] for part in parts)
+        focal_count = sum(part["rows"] for part in parts)
+        groups = np.full((focal_count,maximum),-1,dtype=np.int32)
+        focal,extra = 0,focal_count
+        for index,part in enumerate(parts):
             count = part["rows"]
             pool = part["pool"]
             tail = len(pool)-count
@@ -1140,8 +1146,8 @@ class PreparedObservationChunks:
         pool = SegmentedCompactObservationPool(pools,source,rows,counts)
         pool.prepare_feature_counts(presence)
         return {"pool":pool,"presence":presence,"groups":groups,"limits":limits,
-                "movement":np.concatenate([part["movement"] for part in self.chunks]),
-                "faction":np.concatenate([part["faction"] for part in self.chunks])}
+                "movement":np.concatenate([part["movement"] for part in parts]),
+                "faction":np.concatenate([part["faction"] for part in parts])}
 
     def finish(self):
         """Copy compact blocks once; never allocate a full-width observation matrix."""
