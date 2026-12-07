@@ -572,7 +572,7 @@ internal sealed class RlOneVsOneAgent : Agent
     internal static void CollectOwnedArenaDecisions(Level level, List<RlOneVsOneAgent> decisions)
     {
         if (level == null || !level.HasOwnedSimulationClock)
-            throw new InvalidOperationException("Decision collection requires an owned arena.");
+            throw new System.InvalidOperationException("Decision collection requires an owned arena.");
         using var profile = global::RlTrainingStageProfile.Measure(global::RlTrainingStageProfile.Stage.AgentFixedUpdate);
         decisions.Clear();
         ProvisionArenaAgents(level.Stage, level, level.SimulationFixedUpdates);
