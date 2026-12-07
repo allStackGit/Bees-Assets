@@ -4809,6 +4809,26 @@ impl NativePhysicalScene {
             .chain(layout.clone_squads.iter()
                 .flat_map(|clone| clone.ship_ids.iter().copied()))
             .max().unwrap_or(0).checked_add(1).unwrap_or(i64::MAX);
+        let mut clone_ids_by_source = HashMap::<i64, Vec<i64>>::new();
+        for clone in &layout.clone_squads {
+            let Some(template) = self.source_squads.iter().find(|squad|
+                squad.item_id == clone.source_squad_item_id
+            ) else { continue };
+            if template.members.len() == clone.ship_ids.len() {
+                for (&source_id, &clone_id) in template.members.iter().zip(&clone.ship_ids) {
+                    clone_ids_by_source.entry(source_id).or_default().push(clone_id);
+                }
+            }
+        }
+        let remap_clone_parent = |source_id| -> Result<i64, NativeSnapshotError> {
+            match clone_ids_by_source.get(&source_id) {
+                None => Ok(source_id),
+                Some(ids) if ids.len() == 1 => Ok(ids[0]),
+                Some(_) => Err(invalid(
+                    "native clone carrier relationship is ambiguous across duplicate parent clones",
+                )),
+            }
+        };
         let mut new_squad_ids = HashSet::new();
         let mut cloned_squads = Vec::new();
         for clone in &layout.clone_squads {
@@ -4840,29 +4860,28 @@ impl NativePhysicalScene {
                     NativeAuthoredEntity::Ship(ship) if ship.entity_id == source_id => Some(ship),
                     _ => None,
                 }).ok_or(invalid("native clone template ship is missing"))?;
-                // These self-contained gameplay specialists own their
-                // ability lifecycle directly. Bomb specialists get fresh
-                // weapon identities below; Scout/Queen runtime resources are
-                // reset after copying their exact authored prefab contracts.
-                // Strikers, policy ships and Carrier children retain distinct
-                // controller or parent ownership and stay excluded.
+                // These gameplay specialists have canonical native
+                // lifecycles. Bomb specialists get fresh weapon identities;
+                // Scout/Queen runtime resources reset below. Carrier children
+                // preserve their live parent or remap to its unique clone.
                 let standalone_special = matches!(
                     (source.ship_type, source.special.as_ref()),
                     (0, Some(NativeAuthoredShipSpecial::Barge { .. })) |
                     (10, Some(NativeAuthoredShipSpecial::FireBarge { .. })) |
                     (17, Some(NativeAuthoredShipSpecial::Queen { .. })) |
                     (18, Some(NativeAuthoredShipSpecial::Scout { .. })) |
+                    (19, Some(NativeAuthoredShipSpecial::Striker { .. })) |
                     (22, Some(NativeAuthoredShipSpecial::YellowJacket { .. }))
                 );
                 let ordinary_ship = source.special.is_none() &&
                     source.special_weapon.is_none();
                 if source.policy.is_some() || source.motion.is_policy_controlled ||
                     !(ordinary_ship || standalone_special) ||
-                    source.drone_carrier_id.is_some() || source.vitals.is_dead() ||
+                    source.vitals.is_dead() ||
                     source.motion.is_moving || source.motion.has_target_coordinates ||
                     source.motion.body_velocity.length_squared() != 0.0
                 {
-                    return Err(invalid("native squad clones require stationary ordinary ships or self-contained gameplay specialists, not policy ships or carrier-linked children"));
+                    return Err(invalid("native squad clones require stationary gameplay ships with supported special abilities; policy ships cannot be cloned"));
                 }
                 if clone.count_as_fleet_value && !self.fleet.get(source_id)
                     .is_some_and(|value| value.has_persistent_fleet_value)
@@ -4881,6 +4900,16 @@ impl NativePhysicalScene {
                 new_ship.motion.position = position;
                 new_ship.fleet_ship_id =
                     clone.count_as_fleet_value.then_some(new_id);
+                if let Some(parent_id) = new_ship.drone_carrier_id {
+                    new_ship.drone_carrier_id = Some(remap_clone_parent(parent_id)?);
+                }
+                if let Some(NativeAuthoredShipSpecial::Striker { carrier, .. }) =
+                    &mut new_ship.special
+                {
+                    if let Some(parent_id) = carrier.carrier_id {
+                        carrier.carrier_id = Some(remap_clone_parent(parent_id)?);
+                    }
+                }
                 match &mut new_ship.special {
                     Some(NativeAuthoredShipSpecial::Scout {
                         dropped, remaining_cooldown_seconds, ..
@@ -4985,13 +5014,20 @@ impl NativePhysicalScene {
         if omitted_squads.len() == self.source_squads.len() && cloned_squads.is_empty() {
             return Err(invalid("native layout would remove every playable squad"));
         }
+        let references_removed_carrier = |ship: &NativeAuthoredShip| {
+            ship.drone_carrier_id.is_some_and(|id| omitted_ship_ids.contains(&id)) ||
+                matches!(&ship.special,
+                    Some(NativeAuthoredShipSpecial::Striker { carrier, .. })
+                        if carrier.carrier_id.is_some_and(|id| omitted_ship_ids.contains(&id)))
+        };
+        let cloned_child_references_removed_carrier = cloned_squads.iter()
+            .any(|(_, ships, _)| ships.iter()
+                .any(|(ship, _, _, _)| references_removed_carrier(ship)));
         if self.entities.iter().any(|entity| match entity {
             NativeAuthoredEntity::Ship(ship) if !omitted_ship_ids.contains(&ship.entity_id) =>
-                ship.drone_carrier_id.is_some_and(|id| omitted_ship_ids.contains(&id)) ||
-                matches!(&ship.special, Some(NativeAuthoredShipSpecial::Striker { carrier, .. })
-                    if carrier.carrier_id.is_some_and(|id| omitted_ship_ids.contains(&id))),
+                references_removed_carrier(ship),
             _ => false,
-        }) {
+        }) || cloned_child_references_removed_carrier {
             return Err(invalid("native squad removal would orphan a surviving carrier child"));
         }
 

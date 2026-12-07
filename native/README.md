@@ -2139,8 +2139,8 @@ cannot remove the last squad unless it also creates replacement squads.
 Mission triggers and reinforcement plans must reference squads that
 remain in the authored scene.
 
-Cloned squads instantiate exact ordinary hulls and self-contained Barge,
-Fire Barge, Yellow Jacket, Scout and Queen specialists, including their
+Cloned squads instantiate exact ordinary hulls and Barge, Fire Barge,
+Yellow Jacket, Scout, Queen and Striker specialists, including their
 authored weapons, spawn prefabs, targeting, visibility and formation
 templates, under *new* ship/squad IDs. Copied Bomb weapons receive fresh
 identities, and Scout/Queen ability timers start fresh. Clones receive fresh
@@ -2149,10 +2149,11 @@ nonpersistent fleet records; the originals remain in the game. The
 new ship IDs must exceed the imported world's highest entity ID. New squad
 IDs must exceed the imported highest Stage squad ID and stay below the
 run's `next_squad_item_id`. Clones are unnumbered in the original fleet's
-hotkey scheme. Cloned members must be stationary. Policy ships and
-Carrier-linked children remain excluded because their controller or parent
-ownership must be remapped. This is an actual initial placement, not a
-mid-battle copy.
+hotkey scheme. Cloned members must be stationary. Policy ships remain
+excluded. Drone and Striker clones retain their source Carrier or link to a
+uniquely cloned Carrier; ambiguous parent clones and removal of an unmapped
+parent are rejected. This is an actual initial placement, not a mid-battle
+copy.
 
 Validation is transactional at scene setup, and the same edits apply to
 every restarted episode and gameplay fingerprint. This feature applies only
