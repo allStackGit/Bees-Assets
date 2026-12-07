@@ -925,9 +925,19 @@ class _InferenceGraphCache:
         targets = (entry[1] if entry is not None else
                    (torch.empty(indices.shape,dtype=torch.int64,device=device),
                     torch.empty(features.shape,dtype=torch.float32,device=device)))
-        for host,target in zip((indices,features),targets):
-            if not host.is_pinned() or host.shape!=target.shape or host.dtype!=target.dtype:
-                raise RuntimeError("Invalid pinned inference graph input.")
+        for name,host,target in zip(("indices","features"),(indices,features),targets):
+            if host.shape!=target.shape or host.dtype!=target.dtype or host.device.type!="cpu":
+                raise RuntimeError(f"Invalid inference graph {name}: "
+                                   f"host={host.shape}/{host.dtype}/{host.device}, "
+                                   f"target={target.shape}/{target.dtype}/{target.device}.")
+            # All entity families can be empty. A zero-element index tensor
+            # has no allocation to pin and no bytes to transfer; its empty
+            # device views are nevertheless valid inputs to the sparse graph.
+            if host.numel()==0:
+                continue
+            if not host.is_pinned():
+                raise RuntimeError(f"Nonempty inference graph {name} is not pinned: "
+                                   f"shape={host.shape}, dtype={host.dtype}.")
             target.copy_(host,non_blocking=True)
         return targets[0],targets[1],key
 
