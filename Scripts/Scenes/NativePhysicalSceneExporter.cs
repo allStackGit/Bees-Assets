@@ -2127,7 +2127,9 @@ internal static class NativePhysicalSceneExporter
             {
                 SourceCollider shape = ExportColliderShape(
                     map, circle, entity.position, entity.rotation_degrees);
-                entity.kind = "circle";
+                entity.kind = shape.kind;
+                entity.collider_vertices = shape.vertices;
+                entity.collider_paths = shape.paths;
                 entity.collider_kind = shape.kind;
                 entity.circle_offset = shape.offset;
                 entity.circle_radius = shape.radius;
@@ -2644,9 +2646,10 @@ internal static class NativePhysicalSceneExporter
         }
         else if (collider is CircleCollider2D circle)
         {
-            // A native circle must remain a circle under the actual
-            // complete map/parent transforms. Never substitute an AABB
-            // when Unity's physical shape becomes an ellipse.
+            // Keep uniform transforms on the exact native circle path. A
+            // nonuniform parent transform produces an ellipse, represented
+            // by a bounded convex polygon instead of rejecting the Level or
+            // silently substituting its axis-aligned bounds.
             Vector2 x = map.InverseTransformVector(
                 circle.transform.TransformVector(Vector3.right * circle.radius));
             Vector2 y = map.InverseTransformVector(
@@ -2654,18 +2657,28 @@ internal static class NativePhysicalSceneExporter
             float radiusX = x.magnitude;
             float radiusY = y.magnitude;
             float limit = Mathf.Max(0.0001f, Mathf.Max(radiusX, radiusY) * 0.0001f);
-            if (!IsFinite(radiusX) || !IsFinite(radiusY) ||
-                radiusX <= 0f || radiusY <= 0f ||
-                Mathf.Abs(radiusX - radiusY) > limit ||
-                Mathf.Abs(Vector2.Dot(x, y)) > limit * Mathf.Max(radiusX, radiusY))
+            if (!IsFinite(circle.radius) || circle.radius <= 0f ||
+                !IsFinite(radiusX) || !IsFinite(radiusY) ||
+                radiusX <= 0f || radiusY <= 0f)
                 throw new InvalidOperationException(
-                    "Scaled authored circle is not isotropic: " + collider.name);
-            shape.kind = "circle";
-            shape.radius = (radiusX + radiusY) * 0.5f;
-            Vector2 center = map.InverseTransformPoint(
-                circle.transform.TransformPoint(circle.offset));
-            shape.offset = Quaternion.Euler(
-                0f, 0f, -rootRotation) * (center - rootPosition);
+                    "Invalid authored CircleCollider2D transform: " + collider.name);
+            bool isotropic = Mathf.Abs(radiusX - radiusY) <= limit &&
+                Mathf.Abs(Vector2.Dot(x, y)) <= limit * Mathf.Max(radiusX, radiusY);
+            if (isotropic)
+            {
+                shape.kind = "circle";
+                shape.radius = (radiusX + radiusY) * 0.5f;
+                Vector2 center = map.InverseTransformPoint(
+                    circle.transform.TransformPoint(circle.offset));
+                shape.offset = Quaternion.Euler(
+                    0f, 0f, -rootRotation) * (center - rootPosition);
+            }
+            else
+            {
+                shape.kind = "polygon";
+                ExportColliderVertices(map, circle, rootPosition,
+                    rootRotation, EllipseColliderVertices(circle), shape.vertices);
+            }
         }
         else
         {
@@ -2744,6 +2757,22 @@ internal static class NativePhysicalSceneExporter
             if (points.Count == 0 || (point - points[points.Count - 1]).sqrMagnitude > 1e-8f)
                 points.Add(point);
         }
+    }
+
+    // A 64-sided convex outline limits the radial chord error of a transformed
+    // circle to below 0.13% while preserving rotation, offset and hierarchy
+    // transforms in the Level-local collider frame.
+    private static Vector2[] EllipseColliderVertices(CircleCollider2D circle)
+    {
+        const int sides = 64;
+        var points = new Vector2[sides];
+        for (int index = 0; index < sides; index++)
+        {
+            float angle = index * 2f * Mathf.PI / sides;
+            points[index] = circle.offset + circle.radius *
+                new Vector2(Mathf.Cos(angle), Mathf.Sin(angle));
+        }
+        return points;
     }
 
     private static List<SourceSelfWeapon> ExportNonTurretSelfWeapons(Ship ship)
