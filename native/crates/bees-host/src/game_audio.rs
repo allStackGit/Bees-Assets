@@ -1298,8 +1298,17 @@ impl NativeGameAudio {
                     combat.ship_body(*ship_id)
                         .map(|body| body.motion.position),
                 ),
-                // The Fire Barge's actual explosion prefab owns the one
-                // source sound cue; ShipDied only retires its visible hull.
+                // FireBarge.Kill plays the Fire Barge Explosion prefab's
+                // AudioSource for both its special and ordinary combat death.
+                CombatEvent::FireBargeDetonated { ship_id, projectile_id } => (
+                    Effect::HugeExplosion,
+                    combat.render_projectile(*projectile_id)
+                        .map(|(_, body)| body.motion.position)
+                        .or_else(|| combat.ship_body(*ship_id)
+                            .map(|body| body.motion.position)),
+                ),
+                // CanisterBomb.Kill creates this separate explosion; its
+                // event owns the Fire Tank sound cue.
                 CombatEvent::FireTankExploded {
                     origin, explosion_projectile_id, ..
                 } => (
