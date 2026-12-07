@@ -6590,6 +6590,8 @@ pub fn connect_remote_with_trust(
                             let miner = matches!(ship["ship_type"].as_u64(), Some(4 | 9));
                             if let Some(career) = &result.career {
                                 append_fleet_career(&mut lines, career, miner);
+                            } else {
+                                lines.push("Permanent FleetShip career unavailable".to_owned());
                             }
                             if let Some(in_combat) = result.in_combat {
                                 lines.push(format!("Combat activity: {}",
@@ -6632,7 +6634,7 @@ pub fn connect_remote_with_trust(
                                     }
                                 }
                             } else {
-                                lines.push("Permanent FleetShip career unavailable".to_owned());
+                                lines.push("This battle's activity is unavailable".to_owned());
                             }
                         }
                     }
