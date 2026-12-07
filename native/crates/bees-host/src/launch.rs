@@ -1837,8 +1837,12 @@ impl RunNetwork {
     // The launcher remains only the source of socket/setup readiness.
     fn issue_due_source_commands(&mut self, host: &mut RolloutHost) -> io::Result<()> {
         if !self.issue_source_commands { return Ok(()); }
-        self.scheduler.issue_due(host, &self.worker,
-            self.next_level == self.levels.len())
+        let completed = self.next_level;
+        let levels = &self.levels;
+        self.scheduler.issue_due_with_level_readiness(
+            host, self.worker.ready(), |id| levels.iter().position(|level|
+                i64::from(*level) == id).is_some_and(|index| index < completed),
+        )
     }
 
     fn issue_rendered_source_commands(
@@ -1847,8 +1851,12 @@ impl RunNetwork {
         mut recording: Option<(&mut fs::File, u64)>,
     ) -> io::Result<()> {
         if !self.issue_source_commands { return Ok(()); }
-        let timer_levels = self.scheduler.issue_rendered_frame(
-            host, &self.worker, self.next_level == self.levels.len(), delta_seconds,
+        let completed = self.next_level;
+        let levels = &self.levels;
+        let timer_levels = self.scheduler.issue_rendered_frame_with_level_readiness(
+            host, &self.worker, |id| levels.iter().position(|level|
+                i64::from(*level) == id).is_some_and(|index| index < completed),
+            delta_seconds,
         )?;
         if timer_levels.is_empty() { return Ok(()); }
         if let Some((trace, round)) = recording.as_mut() {
@@ -1868,8 +1876,11 @@ impl RunNetwork {
         if !self.issue_source_commands || !self.worker.ready() {
             return Ok(u64::MAX);
         }
-        self.scheduler.rounds_until_next_pulse(host,
-            self.next_level == self.levels.len())
+        let completed = self.next_level;
+        let levels = &self.levels;
+        self.scheduler.rounds_until_next_pulse_with_level_readiness(host, |id|
+            levels.iter().position(|level| i64::from(*level) == id)
+                .is_some_and(|index| index < completed))
     }
 
     fn poll(&mut self, host: &mut RolloutHost,

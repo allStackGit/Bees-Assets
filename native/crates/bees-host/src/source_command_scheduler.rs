@@ -268,7 +268,26 @@ impl NativeSourceCommandScheduler {
         B: NativePolicyInference,
         S: NativeLevelNotificationSink,
     {
-        self.issue_due_with_clock(host, transport_ready, setup_complete, None)
+        self.issue_due_with_level_readiness(host, transport_ready, |_| setup_complete)
+    }
+
+    /// Advance the shared Stage clock independently for each Level that has
+    /// completed its own server setup. A slower sibling Level must not stall
+    /// command timers for already connected Levels.
+    pub fn issue_due_with_level_readiness<M, A, B, S>(
+        &mut self,
+        host: &mut NativeHostRuntime<M, A, B, S>,
+        transport_ready: bool,
+        level_is_setup: impl FnMut(i64) -> bool,
+    ) -> io::Result<()>
+    where
+        M: NativeLevelRewardMetadata + NativeLevelActivationContext +
+            NativeLevelObservationContext,
+        A: FnMut(SquadLifetime, i64) -> Result<SquadLifetime, SquadRosterError>,
+        B: NativePolicyInference,
+        S: NativeLevelNotificationSink,
+    {
+        self.issue_due_with_clock(host, transport_ready, level_is_setup, None)
             .map(|_| ())
     }
 
@@ -289,6 +308,27 @@ impl NativeSourceCommandScheduler {
         B: NativePolicyInference,
         S: NativeLevelNotificationSink,
     {
+        self.issue_rendered_frame_with_level_readiness(
+            host, worker, |_| setup_complete, delta_seconds,
+        )
+    }
+
+    /// Rendered-timer variant with per-Level server setup state. Each Level
+    /// advances its scaled timer only while its own setup is accepted.
+    pub fn issue_rendered_frame_with_level_readiness<M, A, B, S>(
+        &mut self,
+        host: &mut NativeHostRuntime<M, A, B, S>,
+        worker: &NativeSocketWorker,
+        mut level_is_setup: impl FnMut(i64) -> bool,
+        delta_seconds: f32,
+    ) -> io::Result<Vec<i32>>
+    where
+        M: NativeLevelRewardMetadata + NativeLevelActivationContext +
+            NativeLevelObservationContext,
+        A: FnMut(SquadLifetime, i64) -> Result<SquadLifetime, SquadRosterError>,
+        B: NativePolicyInference,
+        S: NativeLevelNotificationSink,
+    {
         if !delta_seconds.is_finite() || delta_seconds < 0.0 {
             return Err(invalid("rendered HiveMind timer delta must be finite and nonnegative"));
         }
@@ -299,18 +339,24 @@ impl NativeSourceCommandScheduler {
             self.schedule_measurements.rendered_paused_frames += 1;
             return Ok(Vec::new());
         }
-        if !worker.ready() || !setup_complete {
+        if !worker.ready() {
             self.schedule_measurements.rendered_disconnected_frames += 1;
             return Ok(Vec::new());
         }
-        self.issue_due_with_clock(host, worker.ready(), setup_complete, Some(delta_seconds))
+        if !self.worlds.iter().any(|world|
+            level_is_setup(i64::from(world.level_id)))
+        {
+            self.schedule_measurements.rendered_disconnected_frames += 1;
+            return Ok(Vec::new());
+        }
+        self.issue_due_with_clock(host, worker.ready(), &mut level_is_setup, Some(delta_seconds))
     }
 
     fn issue_due_with_clock<M, A, B, S>(
         &mut self,
         host: &mut NativeHostRuntime<M, A, B, S>,
         transport_ready: bool,
-        setup_complete: bool,
+        mut level_is_setup: impl FnMut(i64) -> bool,
         rendered_delta: Option<f32>,
     ) -> io::Result<Vec<i32>>
     where
@@ -324,7 +370,6 @@ impl NativeSourceCommandScheduler {
             return Err(invalid("source HiveMind scheduler World count changed"));
         }
         self.due_levels.clear();
-        let ready = setup_complete && transport_ready;
         for index in 0..self.worlds.len() {
             let world = host.simulation().world(index)
                 .ok_or_else(|| invalid("registered native Level disappeared"))?;
@@ -338,12 +383,17 @@ impl NativeSourceCommandScheduler {
             }
             let initial = world.state.metadata.source_hivemind_initial_delay_seconds()
                 .ok_or_else(|| invalid("source HiveMind delay missing from Level"))?;
+            let level_id = self.worlds[index].level_id;
+            let setup_ready = level_is_setup(i64::from(level_id));
             let tick = world.tick();
             self.ensure_clock(index, world.episode_revision(), initial,
                 world.state.events.roster().source_order())?;
-            let level_id = self.worlds[index].level_id;
             let fixed_dt = self.worlds[index].fixed_dt;
             let clock = self.worlds[index].clock.as_mut().expect("initialized source clock");
+            // Unity does not advance a Level's timer until that same Level's
+            // authenticated setup has completed. Keep its phase untouched
+            // while another Level is still connecting.
+            if !setup_ready { continue; }
             let elapsed = match rendered_delta {
                 Some(delta) => {
                     let current = clock.elapsed_seconds.unwrap_or(
@@ -384,10 +434,10 @@ impl NativeSourceCommandScheduler {
                 self.schedule_measurements.due_beats += 1;
                 let active = !world.is_failed() && !world.state.events.is_failed() &&
                     !world.state.events.completed() && !world.state.events.was_aborted();
-                if ready && active {
+                if transport_ready && active {
                     self.schedule_measurements.ready_beats += 1;
                     self.due_levels.insert(i64::from(level_id));
-                } else if !ready {
+                } else if !transport_ready {
                     self.schedule_measurements.transport_blocked_beats += 1;
                 } else {
                     self.schedule_measurements.inactive_level_beats += 1;
@@ -445,7 +495,23 @@ impl NativeSourceCommandScheduler {
         B: NativePolicyInference,
         S: NativeLevelNotificationSink,
     {
-        if !setup_complete { return Ok(u64::MAX); }
+        self.rounds_until_next_pulse_with_level_readiness(host, |_| setup_complete)
+    }
+
+    /// Return the next timer boundary among only Levels whose own server
+    /// setup is complete. Unready Levels cannot hold back active siblings.
+    pub fn rounds_until_next_pulse_with_level_readiness<M, A, B, S>(
+        &mut self,
+        host: &NativeHostRuntime<M, A, B, S>,
+        mut level_is_setup: impl FnMut(i64) -> bool,
+    ) -> io::Result<u64>
+    where
+        M: NativeLevelRewardMetadata + NativeLevelActivationContext +
+            NativeLevelObservationContext,
+        A: FnMut(SquadLifetime, i64) -> Result<SquadLifetime, SquadRosterError>,
+        B: NativePolicyInference,
+        S: NativeLevelNotificationSink,
+    {
         if host.simulation().world_count() != self.worlds.len() {
             return Err(invalid("source HiveMind scheduler World count changed"));
         }
@@ -456,6 +522,9 @@ impl NativeSourceCommandScheduler {
             if world.is_failed() || world.state.events.is_failed() ||
                 world.state.events.completed() || world.state.events.was_aborted() ||
                 world.state.metadata.source_hivemind_active() != Some(true) {
+                continue;
+            }
+            if !level_is_setup(i64::from(self.worlds[index].level_id)) {
                 continue;
             }
             let initial = world.state.metadata.source_hivemind_initial_delay_seconds()
