@@ -206,7 +206,7 @@ impl NativeSourceCommandScheduler {
 
     fn ensure_clock(
         &mut self, index: usize, revision: u64, first_delay: i32,
-        roster_order: &[SquadLifetime],
+        tick: u64, roster_order: &[SquadLifetime],
     ) -> io::Result<()> {
         if self.worlds[index].clock.is_none_or(|clock| clock.revision != revision) {
             // Validate this source Level's owner once per episode, not on
@@ -222,10 +222,17 @@ impl NativeSourceCommandScheduler {
             // Even a zero initial delay starts at the first timer callback.
             let initial = (f64::from(first_delay.max(0)) - 0.25).max(0.0);
             let fixed_dt = self.worlds[index].fixed_dt;
-            let next_due_tick = source_command_ticks(initial, fixed_dt)?;
+            let next_due_tick = tick.saturating_add(
+                source_command_ticks(initial, fixed_dt)?,
+            );
+            let origin_seconds = tick as f64 * f64::from(fixed_dt);
+            if !origin_seconds.is_finite() {
+                return Err(invalid("source HiveMind timer origin overflowed"));
+            }
             self.worlds[index].clock = Some(SourceCommandClock {
-                revision, next_due_tick, next_due_seconds: initial,
-                elapsed_seconds: Some(0.0),
+                revision, next_due_tick,
+                next_due_seconds: origin_seconds + initial,
+                elapsed_seconds: Some(origin_seconds),
                 initial_pending: true,
             });
         }
@@ -377,7 +384,12 @@ impl NativeSourceCommandScheduler {
             // command timer. Do not require an initial delay, construct
             // a dormant clock, or consume a quarter-second callback for it.
             match world.state.metadata.source_hivemind_active() {
-                Some(false) => continue,
+                Some(false) => {
+                    // SetupHivemind cancels its initial and recurring timers.
+                    // A later campaign cue must start a fresh initial delay.
+                    self.worlds[index].clock = None;
+                    continue;
+                },
                 Some(true) => {},
                 None => return Err(invalid("source HiveMind authorization missing from Level")),
             }
@@ -387,7 +399,7 @@ impl NativeSourceCommandScheduler {
             let setup_ready = level_is_setup(i64::from(level_id));
             let tick = world.tick();
             self.ensure_clock(index, world.episode_revision(), initial,
-                world.state.events.roster().source_order())?;
+                tick, world.state.events.roster().source_order())?;
             let fixed_dt = self.worlds[index].fixed_dt;
             let clock = self.worlds[index].clock.as_mut().expect("initialized source clock");
             // Unity does not advance a Level's timer until that same Level's
@@ -519,6 +531,9 @@ impl NativeSourceCommandScheduler {
         for index in 0..self.worlds.len() {
             let world = host.simulation().world(index)
                 .ok_or_else(|| invalid("registered native Level disappeared"))?;
+            if world.state.metadata.source_hivemind_active() == Some(false) {
+                self.worlds[index].clock = None;
+            }
             if world.is_failed() || world.state.events.is_failed() ||
                 world.state.events.completed() || world.state.events.was_aborted() ||
                 world.state.metadata.source_hivemind_active() != Some(true) {
@@ -530,7 +545,7 @@ impl NativeSourceCommandScheduler {
             let initial = world.state.metadata.source_hivemind_initial_delay_seconds()
                 .ok_or_else(|| invalid("source HiveMind delay missing from Level"))?;
             self.ensure_clock(index, world.episode_revision(), initial,
-                world.state.events.roster().source_order())?;
+                world.tick(), world.state.events.roster().source_order())?;
             let due = self.worlds[index].clock.expect("initialized source clock").next_due_tick;
             limit = limit.min(due.saturating_sub(world.tick()).max(1));
         }
