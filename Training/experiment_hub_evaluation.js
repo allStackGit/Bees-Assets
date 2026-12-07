@@ -91,7 +91,7 @@ function preferredEvaluationMetrics(value) {
     if(value===undefined)return undefined;
     if(!Array.isArray(value)||value.length>12||
         value.some(name=>typeof name!=='string'||
-            !/^[a-z][a-z0-9_]{0,23}$/.test(name))||
+            !/^[a-z][a-z0-9_]{0,47}$/.test(name))||
         new Set(value).size!==value.length)
         throw Error('Preferred evaluation chart measurements need up to 12 distinct metric names.');
     return value.slice();
@@ -206,11 +206,11 @@ function activeEvaluation(job) {
 // to the shared success threshold or grant checkpoint-promotion authority.
 function evaluationMeasurements(metrics) {
     if(metrics===undefined)return undefined;
-    if(!record(metrics)||Object.keys(metrics).length>24)
+    if(!record(metrics)||Object.keys(metrics).length>256)
         throw Error('Independent evaluation measurements must be a bounded object.');
     const normalized={};
     for(const [key,measurement] of Object.entries(metrics)) {
-        if(!/^[a-z][a-z0-9_]{0,23}$/.test(key)||
+        if(!/^[a-z][a-z0-9_]{0,47}$/.test(key)||
             !record(measurement)||
             Object.keys(measurement).some(k=>!['value','unit'].includes(k))||
             Object.keys(measurement).length!==2||

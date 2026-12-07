@@ -764,6 +764,8 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                 data.cases.length!==cases.length)
                 throw Error('Bees checkpoint evaluation inventory is inconsistent.');
             const totals={matches:0,wins:0,draws:0,losses:0,timeouts:0};
+            const shipTotals=new Map();
+            let shipGroups=0,proofGroups=0;
             for(const [index,[label,opponent]] of cases.entries()) {
                 const item=data.cases[index];
                 if(item?.case!==label||item.opponent!==opponent||item.matches!==job.evaluation_matches*multiplier)
@@ -832,6 +834,31 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                             if(proof.faction_outcomes.bee[key]+proof.faction_outcomes.human[key]!==group[key])
                                 throw Error('Faction outcomes differ from benchmark group totals.');
                     }
+                    proofGroups++;
+                    if(proof.ship_outcomes!==undefined) {
+                        const ships=proof.ship_outcomes;
+                        if(!ships||typeof ships!=='object'||Array.isArray(ships)||
+                            !Object.keys(ships).length||Object.keys(ships).length>64)
+                            throw Error('Invalid ship-type benchmark evidence.');
+                        const coverage={bee:0,human:0};
+                        for(const [name,row] of Object.entries(ships)) {
+                            const faction=name.split('_')[0];
+                            if(!/^(bee|human)_[a-z][a-z0-9]{0,23}$/.test(name)||!row||
+                                Object.keys(row).sort().join(',')!=='hits,matches,shots,wins'||
+                                !Object.values(row).every(n=>Number.isSafeInteger(n)&&n>=0)||
+                                row.matches<1||row.matches>(balanced?expectedMatches/2:expectedMatches)||
+                                row.wins>row.matches||row.wins>(balanced?proof.faction_outcomes[faction].wins:group.wins))
+                                throw Error('Invalid ship-type benchmark counters.');
+                            coverage[faction]+=row.matches;
+                            const total=shipTotals.get(name)||{matches:0,wins:0,shots:0,hits:0};
+                            for(const key of Object.keys(total))total[key]+=row[key];
+                            shipTotals.set(name,total);
+                        }
+                        if(balanced&&(coverage.bee<expectedMatches/2||coverage.human<expectedMatches/2)||
+                            coverage.bee+coverage.human<expectedMatches)
+                            throw Error('Incomplete candidate ship-type benchmark coverage.');
+                        shipGroups++;
+                    }
                     if(group.wins+group.draws+group.losses!==group.matches||group.timeouts>group.draws)
                         throw Error('Bees benchmark match group outcome totals differ.');
                 }
@@ -850,6 +877,8 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
             for(const key of Object.keys(totals))
                 if(data['total_'+key]!==totals[key])
                     throw Error('Bees checkpoint evaluation summary does not match case receipts.');
+            if(shipGroups&&shipGroups!==proofGroups)
+                throw Error('Incomplete ship-type evidence across evaluation groups.');
             if(fileHash(summary)!==summaryHash||fileHash(model)!==chosen.sha)
                 throw Error('Bees evaluation files changed during verification.');
             return {
@@ -862,7 +891,14 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                 evaluated_at:fs.statSync(summary).mtime.toISOString(),
                 ...(Number.isSafeInteger(data.steps_completed)?
                     {steps_completed:data.steps_completed}:{}),
-                metrics:{...(balanced?Object.fromEntries(Object.entries(factionTotals).flatMap(([f,row])=>[
+                metrics:{...Object.fromEntries([...shipTotals].flatMap(([name,row])=>[
+                    [name+'_matches',{value:row.matches,unit:'count'}],
+                    [name+'_wins',{value:row.wins,unit:'count'}],
+                    [name+'_shots',{value:row.shots,unit:'count'}],
+                    [name+'_hits',{value:row.hits,unit:'count'}],
+                    [name+'_win_rate',{value:row.wins/row.matches,unit:'ratio'}],
+                    ...(row.shots?[ [name+'_hits_per_shot',{value:row.hits/row.shots,unit:'scalar'}] ]:[]),
+                ])),...(balanced?Object.fromEntries(Object.entries(factionTotals).flatMap(([f,row])=>[
                     [f+'_match_count',{value:row.matches,unit:'count'}],
                     [f+'_win_count',{value:row.wins,unit:'count'}],
                     [f+'_loss_count',{value:row.losses,unit:'count'}],

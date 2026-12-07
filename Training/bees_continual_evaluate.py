@@ -31,7 +31,7 @@ from bees_continual_learning import (
 )
 
 EVALUATION_CHANNEL_ID = uuid.UUID("7ca0e8e5-47f7-49ce-b44a-738ae7f1ad15")
-EVALUATION_PROTOCOL_VERSION = 1
+EVALUATION_PROTOCOL_VERSION = 2
 EVALUATION_MODE_FLAG = "--bees-rl-evaluator"
 TEAM_PATTERN = re.compile(r"(?:\?|&)team=(\d+)(?:&|$)")
 DEFAULT_MAX_ENVIRONMENT_STEPS_PER_MATCH = 200_000
@@ -67,6 +67,9 @@ class EpisodeResult:
     human_shots: int
     human_hits: int
     human_damage: int
+    # (ship type, shots, damage-event hits); None denotes legacy protocol 1.
+    bee_ship_combat: Optional[tuple] = None
+    human_ship_combat: Optional[tuple] = None
 
 
 @dataclass(frozen=True)
@@ -235,7 +238,7 @@ def _validate_episode_result(result: EpisodeResult) -> None:
 def parse_episode_message(message: Any) -> EpisodeResult:
     """Decode one result-channel message using the exact Unity write order."""
     version = message.read_int32()
-    if version != EVALUATION_PROTOCOL_VERSION:
+    if version not in (1, EVALUATION_PROTOCOL_VERSION):
         raise EvaluationError(
             f"Unsupported RL evaluation protocol {version}; "
             f"expected {EVALUATION_PROTOCOL_VERSION}."
@@ -259,6 +262,26 @@ def parse_episode_message(message: Any) -> EpisodeResult:
         human_hits=message.read_int32(),
         human_damage=message.read_int32(),
     )
+    if version == 2:
+        def read_ship_combat(shots, hits):
+            count = message.read_int32()
+            if not 1 <= count <= 64:
+                raise EvaluationError('Invalid evaluation ship type inventory.')
+            rows = []
+            names = set()
+            for _ in range(count):
+                name = message.read_string().lower().replace('_', '').replace('-', '').replace(' ', '')
+                fired, landed = message.read_int32(), message.read_int32()
+                if not re.fullmatch(r'[a-z][a-z0-9]{0,23}', name) or name in names or min(fired, landed) < 0:
+                    raise EvaluationError('Invalid evaluation ship combat counters.')
+                names.add(name)
+                rows.append((name, fired, landed))
+            if sum(row[1] for row in rows) != shots or sum(row[2] for row in rows) != hits:
+                raise EvaluationError('Evaluation ship counters differ from faction totals.')
+            return tuple(rows)
+        result = replace(result,
+            bee_ship_combat=read_ship_combat(result.bee_shots, result.bee_hits),
+            human_ship_combat=read_ship_combat(result.human_shots, result.human_hits))
     _validate_episode_result(result)
     return result
 

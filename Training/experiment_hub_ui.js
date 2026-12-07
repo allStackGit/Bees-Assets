@@ -283,7 +283,7 @@ function hubComparisonPoints(run) {
                 }
             }
             const details=Object.entries(outcomeMetrics)
-                .filter(([name,item])=>/^[a-z][a-z0-9_]{0,23}$/.test(name)&&
+                .filter(([name,item])=>/^[a-z][a-z0-9_]{0,47}$/.test(name)&&
                     item&&Number.isFinite(item.value)&&
                     ['count','ratio','scalar','seconds'].includes(item.unit))
                 .map(([name,item])=>[prefix+'_'+name,item]);

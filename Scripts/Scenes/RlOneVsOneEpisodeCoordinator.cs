@@ -50,6 +50,8 @@ internal sealed class RlOneVsOneEpisodeCoordinator : MonoBehaviour
         internal readonly int HumanShotsFired;
         internal readonly int HumanShotsHit;
         internal readonly int HumanDamageDealt;
+        internal readonly Dictionary<string, int[]> BeeShipCombat;
+        internal readonly Dictionary<string, int[]> HumanShipCombat;
         internal readonly float BeeTerminalReward;
         internal readonly float BeeTsvReward;
         internal readonly float BeeTimeReward;
@@ -89,7 +91,9 @@ internal sealed class RlOneVsOneEpisodeCoordinator : MonoBehaviour
             float humanTsvReward,
             float humanTimeReward,
             float humanEconomicReward,
-            float humanRetainedMiningReward)
+            float humanRetainedMiningReward,
+            Dictionary<string, int[]> beeShipCombat = null,
+            Dictionary<string, int[]> humanShipCombat = null)
         {
             EpisodeNumber = episodeNumber;
             BeeTeamId = beeTeamId;
@@ -107,6 +111,8 @@ internal sealed class RlOneVsOneEpisodeCoordinator : MonoBehaviour
             HumanShotsFired = humanShotsFired;
             HumanShotsHit = humanShotsHit;
             HumanDamageDealt = humanDamageDealt;
+            BeeShipCombat = beeShipCombat;
+            HumanShipCombat = humanShipCombat;
             BeeTerminalReward = beeTerminalReward;
             BeeTsvReward = beeTsvReward;
             BeeTimeReward = beeTimeReward;
@@ -140,6 +146,24 @@ internal sealed class RlOneVsOneEpisodeCoordinator : MonoBehaviour
     private float _episodeStartedAt;
     private int _beeStartingTsv;
     private int _humanStartingTsv;
+    // Evaluation-only type participation and damage-event attribution. No policy ABI change.
+    private Dictionary<string, int[]> _beeShipCombat;
+    private Dictionary<string, int[]> _humanShipCombat;
+
+    private void RecordShipCombat(Ship ship, int sideIndex, int shots, int hits)
+    {
+        var types = sideIndex == 0 ? _beeShipCombat : _humanShipCombat;
+        if (types == null) return;
+        string name = ship.ShipType.ToString();
+        if (!types.TryGetValue(name, out int[] counters))
+        {
+            counters = new int[2];
+            types.Add(name, counters);
+        }
+        counters[0] += shots;
+        counters[1] += hits;
+    }
+
     private int _beeShotsThisEpisode;
     private int _humanShotsThisEpisode;
     private int _beeTurretStaticObstacleImpactsThisEpisode;
@@ -444,6 +468,7 @@ internal sealed class RlOneVsOneEpisodeCoordinator : MonoBehaviour
             return;
         }
 
+        coordinator.RecordShipCombat(ship, sideIndex, 1, 0);
         if (sideIndex == 0)
         {
             coordinator._beeShotsThisEpisode++;
@@ -606,6 +631,7 @@ internal sealed class RlOneVsOneEpisodeCoordinator : MonoBehaviour
 
         if (isEnemyDamage && appliedDamage > 0)
         {
+            coordinator.RecordShipCombat(attacker, attacker.Side == beeSide ? 0 : 1, 0, 1);
             bool specialActionHit = IsSpecialActionDamageSource(damageSource);
             bool turretHit = IsTurretDamageSource(damageSource);
             if (attacker.Side == beeSide)
@@ -1183,6 +1209,15 @@ internal sealed class RlOneVsOneEpisodeCoordinator : MonoBehaviour
         _humanStartingTsv = humanStartingTsv;
         _beeShotsThisEpisode = 0;
         _humanShotsThisEpisode = 0;
+        if (RlOneVsOneEvaluationSideChannel.IsCollecting)
+        {
+            _beeShipCombat = new Dictionary<string, int[]>();
+            _humanShipCombat = new Dictionary<string, int[]>();
+            foreach (Ship ship in beeShips)
+                if (ship != null && !ship.IsDead && ship.FleetShip != null) RecordShipCombat(ship, 0, 0, 0);
+            foreach (Ship ship in humanShips)
+                if (ship != null && !ship.IsDead && ship.FleetShip != null) RecordShipCombat(ship, 1, 0, 0);
+        }
         _beeTurretStaticObstacleImpactsThisEpisode = 0;
         _humanTurretStaticObstacleImpactsThisEpisode = 0;
         _beeHitsThisEpisode = 0;
@@ -1862,7 +1897,8 @@ internal sealed class RlOneVsOneEpisodeCoordinator : MonoBehaviour
             beeTerminal, _beeTsvRewardThisEpisode, beeTimeReward,
             _beeEconomicRewardThisEpisode, beeRetainedMiningReward,
             humanTerminal, _humanTsvRewardThisEpisode, humanTimeReward,
-            _humanEconomicRewardThisEpisode, humanRetainedMiningReward);
+            _humanEconomicRewardThisEpisode, humanRetainedMiningReward,
+            _beeShipCombat, _humanShipCombat);
         LastEpisodeResult = result;
 
         // Diagnostics must never make an otherwise valid training episode fail.

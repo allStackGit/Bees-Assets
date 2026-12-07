@@ -1,6 +1,7 @@
 using Assets.Scripts;
 using Assets.Scripts.Levels;
 using System;
+using System.Collections.Generic;
 using Unity.MLAgents;
 using Unity.MLAgents.SideChannels;
 using UnityEngine;
@@ -16,7 +17,8 @@ using UnityEngine.SceneManagement;
 /// </summary>
 internal sealed class RlOneVsOneEvaluationSideChannel : SideChannel
 {
-    internal const int ProtocolVersion = 1;
+    internal const int ProtocolVersion = 2;
+    internal static bool IsCollecting => _instance != null;
     internal const string ChannelIdText = "7ca0e8e5-47f7-49ce-b44a-738ae7f1ad15";
     internal const string EvaluationModeFlag = "--bees-rl-evaluator";
 
@@ -150,6 +152,18 @@ internal sealed class RlOneVsOneEvaluationSideChannel : SideChannel
         }
     }
 
+    private static void WriteShipCombat(OutgoingMessage message, Dictionary<string, int[]> types)
+    {
+        message.WriteInt32(types?.Count ?? 0);
+        if (types == null) return;
+        foreach (var entry in types)
+        {
+            message.WriteString(entry.Key);
+            message.WriteInt32(entry.Value[0]);
+            message.WriteInt32(entry.Value[1]);
+        }
+    }
+
     private static void OnEpisodeEnded(Level level, RlOneVsOneEpisodeCoordinator.EpisodeResult result)
     {
         if (_instance == null || level == null || level.Stage == null || level.Stage.PrimaryLevel != level)
@@ -178,6 +192,8 @@ internal sealed class RlOneVsOneEvaluationSideChannel : SideChannel
             message.WriteInt32(result.HumanShotsFired);
             message.WriteInt32(result.HumanShotsHit);
             message.WriteInt32(result.HumanDamageDealt);
+            WriteShipCombat(message, result.BeeShipCombat);
+            WriteShipCombat(message, result.HumanShipCombat);
             _instance.QueueMessageToSend(message);
         }
     }

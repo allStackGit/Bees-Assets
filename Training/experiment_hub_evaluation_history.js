@@ -175,7 +175,7 @@ class EvaluationHistory {
             // Every closed segment must have been genuinely full enough to
             // require rotation by a bounded (<=8 KiB) next receipt. Reject
             // forged, missing or prematurely truncated archive generations.
-            if(index<files.length-1&&stat.size<=MAX_BYTES-8192)
+            if(index<files.length-1&&stat.size<=MAX_BYTES-32768)
                 throw Error('Independent evaluation archive segment rotated before capacity.');
             if(!stat.isFile()||stat.isSymbolicLink()||stat.nlink!==1||
                 stat.size>MAX_BYTES||
@@ -278,8 +278,8 @@ class EvaluationHistory {
     // one protected, fsynced append path. Never overwrite prior evidence.
     appendRow(jobId,data,row) {
         const body=Buffer.from(JSON.stringify(row)+'\n');
-        if(body.length>8192)
-            throw Error('Independent evaluation history record exceeds 8 KiB.');
+        if(body.length>32768)
+            throw Error('Independent evaluation history record exceeds 32 KiB.');
         const rotate=data.size+body.length>MAX_BYTES;
         const segment=data.segment+(rotate?1:0);
         const file=this.file(jobId,segment);
@@ -765,7 +765,7 @@ class EvaluationHistory {
             a.suite_id.localeCompare(b.suite_id));
         const records=Buffer.from(rows.map(row=>JSON.stringify(row)).join('\n')+'\n');
         if(records.length>MAX_BYTES||rows.some(row=>
-            Buffer.byteLength(JSON.stringify(row))>8192))
+            Buffer.byteLength(JSON.stringify(row))>32768))
             throw Error('Historical evaluation archive exceeds safe bounds.');
         const meta={
             schema_version:1,id,project_id:value.project_id,

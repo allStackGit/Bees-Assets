@@ -174,6 +174,23 @@ def evaluate(recipe: Path, candidate: Path, opponent: str | Path, environment: P
             faction_outcomes[faction] = {key: getattr(summary, key)
                 for key in ("matches", "wins", "losses", "draws", "timeouts")}
         record["faction_outcomes"] = faction_outcomes
+    # Aggregate only the candidate-controlled faction. A ship type receives one
+    # match and one team win when present, regardless of the number of that type.
+    if episodes and any(episode.bee_ship_combat is not None for episode in episodes):
+        ship_outcomes = {}
+        for episode in episodes:
+            faction = 'bee' if episode.bee_team_id == 0 else 'human'
+            rows = getattr(episode, faction + '_ship_combat')
+            if rows is None:
+                raise ValueError('Incomplete ship-type evaluation evidence.')
+            for ship, shots, hits in rows:
+                row = ship_outcomes.setdefault(faction + '_' + ship,
+                    {'matches': 0, 'wins': 0, 'shots': 0, 'hits': 0})
+                row['matches'] += 1
+                row['wins'] += int(not episode.timed_out and episode.winning_team_id == 0)
+                row['shots'] += shots
+                row['hits'] += hits
+        record['ship_outcomes'] = ship_outcomes
     if scripted_name is not None:
         record["opponent_script_name"] = scripted_name
         record["opponent_script_version"] = opponent_version
@@ -197,6 +214,8 @@ def evaluate(recipe: Path, candidate: Path, opponent: str | Path, environment: P
     balanced = benchmark.get("faction_balanced") is True
     if balanced and outcomes_only:
         columns.append("candidate_faction")
+    if outcomes_only and 'ship_outcomes' in record:
+        columns.append('candidate_ship_combat')
     fd_detail, temporary_detail = tempfile.mkstemp(
         prefix=".benchmark-episodes-", suffix=".csv", dir=output_root)
     try:
@@ -212,6 +231,9 @@ def evaluate(recipe: Path, candidate: Path, opponent: str | Path, environment: P
                 ]
                 if balanced and outcomes_only:
                     row.append("bee" if episode.bee_team_id == side else "human")
+                if outcomes_only and 'ship_outcomes' in record:
+                    row.append(json.dumps(episode.bee_ship_combat if episode.bee_team_id == side
+                                          else episode.human_ship_combat, separators=(',', ':')))
                 writer.writerow(row)
         os.replace(temporary_detail, detail_path)
     finally:
