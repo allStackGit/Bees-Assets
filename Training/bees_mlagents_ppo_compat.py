@@ -2231,9 +2231,14 @@ def _merge_agent_buffers(buffers, *, critic_only=False, prepared_group_actions=N
         # extrinsic rewards. Bootstrap rows are constructed independently
         # from the trajectories. The original buffers remain authoritative
         # for all subsequent per-trajectory and PPO bookkeeping.
-        keys = {ObsUtil.get_name_at(0),GroupObsUtil.get_name_at(0),
-                BufferKey.ENVIRONMENT_REWARDS,BufferKey.GROUP_REWARD,
-                BufferKey.GROUPMATE_REWARDS}
+        keys = {ObsUtil.get_name_at(0),GroupObsUtil.get_name_at(0)}
+        # Prepared Monte Carlo targets already contain the exact reward
+        # evaluation. Only the original per-trajectory buffers need rewards
+        # for episode accounting; the critic's merged buffer does not.
+        if not all(getattr(buffer,"_bees_prepared_mc",None) is not None
+                   for buffer in buffers):
+            keys.update((BufferKey.ENVIRONMENT_REWARDS,BufferKey.GROUP_REWARD,
+                         BufferKey.GROUPMATE_REWARDS))
         if prepared_group_actions is None:
             keys.update((BufferKey.GROUP_CONTINUOUS_ACTION,BufferKey.GROUP_DISCRETE_ACTION))
     merged = AgentBuffer()
@@ -2682,7 +2687,9 @@ def _evaluate_poca_trajectory_batch(
         and trainer.optimizer.reward_signals["extrinsic"].gamma == 1.0
         and trainer.hyperparameters.lambd == 1.0
     )
-    bootstrap_members = (_poca_observed_bootstrap_members(trajectories)
+    bootstrap_members = ((prepared_value_input["bootstrap_members"]
+                          if prepared_value_input is not None else
+                          _poca_observed_bootstrap_members(trajectories))
                          if observed_bootstrap else None)
     skip_bootstrap = bootstrap_members is not None
     next_buffer = (None if skip_bootstrap else
@@ -2693,7 +2700,8 @@ def _evaluate_poca_trajectory_batch(
     # CPU-only preparation must not hold the inference/optimizer GPU lock.
     current_counts = (prepared_value_input["counts"] if prepared_value_input is not None else
                       _poca_groupmate_counts(trainer.policy, merged, merged.num_experiences))
-    current_valid_rows = _poca_groupmate_valid_row_indices(current_counts)
+    current_valid_rows = (prepared_value_input["valid_rows"] if prepared_value_input is not None
+                          else _poca_groupmate_valid_row_indices(current_counts))
     if skip_bootstrap:
         next_cpu = []
     else:
@@ -10965,7 +10973,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         steps = [step for step in (summary, save) if step > trainer.get_step]
         return min(steps) if steps else None
 
-    def _prepare_poca_value_input(buffers, parts, limits, critic_only):
+    def _prepare_poca_value_input(trajectories, buffers, parts, limits, critic_only):
         import numpy as np
         # No live model or device state is read on this worker.
         counts = np.concatenate([np.count_nonzero(part["groups"] >= 0, axis=1)
@@ -10976,6 +10984,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         return {"merged": merged, "counts": counts, "limits": limits,
                 "source": _poca_staged_value_source(parts, counts, limits),
                 "moments": _poca_merge_focal_moments(parts),
+                "valid_rows": _poca_groupmate_valid_row_indices(counts),
+                "bootstrap_members": _poca_observed_bootstrap_members(trajectories),
                 "group_actions":group_actions}
 
     def _schedule_poca_value_input(trainer, step, boundary):
@@ -11006,14 +11016,14 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 step += len(record[0].steps)
 
         candidates = []
-        buffers, parts = [], []
+        trajectories,buffers,parts = [],[],[]
         count = 0
         def close():
-            nonlocal buffers,parts,count,step
+            nonlocal trajectories,buffers,parts,count,step
             if buffers:
-                candidates.append((buffers,parts))
+                candidates.append((trajectories,buffers,parts))
                 step += count
-                buffers,parts,count = [],[],0
+                trajectories,buffers,parts,count = [],[],[],0
 
         for trajectory,buffer in remaining:
             rows = len(trajectory.steps)
@@ -11028,6 +11038,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             if (getattr(trajectory,"observed_team_tail",None) is None
                     or part is None or part["rows"]!=rows):
                 break
+            trajectories.append(trajectory)
             buffers.append(buffer)
             parts.append(part)
             count += rows
@@ -11056,10 +11067,10 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         critic_only = all(type(provider) is ExtrinsicRewardProvider
                           and getattr(provider.evaluate,"__func__",None) is ExtrinsicRewardProvider.evaluate
                           for provider in trainer.optimizer.reward_signals.values())
-        for buffers,parts in candidates[:capacity]:
+        for trajectories,buffers,parts in candidates[:capacity]:
             limits = {key:max(part["limits"][key] for part in parts)
                       for key in parts[0]["limits"]}
-            future = executor.submit(_prepare_poca_value_input,buffers,parts,limits,critic_only)
+            future = executor.submit(_prepare_poca_value_input,trajectories,buffers,parts,limits,critic_only)
             pending.append((tuple(id(buffer) for buffer in buffers),future))
 
     def _take_poca_value_input(trainer, buffers):
