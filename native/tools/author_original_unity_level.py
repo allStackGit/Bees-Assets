@@ -403,7 +403,7 @@ def source_campaign_level_contract(scene: dict) -> dict:
     in the explicit Level contract.
     """
     mission_id = scene.get("source_level_options_id")
-    supported_maps = {1: 0, 2: 0, 3: 0, 4: 1, 5: 1, 7: 2, 11: 3}
+    supported_maps = {1: 0, 2: 0, 3: 0, 4: 1, 5: 1, 7: 2, 9: 3, 11: 3}
     expected_map = supported_maps.get(mission_id)
     if expected_map is None:
         return {}
@@ -437,6 +437,20 @@ def source_campaign_level_contract(scene: dict) -> dict:
         scout_ids = sorted(scouts)
         dialogue["scout_id"] = scout_ids[0][1]
         kind = "pluto_reinforcements"
+    elif mission_id == 9:
+        # The Uranus I source script keeps one named Bumblebee in its third
+        # reinforcement group and binds encounter cues to that physical hull.
+        bumblebees = [ship["entity_id"] for ship in scene["ships"]
+            if ship.get("side") == 3 - player_side and ship.get("ship_type") == 3]
+        if (len(bumblebees) != 1 or
+                not is_int(bumblebees[0], 1, (1 << 63) - 1)):
+            raise ValueError("Original Uranus I requires its uniquely authored enemy Bumblebee")
+        dialogue["bumblebee_id"] = bumblebees[0]
+        dialogue["has_factory"] = any(
+            ship.get("side") == player_side and ship.get("ship_type") == 9
+            for ship in scene["ships"]
+        )
+        kind = "uranus_offensive"
     elif mission_id == 11:
         # Uranus III adds exactly three real player Barges at mission start.
         # Their IDs anchor the campaign's loss, charge, and survival cues;
