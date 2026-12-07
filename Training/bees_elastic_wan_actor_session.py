@@ -1310,7 +1310,8 @@ class ElasticActorSession(worker.ActorSession):
         if capacity["local_pass"]==0:
             if self._allocation_upload_limit>1:
                 axes.append("upload_lanes")
-            axes.append("gather_window")
+            if self._local_inference is None:
+                axes.append("gather_window")
         if capacity["local_axis"] is None:
             capacity["local_axis"]=axes[0]
         axis=capacity["local_axis"]
@@ -1535,7 +1536,8 @@ class ElasticActorSession(worker.ActorSession):
             axes.append("inference_threads")
         if self._allocation_upload_limit>1:
             axes.append("upload_lanes")
-        axes.append("gather_window")
+        if self._local_inference is None:
+            axes.append("gather_window")
         index=capacity["global_axis_index"]%len(axes)
         axis=axes[index]
         capacity["global_axis"]=axis
