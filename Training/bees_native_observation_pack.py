@@ -7,6 +7,7 @@ no installed runtime or shared cache is modified.
 """
 from functools import lru_cache
 import ctypes as ct
+import os
 import shutil
 import subprocess
 import sys
@@ -183,7 +184,10 @@ def _library():
     if not sys.platform.startswith("linux") or not compiler:
         return None
     try:
-        with tempfile.TemporaryDirectory(prefix="bees-observation-pack-") as directory:
+        # Hub jobs provide a private directory on the executable artifact
+        # mount; container scratch (/tmp) may be mounted noexec.
+        with tempfile.TemporaryDirectory(prefix="bees-observation-pack-",
+                dir=os.environ.get("BEES_NATIVE_PACK_BUILD_DIR") or None) as directory:
             root=Path(directory)
             source=root/"pack.c"
             library=root/"pack.so"
