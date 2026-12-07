@@ -91,6 +91,8 @@ namespace Assets.Scripts.Entities.Projectiles
 
         protected override void FixedUpdate()
         {
+            if (!ArenaFixedScriptsAllowed)
+                return;
             if (RlTrackShot)
             {
                 global::RlProjectileNearMissTelemetry.Travel(this, GetPosition());
