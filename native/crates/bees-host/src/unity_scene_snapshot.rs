@@ -1245,10 +1245,6 @@ struct UnityScriptedCommand {
     #[serde(default)]
     destination: UnityVec2,
     #[serde(default)]
-    top_left: UnityVec2,
-    #[serde(default)]
-    bottom_right: UnityVec2,
-    #[serde(default)]
     range: f32,
     #[serde(default)]
     target_squad_item_id: i64,
@@ -8084,14 +8080,6 @@ impl NativePhysicalScene {
                         "hold" if command.target_squad_item_id == 0 && command.range == 0.0 &&
                             command.destination.x == 0.0 && command.destination.y == 0.0 =>
                             crate::policy_only_metadata::NativeScriptedOrder::Hold,
-                        "patrol" if command.target_squad_item_id == 0 &&
-                            command.target_entity_id == 0 && command.target_entity_ids.is_empty() &&
-                            command.range == 0.0 && command.destination.x == 0.0 &&
-                            command.destination.y == 0.0 =>
-                            crate::policy_only_metadata::NativeScriptedOrder::Patrol {
-                                top_left: command.top_left.into_vec(),
-                                bottom_right: command.bottom_right.into_vec(),
-                            },
                         "closest-friendly" if command.target_squad_item_id == 0 && command.range == 0.0 &&
                             command.destination.x == 0.0 && command.destination.y == 0.0 =>
                             crate::policy_only_metadata::NativeScriptedOrder::ClosestFriendly,
