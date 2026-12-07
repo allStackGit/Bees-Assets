@@ -373,7 +373,7 @@ internal sealed class RlOneVsOneAgent : Agent
     private static void CreateAgent(Stage stage, Level level, int side, int teamId, string label)
     {
         GameObject obj = new GameObject($"RL Combat Agent - {label}");
-        obj.transform.SetParent(level != null ? level.transform : stage.transform, false);
+        Level.AttachArenaObject(obj.transform, level != null ? level.transform : stage.transform, false);
 
         BehaviorParameters behavior = obj.AddComponent<BehaviorParameters>();
         behavior.BehaviorName = BehaviorName;
