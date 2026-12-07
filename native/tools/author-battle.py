@@ -733,7 +733,7 @@ def author(args) -> tuple[dict, dict, dict]:
         raise ValueError("original scene contains duplicate MapObject identities")
     source_linked_statics = {
         row["entity_id"]: (key, copy.deepcopy(row))
-        for key in ("add_static_boxes", "add_static_circles")
+        for key in ("add_static_boxes", "add_static_polygons", "add_static_circles")
         for row in scene.get("layout", {}).get(key, [])
     }
     run = load_json(args.source_run)
