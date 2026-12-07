@@ -183,19 +183,21 @@ internal sealed class RlOneVsOneMultiArenaBootstrap : MonoBehaviour
         for (int levelIndex = 1; levelIndex < levels.Count; levelIndex++)
         {
             Level level = levels[levelIndex];
-            if (level == null || level.State == null ||
-                !RlOneVsOneTrainingBootstrap.ShouldConstrainShipsToArena(
-                    RlOneVsOneTrainingBootstrap.OptionsFor(level).StaticObstaclesEnabled))
-            {
-                continue;
-            }
-
-            List<Ship> ships = level.State.GetShips();
-            for (int shipIndex = 0; shipIndex < ships.Count; shipIndex++)
-            {
-                ConstrainShipToArena(level, ships[shipIndex]);
-            }
+            if (level != null && !level.HasOwnedSimulationClock)
+                ConstrainArena(level);
         }
+    }
+
+    internal static void ConstrainArena(Level level)
+    {
+        if (level == null || level.State == null ||
+            !RlOneVsOneTrainingBootstrap.ShouldConstrainShipsToArena(
+                RlOneVsOneTrainingBootstrap.OptionsFor(level).StaticObstaclesEnabled))
+            return;
+
+        List<Ship> ships = level.State.GetShips();
+        for (int shipIndex = 0; shipIndex < ships.Count; shipIndex++)
+            ConstrainShipToArena(level, ships[shipIndex]);
     }
 
     internal static Vector2 GetWorldPositionForLocalShipPosition(Transform shipTransform, Vector3 localPosition)
