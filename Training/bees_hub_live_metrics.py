@@ -430,7 +430,11 @@ class PrimaryInferenceLease:
     MAX_WAVES = 8
     MAX_SECONDS = 0.05
 
-    def __init__(self):
+    def __init__(self, *, cohorts_per_wave=1):
+        # Preserve the former multi-cohort lease budget after replacing
+        # waves with individually scheduled cohorts. The time ceiling and
+        # explicit learner-demand checks still bound actual handoff delay.
+        self.max_cohorts = self.MAX_WAVES * max(1,int(cohorts_per_wave))
         self.path = os.environ.get("BEES_PRIMARY_INFERENCE_GPU_LOCK")
         self.guard = None
         self.count = 0
@@ -477,7 +481,7 @@ class PrimaryInferenceLease:
         finally:
             if self.guard is not None:
                 self.count += 1
-                if (self.count >= self.MAX_WAVES
+                if (self.count >= self.max_cohorts
                         or time.monotonic()-self.started >= self.MAX_SECONDS
                         or self._learner_waiting()):
                     self.close()
