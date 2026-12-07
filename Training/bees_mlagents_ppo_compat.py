@@ -2493,12 +2493,6 @@ def _poca_staged_value_source(parts, counts, limits):
                 "groupmate_obs":_PocaPackedGroupObs(
                     (fields,),groups.nbytes,focal_ids=np.arange(size,dtype=np.int32))}
 
-    # Do not reconstruct dense critic inputs because a duplicate packed
-    # union cannot fit. Retain the immutable per-trajectory blocks.
-    _, available = _poca_cpu_resources()
-    budget = sum(part["pool"].nbytes for part in parts)
-    if len(parts)>1 and (available is None or budget*3>max(0,available-512*1024**2)):
-        return segmented_source()
     if len(parts) == 1:
         # The stager already placed focal rows first and extra group rows
         # last. For a single trajectory the value union is exactly that
@@ -2523,10 +2517,12 @@ def _poca_staged_value_source(parts, counts, limits):
         # already computed lossless fingerprints. Intern only referenced
         # group identities against focal rows and earlier extras before
         # allocating the value union; retain every focal training sample.
-        from bees_poca_compact_observations import PreparedObservationChunks
+        from bees_poca_compact_observations import (
+            PreparedObservationChunks,indexed_wire_observation_union)
         selections = [(part, np.arange(part["rows"],dtype=np.int64)) for part in parts]
         groups = np.full((size, maximum), -1, dtype=np.int32)
-        total_rows = size
+        wire_maps,wire_extras,total_rows = indexed_wire_observation_union(parts)
+        selections.extend((parts[i],rows) for i,rows in wire_extras)
         if maximum:
             bases = np.cumsum([0,*[part["rows"] for part in parts]],dtype=np.int64)
             fingerprints = [part.get("fingerprints") for part in parts]
@@ -2564,6 +2560,11 @@ def _poca_staged_value_source(parts, counts, limits):
             for i,part in enumerate(parts):
                 lo,hi = int(bases[i]),int(bases[i+1])
                 lookup = part["groups"]
+                if i in wire_maps:
+                    destination = groups[lo:hi,:lookup.shape[1]]
+                    valid = lookup>=0
+                    destination[valid] = wire_maps[i][lookup[valid]]
+                    continue
                 mapping = np.full(len(part["pool"]),-1,dtype=np.int32)
                 mapping[:part["rows"]] = np.arange(lo,hi,dtype=np.int32)
                 extras = []
@@ -4194,7 +4195,8 @@ def _prepare_poca_compact_chunk(policy,pool,count,lookups,bound, *, table=None, 
                                 workspace=None, prepared_moments=None, moments_prepared=False,
                                 prepared_features=None):
     """Derive all sidecar metadata from consumed columns and occupied blocks."""
-    from bees_poca_compact_observations import PreparedObservationChunks, WeaponSetIndex
+    from bees_poca_compact_observations import (
+        PreparedObservationChunks,WeaponSetIndex,wire_observation_identities)
     if not _is_bees_action_spec(policy.behavior_spec.action_spec):
         return None
     if workspace is None:
@@ -4211,8 +4213,10 @@ def _prepare_poca_compact_chunk(policy,pool,count,lookups,bound, *, table=None, 
     return {"pool":pool,"rows":count,"groups":lookups,"limits":limits,
             "presence":presence,"weapons":weapons,"movement":movement,
             "normalization_moments":moments,"faction":faction,
-            "fingerprints":PreparedObservationChunks.fingerprints(
-                pool,table=table,row_ids=row_ids) if lookups.shape[1] else None}
+            "wire_identities":wire_observation_identities(table,row_ids)
+                               if table is not None and row_ids is not None else None,
+            "fingerprints":PreparedObservationChunks.fingerprints(pool)
+                           if lookups.shape[1] and table is None else None}
 
 
 def _poca_typed_observation_plan(buffer):

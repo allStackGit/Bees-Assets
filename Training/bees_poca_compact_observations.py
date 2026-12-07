@@ -1284,6 +1284,68 @@ def restore_completed_observation_rows(buffer):
     buffer._bees_compact_buffer_rows = False
 
 
+# Wire identities are assigned once per admitted table. Never use id(table)
+# as a persistent integer key: Python may recycle it after a frame is freed.
+import threading as _identity_threading
+_wire_identity_lock = _identity_threading.Lock()
+_next_wire_identity = 0
+
+
+def wire_observation_identities(table, row_ids):
+    """Lossless upload-scoped row identities, independent of wire lifetime."""
+    global _next_wire_identity
+    with _wire_identity_lock:
+        base = getattr(table,"_bees_wire_identity_base",None)
+        if base is None:
+            base = _next_wire_identity
+            _next_wire_identity += len(table.occupancy)
+            if _next_wire_identity>np.iinfo(np.int64).max:
+                raise RuntimeError("Observation identity space exhausted.")
+            table._bees_wire_identity_base = base
+    return np.asarray(row_ids,dtype=np.int64)+base
+
+
+def indexed_wire_observation_union(parts):
+    """Vectorized exact row interning for immutable typed uploads.
+
+    Retain every focal sample, map group observations to the first matching
+    focal identity or a unique extra, and never compare or hash the float
+    payload. Distinct wire tables are deliberately independent identities.
+    Unindexed legacy parts retain their separate content-based path.
+    """
+    typed = [i for i,part in enumerate(parts)
+             if part.get("wire_identities") is not None]
+    focal_ends = np.cumsum([0,*[part["rows"] for part in parts]],dtype=np.int64)
+    size = int(focal_ends[-1])
+    if not typed:
+        return {},[],size
+    arrays = [parts[i]["wire_identities"] for i in typed]
+    ends = np.cumsum([0,*map(len,arrays)],dtype=np.int64)
+    _,first,inverse = np.unique(np.concatenate(arrays),return_index=True,return_inverse=True)
+    mapping = np.full(len(first),size,dtype=np.int64)
+    for j,i in enumerate(typed):
+        lo = int(ends[j])
+        count = parts[i]["rows"]
+        np.minimum.at(mapping,inverse[lo:lo+count],
+                      np.arange(focal_ends[i],focal_ends[i+1],dtype=np.int64))
+    missing = np.flatnonzero(mapping==size)
+    # Order extras by the first source occurrence, so the final gather can
+    # preserve contiguous block ranges whenever possible.
+    missing = missing[np.argsort(first[missing])]
+    sources = first[missing]
+    mapping[missing] = size+np.arange(len(missing),dtype=np.int64)
+    cuts = np.searchsorted(sources,ends)
+    extras = []
+    maps = {}
+    for j,i in enumerate(typed):
+        lo,hi = int(ends[j]),int(ends[j+1])
+        maps[i] = mapping[inverse[lo:hi]]
+        rows = sources[cuts[j]:cuts[j+1]]-lo
+        if len(rows):
+            extras.append((i,rows))
+    return maps,extras,size+len(missing)
+
+
 class PreparedObservationChunks:
     """CPU-only compact observation staging for a growing, unshuffled buffer.
 
@@ -1355,6 +1417,10 @@ class PreparedObservationChunks:
             if len(pool) != chunk["rows"]:
                 raise RuntimeError("Unexpected extra observations in a focal-only chunk.")
             ids = None
+        elif chunk.get("wire_identities") is not None:
+            # Global vectorized interning is performed once at freeze, not
+            # one Python dictionary operation per row on the trainer thread.
+            ids = None
         else:
             ids = np.empty(len(pool), dtype=np.int64)
             for row,key in enumerate(fingerprints):
@@ -1383,7 +1449,9 @@ class PreparedObservationChunks:
         self.nbytes += (pool.nbytes + chunk["groups"].nbytes
                         + sum(mask.nbytes for mask in chunk["presence"].values())
                         + chunk["movement"].nbytes + chunk["faction"].nbytes
-                        + (ids.nbytes + len(pool)*256 if ids is not None else 0))
+                        + (ids.nbytes + len(pool)*256 if ids is not None else 0)
+                        + (chunk["wire_identities"].nbytes
+                           if chunk.get("wire_identities") is not None else 0))
         weapons = chunk.pop("weapons")
         if self.weapon_keys is not None and weapons is not None:
             # Intern exact occupied weapon-set bit keys during ingestion,
@@ -1472,7 +1540,7 @@ class PreparedObservationChunks:
         # resolve to the first equal focal row if present, otherwise an extra.
         remap = np.asarray(self.focal, dtype=np.int64)
         extras = [[] for _ in self.chunks]
-        next_row = self.rows
+        wire_maps,wire_extras,next_row = indexed_wire_observation_union(self.chunks)
         # Order extras by backing chunk so block copies are vectorized.
         # Only unmatched canonical observations need an extra row.
         # Do not iterate the potentially much larger set already resolved
@@ -1482,6 +1550,7 @@ class PreparedObservationChunks:
             extras[chunk].append((identity,row))
         selections = [(chunk,np.arange(part["rows"],dtype=np.int64))
                       for chunk,part in enumerate(self.chunks)]
+        selections.extend(wire_extras)
         for chunk,items in enumerate(extras):
             if items:
                 identities,rows = np.asarray(items,dtype=np.int64).T
@@ -1598,11 +1667,13 @@ class PreparedObservationChunks:
         maximum = max(part["groups"].shape[1] for part in self.chunks)
         groups = np.full((self.rows,maximum),-1,dtype=np.int32)
         start = 0
-        for part in self.chunks:
+        for i,part in enumerate(self.chunks):
             local = part["groups"]
             dest = groups[start:start+part["rows"],:local.shape[1]]
             valid = local>=0
-            if part["canonical"] is not None:
+            if i in wire_maps:
+                dest[valid] = wire_maps[i][local[valid]]
+            elif part["canonical"] is not None:
                 dest[valid] = remap[part["canonical"][local[valid]]]
             start += part["rows"]
         # The frozen buffer still owns references into each original pool.
@@ -1615,9 +1686,12 @@ class PreparedObservationChunks:
             return result
         row_maps = {}
         start = 0
-        for part in self.chunks:
+        for i,part in enumerate(self.chunks):
             focal_rows = np.arange(start,start+part["rows"],dtype=np.int64)
-            if part["canonical"] is None:
+            if i in wire_maps:
+                mapping = wire_maps[i].copy()
+                mapping[:part["rows"]] = focal_rows
+            elif part["canonical"] is None:
                 mapping = focal_rows
             else:
                 mapping = remap[part["canonical"]].copy()
