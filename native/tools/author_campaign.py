@@ -868,6 +868,25 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
     mission_banks = dict(args.mission_bank_on)
     mission_stories = dict(args.mission_story)
     mining_stories = {"neptune_of_production", "uranus_on_the_defensive"}
+
+    def requires_mission(index: int, ancestor: int) -> bool:
+        """Whether every configured path to index requires this ancestor."""
+        pending = list(mission_dependencies.get(
+            index, [index - 1] if index > 1 else []
+        ))
+        seen = set()
+        while pending:
+            required = pending.pop()
+            if required == ancestor:
+                return True
+            if required in seen:
+                continue
+            seen.add(required)
+            pending.extend(mission_dependencies.get(
+                required, [required - 1] if required > 1 else []
+            ))
+        return False
+
     # Exact source Level.Campaign.Endings Codex grants. Unlike hull
     # purchases, these are player knowledge: a failed Pluto III still
     # unlocks Wasps, while Neptune I Factories require a victory.
@@ -1750,11 +1769,20 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                 "uranus_defensive": {
                     "player_side": args.player_side,
                     "automatic_withdrawal": True,
-                    # These source campaign flags are authored separately:
-                    # persistent Cruiser ownership is recomputed by native
-                    # launch and scientist contact must be explicitly known.
+                    # Persistent Cruiser ownership is recomputed by native
+                    # launch. The complete original route derives scientist
+                    # contact from its required prior campaign missions;
+                    # custom routes can still provide the explicit flag.
                     "has_cruiser": False,
-                    "met_scientists": index in args.mission_scientists_met,
+                    "met_scientists": (
+                        index in args.mission_scientists_met or
+                        args.original_campaign and index == 11 and any(
+                            story in ("neptune_pressing_forward", "titania_beenoculars") and
+                            requires_mission(index, source_index)
+                            for source_index, story in mission_stories.items()
+                            if source_index < index
+                        )
+                    ),
                 }
             }
         elif story == "pluto_bluer_pastures":
