@@ -25,6 +25,88 @@ pub fn protect_private_directory(path: &Path) -> io::Result<()> {
     { let _ = path; Ok(()) }
 }
 
+/// Compare a path's current filesystem identity with an already-open file.
+/// Windows `Metadata` does not expose the volume/file ID on all supported
+/// toolchains, so keep the handle query in this crate's unsafe boundary.
+#[cfg(windows)]
+pub fn same_file_identity(path: &Path, file: &std::fs::File) -> io::Result<bool> {
+    use std::{
+        ffi::c_void,
+        os::windows::{ffi::OsStrExt, io::{AsRawHandle, FromRawHandle, OwnedHandle}},
+        ptr,
+    };
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime { low: u32, high: u32 }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ByHandleFileInformation {
+        attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateFileW(
+            name: *const u16,
+            desired_access: u32,
+            share_mode: u32,
+            security_attributes: *mut c_void,
+            creation_disposition: u32,
+            flags_and_attributes: u32,
+            template_file: *mut c_void,
+        ) -> *mut c_void;
+        fn GetFileInformationByHandle(
+            file: *mut c_void,
+            information: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+
+    fn information(handle: *mut c_void) -> io::Result<ByHandleFileInformation> {
+        let mut result = ByHandleFileInformation::default();
+        // SAFETY: `handle` is a live Windows file handle and `result` points
+        // to a correctly sized, writable BY_HANDLE_FILE_INFORMATION value.
+        let succeeded = unsafe { GetFileInformationByHandle(handle, &mut result) };
+        if succeeded == 0 { Err(io::Error::last_os_error()) } else { Ok(result) }
+    }
+
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const SHARE_READ_WRITE_DELETE: u32 = 0x1 | 0x2 | 0x4;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    // SAFETY: `name` is null-terminated UTF-16 and all other arguments are
+    // valid CreateFileW values. Opening the reparse point itself ensures the
+    // comparison observes a swapped link instead of following its target.
+    let handle = unsafe {
+        CreateFileW(name.as_ptr(), FILE_READ_ATTRIBUTES, SHARE_READ_WRITE_DELETE,
+            ptr::null_mut(), OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT,
+            ptr::null_mut())
+    };
+    if handle == (-1_isize) as *mut c_void {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: CreateFileW returned a valid owned handle, transferred exactly
+    // once to OwnedHandle for deterministic closure on every return path.
+    let path_handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+    let before = information(path_handle.as_raw_handle() as *mut c_void)?;
+    let opened = information(file.as_raw_handle() as *mut c_void)?;
+    let identity = |value: &ByHandleFileInformation| (
+        value.volume_serial_number, value.file_index_high, value.file_index_low,
+    );
+    Ok(identity(&before) == identity(&opened))
+}
+
 #[cfg(windows)]
 fn protect(path: &Path, directory: bool) -> io::Result<()> {
     use std::{ffi::c_void, os::windows::ffi::OsStrExt, ptr};

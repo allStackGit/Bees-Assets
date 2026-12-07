@@ -33,6 +33,11 @@ pub(crate) fn read_bounded_regular_file(
         return Err(io::Error::new(io::ErrorKind::InvalidInput,
             format!("{label} changed while opening")));
     }
+    #[cfg(windows)]
+    if !bees_private_permissions::same_file_identity(path, &file)? {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput,
+            format!("{label} changed while opening")));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
