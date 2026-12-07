@@ -1315,7 +1315,9 @@ def _install_fast_env_manager(stage_profiler=None):
                         dispatch = getattr(self,"_bees_dispatch_ready_inference",None)
                         if dispatch is not None:
                             dispatch()
-                        break
+                        # Reply delivery and collecting ready Unity steps
+                        # are independent. Do not fragment an already ready
+                        # batch merely because another arena received actions.
                     try:
                         step = self.step_queue.get_nowait()
                     except EmptyQueueException:
@@ -1328,6 +1330,11 @@ def _install_fast_env_manager(stage_profiler=None):
                                     self.step_queue,remaining,
                                     getattr(self,"_bees_upload_wake_reader",None))
                                 if activity is False:
+                                    dispatch = getattr(self,"_bees_dispatch_ready_inference",None)
+                                    if (dispatch is not None
+                                            and self._bees_inference_client.has_ready_reply()):
+                                        dispatch()
+                                        continue
                                     break
                                 step = self.step_queue.get(timeout=max(0.0,gather_deadline-time.monotonic()))
                             else:
