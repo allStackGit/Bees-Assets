@@ -30,7 +30,9 @@ impl GameStrikerCarrier {
     }
 }
 
-/// Ship-owned IsBombReady and one-second CheckCarrierReload timer.
+/// Ship-owned IsBombReady and one-second CheckCarrierReload timer. The
+/// rendered game advances the timer per frame and defers its proximity
+/// callback to physics; policy-only worlds stay on their fixed-step clock.
 /// Command-owned HasDroppedBomb/HasCompletedRun/HasReturnedToCarrier
 /// remain separate because they reset with each BombingRun.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
@@ -38,6 +40,8 @@ pub(super) struct GameStrikerRuntime {
     pub(super) carrier: GameStrikerCarrier,
     pub(super) ready: bool,
     pub(super) reload_timer: ScaledTimer,
+    #[serde(default)]
+    pub(super) pending_reload_check: bool,
 }
 
 /// The RL special repeatedly attempts an actual contact drop. There is no
@@ -50,6 +54,8 @@ pub(super) struct PolicyStrikerRuntime {
     pub(super) bomb_power: i32,
     pub(super) ready: bool,
     pub(super) reload_timer: ScaledTimer,
+    #[serde(default)]
+    pub(super) pending_reload_check: bool,
 }
 
 impl CombatWorld {
@@ -91,7 +97,8 @@ impl CombatWorld {
         } else {
             self.game_strikers.insert(striker_id, GameStrikerRuntime {
                 carrier, ready: true,
-                reload_timer: ScaledTimer::new(1.0, true, false),
+                reload_timer: ScaledTimer::new(1.0, true, true),
+                pending_reload_check: false,
             });
         }
         Ok(())
@@ -156,10 +163,17 @@ impl CombatWorld {
     /// regardless of its current command. In particular, a completed
     /// BombingRun must not own or cancel a ship's reload clock.
     pub(super) fn advance_game_striker_reloads(&mut self, dt: f32) {
+        let rendered_clock = self.rendered_game_clock;
         for (&ship_id, runtime) in &mut self.game_strikers {
-            let Some(due) = runtime.reload_timer.begin_update(dt) else {
-                continue;
+            let should_check = if rendered_clock {
+                std::mem::take(&mut runtime.pending_reload_check)
+            } else if let Some(due) = runtime.reload_timer.begin_update(dt) {
+                runtime.reload_timer.finish_update(due);
+                true
+            } else {
+                false
             };
+            if !should_check { continue; }
             if !runtime.ready {
                 if let Some(carrier_id) = runtime.carrier.carrier_id {
                     if let (Some(&ship_index), Some(&carrier_index)) = (
@@ -183,7 +197,27 @@ impl CombatWorld {
                     }
                 }
             }
-            runtime.reload_timer.finish_update(due);
+        }
+    }
+
+    /// Advance every gameplay Striker's Level-owned recurring timer once
+    /// per rendered frame. The carrier proximity read and reload event are
+    /// applied at the next physics boundary, where roster mutations belong.
+    pub fn advance_rendered_game_striker_reloads(&mut self, dt: f32) {
+        if !self.rendered_game_clock || !dt.is_finite() || dt < 0.0 { return; }
+        for runtime in self.game_strikers.values_mut() {
+            if let Some(due) = runtime.reload_timer.begin_update(dt) {
+                runtime.reload_timer.finish_update(due);
+                runtime.pending_reload_check = true;
+            }
+        }
+        for runtime in self.policy_ship_runtime.values_mut() {
+            let Some(PolicyShipSpecial::Striker(profile)) = runtime.special.as_mut()
+                else { continue };
+            if let Some(due) = profile.reload_timer.begin_update(dt) {
+                profile.reload_timer.finish_update(due);
+                profile.pending_reload_check = true;
+            }
         }
     }
 
@@ -225,7 +259,8 @@ impl CombatWorld {
             carrier_id,
             bomb_power,
             ready: true, // Striker.ClearData: IsBombReady = true
-            reload_timer: ScaledTimer::new(1.0, true, false),
+            reload_timer: ScaledTimer::new(1.0, true, true),
+            pending_reload_check: false,
         }));
         Ok(())
     }
@@ -475,12 +510,19 @@ impl CombatWorld {
     /// loaded state returns when the Striker is within 15 world units of
     /// its still-living Carrier. No magical replenishment by cooldown alone.
     pub(super) fn advance_policy_striker_reloads(&mut self, dt: f32) {
+        let rendered_clock = self.rendered_game_clock;
         for (&ship_id, runtime) in &mut self.policy_ship_runtime {
             let Some(PolicyShipSpecial::Striker(profile)) =
                 runtime.special.as_mut() else { continue };
-            let Some(due) = profile.reload_timer.begin_update(dt) else {
-                continue;
+            let should_check = if rendered_clock {
+                std::mem::take(&mut profile.pending_reload_check)
+            } else if let Some(due) = profile.reload_timer.begin_update(dt) {
+                profile.reload_timer.finish_update(due);
+                true
+            } else {
+                false
             };
+            if !should_check { continue; }
             let ready_before = profile.ready;
             if !profile.ready {
                 if let (Some(&striker_index), Some(&carrier_index)) = (
@@ -500,7 +542,6 @@ impl CombatWorld {
                     }
                 }
             }
-            profile.reload_timer.finish_update(due);
             if !ready_before && profile.ready {
                 self.policy_special_measurements.striker_reloads += 1;
                 self.events.push(CombatEvent::StrikerBombReloaded {
