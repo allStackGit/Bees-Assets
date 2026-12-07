@@ -3722,9 +3722,6 @@ fn current_state(
         }).collect::<Vec<_>>()
     });
     let obstacles: Vec<_> = view.combat.render_obstacles().filter_map(|(object, body)| {
-        if fog && !sources.covers(body.pose.position, measurements) {
-            return None;
-        }
         // These are canonical collision/level objects, not an approximate
         // client-side resource map. Missing or depleted mining rock bodies
         // cannot appear in selectable remote objectives.
@@ -3746,6 +3743,13 @@ fn current_state(
             // Keep the LAN view consistent with the local renderer.
             view.combat.range_visible_map_object_ids().contains(&object.entity_id)
         };
+        // Unity's MapObject visibility is driven by weapon RangeCollider
+        // contacts independently of ship fog. Preserve that disclosure for
+        // LAN clients even when a large object's center is outside the fog
+        // stencil; other hidden obstacles remain filtered.
+        if fog && !range_visible && !sources.covers(body.pose.position, measurements) {
+            return None;
+        }
         // The original mission banner exposes a center-visible demolition
         // target's HP even without weapon-range contact. This objective
         // disclosure is distinct from the ordinary MapObject health bar.
