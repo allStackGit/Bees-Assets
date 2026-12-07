@@ -186,10 +186,14 @@ pub struct Mission {
     /// including ships in reserve rather than deployed in the last Level.
     #[serde(default)]
     pub retire_on_defeat_types: Vec<u8>,
-    /// Derive the campaign's scientist-contact dialogue from an earlier
+    /// Derive the campaign's scientist-contact dialogue from one earlier
     /// committed stage, rather than a static scene authoring assumption.
     #[serde(default)]
     pub met_scientists_after: Option<String>,
+    /// Alternative earlier stages that can establish source scientist
+    /// contact. The dialogue is enabled once any one is committed.
+    #[serde(default)]
+    pub met_scientists_after_any: Vec<String>,
     #[serde(default)]
     pub requires: Vec<String>,
     /// Optional alternative source campaign routes. Each prerequisite is
@@ -1898,6 +1902,10 @@ impl BattleCatalog {
                     }) if !earlier.contains(id.as_str())) ||
                 mission.met_scientists_after.as_ref().is_some_and(|id|
                     !earlier.contains(id.as_str())) ||
+                mission.met_scientists_after_any.len() > 128 ||
+                mission.met_scientists_after_any.iter().enumerate().any(|(index, id)|
+                    !earlier.contains(id.as_str()) ||
+                    mission.met_scientists_after_any[..index].contains(id)) ||
                 mission.requires.iter().any(|id| !earlier.contains(id.as_str())) ||
                 mission.unlock_if_any.len() > 40 ||
                 (!mission.retire_on_defeat_types.is_empty() &&

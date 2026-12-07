@@ -2049,18 +2049,21 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
             mission["advance_on"] = "finished"
             mission["grant_on"] = "finished"
         if mission_stories.get(index) == "uranus_on_the_defensive":
-            # Source HasMetAlejandraAndEmilia changes when the original
-            # Titania II outcome has actually committed (win OR defeat).
-            # The native launcher resolves that completion from the career
-            # ledger and freezes it into the battle/replay identity.
-            previous_titania = [
+            # Source HasMetAlejandraAndEmilia can be established by the
+            # Titania II result or the Neptune III compatibility ending.
+            # Resolve those alternatives from this career's committed
+            # mission ledger and freeze the result into battle/replay setup.
+            previous_contact_stages = [
                 number for number, story in mission_stories.items()
-                if number < index and story == "titania_beenoculars"
-            ]
-            if previous_titania:
-                mission["met_scientists_after"] = (
-                    f"mission-{max(previous_titania):03d}"
+                if number < index and story in (
+                    "titania_beenoculars", "neptune_pressing_forward",
                 )
+            ]
+            if previous_contact_stages:
+                mission["met_scientists_after_any"] = [
+                    f"mission-{number:03d}"
+                    for number in sorted(previous_contact_stages)
+                ]
         if mission_stories.get(index) == "uranus_new_threat":
             # Source Uranus3Ending finishes the campaign on either outcome;
             # it unlocks hulls/modes but does not mint mined TSV rewards.
