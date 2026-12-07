@@ -403,7 +403,7 @@ def source_campaign_level_contract(scene: dict) -> dict:
     in the explicit Level contract.
     """
     mission_id = scene.get("source_level_options_id")
-    supported_maps = {2: 0, 3: 0, 4: 1, 7: 2}
+    supported_maps = {2: 0, 3: 0, 4: 1, 5: 1, 7: 2}
     expected_map = supported_maps.get(mission_id)
     if expected_map is None:
         return {}
@@ -433,6 +433,10 @@ def source_campaign_level_contract(scene: dict) -> dict:
         kind = "pluto_evacuation"
     elif mission_id == 4:
         kind = "neptune_seize_means"
+    elif mission_id == 5:
+        # Neptune II opens a player-activated retreat zone after its real
+        # briefing; automatic_withdrawal therefore remains the source default.
+        kind = "neptune_production"
     else:
         kind = "titania_minesweeper"
     return {"campaign_dialogue": {kind: dialogue}}
