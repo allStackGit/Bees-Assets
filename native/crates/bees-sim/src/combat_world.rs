@@ -3658,6 +3658,21 @@ impl CombatWorld {
         self.asteroid_border_states.get(&entity_id).copied()
     }
 
+    /// Restore the source entry/exit flags before the next physics step.
+    pub fn restore_asteroid_border_state(
+        &mut self, entity_id: i64, state: AsteroidBorderState,
+    ) -> Result<(), CombatWorldError> {
+        if !self.obstacle_by_id.get(&entity_id).is_some_and(|&index|
+            self.obstacles[index].kind == ObstacleKind::CollisionAsteroid)
+        {
+            return Err(CombatWorldError::UnknownObstacle);
+        }
+        let entry = self.asteroid_border_states.get_mut(&entity_id)
+            .ok_or(CombatWorldError::UnknownObstacle)?;
+        *entry = state;
+        Ok(())
+    }
+
     /// Includes both dormant slots and live shots. This is measured per
     /// world, so stress runs can distinguish peak concurrency from lifetime
     /// shot count without allocating additional instrumentation buffers.
@@ -4887,10 +4902,9 @@ impl CombatWorld {
         Ok(())
     }
 
-    /// An existing ordinary source asteroid arrives with exact live motion
-    /// and its pool-owned Create-time speed. Unlike a newly sampled spawn,
-    /// loading it consumes NO world RNG and retains its actual profile for
-    /// reuse when this asteroid is destroyed.
+    /// An existing source asteroid or breakaway shard arrives with exact
+    /// live motion and its pool-owned Create-time speed. Import consumes no
+    /// world RNG and retains the corresponding Stage pool profile.
     pub fn spawn_authored_full_collision_asteroid(
         &mut self,
         entity_id: i64,
@@ -4900,10 +4914,17 @@ impl CombatWorld {
         angular_velocity_degrees: f32,
         health: i32,
         effective_max_health: i32,
+        is_shard: bool,
     ) -> Result<(), CombatWorldError> {
         let stage = self.full_asteroid_stage.as_ref()
             .ok_or(CombatWorldError::InvalidFragmentationConfiguration)?;
-        if !stage.prefabs.contains(&profile.prefab_number) ||
+        let allowed_prefab = if is_shard {
+            self.fragmentation.as_ref().is_some_and(|fragmentation|
+                fragmentation.palette.shard_prefabs().contains(&profile.prefab_number))
+        } else {
+            stage.prefabs.contains(&profile.prefab_number)
+        };
+        if !allowed_prefab ||
             profile.speed < 2 ||
             profile.speed as u32 > 2 + stage.settings.asteroid_max_speed_exclusive
                 .saturating_sub(1)
@@ -4915,9 +4936,16 @@ impl CombatWorld {
         let original = i32::from(asset.size_class)
             .checked_mul(stage.catalog.health_increment())
             .ok_or(CombatWorldError::InvalidObstacle)?;
-        let expected = stage.effective_health(profile.prefab_number)
-            .map_err(|_| CombatWorldError::InvalidObstacle)?
-            .unwrap_or(original);
+        let expected = if is_shard {
+            self.fragmentation.as_ref()
+                .ok_or(CombatWorldError::InvalidFragmentationConfiguration)?
+                .effective_shard_health(profile.prefab_number)?
+                .unwrap_or(original)
+        } else {
+            stage.effective_health(profile.prefab_number)
+                .map_err(|_| CombatWorldError::InvalidObstacle)?
+                .unwrap_or(original)
+        };
         if effective_max_health != expected || health <= 0 || health > effective_max_health {
             return Err(CombatWorldError::InvalidObstacle);
         }
@@ -4928,8 +4956,15 @@ impl CombatWorld {
         obstacle.vitals.as_mut()
             .ok_or(CombatWorldError::InvalidObstacle)?.health = health;
         self.add_obstacle(obstacle, body)?;
-        self.active_full_asteroid_profiles.insert(entity_id, profile);
-        self.full_asteroid_profile_order.insert(entity_id);
+        if is_shard {
+            self.active_shard_prototypes.insert(entity_id, FragmentPrototype {
+                prefab_number: profile.prefab_number, speed: profile.speed,
+            });
+            self.shard_profile_order.insert(entity_id);
+        } else {
+            self.active_full_asteroid_profiles.insert(entity_id, profile);
+            self.full_asteroid_profile_order.insert(entity_id);
+        }
         Ok(())
     }
 
@@ -5018,22 +5053,21 @@ impl CombatWorld {
         Ok(motion)
     }
 
-    /// Assign the parent-destruction ID to a newly spawned shard. Both
-    /// siblings must have the same family ID to ignore their collisions.
+    /// Assign a shared family ID to a shard. Both siblings must have the
+    /// same family ID to ignore their collisions.
     /// Other asteroids, ships, and shots still collide with shards normally.
     pub fn register_asteroid_shard(
         &mut self,
         shard_id: i64,
-        parent_id: i64,
+        family_id: i64,
     ) -> Result<(), CombatWorldError> {
         let &index = self.obstacle_by_id.get(&shard_id)
             .ok_or(CombatWorldError::UnknownObstacle)?;
-        if parent_id <= 0 ||
-            parent_id == shard_id ||
+        if family_id <= 0 ||
             self.obstacles[index].kind != ObstacleKind::CollisionAsteroid {
             return Err(CombatWorldError::InvalidObstacle);
         }
-        self.asteroid_shard_family.insert(shard_id, parent_id);
+        self.asteroid_shard_family.insert(shard_id, family_id);
         Ok(())
     }
 

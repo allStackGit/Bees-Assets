@@ -239,6 +239,10 @@ impl NativeSceneAssets {
         self.asteroid_stage.prefabs.contains(&prefab)
     }
 
+    pub fn has_stage_shard_prefab(&self, prefab: u8) -> bool {
+        self.fragment_palette.shard_prefabs().contains(&prefab)
+    }
+
     /// A pre-placed full asteroid retains its original Create-time speed.
     /// It must belong to the same Stage's [2, 2 + RandomInt(max)) pool
     /// range as a newly spawned asteroid, not merely have a valid prefab.

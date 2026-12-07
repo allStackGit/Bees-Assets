@@ -1521,6 +1521,10 @@ impl NativePhysicalScene {
                 angular_velocity_degrees: asteroid.angular_velocity_degrees,
                 health: asteroid.effective_max_health,
                 effective_max_health: asteroid.effective_max_health,
+                is_shard: false,
+                has_entered_map: false,
+                has_touched_map_border: false,
+                shard_family_id: None,
             });
         }
         for source in raw.map_objects {

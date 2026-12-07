@@ -219,6 +219,8 @@ internal static class NativePhysicalSceneExporter
         public int half_seconds;
         public float timer_elapsed;
         public bool timer_start_immediate;
+        public bool has_entered_map, has_touched_map_border;
+        public long shard_family_id;
         public int layer;
         public bool is_shard;
         // Original StaticObstacle.KillsShipsOnContact belongs to the
@@ -1538,7 +1540,7 @@ internal static class NativePhysicalSceneExporter
         }
         else if (obstacle is CollisionAsteroid full)
         {
-            if (full.IsShard || full.IsDelayKilled ||
+            if (full.IsDelayKilled ||
                 full.Health <= 0 || full.Health > full.EffectiveMaxHealth ||
                 !prefab.name.StartsWith("Asteroid ", StringComparison.Ordinal) ||
                 !int.TryParse(
@@ -1559,6 +1561,26 @@ internal static class NativePhysicalSceneExporter
             entity.velocity = map.InverseTransformVector(
                 full.Body.linearVelocity);
             entity.angular_velocity_degrees = full.Body.angularVelocity;
+            entity.is_shard = full.IsShard;
+            entity.has_entered_map = full.HasEnteredMap;
+            entity.has_touched_map_border = full.HasTouchedMapBorder;
+            if (full.IsShard)
+            {
+                long familyId = full.Id;
+                bool hasLiveSibling = false;
+                foreach (CollisionAsteroid sibling in full.ShardFamily)
+                {
+                    if (sibling != null && sibling != full && !sibling.IsDead &&
+                        sibling.IsShard && sibling.gameObject.activeInHierarchy &&
+                        sibling.Level == level && sibling.Id > 0)
+                    {
+                        hasLiveSibling = true;
+                        familyId = Math.Min(familyId, sibling.Id);
+                    }
+                }
+                if (hasLiveSibling)
+                    entity.shard_family_id = familyId;
+            }
         }
         else if (prefab.name == "Polygon Obstacle")
         {

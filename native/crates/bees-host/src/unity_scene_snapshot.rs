@@ -1170,6 +1170,12 @@ struct UnityObstacle {
     layer: u8,
     #[serde(default)]
     kills_ships_on_contact: bool,
+    #[serde(default)]
+    has_entered_map: bool,
+    #[serde(default)]
+    has_touched_map_border: bool,
+    #[serde(default)]
+    shard_family_id: i64,
 }
 
 #[derive(Deserialize)]
@@ -6057,9 +6063,12 @@ impl NativePhysicalScene {
             }
             if scene.entities.iter().any(|entity|
                 matches!(entity, NativeAuthoredEntity::FullCollisionAsteroid {
-                    profile, ..
-                } if !assets.has_stage_asteroid_prefab(profile.prefab_number) ||
-                    !assets.has_stage_asteroid_speed(profile.speed))
+                    profile, is_shard, ..
+                } if !(if *is_shard {
+                    assets.has_stage_shard_prefab(profile.prefab_number)
+                } else {
+                    assets.has_stage_asteroid_prefab(profile.prefab_number)
+                }) || !assets.has_stage_asteroid_speed(profile.speed))
                 || matches!(entity, NativeAuthoredEntity::AsteroidPiece(piece)
                     if !assets.has_stage_piece_prefab(piece.prototype.prefab_number) ||
                         !assets.has_stage_fragment_speed(piece.prototype.speed))
@@ -6728,6 +6737,10 @@ impl NativePhysicalScene {
         if fleet_values.is_empty() {
             return Err(NativeSnapshotError::InvalidLevelBounds);
         }
+        let source_shard_ids = raw.obstacles.iter()
+            .filter(|obstacle| obstacle.is_shard)
+            .map(|obstacle| obstacle.entity_id)
+            .collect::<HashSet<_>>();
         for obstacle in raw.obstacles {
             if obstacle.entity_id <= 0 || !seen.insert(obstacle.entity_id) {
                 return Err(NativeSnapshotError::DuplicateEntity(obstacle.entity_id));
@@ -6852,11 +6865,15 @@ impl NativePhysicalScene {
                     }
                 },
                 "full-asteroid" => {
-                    // Active shard-family collisions and delayed-kill state
-                    // cannot be reconstructed from a single asteroid record.
-                    if obstacle.is_shard || obstacle.health <= 0 ||
+                    // Delayed-kill state also owns a live timer and cannot
+                    // be inferred from the asteroid's current health alone.
+                    if obstacle.health <= 0 ||
                         obstacle.health > obstacle.effective_max_health ||
-                        obstacle.prefab_number == 0 || obstacle.speed < 2 {
+                        obstacle.prefab_number == 0 || obstacle.speed < 2 ||
+                        obstacle.shard_family_id < 0 ||
+                        (obstacle.is_shard && obstacle.shard_family_id > 0 &&
+                            !source_shard_ids.contains(&obstacle.shard_family_id)) ||
+                        (!obstacle.is_shard && obstacle.shard_family_id != 0) {
                         return Err(NativeSnapshotError::InvalidObstacle(obstacle.entity_id));
                     }
                     NativeAuthoredEntity::FullCollisionAsteroid {
@@ -6870,6 +6887,11 @@ impl NativePhysicalScene {
                         angular_velocity_degrees: obstacle.angular_velocity_degrees,
                         health: obstacle.health,
                         effective_max_health: obstacle.effective_max_health,
+                        is_shard: obstacle.is_shard,
+                        has_entered_map: obstacle.has_entered_map,
+                        has_touched_map_border: obstacle.has_touched_map_border,
+                        shard_family_id: (obstacle.shard_family_id > 0)
+                            .then_some(obstacle.shard_family_id),
                     }
                 },
                 _ => return Err(NativeSnapshotError::UnsupportedObstacle(obstacle.entity_id)),

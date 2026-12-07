@@ -162,9 +162,8 @@ pub enum NativeAuthoredEntity {
         obstacle: CombatObstacle,
         body: ObstacleBody,
     },
-    /// Physically existing full asteroid from a source scene snapshot.
-    /// Shards require their original parent/family lifetime and cannot
-    /// silently enter the ordinary full-asteroid pool.
+    /// Physically existing source asteroid or live breakaway shard. Its
+    /// family and map-boundary state affect future collision behavior.
     FullCollisionAsteroid {
         entity_id: i64,
         profile: FullAsteroidPrototype,
@@ -173,6 +172,10 @@ pub enum NativeAuthoredEntity {
         angular_velocity_degrees: f32,
         health: i32,
         effective_max_health: i32,
+        is_shard: bool,
+        has_entered_map: bool,
+        has_touched_map_border: bool,
+        shard_family_id: Option<i64>,
     },
     /// Live non-colliding asteroid fragment with its source-owned fade phase.
     AsteroidPiece(AsteroidPieceState),
@@ -677,11 +680,22 @@ impl NativeSceneAssets {
                 NativeAuthoredEntity::FullCollisionAsteroid {
                     entity_id, profile, pose, velocity,
                     angular_velocity_degrees, health, effective_max_health,
+                    is_shard, has_entered_map, has_touched_map_border,
+                    shard_family_id,
                 } => {
                     combat.spawn_authored_full_collision_asteroid(
                         entity_id, profile, pose, velocity,
                         angular_velocity_degrees, health, effective_max_health,
+                        is_shard,
                     ).map_err(NativeSceneBuildError::Combat)?;
+                    combat.restore_asteroid_border_state(entity_id,
+                        bees_sim::combat_world::AsteroidBorderState {
+                            has_entered_map, has_touched_map_border,
+                        }).map_err(NativeSceneBuildError::Combat)?;
+                    if let Some(family_id) = shard_family_id {
+                        combat.register_asteroid_shard(entity_id, family_id)
+                            .map_err(NativeSceneBuildError::Combat)?;
+                    }
                 }
                 NativeAuthoredEntity::MapObject { object, body } => {
                     combat.add_map_object(object, body)
