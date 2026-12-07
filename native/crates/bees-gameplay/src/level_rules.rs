@@ -57,6 +57,12 @@ pub trait NativeLevelRewardMetadata {
     fn damage_metadata(&self, ship_id: i64) -> Option<DamageRewardMetadata>;
     fn current_mined_tsv(&self, ship_id: i64) -> Option<i32>;
 
+    /// Optional authored override selected by the policy's model slot.
+    /// Levels without mixed clocks keep the configured Level period.
+    fn decision_period_for_agent(&self, _ship_id: i64) -> Option<NonZeroU32> {
+        None
+    }
+
     /// Install source values for the actual fixed obstacles generated at setup.
     fn register_generated_static_discovery(&mut self, _values: &[(i64, i32)]) {}
 
@@ -968,11 +974,11 @@ impl NativeDecisionCadence {
     /// counter. No independent timer advances on failed simulation steps.
     pub fn synchronize(
         &mut self, combat: &CombatWorld, completed_ticks: u64,
-    ) {
+    ) -> bool {
         self.measurements.sync_calls += 1;
         let revision = combat.policy_roster_revision();
         if self.observed_roster_revision == Some(revision) {
-            return;
+            return false;
         }
         // A stable controller roster changes no decision clock. Reconcile
         // only after authoritative bind/death transitions.
@@ -1016,6 +1022,7 @@ impl NativeDecisionCadence {
         }
         self.observed_roster_revision = Some(revision);
         self.measurements.roster_reconciliations += 1;
+        true
     }
 
     fn due_from_binding(&self, bound_at: u64, next_tick: u64) -> bool {
@@ -2180,6 +2187,19 @@ where
         state.metadata.register_spawned_policy_ships(
             &mut state.combat, &mut state.events, completed_tick,
         )?;
+        if state.decisions.synchronize(&state.combat, completed_tick) {
+            for (ship_id, binding_revision) in
+                state.combat.bound_policy_agent_bindings()
+            {
+                if let Some(period) = state.metadata.decision_period_for_agent(ship_id) {
+                    state.decisions.set_agent_period(ship_id, period);
+                }
+                let period = state.decisions.period_for_agent(ship_id).get();
+                state.events.set_policy_controller_decision_period(
+                    completed_tick, ship_id, binding_revision, period,
+                );
+            }
+        }
         counts.vision = state.refresh_vision_and_rewards(completed_tick)
             .map_err(NativeLevelStepError::Vision)?;
         state.credit_mining_since(0)?;

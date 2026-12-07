@@ -14,6 +14,7 @@ pub use mission_cues::NativeMissionCue;
 pub(crate) use mission_cues::NativeMissionEvent;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::num::NonZeroU32;
 use std::sync::Arc;
 use bees_gameplay::commands::{
     GameCommandError, NativeBombWeapon, NativeEnemyTargetStats,
@@ -197,6 +198,7 @@ pub struct NativePolicyOnlyMetadata {
     navigation_worker_counts: NativeNavigationWorkerMeasurements,
     pub activate_collision_asteroids: bool,
     pub fleet: NativeFleetInventory,
+    decision_period_by_model_slot: BTreeMap<u32, NonZeroU32>,
     /// Authored Codex progression is a UI-only immutable snapshot from
     /// the campaign start. Checkpoint recovery rebuilds it from the frozen
     /// setup; no second mutable gameplay or learning owner is added.
@@ -446,6 +448,8 @@ pub struct NativePolicySourceLedgerCheckpoint {
     #[serde(default)]
     recycled_group_agent_ids: BTreeMap<i32, BTreeSet<u64>>,
     next_dynamic_group_agent_id: u64,
+    #[serde(default)]
+    decision_period_by_model_slot: BTreeMap<u32, NonZeroU32>,
     player: NativePlayerSourceCheckpoint,
     /// Source Stage.ActivateHiveMind can change on an authored mission
     /// cue. Restore the live authority, not only the initial scene flag.
@@ -495,6 +499,7 @@ pub struct NativePolicySourceLedgerPrepared {
     retired_policy_pending: Vec<i64>,
     recycled_group_agent_ids: BTreeMap<i32, BTreeSet<u64>>,
     next_dynamic_group_agent_id: u64,
+    decision_period_by_model_slot: BTreeMap<u32, NonZeroU32>,
     player: NativeSourcePlayerInputs,
     hivemind_active: Option<bool>,
     hivemind_squads: HashMap<SquadLifetime, bees_gameplay::level_host::NativeHiveMindSquadSource>,
@@ -516,6 +521,21 @@ pub struct NativePolicySourceLedgerPrepared {
 }
 
 impl NativePolicyOnlyMetadata {
+    pub fn configure_decision_periods_by_model_slot(
+        &mut self, periods: BTreeMap<u32, NonZeroU32>,
+    ) {
+        self.decision_period_by_model_slot = periods;
+    }
+
+    fn decision_period_for_policy_ship(&self, ship_id: i64) -> Option<NonZeroU32> {
+        let slot = self.agents.get(&ship_id)?.route.model_slot;
+        self.decision_period_by_model_slot.get(&slot).copied()
+    }
+
+    pub fn configured_decision_period_for_agent(&self, ship_id: i64) -> Option<NonZeroU32> {
+        self.decision_period_for_policy_ship(ship_id)
+    }
+
     /// Original Pluto II gives the first Scout input authority while
     /// withholding the three other source squads. Physical combat,
     /// HiveMind ownership and FleetShip identities remain unchanged.
@@ -556,6 +576,7 @@ impl NativePolicyOnlyMetadata {
             retired_policy_pending: self.retired_policy_pending.clone(),
             recycled_group_agent_ids: self.recycled_group_agent_ids.clone(),
             next_dynamic_group_agent_id: self.next_dynamic_group_agent_id,
+            decision_period_by_model_slot: self.decision_period_by_model_slot.clone(),
             player: NativePlayerSourceCheckpoint::capture(&self.player, &self.hivemind_squads),
             hivemind_active: self.hivemind_active,
             pluto_finale_positions: self.pluto_finale_positions.clone(),
@@ -732,6 +753,7 @@ impl NativePolicyOnlyMetadata {
             retired_policy_pending: saved.retired_policy_pending,
             recycled_group_agent_ids: saved.recycled_group_agent_ids,
             next_dynamic_group_agent_id: saved.next_dynamic_group_agent_id,
+            decision_period_by_model_slot: saved.decision_period_by_model_slot,
             player,
             hivemind_active,
             hivemind_squads,
@@ -765,6 +787,7 @@ impl NativePolicyOnlyMetadata {
         self.retired_policy_pending = staged.retired_policy_pending;
         self.recycled_group_agent_ids = staged.recycled_group_agent_ids;
         self.next_dynamic_group_agent_id = staged.next_dynamic_group_agent_id;
+        self.decision_period_by_model_slot = staged.decision_period_by_model_slot;
         self.player = staged.player;
         self.hivemind_active = staged.hivemind_active;
         self.hivemind_squads = staged.hivemind_squads;
@@ -1004,6 +1027,7 @@ impl NativePolicyOnlyMetadata {
             bounds, navigation, navigation_scheduler: None,
             navigation_worker_counts: NativeNavigationWorkerMeasurements::default(),
             activate_collision_asteroids, fleet,
+            decision_period_by_model_slot: BTreeMap::new(),
             campaign_codex: None, campaign_mining_capacity: None,
             pluto_finale_positions: None,
             pluto_tutorial_locked: Vec::new(), ship_catalog,
@@ -1116,6 +1140,10 @@ impl NativePolicyOnlyMetadata {
 }
 
 impl NativeLevelRewardMetadata for NativePolicyOnlyMetadata {
+    fn decision_period_for_agent(&self, ship_id: i64) -> Option<NonZeroU32> {
+        self.decision_period_for_policy_ship(ship_id)
+    }
+
     fn register_generated_static_discovery(&mut self, values: &[(i64, i32)]) {
         self.source_static_discovery_values.extend(values.iter().copied());
     }

@@ -192,6 +192,8 @@ pub enum NativeLevelNotificationKind {
     /// only now, never at a future-wave reservation or by inference.
     PolicyControllerAdmitted {
         ship_id: i64, binding_revision: u64, side: i32, group_agent: u64,
+        #[serde(default)]
+        decision_period: u32,
     },
     PolicyControllerRetired { ship_id: i64, binding_revision: u64 },
     EpisodeFinal(NativeEpisodeFinal),
@@ -1263,9 +1265,38 @@ impl NativeLevelEventProcessor {
         self.pending_notifications.push(NativeLevelNotification {
             tick, kind: NativeLevelNotificationKind::PolicyControllerAdmitted {
                 ship_id, binding_revision, side, group_agent,
+                // NativeLevelRules fills this from the reconciled cadence
+                // after the real binding enters CombatWorld.
+                decision_period: 0,
             },
         });
         Ok(())
+    }
+
+    /// Attach the actual reconciled clock to the admission receipt before
+    /// the completed tick's notification batch is serialized.
+    pub fn set_policy_controller_decision_period(
+        &mut self, tick: u64, ship_id: i64, binding_revision: u64, period: u32,
+    ) -> bool {
+        if tick == 0 || ship_id <= 0 || binding_revision == 0 || period == 0 {
+            return false;
+        }
+        let Some(notification) = self.pending_notifications.iter_mut().rev()
+            .find(|notification| notification.tick == tick && matches!(
+                &notification.kind,
+                NativeLevelNotificationKind::PolicyControllerAdmitted {
+                    ship_id: id, binding_revision: revision, ..
+                } if *id == ship_id && *revision == binding_revision
+            ))
+        else { return false };
+        if let NativeLevelNotificationKind::PolicyControllerAdmitted {
+            decision_period, ..
+        } = &mut notification.kind {
+            *decision_period = period;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn record_reinforcements(

@@ -1257,6 +1257,7 @@ fn make_setup(
         entity_id_allocator: Arc::clone(&next_id),
         broadphase_cell_size: config.broadphase_cell_size,
         decision_period: period,
+        decision_period_by_model_slot: Default::default(),
         initial_full_asteroids: usize::from(level.initial_full_asteroids),
         collision_asteroid_timer: level.collision_asteroid_timer,
         groups,

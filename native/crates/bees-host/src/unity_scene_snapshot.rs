@@ -10,7 +10,7 @@
 //! learned vision, special projectile lifecycles, command timers, pending outcomes, PPO
 //! trajectories and random stream position are not reconstructed here.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::fs;
@@ -1962,6 +1962,7 @@ pub struct NativePolicyOnlyLevelSetup<A> {
     pub environment_seed: i32,
     pub broadphase_cell_size: f32,
     pub decision_period: NonZeroU32,
+    pub decision_period_by_model_slot: BTreeMap<u32, NonZeroU32>,
     pub initial_full_asteroids: usize,
     pub episode: NativeEpisodeRewardCoordinator,
     pub groups: Option<NativeAuthoredGroups>,
@@ -1987,6 +1988,7 @@ pub struct NativeExportedPolicyLevelSetup<A> {
     pub entity_id_allocator: Arc<std::sync::atomic::AtomicI64>,
     pub broadphase_cell_size: f32,
     pub decision_period: NonZeroU32,
+    pub decision_period_by_model_slot: BTreeMap<u32, NonZeroU32>,
     pub initial_full_asteroids: usize,
     pub collision_asteroid_timer:
         Option<bees_gameplay::level_rules::NativeCollisionAsteroidTimerSpec>,
@@ -6003,6 +6005,7 @@ impl NativePhysicalScene {
             environment_seed: setup.environment_seed,
             broadphase_cell_size: setup.broadphase_cell_size,
             decision_period: setup.decision_period,
+            decision_period_by_model_slot: setup.decision_period_by_model_slot,
             // Native initial worlds can author fresh random asteroids;
             // imported Unity snapshots preserve their captured population.
             initial_full_asteroids,
@@ -6319,6 +6322,9 @@ impl NativePhysicalScene {
                     .collect(),
             },
         ).map_err(NativePolicyOnlyLevelError::Metadata)?;
+        metadata.configure_decision_periods_by_model_slot(
+            setup.decision_period_by_model_slot,
+        );
         metadata.install_queen_templates(queen_templates)
             .map_err(NativePolicyOnlyLevelError::Metadata)?;
         metadata.set_campaign_codex(setup.campaign_codex);

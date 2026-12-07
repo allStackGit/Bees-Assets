@@ -112,7 +112,7 @@ class GroupRewardSeries:
 
 def split_rebound_policy_lifetimes(
     ticks, boundaries, terminal, retirements, admissions, rebindings, learning_agents,
-    measurements=None, decision_periods=None,
+    measurements=None, decision_periods=None, binding_periods=None,
 ):
     """Give each authenticated physical Agent lifetime a separate PPO trajectory.
 
@@ -196,6 +196,8 @@ def split_rebound_policy_lifetimes(
             teams[lifetime] = source_teams[agent]
             if agent in effective_periods:
                 effective_periods[lifetime] = effective_periods[agent]
+            if binding_periods and (agent, ship, revision) in binding_periods:
+                effective_periods[lifetime] = binding_periods[agent, ship, revision]
             enrolled[lifetime] = (ship, revision, side, joined)
             if agent in learning_agents:
                 learners.add(lifetime)
@@ -272,6 +274,7 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
     ended_teams = defaultdict(dict)
     retirements = defaultdict(dict)
     admissions = defaultdict(dict)
+    admission_periods = defaultdict(dict)
     # The same source ML-Agents Agent can complete a ship trajectory
     # and later bind another physical ship. Distinct journal receipts
     # authenticate each replacement; they are never inferred from an
@@ -337,8 +340,11 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
                 ship = payload.get("ship_id")
                 revision = payload.get("binding_revision")
                 side = payload.get("side")
+                decision_period = payload.get("decision_period")
                 if (any(type(value) is not int or value <= 0
                         for value in (agent, ship, revision, side)) or
+                        (decision_period is not None and
+                         (type(decision_period) is not int or decision_period <= 0)) or
                         tick == 0 or
                         (ship, revision) in admitted_bindings[key]):
                     raise ValueError("repeated or invalid native policy enrollment")
@@ -346,6 +352,8 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
                     rebindings[key].append((agent, ship, revision, side, tick))
                 else:
                     admissions[key][agent] = (ship, revision, side, tick)
+                if decision_period is not None:
+                    admission_periods[key][agent, ship, revision] = decision_period
                 admitted_bindings[key].add((ship, revision))
             elif row["kind"] == "policy_controller_retired":
                 payload = row["payload"]
@@ -457,22 +465,28 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
             completed.add(key)
             learning_agents = learner_agents_by_episode.pop(key)
             enrolled = admissions.get(key, {})
-            effective_periods = None
+            source_agents = {
+                int(agent) for members in
+                terminals[key]["evaluation_context"]["group_agents_by_team"].values()
+                for agent in members
+            }
+            effective_periods = _agent_decision_periods(
+                terminals[key]["evaluation_context"], source_agents,
+            )
+            binding_periods = admission_periods.get(key, {})
+            for (agent, _ship, _revision), period in binding_periods.items():
+                if agent not in source_agents:
+                    effective_periods[agent] = period
+            for agent, (ship, revision, _side, _joined) in enrolled.items():
+                if (agent, ship, revision) in binding_periods:
+                    effective_periods[agent] = binding_periods[agent, ship, revision]
             if rebindings.get(key):
-                source_agents = {
-                    int(agent) for members in
-                    terminals[key]["evaluation_context"]["group_agents_by_team"].values()
-                    for agent in members
-                }
-                source_periods = _agent_decision_periods(
-                    terminals[key]["evaluation_context"], source_agents,
-                )
                 (ticks, episode_boundaries, enrolled, effective_teams,
                  learning_agents, effective_periods) = (
                     split_rebound_policy_lifetimes(
                         ticks, episode_boundaries, terminals[key],
                         retirements[key], enrolled, rebindings[key], learning_agents,
-                        stats, source_periods,
+                        stats, effective_periods, binding_periods,
                     )
                 )
                 rollout = _validate_dynamic_episode(
@@ -488,6 +502,7 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
                 rollout = _validate_completed_episode(
                     key, ticks, episode_boundaries, terminals, ended_teams,
                     retirements, rewards, learning_agents, journal_id, enrolled,
+                    effective_periods,
                 )
             # The durable source terminal proves whether a physical
             # objective was active. Verify the actual optimizer-bound
@@ -622,6 +637,7 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
             # completed; release the per-episode admission index too.
             admitted_bindings.pop(key, None)
             admissions.pop(key, None)
+            admission_periods.pop(key, None)
             rebindings.pop(key, None)
             for team in set(rollout[1].values()):
                 rewards.pop((key, team), None)
@@ -851,17 +867,20 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
 def _validate_completed_episode(
     key, episode_ticks, episode_boundaries, terminals, ended_teams,
     retirements, rewards, learning_agents, journal_id, admissions=None,
+    effective_periods=None,
 ):
     """Preserve the fast aligned path; accept real early controller deaths."""
     initial_groups = terminals[key]["evaluation_context"]["group_agents_by_team"]
     initial_agents = {int(agent) for members in initial_groups.values()
                       for agent in members}
     first_frame = next(iter(episode_ticks.values()), {})
+    context = terminals[key]["evaluation_context"]
     if (admissions or not episode_ticks or first_frame.keys() != initial_agents or
             context.get("decision_period_by_agent")):
         return _validate_dynamic_episode(
             key, episode_ticks, episode_boundaries, terminals, ended_teams,
             retirements, rewards, learning_agents, journal_id, admissions or {},
+            effective_periods=effective_periods,
         )
     ticks = episode_ticks
     context = terminals[key]["evaluation_context"]

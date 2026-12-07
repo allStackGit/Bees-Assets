@@ -919,6 +919,14 @@ impl NativeSceneAssets {
             combat, events, authored.metadata, authored.allocate_minion,
             authored.decision_period,
         );
+        state.decisions.synchronize(&state.combat, 0);
+        for (ship_id, _) in state.combat.bound_policy_agent_bindings() {
+            if let Some(period) = state.metadata
+                .configured_decision_period_for_agent(ship_id)
+            {
+                state.decisions.set_agent_period(ship_id, period);
+            }
+        }
         if let Some(dialogue) = authored.campaign_dialogue {
             state.configure_campaign_dialogue(dialogue).map_err(NativeSceneBuildError::CampaignDialogue)?;
         }

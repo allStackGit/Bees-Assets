@@ -676,10 +676,11 @@ impl DurableDiagnosticNotifications {
             }) => Some(json!({"event": "ship_extracted", "ship_id": ship_id,
                 "side": side, "preserved_tsv": preserved_tsv})),
             NativeLevelNotificationKind::PolicyControllerAdmitted {
-                ship_id, binding_revision, side, group_agent,
+                ship_id, binding_revision, side, group_agent, decision_period,
             } => Some(json!({
                 "ship_id": ship_id, "binding_revision": binding_revision,
                 "side": side, "group_agent": group_agent,
+                "decision_period": decision_period,
             })),
             NativeLevelNotificationKind::PolicyControllerRetired { ship_id, binding_revision } =>
                 Some(json!({"ship_id": ship_id, "binding_revision": binding_revision})),
