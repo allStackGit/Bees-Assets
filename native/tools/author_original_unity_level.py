@@ -416,10 +416,11 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
         return {}
     targeting = scene.get("targeting_context")
     source_map = scene.get("source_level_map_index")
+    player_side = targeting.get("user_side") if isinstance(targeting, dict) else None
     if (type(source_map) is not int or source_map != expected_map or
             not isinstance(targeting, dict) or
             targeting.get("has_player") is not True or
-            targeting.get("user_side") not in (1, 2)):
+            type(player_side) is not int or player_side not in (1, 2)):
         raise ValueError(
             f"Original campaign mission {mission_id} lacks its source-authored map/player identity"
         )
@@ -431,7 +432,6 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
             f"Original campaign mission {mission_id} requires an explicit "
             f"campaign_dialogue contract for {missing}"
         )
-    player_side = targeting["user_side"]
     dialogue = {"player_side": player_side}
     if mission_id == 1:
         # Pluto II constructs two one-ship Scout squads first and names the

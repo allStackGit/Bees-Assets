@@ -197,7 +197,9 @@ def validate_original_campaign_sources(configuration: dict, sources: list[Path])
                 type(snapshot.get("source_level_map_index")) is not int or
                 snapshot.get("source_level_options_name") != name or
                 snapshot.get("source_level_map_index") != map_index or
-                not isinstance(context, dict) or context.get("user_side") != 2 or
+                not isinstance(context, dict) or
+                type(context.get("user_side")) is not int or
+                context.get("user_side") != 2 or
                 context.get("has_player") is not True):
             raise ValueError(
                 f"source campaign Level {mission_id} is not the original Human-side "
