@@ -751,6 +751,7 @@ def _restore_verified_compact_observation_field(field_type,state,table,indices,l
 
 
 def _typed_observation_reductions(payload, *, typed_fields=False):
+    """Discover each shared observation and its field index in one pass."""
     import numpy as np
     from mlagents.trainers.trajectory import ObsUtil, GroupObsUtil
 
@@ -758,31 +759,70 @@ def _typed_observation_reductions(payload, *, typed_fields=False):
     trajectories = [t for t in payload.get("trajectories",())
                     if isinstance(t, PreparedPocaTrajectory)]
     by_width = {}
-    seen = set()
+    identities = {}
+    field_specs = []
 
-    def add(row):
-        if type(row) is CollectorObservation and id(row) not in seen:
-            seen.add(id(row))
-            by_width.setdefault(row.width,[]).append(row)
+    def register(row):
+        if type(row) is not CollectorObservation:
+            return None
+        key = id(row)
+        identity = identities.get(key)
+        if identity is None:
+            bucket = by_width.setdefault(row.width,[])
+            identity = (row.width,len(bucket))
+            identities[key] = identity
+            bucket.append(row)
+        return identity
 
-    # A single table per ABI width across the upload. Group observations
-    # shared by multiple agents/trajectories retain their exact identity,
-    # and their complete fields can use the same compact reference vector.
+    def visit_field(field, grouped):
+        eligible = (typed_fields and isinstance(field,list) and field
+                    and hasattr(field,"__dict__")
+                    and (not grouped or all(type(group) is list for group in field)))
+        if not eligible:
+            for row in (item for group in field for item in group) if grouped else field:
+                register(row)
+            return
+        lengths = (np.fromiter((len(group) for group in field),dtype=np.int32,count=len(field))
+                   if grouped else None)
+        count = int(lengths.sum(dtype=np.int64)) if grouped else len(field)
+        if not count:
+            return
+        width = None
+        valid = True
+
+        def indices():
+            nonlocal width,valid
+            for row in (item for group in field for item in group) if grouped else field:
+                identity = register(row)
+                if identity is None:
+                    valid = False
+                    yield -1
+                    continue
+                row_width,index = identity
+                if width is None:
+                    width = row_width
+                elif row_width!=width:
+                    valid = False
+                yield index
+
+        refs = np.fromiter(indices(),dtype=np.int32,count=count)
+        if valid:
+            field_specs.append((field,width,refs,lengths))
+
     for trajectory in trajectories:
         for key in (ObsUtil.get_name_at(0),ObsUtil.get_name_at_next(0)):
             if key in trajectory.buffer:
-                for row in trajectory.buffer[key]:
-                    add(row)
+                visit_field(trajectory.buffer[key],False)
         for key in (GroupObsUtil.get_name_at(0),GroupObsUtil.get_name_at_next(0)):
             if key in trajectory.buffer:
-                for group in trajectory.buffer[key]:
-                    for row in group:
-                        add(row)
+                visit_field(trajectory.buffer[key],True)
         for row in trajectory.next_obs:
-            add(row)
+            register(row)
         for group in trajectory.next_group_obs:
             for row in group:
-                add(row)
+                register(row)
+
+    tables = {}
     for width,rows in by_width.items():
         if len(rows)<2:
             continue
@@ -791,36 +831,16 @@ def _typed_observation_reductions(payload, *, typed_fields=False):
         offsets = np.empty(len(rows)+1,dtype=np.int64)
         offsets[0] = 0
         np.cumsum([len(row.values) for row in rows],dtype=np.int64,out=offsets[1:])
-        # Rows were packed by the collector. The receiving broker validates
-        # the serialized table once; no duplicate bitmap scan on the sender.
         table = _restore_verified_observation_table(width,occupancy,values,offsets)
+        tables[width] = table
         reductions.update((id(row),(_restore_typed_observation,(table,index)))
                           for index,row in enumerate(rows))
-
-    if typed_fields:
-        for trajectory in trajectories:
-            fixed = (ObsUtil.get_name_at(0), ObsUtil.get_name_at_next(0))
-            ragged = (GroupObsUtil.get_name_at(0), GroupObsUtil.get_name_at_next(0))
-            for key in fixed + ragged:
-                field = trajectory.buffer.get(key)
-                if not isinstance(field, list) or not field or not hasattr(field, "__dict__"):
-                    continue
-                if key in ragged and not all(type(group) is list for group in field):
-                    continue
-                rows = [row for group in field for row in group] if key in ragged else field
-                if not rows:
-                    continue
-                refs = [reductions.get(id(row)) for row in rows]
-                if any(ref is None or ref[0] is not _restore_typed_observation for ref in refs):
-                    continue
-                table = refs[0][1][0]
-                if any(ref[1][0] is not table for ref in refs):
-                    continue
-                indices = np.asarray([ref[1][1] for ref in refs], dtype=np.int32)
-                lengths = np.asarray([len(group) for group in field], dtype=np.int32) if key in ragged else None
-                reductions[id(field)] = (_restore_typed_observation_field,
-                    (type(field), {k:v for k,v in vars(field).items()
-                                   if k != "_bees_observation_refs"}, table, indices, lengths))
+    for field,width,indices,lengths in field_specs:
+        table = tables.get(width)
+        if table is not None:
+            reductions[id(field)] = (_restore_typed_observation_field,
+                (type(field), {k:v for k,v in vars(field).items()
+                               if k != "_bees_observation_refs"}, table,indices,lengths))
     return reductions
 
 
