@@ -6,7 +6,7 @@ const safeInt=n=>Number.isSafeInteger(n)&&n>=0;
 // Optional project-neutral summaries from a locally trusted adapter.
 // Values and units are explicit; neither metrics nor steps authorize
 // training, benchmark decisions, lease release, or policy promotion.
-const GENERIC_METRIC=/^[a-z][a-z0-9_]{0,63}$/;
+const GENERIC_METRIC=/^[a-z][a-z0-9_]{0,99}$/;
 const GENERIC_UNITS=new Set(['scalar','ratio','count','rate','seconds','mb','bytes','milliseconds','watts']);
 // The agent's heartbeat retains its independent serialized payload limit.
 const MAX_TINYBRAINS_COLLECTORS=17;

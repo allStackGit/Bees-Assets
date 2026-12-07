@@ -554,7 +554,7 @@ function copy(value) { return JSON.parse(JSON.stringify(value)); }
 function metricSelection(value) {
     if(!Array.isArray(value)||
         value.some(key=>typeof key!=='string'||
-            !/^[a-z][a-z0-9_]{0,63}$/.test(key))||
+            !/^[a-z][a-z0-9_]{0,99}$/.test(key))||
         new Set(value).size!==value.length)
         throw Error('Select distinct valid project metric names.');
     return value.slice();

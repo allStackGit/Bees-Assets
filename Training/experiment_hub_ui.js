@@ -1674,7 +1674,7 @@ document.addEventListener('DOMContentLoaded', () => {
             metrics.every(metric=>
                 typeof metric==='string'&&/^metric:[a-z0-9_]{1,100}$/.test(metric))));
     const jobMetricChoicesByProject=new Map();
-    if(Array.isArray(savedView.beesTrainMetrics)&&savedView.beesTrainMetrics.every(key=>typeof key==='string'&&/^[a-z][a-z0-9_]{0,63}$/.test(key)))
+    if(Array.isArray(savedView.beesTrainMetrics)&&savedView.beesTrainMetrics.every(key=>typeof key==='string'&&/^[a-z][a-z0-9_]{0,99}$/.test(key)))
         jobMetricChoicesByProject.set('bees_native',new Set(savedView.beesTrainMetrics));
     function saveView() {
         try {
@@ -6913,7 +6913,7 @@ document.addEventListener('DOMContentLoaded', () => {
         // Keep its selected metrics visible and removable instead of silently
         // reducing the frozen job preference to the remaining host counters.
         const all=[...new Set([...available,...(project==='bees_native'?requested:[])])]
-            .filter(key=>/^[a-z][a-z0-9_]{0,63}$/.test(key)).sort();
+            .filter(key=>/^[a-z][a-z0-9_]{0,99}$/.test(key)).sort();
         const changed=refreshSelectOptions(select,all.map(key=>{
             const unavailable=!available.has(key);
             const option=new Option(key+(unavailable?' · currently unavailable':observed.has(key)
