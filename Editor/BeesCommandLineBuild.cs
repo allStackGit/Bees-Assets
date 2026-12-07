@@ -35,11 +35,24 @@ internal static class BeesCommandLineBuild
             StandaloneBuildSubtarget.Server);
     }
 
+    public static void ValidateIndependentArenaPackage()
+    {
+        var agent = typeof(Unity.MLAgents.Agent);
+        var academy = typeof(Unity.MLAgents.Academy);
+        if (agent.GetMethod("BeesArenaSendDecision") == null ||
+            agent.GetMethod("BeesArenaApplyDecision") == null ||
+            academy.GetMethod("BeesArenaBeginManualStepping") == null)
+            throw new InvalidOperationException("The pinned Bees ML-Agents arena adapter was not imported.");
+    }
+
     private static void BuildRl(
         BuildTarget target,
         string executableName,
         StandaloneBuildSubtarget subtarget)
     {
+        bool independent = Environment.GetEnvironmentVariable("BEES_BUILD_INDEPENDENT_ARENAS") == "1";
+        if (independent)
+            ValidateIndependentArenaPackage();
         PluginImporter[] excludedPlugins = ExcludeDedicatedRlNativePlugins();
         try
         {
@@ -51,7 +64,9 @@ internal static class BeesCommandLineBuild
                 // App UI provides an editor-only define to exclude its
                 // managed runtime assemblies. Removing the native plugin
                 // alone leaves Platform.Initialize attempting a P/Invoke.
-                new[] { "APP_UI_EDITOR_ONLY" });
+                independent
+                    ? new[] { "APP_UI_EDITOR_ONLY", "BEES_INDEPENDENT_ARENA_PLAYER" }
+                    : new[] { "APP_UI_EDITOR_ONLY" });
         }
         finally
         {
