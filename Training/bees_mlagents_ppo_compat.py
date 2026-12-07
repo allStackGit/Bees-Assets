@@ -13,7 +13,10 @@ import threading
 import time
 from bees_learner_stall_diagnostics import learner_stage
 from bees_poca_device_exchange import transfer_tensor, copy_tensor
-from bees_wan_transport import CollectorObservation, materialize_poca_trajectory
+from bees_wan_transport import (
+    CollectorObservation, TypedActionField, materialize_poca_trajectory,
+    restore_typed_action_fields,
+)
 from dataclasses import dataclass
 from typing import Callable, Optional
 
@@ -10708,9 +10711,15 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             if trainer.should_still_train:
                 target = trainer.update_buffer
                 before = target.num_experiences
-                for key, field in trajectory_buffer.items():
-                    target[key].extend(observations.get(key, field)
-                                       if observations is not None else field)
+                for key,field in trajectory_buffer.items():
+                    incoming = observations.get(key,field) if observations is not None else field
+                    if isinstance(incoming,TypedActionField):
+                        incoming.append_to(target,key)
+                    else:
+                        destination = target[key]
+                        if isinstance(destination,TypedActionField):
+                            destination = target[key] = destination.to_stock()
+                        destination.extend(incoming)
                 if observations is not None:
                     target._bees_compact_buffer_rows = True
                 if _can_stage_compact_observations(trainer):
@@ -10731,6 +10740,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     trajectory_buffer._bees_prepared_actions = None
                     trajectory_buffer._bees_finalized_targets = None
             return None
+        restore_typed_action_fields(trajectory_buffer)
+        restore_typed_action_fields(trainer.update_buffer)
         return original_poca_append_update_buffer(trainer, trajectory_buffer)
 
     def compact_poca_append_update_buffer(self, trajectory_buffer):
@@ -11541,6 +11552,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             # from compact references without restoring a second full buffer.
             from bees_poca_compact_observations import restore_completed_observation_rows
             restore_completed_observation_rows(update_buffer)
+            restore_typed_action_fields(update_buffer)
         if factorized_poca and tensor_cache is None:
             raise RuntimeError(
                 "Bees factorized POCA requires the cached feed-forward "

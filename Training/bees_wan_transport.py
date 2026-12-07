@@ -282,6 +282,131 @@ def _restore_typed_action_field(field_type, state, array, lengths):
     return field
 
 
+class TypedActionField:
+    """Learner-owned typed action chunks, with an explicit stock fallback.
+
+    The cached feed-forward learner consumes the original arrays rather
+    than manufacturing a NumPy row object (and group list) for every
+    experience. A growing update field retains immutable chunks in FIFO
+    order; only the vendor compatibility boundary expands them into lists.
+    """
+    def __init__(self, array=None, lengths=None, *, padding_value=0):
+        self.parts = [] if array is None else [(array,lengths)]
+        self.count = 0 if array is None else len(array) if lengths is None else len(lengths)
+        self.padding_value = padding_value
+
+    def __len__(self):
+        return self.count
+
+    @property
+    def _bees_typed_array(self):
+        if len(self.parts)==1 and self.parts[0][1] is None:
+            return self.parts[0][0]
+        return None
+
+    @property
+    def _bees_typed_group(self):
+        if len(self.parts)==1 and self.parts[0][1] is not None:
+            return self.parts[0]
+        return None
+
+    def extend_typed(self, field):
+        if not isinstance(field,TypedActionField):
+            return False
+        if not field.parts:
+            return True
+        if self.parts:
+            array,lengths = self.parts[0]
+            if any((other_lengths is None)!=(lengths is None)
+                   or other.shape[1:]!=array.shape[1:] or other.dtype!=array.dtype
+                   for other,other_lengths in field.parts):
+                return False
+        self.parts.extend(field.parts)
+        self.count += len(field)
+        return True
+
+    def __iter__(self):
+        for array,lengths in self.parts:
+            if lengths is None:
+                yield from array
+            else:
+                start = 0
+                for count in lengths.tolist():
+                    end = start+count
+                    yield list(array[start:end])
+                    start = end
+
+    def to_stock(self):
+        from mlagents.trainers.buffer import AgentBufferField
+        field = AgentBufferField()
+        field.padding_value = self.padding_value
+        list.extend(field,self)
+        return field
+
+    def __getitem__(self,index):
+        return self.to_stock()[index]
+
+    def __array__(self,dtype=None,copy=None):
+        import numpy as np
+        if self.parts and all(lengths is None for _,lengths in self.parts):
+            value = (self.parts[0][0] if len(self.parts)==1 else
+                     np.concatenate([array for array,_ in self.parts]))
+            return np.array(value,dtype=dtype,copy=True) if copy else np.asarray(value,dtype=dtype)
+        return np.asarray(self.to_stock(),dtype=dtype)
+
+    def padded_to_batch(self,*args,**kwargs):
+        return self.to_stock().padded_to_batch(*args,**kwargs)
+
+    def get_batch(self,*args,**kwargs):
+        return self.to_stock().get_batch(*args,**kwargs)
+
+    def to_ndarray(self):
+        import numpy as np
+        return np.array(self)
+
+    def reset_field(self):
+        self.parts.clear()
+        self.count = 0
+
+    def append_to(self, buffer, key):
+        """Append this typed field without expanding existing rows."""
+        target = buffer[key]
+        if not isinstance(target,TypedActionField) and not len(target):
+            target = buffer[key] = TypedActionField(padding_value=target.padding_value)
+        if isinstance(target,TypedActionField):
+            if target.extend_typed(self):
+                return
+            target = buffer[key] = target.to_stock()
+        target.extend(self)
+
+
+def restore_typed_action_fields(buffer):
+    """Expose actual ML-Agents lists before entering a vendor mutation path."""
+    for key,field in list(buffer.items()):
+        if isinstance(field,TypedActionField):
+            buffer[key] = field.to_stock()
+
+
+def _restore_learner_typed_action_field(field_type,state,array,lengths,*,verified=False):
+    from mlagents.trainers.buffer import AgentBufferField
+
+    if field_type is not AgentBufferField or set(state)-{"padding_value"}:
+        return _restore_typed_action_field(field_type,state,array,lengths)
+    if not verified:
+        _admit_typed_action_field(field_type,state,array,lengths)
+    else:
+        # Action arrays are small compared with the observation table.
+        # Detach them from the sealed frame so a frozen PPO action chunk
+        # cannot retain the entire upload's raw observation backing.
+        array = array.copy()
+        lengths = None if lengths is None else lengths.copy()
+    return TypedActionField(array,lengths,padding_value=state.get("padding_value",0))
+
+
+def _restore_verified_typed_action_field(field_type,state,array,lengths):
+    return _restore_learner_typed_action_field(field_type,state,array,lengths,verified=True)
+
+
 def _typed_action_reductions(payload):
     import numpy as np
     from mlagents.trainers.buffer import BufferKey
@@ -710,6 +835,11 @@ def decode_trajectory_frame(data, *, own_buffers=False, preserve_compact=False,
                     return _admit_typed_observation
                 if name == "_restore_typed_observation_field":
                     return _admit_typed_observation_field
+            if module == __name__ and name == "_restore_typed_action_field":
+                if verified_local:
+                    return _restore_verified_typed_action_field
+                if own_buffers:
+                    return _restore_learner_typed_action_field
             if verified_local and module == __name__ and name == "_TypedObservationTable":
                 return _restore_verified_observation_table
             if module == __name__ and name == "_restore_typed_observation_field":
@@ -982,6 +1112,10 @@ def materialize_poca_trajectory(trajectory):
     from mlagents.trainers.trajectory import GroupObsUtil, ObsUtil, Trajectory
 
     convert = trajectory.to_agentbuffer
+    if getattr(convert,"__func__",None) is PreparedPocaTrajectory.to_agentbuffer:
+        # The Bees cached learner can consume typed fields directly; the
+        # public vendor conversion below retains normal list semantics.
+        return convert.__self__.buffer
     if getattr(convert, "__func__", None) is not Trajectory.to_agentbuffer:
         return convert()
     source = convert.__self__
@@ -1081,6 +1215,7 @@ class PreparedPocaTrajectory:
         return self.steps.terminal.interrupted
 
     def to_agentbuffer(self):
+        restore_typed_action_fields(self.buffer)
         return self.buffer
 
     def replace_terminal_group_reward(self, reward):
