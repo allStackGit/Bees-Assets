@@ -1272,6 +1272,27 @@ def run_local_inference_owner(directory: Path) -> int:
             raise RuntimeError("Invalid learner GPU overflow allocation limit.")
         torch.cuda.set_per_process_memory_fraction(fraction, 0)
     pending = queue.Queue(maxsize=64)
+    pending_cohorts = collections.deque()
+
+    def enqueue_cohorts(owner, cohorts):
+        # A reader publishes a complete frame atomically. Otherwise the
+        # dispatcher can take the first role before its siblings from the
+        # very same frame have even been enqueued.
+        pending.put((owner, ("infer-frame", tuple(cohorts)), None))
+
+    def take_pending(timeout=0.0):
+        if not pending_cohorts:
+            item = pending.get(timeout=timeout) if timeout>0 else pending.get_nowait()
+            owner,message,result = item
+            if message[0] != "infer-frame":
+                return item
+            pending_cohorts.extend((owner,("infer",*cohort),reply)
+                                   for cohort,reply in message[1])
+        return pending_cohorts.popleft()
+
+    def pending_empty():
+        return not pending_cohorts and pending.empty()
+
     # Snapshot retrieval is CPU/network work. Keep it off the single GPU
     # execution owner so existing policy versions remain available during
     # remote policy downloads, verification and deserialization.
@@ -1445,9 +1466,8 @@ def run_local_inference_owner(directory: Path) -> int:
                             or len({index for index,_ in cohorts})!=len(cohorts)):
                         replies.put((False,"Invalid asynchronous inference wave."))
                         continue
-                    for index,cohort in cohorts:
-                        pending.put((owner,("infer",*cohort),
-                                     AsyncReply(replies,wave_id,index,batch_replies)))
+                    enqueue_cohorts(owner, ((cohort,AsyncReply(replies,wave_id,index,batch_replies))
+                                            for index,cohort in cohorts))
                     continue
                 if message[0] == "infer-stream":
                     cohorts = message[1]
@@ -1455,8 +1475,8 @@ def run_local_inference_owner(directory: Path) -> int:
                         replies.put((False,"Invalid inference stream size."))
                         continue
                     done = queue.Queue()
-                    for index,cohort in enumerate(cohorts):
-                        pending.put((owner,("infer",*cohort),IndexedReply(done,index)))
+                    enqueue_cohorts(owner, ((cohort,IndexedReply(done,index))
+                                            for index,cohort in enumerate(cohorts)))
                     for _ in cohorts:
                         # Send completed cohorts in readiness order rather
                         # than holding them behind an unrelated policy.
@@ -1470,11 +1490,8 @@ def run_local_inference_owner(directory: Path) -> int:
                     if not isinstance(cohorts,tuple) or not 1<=len(cohorts)<=16:
                         reply = (False,"Invalid shared inference cohort count.")
                     else:
-                        waiting = []
-                        for cohort in cohorts:
-                            result = queue.Queue(maxsize=1)
-                            pending.put((owner,("infer",*cohort),result))
-                            waiting.append(result)
+                        waiting = [queue.Queue(maxsize=1) for _ in cohorts]
+                        enqueue_cohorts(owner,zip(cohorts,waiting))
                         outcomes = [result.get() for result in waiting]
                         error = next((value for ok,value in outcomes if not ok),None)
                         reply = ((False,error) if error is not None else
@@ -1638,7 +1655,7 @@ def run_local_inference_owner(directory: Path) -> int:
             "graph_capture_seconds": graph_cache.capture_seconds,
             "graph_replay_gpu_seconds_sampled": graph_cache.replay_gpu_seconds,
             "graph_replay_samples": graph_cache.replay_samples,
-            "queue_depth": pending.qsize(),
+            "queue_depth": pending.qsize()+len(pending_cohorts),
             "gpu_allocator_allocated_bytes": int(torch.cuda.memory_allocated(0)),
             "gpu_allocator_reserved_bytes": int(torch.cuda.memory_reserved(0)),
             "gpu_allocator_peak_bytes": int(torch.cuda.max_memory_allocated(0)),
@@ -1682,7 +1699,9 @@ def run_local_inference_owner(directory: Path) -> int:
         with torch.cuda.device(execution_device):
             primary_lease.close()
 
-    def execute_wave(prepared, assembly_started):
+    def execute_wave(prepared, assembly_started, queued_for_device):
+        add_stage(device_submission_queue_wall_seconds=time.perf_counter()-queued_for_device,
+                  device_submission_queue_count=1)
         # torch.set_default_device owns a DeviceContext on older supported
         # PyTorch builds. Enter a local context instead of replacing the
         # dispatcher thread's default-device mode from this worker.
@@ -1885,8 +1904,8 @@ def run_local_inference_owner(directory: Path) -> int:
                 pass
             try:
                 if carried_item is None:
-                    first = pending.get(timeout=0.002 if primary_lease.guard is not None
-                                        else 0.01 if wave_futures else 5)
+                    first = take_pending(timeout=0.002 if primary_lease.guard is not None
+                                         else 0.01 if wave_futures else 5)
                 else:
                     first,carried_item = carried_item,None
             except queue.Empty:
@@ -1912,6 +1931,16 @@ def run_local_inference_owner(directory: Path) -> int:
             elif identities_dirty:
                 refresh_batch_identities()
                 identities_dirty = False
+            # Wait for execution capacity BEFORE choosing batch membership.
+            # Requests arriving while all credits are occupied then join
+            # the next batch, instead of waiting behind a fragmented wave.
+            # Retain the first message and the existing control FIFO order.
+            if first[1][0]=="infer" and len(wave_futures)>=max_waves:
+                capacity_started=time.perf_counter()
+                while len(wave_futures)>=max_waves:
+                    retire_wave(wait=True)
+                add_stage(dispatch_capacity_wait_wall_seconds=time.perf_counter()-capacity_started,
+                          dispatch_capacity_wait_count=1)
             items = [first]
             first_key = first[1][1] if first[1][0]=="infer" else None
             first_identity = batch_identities.get(first_key, first_key)
@@ -1927,15 +1956,19 @@ def run_local_inference_owner(directory: Path) -> int:
             # Do not delay a few agents just because one other lane has
             # work in flight. Only coalesce briefly while the device has
             # at least one outstanding wave per lane.
-            gather = (min(0.0005,recent_forward_seconds*0.25)
-                      if len(wave_futures)>=len(graph_cache.streams) else 0.0)
+            # Gather only while previous work can overlap the wait. A
+            # short batch arriving at an idle owner still launches promptly.
+            # A full compatible cohort needs no additional gather delay.
+            gather = (min(0.001,recent_forward_seconds*0.5)
+                      if wave_futures and not overflow and wave_agents<target_agents
+                      else 0.0)
             deadline = time.monotonic()+gather
             while (first_key is not None and len(items)<64
                     and wave_agents<wave_target
                     and (not overflow or max(cohort_agents.values())<target_agents)):
                 try:
                     remaining = deadline-time.monotonic()
-                    item = pending.get(timeout=remaining) if remaining>0 else pending.get_nowait()
+                    item = take_pending(timeout=max(0.0,remaining))
                     if item[1][0]!="infer":
                         carried_item = item
                         break
@@ -1946,7 +1979,7 @@ def run_local_inference_owner(directory: Path) -> int:
                     cohort_agents[identity] = cohort_agents.get(identity,0)+rows
                     # A full cohort can launch promptly if no other
                     # requests are ready. Never hold it to fill other roles.
-                    if max(cohort_agents.values())>=target_agents and pending.empty():
+                    if max(cohort_agents.values())>=target_agents and pending_empty():
                         break
                 except queue.Empty:
                     break
@@ -2234,8 +2267,11 @@ def run_local_inference_owner(directory: Path) -> int:
                             respond(result,error=exc)
                 if not prepared:
                     continue
+                queued_for_device=time.perf_counter()
+                add_stage(batch_assembly_wall_seconds=queued_for_device-assembly_started,
+                          batch_assembly_count=len(prepared))
                 wave_futures.append((execution_lane.submit(
-                    execute_wave, prepared, assembly_started),assembly_started))
+                    execute_wave, prepared, assembly_started,queued_for_device),assembly_started))
 
             if grouped_keys:
                 used = {key for mapping in references.values() for key in mapping.values()}
