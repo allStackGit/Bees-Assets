@@ -489,7 +489,7 @@ pub fn import_unity_controls_for_profile(path: &Path, profile_root: Option<&Path
                 format!("duplicate Unity hotkey for {action}")));
         }
         if !codes.contains_key(&action) || UnityHotkeys::decode(&keys).is_none() {
-            skipped.push(action);
+            skipped.push((action, keys));
             continue;
         }
         codes.insert(action, keys);
@@ -502,8 +502,8 @@ pub fn import_unity_controls_for_profile(path: &Path, profile_root: Option<&Path
     controls.unity = UnityHotkeys::parse(codes)?;
     controls.save()?;
     println!("Imported Unity controls into {}", controls.path.display());
-    for action in &skipped {
-        eprintln!("Kept default for unsupported Unity binding: {action}");
+    for (action, keys) in &skipped {
+        eprintln!("Kept default for unsupported Unity binding {action}: key codes {keys:?}");
     }
     Ok(skipped.len())
 }
