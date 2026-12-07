@@ -2484,10 +2484,9 @@ impl NativeLevelObservationContext for NativePolicyOnlyMetadata {
         let source_parent_carrier_id = _world.policy_striker_carrier(ship_id)
             .or_else(|| _world.drone_carrier(ship_id))
             .unwrap_or(agent.parent_carrier_id);
-        // CarrierShip.Carrier retains the dead object when no replacement
-        // exists, but Unity's policy observation includes only a living
-        // Carrier. Keep the lifecycle reference in CombatWorld and project
-        // only a live parent into this observation.
+        // CombatWorld mirrors Carrier.Kill reassignment/clearing, while
+        // Unity's policy observation includes only a living Carrier.
+        // Project only that live parent into this observation.
         let parent_carrier_id = source_parent_carrier_id.filter(|id|
             _world.ship(*id).is_some_and(|ship| !ship.vitals.is_dead()) &&
                 _world.ship_body(*id).is_some_and(|body| body.active));

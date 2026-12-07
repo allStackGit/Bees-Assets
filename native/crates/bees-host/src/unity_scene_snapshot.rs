@@ -916,6 +916,7 @@ impl UnityShipSpecial {
                 self.refill_distance.is_finite() && self.refill_distance > 0.0 =>
                 NativeAuthoredShipSpecial::Striker { power: self.power, carrier: GameStrikerCarrier {
                     carrier_id: (self.carrier_id != 0).then_some(self.carrier_id),
+                    last_carrier_position: Vec2::ZERO,
                     offset_from_center: self.offset_from_center.into_vec(),
                     refill_distance: self.refill_distance,
                 } },

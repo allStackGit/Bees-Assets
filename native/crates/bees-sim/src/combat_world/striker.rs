@@ -18,6 +18,10 @@ pub struct GameStrikerCarrier {
     /// Source CarrierShip.Carrier identity. Unity clears this when its
     /// Carrier dies and no replacement exists.
     pub carrier_id: Option<i64>,
+    /// Source Striker.LastCarrierPosition. Carrier.Kill updates it only when
+    /// the dead Carrier has no same-side replacement.
+    #[serde(default)]
+    pub last_carrier_position: Vec2,
     /// Spawn formation in imported scenes and existing checkpoints.
     /// Active gameplay orders use the current survivor formation.
     pub offset_from_center: Vec2,
@@ -27,6 +31,7 @@ pub struct GameStrikerCarrier {
 impl GameStrikerCarrier {
     pub(super) fn valid(self) -> bool {
         self.carrier_id.is_none_or(|id| id > 0) &&
+            self.last_carrier_position.is_finite() &&
             self.offset_from_center.is_finite() &&
             self.refill_distance.is_finite() && self.refill_distance > 0.0
     }
@@ -53,6 +58,8 @@ pub(super) struct PolicyStrikerRuntime {
     /// Source CarrierShip.Carrier reference, cleared when its Carrier dies
     /// and no replacement exists.
     pub(super) carrier_id: Option<i64>,
+    #[serde(default)]
+    pub(super) last_carrier_position: Vec2,
     pub(super) bomb_power: i32,
     pub(super) ready: bool,
     pub(super) reload_timer: ScaledTimer,
@@ -259,6 +266,7 @@ impl CombatWorld {
         }
         runtime.special = Some(PolicyShipSpecial::Striker(PolicyStrikerRuntime {
             carrier_id,
+            last_carrier_position: Vec2::ZERO,
             bomb_power,
             ready: true, // Striker.ClearData: IsBombReady = true
             reload_timer: ScaledTimer::new(1.0, true, true),
@@ -280,6 +288,14 @@ impl CombatWorld {
     pub fn policy_striker_carrier(&self, striker_id: i64) -> Option<Option<i64>> {
         match self.policy_ship_runtime.get(&striker_id)?.special {
             Some(PolicyShipSpecial::Striker(striker)) => Some(striker.carrier_id),
+            _ => None,
+        }
+    }
+
+    pub fn policy_striker_last_carrier_position(&self, striker_id: i64) -> Option<Vec2> {
+        match self.policy_ship_runtime.get(&striker_id)?.special {
+            Some(PolicyShipSpecial::Striker(striker)) =>
+                Some(striker.last_carrier_position),
             _ => None,
         }
     }

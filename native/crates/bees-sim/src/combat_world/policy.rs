@@ -106,6 +106,7 @@ impl PolicyShipRuntime {
             Some(PolicyShipSpecial::Striker(runtime)) =>
                 ship_type == 19 && runtime.bomb_power >= 0 &&
                 runtime.carrier_id.is_none_or(|id| id > 0) &&
+                runtime.last_carrier_position.is_finite() &&
                 runtime.reload_timer.valid_recovery(),
             Some(PolicyShipSpecial::FireBarge) => ship_type == 10,
             Some(PolicyShipSpecial::YellowJacket { bomb_power }) =>

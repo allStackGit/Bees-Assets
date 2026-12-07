@@ -968,6 +968,7 @@ impl NativePhysicalScene {
                         power: *power,
                         carrier: GameStrikerCarrier {
                             carrier_id: *carrier_id,
+                            last_carrier_position: Vec2::ZERO,
                             offset_from_center: Vec2::new(
                                 offset_from_center[0], offset_from_center[1],
                             ),

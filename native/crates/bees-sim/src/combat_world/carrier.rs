@@ -55,6 +55,7 @@ impl CombatWorld {
         }
         let dead_id = self.ships[carrier_index].entity_id;
         let side = self.ships[carrier_index].side;
+        let dead_position = self.physics.ships()[carrier_index].motion.position;
         // Original ship registration order is retained by CombatWorld.
         let replacement = self.ships.iter().enumerate().find_map(|(index, ship)| {
             (index != carrier_index && ship.ship_type == CARRIER_SHIP_TYPE &&
@@ -65,12 +66,18 @@ impl CombatWorld {
         for runtime in self.game_strikers.values_mut() {
             if runtime.carrier.carrier_id == Some(dead_id) {
                 runtime.carrier.carrier_id = replacement;
+                if replacement.is_none() {
+                    runtime.carrier.last_carrier_position = dead_position;
+                }
             }
         }
         for runtime in self.policy_ship_runtime.values_mut() {
             if let Some(PolicyShipSpecial::Striker(striker)) = runtime.special.as_mut() {
                 if striker.carrier_id == Some(dead_id) {
                     striker.carrier_id = replacement;
+                    if replacement.is_none() {
+                        striker.last_carrier_position = dead_position;
+                    }
                 }
             }
         }
