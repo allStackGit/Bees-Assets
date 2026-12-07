@@ -322,6 +322,10 @@ impl UnityHotkeys {
 
     fn decode(codes: &[u16]) -> Option<Vec<UnityInput>> {
         if codes.len() > 8 { return None; }
+        // Unity serializes an intentionally unbound action as KeyCode.None.
+        // Keep it distinct from an unsupported key so importing controls
+        // cannot silently re-enable a default action the player disabled.
+        if codes.contains(&0) { return Some(Vec::new()); }
         let shift = codes.iter().find_map(|&code| match code {
             303 => Some(Key::RightShift),
             304 => Some(Key::LeftShift),
