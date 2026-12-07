@@ -2809,6 +2809,9 @@ def _evaluate_poca_trajectory_batch(
             else:
                 compact_source = _poca_staged_value_source(
                     prepared_current_parts, current_counts, slot_limits)
+    forward_plans = (prepared_value_input["forward_plans"]
+                     if prepared_value_input is not None and compact_source is not None
+                     and compact_source is prepared_value_input["source"] else None)
     if compact_source is None and current_observations_cpu is None:
         with learner_stage("trajectory.observations.copy"):
             current_observations_cpu = _poca_staged_focal_tensor(
@@ -2855,14 +2858,15 @@ def _evaluate_poca_trajectory_batch(
                 shared_values = _poca_try_dual_values(
                     trainer.optimizer, merged, [current_observations_cpu], groupmate_actions,
                     current_counts, slot_limits, packed_groups=current_packed,
-                    primary_observations=normalized_current, compact_source=compact_source)
+                    primary_observations=normalized_current, compact_source=compact_source,
+                    forward_plans=forward_plans)
             if shared_values is not None:
                 value_estimates, baseline_estimates = shared_values
             elif compact_source is not None:
                 with learner_stage("trajectory.current_observations"):
                     current_obs, groupmate_obs, plan, dedup = _poca_dual_forward_inputs(
                         compact_source, np.arange(merged.num_experiences, dtype=np.int64),
-                        primary_device)
+                        primary_device,plan=None if forward_plans is None else forward_plans["full"])
                 prior_dedup = getattr(_POCA_GROUP_BATCH_STATE, "dedup_plan", None)
                 token = set_training_packed_entity_plan(plan, current_obs[0])
                 _POCA_GROUP_BATCH_STATE.dedup_plan = dedup
@@ -7602,7 +7606,7 @@ def _poca_device_shard_graph(optimizer, device, live, tensors, modules, counts, 
 def _poca_dual_device_forward(
     optimizer, current_obs, actions, act_masks, groupmate_obs, groupmate_actions, cached, share,
     *, forward_source=None, secondary_rows=None, shard_loss=None, shard_targets=None,
-    value_executor=None,
+    value_executor=None, value_plans=None,
 ):
     """Two device-local shards of one logical minibatch.
 
@@ -7677,7 +7681,8 @@ def _poca_dual_device_forward(
     prepared = {}
     executor = value_executor if value_executor is not None else getattr(
         _POCA_UPDATE_CACHE_STATE, "dual_executor", None)
-    prefetched_plans = getattr(_POCA_UPDATE_CACHE_STATE, "dual_prefetched_plans", None)
+    prefetched_plans = (value_plans if value_plans is not None else
+                        getattr(_POCA_UPDATE_CACHE_STATE, "dual_prefetched_plans", None))
     from bees_poca_device_exchange import DeviceExchange
     # Functional-call replicas have separate Python structures but stable
     # device-local tensor storage. Refresh their weights independently of
@@ -8199,7 +8204,8 @@ def _poca_secondary_memory_admitted(optimizer, shape, input_bytes):
     return True
 
 def _poca_try_dual_values(optimizer, buffer, observations_cpu, group_actions, counts, slot_limits,
-                          *, packed_groups=None, primary_observations=None, compact_source=None):
+                          *, packed_groups=None, primary_observations=None, compact_source=None,
+                          forward_plans=None):
     """Gather and evaluate no-grad value/bootstrap shards on their own devices."""
     import numpy as np
     from mlagents.torch_utils import default_device, torch
@@ -8255,7 +8261,9 @@ def _poca_try_dual_values(optimizer, buffer, observations_cpu, group_actions, co
                 return _poca_dual_device_forward(
                     optimizer, [], None, None, [], group_actions, metadata, share,
                     forward_source=(source, np.arange(size, dtype=np.int64)),
-                    secondary_rows=rows, value_executor=executor)
+                    secondary_rows=rows, value_executor=executor,
+                    value_plans=(forward_plans["dual"] if forward_plans is not None
+                                 and rows==forward_plans["secondary_rows"] else None))
             # PPO owns its executor only for the optimizer loop. Large
             # trajectory value batches also benefit from independent device
             # submissions, but must join both threads before releasing the
@@ -11041,7 +11049,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         steps = [step for step in (summary, save) if step > trainer.get_step]
         return min(steps) if steps else None
 
-    def _prepare_poca_value_input(trajectories, buffers, parts, limits, critic_only):
+    def _prepare_poca_value_input(trajectories, buffers, parts, limits, critic_only, share):
         import numpy as np
         # No live model or device state is read on this worker.
         counts = np.concatenate([np.count_nonzero(part["groups"] >= 0, axis=1)
@@ -11049,8 +11057,23 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         group_actions = (_poca_prepare_group_action_batch(buffers) if critic_only else None)
         merged = _merge_agent_buffers(buffers,critic_only=critic_only,
                                       prepared_group_actions=group_actions)
+        source = _poca_staged_value_source(parts,counts,limits)
+        plans = None
+        if source is not None:
+            from mlagents.torch_utils import torch
+            from bees_poca_device_exchange import secondary_row_count
+            indices = np.arange(len(counts),dtype=np.int64)
+            primary = torch.device("cuda",0)
+            full = _poca_dual_input_plan(_poca_dual_plan_source(source,indices,primary))
+            rows = secondary_row_count(counts,share)
+            dual = None
+            if rows:
+                dual = tuple(_poca_dual_input_plan(_poca_dual_plan_source(source,ids,device))
+                             for ids,device in ((indices[:-rows],primary),
+                                                (indices[-rows:],torch.device("cuda",1))))
+            plans = {"full":full,"secondary_rows":rows,"dual":dual}
         return {"merged": merged, "counts": counts, "limits": limits,
-                "source": _poca_staged_value_source(parts, counts, limits),
+                "source": source, "forward_plans": plans,
                 "moments": _poca_merge_focal_moments(parts),
                 "valid_rows": _poca_groupmate_valid_row_indices(counts),
                 "bootstrap_members": _poca_observed_bootstrap_members(trajectories),
@@ -11135,10 +11158,12 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         critic_only = all(type(provider) is ExtrinsicRewardProvider
                           and getattr(provider.evaluate,"__func__",None) is ExtrinsicRewardProvider.evaluate
                           for provider in trainer.optimizer.reward_signals.values())
+        from bees_hub_live_metrics import secondary_learner_share
+        share = secondary_learner_share()
         for trajectories,buffers,parts in candidates[:capacity]:
             limits = {key:max(part["limits"][key] for part in parts)
                       for key in parts[0]["limits"]}
-            future = executor.submit(_prepare_poca_value_input,trajectories,buffers,parts,limits,critic_only)
+            future = executor.submit(_prepare_poca_value_input,trajectories,buffers,parts,limits,critic_only,share)
             pending.append((tuple(id(buffer) for buffer in buffers),future))
 
     def _take_poca_value_input(trainer, buffers):
