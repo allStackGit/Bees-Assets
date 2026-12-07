@@ -26,7 +26,80 @@ _STEP_SHARED_BYTES = 2 * 1024**2
 _STEP_SHARED_MIN_BYTES = 16 * 1024
 
 
-def _install_native_float_observations():
+class _StepSharedWriter:
+    """Producer-owned frame; decode wide vectors directly into the IPC slab.
+
+    A subsequent STEP is the acknowledgement that the collector consumed the
+    previous frame. Retained trajectory arrays must remain collector-owned.
+    """
+
+    def __init__(self, shared):
+        import numpy as np
+
+        self.storage=np.frombuffer(shared,dtype=np.uint8)
+        self.base=self.storage.ctypes.data
+        self.cursor=0
+        self.active=False
+
+    def begin(self):
+        self.cursor=0
+        self.active=True
+
+    def _reserve(self, size):
+        offset=(self.cursor+7)&~7
+        end=offset+size
+        if end>self.storage.size:
+            return None
+        self.cursor=end
+        return offset
+
+    def observations(self, count, width):
+        import numpy as np
+
+        if not self.active:
+            return None
+        offset=self._reserve(count*width*4)
+        if offset is None:
+            return None
+        return np.ndarray((count,width),dtype=np.float32,
+                          buffer=self.storage,offset=offset)
+
+    def encode(self, payload):
+        import numpy as np
+
+        buffers=[]
+        metadata=pickle.dumps(payload,protocol=5,buffer_callback=buffers.append)
+        views=[np.frombuffer(buffer.raw(),dtype=np.uint8) for buffer in buffers]
+        total=sum(view.nbytes for view in views)
+        if not _STEP_SHARED_MIN_BYTES<=total<=self.storage.size:
+            return None
+        # Identify direct-decoded buffers before reserving anything for
+        # copied metadata arrays. The reserved prefix is never overwritten.
+        reserved=self.cursor
+        descriptors=[]
+        for view in views:
+            size=view.nbytes
+            offset=view.ctypes.data-self.base
+            if not size:
+                descriptors.append((0,0))
+            elif 0<=offset<self.storage.size:
+                if offset+size>reserved:
+                    return None
+                descriptors.append((offset,size))
+            else:
+                descriptors.append(None)
+        for i,view in enumerate(views):
+            if descriptors[i] is not None:
+                continue
+            offset=self._reserve(view.nbytes)
+            if offset is None:
+                return None
+            self.storage[offset:offset+view.nbytes]=view
+            descriptors[i]=(offset,view.nbytes)
+        return metadata,tuple(descriptors)
+
+
+def _install_native_float_observations(shared_writer=None):
     """Decode native packed protobuf float vectors without boxing every scalar."""
     import math
     import numpy as np
@@ -59,7 +132,10 @@ def _install_native_float_observations():
         prefix.append(remaining)
         prefix = bytes(prefix)
         with hierarchical_timer("_process_rank_one_or_two_observation"):
-            output = np.empty((count, width), dtype=np.float32)
+            output=(shared_writer.observations(count,width)
+                    if shared_writer is not None else None)
+            if output is None:
+                output=np.empty((count,width),dtype=np.float32)
             for i, agent in enumerate(agent_info_list):
                 data = agent.observations[obs_index].float_data.SerializeToString()
                 if len(data) != len(prefix)+length or not data.startswith(prefix):
@@ -183,7 +259,8 @@ def communicator(conn, steps, factory_bytes, worker_id, engine_config,
     from mlagents_envs.timers import get_timer_root, reset_timers
 
     logging_util.set_log_level(log_level)
-    _install_native_float_observations()
+    frame=_StepSharedWriter(shared)
+    _install_native_float_observations(frame)
     _install_in_process_rpc_mailbox()
     if private_grpc:
         _install_loopback_rpc_server()
@@ -218,7 +295,11 @@ def communicator(conn, steps, factory_bytes, worker_id, engine_config,
             if command == "STEP":
                 for name, actions in payload.items():
                     env.set_actions(name, actions)
-                env.step()
+                frame.begin()
+                try:
+                    env.step()
+                finally:
+                    frame.active=False
                 result = observations()
                 count += 1
                 sampled = count % timer_interval == 0
@@ -226,19 +307,12 @@ def communicator(conn, steps, factory_bytes, worker_id, engine_config,
                 payload = (result, tree, stats.get_and_reset_stats())
                 if sum(obs.nbytes for pair in result.values()
                        for state in pair for obs in state.obs) >= _STEP_SHARED_MIN_BYTES:
-                    buffers = []
-                    metadata = pickle.dumps(payload, protocol=5, buffer_callback=buffers.append)
-                    views = [buffer.raw() for buffer in buffers]
-                    sizes = tuple(view.nbytes for view in views)
-                    if _STEP_SHARED_MIN_BYTES <= sum(sizes) <= _STEP_SHARED_BYTES:
-                        cursor = 0
-                        with memoryview(shared).cast("B") as destination:
-                            for view, size in zip(views, sizes):
-                                destination[cursor:cursor+size] = view
-                                cursor += size
-                        steps.send(("STEP_SHARED", worker_id, (generation, metadata, sizes)))
+                    encoded=frame.encode(payload)
+                    if encoded is not None:
+                        metadata,descriptors=encoded
+                        steps.send(("STEP_SHARED",worker_id,(generation,metadata,descriptors)))
                     else:
-                        steps.send(("STEP", worker_id, payload))
+                        steps.send(("STEP",worker_id,payload))
                 else:
                     steps.send(("STEP", worker_id, payload))
                 if sampled:
@@ -387,19 +461,23 @@ def create_manager(factory, options, count, timer_interval):
                 if sender != worker_id:
                     raise UnityCommunicationException("Mismatched Unity response pipe identity.")
                 if name == "STEP_SHARED":
-                    token, metadata, sizes = payload
+                    token, metadata, descriptors = payload
                     current = self.shared.get(worker_id)
                     if (current is None or token != generation
-                            or not _STEP_SHARED_MIN_BYTES <= sum(sizes) <= _STEP_SHARED_BYTES):
-                        raise UnityCommunicationException("Stale shared Unity step response.")
-                    cursor = 0
-                    buffers = []
-                    # The next STEP releases the worker's current shared
-                    # slot. Retain independently owned observation bytes.
+                            or not isinstance(descriptors,tuple)
+                            or any(not isinstance(pair,tuple) or len(pair)!=2
+                                   or any(type(v) is not int for v in pair)
+                                   or not 0<=pair[0]<=pair[0]+pair[1]<=_STEP_SHARED_BYTES
+                                   for pair in descriptors)
+                            or not _STEP_SHARED_MIN_BYTES<=sum(size for _,size in descriptors)<=_STEP_SHARED_BYTES):
+                        raise UnityCommunicationException("Stale or invalid shared Unity step response.")
+                    # Only the receiver copy remains. Native protobuf
+                    # decoding writes directly into the persistent slab.
+                    # Independent arrays are needed because AgentProcessor
+                    # can retain rows beyond the acknowledgement/next STEP.
                     with memoryview(current[1]).cast("B") as source:
-                        for size in sizes:
-                            buffers.append(bytearray(source[cursor:cursor+size]))
-                            cursor += size
+                        buffers=[bytearray(source[offset:offset+size])
+                                 for offset,size in descriptors]
                     response = ("STEP", worker_id, pickle.loads(metadata, buffers=buffers))
                 elif name == "ENV_EXITED":
                     self.failed.add(reader)
