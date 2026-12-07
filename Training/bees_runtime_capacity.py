@@ -92,10 +92,16 @@ def cpu_and_memory():
 
 
 
-def experience_memory_reserve(limit):
-    # One transient allocation allowance inside the assigned RAM budget.
-    # All resident simulation/learner/experience memory is already charged.
-    return max(512*1024**2, int(limit)//20)
+def experience_memory_reserve(limit, *, learner=False):
+    # Reserve active working memory, not just current resident allocations.
+    # The learner may materialize a new PPO buffer while an older one remains
+    # frozen; its compact optimizer also reserves up to 6 GiB of host headroom.
+    # Keep the existing smaller allowance for independent collectors and
+    # proportionally bound the learner reserve on small leases.
+    ordinary = max(512*1024**2, int(limit)//20)
+    if learner:
+        return max(ordinary, min(6*1024**3, int(limit)//5))
+    return ordinary
 
 
 def _current_cgroup():
@@ -174,7 +180,7 @@ class ExperiencePoolMemory:
         import time
         self.limit = int(limit)
         self.available = int(available)
-        self.reserve = experience_memory_reserve(limit)
+        self.reserve = experience_memory_reserve(limit, learner=True)
         self.sampled_at = time.monotonic()
 
     @classmethod
