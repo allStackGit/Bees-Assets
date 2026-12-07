@@ -8062,6 +8062,20 @@ impl NativePhysicalScene {
                         "closest-friendly" if command.target_squad_item_id == 0 && command.range == 0.0 &&
                             command.destination.x == 0.0 && command.destination.y == 0.0 =>
                             crate::policy_only_metadata::NativeScriptedOrder::ClosestFriendly,
+                        "scouting" if command.target_squad_item_id == 0 && command.range == 0.0 &&
+                            command.destination.x == 0.0 && command.destination.y == 0.0 => {
+                            let mut max_sight = 0;
+                            for &ship_id in &squad.member_ids {
+                                let sight = source_vision.get(&ship_id)
+                                    .and_then(|vision| vision.source_sight)
+                                    .ok_or(NativeSnapshotError::InvalidScriptedQueue)?;
+                                max_sight = max_sight.max(sight);
+                            }
+                            crate::policy_only_metadata::NativeScriptedOrder::Scouting {
+                                max_sight: max_sight as f32,
+                                human_side: raw.human_side,
+                            }
+                        }
                         _ => return Err(NativeSnapshotError::InvalidScriptedQueue),
                     };
                     if !order.valid() {

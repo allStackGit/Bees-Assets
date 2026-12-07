@@ -1755,6 +1755,11 @@ internal static class NativePhysicalSceneExporter
             !command.HasEnemy)
             return new SourceScriptedCommand { kind = "closest-friendly" };
 
+        if (command is Scouting &&
+            command.CommandType == ConfigData.CommandTypes.Scouting &&
+            !command.HasEnemy)
+            return new SourceScriptedCommand { kind = "scouting" };
+
         if (command is Retreat &&
             command.CommandType == ConfigData.CommandTypes.Retreat &&
             command.HasEnemy && command.EnemySquad != null &&
