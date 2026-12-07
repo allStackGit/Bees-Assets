@@ -168,9 +168,17 @@ def materialize(scene: dict, run: dict) -> tuple[dict, dict, int]:
     squad_by_id = {squad["item_id"]: squad for squad in squads}
     if len(ship_by_id) != len(ships) or len(squad_by_id) != len(squads):
         raise ValueError("duplicate source ship or squad identity")
+    fleet_templates = scene.get("fleet_templates", [])
+    if not isinstance(fleet_templates, list):
+        raise ValueError("native fleet templates must be a list")
+    source_ships = dict(ship_by_id)
+    for template in fleet_templates:
+        ship_id = template.get("entity_id") if isinstance(template, dict) else None
+        if type(ship_id) is not int or ship_id in source_ships:
+            raise ValueError("duplicate or invalid source fleet template identity")
+        source_ships[ship_id] = template
     # NativeLevelLayout clones can reference ONLY original squads/ships,
     # never another clone created earlier in the same request.
-    source_ships = dict(ship_by_id)
     source_squads = dict(squad_by_id)
     scene_layout = scene.setdefault("layout", {})
     if not isinstance(scene_layout, dict):
@@ -180,7 +188,8 @@ def materialize(scene: dict, run: dict) -> tuple[dict, dict, int]:
             "translate_squads", "remove_squads", "remove_static_ids", "remove_map_object_ids")):
         raise ValueError("source scene already changes its native squad roster or removes terrain")
     source_entities = [
-        *ships, *scene.get("mining_asteroids", []),
+        *ships, *scene.get("fleet_templates", []),
+        *scene.get("mining_asteroids", []),
         *scene.get("map_objects", []),
         *scene.get("full_collision_asteroids", []),
         *scene_layout.get("add_fire_tanks", []),
@@ -194,12 +203,97 @@ def materialize(scene: dict, run: dict) -> tuple[dict, dict, int]:
     clones = layout.get("clone_squads", [])
     if not isinstance(clones, list):
         raise ValueError("native squad clones must be a list")
+
+    # The playable Rust scene builder admits the entire clone batch before
+    # it remaps Carrier children, so training must resolve links against the
+    # same complete source->clone map rather than clone-order side effects.
+    clone_ids_by_source: dict[int, list[int]] = {}
+    clone_source_by_id: dict[int, int] = {}
+    for clone in clones:
+        if not isinstance(clone, dict):
+            raise ValueError("native squad clone must be an object")
+        source_squad = source_squads.get(clone.get("source_squad_item_id"))
+        new_ids = clone.get("ship_ids")
+        if (source_squad is None or not isinstance(new_ids, list) or
+                len(source_squad["members"]) != len(new_ids)):
+            raise ValueError("cloned squad has no exact physical source membership")
+        for source_ship_id, new_id in zip(source_squad["members"], new_ids):
+            if (type(new_id) is not int or new_id <= max_source_entity or
+                    new_id >= (1 << 63) - 1 or
+                    new_id in clone_source_by_id):
+                raise ValueError("native squad clone has invalid or repeated ship IDs")
+            clone_source_by_id[new_id] = source_ship_id
+            clone_ids_by_source.setdefault(source_ship_id, []).append(new_id)
+
+    def source_carrier_id(ship: dict) -> int | None:
+        parent = ship.get("drone_carrier_id")
+        special = ship.get("special")
+        if isinstance(special, dict) and special.get("kind") == "striker":
+            parent = parent if parent is not None else special.get("carrier_id")
+        return parent
+
+    carrier_overrides: dict[int, int] = {}
+    for clone in clones:
+        links = clone.get("carrier_links", [])
+        if not isinstance(links, list):
+            raise ValueError("native clone Carrier links must be a list")
+        for link in links:
+            if (not isinstance(link, dict) or
+                    set(link) != {"child_ship_id", "carrier_ship_id"}):
+                raise ValueError("native clone Carrier link has invalid fields")
+            child_id = link["child_ship_id"]
+            carrier_id = link["carrier_ship_id"]
+            if (type(child_id) is not int or type(carrier_id) is not int or
+                    child_id <= 0 or carrier_id <= 0 or
+                    child_id not in clone.get("ship_ids", []) or
+                    child_id in carrier_overrides):
+                raise ValueError("native clone Carrier link has invalid or duplicate IDs")
+            child_source_id = clone_source_by_id.get(child_id)
+            child_source = source_ships.get(child_source_id)
+            parent_source_id = source_carrier_id(child_source) if child_source else None
+            selected_source_id = clone_source_by_id.get(carrier_id, carrier_id)
+            if (parent_source_id is None or
+                    selected_source_id != parent_source_id or
+                    selected_source_id not in source_ships):
+                raise ValueError("native clone Carrier link must preserve the child's exact source parent")
+            carrier_overrides[child_id] = carrier_id
+
+    source_weapon_ids = {
+        weapon["weapon_id"]
+        for ship in source_entities if isinstance(ship, dict)
+        for weapon in [ship.get("special_weapon")]
+        if isinstance(weapon, dict) and type(weapon.get("weapon_id")) is int
+    }
+    # Rust reserves every source entity/weapon and every new terrain ID
+    # before assigning copied Bomb identities. Mirror that ordering so the
+    # same authored layout either succeeds in both paths or fails in both.
+    addition_ids = []
+    for key in ("add_static_boxes", "add_static_polygons", "add_map_borders", "add_fire_tanks"):
+        rows = layout.get(key, [])
+        if isinstance(rows, list):
+            addition_ids.extend(
+                item["entity_id"] for item in rows
+                if isinstance(item, dict) and type(item.get("entity_id")) is int
+            )
+    all_clone_ship_ids = list(clone_source_by_id)
+    next_clone_weapon_id = max(
+        [entity["entity_id"] for entity in source_entities] +
+        list(source_weapon_ids) + addition_ids + all_clone_ship_ids,
+        default=0,
+    ) + 1
+    reserved_ids = {entity["entity_id"] for entity in source_entities}
+    reserved_ids.update(source_weapon_ids)
+    reserved_ids.update(addition_ids)
+    if set(clone_source_by_id).intersection(reserved_ids):
+        raise ValueError("native squad clone ship ID collides with a source entity or weapon")
+
     for clone in clones:
         source_id = clone["source_squad_item_id"]
         new_squad_id = clone["new_squad_item_id"]
         new_ids = clone["ship_ids"]
         by = clone["by"]
         if (type(new_squad_id) is not int or new_squad_id <= max_source_squad or
+                new_squad_id >= (1 << 63) - 1 or
                 new_squad_id in squad_by_id or
                 not isinstance(new_ids, list) or not isinstance(by, list) or
                 len(by) != 2 or not all(type(v) in (int, float) and math.isfinite(v)
@@ -216,15 +310,76 @@ def materialize(scene: dict, run: dict) -> tuple[dict, dict, int]:
         new_squad.pop("original_squad_count", None)
         for original_id, new_id in zip(source_squad["members"], new_ids):
             source_ship = source_ships.get(original_id)
-            if (type(new_id) is not int or new_id <= max_source_entity or
-                    new_id in ship_by_id or
-                    source_ship is None or
-                    any(source_ship.get(key) is not None for key in
-                        ("policy", "special", "special_weapon", "drone_carrier_id"))):
+            if (source_ship is None or new_id in reserved_ids or
+                    source_ship.get("policy") is not None or
+                    source_ship.get("health", 0) <= 0 or
+                    source_ship.get("is_moving", False) or
+                    source_ship.get("has_target_coordinates", False) or
+                    any(source_ship.get("body_velocity", [0, 0]))):
                 raise ValueError("native squad clone has invalid ship ID or unsupported relationship")
+            ship_type = source_ship.get("ship_type")
+            special = source_ship.get("special")
+            if special is not None and not isinstance(special, dict):
+                raise ValueError("native squad clone has malformed ship ability data")
+            special_kind = special.get("kind") if isinstance(special, dict) else None
+            supported_specials = {
+                0: "barge", 10: "fire_barge", 17: "queen",
+                18: "scout", 19: "striker", 22: "yellow_jacket",
+            }
+            if special is None:
+                if ship_type in supported_specials:
+                    raise ValueError("native squad clone lacks its authored ship ability")
+                if source_ship.get("special_weapon") is not None and ship_type not in (0, 10, 19, 22):
+                    raise ValueError("native squad clone has an unsupported special weapon")
+            elif supported_specials.get(ship_type) != special_kind:
+                raise ValueError("native squad clone has an unsupported ship ability")
+            if (source_ship.get("special_weapon") is not None) != (ship_type in (0, 10, 19, 22)):
+                raise ValueError("native squad clone has an incomplete authored Bomb specialist")
             ship = copy.deepcopy(source_ship)
             ship["entity_id"] = new_id
             ship["position"] = move_source_position(source_ship["position"], by, bounds)
+            ship["mined_cargo"] = 0
+
+            # Match NativePhysicalScene::apply_native_layout: duplicate a
+            # linked Drone/Striker only against its exact source Carrier.
+            parent_id = source_carrier_id(source_ship)
+            if parent_id is not None:
+                if type(parent_id) is not int or parent_id <= 0:
+                    raise ValueError("native clone has an invalid source Carrier link")
+                selected_parent = carrier_overrides.get(new_id)
+                if selected_parent is None:
+                    source_parent_clones = clone_ids_by_source.get(parent_id, [])
+                    if len(source_parent_clones) > 1:
+                        raise ValueError("native clone Carrier link is ambiguous across parent clones")
+                    selected_parent = source_parent_clones[0] if source_parent_clones else parent_id
+                if ship.get("drone_carrier_id") is not None:
+                    ship["drone_carrier_id"] = selected_parent
+                if special_kind == "striker" and special.get("carrier_id") is not None:
+                    special["carrier_id"] = selected_parent
+
+            if special_kind == "queen":
+                spawn = special.get("spawn")
+                if not isinstance(spawn, dict):
+                    raise ValueError("native Queen clone has no authored spawn template")
+                spawn.update({
+                    "initial_until_next_wave_seconds": 0.0,
+                    "initial_start_immediate": True,
+                    "initial_next_wave_sequence": 0,
+                    "initial_minions_spawned": 0,
+                    "initial_max_concurrent_waves": 0,
+                    "initial_active_waves": [],
+                })
+
+            weapon = ship.get("special_weapon")
+            if weapon is not None:
+                if (not isinstance(weapon, dict) or next_clone_weapon_id <= 0 or
+                        next_clone_weapon_id >= (1 << 63) - 1 or
+                        next_clone_weapon_id in reserved_ids):
+                    raise ValueError("native cloned Bomb weapon identities are exhausted or duplicated")
+                weapon["weapon_id"] = next_clone_weapon_id
+                reserved_ids.add(next_clone_weapon_id)
+                next_clone_weapon_id += 1
+
             # Match the native game's authoritative clone registration:
             # legacy clones are temporary, while explicitly valued fleet
             # builder clones count toward reward/TSV and use a fresh FleetShip
@@ -241,6 +396,7 @@ def materialize(scene: dict, run: dict) -> tuple[dict, dict, int]:
                 ship.pop("fleet_ship_id", None)
             ships.append(ship)
             ship_by_id[new_id] = ship
+            reserved_ids.add(new_id)
         squads.append(new_squad)
         squad_by_id[new_squad_id] = new_squad
 
