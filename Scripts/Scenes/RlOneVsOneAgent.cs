@@ -132,7 +132,10 @@ internal sealed class RlOneVsOneAgent : Agent
             return;
         }
 
-        stage.StartCoroutine(InstallWhenStageIsReady(stage));
+        // Owned arenas install synchronously at the end of Stage setup.
+        // The real-time observer retains its ordinary Unity coroutine.
+        if (RlOneVsOneTrainingBootstrap.ObserveRealtimeRequested)
+            stage.StartCoroutine(InstallWhenStageIsReady(stage));
     }
 
     private static IEnumerator InstallWhenStageIsReady(Stage stage)
@@ -146,9 +149,21 @@ internal sealed class RlOneVsOneAgent : Agent
         {
             yield break;
         }
-        if (stage.GetComponentsInChildren<RlOneVsOneAgent>(true).Length > 0)
+        InstallForStage(stage);
+    }
+
+    internal static void InstallForStage(Stage stage)
+    {
+        if (Instances.Count != 0 || stage.GetComponentsInChildren<RlOneVsOneAgent>(true).Length > 0)
+            return;
+
+        if (RlOneVsOneMultiArenaBootstrap.UsesOwnedArenas(stage))
         {
-            yield break;
+            Debug.Log("[Bees training] Initializing Academy for owned arenas.");
+            if (!Academy.Instance.IsCommunicatorOn)
+                throw new System.InvalidOperationException("Independent arenas require the remote communicator.");
+            Academy.Instance.AutomaticSteppingEnabled = false;
+            Debug.Log("[Bees training] Academy ready; creating policy agents.");
         }
 
         RlPolicySchema.ValidateOrThrow();
