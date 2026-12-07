@@ -10,6 +10,9 @@ const CHARGING: f32 = 1.0;
 const COOLDOWN: f32 = 10.0;
 const CHARGE_SPEED: f32 = 80.0;
 const FINISH_DAMAGE: i32 = 200;
+const RENDERED_BARGE_ACTIVATE: u8 = 1 << 0;
+const RENDERED_BARGE_STOP: u8 = 1 << 1;
+const RENDERED_BARGE_FINISH: u8 = 1 << 2;
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub(super) struct PolicyBargeCharge {
@@ -40,6 +43,11 @@ pub(super) struct GameBargeCharge {
     /// while wind-up, rush or cooldown owns the movement lock.
     #[serde(default)]
     pub(super) waiting_for_new_charge: bool,
+    /// Logical WaitForSeconds transitions are applied to physics at the
+    /// next fixed boundary. The bit order preserves activation/stop/finish
+    /// when several rendered frames pass without a physics step.
+    #[serde(default)]
+    pub(super) pending_rendered_transitions: u8,
 }
 
 impl CombatWorld {
@@ -232,6 +240,7 @@ impl CombatWorld {
             phase: 1, elapsed: 0.0, target_id,
             map_bounds, can_override_bounds, power, command_outcome_id,
             waiting_for_new_charge: false,
+            pending_rendered_transitions: 0,
         });
         self.game_barge_measurements.starts += 1;
         self.events.push(CombatEvent::BargeChargeStarted { ship_id });
@@ -308,26 +317,38 @@ impl CombatWorld {
         }
     }
 
-    /// Unity Barge.ChargeForward / StopCharge / FinishCoolDown. These are
-    /// world-time phases, not independent gameplay/learner timers.
+    /// Unity Barge.ChargeForward / StopCharge / FinishCoolDown. Gameplay
+    /// uses rendered scaled time; headless simulation keeps its fixed clock.
     pub(super) fn advance_game_barge_phases(
         &mut self, dt: f32,
     ) -> Result<(), CombatWorldError> {
+        let rendered_clock = self.rendered_game_clock;
         let mut transitions = Vec::new();
         for (&ship_id, charge) in &mut self.game_barge_charges {
-            if charge.phase == 4 { continue }
-            charge.elapsed += dt;
-            match charge.phase {
-                1 if charge.elapsed >= WINDUP => {
-                    charge.phase = 2;
-                    charge.elapsed -= WINDUP;
-                    transitions.push((ship_id, 2));
+            if rendered_clock {
+                let pending = std::mem::take(&mut charge.pending_rendered_transitions);
+                for (bit, phase) in [
+                    (RENDERED_BARGE_ACTIVATE, 2),
+                    (RENDERED_BARGE_STOP, 3),
+                    (RENDERED_BARGE_FINISH, 4),
+                ] {
+                    if pending & bit != 0 { transitions.push((ship_id, phase)); }
                 }
-                2 if charge.elapsed >= CHARGING =>
-                    transitions.push((ship_id, 3)),
-                3 if charge.elapsed >= COOLDOWN =>
-                    transitions.push((ship_id, 4)),
-                _ => {}
+            } else {
+                if charge.phase == 4 { continue }
+                charge.elapsed += dt;
+                match charge.phase {
+                    1 if charge.elapsed >= WINDUP => {
+                        charge.phase = 2;
+                        charge.elapsed -= WINDUP;
+                        transitions.push((ship_id, 2));
+                    }
+                    2 if charge.elapsed >= CHARGING =>
+                        transitions.push((ship_id, 3)),
+                    3 if charge.elapsed >= COOLDOWN =>
+                        transitions.push((ship_id, 4)),
+                    _ => {}
+                }
             }
         }
         for (ship_id, next_phase) in transitions {
@@ -381,7 +402,7 @@ impl CombatWorld {
                     motion.cannot_change_movement_orders = true;
                     self.events.push(CombatEvent::BargeChargeActivated { ship_id });
                 }
-                3 => self.stop_game_barge_charge(ship_id)?,
+                3 => self.stop_game_barge_charge(ship_id, true)?,
                 4 => {
                     let motion = &mut self.physics.ships_mut()[index].motion;
                     motion.current_speed = motion.base_speed;
@@ -423,17 +444,42 @@ impl CombatWorld {
         Ok(())
     }
 
+    /// Advance source WaitForSeconds phases once per rendered frame. Phase
+    /// state is immediately visible to command/UI owners; physical movement,
+    /// damage and events are deferred to the next fixed boundary.
+    pub fn advance_rendered_game_barge_timers(&mut self, dt: f32) {
+        if !self.rendered_game_clock || !dt.is_finite() || dt < 0.0 { return; }
+        for charge in self.game_barge_charges.values_mut() {
+            if charge.phase == 4 { continue; }
+            charge.elapsed += dt;
+            let transition = match charge.phase {
+                1 if charge.elapsed >= WINDUP => Some((2, RENDERED_BARGE_ACTIVATE)),
+                2 if charge.elapsed >= CHARGING => Some((3, RENDERED_BARGE_STOP)),
+                3 if charge.elapsed >= COOLDOWN => Some((4, RENDERED_BARGE_FINISH)),
+                _ => None,
+            };
+            if let Some((phase, pending)) = transition {
+                charge.phase = phase;
+                charge.elapsed = 0.0;
+                charge.pending_rendered_transitions |= pending;
+            }
+        }
+    }
+
     fn stop_game_barge_charge(
-        &mut self, ship_id: i64,
+        &mut self, ship_id: i64, timer_transition: bool,
     ) -> Result<(), CombatWorldError> {
         let Some(&index) = self.ship_by_id.get(&ship_id) else {
             return Ok(());
         };
         let Some(charge) = self.game_barge_charges.get_mut(&ship_id)
         else { return Ok(()) };
-        if charge.phase != 2 { return Ok(()) }
-        charge.phase = 3;
-        charge.elapsed = 0.0;
+        if charge.phase == 2 {
+            charge.phase = 3;
+            charge.elapsed = 0.0;
+        } else if !(timer_transition && matches!(charge.phase, 3 | 4)) {
+            return Ok(())
+        }
         let steering = self.game_ship_steering.get_mut(&ship_id)
             .ok_or(CombatWorldError::MissingGameMovementProfile)?;
         let motion = &mut self.physics.ships_mut()[index].motion;
@@ -494,7 +540,7 @@ impl CombatWorld {
                 .is_some_and(|charge|
                     charge.phase == 2 && !charge.can_override_bounds
                 ) {
-                self.stop_game_barge_charge(contact.ship_id)?;
+                self.stop_game_barge_charge(contact.ship_id, false)?;
                 self.game_barge_measurements.border_stops += 1;
             }
         }
@@ -552,7 +598,7 @@ impl CombatWorld {
                     )?;
                 if barge_killed { break }
                 if !enemy_killed {
-                    self.stop_game_barge_charge(ship_id)?;
+                    self.stop_game_barge_charge(ship_id, false)?;
                     break;
                 }
             }
