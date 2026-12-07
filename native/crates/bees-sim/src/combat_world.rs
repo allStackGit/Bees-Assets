@@ -2118,6 +2118,10 @@ impl CombatWorld {
         self.map_border_measurements
     }
 
+    pub fn movement_cast_measurements(&self) -> crate::physics::MovementCastMeasurements {
+        self.physics.movement_cast_measurements()
+    }
+
     /// A Level selects exactly one border consequence at authoring time.
     /// Collision stop, lethal hit, and nonlethal arena confinement all act
     /// on the same CombatWorld, whether controlled by user, script or PPO.
@@ -4093,7 +4097,7 @@ impl CombatWorld {
     /// Level.GetPosition(). The native caller must provide positions and
     /// destination in the world/physics frame used by this CombatWorld.
     pub fn ship_movement_obstacle(
-        &self,
+        &mut self,
         ship_id: i64,
         destination: Vec2,
     ) -> Result<Option<MovementObstacleHit>, CombatWorldError> {
@@ -4108,10 +4112,13 @@ impl CombatWorld {
         let origin = self.physics.ships()[index].motion.position;
         let angle = crate::geometry::heading_towards(destination - origin);
         let size = Vec2::new(profile.half_width * 2.0, profile.half_height * 2.0);
-        Ok(self.physics.cast_ship_movement_box(
+        let obstacle_by_id = &self.obstacle_by_id;
+        let obstacles = &self.obstacles;
+        let physics = &mut self.physics;
+        Ok(physics.cast_ship_movement_box(
             origin, size, angle, destination,
-            |body| self.obstacle_by_id.get(&body.id).is_some_and(|&obstacle_index| {
-                let obstacle = &self.obstacles[obstacle_index];
+            |body| obstacle_by_id.get(&body.id).is_some_and(|&obstacle_index| {
+                let obstacle = &obstacles[obstacle_index];
                 obstacle.live() && matches!(obstacle.kind,
                     ObstacleKind::StaticObstacle | ObstacleKind::CollisionAsteroid |
                     ObstacleKind::AsteroidPiece)

@@ -1319,6 +1319,15 @@ pub struct MovementObstacleHit {
 
 const MOVEMENT_CAST_HIT_CAPACITY: usize = 16;
 
+/// Cumulative source-sized movement-query workload. Snapshot values between
+/// windows to measure how often dense obstacle casts reach Unity's hit cap.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MovementCastMeasurements {
+    pub casts: u64,
+    pub raw_hits: u64,
+    pub buffers_full: u64,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PhysicsStepCounts {
     pub integrated_bodies: u64,
@@ -1638,6 +1647,8 @@ pub struct KinematicPhysicsCheckpoint {
     proximity_obstacle_enters: Vec<ObstacleProximityContact>,
     proximity_obstacle_exits: Vec<ObstacleProximityContact>,
     counts: PhysicsStepCounts,
+    #[serde(default)]
+    movement_cast_measurements: MovementCastMeasurements,
 }
 
 /// The same physical scene type will be owned by graphical and headless
@@ -1694,6 +1705,7 @@ pub struct KinematicPhysics {
     proximity_obstacle_enters: Vec<ObstacleProximityContact>,
     proximity_obstacle_exits: Vec<ObstacleProximityContact>,
     counts: PhysicsStepCounts,
+    movement_cast_measurements: MovementCastMeasurements,
 }
 
 impl KinematicPhysics {
@@ -1737,6 +1749,7 @@ impl KinematicPhysics {
             proximity_obstacle_enters: self.proximity_obstacle_enters.clone(),
             proximity_obstacle_exits: self.proximity_obstacle_exits.clone(),
             counts: self.counts,
+            movement_cast_measurements: self.movement_cast_measurements,
         }
     }
 
@@ -1881,6 +1894,7 @@ impl KinematicPhysics {
         self.proximity_obstacle_enters = snapshot.proximity_obstacle_enters;
         self.proximity_obstacle_exits = snapshot.proximity_obstacle_exits;
         self.counts = snapshot.counts;
+        self.movement_cast_measurements = snapshot.movement_cast_measurements;
         // Cache/buckets are reconstructible from these authoritative bodies
         // and retain NO mutable contact history. Force one lazy rebuild.
         self.grid_contents = GridContents::Stale;
@@ -1950,6 +1964,7 @@ impl KinematicPhysics {
             proximity_obstacle_enters: Vec::new(),
             proximity_obstacle_exits: Vec::new(),
             counts: PhysicsStepCounts::default(),
+            movement_cast_measurements: MovementCastMeasurements::default(),
         })
     }
 
@@ -2381,6 +2396,9 @@ impl KinematicPhysics {
     pub fn active_projectile_indices(&self) -> &[usize] { &self.active_projectile_indices }
     pub fn projectiles_mut(&mut self) -> &mut [ProjectileBody] { &mut self.projectiles }
     pub fn counts(&self) -> PhysicsStepCounts { self.counts }
+    pub fn movement_cast_measurements(&self) -> MovementCastMeasurements {
+        self.movement_cast_measurements
+    }
     pub fn trigger_entries(&self) -> &[TriggerEnter] { &self.entries }
     pub fn obstacle_trigger_entries(&self) -> &[ObstacleTriggerEnter] { &self.obstacle_entries }
     pub fn obstacles(&self) -> &[ObstacleBody] { &self.obstacles }
@@ -2413,7 +2431,7 @@ impl KinematicPhysics {
     /// map borders, child proximity and pathfinder clearance are not casts.
     /// Collider ordering ties are broken by stable entity ID.
     pub fn cast_ship_movement_box(
-        &self,
+        &mut self,
         origin: Vec2,
         size: Vec2,
         angle_degrees: f32,
@@ -2486,6 +2504,11 @@ impl KinematicPhysics {
                     }
                 }
             }
+        }
+        self.movement_cast_measurements.casts += 1;
+        self.movement_cast_measurements.raw_hits += hit_count as u64;
+        if hit_count == MOVEMENT_CAST_HIT_CAPACITY {
+            self.movement_cast_measurements.buffers_full += 1;
         }
         Ok(hits[..hit_count].iter().filter_map(|&(index, distance)| {
             let obstacle = &self.obstacles[index];
