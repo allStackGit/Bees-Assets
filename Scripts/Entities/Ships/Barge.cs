@@ -51,6 +51,15 @@ namespace Assets.Scripts.Entities.Ships
         /// </summary>
         internal bool IsRlChargeReady => _chargePhase == 0;
 
+        internal bool TryCopyNativeManualChargeState(out int phase, out float elapsed)
+        {
+            phase = _chargePhase;
+            elapsed = phase == 0 ? 0f : Mathf.Max(0f, Time.time - _chargePhaseStartedAt);
+            return phase >= 0 && phase <= 3 && !float.IsNaN(elapsed) &&
+                !float.IsInfinity(elapsed) &&
+                !WaitingForNewCharge && (phase != 2 || ShipsHit.Count == 0);
+        }
+
         /// <summary>
         /// Normalized scaled-game time until another charge can begin. Zero means ready.
         /// </summary>

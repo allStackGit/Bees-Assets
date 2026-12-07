@@ -84,6 +84,7 @@ pub struct NativeAuthoredShip {
 pub enum NativeAuthoredGameMovementOrder {
     Point(bees_sim::combat_world::GamePointOrder),
     Direction(f32),
+    LockedDirection(f32),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -821,6 +822,11 @@ impl NativeSceneAssets {
         for (id, side) in reserved {
             combat.reserve_future_ship_id(id, side).map_err(NativeSceneBuildError::Combat)?;
         }
+        let initial_manual_barge_charges = attachments.iter().filter_map(|ship|
+            ship.special.as_ref().and_then(|special|
+                special.initial_manual_barge_charge().map(|initial|
+                    (ship.id, initial)))
+        ).collect::<Vec<_>>();
         install_ship_attachments(&mut combat, attachments)?;
         for (ship_id, order) in initial_move_orders {
             match order {
@@ -836,7 +842,22 @@ impl NativeSceneAssets {
                         ));
                     }
                 }
+                NativeAuthoredGameMovementOrder::LockedDirection(direction) => {
+                    if !combat.restore_locked_ship_direction(ship_id, direction)
+                        .map_err(NativeSceneBuildError::Combat)? {
+                        return Err(NativeSceneBuildError::Combat(
+                            CombatWorldError::InvalidGameMovementOrder,
+                        ));
+                    }
+                }
             }
+        }
+        // A source charging Barge keeps its movement lock while its imported
+        // heading is restored. Apply the physical phase after installing that
+        // exact direction so the charge remains the sole owner from tick one.
+        for (ship_id, initial) in initial_manual_barge_charges {
+            combat.restore_manual_game_barge_charge(ship_id, initial)
+                .map_err(NativeSceneBuildError::Combat)?;
         }
         if let Some(allocator) = entity_id_allocator {
             combat.share_entity_id_allocator(allocator)

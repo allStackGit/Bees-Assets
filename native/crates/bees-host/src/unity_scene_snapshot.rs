@@ -78,7 +78,7 @@ mod saved_squad_formation;
 mod native_squad_merge;
 pub use saved_squad_formation::{NativeSavedSquadFormation, NativeSquadFormationKind};
 
-const SNAPSHOT_VERSION: u32 = 48;
+const SNAPSHOT_VERSION: u32 = 49;
 
 /// Uranus II scripts six physical MiningAsteroids and then moves each
 /// source-owned collider to a particular location before play. Use the
@@ -857,6 +857,8 @@ struct UnityShipSpecial {
     kind: String,
     power: i32,
     can_override_bounds: Option<bool>,
+    initial_charge_phase: Option<u8>,
+    initial_charge_elapsed_seconds: Option<f32>,
     carrier_id: i64,
     #[serde(default)]
     last_carrier_position: Option<UnityVec2>,
@@ -900,6 +902,17 @@ impl UnityShipSpecial {
     {
         let invalid = || NativeSnapshotError::InvalidShip(id);
         if self.power < 0 { return Err(invalid()); }
+        let initial_manual_charge = if schema >= 49 {
+            let phase = self.initial_charge_phase.ok_or_else(invalid)?;
+            let elapsed_seconds = self.initial_charge_elapsed_seconds.ok_or_else(invalid)?;
+            if !elapsed_seconds.is_finite() || elapsed_seconds < 0.0 || phase > 3 ||
+                (phase == 0 && elapsed_seconds != 0.0) {
+                return Err(invalid());
+            }
+            (phase != 0).then_some(bees_sim::combat_world::GameBargeChargeInitialState {
+                phase, elapsed_seconds,
+            })
+        } else { None };
         let special = match (self.kind.as_str(), ship_type) {
             // A captured Queen uses exactly the same spawn template and
             // CombatWorld implementation as a standalone native Queen.
@@ -912,12 +925,14 @@ impl UnityShipSpecial {
             // older Barge snapshot has an exact false value.
             ("barge", 0) if schema < 30 => NativeAuthoredShipSpecial::Barge {
                 power: self.power, can_override_bounds: Some(false),
+                initial_manual_charge: None,
             },
             ("barge", 0) if schema >= 30 && self.can_override_bounds.is_none() =>
                 return Err(invalid()),
             ("barge", 0) => NativeAuthoredShipSpecial::Barge {
                 power: self.power,
                 can_override_bounds: self.can_override_bounds,
+                initial_manual_charge,
             },
             ("fire-barge", 10) => NativeAuthoredShipSpecial::FireBarge { power: self.power },
             ("yellow-jacket", 22) => NativeAuthoredShipSpecial::YellowJacket { power: self.power },
@@ -6949,6 +6964,16 @@ impl NativePhysicalScene {
             {
                 return Err(NativeSnapshotError::InvalidShip(ship.entity_id));
             }
+            let restoring_manual_barge_charge = ship.ship_type == 0 &&
+                ship.special.initial_charge_phase == Some(2) &&
+                ship.special.initial_charge_elapsed_seconds
+                    .is_some_and(|elapsed| elapsed.is_finite() && elapsed >= 0.0) &&
+                ship.cannot_change_orders && ship.has_initial_move_direction &&
+                !ship.is_rl_policy_controlled;
+            if ship.ship_type == 0 && ship.special.initial_charge_phase == Some(2) &&
+                !restoring_manual_barge_charge {
+                return Err(NativeSnapshotError::InvalidShip(ship.entity_id));
+            }
             let mut motion = ShipMotion::new(
                 pos, ship.rotation_degrees, ship.rotation_speed,
                 ship.base_speed, ship.height,
@@ -7008,12 +7033,18 @@ impl NativePhysicalScene {
             } else if ship.has_initial_move_direction {
                 if !ship.initial_move_direction_degrees.is_finite() ||
                     ship.is_rl_policy_controlled || !ship.mobile ||
-                    ship.cannot_change_orders {
+                    (ship.cannot_change_orders && !restoring_manual_barge_charge) {
                     return Err(NativeSnapshotError::InvalidShip(ship.entity_id));
                 }
-                Some(crate::scene_builder::NativeAuthoredGameMovementOrder::Direction(
-                    ship.initial_move_direction_degrees,
-                ))
+                Some(if restoring_manual_barge_charge {
+                    crate::scene_builder::NativeAuthoredGameMovementOrder::LockedDirection(
+                        ship.initial_move_direction_degrees,
+                    )
+                } else {
+                    crate::scene_builder::NativeAuthoredGameMovementOrder::Direction(
+                        ship.initial_move_direction_degrees,
+                    )
+                })
             } else { None };
 
             let healing_zone = if ship.has_healing_zone {

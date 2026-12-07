@@ -1,7 +1,7 @@
 //! Immutable source ship-special inputs shared by scene startup and the
 //! Level's spawned-ship metadata. All execution remains in CombatWorld.
 use std::sync::Arc;
-use bees_sim::combat_world::{CombatWorld, CombatWorldError, GameStrikerCarrier, ScoutBeaconSpec, QueenSpawnSpec, QueenSpawnInitialState};
+use bees_sim::combat_world::{CombatWorld, CombatWorldError, GameBargeChargeInitialState, GameStrikerCarrier, ScoutBeaconSpec, QueenSpawnSpec, QueenSpawnInitialState};
 use bees_sim::combat_perception_bridge::AuthoredShipPerception;
 use bees_sim::perception_weapons::SelfWeapon;
 use crate::policy_only_metadata::NativeSourceVision;
@@ -25,7 +25,11 @@ pub struct NativeQueenTemplate {
 
 #[derive(Clone, Debug)]
 pub enum NativeAuthoredShipSpecial {
-    Barge { power: i32, can_override_bounds: Option<bool> },
+    Barge {
+        power: i32,
+        can_override_bounds: Option<bool>,
+        initial_manual_charge: Option<GameBargeChargeInitialState>,
+    },
     FireBarge { power: i32 },
     Striker { power: i32, carrier: GameStrikerCarrier },
     YellowJacket { power: i32 },
@@ -37,6 +41,15 @@ pub enum NativeAuthoredShipSpecial {
 }
 
 impl NativeAuthoredShipSpecial {
+    pub(crate) fn initial_manual_barge_charge(&self)
+        -> Option<GameBargeChargeInitialState>
+    {
+        match self {
+            Self::Barge { initial_manual_charge, .. } => *initial_manual_charge,
+            _ => None,
+        }
+    }
+
     pub(crate) fn configure(self, world: &mut CombatWorld, id: i64, policy: bool)
         -> Result<(), CombatWorldError>
     {
@@ -51,10 +64,17 @@ impl NativeAuthoredShipSpecial {
                 )?; }
                 else { world.configure_game_striker(id, carrier)?; }
             }
-            Self::Barge { power, can_override_bounds } => {
-                if policy { world.configure_policy_barge(id, power)?; }
+            Self::Barge { power, can_override_bounds, initial_manual_charge } => {
+                if policy {
+                    if initial_manual_charge.is_some() {
+                        return Err(CombatWorldError::InvalidPolicyBarge);
+                    }
+                    world.configure_policy_barge(id, power)?;
+                }
                 else if let Some(can_override_bounds) = can_override_bounds {
                     world.configure_game_barge(id, power, can_override_bounds)?;
+                } else if initial_manual_charge.is_some() {
+                    return Err(CombatWorldError::InvalidPolicyBarge);
                 }
             }
             Self::YellowJacket { power } if policy => world.configure_policy_yellow_jacket(id, power)?,

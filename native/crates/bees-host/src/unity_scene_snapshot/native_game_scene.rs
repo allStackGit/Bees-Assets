@@ -963,10 +963,11 @@ impl NativePhysicalScene {
             // identity and authored trigger radius. A bare ship type is
             // insufficient for command reservation or physical hits.
             let special = match &ship.special {
-                Some(GameShipSpecial::Barge { power, can_override_bounds })
+                    Some(GameShipSpecial::Barge { power, can_override_bounds })
                     if ship.ship_type == 0 && *power >= 0 =>
                     Some(NativeAuthoredShipSpecial::Barge {
                         power: *power, can_override_bounds: Some(*can_override_bounds),
+                        initial_manual_charge: None,
                     }),
                 Some(GameShipSpecial::FireBarge { power })
                     if ship.ship_type == 10 && *power >= 0 =>

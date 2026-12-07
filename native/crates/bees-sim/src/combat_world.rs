@@ -109,6 +109,7 @@ mod warp;
 mod shot_outcomes;
 use self::warp::GameWarpGateSession;
 use self::barge::GameBargeCharge;
+pub use self::barge::GameBargeChargeInitialState;
 use self::striker::GameStrikerRuntime;
 pub use self::striker::GameStrikerCarrier;
 pub use self::warp::WARP_GATE_OPENING_SECONDS;
@@ -4600,6 +4601,33 @@ impl CombatWorld {
         let accepted = controller.set_direction(
             &mut self.physics.ships_mut()[index].motion, heading_degrees,
         );
+        if accepted {
+            self.pending_game_point_orders.remove(&ship_id);
+            self.latest_game_point_orders.remove(&ship_id);
+            self.navigation_requests.invalidate(ship_id)?;
+        }
+        Ok(accepted)
+    }
+
+    /// Restore a captured directional order whose owning source lifecycle
+    /// deliberately holds Ship.CannotChangeMovementOrders (Barge Charge).
+    /// Install the direction through the ordinary steering controller, then
+    /// reinstate the source lock before the next simulation step.
+    pub fn restore_locked_ship_direction(
+        &mut self, ship_id: i64, heading_degrees: f32,
+    ) -> Result<bool, CombatWorldError> {
+        let &index = self.ship_by_id.get(&ship_id)
+            .ok_or(CombatWorldError::UnknownShip)?;
+        if !self.physics.ships()[index].active || self.ships[index].vitals.is_dead() {
+            return Err(CombatWorldError::UnknownShip);
+        }
+        let controller = self.game_ship_steering.get_mut(&ship_id)
+            .ok_or(CombatWorldError::MissingGameMovementProfile)?;
+        let motion = &mut self.physics.ships_mut()[index].motion;
+        let source_lock = motion.cannot_change_movement_orders;
+        motion.cannot_change_movement_orders = false;
+        let accepted = controller.set_direction(motion, heading_degrees);
+        motion.cannot_change_movement_orders = source_lock;
         if accepted {
             self.pending_game_point_orders.remove(&ship_id);
             self.latest_game_point_orders.remove(&ship_id);

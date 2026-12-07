@@ -266,6 +266,8 @@ internal static class NativePhysicalSceneExporter
         // Ship.CanOverrideBounds belongs to the authored Barge, not a
         // guessed Level-wide mobility default.
         public bool can_override_bounds;
+        public int initial_charge_phase;
+        public float initial_charge_elapsed_seconds;
         public long carrier_id;
         public Vector2 last_carrier_position;
         public Vector2 offset_from_center;
@@ -615,7 +617,7 @@ internal static class NativePhysicalSceneExporter
     [Serializable]
     private sealed class PhysicalScene
     {
-        public int schema_version = 48;
+        public int schema_version = 49;
         public SourceTargetingContext targeting_context;
         public int source_frame_count = Time.frameCount;
         // Stage.Pool.ItemCount is the source's shared next-identity
@@ -992,6 +994,12 @@ internal static class NativePhysicalSceneExporter
                 throw new InvalidOperationException(
                     "Bound policy ship has no configured source episode TSV: " + ship.Id);
             }
+            bool manualBargeCharge = ship is Barge barge &&
+                !ship.IsRlPolicyControlled && !ship.Squad.HasCommand &&
+                !ship.Squad.HasCommandQueue && ship.Squad.CommandQueue.Count == 0 &&
+                ship.Squad.CommandQueueEmptyAction == null &&
+                barge.TryCopyNativeManualChargeState(out int chargePhase, out _) &&
+                chargePhase == 2 && barge.IsCharging && barge.HasStartedCharging;
             if ((!ship.IsRlPolicyControlled || ship.IsUserControlled) &&
                 ship.IsMoving && !ship.HasTargetCoordinates &&
                 !ship.HasTargetDirection)
@@ -999,11 +1007,13 @@ internal static class NativePhysicalSceneExporter
                 throw new InvalidOperationException(
                     "Cannot export an active movement order without a target: " + ship.Id);
             }
-            if (ship.HasTargetDirection && ship.CannotChangeMovementOrders)
+            if (ship.HasTargetDirection && ship.CannotChangeMovementOrders &&
+                !manualBargeCharge)
                 throw new InvalidOperationException(
                     "Cannot export a directional order held by a movement lock: " + ship.Id);
             if ((!ship.IsRlPolicyControlled || ship.IsUserControlled) &&
-                ship.CannotChangeMovementOrders && ship.IsMoving)
+                ship.CannotChangeMovementOrders && ship.IsMoving &&
+                !manualBargeCharge)
                 throw new InvalidOperationException(
                     "Cannot export an active route held by a movement lock: " + ship.Id);
             if (ship.HasTargetDirection &&
@@ -2606,10 +2616,20 @@ internal static class NativePhysicalSceneExporter
         }
         else if (ship is Barge barge)
         {
-            if (!barge.IsRlChargeReady || barge.IsCharging || barge.HasStartedCharging)
-                throw new InvalidOperationException("Cannot export an active Barge charge: " + ship.Id);
+            if (!barge.TryCopyNativeManualChargeState(out int chargePhase, out float chargeElapsed) ||
+                (chargePhase == 0 && (barge.IsCharging || barge.HasStartedCharging)) ||
+                (chargePhase == 1 && (barge.IsCharging || barge.HasStartedCharging)) ||
+                (chargePhase == 2 && (!barge.IsCharging || !barge.HasStartedCharging)) ||
+                (chargePhase == 2 && !ship.HasTargetDirection) ||
+                (chargePhase == 3 && (barge.IsCharging || !barge.HasStartedCharging)) ||
+                (chargePhase != 0 && ship.IsRlPolicyControlled) ||
+                (chargePhase != 0 && (ship.Squad.HasCommand || ship.Squad.HasCommandQueue ||
+                    ship.Squad.CommandQueue.Count > 0 || ship.Squad.CommandQueueEmptyAction != null)))
+                throw new InvalidOperationException("Cannot export an unsupported Barge charge owner/state: " + ship.Id);
             result.kind = "barge";
             result.can_override_bounds = barge.CanOverrideBounds;
+            result.initial_charge_phase = chargePhase;
+            result.initial_charge_elapsed_seconds = chargeElapsed;
             weapon = barge.Charge;
         }
         else if (ship is Queen)

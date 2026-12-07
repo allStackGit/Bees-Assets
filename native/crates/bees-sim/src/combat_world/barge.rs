@@ -52,6 +52,15 @@ pub(super) struct GameBargeCharge {
     pub(super) pending_rendered_transitions: u8,
 }
 
+/// Source Barge wind-up, active charge, or cooldown captured from a
+/// player-triggered ChargeForward. Command-owned charges retain their
+/// command director state separately and are not accepted as scene seeds.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct GameBargeChargeInitialState {
+    pub phase: u8,
+    pub elapsed_seconds: f32,
+}
+
 impl CombatWorld {
     /// Initiate a real scripted Barge.ChargeForward only after the owning
     /// Level's HasTargetsWithinChargingRange verified heading, obstacles
@@ -124,6 +133,45 @@ impl CombatWorld {
             return Err(CombatWorldError::InvalidPolicyBarge);
         }
         self.game_barge_player_config.insert(ship_id, (power, can_override_bounds));
+        Ok(())
+    }
+
+    /// Restore a source-authored, player-triggered ChargeForward after the
+    /// Barge's static ability configuration and imported motion are installed.
+    /// This carries the one physical timer owner through scene handoff; a
+    /// server command identity or targeted Charge run is never fabricated.
+    pub fn restore_manual_game_barge_charge(
+        &mut self, ship_id: i64, initial: GameBargeChargeInitialState,
+    ) -> Result<(), CombatWorldError> {
+        if !(1..=3).contains(&initial.phase) ||
+            !initial.elapsed_seconds.is_finite() || initial.elapsed_seconds < 0.0 {
+            return Err(CombatWorldError::InvalidPolicyBarge);
+        }
+        let &index = self.ship_by_id.get(&ship_id)
+            .ok_or(CombatWorldError::UnknownShip)?;
+        let Some(&(power, can_override_bounds)) = self.game_barge_player_config.get(&ship_id)
+            else { return Err(CombatWorldError::InvalidPolicyBarge) };
+        if self.ships[index].ship_type != 0 || self.ships[index].vitals.is_dead() ||
+            !self.physics.ships()[index].active ||
+            self.policy_ship_runtime.contains_key(&ship_id) ||
+            self.game_barge_charges.contains_key(&ship_id) ||
+            self.physics.ships()[index].motion.is_policy_controlled {
+            return Err(CombatWorldError::InvalidPolicyBarge);
+        }
+        let map_bounds = self.level_geometry.as_ref()
+            .ok_or(CombatWorldError::InvalidGameMovementOrder)?.map_bounds;
+        self.game_barge_charges.insert(ship_id, GameBargeCharge {
+            phase: initial.phase,
+            elapsed: initial.elapsed_seconds,
+            target_id: None,
+            map_bounds,
+            can_override_bounds,
+            power,
+            command_outcome_id: None,
+            waiting_for_new_charge: false,
+            pending_rendered_transitions: 0,
+        });
+        self.physics.ships_mut()[index].motion.cannot_change_movement_orders = true;
         Ok(())
     }
 
