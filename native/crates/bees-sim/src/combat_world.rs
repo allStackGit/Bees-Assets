@@ -497,7 +497,12 @@ enum ImpactBehavior {
     Direct,
     Splitter { split_count: u8 },
     StrikerBomb(StrikerBombFuse),
-    Rocket { acceleration_timer: ScaledTimer, max_speed: f32 },
+    Rocket {
+        acceleration_timer: ScaledTimer,
+        max_speed: f32,
+        #[serde(default)]
+        pending_rendered_accelerations: u32,
+    },
     Penetrating(PiercingShot),
     /// LaserBeam is a persistent, growing collider driven by its real
     /// BeamCannon mount. Its piercing ledger survives every fixed step.
@@ -528,6 +533,7 @@ impl ImpactBehavior {
             5 => Ok(Self::Rocket {
                 acceleration_timer: ScaledTimer::new(0.1, true, true),
                 max_speed: rocket_max_speed.ok_or(CombatWorldError::MissingRocketStats)?,
+                pending_rendered_accelerations: 0,
             }),
             12 => Err(CombatWorldError::InvalidBombTarget),
             9 => Ok(Self::Splitter {
@@ -618,6 +624,10 @@ impl CombatProjectile {
         }
         acceleration_timer.elapsed_seconds = elapsed_seconds;
         acceleration_timer.start_immediate = start_immediate;
+        if let ImpactBehavior::Rocket { pending_rendered_accelerations, .. } =
+            &mut self.behavior {
+            *pending_rendered_accelerations = 0;
+        }
         Ok(())
     }
 
@@ -2472,7 +2482,7 @@ impl CombatWorld {
                 (ImpactBehavior::Splitter { .. }, 9) => true,
                 (ImpactBehavior::StrikerBomb(fuse), 12) =>
                     fuse.valid_recovery(),
-                (ImpactBehavior::Rocket { acceleration_timer, max_speed }, 5) =>
+                (ImpactBehavior::Rocket { acceleration_timer, max_speed, .. }, 5) =>
                     acceleration_timer.valid_recovery() &&
                     max_speed.is_finite() && *max_speed >= 0.0,
                 (ImpactBehavior::Penetrating(piercing), 4) =>
@@ -5726,19 +5736,28 @@ impl CombatWorld {
     }
 
     /// Rocket.Setup registers a repeating 0.1-second ScaledTimer with an
-    /// immediate first callback. Timer advancement is kept separate from
-    /// projectile collision and only operates on active rocket bodies.
+    /// immediate first callback. Gameplay callbacks use the rendered clock;
+    /// headless Worlds retain fixed time. Due velocity changes are applied
+    /// before physics and only touch active rocket bodies.
     fn update_rocket_timers(&mut self, dt: f32) {
+        let rendered_clock = self.rendered_game_clock;
         for slot in 0..self.physics.active_projectile_indices().len() {
             let index = self.physics.active_projectile_indices()[slot];
             let shot = &mut self.projectiles[index];
-            let ImpactBehavior::Rocket { acceleration_timer, max_speed } =
+            let ImpactBehavior::Rocket {
+                acceleration_timer, max_speed, pending_rendered_accelerations,
+            } =
                 &mut shot.behavior else { continue };
-            if let Some(due) = acceleration_timer.begin_update(dt) {
+            let accelerations = if rendered_clock {
+                std::mem::take(pending_rendered_accelerations)
+            } else if let Some(due) = acceleration_timer.begin_update(dt) {
+                acceleration_timer.finish_update(due);
+                1
+            } else { 0 };
+            for _ in 0..accelerations {
                 let body = &mut self.physics.projectiles_mut()[index];
                 body.motion.velocity =
                     rocket_accelerated_velocity(body.motion.velocity, *max_speed);
-                acceleration_timer.finish_update(due);
             }
         }
     }
@@ -5899,15 +5918,24 @@ impl CombatWorld {
         Ok(())
     }
 
-    /// StrikerBomb's two Level timers use rendered scaled time. Their state
-    /// is advanced now and replayed before the next physics integration, so
-    /// bomb creation, event dispatch and target mutation remain centralized.
+    /// Gameplay rocket and StrikerBomb Level timers use rendered scaled
+    /// time. Their state is advanced now and applied before the next physics
+    /// integration, so collision and target mutations remain centralized.
     pub fn advance_rendered_game_projectile_timers(&mut self, dt: f32) {
         if !self.rendered_game_clock || !dt.is_finite() || dt < 0.0 { return; }
         for &index in self.physics.active_projectile_indices() {
-            if let ImpactBehavior::StrikerBomb(fuse) =
-                &mut self.projectiles[index].behavior {
-                fuse.queue_rendered_delta(dt);
+            match &mut self.projectiles[index].behavior {
+                ImpactBehavior::StrikerBomb(fuse) => fuse.queue_rendered_delta(dt),
+                ImpactBehavior::Rocket {
+                    acceleration_timer, pending_rendered_accelerations, ..
+                } => {
+                    if let Some(due) = acceleration_timer.begin_update(dt) {
+                        acceleration_timer.finish_update(due);
+                        *pending_rendered_accelerations =
+                            pending_rendered_accelerations.saturating_add(1);
+                    }
+                }
+                _ => {}
             }
         }
     }
