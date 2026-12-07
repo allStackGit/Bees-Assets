@@ -7,7 +7,6 @@
 //! required. This module never accepts invalid certificates or bypasses
 //! hostname validation.
 use std::env;
-use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::path::Path;
@@ -23,15 +22,13 @@ fn invalid(error: impl std::fmt::Display) -> io::Error {
 }
 
 fn private_file(path: &Path, private: bool) -> io::Result<Vec<u8>> {
-    let meta = fs::symlink_metadata(path)?;
-    if !meta.is_file() || meta.file_type().is_symlink() ||
-        meta.len() == 0 || meta.len() > MAX_CREDENTIAL_BYTES {
-        return Err(invalid("native TLS material must be a bounded regular file"));
-    }
     #[cfg(windows)]
     if private {
         bees_private_permissions::protect_private_file(path)?;
     }
+    let (meta, content) = crate::private_file::read_bounded_regular_file(
+        path, MAX_CREDENTIAL_BYTES, "native TLS material",
+    )?;
     #[cfg(unix)]
     if private {
         use std::os::unix::fs::PermissionsExt;
@@ -39,10 +36,6 @@ fn private_file(path: &Path, private: bool) -> io::Result<Vec<u8>> {
             return Err(io::Error::new(ErrorKind::PermissionDenied,
                 "native TLS private key must have owner-only permissions"));
         }
-    }
-    let content = fs::read(path)?;
-    if content.len() as u64 != meta.len() {
-        return Err(invalid("native TLS material changed while loading"));
     }
     Ok(content)
 }

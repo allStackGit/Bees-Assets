@@ -697,13 +697,9 @@ fn credential_digest(tokens: &HashMap<i32, String>) -> [u8; 32] {
 fn read_private_remote_tokens(path: &Path, label: &str)
     -> io::Result<HashMap<i32, String>>
 {
-    let metadata = fs::symlink_metadata(path)?;
-    if !metadata.is_file() || metadata.file_type().is_symlink() ||
-        metadata.len() == 0 || metadata.len() > 4096
-    {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput,
-            format!("{label} must be a private regular JSON file of at most 4096 bytes")));
-    }
+    #[cfg(windows)]
+    bees_private_permissions::protect_private_file(path)?;
+    let (metadata, raw) = crate::private_file::read_bounded_regular_file(path, 4096, label)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -711,44 +707,6 @@ fn read_private_remote_tokens(path: &Path, label: &str)
             return Err(io::Error::new(io::ErrorKind::PermissionDenied,
                 format!("{label} must not be readable by group or other users")));
         }
-    }
-    #[cfg(windows)]
-    bees_private_permissions::protect_private_file(path)?;
-    // Read from one opened handle after the permission checks. Re-checking
-    // the handle metadata prevents a concurrent replacement/truncation from
-    // turning the earlier path checks into a false guarantee, and the bounded
-    // read keeps a growing file from allocating without limit.
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        // Open a reparse point itself instead of following a symlink/junction
-        // swapped into place after symlink_metadata inspected the token path.
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let mut file = options.open(path)?;
-    let opened = file.metadata()?;
-    if !opened.is_file() || opened.file_type().is_symlink() ||
-        opened.len() != metadata.len() || opened.len() > 4096
-    {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput,
-            format!("{label} changed while opening")));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if metadata.dev() != opened.dev() || metadata.ino() != opened.ino() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput,
-                format!("{label} changed while opening")));
-        }
-    }
-    let mut raw = Vec::with_capacity(opened.len() as usize);
-    file.by_ref().take(4097).read_to_end(&mut raw)?;
-    if raw.len() as u64 != opened.len() || raw.len() > 4096 {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput,
-            format!("{label} changed while reading")));
     }
     serde_json::from_slice(&raw).map_err(|error|
         io::Error::new(io::ErrorKind::InvalidInput,
