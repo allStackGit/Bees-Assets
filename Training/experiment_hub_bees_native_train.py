@@ -1673,6 +1673,11 @@ def main():
         *(["--env-args",*environment_args] if environment_args else []),
     ]
     child_env = os.environ.copy()
+    # A random abstract Unix address is private to this Linux job's
+    # process namespace; authenticated local collectors pass sealed FDs.
+    child_env.pop("BEES_LOCAL_UPLOAD_SOCKET",None)
+    if actor_pipeline and sys.platform.startswith("linux") and hasattr(os,"memfd_create"):
+        child_env["BEES_LOCAL_UPLOAD_SOCKET"] = "bees-upload-"+secrets.token_hex(24)
     profile_root=root/"runtime-stage-profiles"
     profile_root.mkdir(mode=0o700,exist_ok=True)
     child_env["BEES_RL_PROFILE_DIR"]=str(profile_root)
