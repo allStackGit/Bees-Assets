@@ -229,6 +229,9 @@ fn unity_key(code: u16) -> Option<UnityInput> {
         303 => UnityInput::Key(Key::RightShift), 304 => UnityInput::Key(Key::LeftShift),
         305 => UnityInput::Key(Key::RightCtrl), 306 => UnityInput::Key(Key::LeftCtrl),
         307 => UnityInput::Key(Key::RightAlt), 308 => UnityInput::Key(Key::LeftAlt),
+        // Legacy Unity exposes AltGr separately; minifb reports the same
+        // physical modifier as RightAlt on supported desktop backends.
+        315 => UnityInput::Key(Key::RightAlt),
         // Unity: RightCommand=309, LeftCommand=310, LeftApple=311,
         // RightApple=312, LeftWindows=313, RightWindows=314. The native
         // client exposes these as Super modifiers; preserve their side.
