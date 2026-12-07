@@ -14,8 +14,8 @@ import time
 from bees_learner_stall_diagnostics import learner_stage
 from bees_poca_device_exchange import transfer_tensor, copy_tensor
 from bees_wan_transport import (
-    CollectorObservation, TypedActionField, materialize_poca_trajectory,
-    restore_typed_action_fields,
+    CollectorObservation, TypedActionField, TypedObservationField,
+    materialize_poca_trajectory, restore_typed_buffer_fields,
 )
 from dataclasses import dataclass
 from typing import Callable, Optional
@@ -1319,6 +1319,10 @@ def _poca_groupmate_counts(policy, batch, batch_size):
     group_field = batch[GroupObsUtil.get_name_at(0)]
     if len(group_field) != batch_size:
         return None
+    if isinstance(group_field,TypedObservationField):
+        counts = group_field.group_counts()
+        if counts is not None:
+            return counts
 
     # Prepared chunks already contain the exact row-aligned group
     # membership. Avoid traversing a quarter-million Python row objects
@@ -2236,7 +2240,13 @@ def _merge_agent_buffers(buffers, *, critic_only=False, prepared_group_actions=N
     for buffer in buffers:
         for key, field in buffer.items():
             if keys is None or key in keys:
-                merged[key].extend(field)
+                if isinstance(field,TypedObservationField):
+                    field.append_to(merged,key)
+                else:
+                    destination = merged[key]
+                    if isinstance(destination,TypedObservationField):
+                        destination = merged[key] = destination.to_stock()
+                    destination.extend(field)
     return merged
 
 
@@ -4173,7 +4183,11 @@ def _prepare_poca_observation_chunk(policy, buffer, *, recovery=False, memory_av
     groups = buffer[GroupObsUtil.get_name_at(0)]
     if len(focal)!=count or len(groups)!=count:
         return None
-    maximum = max(map(len,groups),default=0)
+    focal_typed = isinstance(focal,TypedObservationField)
+    group_typed = isinstance(groups,TypedObservationField)
+    typed_counts = groups.group_counts() if group_typed else None
+    maximum = (int(typed_counts.max(initial=0)) if typed_counts is not None
+               else max(map(len,groups),default=0))
     # Bound compact storage for one trajectory. Leave room for the
     # collector and live optimizer.
     bound = 256*1024**2
@@ -4189,22 +4203,25 @@ def _prepare_poca_observation_chunk(policy, buffer, *, recovery=False, memory_av
     # indices. Borrow those arrays before the stock buffer is modified.
     # Consume the sidecars so a small later buffer cannot pin the row
     # cache of the entire upload unnecessarily.
-    focal_refs = getattr(focal, "__dict__", {}).pop("_bees_observation_refs", None)
-    group_refs = getattr(groups, "__dict__", {}).pop("_bees_observation_refs", None)
+    focal_refs = (focal.references if focal_typed else
+                  getattr(focal,"__dict__",{}).pop("_bees_observation_refs",None))
+    group_refs = (groups.references if group_typed else
+                  getattr(groups,"__dict__",{}).pop("_bees_observation_refs",None))
     if focal_refs is not None:
         table, focal_ids, lengths = focal_refs
         if (lengths is None and len(focal_ids)==count and table.width==BEES_OBSERVATION_SIZE
-                and all(row is table._rows[i] for row,i in zip(focal,focal_ids.tolist()))):
+                and (focal_typed or all(row is table._rows[i]
+                                       for row,i in zip(focal,focal_ids.tolist())))):
             row_ids = focal_ids
             lookups = np.empty((count,0),dtype=np.int32) if not maximum else None
             if maximum and group_refs is not None:
                 group_table, group_ids, group_lengths = group_refs
                 if (group_table is table and group_lengths is not None
                         and len(group_lengths)==count
-                        and tuple(group_lengths.tolist())==tuple(map(len,groups))):
+                        and (group_typed or tuple(group_lengths.tolist())==tuple(map(len,groups)))):
                     from itertools import chain
-                    if all(row is table._rows[i] for row,i in
-                           zip(chain.from_iterable(groups),group_ids.tolist())):
+                    if group_typed or all(row is table._rows[i] for row,i in
+                                         zip(chain.from_iterable(groups),group_ids.tolist())):
                         # Preserve distinct focal samples and the stock
                         # identity map's last-focal/first-extra ordering.
                         _, codes = np.unique(np.concatenate((focal_ids,group_ids)),
@@ -10740,8 +10757,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     trajectory_buffer._bees_prepared_actions = None
                     trajectory_buffer._bees_finalized_targets = None
             return None
-        restore_typed_action_fields(trajectory_buffer)
-        restore_typed_action_fields(trainer.update_buffer)
+        restore_typed_buffer_fields(trajectory_buffer)
+        restore_typed_buffer_fields(trainer.update_buffer)
         return original_poca_append_update_buffer(trainer, trajectory_buffer)
 
     def compact_poca_append_update_buffer(self, trajectory_buffer):
@@ -11552,7 +11569,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             # from compact references without restoring a second full buffer.
             from bees_poca_compact_observations import restore_completed_observation_rows
             restore_completed_observation_rows(update_buffer)
-            restore_typed_action_fields(update_buffer)
+            restore_typed_buffer_fields(update_buffer)
         if factorized_poca and tensor_cache is None:
             raise RuntimeError(
                 "Bees factorized POCA requires the cached feed-forward "

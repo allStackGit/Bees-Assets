@@ -380,10 +380,10 @@ class TypedActionField:
         target.extend(self)
 
 
-def restore_typed_action_fields(buffer):
+def restore_typed_buffer_fields(buffer):
     """Expose actual ML-Agents lists before entering a vendor mutation path."""
     for key,field in list(buffer.items()):
-        if isinstance(field,TypedActionField):
+        if isinstance(field,(TypedActionField,TypedObservationField)):
             buffer[key] = field.to_stock()
 
 
@@ -503,29 +503,38 @@ class _TypedObservationTable:
     def _make_row(self, index):
         return _WireObservationRow(self._row_backing,index)
 
+    def _row_lock(self):
+        import threading
+        lock = self.__dict__.get("_row_cache_lock")
+        if lock is None:
+            lock = self.__dict__.setdefault("_row_cache_lock",threading.Lock())
+        return lock
+
     def row(self, index):
         if type(index) is not int or not 0 <= index < len(self.occupancy):
             raise ValueError("Invalid typed observation row index.")
-        rows = self._row_storage()
-        row = rows[index]
-        if row is None:
-            row = rows[index] = self._make_row(index)
-        return row
-
-    def compact_rows(self, indices):
-        # Field indices were already validated against this immutable table.
-        # Resolve repeated focal/group/next references by direct list lookup;
-        # only previously unseen rows need a Python observation object.
-        rows = self._row_storage()
-        make = self._make_row
-        result = []
-        append = result.append
-        for index in indices.tolist():
+        with self._row_lock():
+            rows = self._row_storage()
             row = rows[index]
             if row is None:
-                row = rows[index] = make(index)
-            append(row)
-        return result
+                row = rows[index] = self._make_row(index)
+            return row
+
+    def compact_rows(self, indices):
+        # Legacy callers can materialize different fields concurrently.
+        # Preserve shared identity across those callers as well as the
+        # eager bootstrap references decoded on the receiver thread.
+        with self._row_lock():
+            rows = self._row_storage()
+            make = self._make_row
+            result = []
+            append = result.append
+            for index in indices.tolist():
+                row = rows[index]
+                if row is None:
+                    row = rows[index] = make(index)
+                append(row)
+            return result
 
     def dense_row(self, index):
         rows = self.__dict__.setdefault("_dense_rows", {})
@@ -609,9 +618,87 @@ def _restore_typed_compact_observation_field(field_type, state, table, indices, 
     return _restore_observation_field(field_type, state, table, indices, lengths, compact=True)
 
 
-def _restore_verified_compact_observation_field(field_type, state, table, indices, lengths):
-    return _restore_observation_field(field_type, state, table, indices, lengths,
-                                      compact=True, verified=True)
+class TypedObservationField:
+    """Immutable wire row indices; Python observation objects are a fallback.
+
+    A critic cohort may concatenate these references across tables without
+    reconstructing the raw observations. Staging consumes a single
+    trajectory's exact reference vectors directly.
+    """
+    def __init__(self,table=None,indices=None,lengths=None,*,padding_value=0):
+        self.parts = [] if table is None else [(table,indices,lengths)]
+        self.count = 0 if table is None else len(indices) if lengths is None else len(lengths)
+        self.padding_value = padding_value
+
+    def __len__(self):
+        return self.count
+
+    @property
+    def references(self):
+        return self.parts[0] if len(self.parts)==1 else None
+
+    def group_counts(self):
+        import numpy as np
+        if not self.parts or any(lengths is None for _,_,lengths in self.parts):
+            return None
+        return (self.parts[0][2] if len(self.parts)==1 else
+                np.concatenate([lengths for _,_,lengths in self.parts]))
+
+    def __iter__(self):
+        for table,indices,lengths in self.parts:
+            rows = table.compact_rows(indices)
+            if lengths is None:
+                yield from rows
+            else:
+                start = 0
+                for count in lengths.tolist():
+                    end = start+count
+                    yield rows[start:end]
+                    start = end
+
+    def to_stock(self):
+        from mlagents.trainers.buffer import AgentBufferField
+        field = AgentBufferField()
+        field.padding_value = self.padding_value
+        list.extend(field,self)
+        return field
+
+    def __getitem__(self,index):
+        return self.to_stock()[index]
+
+    def to_ndarray(self):
+        return self.to_stock().to_ndarray()
+
+    def padded_to_batch(self,*args,**kwargs):
+        return self.to_stock().padded_to_batch(*args,**kwargs)
+
+    def get_batch(self,*args,**kwargs):
+        return self.to_stock().get_batch(*args,**kwargs)
+
+    def append_to(self,buffer,key):
+        target = buffer[key]
+        if not isinstance(target,TypedObservationField) and not len(target):
+            target = buffer[key] = TypedObservationField(padding_value=target.padding_value)
+        if isinstance(target,TypedObservationField):
+            target.parts.extend(self.parts)
+            target.count += len(self)
+        else:
+            target.extend(self)
+
+
+def _restore_owned_compact_observation_field(field_type,state,table,indices,lengths,*,verified=False):
+    from mlagents.trainers.buffer import AgentBufferField
+
+    if field_type is not AgentBufferField or set(state)-{"padding_value"}:
+        return _restore_observation_field(field_type,state,table,indices,lengths,
+                                          compact=True,verified=verified)
+    if not verified:
+        _validate_observation_field(field_type,state,table,indices,lengths)
+    return TypedObservationField(table,indices,lengths,padding_value=state.get("padding_value",0))
+
+
+def _restore_verified_compact_observation_field(field_type,state,table,indices,lengths):
+    return _restore_owned_compact_observation_field(field_type,state,table,indices,lengths,verified=True)
 
 
 def _typed_observation_reductions(payload, *, typed_fields=False):
@@ -844,6 +931,7 @@ def decode_trajectory_frame(data, *, own_buffers=False, preserve_compact=False,
                 return _restore_verified_observation_table
             if module == __name__ and name == "_restore_typed_observation_field":
                 return (_restore_verified_compact_observation_field if verified_local
+                        else _restore_owned_compact_observation_field if own_buffers
                         else _restore_typed_compact_observation_field)
             if module == __name__ and name == "_restore_collector_observation":
                 return _validated_collector_observation
@@ -1215,7 +1303,7 @@ class PreparedPocaTrajectory:
         return self.steps.terminal.interrupted
 
     def to_agentbuffer(self):
-        restore_typed_action_fields(self.buffer)
+        restore_typed_buffer_fields(self.buffer)
         return self.buffer
 
     def replace_terminal_group_reward(self, reward):

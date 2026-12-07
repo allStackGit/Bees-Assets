@@ -955,6 +955,66 @@ def prepare_completed_observation_rows(source, part):
     focal_key = ObsUtil.get_name_at(0)
     group_key = GroupObsUtil.get_name_at(0)
     rows = [CompactObservationRow(pool, i) for i in range(len(pool))]
+    from bees_wan_transport import TypedObservationField
+
+    focal = source[focal_key]
+    if isinstance(focal,TypedObservationField) and focal.references is not None:
+        table,focal_ids,lengths = focal.references
+        group_field = source[group_key]
+        group_refs = (group_field.references if isinstance(group_field,TypedObservationField)
+                      else None)
+        next_fields = [(key,grouped,source[key]) for key,grouped in
+                       ((ObsUtil.get_name_at_next(0),False),
+                        (GroupObsUtil.get_name_at_next(0),True)) if key in source]
+        # Only use wire IDs when every relevant nonempty field names the
+        # same table. Mixed/dense fields retain the exact identity fallback.
+        if (lengths is None and len(focal_ids)==count
+                and (part["groups"].shape[1]==0 or
+                     (group_refs is not None and group_refs[0] is table
+                      and group_refs[2] is not None))
+                and all((isinstance(field,TypedObservationField)
+                         and field.references is not None and field.references[0] is table
+                         and (field.references[2] is not None)==grouped)
+                        or (grouped and not isinstance(field,TypedObservationField) and not any(field))
+                        for _,grouped,field in next_fields)):
+            by_wire = dict(zip(focal_ids.tolist(),rows[:count]))
+            packed_groups = []
+            if part["groups"].shape[1]==0:
+                packed_groups = [[] for _ in range(count)]
+            else:
+                _,group_ids,group_lengths = group_refs
+                start = 0
+                for n,indices in zip(group_lengths.tolist(),part["groups"]):
+                    end = start+n
+                    packed = [rows[int(index)] for index in indices[:n]]
+                    by_wire.update(zip(group_ids[start:end].tolist(),packed))
+                    packed_groups.append(packed)
+                    start = end
+
+            def wire_reference(index):
+                packed = by_wire.get(index)
+                if packed is None:
+                    packed = np.array(table.row(index),dtype=np.float32,copy=True)
+                    by_wire[index] = packed
+                return packed
+
+            replacements = {focal_key:rows[:count],group_key:packed_groups}
+            for key,grouped,field in next_fields:
+                if not isinstance(field,TypedObservationField):
+                    replacements[key] = [[] for _ in range(len(field))]
+                    continue
+                _,indices,lengths = field.references
+                refs = [wire_reference(index) for index in indices.tolist()]
+                if not grouped:
+                    replacements[key] = refs
+                else:
+                    groups,start = [],0
+                    for n in lengths.tolist():
+                        groups.append(refs[start:start+n])
+                        start += n
+                    replacements[key] = groups
+            return replacements
+
     by_identity = {id(value): rows[i] for i, value in enumerate(source[focal_key])}
     groups = []
     for group, indices in zip(source[group_key], part["groups"]):
