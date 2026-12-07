@@ -53,7 +53,7 @@ namespace Assets.Scripts.UI_Components
 
         public void Setup(Level level)
         {
-            transform.parent = level.transform;
+            Level.AttachArenaObject(transform, level.transform);
             transform.localPosition = Vector2.zero;
 
             // Map-border and other map-authored Obstacle components are part of the map prefab,
