@@ -832,6 +832,10 @@ struct PolicyBindingClock {
 pub struct NativeDecisionCadenceCheckpoint {
     schema_version: u32,
     period: NonZeroU32,
+    /// Optional per-controller DecisionRequester periods. Older checkpoints
+    /// omit this field and continue using the level-wide default.
+    #[serde(default)]
+    agent_periods: BTreeMap<i64, NonZeroU32>,
     bound_at_tick: BTreeMap<i64, PolicyBindingClock>,
     observed_roster_revision: Option<u64>,
     measurements: NativeDecisionCadenceMeasurements,
@@ -839,11 +843,13 @@ pub struct NativeDecisionCadenceCheckpoint {
 
 pub struct NativeDecisionCadence {
     period: NonZeroU32,
+    agent_periods: BTreeMap<i64, NonZeroU32>,
     bound_at_tick: BTreeMap<i64, PolicyBindingClock>,
     /// Live controller IDs and their original binding ticks grouped by
     /// decision phase, in stable ship-ID order. Rebuilt only on roster
     /// changes; observation iteration visits only the due phase.
-    due_by_phase: BTreeMap<u64, Vec<(i64, u64)>>,
+    due_by_phase: BTreeMap<(NonZeroU32, u64), Vec<(i64, u64)>>,
+    active_periods: BTreeSet<NonZeroU32>,
     latest_binding_tick: u64,
     /// Reused exact-set validation for externally supplied policy decisions.
     /// A duplicate due agent must not conceal a missing different agent.
@@ -856,8 +862,10 @@ impl NativeDecisionCadence {
     pub fn new(period: NonZeroU32) -> Self {
         Self {
             period,
+            agent_periods: BTreeMap::new(),
             bound_at_tick: BTreeMap::new(),
             due_by_phase: BTreeMap::new(),
+            active_periods: BTreeSet::new(),
             latest_binding_tick: 0,
             validated_decision_ids: HashSet::new(),
             observed_roster_revision: None,
@@ -875,6 +883,7 @@ impl NativeDecisionCadence {
         NativeDecisionCadenceCheckpoint {
             schema_version: 1,
             period: self.period,
+            agent_periods: self.agent_periods.clone(),
             bound_at_tick: self.bound_at_tick.clone(),
             observed_roster_revision: self.observed_roster_revision,
             measurements: self.measurements,
@@ -909,6 +918,8 @@ impl NativeDecisionCadence {
         if checkpoint.schema_version != 1 || checkpoint.period != self.period ||
             checkpoint.bound_at_tick.iter().any(|(&id, clock)|
                 id <= 0 || clock.tick > completed_ticks) ||
+            checkpoint.agent_periods.iter().any(|(&id, _)|
+                id <= 0 || !checkpoint.bound_at_tick.contains_key(&id)) ||
             checkpoint.observed_roster_revision.is_some_and(|revision|
                 revision > policy_roster_revision) {
             return Err("native policy decision cadence checkpoint disagrees with the Level clock");
@@ -926,15 +937,21 @@ impl NativeDecisionCadence {
                 return Err("native policy decision cadence owner mismatch");
             }
         }
-        let mut due = BTreeMap::<u64, Vec<(i64, u64)>>::new();
+        let mut due = BTreeMap::<(NonZeroU32, u64), Vec<(i64, u64)>>::new();
+        let mut active_periods = BTreeSet::new();
         let mut latest = 0u64;
-        let period = u64::from(self.period.get());
         for (&ship_id, clock) in &checkpoint.bound_at_tick {
-            due.entry(clock.tick % period).or_default().push((ship_id, clock.tick));
+            let period = checkpoint.agent_periods.get(&ship_id)
+                .copied().unwrap_or(self.period);
+            active_periods.insert(period);
+            due.entry((period, clock.tick % u64::from(period.get())))
+                .or_default().push((ship_id, clock.tick));
             latest = latest.max(clock.tick);
         }
+        self.agent_periods = checkpoint.agent_periods;
         self.bound_at_tick = checkpoint.bound_at_tick;
         self.due_by_phase = due;
+        self.active_periods = active_periods;
         self.latest_binding_tick = latest;
         self.validated_decision_ids.clear();
         self.observed_roster_revision = checkpoint.observed_roster_revision;
@@ -959,6 +976,7 @@ impl NativeDecisionCadence {
         self.bound_at_tick.retain(|&id, _|
             combat.policy_frame(id).is_some(),
         );
+        self.agent_periods.retain(|id, _| self.bound_at_tick.contains_key(id));
         self.measurements.controller_retirements +=
             (before - self.bound_at_tick.len()) as u64;
         for (ship_id, bind_revision) in combat.bound_policy_agent_bindings() {
@@ -982,10 +1000,13 @@ impl NativeDecisionCadence {
         // next_tick > bound_at condition is automatically satisfied.
         // Equal modulo-period phases are therefore exactly the due group.
         self.due_by_phase.clear();
+        self.active_periods.clear();
         self.latest_binding_tick = 0;
-        let period = u64::from(self.period.get());
         for (&ship_id, &clock) in &self.bound_at_tick {
-            self.due_by_phase.entry(clock.tick % period)
+            let period = self.agent_periods.get(&ship_id)
+                .copied().unwrap_or(self.period);
+            self.active_periods.insert(period);
+            self.due_by_phase.entry((period, clock.tick % u64::from(period.get())))
                 .or_default().push((ship_id, clock.tick));
             self.latest_binding_tick = self.latest_binding_tick.max(clock.tick);
         }
@@ -994,38 +1015,65 @@ impl NativeDecisionCadence {
     }
 
     fn due_from_binding(&self, bound_at: u64, next_tick: u64) -> bool {
-        next_tick > bound_at &&
-            (next_tick - bound_at) % u64::from(self.period.get()) == 0
+        next_tick > bound_at
     }
 
     pub fn is_due(&self, ship_id: i64, next_tick: u64) -> bool {
-        self.bound_at_tick.get(&ship_id).is_some_and(|clock|
-            self.due_from_binding(clock.tick, next_tick),
-        )
+        self.bound_at_tick.get(&ship_id).is_some_and(|clock| {
+            let period = self.agent_periods.get(&ship_id)
+                .copied().unwrap_or(self.period);
+            self.due_from_binding(clock.tick, next_tick) &&
+                (next_tick - clock.tick) % u64::from(period.get()) == 0
+        })
     }
 
-    /// Sorted, allocation-free per-agent selection for the Level's
-    /// v26 observation builder. Phase vectors are populated in BTreeMap
-    /// ship-ID order; even historical tick queries retain strict bind
-    /// gating without traversing unrelated controllers.
+    /// Deterministic per-agent selection for the Level's v26 observation
+    /// builder. Controllers are grouped by configured period, then ship ID;
+    /// historical queries retain strict bind gating.
     pub fn due_agent_ids(&self, next_tick: u64) -> impl Iterator<Item=i64> + '_ {
         let fully_bound = next_tick > self.latest_binding_tick;
-        let phase = next_tick % u64::from(self.period.get());
-        self.due_by_phase.get(&phase).into_iter()
-            .flat_map(|members| members.iter())
+        self.active_periods.iter()
+            .flat_map(move |period| self.due_by_phase.get(&(
+                *period, next_tick % u64::from(period.get()),
+            )).into_iter().flat_map(|members| members.iter()))
             .filter_map(move |&(id, bound_at)| {
-                (fully_bound || self.due_from_binding(bound_at, next_tick))
-                    .then_some(id)
+                ((fully_bound || self.due_from_binding(bound_at, next_tick)) &&
+                    self.is_due(id, next_tick)).then_some(id)
             })
     }
 
     pub fn due_count(&self, next_tick: u64) -> usize {
-        if next_tick > self.latest_binding_tick {
-            return self.due_by_phase.get(
-                &(next_tick % u64::from(self.period.get()))
-            ).map_or(0, Vec::len);
-        }
         self.due_agent_ids(next_tick).count()
+    }
+
+    /// Set the source DecisionRequester period for a live controller.
+    /// The controller's binding tick is preserved; its first decision is
+    /// due after exactly this many successful fixed steps.
+    pub fn set_agent_period(&mut self, ship_id: i64, period: NonZeroU32) -> bool {
+        if ship_id <= 0 || !self.bound_at_tick.contains_key(&ship_id) {
+            return false;
+        }
+        if period == self.period {
+            self.agent_periods.remove(&ship_id);
+        } else {
+            self.agent_periods.insert(ship_id, period);
+        }
+        self.rebuild_due_phases();
+        true
+    }
+
+    fn rebuild_due_phases(&mut self) {
+        self.due_by_phase.clear();
+        self.active_periods.clear();
+        self.latest_binding_tick = 0;
+        for (&ship_id, &clock) in &self.bound_at_tick {
+            let period = self.agent_periods.get(&ship_id)
+                .copied().unwrap_or(self.period);
+            self.active_periods.insert(period);
+            self.due_by_phase.entry((period, clock.tick % u64::from(period.get())))
+                .or_default().push((ship_id, clock.tick));
+            self.latest_binding_tick = self.latest_binding_tick.max(clock.tick);
+        }
     }
 
     /// Validate the exact due-controller set, not just the number of
