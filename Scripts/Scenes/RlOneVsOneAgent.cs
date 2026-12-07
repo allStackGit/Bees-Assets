@@ -211,6 +211,7 @@ internal sealed class RlOneVsOneAgent : Agent
                   $"weapon_slots={MaxWeaponSlots} enemy_weapon_mounts={MaxObservedEnemyWeaponMounts} " +
                   $"objective_channels={ObjectiveObservationSize} spawned_ship_control=dynamic " +
                   $"arenas={levels.Count}");
+        RlOneVsOneMultiArenaBootstrap.StartOwnedScheduler(stage);
     }
 
     private static int AgentCountKey(int side, int teamId)
@@ -579,8 +580,10 @@ internal sealed class RlOneVsOneAgent : Agent
         for (int i = 0; i < Instances.Count; i++)
         {
             var agent = Instances[i];
-            if (agent != null && agent._level == level && agent.isActiveAndEnabled &&
-                agent.AdvanceDecisionCounter())
+            if (agent == null || agent._level != level || !agent.isActiveAndEnabled)
+                continue;
+            RlMlAgentsArenaExchange.IncrementAgentStep(agent);
+            if (agent.AdvanceDecisionCounter())
                 decisions.Add(agent);
         }
     }
