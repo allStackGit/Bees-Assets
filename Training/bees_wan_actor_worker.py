@@ -1115,7 +1115,8 @@ def _prepare_structured_inference(policy, decisions, graph_cache=None, *, allow_
 
 
 def _evaluate_structured_inference(policy, decisions, ids, graph_cache=None, *, defer=False,
-                                   allow_cpu=False, prepared=None, independent_output=False):
+                                   allow_cpu=False, prepared=None, independent_output=False,
+                                   packed_reply=False):
     """Keep the vendor action/statistics contract with one output transfer.
 
     This path is limited to the exact feed-forward Bees Torch actor. Other
@@ -1146,7 +1147,8 @@ def _evaluate_structured_inference(policy, decisions, ids, graph_cache=None, *, 
             output, host = replay
             return _finish_structured_inference(
                 policy, count, output, host, defer=defer,
-                independent_output=independent_output, graph_cache=graph_cache)
+                independent_output=independent_output, graph_cache=graph_cache,
+                packed_reply=packed_reply)
     with packed_gpu_inference(policy,None,compact=True,
                               graph_staging=graph_cache.stage if use_graph else None,
                               prepared=host_plan) as packed:
@@ -1176,25 +1178,46 @@ def _evaluate_structured_inference(policy, decisions, ids, graph_cache=None, *, 
             output,host = graph_cache.execute(policy,packed,masks,forward)
         return _finish_structured_inference(policy, count, output, host,
                                             defer=defer, independent_output=independent_output,
-                                            graph_cache=graph_cache)
+                                            graph_cache=graph_cache,packed_reply=packed_reply)
+
+
+def _decode_packed_inference_reply(array,c,d):
+    from mlagents.trainers.torch_entities.action_log_probs import LogProbsTuple
+    from mlagents_envs.base_env import ActionTuple
+    raw,env,discrete,continuous_log,discrete_log,entropy=np.split(
+        array,(c,2*c,2*c+d,3*c+d,3*c+2*d),axis=1)
+    action_tuple=ActionTuple(continuous=raw,discrete=discrete)
+    return {"action":action_tuple,
+            "env_action":ActionTuple(continuous=env,discrete=action_tuple.discrete),
+            "log_probs":LogProbsTuple(continuous=continuous_log,discrete=discrete_log),
+            "entropy":entropy[:,0]}
+
+
+class _PackedInferenceReply:
+    """Serialize contiguous action rows; reconstruct the vendor ABI at receiver."""
+    def __init__(self,array,c,d):
+        self.array,self.c,self.d=array,c,d
+
+    def slice(self,start,end):
+        return type(self)(self.array[start:end],self.c,self.d)
+
+    def __reduce__(self):
+        # Inference owners can run as __main__; use the importable module's
+        # reconstruction function for cross-process pickle.
+        from bees_wan_actor_worker import _decode_packed_inference_reply as decode
+        return decode,(self.array,self.c,self.d)
 
 
 def _finish_structured_inference(policy, count, output, host, *, defer, independent_output,
-                                 graph_cache=None):
+                                 graph_cache=None,packed_reply=False):
     from mlagents.torch_utils import torch
-    from mlagents.trainers.torch_entities.action_log_probs import LogProbsTuple
-    from mlagents_envs.base_env import ActionTuple
-
     spec = policy.behavior_spec.action_spec
     c,d = int(spec.continuous_size),int(spec.discrete_size)
-    offsets = np.cumsum((c,c,d,c,d))
     def decode(host_array):
-        raw,env,discrete,continuous_log,discrete_log,entropy=np.split(host_array[:count],offsets,axis=1)
-        action_tuple=ActionTuple(continuous=raw,discrete=discrete)
-        env_tuple=ActionTuple(continuous=env,discrete=action_tuple.discrete)
-        return {"action":action_tuple,"env_action":env_tuple,
-                "log_probs":LogProbsTuple(continuous=continuous_log,discrete=discrete_log),
-                "entropy":entropy[:,0]}
+        array=host_array[:count]
+        if packed_reply:
+            return _PackedInferenceReply(array,c,d)
+        return _decode_packed_inference_reply(array,c,d)
     if defer or host is not None:
         slot = None
         if independent_output and graph_cache is not None:
@@ -1379,12 +1402,15 @@ def run_local_inference_owner(directory: Path) -> int:
                 raise ValueError("Shared inference mapping changed.")
             cursor = slot * _INFERENCE_SLOT_BYTES
             buffers = []
-            # One native copy into owner-owned storage. No NumPy array or
-            # delayed GPU transfer may reference a slot after acknowledgment.
-            with memoryview(shared_mapping) as source:
-                for size in sizes:
-                    buffers.append(bytearray(source[cursor:cursor+size]))
-                    cursor += size
+            # The collector retains each slot through every cohort reply.
+            # Host preparation copies only needed values into owned pinned
+            # inputs before issuing GPU work. Borrow the source views until
+            # then rather than cloning every IPC array on the reader thread.
+            source=memoryview(shared_mapping)
+            for size in sizes:
+                buffers.append(source[cursor:cursor+size])
+                cursor += size
+            source.release()
             decoded = pickle.loads(metadata, buffers=buffers)
             if not isinstance(decoded, tuple) or decoded[0] != "infer-async":
                 raise ValueError("Invalid shared inference message.")
@@ -1477,9 +1503,11 @@ def run_local_inference_owner(directory: Path) -> int:
         finally:
             replies.put(None)
             connection.close()
-            if shared_mapping is not None:
-                shared_mapping.close()
+            # Drain the owner's outstanding actions before dropping the
+            # mapping. Any retained array view keeps the mmap alive itself;
+            # explicit close would race an exported buffer on disconnect.
             submit(owner, ("disconnect",))
+            shared_mapping = None
 
     def accept():
         from multiprocessing import AuthenticationError
@@ -1759,7 +1787,8 @@ def run_local_inference_owner(directory: Path) -> int:
                             with torch.cuda.stream(stream):
                                 output = _evaluate_structured_inference(
                                     policy,combined,ids,graph_cache,defer=True,
-                                    prepared=host_plan, independent_output=True)
+                                    prepared=host_plan, independent_output=True,
+                                    packed_reply=True)
                         else:
                             output = _evaluate_structured_inference(
                                 policy,combined,ids,prepared=host_plan)
@@ -1807,8 +1836,10 @@ def run_local_inference_owner(directory: Path) -> int:
                 replies = []
                 for steps,_,result in group:
                     end = offset+len(steps)
-                    replies.append((result,{name:_slice_local_inference(value,offset,end)
-                                            for name,value in output.items()}))
+                    reply = (output.slice(offset,end) if isinstance(output,_PackedInferenceReply)
+                             else {name:_slice_local_inference(value,offset,end)
+                                   for name,value in output.items()})
+                    replies.append((result,reply))
                     offset = end
                 respond_completed(replies)
                 add_stage(reply_split_cpu_seconds=time.thread_time()-stage_cpu)
