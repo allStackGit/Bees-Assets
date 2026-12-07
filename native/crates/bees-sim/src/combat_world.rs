@@ -7349,8 +7349,8 @@ impl CombatWorld {
         self.pending_contacts.extend_from_slice(new_contacts);
         let integrated_id_limit = self.next_entity_id;
         let map_object_impacts = self.dispatch_projectile_obstacle_entries(dt)?;
-        let weapon_range_counts = self.refresh_weapon_range_contacts(collision_matrix);
-        self.refresh_special_weapon_contacts(collision_matrix);
+        let mut weapon_range_counts = self.refresh_weapon_range_contacts(collision_matrix);
+        self.refresh_special_weapon_contacts(collision_matrix, &mut weapon_range_counts);
         self.update_policy_projectile_near_passes(dt, integrated_id_limit);
         // Source MapBorder.OnTriggerEnter2D can end Barge.ChargeForward
         // immediately. Reuse the physics ship/obstacle entry stream before

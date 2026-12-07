@@ -220,7 +220,9 @@ impl CombatWorld {
 
     pub fn bomber_body_entries(&self) -> &[(i64, i64)] { &self.special_body_entries }
 
-    pub(super) fn refresh_special_weapon_contacts(&mut self, collisions: &CollisionMatrix) {
+    pub(super) fn refresh_special_weapon_contacts(
+        &mut self, collisions: &CollisionMatrix, map_object_counts: &mut StepCounts,
+    ) {
         self.special_body_entries.clear();
         let mut counts = StepCounts::default();
         for (&id, contacts) in &mut self.special_weapons {
@@ -229,6 +231,42 @@ impl CombatWorld {
             let body = &self.physics.ships()[index];
             let active = body.active && !ship.vitals.is_dead() && !self.policy_ship_runtime.contains_key(&id);
             let pose = Pose { position: body.motion.position, rotation_degrees: body.motion.rotation_degrees };
+            // Every Unity Weapon.RangeCollider contributes MapObject
+            // visibility. Turrets are handled by the ordinary range pass;
+            // Barge Charge is the sole special weapon with that collider.
+            // Bombers' ProximityCollider is a separate gameplay trigger and
+            // must not reveal objects outside a weapon range.
+            if !self.map_objects.is_empty() {
+                if let Some(range) = contacts.spec.charge_range
+                    .filter(|range| range.enabled && body.active && !ship.vitals.is_dead())
+                {
+                    let visible = self.range_visible_map_objects_by_side
+                        .entry(ship.side).or_default();
+                    if visible.len() < self.map_objects.len() {
+                        let center = pose.transform_point(range.offset);
+                        map_object_counts.weapon_range_map_object_grid_rebuilds += u64::from(
+                            self.physics.circle_obstacle_contact_candidates(
+                                center, range.radius, &mut self.weapon_range_candidates,
+                            ),
+                        );
+                        map_object_counts.weapon_range_map_object_candidates +=
+                            self.weapon_range_candidates.len() as u64;
+                        for &obstacle_index in &self.weapon_range_candidates {
+                            let obstacle = &self.physics.obstacles()[obstacle_index];
+                            if self.map_objects.contains_key(&obstacle.id) &&
+                                !visible.contains(&obstacle.id) &&
+                                collisions.allows(range.layer, obstacle.layer)
+                            {
+                                map_object_counts.weapon_range_map_object_exact_tests += 1;
+                                if obstacle.primary_overlaps_circle(center, range.radius) {
+                                    visible.insert(obstacle.id);
+                                    self.range_visible_map_objects.insert(obstacle.id);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             for (spec, cache) in [(contacts.spec.charge_range, &mut contacts.charge),
                 (contacts.spec.proximity, &mut contacts.proximity)] {
                 if let Some(spec) = spec {
