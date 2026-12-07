@@ -189,10 +189,16 @@ impl CombatWorld {
         self.rendered_game_clock = true;
     }
 
-    /// Advance only non-policy gameplay Scouts on Unity's wall clock.
+    /// Advance interactive gameplay Scouts on Unity's wall clock. Policy
+    /// control changes who chooses the action, not the Scout's source clock.
     pub fn advance_realtime_game_scout_cooldowns(&mut self, dt: f32) {
         if !self.realtime_game_scout_clock || !dt.is_finite() || dt <= 0.0 { return; }
         for scout in self.game_scout_runtime.values_mut() {
+            scout.remaining_cooldown = (scout.remaining_cooldown - dt).max(0.0);
+        }
+        for runtime in self.policy_ship_runtime.values_mut() {
+            let Some(PolicyShipSpecial::Scout(scout)) = runtime.special.as_mut()
+                else { continue };
             scout.remaining_cooldown = (scout.remaining_cooldown - dt).max(0.0);
         }
     }
@@ -514,11 +520,9 @@ impl CombatWorld {
                 runtime.remaining_cooldown =
                     (runtime.remaining_cooldown - dt).max(0.0);
             }
-        }
-        for runtime in self.policy_ship_runtime.values_mut() {
-            let Some(PolicyShipSpecial::Scout(scout)) =
-                runtime.special.as_mut() else { continue };
-            if scout.remaining_cooldown > 0.0 {
+            for runtime in self.policy_ship_runtime.values_mut() {
+                let Some(PolicyShipSpecial::Scout(scout)) =
+                    runtime.special.as_mut() else { continue };
                 scout.remaining_cooldown =
                     (scout.remaining_cooldown - dt).max(0.0);
             }
