@@ -3126,7 +3126,7 @@ impl BattleCatalog {
             self.battles.iter().filter_map(|entry| entry.mission.as_ref())
                 .any(|mission| mission.preparation.is_some())
         {
-            let imported = super::UnityLibraryProgress::for_career(output, campaign);
+            let imported = super::UnityLibraryProgress::for_career(output, campaign)?;
             progress.imported_codex = imported.codex_known;
             // Unity's Challenge squad editor uses faction-visible ships;
             // only Campaign uses the separate UnlockedCampaignShips set.

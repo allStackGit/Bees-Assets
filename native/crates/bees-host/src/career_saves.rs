@@ -98,6 +98,10 @@ pub(super) fn base_for_output(root: &Path) -> &Path {
     library_career(root).map_or(root, |(base, _)| base)
 }
 
+pub(super) fn generation_for_output(root: &Path) -> Option<u32> {
+    library_career(root).map(|(_, generation)| generation)
+}
+
 /// CLI callers keep using the stable library career directory after a reset.
 /// Explicit generations can still be inspected directly and the writer lease
 /// rejects mutations of archived generations.

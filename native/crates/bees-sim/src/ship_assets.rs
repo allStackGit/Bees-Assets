@@ -16,6 +16,8 @@ const ASSET_JSON: &str = include_str!(concat!(
     "/../../assets/ship-colliders.json"
 ));
 pub const SHIP_TYPE_COUNT: usize = 24;
+/// Unity ConfigData.ShipTypes.Gunship, the initial Campaign ship unlock.
+pub const GUNSHIP_TYPE: u8 = 13;
 /// ConfigData.ShipTypes.Beacon in the same frozen native asset catalog.
 pub const BEACON_TYPE: u8 = 1;
 /// Unity ConfigData.ShipTypes.HumanTarget: Titania II's protected base hull.

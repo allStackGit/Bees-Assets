@@ -228,15 +228,29 @@ impl UnityLibraryProgress {
         Ok(kinds)
     }
 
-    pub fn for_career(output: &Path, identity: &str) -> Self {
+    pub fn for_career(output: &Path, identity: &str) -> io::Result<Self> {
+        let generation = super::career_saves::generation_for_output(output);
         let output = super::career_saves::base_for_output(output);
         let Some(group) = output.parent().filter(|_|
             output.file_name().is_some_and(|name| name == identity))
-        else { return Self::default() };
+        else { return Ok(Self::default()) };
         if group.file_name().is_none_or(|name| name != "campaigns" && name != "challenges") {
-            return Self::default();
+            return Ok(Self::default());
         }
-        group.parent().map(Self::load).unwrap_or_default()
+        let mut profile = group.parent().map(Self::load).unwrap_or_default();
+        if generation.is_some_and(|generation| generation > 0) &&
+            identity != "original-human-challenge"
+        {
+            // Unity ResetCampaign restores Scout/Gunship access and clears
+            // the campaign contact flag. Shared Codex/FreePlay unlocks stay
+            // global, while each restarted native career begins anew.
+            let mut starting_ships = vec![bees_sim::combat_world::SCOUT_TYPE,
+                bees_sim::ship_assets::GUNSHIP_TYPE];
+            starting_ships.sort_unstable();
+            profile.campaign_unlocked_ships = Some(starting_ships);
+            profile.has_met_scientists = Some(false);
+        }
+        Ok(profile)
     }
 
     pub fn import(source: &Path, save_root: &Path) -> io::Result<()> {
