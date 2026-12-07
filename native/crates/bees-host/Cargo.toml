@@ -39,8 +39,14 @@ sha2 = "0.10"
 # lossless codec; reliable commands and legacy clients stay plain JSON.
 lz4_flex = { version = "=0.11.6", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
 base64 = "0.22"
-
-minifb = { version = "0.29", optional = true, default-features = false, features = ["x11"] }
 # Client-only cross-platform audio output; the native/headless binary
 # never links an audio driver or allocates a decoder.
 rodio = { version = "0.19", optional = true, default-features = false, features = ["playback", "symphonia-mp3"] }
+
+# Linux uses X11; Windows uses minifb's native backend and must not enable
+# the Linux window-system feature in the same client build.
+[target.'cfg(target_os = "linux")'.dependencies]
+minifb = { version = "0.29", optional = true, default-features = false, features = ["x11"] }
+
+[target.'cfg(windows)'.dependencies]
+minifb = { version = "0.29", optional = true, default-features = false }
