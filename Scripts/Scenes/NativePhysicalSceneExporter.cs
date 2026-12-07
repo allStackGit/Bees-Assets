@@ -1599,6 +1599,12 @@ internal static class NativePhysicalSceneExporter
         }
         foreach (PhysicalCaptureReference capture in captures)
             MergeCapture(merged, positions, capture);
+        merged.Sort((left, right) => {
+            int order = left.source_level_options_id.CompareTo(right.source_level_options_id);
+            if (order != 0) return order;
+            order = StringComparer.Ordinal.Compare(left.sha256, right.sha256);
+            return order != 0 ? order : StringComparer.Ordinal.Compare(left.file, right.file);
+        });
 
         string json = JsonUtility.ToJson(new PhysicalCaptureIndex { captures = merged }, true) + "\n";
         byte[] encoded = new UTF8Encoding(false).GetBytes(json);
