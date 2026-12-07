@@ -1244,6 +1244,7 @@ impl NativePhysicalScene {
                     is_aligned_with_target: false,
                     manual_target: None,
                     target_ship_id: None,
+                    target_asteroid_id: None,
                     target_point: Vec2::ZERO,
                     targeting_timer_elapsed: 0.0,
                 });

@@ -116,6 +116,7 @@ pub struct NativeAuthoredTurret {
     pub is_aligned_with_target: bool,
     pub manual_target: Option<Vec2>,
     pub target_ship_id: Option<i64>,
+    pub target_asteroid_id: Option<i64>,
     pub target_point: Vec2,
     pub targeting_timer_elapsed: f32,
 }
@@ -1017,6 +1018,10 @@ pub(crate) fn spawn_authored_ship(
         }
         if let Some(target_id) = turret.target_ship_id {
             combat.restore_turret_target_ship(ship.entity_id, turret.slot, target_id)
+                .map_err(NativeSceneBuildError::Combat)?;
+        }
+        if let Some(target_id) = turret.target_asteroid_id {
+            combat.restore_turret_target_asteroid(ship.entity_id, turret.slot, target_id)
                 .map_err(NativeSceneBuildError::Combat)?;
         }
     }

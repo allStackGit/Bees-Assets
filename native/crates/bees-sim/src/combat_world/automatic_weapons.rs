@@ -150,11 +150,12 @@ impl CombatWorld {
             .map(|_| self.physics.obstacles()[index].pose.position)
     }
 
-    fn live_automatic_asteroid(&self, id: i64) -> Option<usize> {
+    pub(super) fn live_automatic_asteroid(&self, id: i64) -> Option<usize> {
         let index = *self.obstacle_by_id.get(&id)?;
         let body = &self.physics.obstacles()[index];
-        (body.active && self.obstacles[index].vitals
-            .is_some_and(|vitals| !vitals.is_dead && vitals.health > 0)).then_some(index)
+        (body.active && self.obstacles[index].kind == ObstacleKind::CollisionAsteroid &&
+            self.obstacles[index].vitals
+            .is_some_and(|vitals| !vitals.is_dead)).then_some(index)
     }
 
     pub(super) fn refresh_automatic_asteroid_target(&self, ship_id: i64, mount: &mut MountedTurret) {

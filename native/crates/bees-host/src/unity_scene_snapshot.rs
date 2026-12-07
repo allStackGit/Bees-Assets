@@ -1082,6 +1082,8 @@ struct UnityTurret {
     #[serde(default)]
     target_ship_id: i64,
     #[serde(default)]
+    target_asteroid_id: i64,
+    #[serde(default)]
     target_point: UnityVec2,
     #[serde(default)]
     targeting_timer_elapsed: f32,
@@ -6310,6 +6312,14 @@ impl NativePhysicalScene {
                 Some((min as f32, max as f32)),
             _ => return Err(NativeSnapshotError::InvalidCameraZoom),
         };
+        let source_shard_ids = raw.obstacles.iter()
+            .filter(|obstacle| obstacle.is_shard)
+            .map(|obstacle| obstacle.entity_id)
+            .collect::<HashSet<_>>();
+        let source_asteroid_ids = raw.obstacles.iter()
+            .filter(|obstacle| obstacle.kind == "full-asteroid")
+            .map(|obstacle| obstacle.entity_id)
+            .collect::<HashSet<_>>();
         let mut entities = Vec::with_capacity(
             raw.ships.len().saturating_add(raw.obstacles.len())
                 .saturating_add(raw.map_objects.len())
@@ -6546,6 +6556,10 @@ impl NativePhysicalScene {
                     weapon.targeting_passes > 3 ||
                     weapon.target_ship_id < 0 ||
                     (weapon.is_firing_manually && weapon.target_ship_id != 0) ||
+                    weapon.target_asteroid_id < 0 ||
+                    (weapon.target_asteroid_id > 0 &&
+                        (!source_asteroid_ids.contains(&weapon.target_asteroid_id) ||
+                         weapon.is_firing_manually || weapon.target_ship_id != 0)) ||
                     !weapon.target_point.into_vec().is_finite() ||
                     !weapon.targeting_timer_elapsed.is_finite() ||
                     weapon.targeting_timer_elapsed < 0.0 ||
@@ -6589,6 +6603,8 @@ impl NativePhysicalScene {
                         !weapon.is_rl_controlled).then_some(weapon.target_point.into_vec()),
                     target_ship_id: (weapon.target_ship_id > 0)
                         .then_some(weapon.target_ship_id),
+                    target_asteroid_id: (weapon.target_asteroid_id > 0)
+                        .then_some(weapon.target_asteroid_id),
                     target_point: weapon.target_point.into_vec(),
                     targeting_timer_elapsed: weapon.targeting_timer_elapsed,
                     spec: NativeTurretSpec {
@@ -6784,10 +6800,6 @@ impl NativePhysicalScene {
         if fleet_values.is_empty() {
             return Err(NativeSnapshotError::InvalidLevelBounds);
         }
-        let source_shard_ids = raw.obstacles.iter()
-            .filter(|obstacle| obstacle.is_shard)
-            .map(|obstacle| obstacle.entity_id)
-            .collect::<HashSet<_>>();
         for obstacle in raw.obstacles {
             if obstacle.entity_id <= 0 || !seen.insert(obstacle.entity_id) {
                 return Err(NativeSnapshotError::DuplicateEntity(obstacle.entity_id));

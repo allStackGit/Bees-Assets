@@ -208,7 +208,7 @@ internal static class NativePhysicalSceneExporter
         public byte targeting_passes;
         public bool ready_to_fire, is_aligned_with_target;
         public bool is_firing_manually, is_rl_controlled;
-        public long target_ship_id;
+        public long target_ship_id, target_asteroid_id;
         public Vector2 target_point;
         public float targeting_timer_elapsed;
         public string fire_pattern;
@@ -2277,6 +2277,9 @@ internal static class NativePhysicalSceneExporter
                 is_rl_controlled = turret.IsRlControlled,
                 target_ship_id = !turret.IsFiringManually && turret.TargetShip != null &&
                     !turret.TargetShip.IsDead ? turret.TargetShip.Id : 0,
+                target_asteroid_id = turret.IsFiringAtAsteroid && turret.HasTargetAsteroid &&
+                    turret.TargetAsteroid != null && !turret.TargetAsteroid.IsDead &&
+                    turret.TargetAsteroid.HasEnteredMap ? turret.TargetAsteroid.Id : 0,
                 target_point = turret.TargetPoint,
                 targeting_timer_elapsed = targetingTimerElapsed,
                 fire_pattern = pattern
