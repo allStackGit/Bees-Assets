@@ -1783,6 +1783,16 @@ internal static class NativePhysicalSceneExporter
                 target_entity_ids = heal.TargetBeehives.Select(beehive => beehive.Id).ToList(),
             };
 
+        if (command is Mining mining &&
+            command.CommandType == ConfigData.CommandTypes.Mining &&
+            !command.HasEnemy && mining.TargetAstroid != null &&
+            !mining.TargetAstroid.IsDead && mining.TargetAstroid.Level == level &&
+            mining.TargetAstroid.Id > 0)
+            return new SourceScriptedCommand {
+                kind = "mining",
+                target_entity_id = mining.TargetAstroid.Id,
+            };
+
         if (command is Retreat &&
             command.CommandType == ConfigData.CommandTypes.Retreat &&
             command.HasEnemy && command.EnemySquad != null &&

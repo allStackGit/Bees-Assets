@@ -8011,7 +8011,8 @@ impl NativePhysicalScene {
                 let mut orders = Vec::with_capacity(squad.initial_scripted_queue.len());
                 for command in &squad.initial_scripted_queue {
                     if command.target_entity_id != 0 &&
-                        (raw.schema_version < 47 || command.kind != "full-retreat") {
+                        (raw.schema_version < 47 ||
+                         !matches!(command.kind.as_str(), "full-retreat" | "mining")) {
                         return Err(NativeSnapshotError::InvalidScriptedQueue);
                     }
                     if !command.target_entity_ids.is_empty() &&
@@ -8097,6 +8098,16 @@ impl NativePhysicalScene {
                             ship_sides.get(&command.target_entity_id) == Some(&squad.side) =>
                             crate::policy_only_metadata::NativeScriptedOrder::FullRetreat {
                                 warp_gate_id: command.target_entity_id,
+                            },
+                        "mining" if raw.schema_version >= 47 &&
+                            command.target_entity_id > 0 && command.target_squad_item_id == 0 &&
+                            command.target_entity_ids.is_empty() && command.range == 0.0 &&
+                            command.destination.x == 0.0 && command.destination.y == 0.0 &&
+                            entities.iter().any(|entity| matches!(entity,
+                                NativeAuthoredEntity::MiningAsteroid { obstacle, .. }
+                                    if obstacle.entity_id == command.target_entity_id)) =>
+                            crate::policy_only_metadata::NativeScriptedOrder::Mining {
+                                asteroid_id: command.target_entity_id,
                             },
                         "heal" if raw.schema_version >= 47 &&
                             command.target_entity_id == 0 && command.target_squad_item_id == 0 &&
