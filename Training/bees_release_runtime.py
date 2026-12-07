@@ -38,6 +38,7 @@ REQUIRED_RUNTIME_FILES = (
     "bees_mlagents_learn.py",
     "bees_mlagents_ppo_compat.py",
     "bees_mlagents_structured_policy.py",
+    "bees_native_observation_pack.py",
     "bees_circular_aim.py",
     "bees_mlagents_factorized_poca.py",
     "bees_runtime_capacity.py",
