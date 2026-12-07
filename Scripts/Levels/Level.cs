@@ -15,6 +15,7 @@ using UnityEngine.Events;
 using UnityEngine.EventSystems;
 using UnityEngine.Playables;
 using UnityEngine.Rendering;
+using UnityEngine.SceneManagement;
 using UnityEngine.UI;
 
 namespace Assets.Scripts.Levels
@@ -25,6 +26,38 @@ namespace Assets.Scripts.Levels
     public partial class Level: MonoBehaviour
     {
         public GameState State;
+
+        // Gameplay time belongs to the Level. The ordinary scene loop
+        // retains Unity's frame/fixed-frame semantics until a scheduler
+        // explicitly takes ownership of this arena's clock.
+        private double? _ownedSimulationTime;
+        private float _ownedSimulationDelta;
+        internal float SimulationTime => _ownedSimulationTime.HasValue
+            ? (float)_ownedSimulationTime.Value : Time.time;
+        internal float SimulationDeltaTime => _ownedSimulationTime.HasValue
+            ? _ownedSimulationDelta : Time.deltaTime;
+
+        internal void OwnSimulationClock(double initialTime, float fixedDelta)
+        {
+            if (double.IsNaN(initialTime) || double.IsInfinity(initialTime) ||
+                float.IsNaN(fixedDelta) || float.IsInfinity(fixedDelta) || fixedDelta <= 0f ||
+                _ownedSimulationTime.HasValue)
+                throw new InvalidOperationException("Invalid arena simulation clock ownership.");
+            _ownedSimulationTime = initialTime;
+            _ownedSimulationDelta = fixedDelta;
+        }
+
+        internal void AdvanceOwnedSimulationClock()
+        {
+            if (!_ownedSimulationTime.HasValue)
+                throw new InvalidOperationException("Arena simulation clock is not owned.");
+            _ownedSimulationTime += _ownedSimulationDelta;
+        }
+
+        // Use the physics world that actually owns this Level, not the
+        // process-wide default world. All current Levels are still in the
+        // default scene until independent scene ownership is implemented.
+        internal PhysicsScene2D ArenaPhysicsScene => gameObject.scene.GetPhysicsScene2D();
         // If the Hive Mind is active, get commands from the server.
         // Dedicated ML-Agents training is owned by the RlOneVsOne policy adapters.
         public bool HasObstacles, ActivateCollisionAsteroids, ActivateMining, ActivateFogOfWar, ActivateLoadingShipsMidLevel;
