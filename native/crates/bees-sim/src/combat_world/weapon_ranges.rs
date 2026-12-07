@@ -28,6 +28,15 @@ impl WeaponRangeContacts {
         self.revision = self.revision.saturating_add(1);
         true
     }
+    pub(super) fn remove_retired(&mut self, mut live: impl FnMut(i64) -> bool) {
+        let mut removed = 0u64;
+        self.ships.retain(|&id| {
+            if live(id) { true } else { removed += 1; false }
+        });
+        if removed == 0 { return; }
+        self.membership.retain(|&id, _| live(id));
+        self.revision = self.revision.saturating_add(removed);
+    }
     pub(super) fn ids(&self) -> &[i64] { &self.ships }
     pub(super) fn revision(&self) -> u64 { self.revision }
     pub(super) fn contains(&self, ship_id: i64) -> bool { self.membership.contains_key(&ship_id) }

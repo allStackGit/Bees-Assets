@@ -2040,6 +2040,13 @@ impl CombatWorld {
             for contacts in &mut weapons.range_contacts {
                 self.pending_weapon_range_exits += u64::from(contacts.remove(victim_id));
             }
+            for mount in weapons.turrets.iter_mut().flatten() {
+                if let Some(automatic) = mount.automatic.as_deref_mut() {
+                    if automatic.target == Some(victim_id) {
+                        automatic.target = None;
+                    }
+                }
+            }
         }
         self.ship_target_front_offsets.remove(&victim_id);
         self.ship_collision_profiles.remove(&victim_id);
@@ -2618,6 +2625,34 @@ impl CombatWorld {
             !pending.valid_recovery(&self.projectile_assets)
         ) {
             return Err(CombatWorldError::InvalidRecoveryCheckpoint);
+        }
+        // Older checkpoints can retain positive target IDs after the
+        // referenced entity was retired. Normalize only those dead target
+        // handles; all live aim, cooldown, range and projectile state stays
+        // exactly as saved.
+        let live_asteroid = |id| obstacle_by_id.get(&id).is_some_and(|&index|
+            snapshot.obstacles[index].kind == ObstacleKind::CollisionAsteroid &&
+            physics.obstacles()[index].active &&
+            snapshot.obstacles[index].vitals
+                .is_some_and(|vitals| !vitals.is_dead && vitals.health > 0)
+        );
+        for weapons in snapshot.weapons.values_mut() {
+            if weapons.manual_map_object
+                .is_some_and(|id| !snapshot.map_objects.contains_key(&id)) {
+                weapons.manual_map_object = None;
+            }
+            for contacts in &mut weapons.range_contacts {
+                contacts.remove_retired(|id| live(id));
+            }
+            for mount in weapons.turrets.iter_mut().flatten() {
+                let Some(automatic) = mount.automatic.as_deref_mut() else { continue };
+                if automatic.target.is_some_and(|id| !live(id)) {
+                    automatic.target = None;
+                }
+                if automatic.target_asteroid.is_some_and(|id| !live_asteroid(id)) {
+                    automatic.target_asteroid = None;
+                }
+            }
         }
         // Bomb, Charge and proximity contact memory must continue from
         // the original authored weapon, not a newly generated range.
@@ -6904,6 +6939,19 @@ impl CombatWorld {
             vitals.is_dead = true;
         }
         self.physics.retire_obstacle(index);
+        // Unity destroys the referenced asteroid object as part of this
+        // lifecycle, so turrets can no longer retain it as their live aim.
+        // Clear the equivalent cached native identity immediately rather
+        // than waiting for each weapon's next targeting timer pass.
+        for weapons in self.ship_weapons.values_mut() {
+            for mount in weapons.turrets.iter_mut().flatten() {
+                if let Some(automatic) = mount.automatic.as_deref_mut() {
+                    if automatic.target_asteroid == Some(entity_id) {
+                        automatic.target_asteroid = None;
+                    }
+                }
+            }
+        }
         self.navigation_geometry_epoch = self.navigation_geometry_epoch.wrapping_add(1);
         self.discovery.retire(DiscoveryKind::Obstacle, entity_id);
         self.obstacle_by_id.remove(&entity_id);
