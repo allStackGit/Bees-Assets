@@ -3516,7 +3516,6 @@ fn draw(pixels: &mut [u32], state: Option<&Value>, camera: Option<NativeCamera>,
                             Some(false)
                         } else {
                             hull.fill_source_obstacle(pixels, camera, color, alpha);
-                            hull.draw(pixels, camera, color);
                             Some(true)
                         }
                     } else if let Some((color, alpha)) = source_tint {
