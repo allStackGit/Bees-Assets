@@ -1580,11 +1580,51 @@ internal static class NativePhysicalSceneExporter
     {
         string directory = PhysicalExportDirectory();
         Directory.CreateDirectory(directory);
-        string json = JsonUtility.ToJson(new PhysicalCaptureIndex { captures = captures }, true) + "\n";
+        string path = Path.Combine(directory, "native-physical-capture-index.json");
+        var merged = new List<PhysicalCaptureReference>();
+        var positions = new Dictionary<int, int>();
+        if (File.Exists(path))
+        {
+            PhysicalCaptureIndex previous = JsonUtility.FromJson<PhysicalCaptureIndex>(
+                File.ReadAllText(path, Encoding.UTF8));
+            if (previous == null || previous.schema_version != 1 ||
+                previous.kind != "bees_native_physical_capture_index" ||
+                previous.captures == null)
+            {
+                throw new InvalidDataException(
+                    "Existing native physical capture index is invalid: " + path);
+            }
+            foreach (PhysicalCaptureReference capture in previous.captures)
+                MergeCapture(merged, positions, capture);
+        }
+        foreach (PhysicalCaptureReference capture in captures)
+            MergeCapture(merged, positions, capture);
+
+        string json = JsonUtility.ToJson(new PhysicalCaptureIndex { captures = merged }, true) + "\n";
         byte[] encoded = new UTF8Encoding(false).GetBytes(json);
-        WriteSnapshotAtomically(
-            Path.Combine(directory, "native-physical-capture-index.json"), encoded,
-            File.Exists(Path.Combine(directory, "native-physical-capture-index.json")));
+        WriteSnapshotAtomically(path, encoded, File.Exists(path));
+    }
+
+    private static void MergeCapture(
+        List<PhysicalCaptureReference> captures,
+        Dictionary<int, int> positions,
+        PhysicalCaptureReference capture)
+    {
+        if (capture == null)
+            throw new InvalidDataException("Native physical capture index contains a null entry.");
+        // A campaign mission ID has one current source capture. Re-exporting
+        // that mission updates its index entry while retaining all other
+        // missions captured in earlier Unity sessions. Uncatalogued scenes
+        // (ID -1) remain separate entries because they have no stable key.
+        if (capture.source_level_options_id >= 0 &&
+            positions.TryGetValue(capture.source_level_options_id, out int position))
+        {
+            captures[position] = capture;
+            return;
+        }
+        if (capture.source_level_options_id >= 0)
+            positions.Add(capture.source_level_options_id, captures.Count);
+        captures.Add(capture);
     }
 
     private static void WriteSnapshotAtomically(string path, byte[] bytes, bool replaceExisting)
