@@ -94,6 +94,23 @@ if _PACKED_FEATURE_TRITON:
         tl.store(output + output_start + offset, value, mask=valid)
 
 
+class CompactPreparationWorkspace:
+    """Worker-local reusable host lookup; never exposed to retained chunks."""
+    def __init__(self):
+        self.storage = np.empty(0,dtype=np.int32)
+
+    def lookup(self,rows,blocks):
+        size = rows*blocks
+        # Keep a small fixed cache per worker; exceptional cohorts allocate
+        # temporary storage rather than permanently growing all workers.
+        if size>1024*1024:
+            return np.empty((rows,blocks),dtype=np.int32)
+        if len(self.storage)<size:
+            self.storage = np.empty(min(1024*1024,max(size,2*len(self.storage),16384)),
+                                    dtype=np.int32)
+        return self.storage[:size].reshape(rows,blocks)
+
+
 class CompactObservationPool:
     def __init__(self, width, offsets, positions, values):
         self.width = int(width)
@@ -252,8 +269,18 @@ class CompactObservationPool:
         return cls(width, offsets, positions, torch.from_numpy(values))
 
     @classmethod
-    def from_rows(cls, rows, width, *, max_bytes, table=None, require_savings=True):
-        """Pack rows or exact typed wire row IDs in bounded native runs."""
+    def from_rows(cls, rows, width, *, max_bytes, table=None, require_savings=True,
+                  segment_ends=None):
+        """Pack rows or typed wire IDs in bounded native runs.
+
+        Optional segment ends retain independently addressable trajectory
+        pools in one allocation, with a separate zero sentinel per segment.
+        """
+        if segment_ends is not None:
+            segment_ends = np.asarray(segment_ends,dtype=np.int64)
+            if (table is None or not len(segment_ends) or segment_ends[-1]!=len(rows)
+                    or segment_ends[0]<=0 or np.any(np.diff(segment_ends)<=0)):
+                raise ValueError("Invalid typed observation segment boundaries.")
         from bees_wan_transport import CollectorObservation
 
         blocks = (width+BLOCK-1)//BLOCK
@@ -301,10 +328,12 @@ class CompactObservationPool:
                 return table.values[int(table.offsets[lo]):int(table.offsets[lo+len(chunk)])].view(np.uint32)
             # Only noncontiguous rows need a bounded gather. Join exact
             # byte slices rather than building a dense/scattered float array.
-            data = memoryview(table.values)
-            return np.frombuffer(b"".join(
-                data[int(table.offsets[i]):int(table.offsets[i+1])]
-                for i in chunk.tolist()),dtype=np.uint32)
+            starts = table.offsets[chunk]//4
+            lengths = table.offsets[chunk+1]//4-starts
+            ends = np.cumsum(lengths,dtype=np.int64)
+            indices = np.repeat(starts-(ends-lengths),lengths)
+            indices += np.arange(int(ends[-1]),dtype=np.int64)
+            return table.values.view(np.uint32)[indices]
 
         def dense_blocks(chunk):
             dense = np.stack(chunk).view(np.uint32)
@@ -338,11 +367,13 @@ class CompactObservationPool:
             np.cumsum(counts,out=offsets[start+1:stop+1])
             offsets[start+1:stop+1] += reserved
             reserved = int(offsets[stop])
-        size = offsets.nbytes+reserved*(BLOCK*4+2)+BLOCK*4
+        sentinels = 1 if segment_ends is None else len(segment_ends)
+        size = offsets.nbytes+reserved*(BLOCK*4+2)+sentinels*BLOCK*4
         if size>max_bytes or (require_savings and size*4>len(rows)*width*4*3):
             return None
         positions = np.empty(reserved,dtype=np.uint16)
-        values = np.empty((reserved+1,BLOCK),dtype=np.float32)
+        values = (np.empty((reserved+1,BLOCK),dtype=np.float32) if segment_ends is None
+                  else np.zeros((reserved+sentinels,BLOCK),dtype=np.float32))
         count = 0
         for start,stop,chunk in runs():
             first = chunk[0]
@@ -367,9 +398,16 @@ class CompactObservationPool:
                 unique = block_ids[boundary]
                 inverse = np.cumsum(boundary,dtype=np.int64)-1
                 end = count+len(unique)
-                packed = values[count:end].view(np.uint32)
-                packed.fill(0)
-                packed[inverse,scalars%BLOCK] = bits
+                if segment_ends is None:
+                    packed = values[count:end].view(np.uint32)
+                    packed.fill(0)
+                    packed[inverse,scalars%BLOCK] = bits
+                else:
+                    # Each logical block is shifted past preceding segment
+                    # sentinels. Vectorize across trajectory boundaries.
+                    segment = np.searchsorted(segment_ends,start+unique//blocks,side="right")
+                    destination = count+inverse+segment[inverse]
+                    values.view(np.uint32)[destination,scalars%BLOCK] = bits
                 positions[count:end] = unique%blocks
                 counts = np.bincount(unique//blocks,minlength=len(chunk))
             elif isinstance(first,CompactObservationRow):
@@ -401,6 +439,16 @@ class CompactObservationPool:
             np.cumsum(counts,out=offsets[start+1:stop+1])
             offsets[start+1:stop+1] += count
             count = end
+        if segment_ends is not None:
+            result = []
+            first = 0
+            backing = torch.from_numpy(values)
+            for segment,last in enumerate(segment_ends.tolist()):
+                lo,hi = int(offsets[first]),int(offsets[last])
+                result.append(cls(width,offsets[first:last+1]-lo,
+                                  positions[lo:hi],backing[lo+segment:hi+segment+1]))
+                first = last
+            return result
         values[count].fill(0)
         if count!=reserved:
             positions = positions[:count].copy()
@@ -411,10 +459,14 @@ class CompactObservationPool:
     def from_collector_rows(cls, rows, width, *, max_bytes):
         return cls.from_rows(rows,width,max_bytes=max_bytes)
 
-    def cpu_lookup(self):
+    def cpu_lookup(self, *, workspace=None):
         if self.device.type != "cpu":
             raise ValueError("Compact host lookup requires CPU storage.")
-        lookup = np.full((len(self),self.blocks),len(self.positions),dtype=np.int32)
+        if workspace is None:
+            lookup = np.empty((len(self),self.blocks),dtype=np.int32)
+        else:
+            lookup = workspace.lookup(len(self),self.blocks)
+        lookup.fill(len(self.positions))
         rows = np.repeat(np.arange(len(self),dtype=np.int64),np.diff(self.offsets))
         lookup[rows,self.positions] = np.arange(len(self.positions),dtype=np.int32)
         return lookup
@@ -424,6 +476,30 @@ class CompactObservationPool:
             lookup = self.cpu_lookup()
         columns = np.asarray(columns,dtype=np.int64)
         return self.values.detach().numpy()[lookup[rows,columns//BLOCK],columns%BLOCK]
+
+    @staticmethod
+    def focal_moments_batch(pools,counts):
+        """One native reduction per block column across a bounded cohort."""
+        if len(pools)==1:
+            return [pools[0].focal_moments(counts[0])]
+        blocks,width = pools[0].blocks,pools[0].width
+        ends = [int(pool.offsets[count]) for pool,count in zip(pools,counts)]
+        positions = np.concatenate([pool.positions[:end].astype(np.int64)+i*blocks
+                                    for i,(pool,end) in enumerate(zip(pools,ends))])
+        values = np.concatenate([pool.values[:end].detach().numpy()
+                                 for pool,end in zip(pools,ends)],axis=0)
+        size = len(pools)*blocks
+        sums = np.empty((size,BLOCK),dtype=np.float64)
+        squares = np.empty_like(sums)
+        for column in range(BLOCK):
+            x = values[:,column].astype(np.float64)
+            sums[:,column] = np.bincount(positions,weights=x,minlength=size)
+            squares[:,column] = np.bincount(positions,weights=x*x,minlength=size)
+        mean = sums.reshape(len(pools),-1)[:,:width]/np.asarray(counts)[:,None]
+        square_sum = squares.reshape(len(pools),-1)[:,:width]
+        m2 = np.maximum(0.,square_sum-np.asarray(counts)[:,None]*mean*mean)
+        finite = np.isfinite(mean).all(axis=1)&np.isfinite(square_sum).all(axis=1)
+        return [(mean[i],m2[i]) if ok else None for i,ok in enumerate(finite)]
 
     def focal_moments(self, count):
         """Accumulate float64 sufficient statistics without dense zero rows."""

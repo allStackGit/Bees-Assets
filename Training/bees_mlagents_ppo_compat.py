@@ -4112,7 +4112,8 @@ def _select_poca_ragged_group_obs(
     ]
 
 
-def _prepare_poca_compact_chunk(policy,pool,count,lookups,bound, *, table=None, row_ids=None):
+def _prepare_poca_compact_chunk(policy,pool,count,lookups,bound, *, table=None, row_ids=None,
+                                workspace=None, prepared_moments=None, moments_prepared=False):
     """Derive all sidecar metadata from consumed columns and occupied blocks."""
     import numpy as np
     from bees_poca_compact_observations import PreparedObservationChunks, WeaponSetIndex
@@ -4125,7 +4126,7 @@ def _prepare_poca_compact_chunk(policy,pool,count,lookups,bound, *, table=None, 
     )
     if not _is_bees_action_spec(policy.behavior_spec.action_spec):
         return None
-    lookup = pool.cpu_lookup()
+    lookup = pool.cpu_lookup(workspace=workspace)
     rows = np.arange(len(pool),dtype=np.int64)[:,None]
     families = {
         "parent": (PARENT_START,1,PARENT_SIZE),
@@ -4161,12 +4162,127 @@ def _prepare_poca_compact_chunk(policy,pool,count,lookups,bound, *, table=None, 
                                     rtol=0.,atol=1.e-5)&(phase>1.e-6))).astype(np.float32)
     weapons = WeaponSetIndex.build([(pool,None)],presence,
                    max_bytes=min(bound,32*1024**2),retain_keys=True,compact_lookup=lookup)
-    moments = pool.focal_moments(count) if policy.network_settings.normalize else None
+    moments = (prepared_moments if moments_prepared else
+               pool.focal_moments(count) if policy.network_settings.normalize else None)
     return {"pool":pool,"rows":count,"groups":lookups,"limits":limits,
             "presence":presence,"weapons":weapons,"movement":movement,
             "normalization_moments":moments,"faction":faction.copy(),
             "fingerprints":PreparedObservationChunks.fingerprints(
                 pool,table=table,row_ids=row_ids) if lookups.shape[1] else None}
+
+
+def _poca_typed_observation_plan(buffer):
+    """Exact focal-first row selection for an immutable typed trajectory."""
+    import numpy as np
+    from mlagents.trainers.trajectory import ObsUtil,GroupObsUtil
+
+    count = buffer.num_experiences
+    focal = buffer[ObsUtil.get_name_at(0)]
+    groups = buffer[GroupObsUtil.get_name_at(0)]
+    if not count or len(focal)!=count or len(groups)!=count:
+        return None
+    if not isinstance(focal,TypedObservationField) or focal.references is None:
+        return None
+    table,focal_ids,lengths = focal.references
+    if lengths is not None or len(focal_ids)!=count or table.width!=BEES_OBSERVATION_SIZE:
+        return None
+    group_refs = groups.references if isinstance(groups,TypedObservationField) else None
+    if group_refs is None:
+        if isinstance(groups,TypedObservationField) or any(groups):
+            return None
+        return table,focal_ids,np.empty((count,0),dtype=np.int32)
+    group_table,group_ids,group_lengths = group_refs
+    if group_table is not table or group_lengths is None or len(group_lengths)!=count:
+        return None
+    maximum = int(group_lengths.max(initial=0))
+    if not maximum:
+        return table,focal_ids,np.empty((count,0),dtype=np.int32)
+    _,codes = np.unique(np.concatenate((focal_ids,group_ids)),return_inverse=True)
+    mapping = np.full(int(codes.max())+1,-1,dtype=np.int32)
+    np.maximum.at(mapping,codes[:count],np.arange(count,dtype=np.int32))
+    group_codes = codes[count:]
+    missing = np.flatnonzero(mapping[group_codes]<0)
+    row_ids = focal_ids
+    if len(missing):
+        _,first = np.unique(group_codes[missing],return_index=True)
+        extras = missing[np.sort(first)]
+        mapping[group_codes[extras]] = count+np.arange(len(extras),dtype=np.int32)
+        row_ids = np.concatenate((focal_ids,group_ids[extras]))
+    lookups = np.full((count,maximum),-1,dtype=np.int32)
+    starts = np.cumsum(group_lengths,dtype=np.int64)-group_lengths
+    owners = np.repeat(np.arange(count,dtype=np.int32),group_lengths)
+    slots = np.arange(len(group_ids))-np.repeat(starts,group_lengths)
+    lookups[owners,slots] = mapping[group_codes]
+    return table,row_ids,lookups
+
+
+_POCA_PREPARATION_LOCAL = threading.local()
+
+
+def _prepare_poca_typed_cohort(policy,buffers,available):
+    """Pack same-table trajectories together without reconstructing rows.
+
+    Output parts preserve the exact existing trajectory contract; their
+    block storage is a set of nonoverlapping views into a cohort allocation.
+    """
+    import numpy as np
+    from bees_poca_compact_observations import CompactObservationPool,CompactPreparationWorkspace
+    if (len(policy.behavior_spec.observation_specs)!=1 or
+            tuple(policy.behavior_spec.observation_specs[0].shape)!=(BEES_OBSERVATION_SIZE,)):
+        return {}
+    workspace = getattr(_POCA_PREPARATION_LOCAL,"workspace",None)
+    if workspace is None:
+        workspace = _POCA_PREPARATION_LOCAL.workspace = CompactPreparationWorkspace()
+    grouped = {}
+    for index,buffer in enumerate(buffers):
+        plan = _poca_typed_observation_plan(buffer)
+        if plan is not None:
+            table,rows,lookups = plan
+            grouped.setdefault(table,[]).append((index,rows,lookups))
+    bound = min(64*1024**2,max(0,available//4)) if available is not None else 64*1024**2
+    result = {}
+    for table,records in grouped.items():
+        # Bound the logical dense size of each conversion, even for an
+        # unusually large fleet. Long individual trajectories use the
+        # existing bounded single-trajectory path.
+        start = 0
+        while start<len(records):
+            stop = start
+            count = 0
+            while stop<len(records):
+                rows = len(records[stop][1])
+                if count and (count+rows)*BEES_OBSERVATION_SIZE*4>bound:
+                    break
+                count += rows
+                stop += 1
+                if count*BEES_OBSERVATION_SIZE*4>=bound:
+                    break
+            cohort = records[start:stop]
+            start = stop
+            if len(cohort)<2:
+                continue
+            try:
+                row_ids = np.concatenate([rows for _,rows,_ in cohort])
+                ends = np.cumsum([len(rows) for _,rows,_ in cohort],dtype=np.int64)
+                pools = CompactObservationPool.from_rows(
+                    row_ids,BEES_OBSERVATION_SIZE,max_bytes=bound,table=table,
+                    require_savings=False,segment_ends=ends)
+                if pools is None:
+                    continue
+                counts = [buffers[index].num_experiences for index,_,_ in cohort]
+                moments = (CompactObservationPool.focal_moments_batch(pools,counts)
+                           if policy.network_settings.normalize else [None]*len(pools))
+                for (index,rows,lookups),pool,n,moment in zip(cohort,pools,counts,moments):
+                    part = _prepare_poca_compact_chunk(
+                        policy,pool,n,lookups,bound,table=table,row_ids=rows,
+                        workspace=workspace,prepared_moments=moment,moments_prepared=True)
+                    if part is not None:
+                        result[index] = part
+            except (MemoryError,RuntimeError):
+                # Earlier successful parts remain authoritative; the
+                # normal single-trajectory path handles any missing ones.
+                continue
+    return result
 
 
 def _prepare_poca_observation_chunk(policy, buffer, *, recovery=False, memory_available=None):
@@ -10959,15 +11075,17 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         # owned trajectories. No model, stats, broker or trainer mutation.
         import numpy as np
         records = []
-        # One resource snapshot per bounded preparation cohort, not a
-        # cgroup/host probe for every individual ship trajectory.
+        # Materialize only the narrow trajectory metadata; pack typed
+        # observations across the entire bounded preparation cohort.
         available = _poca_cpu_resources()[1] if compact else None
-        for trajectory in trajectories:
-            buffer = materialize_poca_trajectory(trajectory)
+        buffers = [materialize_poca_trajectory(trajectory) for trajectory in trajectories]
+        prepared = _prepare_poca_typed_cohort(policy,buffers,available) if compact else {}
+        for index,(trajectory,buffer) in enumerate(zip(trajectories,buffers)):
             if factorized:
                 _compact_factorized_poca_buffer_group_observations(buffer)
             else:
-                buffer._bees_prepared_observations = (
+                part = prepared.pop(index,None)
+                buffer._bees_prepared_observations = (part if part is not None else
                     _prepare_staged_compact_observations(policy,buffer,memory_available=available)
                     if compact else None)
                 if compact:
