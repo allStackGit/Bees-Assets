@@ -1597,6 +1597,12 @@ def main():
            ("BEES_PACKED_ATTENTION_TRITON", "BEES_LEARNER_FUSED_LOSSES")):
         triton_cache = tempfile.TemporaryDirectory(prefix=".bees-triton-cache-", dir=root.parent)
         kernel_environment["TRITON_CACHE_DIR"] = triton_cache.name
+    # Native observation packing also loads a compiled shared object.
+    # Use the same executable artifact filesystem as Triton, with a
+    # separate private directory shared by the local worker processes.
+    native_pack_build = (tempfile.TemporaryDirectory(
+        prefix=".bees-native-pack-",dir=root.parent)
+        if sys.platform.startswith("linux") else None)
     learner_gpu_env = {}
     collector_gpu_env = {}
     dual_learner_env = {}
@@ -1726,6 +1732,8 @@ def main():
     profile_root.mkdir(mode=0o700,exist_ok=True)
     child_env["BEES_RL_PROFILE_DIR"]=str(profile_root)
     child_env.update(kernel_environment)
+    if native_pack_build is not None:
+        child_env["BEES_NATIVE_PACK_BUILD_DIR"]=native_pack_build.name
     log("[Bees native GPU execution] "+json.dumps(kernel_environment,sort_keys=True),flush=True)
     child_env.pop("BEES_ACTION_GROUP_ENTROPY", None)
     child_env.pop("BEES_HUB_HISTORICAL_MODELS", None)
@@ -3424,6 +3432,8 @@ def main():
                         auth_owner.cleanup()
                     if triton_cache is not None:
                         triton_cache.cleanup()
+                    if native_pack_build is not None:
+                        native_pack_build.cleanup()
 
 if __name__=="__main__":
     try:
