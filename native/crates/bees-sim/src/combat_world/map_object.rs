@@ -123,13 +123,24 @@ impl CombatWorld {
     {
         if let Some(index) = self.pieces.iter().position(|piece|
             piece.entity_id == linked_id && piece.active) {
-            let position = self.pieces[index].pose.position;
+            let piece = &self.pieces[index];
+            let position = piece.pose.position;
+            let half = self.fragmentation.as_ref()
+                .and_then(|config| config.palette.piece_half_extents(piece.prototype.prefab_number))
+                .unwrap_or(Vec2::ZERO);
+            let radians = piece.pose.rotation_degrees.to_radians();
+            let (sin, cos) = radians.sin_cos();
+            let world_half = Vec2::new(
+                cos.abs() * half.x + sin.abs() * half.y,
+                sin.abs() * half.x + cos.abs() * half.y,
+            );
+            let bounds = Aabb { min: position - world_half, max: position + world_half };
             if self.retire_asteroid_piece(index) {
                 self.events.push(CombatEvent::FireTankObstacleBrokenApart {
                     object_id: tank_id,
                     obstacle_id: linked_id,
                     origin,
-                    bounds: Aabb { min: position, max: position },
+                    bounds,
                 });
             }
             return Ok(());

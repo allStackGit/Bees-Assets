@@ -62,6 +62,31 @@ function indexByGuid(folder, prefix, count) {
 
 const asteroidGuids = indexByGuid('', 'Asteroid ', 28);
 const pieceGuids = indexByGuid('Pieces', 'Piece ', 18);
+function pieceHalfExtents() {
+    return Array.from({length: 18}, (_, index) => {
+        const number = index + 1;
+        const prefabPath = path.join(root, sourceDir, 'Pieces', `Piece ${number}.prefab`);
+        const prefab = fs.readFileSync(prefabPath, 'utf8');
+        const spriteGuid = /(?:m_Sprite: \{fileID: 21300000|objectReference: \{fileID: 21300000), guid: ([0-9a-f]{32}), type: 3\}/.exec(prefab)?.[1];
+        const imagePath = path.join(root, 'Sprites/Asteroids/Pieces', `Piece ${number}.png`);
+        const metaPath = imagePath + '.meta';
+        const meta = fs.readFileSync(metaPath, 'utf8');
+        const metaGuid = /^guid:\s*([0-9a-f]{32})\s*$/m.exec(meta)?.[1];
+        const pixelsPerUnit = /^  spritePixelsToUnits:\s*([0-9.]+)\s*$/m.exec(meta)?.[1];
+        const image = fs.readFileSync(imagePath);
+        if (!spriteGuid || spriteGuid !== metaGuid || !pixelsPerUnit ||
+            image.toString('ascii', 1, 4) !== 'PNG' || image.length < 24) {
+            throw new Error('Invalid AsteroidPiece sprite source: ' + prefabPath);
+        }
+        const width = image.readUInt32BE(16);
+        const height = image.readUInt32BE(20);
+        const scale = Number(pixelsPerUnit);
+        if (!width || !height || !Number.isFinite(scale) || scale <= 0) {
+            throw new Error('Invalid AsteroidPiece sprite dimensions: ' + imagePath);
+        }
+        return [width / scale / 2, height / scale / 2];
+    });
+}
 function palette(field, index) {
     const guids = readList(field);
     return guids.map(guid => {
@@ -74,6 +99,7 @@ function palette(field, index) {
 const fragmentPalette = {
     shard_prefab_numbers: palette('BreakawayAsteroids', asteroidGuids),
     piece_prefab_numbers: palette('AsteroidPieces', pieceGuids),
+    piece_half_extents: pieceHalfExtents(),
 };
 let manifest = {
     schema_version: 1,

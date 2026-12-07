@@ -19,6 +19,7 @@ const ASSET_JSON: &str = include_str!(concat!(
 pub struct AsteroidFragmentPalette {
     shards: Vec<u8>,
     pieces: Vec<u8>,
+    piece_half_extents: Vec<Vec2>,
 }
 
 #[derive(Debug)]
@@ -35,6 +36,8 @@ struct RawPalette {
     shard_prefab_numbers: Option<Vec<u8>>,
     #[serde(default)]
     piece_prefab_numbers: Option<Vec<u8>>,
+    #[serde(default)]
+    piece_half_extents: Option<Vec<[f32; 2]>>,
 }
 
 impl AsteroidFragmentPalette {
@@ -68,6 +71,9 @@ impl AsteroidFragmentPalette {
         }
         let shards = raw.shard_prefab_numbers.ok_or(FragmentError::InvalidPalette)?;
         let pieces = raw.piece_prefab_numbers.ok_or(FragmentError::InvalidPalette)?;
+        let extents = raw.piece_half_extents.or_else(|| {
+            serde_json::from_str::<RawPalette>(ASSET_JSON).ok()?.piece_half_extents
+        }).ok_or(FragmentError::InvalidPalette)?;
         // Unity chooses a prefab by drawing an index from the serialized
         // list. Repeated entries are valid and intentionally weight the
         // authored distribution, so validate identities without deduping.
@@ -75,17 +81,26 @@ impl AsteroidFragmentPalette {
             !numbers.is_empty() &&
                 numbers.iter().all(|&number| number > 0 && number <= max)
         };
-        if !valid_list(&shards, 28) || !valid_list(&pieces, 18) {
+        if !valid_list(&shards, 28) || !valid_list(&pieces, 18) ||
+            extents.len() != 18 || extents.iter().any(|extent|
+                !extent[0].is_finite() || !extent[1].is_finite() ||
+                extent[0] <= 0.0 || extent[1] <= 0.0) {
             return Err(FragmentError::InvalidPalette);
         }
         Ok(Self {
             shards,
             pieces,
+            piece_half_extents: extents.into_iter()
+                .map(|extent| Vec2::new(extent[0], extent[1])).collect(),
         })
     }
 
     pub fn shard_prefabs(&self) -> &[u8] { &self.shards }
     pub fn piece_prefabs(&self) -> &[u8] { &self.pieces }
+    pub fn piece_half_extents(&self, prefab_number: u8) -> Option<Vec2> {
+        prefab_number.checked_sub(1)
+            .and_then(|index| self.piece_half_extents.get(index as usize).copied())
+    }
 
     pub fn choose_shard(&self, rng: &mut RandomStream) -> u8 {
         self.shards[rng.unity_next(self.shards.len() as u32) as usize]
