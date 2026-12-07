@@ -2172,8 +2172,8 @@ def _record_poca_trajectory_batch_timing(
     complete_seconds: float,
     total_seconds: float,
 ) -> None:
-    if not _POCA_OPTIMIZATIONS.diagnostics_enabled:
-        return
+    # These elapsed times are already measured by the learner. Always
+    # aggregate them independently of optional expensive PPO profiling.
     now = time.monotonic()
     report = None
     with _POCA_TRAJECTORY_TIMING_LOCK:
