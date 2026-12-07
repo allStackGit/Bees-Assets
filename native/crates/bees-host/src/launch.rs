@@ -13408,12 +13408,17 @@ fn run_campaign_game_menu(
         .map(Path::to_owned).unwrap_or_else(|| default_native_user_save_root(root));
     let audio_preferences = profile_root.join("audio-settings.json");
     let mut controls = NativeControls::load_for_profile(Some(&profile_root))?;
-    let has_campaign_missions = catalog.battles.iter()
-        .any(|entry| entry.mission.is_some());
-    let has_attempted_campaign = catalog.battles.iter()
+    // Unity asks this only when entering the Human campaign. Attempts in a
+    // Bee campaign or a quick battle must not suppress that first-entry prompt.
+    const HUMAN_CAMPAIGN_SIDE: i32 = 2;
+    let has_human_campaign = catalog.battles.iter().any(|entry|
+        entry.mission.as_ref().is_some_and(|mission|
+            mission.player_side == HUMAN_CAMPAIGN_SIDE));
+    let has_attempted_human_campaign = catalog.battles.iter()
         .filter_map(|entry| entry.mission.as_ref())
+        .filter(|mission| mission.player_side == HUMAN_CAMPAIGN_SIDE)
         .any(|mission| progress.attempted(&mission.id));
-    if !hosted && has_campaign_missions && !has_attempted_campaign &&
+    if !hosted && has_human_campaign && !has_attempted_human_campaign &&
         controls.has_played_before() && controls.show_campaign_tooltips() &&
         confirm_disable_campaign_tips()?
     {
