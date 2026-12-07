@@ -483,35 +483,30 @@ impl CombatWorld {
 
 fn queen_will_spawn_during(runtime: &QueenRuntime, deltas: &[f32]) -> bool {
     if runtime.spec.minions_per_wave == 0 { return false; }
+    if runtime.start_immediate { return !deltas.is_empty(); }
+
+    // This is only an allocator preflight: once any spawn is due, the
+    // caller needs the lane. It does not need a simulated copy of every
+    // overlapping coroutine to answer yes/no. Check the recurring wave
+    // timer first; a newly started wave always attempts minion zero
+    // synchronously, before existing coroutines resume.
     let mut until_next_wave = runtime.until_next_wave;
-    let mut start_immediate = runtime.start_immediate;
-    let mut waves = runtime.waves.clone();
     for &dt in deltas {
-        let previously_active = waves.len();
-        let start_wave = if start_immediate {
-            start_immediate = false;
-            until_next_wave = runtime.spec.spawn_frequency_seconds;
-            true
-        } else {
-            until_next_wave -= dt;
-            if until_next_wave < 0.0 {
-                until_next_wave += runtime.spec.spawn_frequency_seconds;
-                true
-            } else { false }
-        };
-        if start_wave {
-            let sequence = waves.last().map_or(1, |wave| wave.sequence.saturating_add(1));
-            waves.push(QueenWave { sequence, elapsed_seconds: 0.0, next_index: 0 });
+        until_next_wave -= dt;
+        if until_next_wave < 0.0 { return true; }
+    }
+
+    // In the no-new-wave case each existing coroutine receives the same
+    // ordered frame deltas. Accumulate one scalar at a time instead of
+    // cloning the wave vector on every spawn-lane check.
+    for wave in &runtime.waves {
+        let mut elapsed = wave.elapsed_seconds;
+        let next_spawn = f32::from(wave.next_index) *
+            runtime.spec.seconds_between_minions;
+        for &dt in deltas {
+            elapsed += dt;
+            if elapsed >= next_spawn { return true; }
         }
-        if start_wave && runtime.spec.minions_per_wave > 0 { return true; }
-        for (index, wave) in waves.iter_mut().enumerate() {
-            if index < previously_active { wave.elapsed_seconds += dt; }
-            if wave.next_index < runtime.spec.minions_per_wave &&
-                wave.elapsed_seconds >= f32::from(wave.next_index) *
-                    runtime.spec.seconds_between_minions
-            { return true; }
-        }
-        waves.retain(|wave| wave.next_index < runtime.spec.minions_per_wave);
     }
     false
 }
