@@ -2,7 +2,8 @@
 //!
 //! The one CombatWorld owns policy Drone links, while game/policy Striker
 //! readiness and parent identity remain in their established ship runtimes.
-//! Unity Carrier.Kill reassigns both subclasses before retiring the Carrier.
+//! Unity Carrier.Kill reassigns children when a replacement exists; otherwise
+//! their CarrierShip.Carrier reference continues to point at the dead Carrier.
 
 use super::*;
 
@@ -36,16 +37,15 @@ impl CombatWorld {
         Ok(())
     }
 
-    /// Some(None) distinguishes a formerly carrier-bound Drone whose
-    /// last Carrier died from a source Drone that never had a parent.
-    /// Policy observations must not fall back to the original imported
-    /// Carrier ID after that death.
+    /// The source Drone's CarrierShip.Carrier identity. A dead parent is
+    /// retained if no replacement survives; liveness is checked separately.
     pub fn drone_carrier(&self, drone_id: i64) -> Option<Option<i64>> {
         self.drone_carriers.get(&drone_id).copied()
     }
 
     /// Unity Carrier.Kill selects the first surviving same-side Carrier
-    /// in Level.State.Ships order. All child reassignments happen before
+    /// in Level.State.Ships order. If none survives, CarrierShip.Carrier
+    /// remains the dead Carrier reference. All reassignments happen before
     /// retirement, with no reload-timer or command resets.
     pub(super) fn reassign_carrier_children_after_death(
         &mut self, carrier_index: usize,
@@ -62,23 +62,23 @@ impl CombatWorld {
                 self.physics.ships()[index].active
             ).then_some(ship.entity_id)
         });
-        for runtime in self.game_strikers.values_mut() {
-            if runtime.carrier.carrier_id == Some(dead_id) {
-                runtime.carrier.carrier_id = replacement;
-            }
-        }
-        for runtime in self.policy_ship_runtime.values_mut() {
-            if let Some(PolicyShipSpecial::Striker(striker)) =
-                runtime.special.as_mut()
-            {
-                if striker.carrier_id == Some(dead_id) {
-                    striker.carrier_id = replacement;
+        if let Some(replacement) = replacement {
+            for runtime in self.game_strikers.values_mut() {
+                if runtime.carrier.carrier_id == Some(dead_id) {
+                    runtime.carrier.carrier_id = Some(replacement);
                 }
             }
-        }
-        for carrier in self.drone_carriers.values_mut() {
-            if *carrier == Some(dead_id) {
-                *carrier = replacement;
+            for runtime in self.policy_ship_runtime.values_mut() {
+                if let Some(PolicyShipSpecial::Striker(striker)) = runtime.special.as_mut() {
+                    if striker.carrier_id == Some(dead_id) {
+                        striker.carrier_id = Some(replacement);
+                    }
+                }
+            }
+            for carrier in self.drone_carriers.values_mut() {
+                if *carrier == Some(dead_id) {
+                    *carrier = Some(replacement);
+                }
             }
         }
     }

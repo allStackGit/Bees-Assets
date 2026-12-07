@@ -825,10 +825,9 @@ impl<'a> NativeRenderWorldView<'a> {
             self.combat.ship_body(id).is_some_and(|body| body.active)))
     }
 
-    /// Read-only current CarrierShip.Carrier for a real source CarrierSquad.
-    /// Parent reassignment happens in CombatWorld at Carrier death, so this
-    /// never stores a stale presentation parent. Some(None) is an orphan;
-    /// None is either a non-Carrier squad or missing/conflicting source data.
+    /// Read-only source CarrierShip.Carrier for a real CarrierSquad.
+    /// A dead parent is preserved when Unity would retain that object
+    /// reference; presentation can distinguish it from an orphan.
     pub fn carrier_squad_parent(&self, owner: SquadLifetime) -> Option<Option<i64>> {
         if self.player_authority.player_carrier_squad(owner) != Some(true) {
             return None;

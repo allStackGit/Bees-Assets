@@ -15,6 +15,8 @@ use super::carrier::CARRIER_SHIP_TYPE;
 /// radius; neither comes from a training heuristic or collider dimensions.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct GameStrikerCarrier {
+    /// Source CarrierShip.Carrier identity. When its Carrier dies and no
+    /// replacement exists, Unity leaves this pointing to the dead ship.
     pub carrier_id: Option<i64>,
     /// Spawn formation in imported scenes and existing checkpoints.
     /// Active gameplay orders use the current survivor formation.
@@ -48,8 +50,8 @@ pub(super) struct GameStrikerRuntime {
 /// BombingRun command in native policy control, just as in Unity's RL path.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub(super) struct PolicyStrikerRuntime {
-    /// The original CarrierShip.Carrier reference can become null when
-    /// the last same-side Carrier dies.
+    /// Preserve the source CarrierShip.Carrier reference after death when
+    /// no replacement Carrier exists; callers check liveness separately.
     pub(super) carrier_id: Option<i64>,
     pub(super) bomb_power: i32,
     pub(super) ready: bool,
@@ -273,8 +275,8 @@ impl CombatWorld {
         }
     }
 
-    /// The same live relation used by reload and source carrier-death
-    /// reassignment. Some(None) is a standalone/orphaned bound Striker.
+    /// Source CarrierShip.Carrier identity used by reload and command
+    /// behavior. Liveness is derived from the referenced ship separately.
     pub fn policy_striker_carrier(&self, striker_id: i64) -> Option<Option<i64>> {
         match self.policy_ship_runtime.get(&striker_id)?.special {
             Some(PolicyShipSpecial::Striker(striker)) => Some(striker.carrier_id),

@@ -3006,15 +3006,18 @@ impl NativeClient {
         let selected = self.renderer.selected_ship.and_then(|id| view.combat.ship(id))
             .filter(|ship| !ship.vitals.is_dead())
             .map(|ship| {
-                // Source CarrierShip.Carrier is a live physical relation.
-                // The owner can change at the Carrier death boundary;
-                // never display the imported, now-stale metadata copy.
+                // Source CarrierShip.Carrier is a physical object reference.
+                // It is reassigned at the Carrier death boundary when a
+                // replacement exists, and otherwise remains a dead reference.
                 let carrier = view.combat.game_striker_carrier(ship.entity_id)
                     .map(|state| state.carrier_id)
                     .or_else(|| view.combat.policy_striker_carrier(ship.entity_id))
                     .or_else(|| view.combat.drone_carrier(ship.entity_id));
                 let carrier_label = match carrier {
-                    Some(Some(id)) => format!(" | Carrier {}", id),
+                    Some(Some(id)) if view.combat.ship(id)
+                        .is_some_and(|carrier| !carrier.vitals.is_dead()) =>
+                        format!(" | Carrier {}", id),
+                    Some(Some(id)) => format!(" | Carrier {} destroyed", id),
                     Some(None) => " | No Carrier".to_owned(),
                     None => String::new(),
                 };

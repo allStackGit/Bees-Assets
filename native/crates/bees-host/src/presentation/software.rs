@@ -5961,7 +5961,10 @@ impl NativeSoftwareRenderer {
             .or_else(|| view.combat.policy_striker_carrier(ship_id))
             .or_else(|| view.combat.drone_carrier(ship_id));
         let formation = match carrier {
-            Some(Some(parent)) => format!("Carrier: {parent}"),
+            Some(Some(parent)) if view.combat.ship(parent)
+                .is_some_and(|carrier| !carrier.vitals.is_dead()) =>
+                format!("Carrier: {parent}"),
+            Some(Some(parent)) => format!("Carrier: {parent} (destroyed)"),
             Some(None) => "Carrier: Unassigned".to_owned(),
             None => format!("Physical ship: {ship_id}"),
         };
