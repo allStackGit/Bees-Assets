@@ -206,6 +206,29 @@ namespace Assets.Scripts.Levels
             }
         }
 
+        // The scheduler calls this only after every action required by
+        // this arena's current decision boundary has been delivered.
+        // Never manually simulate the default scene: that would advance
+        // all other arenas as well.
+        internal void AdvanceOwnedArenaTick()
+        {
+            var physics = ArenaPhysicsScene;
+            if (!HasOwnedSimulationClock || !physics.IsValid() ||
+                physics.Equals(Physics2D.defaultPhysicsScene) || State == null)
+                throw new InvalidOperationException("Independent arena requires an owned clock and physics world.");
+
+            AdvanceOwnedSimulationClock();
+            if (Stage.PrimaryLevel != this)
+                global::RlOneVsOneMultiArenaBootstrap.ConstrainArena(this);
+            AdvanceArenaFixedScripts();
+            if (Stage.PrimaryLevel == this)
+                global::RlOneVsOneMultiArenaBootstrap.ConstrainArena(this);
+            if (!physics.Simulate(_ownedSimulationDelta))
+                throw new InvalidOperationException("Arena physics step failed.");
+            global::RlOneVsOneEpisodeCoordinator.AdvanceArenaUpdate(this);
+            AdvanceGameplayUpdate();
+        }
+
         private readonly List<ScaledTimer> _loopTimers = new List<ScaledTimer>();
         void Update()
         {
