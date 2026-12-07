@@ -1237,11 +1237,31 @@ class ObservedTeamTrajectory:
         return getattr(object.__getattribute__(self, "trajectory"), name)
 
 
-def materialize_poca_trajectory(trajectory):
+def unused_feedforward_extrinsic_fields():
+    """Fields not consumed by stock feed-forward POCA or extrinsic rewards.
+
+    The terminal observation remains on the trajectory for bootstrap and
+    team-size accounting. Keep reward/done fields for broker admission.
+    """
+    from mlagents.trainers.buffer import BufferKey
+    from mlagents.trainers.trajectory import ObsUtil,GroupObsUtil
+    return (ObsUtil.get_name_at_next(0),GroupObsUtil.get_name_at_next(0),
+            BufferKey.NEXT_CONT_ACTION,BufferKey.NEXT_DISC_ACTION,
+            BufferKey.GROUP_NEXT_CONT_ACTION,BufferKey.GROUP_NEXT_DISC_ACTION,
+            BufferKey.PREV_ACTION)
+
+
+def drop_unused_feedforward_extrinsic_fields(buffer):
+    for key in unused_feedforward_extrinsic_fields():
+        buffer.pop(key,None)
+
+
+def materialize_poca_trajectory(trajectory, *, lean=False):
     """Bulk-build the stock one-vector, feed-forward AgentBuffer.
 
-    Preserve every field, including next observations/actions and mask padding.
-    Custom trajectory conversions and other observation/memory contracts retain
+    Preserve the stock representation unless the prepared observed-team
+    extrinsic path explicitly requests only consumed fields. Custom
+    trajectory conversions and other observation/memory contracts retain
     their existing implementation.
     """
     import numpy as np
@@ -1271,24 +1291,17 @@ def materialize_poca_trajectory(trajectory):
                   for step in steps]
     fields = (
         (ObsUtil.get_name_at(0), obs),
-        (ObsUtil.get_name_at_next(0), obs[1:] + [source.next_obs[0]]),
         (BufferKey.GROUP_CONTINUOUS_ACTION, group_cont),
         (BufferKey.GROUP_DISCRETE_ACTION, group_disc),
         (BufferKey.GROUPMATE_REWARDS,
          [[status.reward for status in step.group_status] for step in steps]),
         (BufferKey.GROUP_REWARD, [step.group_reward for step in steps]),
-        (BufferKey.GROUP_NEXT_CONT_ACTION, [list(row) for row in group_cont[1:]] + [list(group_cont[-1])]),
-        (BufferKey.GROUP_NEXT_DISC_ACTION, [list(row) for row in group_disc[1:]] + [list(group_disc[-1])]),
         (GroupObsUtil.get_name_at(0), groups),
-        (GroupObsUtil.get_name_at_next(0), [list(row) for row in groups[1:]]
-         + [[observation[0] for observation in source.next_group_obs]]),
         (BufferKey.MASKS, [1.0] * len(steps)),
         (BufferKey.DONE, [step.done for step in steps]),
         (BufferKey.GROUP_DONES, [[status.done for status in step.group_status] for step in steps]),
         (BufferKey.CONTINUOUS_ACTION, cont),
         (BufferKey.DISCRETE_ACTION, disc),
-        (BufferKey.NEXT_CONT_ACTION, cont[1:] + [np.zeros_like(cont[-1])]),
-        (BufferKey.NEXT_DISC_ACTION, disc[1:] + [np.zeros_like(disc[-1])]),
         (BufferKey.CONTINUOUS_LOG_PROBS, [step.action_probs.continuous for step in steps]),
         (BufferKey.DISCRETE_LOG_PROBS, [step.action_probs.discrete for step in steps]),
         (BufferKey.ACTION_MASK, [
@@ -1296,9 +1309,19 @@ def materialize_poca_trajectory(trajectory):
             else np.ones(step.action.discrete.shape, dtype=np.float32)
             for step in steps
         ]),
-        (BufferKey.PREV_ACTION, [step.prev_action for step in steps]),
         (BufferKey.ENVIRONMENT_REWARDS, [step.reward for step in steps]),
     )
+    if not lean:
+        fields += (
+            (ObsUtil.get_name_at_next(0), obs[1:] + [source.next_obs[0]]),
+            (BufferKey.GROUP_NEXT_CONT_ACTION, [list(row) for row in group_cont[1:]] + [list(group_cont[-1])]),
+            (BufferKey.GROUP_NEXT_DISC_ACTION, [list(row) for row in group_disc[1:]] + [list(group_disc[-1])]),
+            (GroupObsUtil.get_name_at_next(0), [list(row) for row in groups[1:]]
+             + [[observation[0] for observation in source.next_group_obs]]),
+            (BufferKey.NEXT_CONT_ACTION, cont[1:] + [np.zeros_like(cont[-1])]),
+            (BufferKey.NEXT_DISC_ACTION, disc[1:] + [np.zeros_like(disc[-1])]),
+            (BufferKey.PREV_ACTION, [step.prev_action for step in steps]),
+        )
     for key, rows in fields:
         buffer[key].extend(rows)
     buffer[BufferKey.ACTION_MASK].padding_value = 1
@@ -1336,7 +1359,8 @@ class PreparedPocaTrajectory:
                 last.reward, last.group_reward, last.done, last.interrupted,
             )),
             trajectory.next_obs, trajectory.next_group_obs,
-            trajectory.all_group_dones_reached, materialize_poca_trajectory(trajectory),
+            trajectory.all_group_dones_reached, materialize_poca_trajectory(
+                trajectory,lean=getattr(trajectory,"observed_team_tail",None) is not None),
             getattr(trajectory, "observed_team_tail", None),
             getattr(trajectory, "battle_duration_seconds", None),
             getattr(trajectory, "curriculum_battle_identity", None),

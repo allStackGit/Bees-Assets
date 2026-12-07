@@ -10989,6 +10989,19 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         before = self.update_buffer.num_experiences
         chunks = getattr(self.update_buffer,"_bees_observation_chunks",None)
         eligible = _can_stage_compact_observations(self)
+        # The stock feed-forward extrinsic POCA optimizer reads only
+        # current observations/actions and finalized targets. Match the
+        # lean upload schema even across older collectors/checkpoints.
+        from mlagents.trainers.torch_entities.components.reward_providers.extrinsic_reward_provider import ExtrinsicRewardProvider
+        providers = self.optimizer.reward_signals
+        if (self.policy.sequence_length==1
+                and self.trainer_settings.network_settings.memory is None
+                and len(providers)==1 and type(providers.get("extrinsic")) is ExtrinsicRewardProvider
+                and getattr(providers["extrinsic"].evaluate,"__func__",None) is ExtrinsicRewardProvider.evaluate
+                and providers["extrinsic"].gamma==1.0 and self.hyperparameters.lambd==1.0):
+            from bees_wan_transport import drop_unused_feedforward_extrinsic_fields
+            drop_unused_feedforward_extrinsic_fields(trajectory_buffer)
+            drop_unused_feedforward_extrinsic_fields(self.update_buffer)
         if before==0 and eligible:
             chunks = PreparedObservationChunks()
             self.update_buffer._bees_observation_suffix = {}
@@ -11266,7 +11279,14 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         # Materialize only the narrow trajectory metadata; pack typed
         # observations across the entire bounded preparation cohort.
         available = _poca_cpu_resources()[1] if compact else None
-        buffers = [materialize_poca_trajectory(trajectory) for trajectory in trajectories]
+        buffers = [materialize_poca_trajectory(trajectory,lean=release_wire)
+                   for trajectory in trajectories]
+        if release_wire:
+            # Accept older full-buffer collectors too. Drop the unused
+            # shifted fields before building any replacement observations.
+            from bees_wan_transport import drop_unused_feedforward_extrinsic_fields
+            for buffer in buffers:
+                drop_unused_feedforward_extrinsic_fields(buffer)
         prepared = _prepare_poca_typed_cohort(policy,buffers,available) if compact else {}
         for index,(trajectory,buffer) in enumerate(zip(trajectories,buffers)):
             if factorized:
