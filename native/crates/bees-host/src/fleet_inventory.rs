@@ -162,7 +162,8 @@ impl NativeFleetCareerHistory {
             battles_fought: self.complete.then_some(0),
             battles_won: self.complete.then_some(0),
             combat: self.complete.then_some(NativeFleetCombatStats {
-                source_kills: Some(0), ..NativeFleetCombatStats::default()
+                source_kills: Some(0), special_actions_recorded: true,
+                ..NativeFleetCombatStats::default()
             }),
             minerals_mined: self.complete.then_some(0),
             ranks: [None; 6],
