@@ -20,6 +20,7 @@ use bees_sim::collision::{Aabb, Pose};
 use bees_sim::combat::ShipVitals;
 use bees_sim::combat_world::{CombatWorld, CombatWorldError, CombatProjectile, ShotOwner, NativeTurretSpec, NativeTurretRangeSpec, NativeShipTargetGeometry, NativeLevelGeometry, NativeWeaponRankSource, ShipCollisionProfile};
 use bees_sim::asteroid_spawn::FullAsteroidPrototype;
+use bees_sim::asteroid_fragments::AsteroidPieceState;
 use bees_sim::geometry::Vec2;
 use bees_sim::navigation::NavigationError;
 use bees_sim::combat_perception_bridge::CombatPerceptionError;
@@ -172,12 +173,15 @@ pub enum NativeAuthoredEntity {
         angular_velocity_degrees: f32,
         effective_max_health: i32,
     },
+    /// Live non-colliding asteroid fragment with its source-owned fade phase.
+    AsteroidPiece(AsteroidPieceState),
 }
 
 impl NativeAuthoredEntity {
     pub fn entity_id(&self) -> i64 {
         match self {
             Self::Ship(ship) => ship.entity_id,
+            Self::AsteroidPiece(piece) => piece.entity_id,
             Self::MapObject { object, .. } => object.entity_id,
             Self::MiningAsteroid { obstacle, .. } => obstacle.entity_id,
             Self::BoxObstacle { entity_id, .. } |
@@ -642,6 +646,10 @@ impl NativeSceneAssets {
                     if let Some(order) = initial_move_order {
                         initial_move_orders.push((entity_id, order));
                     }
+                }
+                NativeAuthoredEntity::AsteroidPiece(piece) => {
+                    combat.add_authored_asteroid_piece(piece)
+                        .map_err(NativeSceneBuildError::Combat)?;
                 }
                 NativeAuthoredEntity::BoxObstacle {
                     entity_id, prefab_name, pose, live_corners,

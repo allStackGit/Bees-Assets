@@ -617,6 +617,8 @@ struct UnitySnapshot {
     navigation_y_axis_world: UnityVec2,
     ships: Vec<UnityShip>,
     obstacles: Vec<UnityObstacle>,
+    #[serde(default)]
+    asteroid_pieces: Vec<UnityAsteroidPiece>,
     map_objects: Vec<UnityMapObject>,
     #[serde(default)]
     projectiles: Vec<UnityProjectile>,
@@ -1168,6 +1170,20 @@ struct UnityObstacle {
     layer: u8,
     #[serde(default)]
     kills_ships_on_contact: bool,
+}
+
+#[derive(Deserialize)]
+struct UnityAsteroidPiece {
+    entity_id: i64,
+    prefab_number: u8,
+    speed: i32,
+    half_seconds: u8,
+    timer_elapsed: f32,
+    timer_start_immediate: bool,
+    position: UnityVec2,
+    rotation_degrees: f32,
+    velocity: UnityVec2,
+    angular_velocity_degrees: f32,
 }
 
 #[derive(Deserialize)]
@@ -2885,7 +2901,8 @@ impl NativePhysicalScene {
                     profile.prefab_number, *entity_id, *pose, *velocity,
                     *angular_velocity_degrees, Some(*effective_max_health),
                 ).map_err(|_| invalid("Stage asteroid collider is invalid"))?.1,
-                NativeAuthoredEntity::Ship(_) => continue,
+                NativeAuthoredEntity::Ship(_) |
+                NativeAuthoredEntity::AsteroidPiece(_) => continue,
             };
             // Source ConfigData.ObstaclesLayerMask is exactly 1 << 19.
             // A ship, trigger, or nonblocking border on another layer
@@ -6043,9 +6060,12 @@ impl NativePhysicalScene {
                     profile, ..
                 } if !assets.has_stage_asteroid_prefab(profile.prefab_number) ||
                     !assets.has_stage_asteroid_speed(profile.speed))
+                || matches!(entity, NativeAuthoredEntity::AsteroidPiece(piece)
+                    if !assets.has_stage_piece_prefab(piece.prototype.prefab_number) ||
+                        !assets.has_stage_fragment_speed(piece.prototype.speed))
             ) {
                 return Err(NativeSnapshotError::InvalidNativeLayout(
-                    "native full asteroid prefab or Create-time speed is not in the authored Stage pool",
+                    "native asteroid or fragment prefab and Create-time speed must be in the authored Stage pool",
                 ));
             }
             Ok(scene)
@@ -6068,6 +6088,7 @@ impl NativePhysicalScene {
             let mut source_ids = HashSet::new();
             for id in raw.ships.iter().map(|ship| ship.entity_id)
                 .chain(raw.obstacles.iter().map(|obstacle| obstacle.entity_id))
+                .chain(raw.asteroid_pieces.iter().map(|piece| piece.entity_id))
                 .chain(raw.map_objects.iter().map(|object| object.entity_id))
                 .chain(raw.projectiles.iter().map(|projectile| projectile.entity_id))
                 .chain(raw.squads.iter().map(|squad| squad.item_id))
@@ -6854,6 +6875,29 @@ impl NativePhysicalScene {
                 _ => return Err(NativeSnapshotError::UnsupportedObstacle(obstacle.entity_id)),
             };
             entities.push(entity);
+        }
+        for piece in raw.asteroid_pieces {
+            if piece.entity_id <= 0 || !seen.insert(piece.entity_id) ||
+                !(1..=18).contains(&piece.prefab_number) || piece.speed < 2 ||
+                piece.half_seconds > 8 || !piece.timer_elapsed.is_finite() ||
+                piece.timer_elapsed < 0.0 ||
+                !piece.position.into_vec().is_finite() ||
+                !piece.velocity.into_vec().is_finite() ||
+                !piece.rotation_degrees.is_finite() ||
+                !piece.angular_velocity_degrees.is_finite()
+            {
+                return Err(NativeSnapshotError::InvalidObstacle(piece.entity_id));
+            }
+            let state = bees_sim::asteroid_fragments::AsteroidPieceState::from_source_snapshot(
+                piece.entity_id,
+                bees_sim::asteroid_fragments::FragmentPrototype {
+                    prefab_number: piece.prefab_number, speed: piece.speed,
+                },
+                Pose { position: piece.position.into_vec(), rotation_degrees: piece.rotation_degrees },
+                piece.velocity.into_vec(), piece.angular_velocity_degrees,
+                piece.half_seconds, piece.timer_elapsed, piece.timer_start_immediate,
+            ).ok_or(NativeSnapshotError::InvalidObstacle(piece.entity_id))?;
+            entities.push(NativeAuthoredEntity::AsteroidPiece(state));
         }
         // MapObjects are independent Unity components, NOT Obstacle
         // subclasses: they must retain their source entity IDs, health,

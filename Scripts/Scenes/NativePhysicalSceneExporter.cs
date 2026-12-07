@@ -216,6 +216,9 @@ internal static class NativePhysicalSceneExporter
         public string prefab_name;
         public int prefab_number;
         public int speed, health, effective_max_health;
+        public int half_seconds;
+        public float timer_elapsed;
+        public bool timer_start_immediate;
         public int layer;
         public bool is_shard;
         // Original StaticObstacle.KillsShipsOnContact belongs to the
@@ -429,6 +432,7 @@ internal static class NativePhysicalSceneExporter
         public List<SourceShip> ships = new List<SourceShip>();
         public List<SourceSquad> squads = new List<SourceSquad>();
         public List<SourceObstacle> obstacles = new List<SourceObstacle>();
+        public List<SourceObstacle> asteroid_pieces = new List<SourceObstacle>();
         public List<SourceMapObject> map_objects = new List<SourceMapObject>();
         public List<SourceProjectile> projectiles = new List<SourceProjectile>();
     }
@@ -1094,6 +1098,11 @@ internal static class NativePhysicalSceneExporter
             AddPhysicalObstacle(level, snapshot, obstacle,
                 exportedObjects, exportedIds);
         }
+        foreach (Obstacle obstacle in level.State.Obstacles)
+        {
+            if (obstacle is AsteroidPiece piece)
+                AddAsteroidPiece(level, snapshot, piece, exportedIds);
+        }
 
         // MapObjects do NOT derive from Obstacle and were previously
         // omitted even when their physics and damage were active. The
@@ -1454,6 +1463,9 @@ internal static class NativePhysicalSceneExporter
         HashSet<Obstacle> exportedObjects,
         HashSet<long> exportedIds)
     {
+        // AsteroidPiece is a timed visual entity with no Collider. Preserve it
+        // through its dedicated snapshot list instead of treating it as terrain.
+        if (obstacle is AsteroidPiece) return;
         if (!exportedObjects.Add(obstacle)) return;
         if (obstacle.Id <= 0)
         {
@@ -1603,6 +1615,37 @@ internal static class NativePhysicalSceneExporter
                 obstacle.name + " (" + prefab.name + ")");
         }
         snapshot.obstacles.Add(entity);
+    }
+
+    private static void AddAsteroidPiece(
+        Level level, PhysicalScene snapshot, AsteroidPiece piece,
+        HashSet<long> exportedIds)
+    {
+        if (piece == null || piece.IsDead || !piece.gameObject.activeInHierarchy) return;
+        if (piece.Level != level || piece.Id <= 0 || !exportedIds.Add(piece.Id))
+            throw new InvalidOperationException("Invalid live asteroid piece identity: " + piece.name);
+        var prefab = PrefabUtility.GetCorrespondingObjectFromSource(piece.gameObject);
+        if (prefab == null || !prefab.name.StartsWith("Piece ", StringComparison.Ordinal) ||
+            !int.TryParse(prefab.name.Substring("Piece ".Length), out int prefabNumber) ||
+            prefabNumber < 1 || prefabNumber > 18 ||
+            !piece.TryCopyNativeSnapshotState(out float timerElapsed, out bool timerStartImmediate))
+            throw new InvalidOperationException("Cannot preserve live asteroid piece state: " + piece.name);
+
+        Transform map = level.Map.Transform;
+        snapshot.asteroid_pieces.Add(new SourceObstacle {
+            kind = "asteroid-piece",
+            entity_id = piece.Id,
+            prefab_name = prefab.name,
+            prefab_number = prefabNumber,
+            speed = piece.Speed,
+            half_seconds = piece.HalfSeconds,
+            timer_elapsed = timerElapsed,
+            timer_start_immediate = timerStartImmediate,
+            position = map.InverseTransformPoint(piece.transform.position),
+            rotation_degrees = Mathf.DeltaAngle(map.eulerAngles.z, piece.transform.eulerAngles.z),
+            velocity = map.InverseTransformVector(piece.Body.linearVelocity),
+            angular_velocity_degrees = piece.Body.angularVelocity
+        });
     }
 
     /// Re-express the live primary Collider2D geometry in the native

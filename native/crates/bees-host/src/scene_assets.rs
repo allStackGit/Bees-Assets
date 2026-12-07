@@ -249,6 +249,16 @@ impl NativeSceneAssets {
         delta >= 0 && (if max == 0 { delta == 0 } else { delta < max })
     }
 
+    /// Source Stage.AsteroidPieces and their Create-time speed range are
+    /// independently authored from the collision-asteroid pool.
+    pub fn has_stage_piece_prefab(&self, prefab: u8) -> bool {
+        self.fragment_palette.piece_prefabs().contains(&prefab)
+    }
+
+    pub fn has_stage_fragment_speed(&self, speed: i32) -> bool {
+        self.has_stage_asteroid_speed(speed)
+    }
+
     pub fn load_measurements(&self) -> NativeSceneAssetLoadMeasurements {
         self.load_measurements
     }

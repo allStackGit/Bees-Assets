@@ -245,7 +245,9 @@ impl AsteroidPieceState {
         self.pose.rotation_degrees.is_finite() &&
         self.velocity.is_finite() &&
         self.angular_velocity_degrees.is_finite() &&
-        self.half_seconds <= 9 && self.timer.valid_recovery()
+        self.half_seconds <= 8 && self.timer.valid_recovery() &&
+        self.timer.length_seconds == 0.5 && self.timer.recurring &&
+        (self.active != self.timer.canceled)
     }
 
     pub fn new(
@@ -260,6 +262,28 @@ impl AsteroidPieceState {
             half_seconds: 0, active: true,
             timer: ScaledTimer::new(0.5, true, true),
         }
+    }
+
+    /// Rehydrate one live Unity AsteroidPiece without restarting its fade
+    /// timer or consuming random values. Prefab and speed are pool-owned.
+    pub fn from_source_snapshot(
+        entity_id: i64,
+        prototype: FragmentPrototype,
+        pose: Pose,
+        velocity: Vec2,
+        angular_velocity_degrees: f32,
+        half_seconds: u8,
+        timer_elapsed_seconds: f32,
+        timer_start_immediate: bool,
+    ) -> Option<Self> {
+        let state = Self {
+            entity_id, prototype, pose, velocity, angular_velocity_degrees,
+            half_seconds, active: true,
+            timer: ScaledTimer::from_source_phase(
+                0.5, timer_elapsed_seconds, true, timer_start_immediate,
+            )?,
+        };
+        state.valid_recovery().then_some(state)
     }
 
     /// ConfigData.FadingAsteroidPiecesColors is white at alpha 0.9..0.1.

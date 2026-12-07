@@ -15,6 +15,17 @@ namespace Assets.Scripts.Entities
         public int HalfSeconds;
         private ScaledTimer _deathTimer = new ScaledTimer();
         private Color _originalColor;
+
+        public bool TryCopyNativeSnapshotState(out float timerElapsed, out bool timerStartImmediate)
+        {
+            timerElapsed = _deathTimer.Elapsed;
+            timerStartImmediate = _deathTimer.StartImmediate;
+            return !IsDead && !_deathTimer.IsCanceled && _deathTimer.IsRecurring &&
+                Mathf.Abs(_deathTimer.Length - 0.5f) <= 0.0001f &&
+                !float.IsNaN(timerElapsed) && !float.IsInfinity(timerElapsed) &&
+                timerElapsed >= 0f && HalfSeconds >= 0 && HalfSeconds <= 8 &&
+                Body != null;
+        }
         public override void Create(Stage stage)
         {
             if (SpriteRenderer != null)

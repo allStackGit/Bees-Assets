@@ -4930,6 +4930,36 @@ impl CombatWorld {
         Ok(())
     }
 
+    /// Install a non-colliding asteroid fragment captured from a live source
+    /// Level. It participates in the existing render, fade and identity-pool
+    /// paths but never enters physical obstacle or navigation indexes.
+    pub fn add_authored_asteroid_piece(
+        &mut self,
+        piece: AsteroidPieceState,
+    ) -> Result<(), CombatWorldError> {
+        let Some(fragmentation) = self.fragmentation.as_ref() else {
+            return Err(CombatWorldError::InvalidFragmentationConfiguration);
+        };
+        let max_speed = fragmentation.settings.asteroid_max_speed_exclusive;
+        if !piece.active || !piece.valid_recovery() ||
+            !fragmentation.palette.piece_prefabs().contains(&piece.prototype.prefab_number) ||
+            (if max_speed == 0 { piece.prototype.speed != 2 }
+                else { piece.prototype.speed < 2 || piece.prototype.speed as u32 >= 2 + max_speed }) ||
+            self.pieces.iter().any(|existing| existing.entity_id == piece.entity_id) ||
+            self.obstacle_by_id.contains_key(&piece.entity_id) ||
+            self.ship_by_id.contains_key(&piece.entity_id) ||
+            self.projectile_by_id.contains_key(&piece.entity_id)
+        {
+            return Err(CombatWorldError::InvalidObstacle);
+        }
+        let frontier = piece.entity_id.checked_add(1)
+            .ok_or(CombatWorldError::EntityIdExhausted)?;
+        self.observe_entity_frontier(frontier);
+        self.piece_profile_order.insert(piece.entity_id);
+        self.pieces.push(piece);
+        Ok(())
+    }
+
     /// Spawns a concrete authored CollisionAsteroid prefab into the same
     /// physics/combat world as ships and projectiles. Never approximates an
     /// asteroid's hull using a sprite bounding rectangle.

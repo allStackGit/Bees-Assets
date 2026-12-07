@@ -135,7 +135,8 @@ pub(crate) fn authored_obstacle_bodies(
                         .map_err(|_| "Native level asteroid has invalid source geometry")?;
                     body
                 },
-                NativeAuthoredEntity::Ship(_) => continue,
+                NativeAuthoredEntity::Ship(_) |
+                NativeAuthoredEntity::AsteroidPiece(_) => continue,
             };
             if body.active { obstacles.push(body); }
     }

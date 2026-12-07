@@ -55,6 +55,21 @@ impl ScaledTimer {
         }
     }
 
+    /// Reconstruct an active source timer at a captured scene boundary.
+    /// Its callback owner validates the authored interval and lifecycle.
+    pub fn from_source_phase(
+        length_seconds: f32,
+        elapsed_seconds: f32,
+        recurring: bool,
+        start_immediate: bool,
+    ) -> Option<Self> {
+        let timer = Self {
+            length_seconds, elapsed_seconds, recurring,
+            canceled: false, start_immediate, generation: 0,
+        };
+        timer.valid_recovery().then_some(timer)
+    }
+
     pub fn reuse(&mut self, length_seconds: f32, recurring: bool, start_immediate: bool) {
         self.length_seconds = length_seconds;
         self.elapsed_seconds = 0.0;
