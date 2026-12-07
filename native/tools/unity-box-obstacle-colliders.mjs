@@ -256,8 +256,8 @@ export function appendNestedBoxVariants(assets, nested) {
             value('m_LocalScale.x', parentScale[0]),
             value('m_LocalScale.y', parentScale[1]),
         ];
-        if (scale.some(component => component <= 0))
-            fail(name, 'nested collider scale must be positive');
+        if (scale.some(component => component === 0))
+            fail(name, 'nested collider scale must be nonzero');
         const scaleRatio = scale.map((component, axis) => component / parentScale[axis]);
         const baseHalfRadians = parent.default_pose.rotation_degrees * Math.PI / 360;
         const z = value('m_LocalRotation.z', Math.sin(baseHalfRadians));
@@ -277,7 +277,7 @@ export function appendNestedBoxVariants(assets, nested) {
             shape: {
                 kind: 'box',
                 offset: parent.shape.offset.map((value, axis) => value * scaleRatio[axis]),
-                half_extents: parent.shape.half_extents.map((value, axis) => value * scaleRatio[axis])
+                half_extents: parent.shape.half_extents.map((value, axis) => value * Math.abs(scaleRatio[axis]))
             },
             source_root_scale: scale,
         });
