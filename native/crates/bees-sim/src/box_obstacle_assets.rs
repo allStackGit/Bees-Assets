@@ -18,7 +18,7 @@ const ASSET_JSON: &str = include_str!(concat!(
     "/../../assets/box-obstacle-colliders.json"
 ));
 
-pub const BOX_OBSTACLE_COUNT: usize = 13;
+pub const BOX_OBSTACLE_COUNT: usize = 56;
 
 #[derive(Clone, Debug)]
 pub struct BoxObstacleAsset {

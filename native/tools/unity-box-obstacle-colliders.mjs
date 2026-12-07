@@ -223,10 +223,13 @@ export function appendNestedBoxVariants(assets, nested) {
             const id = key.slice(0, split);
             const property = key.slice(split + 1);
             if (id === rootTransformId &&
-                (property.startsWith('m_LocalScale.') ||
-                 property === 'm_Parent' ||
+                (property === 'm_Parent' ||
                  property.startsWith('m_Father'))) {
                 fail(name, 'unexpected geometry-affecting root override: ' + property);
+            }
+            if (id === rootTransformId && property.startsWith('m_LocalScale.') &&
+                !['m_LocalScale.x', 'm_LocalScale.y'].includes(property)) {
+                fail(name, 'unsupported root collider scale axis: ' + property);
             }
             if (property === 'Collider' ||
                 property === 'ObstacleType' ||
@@ -245,6 +248,9 @@ export function appendNestedBoxVariants(assets, nested) {
             value('m_LocalPosition.x', basePosition[0]),
             value('m_LocalPosition.y', basePosition[1])
         ];
+        const scale = [value('m_LocalScale.x', 1), value('m_LocalScale.y', 1)];
+        if (scale.some(component => component <= 0))
+            fail(name, 'nested collider scale must be positive');
         const baseHalfRadians = parent.default_pose.rotation_degrees * Math.PI / 360;
         const z = value('m_LocalRotation.z', Math.sin(baseHalfRadians));
         const w = value('m_LocalRotation.w', Math.cos(baseHalfRadians));
@@ -262,8 +268,8 @@ export function appendNestedBoxVariants(assets, nested) {
             default_pose: {position, rotation_degrees},
             shape: {
                 kind: 'box',
-                offset: [...parent.shape.offset],
-                half_extents: [...parent.shape.half_extents]
+                offset: parent.shape.offset.map((value, axis) => value * scale[axis]),
+                half_extents: parent.shape.half_extents.map((value, axis) => value * scale[axis])
             },
         });
     }

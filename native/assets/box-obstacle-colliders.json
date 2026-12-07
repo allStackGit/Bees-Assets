@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "source": "Prefabs/Entities/Obstacles root and Map Borders, Resources/Obstacles/_Obstacle Prefab",
+  "source": "Prefabs/Entities/Obstacles root, Map Borders, The Wall, Forest, Maze, Resources/Obstacles/_Obstacle Prefab",
   "obstacles": [
     {
       "name": "_Obstacle",
@@ -311,6 +311,1038 @@
         "half_extents": [
           0.5,
           0.5
+        ]
+      }
+    },
+    {
+      "name": "Obstacle (1)",
+      "obstacle_type": 0,
+      "layer": 19,
+      "authored_health": 0,
+      "default_pose": {
+        "position": [
+          -201.79999,
+          22.399994
+        ],
+        "rotation_degrees": 25.658176967440482
+      },
+      "shape": {
+        "kind": "box",
+        "offset": [
+          0,
+          0
+        ],
+        "half_extents": [
+          25,
+          12.5
+        ]
+      }
+    },
+    {
+      "name": "Obstacle (10)",
+      "obstacle_type": 0,
+      "layer": 19,
+      "authored_health": 0,
+      "default_pose": {
+        "position": [
+          170.8,
+          38
+        ],
+        "rotation_degrees": 3.364222949684739
+      },
+      "shape": {
+        "kind": "box",
+        "offset": [
+          0,
+          0
+        ],
+        "half_extents": [
+          25,
+          12.5
+        ]
+      }
+    },
+    {
+      "name": "Obstacle (2)",
+      "obstacle_type": 0,
+      "layer": 19,
+      "authored_health": 0,
+      "default_pose": {
+        "position": [
+          -162.09999,
+          36.100006
+        ],
+        "rotation_degrees": 8.404808091994964
+      },
+      "shape": {
+        "kind": "box",
+        "offset": [
+          0,
+          0
+        ],
+        "half_extents": [
+          25,
+          12.5
+        ]
+      }
+    },
+    {
+      "name": "Obstacle (3)",
+      "obstacle_type": 0,
+      "layer": 19,
+      "authored_health": 0,
+      "default_pose": {
+        "position": [
+          -122.7,
+          42.800003
+        ],
+        "rotation_degrees": 5.930289951705177
+      },
+      "shape": {
+        "kind": "box",
+        "offset": [
+          0,
+          0
+        ],
+        "half_extents": [
+          25,
+          12.5
+        ]
+      }
+    },
+    {
+      "name": "Obstacle (4)",
+      "obstacle_type": 0,
+      "layer": 19,
+      "authored_health": 0,
+      "default_pose": {
+        "position": [
+          -86.59999,
+          42
+        ],
+        "rotation_degrees": -5.595065900250605
+      },
+      "shape": {
+        "kind": "box",
+        "offset": [
+          0,
+          0
+        ],
+        "half_extents": [
+          25,
+          12.5
+        ]
+      }
+    },
+    {
+      "name": "Obstacle (5)",
+      "obstacle_type": 0,
+      "layer": 19,
+      "authored_health": 0,
+      "default_pose": {
+        "position": [
+          -45.399994,
+          34.699997
+        ],
+        "rotation_degrees": -8.437486652515766
+      },
+      "shape": {
+        "kind": "box",
+        "offset": [
+          0,
+          0
+        ],
+        "half_extents": [
+          25,
+          12.5
+        ]
+      }
+    },
+    {
+      "name": "Obstacle (6)",
+      "obstacle_type": 0,
+      "layer": 19,
+      "authored_health": 0,
+      "default_pose": {
+        "position": [
+          -0.099990845,
+          36.899994
+        ],
+        "rotation_degrees": 9.828367252821302
+      },
+      "shape": {
+        "kind": "box",
+        "offset": [
+          0,
+          0
+        ],
+        "half_extents": [
+          25,
+          12.5
+        ]
+      }
+    },
+    {
+      "name": "Obstacle (7)",
+      "obstacle_type": 0,
+      "layer": 19,
+      "authored_health": 0,
+      "default_pose": {
+        "position": [
+          41.600006,
+          35.699997
+        ],
+        "rotation_degrees": -15.590313973286454
+      },
+      "shape": {
+        "kind": "box",
+        "offset": [
+          0,
+          0
+        ],
+        "half_extents": [
+          25,
+          12.5
+        ]
+      }
+    },
+    {
+      "name": "Obstacle (8)",
+      "obstacle_type": 0,
+      "layer": 19,
+      "authored_health": 0,
+      "default_pose": {
+        "position": [
+          84.3,
+          32
+        ],
+        "rotation_degrees": 9.828367252821302
+      },
+      "shape": {
+        "kind": "box",
+        "offset": [
+          0,
+          0
+        ],
+        "half_extents": [
+          25,
+          12.5
+        ]
+      }
+    },
+    {
+      "name": "Obstacle (9)",
+      "obstacle_type": 0,
+      "layer": 19,
+      "authored_health": 0,
+      "default_pose": {
+        "position": [
+          127.700005,
+          36.899994
+        ],
+        "rotation_degrees": -1.8413167085196114
+      },
+      "shape": {
+        "kind": "box",
+        "offset": [
+          0,
+          0
+        ],
+        "half_extents": [
+          25,
+          12.5
+        ]
+      }
+    },
+    {
+      "name": "Obstacle",
+      "obstacle_type": 0,
+      "layer": 19,
+      "authored_health": 0,
+      "default_pose": {
+        "position": [
+          -233.4,
+          8.7
+        ],
+        "rotation_degrees": 17.901210617239613
+      },
+      "shape": {
+        "kind": "box",
+        "offset": [
+          0,
+          0
+        ],
+        "half_extents": [
+          25,
+          12.5
+        ]
+      }
+    },
+    {
+      "name": "Block (1)",
+      "obstacle_type": 0,
+      "layer": 19,
+      "authored_health": 0,
+      "default_pose": {
+        "position": [
+          -111.2,
+          -48
+        ],
+        "rotation_degrees": 0
+      },
+      "shape": {
+        "kind": "box",
+        "offset": [
+          0,
+          0
+        ],
+        "half_extents": [
+          20,
+          20
+        ]
+      }
+    },
+    {
+      "name": "Block (10)",
+      "obstacle_type": 0,
+      "layer": 19,
+      "authored_health": 0,
+      "default_pose": {
+        "position": [
+          33.4,
+          -126.5
+        ],
+        "rotation_degrees": 0
+      },
+      "shape": {
+        "kind": "box",
+        "offset": [
+          0,
+          0
+        ],
+        "half_extents": [
+          10,
+          20
+        ]
+      }
+    },
+    {
+      "name": "Block (11)",
+      "obstacle_type": 0,
+      "layer": 19,
+      "authored_health": 0,
+      "default_pose": {
+        "position": [
+          -75.7,
+          54.6
+        ],
+        "rotation_degrees": 0
+      },
+      "shape": {
+        "kind": "box",
+        "offset": [
+          0,
+          0
+        ],
+        "half_extents": [
+          10,
+          20
+        ]
+      }
+    },
+    {
+      "name": "Block (12)",
+      "obstacle_type": 0,
+      "layer": 19,
+      "authored_health": 0,
+      "default_pose": {
+        "position": [
+          89.2,
+          -65
+        ],
+        "rotation_degrees": 0
+      },
+      "shape": {
+        "kind": "box",
+        "offset": [
+          0,
+          0
+        ],
+        "half_extents": [
+          10,
+          10
+        ]
+      }
+    },
+    {
+      "name": "Block (13)",
+      "obstacle_type": 0,
+      "layer": 19,
+      "authored_health": 0,
+      "default_pose": {
+        "position": [
+          -76.2,
+          -146.8
+        ],
+        "rotation_degrees": 0
+      },
+      "shape": {
+        "kind": "box",
+        "offset": [
+          0,
+          0
+        ],
+        "half_extents": [
+          15,
+          5
+        ]
+      }
+    },
+    {
+      "name": "Block (14)",
+      "obstacle_type": 0,
+      "layer": 19,
+      "authored_health": 0,
+      "default_pose": {
+        "position": [
+          -1.8,
+          94.6
+        ],
+        "rotation_degrees": 0
+      },
+      "shape": {
+        "kind": "box",
+        "offset": [
+          0,
+          0
+        ],
+        "half_extents": [
+          10,
+          16
+        ]
+      }
+    },
+    {
+      "name": "Block (15)",
+      "obstacle_type": 0,
+      "layer": 19,
+      "authored_health": 0,
+      "default_pose": {
+        "position": [
+          78.5,
+          37.2
+        ],
+        "rotation_degrees": 0
+      },
+      "shape": {
+        "kind": "box",
+        "offset": [
+          0,
+          0
+        ],
+        "half_extents": [
+          6,
+          16
+        ]
+      }
+    },
+    {
+      "name": "Block (16)",
+      "obstacle_type": 0,
+      "layer": 19,
+      "authored_health": 0,
+      "default_pose": {
+        "position": [
+          -167.4,
+          20.4
+        ],
+        "rotation_degrees": 0
+      },
+      "shape": {
+        "kind": "box",
+        "offset": [
+          0,
+          0
+        ],
+        "half_extents": [
+          6,
+          16
+        ]
+      }
+    },
+    {
+      "name": "Block (17)",
+      "obstacle_type": 0,
+      "layer": 19,
+      "authored_health": 0,
+      "default_pose": {
+        "position": [
+          213.5,
+          -42.5
+        ],
+        "rotation_degrees": 0
+      },
+      "shape": {
+        "kind": "box",
+        "offset": [
+          0,
+          0
+        ],
+        "half_extents": [
+          10,
+          6
+        ]
+      }
+    },
+    {
+      "name": "Block (18)",
+      "obstacle_type": 0,
+      "layer": 19,
+      "authored_health": 0,
+      "default_pose": {
+        "position": [
+          195,
+          67.6
+        ],
+        "rotation_degrees": 0
+      },
+      "shape": {
+        "kind": "box",
+        "offset": [
+          0,
+          0
+        ],
+        "half_extents": [
+          10,
+          6
+        ]
+      }
+    },
+    {
+      "name": "Block (19)",
+      "obstacle_type": 0,
+      "layer": 19,
+      "authored_health": 0,
+      "default_pose": {
+        "position": [
+          -33.7,
+          -85.9
+        ],
+        "rotation_degrees": 0
+      },
+      "shape": {
+        "kind": "box",
+        "offset": [
+          0,
+          0
+        ],
+        "half_extents": [
+          10,
+          6
+        ]
+      }
+    },
+    {
+      "name": "Block (20)",
+      "obstacle_type": 0,
+      "layer": 19,
+      "authored_health": 0,
+      "default_pose": {
+        "position": [
+          -206.2,
+          -44.1
+        ],
+        "rotation_degrees": 0
+      },
+      "shape": {
+        "kind": "box",
+        "offset": [
+          0,
+          0
+        ],
+        "half_extents": [
+          20,
+          10
+        ]
+      }
+    },
+    {
+      "name": "Block (3)",
+      "obstacle_type": 0,
+      "layer": 19,
+      "authored_health": 0,
+      "default_pose": {
+        "position": [
+          180.4,
+          146
+        ],
+        "rotation_degrees": 0
+      },
+      "shape": {
+        "kind": "box",
+        "offset": [
+          0,
+          0
+        ],
+        "half_extents": [
+          10,
+          20
+        ]
+      }
+    },
+    {
+      "name": "Block (4)",
+      "obstacle_type": 0,
+      "layer": 19,
+      "authored_health": 0,
+      "default_pose": {
+        "position": [
+          93.9,
+          -185.8
+        ],
+        "rotation_degrees": 0
+      },
+      "shape": {
+        "kind": "box",
+        "offset": [
+          0,
+          0
+        ],
+        "half_extents": [
+          10,
+          10
+        ]
+      }
+    },
+    {
+      "name": "Block (5) 1",
+      "obstacle_type": 0,
+      "layer": 19,
+      "authored_health": 0,
+      "default_pose": {
+        "position": [
+          135.4,
+          24.5
+        ],
+        "rotation_degrees": 0
+      },
+      "shape": {
+        "kind": "box",
+        "offset": [
+          0,
+          0
+        ],
+        "half_extents": [
+          10,
+          16
+        ]
+      }
+    },
+    {
+      "name": "Block (5)",
+      "obstacle_type": 0,
+      "layer": 19,
+      "authored_health": 0,
+      "default_pose": {
+        "position": [
+          76.9,
+          132
+        ],
+        "rotation_degrees": 0
+      },
+      "shape": {
+        "kind": "box",
+        "offset": [
+          0,
+          0
+        ],
+        "half_extents": [
+          10,
+          16
+        ]
+      }
+    },
+    {
+      "name": "Block (6)",
+      "obstacle_type": 0,
+      "layer": 19,
+      "authored_health": 0,
+      "default_pose": {
+        "position": [
+          -87.8,
+          149.2
+        ],
+        "rotation_degrees": 0
+      },
+      "shape": {
+        "kind": "box",
+        "offset": [
+          0,
+          0
+        ],
+        "half_extents": [
+          20,
+          20
+        ]
+      }
+    },
+    {
+      "name": "Block (8)",
+      "obstacle_type": 0,
+      "layer": 19,
+      "authored_health": 0,
+      "default_pose": {
+        "position": [
+          -171.6,
+          -127.9
+        ],
+        "rotation_degrees": 0
+      },
+      "shape": {
+        "kind": "box",
+        "offset": [
+          0,
+          0
+        ],
+        "half_extents": [
+          15,
+          5
+        ]
+      }
+    },
+    {
+      "name": "Block (9)",
+      "obstacle_type": 0,
+      "layer": 19,
+      "authored_health": 0,
+      "default_pose": {
+        "position": [
+          166.1,
+          -95.9
+        ],
+        "rotation_degrees": 0
+      },
+      "shape": {
+        "kind": "box",
+        "offset": [
+          0,
+          0
+        ],
+        "half_extents": [
+          10,
+          20
+        ]
+      }
+    },
+    {
+      "name": "Block",
+      "obstacle_type": 0,
+      "layer": 19,
+      "authored_health": 0,
+      "default_pose": {
+        "position": [
+          0,
+          0
+        ],
+        "rotation_degrees": 0
+      },
+      "shape": {
+        "kind": "box",
+        "offset": [
+          0,
+          0
+        ],
+        "half_extents": [
+          10,
+          20
+        ]
+      }
+    },
+    {
+      "name": "Bee Wall",
+      "obstacle_type": 0,
+      "layer": 19,
+      "authored_health": 1000,
+      "default_pose": {
+        "position": [
+          0,
+          190
+        ],
+        "rotation_degrees": 0
+      },
+      "shape": {
+        "kind": "box",
+        "offset": [
+          0,
+          0
+        ],
+        "half_extents": [
+          200,
+          15
+        ]
+      }
+    },
+    {
+      "name": "Center Box",
+      "obstacle_type": 0,
+      "layer": 19,
+      "authored_health": 0,
+      "default_pose": {
+        "position": [
+          0,
+          0
+        ],
+        "rotation_degrees": 0
+      },
+      "shape": {
+        "kind": "box",
+        "offset": [
+          0,
+          0
+        ],
+        "half_extents": [
+          25,
+          6
+        ]
+      }
+    },
+    {
+      "name": "Center Guide Variant (1)",
+      "obstacle_type": 0,
+      "layer": 19,
+      "authored_health": 0,
+      "default_pose": {
+        "position": [
+          156,
+          130
+        ],
+        "rotation_degrees": 0
+      },
+      "shape": {
+        "kind": "box",
+        "offset": [
+          0,
+          0
+        ],
+        "half_extents": [
+          100,
+          6
+        ]
+      }
+    },
+    {
+      "name": "Center Guide Variant (2)",
+      "obstacle_type": 0,
+      "layer": 19,
+      "authored_health": 0,
+      "default_pose": {
+        "position": [
+          -156,
+          -130
+        ],
+        "rotation_degrees": 0
+      },
+      "shape": {
+        "kind": "box",
+        "offset": [
+          0,
+          0
+        ],
+        "half_extents": [
+          100,
+          6
+        ]
+      }
+    },
+    {
+      "name": "Center Guide Variant (3)",
+      "obstacle_type": 0,
+      "layer": 19,
+      "authored_health": 0,
+      "default_pose": {
+        "position": [
+          156,
+          -130
+        ],
+        "rotation_degrees": 0
+      },
+      "shape": {
+        "kind": "box",
+        "offset": [
+          0,
+          0
+        ],
+        "half_extents": [
+          100,
+          6
+        ]
+      }
+    },
+    {
+      "name": "Center Guide Variant",
+      "obstacle_type": 0,
+      "layer": 19,
+      "authored_health": 0,
+      "default_pose": {
+        "position": [
+          -156,
+          130
+        ],
+        "rotation_degrees": 0
+      },
+      "shape": {
+        "kind": "box",
+        "offset": [
+          0,
+          0
+        ],
+        "half_extents": [
+          100,
+          6
+        ]
+      }
+    },
+    {
+      "name": "Human Wall",
+      "obstacle_type": 0,
+      "layer": 19,
+      "authored_health": 1000,
+      "default_pose": {
+        "position": [
+          0,
+          -190
+        ],
+        "rotation_degrees": 0
+      },
+      "shape": {
+        "kind": "box",
+        "offset": [
+          0,
+          0
+        ],
+        "half_extents": [
+          200,
+          15
+        ]
+      }
+    },
+    {
+      "name": "Left Push Variant",
+      "obstacle_type": 0,
+      "layer": 19,
+      "authored_health": 0,
+      "default_pose": {
+        "position": [
+          21,
+          -55
+        ],
+        "rotation_degrees": 0
+      },
+      "shape": {
+        "kind": "box",
+        "offset": [
+          0,
+          0
+        ],
+        "half_extents": [
+          190,
+          6
+        ]
+      }
+    },
+    {
+      "name": "Right Push",
+      "obstacle_type": 0,
+      "layer": 19,
+      "authored_health": 0,
+      "default_pose": {
+        "position": [
+          -21,
+          55
+        ],
+        "rotation_degrees": 0
+      },
+      "shape": {
+        "kind": "box",
+        "offset": [
+          0,
+          0
+        ],
+        "half_extents": [
+          190,
+          6
+        ]
+      }
+    },
+    {
+      "name": "Center Wall Variant",
+      "obstacle_type": 0,
+      "layer": 19,
+      "authored_health": 1000,
+      "default_pose": {
+        "position": [
+          0,
+          -17.7
+        ],
+        "rotation_degrees": 0
+      },
+      "shape": {
+        "kind": "box",
+        "offset": [
+          0,
+          0
+        ],
+        "half_extents": [
+          4000,
+          4800
+        ]
+      }
+    },
+    {
+      "name": "Left Wall Variant",
+      "obstacle_type": 0,
+      "layer": 19,
+      "authored_health": 1000,
+      "default_pose": {
+        "position": [
+          -155,
+          12.2
+        ],
+        "rotation_degrees": 0
+      },
+      "shape": {
+        "kind": "box",
+        "offset": [
+          0,
+          0
+        ],
+        "half_extents": [
+          4000,
+          4800
+        ]
+      }
+    },
+    {
+      "name": "Right Wall Variant",
+      "obstacle_type": 0,
+      "layer": 19,
+      "authored_health": 1000,
+      "default_pose": {
+        "position": [
+          155,
+          12.2
+        ],
+        "rotation_degrees": 0
+      },
+      "shape": {
+        "kind": "box",
+        "offset": [
+          0,
+          0
+        ],
+        "half_extents": [
+          4000,
+          4800
         ]
       }
     }
