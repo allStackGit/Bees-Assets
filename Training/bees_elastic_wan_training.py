@@ -1413,7 +1413,6 @@ class ElasticWanBroker(base.WanActorBroker):
         _, _, frames = self._trajectory_batches.usage()
         return self._pool_fd_capacity > 0 and frames >= self._pool_fd_capacity
 
-
     def _pool_handoff_room_locked(self):
         _, queued_steps, _ = self._trajectory_batches.usage()
         handed_off = max(0, self._pending_experiences-queued_steps)

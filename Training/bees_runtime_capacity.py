@@ -95,6 +95,15 @@ def experience_memory_reserve(limit):
     return max(512*1024**2, int(limit)//20)
 
 
+def _current_cgroup():
+    base = Path("/sys/fs/cgroup")
+    relative = next(line.split(":", 2)[2]
+                    for line in Path("/proc/self/cgroup").read_text().splitlines()
+                    if line.startswith("0::"))
+    cg = (base / relative.lstrip("/")).resolve()
+    return cg if cg == base or base in cg.parents else base
+
+
 def experience_memory_limit():
     """Find the tightest assigned ceiling (not free RAM at startup)."""
     import psutil
@@ -105,12 +114,7 @@ def experience_memory_limit():
     if os.name == "posix":
         try:
             base = Path("/sys/fs/cgroup")
-            relative = next(line.split(":", 2)[2]
-                            for line in Path("/proc/self/cgroup").read_text().splitlines()
-                            if line.startswith("0::"))
-            cg = (base / relative.lstrip("/")).resolve()
-            if cg != base and base not in cg.parents:
-                cg = base
+            cg = _current_cgroup()
             while True:
                 try:
                     maximum = (cg / "memory.max").read_text().strip()
@@ -130,9 +134,16 @@ def experience_memory_headroom(limit):
     _, available = cpu_and_memory()
     if available is None:
         return None
+    # An explicit remote lease may be smaller than its OS ceiling.
+    # Account for the same job working set as the capacity supervisor.
+    if os.name == "posix" and os.environ.get("BEES_REMOTE_ADAPT_RAM_MB"):
+        try:
+            used = cgroup_memory_sample(_current_cgroup())["working_set_bytes"]
+            available = min(available, max(0, limit-used))
+        except (OSError, ValueError, StopIteration):
+            return None
     # Windows leases are enforced at the job/process-tree boundary, not by
-    # Linux cgroup counters. Use the same private-byte accounting as the
-    # remote supervisor instead of treating all host RAM as the job's.
+    # Linux cgroup counters.
     if os.name == "nt" and os.environ.get("BEES_REMOTE_ADAPT_ROOT_PID"):
         import psutil
         try:

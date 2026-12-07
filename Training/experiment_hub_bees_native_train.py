@@ -2267,6 +2267,16 @@ def main():
             planned=state["planned_targets"]
             if planned is None:
                 return
+            if stable and pool_enabled and not emergency and any(
+                    wanted>current for current,wanted in zip(targets,planned)):
+                # The pool can consume free memory while another collector is
+                # resizing. Cancel the unissued portion rather than holding
+                # a topology trial open at a permanently full reservoir.
+                estimated_cost = max(1, working_ratio*memory_limit/max(1,count))
+                growth = sum(max(0,wanted-current) for current,wanted in zip(targets,planned))
+                if growth*estimated_cost > ram_room:
+                    planned = targets[:]
+                    state["planned_targets"] = planned
             if targets==planned and stable:
                 started=state["transition_started"]
                 duration=max(0.0,now-started) if started is not None else 0.0
@@ -2289,11 +2299,7 @@ def main():
             # using current total RAM per player, including fixed overhead.
             # Keep large or memory-heavy trials on the original serial path.
             projected = memory_ratio*(1+2*growth/max(1,sum(targets)))
-            # Pool occupancy changes independently of topology. Do not
-            # launch concurrent allocations against the same headroom.
-            if growth and pool_enabled and ram_room <= 0 and not emergency:
-                return
-            parallel = (collectors if growth==0 else 1 if pool_enabled else
+            parallel = (collectors if growth==0 else
                         min(collectors,4) if vram_ratio is not None and vram_ratio<0.70
                         and (memory_ratio<0.50 or (growth<=collectors*2 and projected<0.78)) else
                         2 if vram_ratio is not None and vram_ratio<0.80
@@ -2500,7 +2506,7 @@ def main():
             target=min(upper,count+max(collectors,growth))
             if (not regressed and target>count and target not in rates and
                     peak_vram<0.90):
-                set_count(target,"bootstrap delivered experience supply")
+                set_count(target,"bootstrap experience production")
             else:
                 state.update(bootstrap_finished=True,bootstrap_sample=None)
                 if best!=count:
