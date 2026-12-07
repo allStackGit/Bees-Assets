@@ -1284,6 +1284,10 @@ def _inference_concat(parts,scratch=None,key=None):
         return parts[0]
     if scratch is None:
         return np.concatenate(parts,axis=0)
+    # DecisionSteps metadata may be ordinary lists (including group IDs
+    # and rewards). Preserve the same coercion as np.concatenate without
+    # scratch storage; ndarray inputs remain zero-copy.
+    parts=tuple(np.asarray(part) for part in parts)
     dtype=np.result_type(*(part.dtype for part in parts))
     out=_inference_scratch(scratch,key,(sum(map(len,parts)),*parts[0].shape[1:]),dtype)
     return np.concatenate(parts,axis=0,out=out)
