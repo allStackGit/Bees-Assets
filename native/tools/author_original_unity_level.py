@@ -403,7 +403,7 @@ def source_campaign_level_contract(scene: dict) -> dict:
     in the explicit Level contract.
     """
     mission_id = scene.get("source_level_options_id")
-    supported_maps = {2: 0, 3: 0, 4: 1, 5: 1, 7: 2}
+    supported_maps = {1: 0, 2: 0, 3: 0, 4: 1, 5: 1, 7: 2}
     expected_map = supported_maps.get(mission_id)
     if expected_map is None:
         return {}
@@ -417,7 +417,27 @@ def source_campaign_level_contract(scene: dict) -> dict:
         )
     player_side = targeting["user_side"]
     dialogue = {"player_side": player_side}
-    if mission_id == 2:
+    if mission_id == 1:
+        # Pluto II constructs two one-ship Scout squads first and names the
+        # first one Squad #1; its tutorial and command gate are bound to
+        # that real ship. Keep source squad allocation order via item_id.
+        scouts = []
+        for squad in scene.get("squads", []):
+            if squad.get("side") != player_side:
+                continue
+            members = [ship for ship in scene["ships"]
+                       if ship.get("entity_id") in squad.get("member_ids", [])]
+            if any(ship.get("ship_type") == 18 for ship in members):
+                if (len(members) != 1 or members[0].get("ship_type") != 18 or
+                        not is_int(squad.get("item_id"), 1, (1 << 63) - 1)):
+                    raise ValueError("Original Pluto II Scout squads must contain one captured Scout each")
+                scouts.append((squad["item_id"], members[0]["entity_id"]))
+        if len(scouts) != 2:
+            raise ValueError("Original Pluto II requires its two authored player Scout squads")
+        scout_ids = sorted(scouts)
+        dialogue["scout_id"] = scout_ids[0][1]
+        kind = "pluto_reinforcements"
+    elif mission_id == 2:
         officer_bits = {18: 1, 12: 2, 13: 4, 7: 8}
         dialogue["speaker_mask"] = 0
         for ship in scene.get("ships", []):
