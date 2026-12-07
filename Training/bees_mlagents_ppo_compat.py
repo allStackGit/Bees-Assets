@@ -2866,6 +2866,7 @@ def _complete_poca_trajectory(
     baseline_estimates,
     value_next,
     prepared_rewards=None,
+    prepared_mc_returns=None,
 ):
     """Finish stock ML-Agents 1.1.0 POCA bookkeeping after batched value inference."""
 
@@ -2953,10 +2954,15 @@ def _complete_poca_trajectory(
                 and np.isfinite(v_estimates).all()
                 and np.asarray(continuation).size == 1
                 and np.isfinite(continuation).all()):
-            reversed_rewards = local_rewards[::-1].copy()
-            reversed_rewards[0] = local_rewards[-1] + gamma * np.asarray(continuation).reshape(-1)[0]
-            np.add.accumulate(reversed_rewards, dtype=local_rewards.dtype, out=reversed_rewards)
-            lambd_returns = reversed_rewards[::-1]
+            if (prepared_mc_returns is not None and name in prepared_mc_returns
+                    and len(agent_buffer_trajectory[RewardSignalUtil.rewards_key(name)])==len(local_rewards)
+                    and len(prepared_mc_returns[name])==len(local_rewards)):
+                lambd_returns = prepared_mc_returns[name]
+            else:
+                reversed_rewards = local_rewards[::-1].copy()
+                reversed_rewards[0] = local_rewards[-1] + gamma * np.asarray(continuation).reshape(-1)[0]
+                np.add.accumulate(reversed_rewards, dtype=local_rewards.dtype, out=reversed_rewards)
+                lambd_returns = reversed_rewards[::-1]
         else:
             lambd_returns = lambda_return(
                 r=local_rewards,
@@ -3257,7 +3263,9 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers, *, p
     from mlagents.trainers.torch_entities.components.reward_providers.extrinsic_reward_provider import ExtrinsicRewardProvider
     reward_fields = (BufferKey.ENVIRONMENT_REWARDS,BufferKey.GROUP_REWARD,BufferKey.GROUPMATE_REWARDS)
     batch_rewards = None
-    if (all(type(provider) is ExtrinsicRewardProvider
+    prepared_mc = [getattr(buffer,"_bees_prepared_mc",None) for buffer in buffers]
+    if (not all(item is not None for item in prepared_mc)
+            and all(type(provider) is ExtrinsicRewardProvider
             and getattr(provider.evaluate,"__func__",None) is ExtrinsicRewardProvider.evaluate
             for provider in trainer.optimizer.reward_signals.values())
             and all(all((key in buffer)==(key in merged) for key in reward_fields)
@@ -3308,9 +3316,14 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers, *, p
                 trajectory_values,
                 trajectory_baselines,
                 trajectory_next,
-                prepared_rewards=(None if batch_rewards is None else
+                prepared_rewards=(prepared_mc[trajectory_index][0]
+                                  if prepared_mc[trajectory_index] is not None else
+                                  None if batch_rewards is None else
                                   {name:array[offset:end] for name,array in batch_rewards.items()}),
+                prepared_mc_returns=(prepared_mc[trajectory_index][1]
+                                     if prepared_mc[trajectory_index] is not None else None),
             )
+            buffer._bees_prepared_mc = None
             offset = end
 
 
@@ -10770,9 +10783,10 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             progress = True
         return progress
 
-    def _prepare_poca_records(trajectories, policy, factorized, compact):
+    def _prepare_poca_records(trajectories, policy, factorized, compact, mc_provider=None):
         # Read only the immutable observation/action ABI and the exclusively
         # owned trajectories. No model, stats, broker or trainer mutation.
+        import numpy as np
         records = []
         for trajectory in trajectories:
             buffer = materialize_poca_trajectory(trajectory)
@@ -10791,6 +10805,23 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                             buffer._bees_completed_observation_rows = prepare_completed_observation_rows(buffer, part)
                         except (MemoryError, RuntimeError):
                             buffer._bees_completed_observation_rows = None
+            # Undiscounted observed-team returns do not depend on the
+            # critic. Prepare the exact stock reward evaluation and reverse
+            # float32 recurrence while the optimizer is still running.
+            # The owner thread keeps all baseline, episode and stats updates.
+            tail = getattr(trajectory,"observed_team_tail",None)
+            if mc_provider is not None and tail is not None:
+                rewards = mc_provider.evaluate(buffer)*mc_provider.strength
+                local = np.asarray(rewards,dtype=np.float32)
+                continuation = float(tail)*mc_provider.strength
+                if (local.ndim==1 and len(local)==buffer.num_experiences
+                        and len(local) and np.isfinite(local).all()
+                        and np.isfinite(continuation)):
+                    reverse = local[::-1].copy()
+                    reverse[0] = local[-1] + 1.0*np.asarray(continuation).reshape(-1)[0]
+                    np.add.accumulate(reverse,dtype=local.dtype,out=reverse)
+                    buffer._bees_prepared_mc = ({"extrinsic":rewards},
+                                                {"extrinsic":reverse[::-1]})
             records.append((trajectory, buffer))
         return records
 
@@ -10829,6 +10860,13 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         factorized = bool(getattr(trainer.optimizer, "_bees_factorized_poca", False))
         compact = not factorized and _can_stage_compact_observations(trainer)
         policy = trainer.policy
+        from mlagents.trainers.torch_entities.components.reward_providers.extrinsic_reward_provider import ExtrinsicRewardProvider
+        providers = trainer.optimizer.reward_signals
+        provider = providers.get("extrinsic")
+        mc_provider = (provider if compact and len(providers)==1
+                       and type(provider) is ExtrinsicRewardProvider
+                       and getattr(provider.evaluate,"__func__",None) is ExtrinsicRewardProvider.evaluate
+                       and provider.gamma==1.0 and trainer.hyperparameters.lambd==1.0 else None)
         # Keep the stock/factorized fallback on the owner thread. The compact
         # feed-forward Bees path is independent of live parameters.
         async_prepare = trainer.threaded and compact
@@ -10883,12 +10921,12 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 steps = sum(len(t.steps) for t in trajectories)
                 if async_prepare:
                     future = executor.submit(_prepare_poca_records, trajectories,
-                                             policy, factorized, compact)
+                                             policy, factorized, compact, mc_provider)
                     pending.append((future, steps))
                     preparing += steps
                     trainer._bees_poca_preparing_experiences = preparing
                 else:
-                    records = _prepare_poca_records(trajectories, policy, factorized, compact)
+                    records = _prepare_poca_records(trajectories, policy, factorized, compact, mc_provider)
                     staged.extend(records)
                     staged_experiences += steps
                     trainer._bees_poca_staged_experiences = staged_experiences
@@ -10971,6 +11009,12 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 trajectories = [record[0] for record in current]
                 next_step = trainer.get_step + sum(len(t.steps) for t in trajectories)
                 boundary = _poca_bookkeeping_boundary(trainer)
+                # Refill worker lanes as each cohort is removed instead of
+                # leaving them idle through the entire model-side drain.
+                # FIFO ownership and the existing bookkeeping boundary stay
+                # on this thread; submitted tasks only prepare immutable data.
+                if trainer.threaded:
+                    _stage_poca_trajectories(trainer)
                 # The subsequent group is closed under the same size and
                 # summary/checkpoint boundary. Build its CPU input while
                 # this one uses the model, then revalidate it on consumption.
