@@ -81,6 +81,95 @@ void pack(const float *src, int64_t n, int64_t width, int64_t row_offset,
         }
     }
 }
+
+#include <math.h>
+
+/* Sources are part-major, then family-major. Descriptors hold source row
+ * count, global observation offset, slots and feature width. The scan
+ * validates the sparse wire and computes the exact graph layout metadata. */
+int graph_scan(const int32_t *const *indices, const float *const *values,
+               const int64_t *desc, int nparts, int nf, int64_t batch,
+               int64_t weapon_start, int64_t weapon_end, int64_t weapon_stride,
+               int64_t *meta) {
+    for (int f=0; f<nf; ++f) {
+        meta[2*f]=0;
+        meta[2*f+1]=1;
+    }
+    for (int p=0; p<nparts; ++p) {
+        for (int f=0; f<nf; ++f) {
+            int i=p*nf+f;
+            const int64_t *d=desc+5*i;
+            int64_t previous=-1, previous_row=-1;
+            for (int64_t j=0; j<d[0]; ++j) {
+                int64_t index=indices[i][j];
+                const float *v=values[i]+j*d[3];
+                if (index<0 || index>=d[4]*d[2] || index<=previous ||
+                    !isfinite(v[0])) return 0;
+                previous=index;
+                if (!(v[0]>0.0f)) continue;
+                int64_t row=d[1]+index/d[2];
+                if (row>=batch) return 0;
+                if (row==previous_row || v[0]!=1.0f) meta[2*f+1]=0;
+                previous_row=row;
+                if (f<3) {
+                    for (int64_t k=weapon_start; k<weapon_end; k+=weapon_stride)
+                        if (!isfinite(v[k])) return 0;
+                }
+                ++meta[2*f];
+            }
+        }
+    }
+    return 1;
+}
+
+/* One native write into the final flat pinned buffers. Capacity tails are
+ * inert, and CSR offsets count only real positive-presence entities. */
+void graph_fill(const int32_t *const *indices, const float *const *values,
+                const int64_t *desc, int nparts, int nf, int64_t batch,
+                const int64_t *dest, int64_t *out_i, float *out_f,
+                int64_t *cursors) {
+    for (int f=0; f<nf; ++f) {
+        const int64_t *t=dest+5*f;
+        cursors[f]=0;
+        for (int64_t k=0; k<t[1]; ++k) out_i[t[0]+k]=-1;
+        if (t[1]) memset(out_f+t[2],0,(size_t)(t[1]*t[4])*sizeof(float));
+        if (t[3]>=0) memset(out_i+t[3],0,(size_t)(batch+1)*sizeof(int64_t));
+    }
+    for (int p=0; p<nparts; ++p) {
+        for (int f=0; f<nf; ++f) {
+            int i=p*nf+f;
+            const int64_t *d=desc+5*i, *t=dest+5*f;
+            for (int64_t j=0; j<d[0]; ++j) {
+                const float *v=values[i]+j*d[3];
+                if (!(v[0]>0.0f)) continue;
+                int64_t k=cursors[f]++;
+                int64_t index=d[1]*d[2]+indices[i][j];
+                out_i[t[0]+k]=index;
+                memcpy(out_f+t[2]+k*d[3],v,(size_t)d[3]*sizeof(float));
+                if (t[3]>=0) ++out_i[t[3]+index/d[2]+1];
+            }
+        }
+    }
+    for (int f=0; f<nf; ++f) {
+        const int64_t *t=dest+5*f;
+        if (t[3]>=0)
+            for (int64_t j=1; j<=batch; ++j)
+                out_i[t[3]+j]+=out_i[t[3]+j-1];
+    }
+}
+
+void graph_fixed(const float *const *src, const int64_t *desc, int nparts,
+                 int nf, int64_t batch, const int64_t *dest, float *out) {
+    for (int f=0; f<nf; ++f) {
+        int64_t width=dest[2*f+1], pos=dest[2*f];
+        memset(out+pos,0,(size_t)(batch*width)*sizeof(float));
+        for (int p=0; p<nparts; ++p) {
+            const int64_t *d=desc+2*p;
+            if (d[0]) memcpy(out+pos+d[1]*width,src[p*nf+f],
+                             (size_t)(d[0]*width)*sizeof(float));
+        }
+    }
+}
 """
 
 _PTR = ct.c_void_p
@@ -109,6 +198,12 @@ def _library():
         native.pack.argtypes=[_PTR,_I64,_I64,_I64,_PTR,_INT,_PTR,_PTR,_PTR,_PTR,
                               _PTR,_INT,_PTR,_I64,_I64,_I64,_PTR,_I64,_PTR]
         native.pack.restype=None
+        native.graph_scan.argtypes=[_PTR,_PTR,_PTR,_INT,_INT,_I64,_I64,_I64,_I64,_PTR]
+        native.graph_scan.restype=_INT
+        native.graph_fill.argtypes=[_PTR,_PTR,_PTR,_INT,_INT,_I64,_PTR,_PTR,_PTR,_PTR]
+        native.graph_fill.restype=None
+        native.graph_fixed.argtypes=[_PTR,_PTR,_INT,_INT,_I64,_PTR,_PTR]
+        native.graph_fixed.restype=None
         print("[Bees native packing] C observation packer enabled.",flush=True)
         return native
     except (OSError,subprocess.SubprocessError) as exc:
@@ -175,3 +270,110 @@ def pack_parts(parts, *, width, families, ranges, weapon_start, weapon_slots,
     if not np.array_equal(cursors,counts):
         raise RuntimeError("Native sparse packing count mismatch.")
     return n,fixed,weapons,faction,sparse
+
+
+def _graph_scratch(scratch,key,shape,dtype):
+    storage=scratch.get(key)
+    size=int(np.prod(shape))
+    if storage is None or storage.size<size or storage.dtype!=np.dtype(dtype):
+        storage=np.empty(max(1,1 << max(0,(size-1).bit_length())),dtype=dtype)
+        scratch[key]=storage
+    return storage[:size].reshape(shape)
+
+
+def prepare_graph_parts(parts, *, families, batch, quantum, attention,
+                        weapon_start, weapon_end, weapon_stride, action_mask,
+                        pinned, scratch):
+    """Build flat graph inputs directly from lossless compact wire chunks.
+
+    Native work is two passes over sparse entities, independent of Python
+    and of the original dense observation size. Return None for unsupported
+    wire layouts; the caller retains the exact original fallback.
+    """
+    native=_library()
+    if native is None or not parts:
+        return None
+    n=sum(p.count for p in parts)
+    if not 0<n<=batch or weapon_stride<=0:
+        return None
+    nf=len(families)
+    nparts=len(parts)
+    desc=_graph_scratch(scratch,"source_desc",(nparts*nf,5),np.int64)
+    meta=_graph_scratch(scratch,"meta",(nf,2),np.int64)
+    sources_i=(_PTR*(nparts*nf))()
+    sources_f=(_PTR*(nparts*nf))()
+    fixed_src=(_PTR*(nparts*3))()
+    fixed_desc=_graph_scratch(scratch,"fixed_desc",(nparts,2),np.int64)
+    fixed_shapes=(parts[0].fixed.shape[1:],parts[0].self_weapons.shape[1:],
+                  parts[0].faction.shape[1:])
+
+    def valid(a,dtype,shape):
+        return (isinstance(a,np.ndarray) and a.dtype==dtype and a.shape==shape
+                and a.flags.c_contiguous and a.flags.aligned)
+
+    row=0
+    for p,part in enumerate(parts):
+        if part.count<=0:
+            return None
+        fixed_desc[p]=(part.count,row)
+        for j,(value,shape) in enumerate(zip((part.fixed,part.self_weapons,part.faction),fixed_shapes)):
+            if not valid(value,np.float32,(part.count,*shape)):
+                return None
+            fixed_src[p*3+j]=value.ctypes.data
+        for f,(name,_,slots,width) in enumerate(families):
+            ids,values=part.families[name]
+            if (not valid(ids,np.int32,(len(ids),))
+                    or not valid(values,np.float32,(len(ids),width))
+                    or (f<3 and not 0<=weapon_start<=weapon_end<=width)):
+                return None
+            i=p*nf+f
+            desc[i]=(len(ids),row,slots,width,part.count)
+            sources_i[i]=ids.ctypes.data
+            sources_f[i]=values.ctypes.data
+        row+=part.count
+    if not native.graph_scan(sources_i,sources_f,desc.ctypes.data,nparts,nf,batch,
+                             weapon_start,weapon_end,weapon_stride,meta.ctypes.data):
+        return None
+    dest=_graph_scratch(scratch,"dest",(nf,5),np.int64)
+    capacities=[]
+    singleton=[]
+    index_size=feature_size=0
+    for f,(_,_,slots,width) in enumerate(families):
+        active=int(meta[f,0])
+        capacity=0
+        if active:
+            capacity=min(batch*slots+1,quantum)
+            while capacity<=active:
+                capacity*=2
+            capacity=min(capacity,batch*slots+1)
+        capacities.append(capacity)
+        singleton.append(bool(meta[f,1]))
+        dest[f]=(index_size,capacity,feature_size,-1,width)
+        index_size+=capacity
+        feature_size+=capacity*width
+    segments=[]
+    for f,(name,_,slots,_) in enumerate(families):
+        if attention and name!="parent" and capacities[f]:
+            dest[f,3]=index_size
+            index_size+=batch+1
+            segments.append((f,1 << (min(slots,capacities[f])-1).bit_length()))
+    fixed_dest=_graph_scratch(scratch,"fixed_dest",(3,2),np.int64)
+    for f,shape in enumerate(fixed_shapes):
+        width=int(np.prod(shape))
+        fixed_dest[f]=(feature_size,width)
+        feature_size+=batch*width
+    mask_size=0
+    if action_mask is not None:
+        if not valid(action_mask,np.float32,(batch,action_mask.shape[1])):
+            return None
+        mask_size=action_mask.size
+    indices,features=pinned(index_size,feature_size+mask_size)
+    iv,fv=indices.numpy(),features.numpy()
+    cursors=_graph_scratch(scratch,"cursors",(nf,),np.int64)
+    native.graph_fill(sources_i,sources_f,desc.ctypes.data,nparts,nf,batch,
+                      dest.ctypes.data,iv.ctypes.data,fv.ctypes.data,cursors.ctypes.data)
+    native.graph_fixed(fixed_src,fixed_desc.ctypes.data,nparts,3,batch,
+                       fixed_dest.ctypes.data,fv.ctypes.data)
+    if mask_size:
+        fv[feature_size:]=action_mask.reshape(-1)
+    return indices,features,tuple(capacities),tuple(singleton),tuple(segments),fixed_shapes
