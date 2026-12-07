@@ -1317,6 +1317,8 @@ pub struct MovementObstacleHit {
     pub distance: f32,
 }
 
+const MOVEMENT_CAST_HIT_CAPACITY: usize = 16;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PhysicsStepCounts {
     pub integrated_bodies: u64,
@@ -2403,8 +2405,11 @@ impl KinematicPhysics {
 
     /// Exact shape sweep of the same rotated sprite-sized rectangle that
     /// Ship.Geometry.GetObstacleInPath passes to Physics2D.BoxCastNonAlloc.
-    /// The caller filters gameplay kind and IsDead, as ShouldAvoidObstacle
-    /// does in Unity. Only primary layer-19 obstacle hulls are consulted:
+    /// A fixed 16-result buffer mirrors Unity's BoxCastNonAlloc capacity.
+    /// Native captures the first 16 primary layer-19 collider hits in stable
+    /// physics-slot order, then filters gameplay kind and IsDead and selects
+    /// the nearest eligible result. Box2D's own result ordering is not
+    /// emulated. Only primary obstacle hulls are consulted:
     /// map borders, child proximity and pathfinder clearance are not casts.
     /// Collider ordering ties are broken by stable entity ID.
     pub fn cast_ship_movement_box(
@@ -2447,11 +2452,11 @@ impl KinematicPhysics {
                 initial_bounds.max.y.max(initial_bounds.max.y + delta.y),
             ),
         };
-        let mut closest: Option<MovementObstacleHit> = None;
+        let mut hits = [(usize::MAX, 0.0_f32); MOVEMENT_CAST_HIT_CAPACITY];
+        let mut hit_count = 0;
         for &index in &self.active_obstacle_indices {
             let obstacle = &self.obstacles[index];
-            if !obstacle.active || obstacle.layer != 19 ||
-                !should_avoid(obstacle) { continue; }
+            if !obstacle.active || obstacle.layer != 19 { continue; }
             let collider = &obstacle.collider;
             if !collider.bounds.is_some_and(|bounds| bounds.overlaps(sweep_bounds)) {
                 continue;
@@ -2473,17 +2478,24 @@ impl KinematicPhysics {
                 ),
             };
             if let Some(hit) = distance_to_hit {
-                let choose = closest.is_none_or(|prior|
-                    hit < prior.distance ||
-                    (hit == prior.distance && obstacle.id < prior.obstacle_id));
-                if choose {
-                    closest = Some(MovementObstacleHit {
-                        obstacle_id: obstacle.id, distance: hit,
-                    });
+                if hit_count < MOVEMENT_CAST_HIT_CAPACITY {
+                    hits[hit_count] = (index, hit);
+                    hit_count += 1;
+                    if hit_count == MOVEMENT_CAST_HIT_CAPACITY {
+                        break;
+                    }
                 }
             }
         }
-        Ok(closest)
+        Ok(hits[..hit_count].iter().filter_map(|&(index, distance)| {
+            let obstacle = &self.obstacles[index];
+            should_avoid(obstacle).then_some(MovementObstacleHit {
+                obstacle_id: obstacle.id, distance,
+            })
+        }).min_by(|first, second|
+            first.distance.total_cmp(&second.distance)
+                .then_with(|| first.obstacle_id.cmp(&second.obstacle_id))
+        ))
     }
     pub fn ship_obstacle_entries(&self) -> &[ShipObstacleContact] { &self.ship_obstacle_enters }
     /// Existing sorted fixed-tick hull contacts, reused by static obstacle

@@ -4735,8 +4735,9 @@ dead bands, variable speed and StopMoving share the existing physics core.
 dispatch must supply authored movement profiles and Level orders. The
 interactive native game now pumps background pathfinding at the shared Level
 fixed-step boundary; exact Unity search scheduling and gameplay movement
-parity remain unverified. The native sweep uses continuous authored-shape geometry but does
-not promise Box2D's precise hit ordering or Unity's 16-hit non-alloc buffer.
+parity remain unverified. The native sweep uses continuous authored-shape
+geometry and Unity's 16-hit non-alloc capacity; its buffer fills in stable
+physics-slot order, so Box2D's precise hit ordering is not reproduced.
 Multi-map placement and gameplay/rendering parity remain unverified.
 As requested, these changes have not been compiled or executed.
 
