@@ -1123,6 +1123,11 @@ class EventProgress:
                     ("policy_inference_prepare_seconds","seconds"),
                     ("policy_inference_async_latency_seconds","seconds"),
                     ("policy_inference_async_latency_count","count"),
+                    ("action_prepare_dispatch_worker_seconds","seconds"),
+                    ("action_prepare_dispatch_worker_count","count"),
+                    ("upload_only_collector_wait_seconds","seconds"),
+                    ("sampled_upload_blocked_ready_worker_wait_seconds","seconds"),
+                    ("sampled_inference_pending_worker_wait_seconds","seconds"),
                     ("unity_wait_first_seconds","seconds"),("trajectory_processing_seconds","seconds"),
                     ("upload_queue_wait_seconds","seconds"),("upload_http_seconds","seconds"),
                     ("actor_threads","count"),
@@ -2961,7 +2966,7 @@ def main():
                             raise ValueError("stale process profile")
                         identity=(proc.pid,proc.create_time())
                         values=profile["values"]
-                        if not isinstance(values,dict) or len(values)>40:
+                        if not isinstance(values,dict) or len(values)>64:
                             raise ValueError("invalid process profile")
                         previous=process_profile_previous.get(identity)
                         current_profiles[identity]=(stamp,values)
@@ -2982,6 +2987,11 @@ def main():
                                     "update_scripts_seconds","update_scripts_calls","late_scripts_seconds","late_scripts_calls",
                                     "physics_step_main_thread_cpu_seconds","fixed_scripts_main_thread_cpu_seconds",
                                     "update_scripts_main_thread_cpu_seconds","late_scripts_main_thread_cpu_seconds",
+                                    "arena_wait_seconds","arena_wait_with_queued_seconds","arena_wait_sent_only_seconds",
+                                    "arena_wait_queued_arena_seconds","arena_wait_sent_arena_seconds",
+                                    "arena_wait_calls","arena_wait_with_queued_calls",
+                                    "arena_ready_to_send_seconds","arena_sent_to_apply_seconds",
+                                    "arena_sent_boundaries","arena_applied_boundaries",
                                     "step_wall_seconds","step_cpu_seconds","step_calls",
                                     "get_steps_wall_seconds","get_steps_cpu_seconds","get_steps_calls")
                                     or type(value) not in (int,float) or type(prior) not in (int,float)

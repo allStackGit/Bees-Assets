@@ -471,6 +471,8 @@ internal sealed class RlMlAgentsArenaExchange : IRlOwnedArenaExchange
     {
         internal ulong Boundary;
         internal ulong Frame;
+        internal long ReadyAt;
+        internal long SentAt;
         internal readonly List<RlOneVsOneAgent> Agents = new List<RlOneVsOneAgent>();
     }
 
@@ -537,8 +539,45 @@ internal sealed class RlMlAgentsArenaExchange : IRlOwnedArenaExchange
     }
 
     internal bool Closed => _closed();
-    internal void Flush() => _begin();
-    internal void WaitForProgress() => _wait();
+    internal void Flush()
+    {
+        bool sent = _begin();
+        if (!sent || !RlTrainingStageProfile.Enabled) return;
+        long now = System.Diagnostics.Stopwatch.GetTimestamp();
+        ulong sentFrame = _nextFrame() - 1;
+        foreach (var entry in _obligations.Values)
+        {
+            if (entry.Agents.Count == 0 || entry.Frame != sentFrame) continue;
+            entry.SentAt = now;
+            RlTrainingStageProfile.RecordArenaSend(now - entry.ReadyAt);
+        }
+    }
+
+    internal void WaitForProgress()
+    {
+        if (!RlTrainingStageProfile.Enabled)
+        {
+            _wait();
+            return;
+        }
+        // The next sequence is the unsent frame; earlier sequences are
+        // already in flight (or awaiting main-thread application).
+        ulong nextFrame = _nextFrame();
+        int queued = 0, sent = 0;
+        foreach (var entry in _obligations.Values)
+        {
+            if (entry.Agents.Count == 0) continue;
+            if (entry.Frame == nextFrame) queued++;
+            else sent++;
+        }
+        long started = System.Diagnostics.Stopwatch.GetTimestamp();
+        try { _wait(); }
+        finally
+        {
+            RlTrainingStageProfile.RecordArenaWait(
+                System.Diagnostics.Stopwatch.GetTimestamp() - started, queued, sent);
+        }
+    }
 
     public bool TryPublishBoundary(Level arena, ulong sequence,
         IReadOnlyList<RlOneVsOneAgent> decisions, out bool awaitingActions)
@@ -560,6 +599,11 @@ internal sealed class RlMlAgentsArenaExchange : IRlOwnedArenaExchange
             _send(agent);
             entry.Agents.Add(agent);
         }
+        if (RlTrainingStageProfile.Enabled)
+        {
+            entry.ReadyAt = System.Diagnostics.Stopwatch.GetTimestamp();
+            entry.SentAt = 0;
+        }
         return true;
     }
 
@@ -570,6 +614,9 @@ internal sealed class RlMlAgentsArenaExchange : IRlOwnedArenaExchange
             throw new InvalidOperationException("Missing arena action obligation.");
         if (_completedFrame() < entry.Frame)
             return false;
+        if (RlTrainingStageProfile.Enabled && entry.SentAt != 0)
+            RlTrainingStageProfile.RecordArenaApply(
+                System.Diagnostics.Stopwatch.GetTimestamp() - entry.SentAt);
         foreach (var agent in entry.Agents)
             _apply(agent);
         entry.Agents.Clear();
@@ -636,6 +683,42 @@ internal static class RlTrainingStageProfile
     }
     private static readonly bool[] LoopInstalled = new bool[Names.Length];
     private static readonly string Root = Environment.GetEnvironmentVariable("BEES_RL_PROFILE_DIR");
+    internal static bool Enabled => !string.IsNullOrEmpty(Root);
+    // Explicit main-thread blocking intervals are disjoint. Arena-weighted
+    // intervals describe lost arena capacity and must not be added to wall time.
+    private static long _arenaWaitTicks, _arenaWaitQueuedTicks, _arenaWaitSentOnlyTicks;
+    private static long _arenaQueuedTicks, _arenaSentTicks, _arenaWaitCalls, _arenaWaitQueuedCalls;
+    private static long _arenaReadyToSendTicks, _arenaSentToApplyTicks, _arenaSendCount, _arenaApplyCount;
+    private static bool _arenaMeasured;
+
+    internal static void RecordArenaWait(long ticks, int queued, int sent)
+    {
+        _arenaMeasured = true;
+        _arenaWaitTicks += ticks;
+        _arenaWaitCalls++;
+        if (queued > 0)
+        {
+            _arenaWaitQueuedTicks += ticks;
+            _arenaWaitQueuedCalls++;
+        }
+        else if (sent > 0) _arenaWaitSentOnlyTicks += ticks;
+        _arenaQueuedTicks += ticks * queued;
+        _arenaSentTicks += ticks * sent;
+    }
+
+    internal static void RecordArenaSend(long ticks)
+    {
+        _arenaMeasured = true;
+        _arenaReadyToSendTicks += ticks;
+        _arenaSendCount++;
+    }
+
+    internal static void RecordArenaApply(long ticks)
+    {
+        _arenaSentToApplyTicks += ticks;
+        _arenaApplyCount++;
+    }
+
     private static double _nextWrite;
     private static bool _warned;
     private struct LoopBegin { }
@@ -764,6 +847,21 @@ internal static class RlTrainingStageProfile
                 values[Names[i] + "_calls"] = Calls[i];
                 if (i >= FirstLoopStage && _threadCpuAvailable)
                     values[Names[i] + "_main_thread_cpu_seconds"] = LoopCpuNanoseconds[i] / 1000000000d;
+            }
+            if (_arenaMeasured)
+            {
+                double frequency = System.Diagnostics.Stopwatch.Frequency;
+                values["arena_wait_seconds"] = _arenaWaitTicks / frequency;
+                values["arena_wait_with_queued_seconds"] = _arenaWaitQueuedTicks / frequency;
+                values["arena_wait_sent_only_seconds"] = _arenaWaitSentOnlyTicks / frequency;
+                values["arena_wait_queued_arena_seconds"] = _arenaQueuedTicks / frequency;
+                values["arena_wait_sent_arena_seconds"] = _arenaSentTicks / frequency;
+                values["arena_wait_calls"] = _arenaWaitCalls;
+                values["arena_wait_with_queued_calls"] = _arenaWaitQueuedCalls;
+                values["arena_ready_to_send_seconds"] = _arenaReadyToSendTicks / frequency;
+                values["arena_sent_to_apply_seconds"] = _arenaSentToApplyTicks / frequency;
+                values["arena_sent_boundaries"] = _arenaSendCount;
+                values["arena_applied_boundaries"] = _arenaApplyCount;
             }
             var record = new Dictionary<string, object>
             {

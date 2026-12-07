@@ -903,6 +903,8 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                     return
         sent = set()
         streaming = False
+        action_started = time.perf_counter() if profiler is not None else 0.0
+        action_workers = {worker_id for worker_id, count in remaining.items() if count} if profiler is not None else set()
 
         def send_ready(force=False):
             if not force and not streaming:
@@ -934,6 +936,9 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                             worker._bees_policy_telemetry_parameters = parameters
                         worker.send(EnvironmentCommand.STEP, ipc_action_info)
                         worker.waiting = True
+                        if worker.worker_id in action_workers:
+                            profiler.observe("action_prepare_dispatch_worker",
+                                             time.perf_counter()-action_started)
                     except UnityCommunicationException as exc:
                         # A Unity child can disappear after we selected it as idle but before the
                         # batched action send reaches its multiprocessing pipe. Route that race back
@@ -1275,6 +1280,25 @@ def _install_fast_env_manager(stage_profiler=None):
             wait_started = time.perf_counter() if profiler is not None else 0.0
             inference_pending = bool(getattr(self,"_bees_inference_waves",None))
             inference_only = inference_pending and not any(worker.waiting for worker in self.env_workers)
+            # Sample mutually exclusive worker states at the start of each
+            # collector wait. Upload wakeups terminate the interval early;
+            # these weighted estimates are not exact per-worker lifetimes.
+            blocked_ready = pending_workers = active_workers = 0
+            if profiler is not None:
+                blocked_snapshot = getattr(self, "_bees_upload_blocked_snapshot", None)
+                blocked = blocked_snapshot() if blocked_snapshot is not None else ()
+                pending = getattr(self, "_bees_inference_workers", ())
+                retiring = getattr(self, "_bees_retiring_worker_id", None)
+                for worker in self.env_workers:
+                    if worker.worker_id == retiring:
+                        continue
+                    active_workers += 1
+                    if worker.waiting:
+                        continue
+                    if worker.worker_id in pending:
+                        pending_workers += 1
+                    elif worker.worker_id in blocked:
+                        blocked_ready += 1
             try:
                 with hierarchical_timer("BeesEnv.wait_first_worker"):
                     # Wait for either source of work, rather than repeatedly
@@ -1311,10 +1335,17 @@ def _install_fast_env_manager(stage_profiler=None):
                 first_step = None
             finally:
                 if profiler is not None:
+                    elapsed = time.perf_counter() - wait_started
                     profiler.observe(
-                        "policy_inference" if inference_only else "unity_wait_first",
-                        time.perf_counter() - wait_started
-                    )
+                        "policy_inference" if inference_only else "unity_wait_first", elapsed)
+                    if blocked_ready:
+                        profiler.observe("sampled_upload_blocked_ready_worker_wait",
+                                         elapsed * blocked_ready)
+                        if blocked_ready == active_workers and not inference_pending:
+                            profiler.observe("upload_only_collector_wait", elapsed)
+                    if pending_workers:
+                        profiler.observe("sampled_inference_pending_worker_wait",
+                                         elapsed * pending_workers)
             if first_step is None:
                 self._queue_steps()
                 continue

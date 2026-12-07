@@ -2378,6 +2378,8 @@ class _RolloutStageProfiler:
     STAGES = (
         "unity_get_steps", "unity_wait_first", "policy_inference",
         "policy_inference_prepare", "policy_forward", "policy_inference_async_latency",
+        "action_prepare_dispatch_worker", "upload_only_collector_wait",
+        "sampled_upload_blocked_ready_worker_wait", "sampled_inference_pending_worker_wait",
         "trajectory_processing", "trajectory_collection",
         "upload_queue_wait", "upload_encode", "upload_http",
         "upload_broker_body_read", "upload_broker_decode",
@@ -4657,6 +4659,7 @@ class ActorSession:
         else:
             self.manager = SubprocessEnvManager(factory, options, self.env_count)
         self.manager._bees_upload_blocked_workers = self._blocked_upload_workers
+        self.manager._bees_upload_blocked_snapshot = self._upload_blocked_snapshot
         self.manager._bees_upload_wake_reader = self._upload_wake_read
         if self._local_inference is not None:
             self.manager._bees_async_inference_allowed = lambda: (
@@ -5431,6 +5434,12 @@ class ActorSession:
         if not self._upload_wake_pending:
             self._upload_wake_write.send_bytes(b"r")
             self._upload_wake_pending = True
+
+    def _upload_blocked_snapshot(self):
+        # Read only: the normal dispatch path owns acknowledgement of the
+        # upload wake pipe. Diagnostics must not consume it.
+        with self._upload_pending_lock:
+            return frozenset(self._upload_blocked_since)
 
     def _blocked_upload_workers(self):
         with self._upload_pending_lock:
