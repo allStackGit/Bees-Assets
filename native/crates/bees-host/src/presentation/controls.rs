@@ -218,6 +218,9 @@ fn unity_key(code: u16) -> Option<UnityInput> {
         91 => UnityInput::Key(Key::LeftBracket), 92 => UnityInput::Key(Key::Backslash),
         93 => UnityInput::Key(Key::RightBracket), 96 => UnityInput::Key(Key::Backquote),
         127 => UnityInput::Key(Key::Delete),
+        // minifb has no separate keypad-equals event; its Equals key is the
+        // closest backend event and keeps the imported binding usable.
+        272 => UnityInput::Key(Key::Equal),
         266 => UnityInput::Key(Key::NumPadDot), 267 => UnityInput::Key(Key::NumPadSlash),
         268 => UnityInput::Key(Key::NumPadAsterisk), 269 => UnityInput::Key(Key::NumPadMinus),
         270 => UnityInput::Key(Key::NumPadPlus), 271 => UnityInput::Key(Key::NumPadEnter),
