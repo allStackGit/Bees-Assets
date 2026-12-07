@@ -6431,11 +6431,16 @@ impl NativeSoftwareRenderer {
         let smoke = SMOKE.get_or_init(|| SpriteAtlas::decode(include_bytes!("../../../../assets/fire-tank-smoke.rgba")));
         let started = *self.fire_tank_smoke_started.entry(entity_id).or_insert(seconds);
         let elapsed = (seconds - started).max(0.0);
-        let frame = (elapsed * 5.0) as usize;
+        let frame_count = smoke.sprites.len();
+        if frame_count == 0 { return drawn; }
+        // Reduce the frame before adding each plume's offset. A very long
+        // running Level can saturate a float-to-usize cast; adding the plume
+        // first would then overflow in debug builds.
+        let frame = ((elapsed * 5.0) as usize) % frame_count;
         // CanisterBomb.SmokePositions, in prefab-local coordinates.
         let offsets = [Vec2::new(2.25, -1.2), Vec2::new(-2.65, 1.4), Vec2::new(-5.1, -0.2)];
         for (plume, &offset) in offsets[..stage].iter().enumerate() {
-            self.draw_sprite(&smoke.sprites[(frame + plume) % smoke.sprites.len()],
+            self.draw_sprite(&smoke.sprites[(frame + plume) % frame_count],
                 pose.transform_point(offset), angle, self.camera.pixels_per_unit / smoke.pixels_per_unit, 1.0);
         }
         drawn
