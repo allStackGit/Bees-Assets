@@ -159,6 +159,7 @@ struct UnityHotkeys {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum UnityInput {
     Key(Key),
+    EitherShift,
     Mouse(MouseButton),
 }
 
@@ -167,6 +168,7 @@ impl UnityInput {
         match self {
             Self::Key(_) => (0..=319).find(|&code| unity_key(code) == Some(self))
                 .expect("supported Unity key must have a source key code"),
+            Self::EitherShift => 304,
             Self::Mouse(MouseButton::Left) => 323,
             Self::Mouse(MouseButton::Right) => 324,
             Self::Mouse(MouseButton::Middle) => 325,
@@ -184,6 +186,14 @@ fn unity_inputs_down(window: &Window) -> Vec<UnityInput> {
         .into_iter().filter(|&button| window.get_mouse_down(button))
         .map(UnityInput::Mouse));
     down
+}
+
+fn unity_input_is_down(input: UnityInput, down: &[UnityInput]) -> bool {
+    match input {
+        UnityInput::EitherShift => down.contains(&UnityInput::Key(Key::LeftShift)) ||
+            down.contains(&UnityInput::Key(Key::RightShift)),
+        _ => down.contains(&input),
+    }
 }
 
 #[derive(Clone, Default)]
@@ -252,6 +262,37 @@ fn unity_key(code: u16) -> Option<UnityInput> {
     })
 }
 
+/// Unity also serializes many shifted punctuation characters as distinct
+/// KeyCodes. minifb reports the underlying key plus the physical Shift key,
+/// so expand those source codes into the equivalent native chord.
+fn unity_shifted_symbol(code: u16, shift: Option<Key>) -> Option<[UnityInput; 2]> {
+    let key = match code {
+        33 => Key::Key1,            // Exclaim
+        34 => Key::Apostrophe,      // DoubleQuote
+        35 => Key::Key3,            // Hash
+        36 => Key::Key4,            // Dollar
+        37 => Key::Key5,            // Percent
+        38 => Key::Key7,            // Ampersand
+        40 => Key::Key9,            // LeftParen
+        41 => Key::Key0,            // RightParen
+        42 => Key::Key8,            // Asterisk
+        43 => Key::Equal,           // Plus
+        58 => Key::Semicolon,       // Colon
+        60 => Key::Comma,           // Less
+        62 => Key::Period,          // Greater
+        63 => Key::Slash,           // Question
+        64 => Key::Key2,            // At
+        94 => Key::Key6,            // Caret
+        95 => Key::Minus,           // Underscore
+        123 => Key::LeftBracket,    // LeftCurlyBracket
+        124 => Key::Backslash,      // Pipe
+        125 => Key::RightBracket,   // RightCurlyBracket
+        126 => Key::Backquote,      // Tilde
+        _ => return None,
+    };
+    Some([shift.map_or(UnityInput::EitherShift, UnityInput::Key), UnityInput::Key(key)])
+}
+
 fn unity_action(name: &str) -> &str {
     match name {
         "Beacon" | "Tactic: Beacon" => "Drop Beacon",
@@ -281,11 +322,31 @@ impl UnityHotkeys {
 
     fn decode(codes: &[u16]) -> Option<Vec<UnityInput>> {
         if codes.len() > 8 { return None; }
+        let shift = codes.iter().find_map(|&code| match code {
+            303 => Some(Key::RightShift),
+            304 => Some(Key::LeftShift),
+            _ => None,
+        });
+        let has_shifted_symbol = codes.iter()
+            .any(|&code| unity_shifted_symbol(code, shift).is_some());
         let mut keys = Vec::new();
         for &code in codes {
-            let key = unity_key(code)?;
-            if keys.contains(&key) { return None; }
-            keys.push(key);
+            let expanded = if let Some(chord) = unity_shifted_symbol(code, shift) {
+                chord.to_vec()
+            } else {
+                vec![unity_key(code)?]
+            };
+            for key in expanded {
+                if keys.contains(&key) {
+                    // A shifted-symbol KeyCode may be serialized alongside
+                    // the physical Shift KeyCode that produced it.
+                    if has_shifted_symbol && shift.is_some_and(|shift|
+                        key == UnityInput::Key(shift)) { continue; }
+                    return None;
+                }
+                keys.push(key);
+                if keys.len() > 8 { return None; }
+            }
         }
         Some(keys)
     }
@@ -331,7 +392,8 @@ impl UnityHotkeys {
         let pressed = window.get_keys_pressed(KeyRepeat::No);
         for chord in self.chords.values_mut() {
             chord.event_keys.clear();
-            let held_count = chord.keys.iter().filter(|input| down.contains(input)).count();
+            let held_count = chord.keys.iter()
+                .filter(|&&input| unity_input_is_down(input, &down)).count();
             let all_held = held_count != 0 && held_count == chord.keys.len();
             let exact = all_held && held_count == down.len();
 
