@@ -265,7 +265,7 @@ def native_game_run(
         raise ValueError("Native authored mission Level contract must be an object")
     contract = dict(contract)
     if "campaign_dialogue" not in contract:
-        contract.update(source_campaign_level_contract(scene))
+        contract.update(source_campaign_level_contract(scene, contract))
     forbidden = {"scene", "world_id", "level_id", "seed", "episode_seeds",
                  "model_slots", "policy_episode", "source"}
     if forbidden & set(contract):
@@ -394,16 +394,16 @@ def native_game_run(
     }
 
 
-def source_campaign_level_contract(scene: dict) -> dict:
-    """Derive only campaign dialogue fully identified by the physical source.
+def source_campaign_level_contract(scene: dict, level_contract: dict | None = None) -> dict:
+    """Derive only campaign dialogue fully identified by source Level data.
 
     Derive only source dialogue fields determined by immutable LevelOptions
-    identity and the captured physical fleet. Runtime-generated actor IDs,
-    campaign-progress state, script queues, and reinforcement plans remain
-    in the explicit Level contract.
+    identity, the captured physical fleet, and explicit source objectives.
+    Runtime-generated actor IDs, campaign-progress state, script queues,
+    and reinforcement plans remain in the explicit Level contract.
     """
     mission_id = scene.get("source_level_options_id")
-    supported_maps = {1: 0, 2: 0, 3: 0, 4: 1, 5: 1, 6: 1, 7: 2, 9: 3, 11: 3}
+    supported_maps = {1: 0, 2: 0, 3: 0, 4: 1, 5: 1, 6: 1, 7: 2, 8: 2, 9: 3, 11: 3}
     expected_map = supported_maps.get(mission_id)
     if expected_map is None:
         return {}
@@ -499,6 +499,25 @@ def source_campaign_level_contract(scene: dict) -> dict:
         # Neptune II opens a player-activated retreat zone after its real
         # briefing; automatic_withdrawal therefore remains the source default.
         kind = "neptune_production"
+    elif mission_id == 8:
+        objective = (level_contract or {}).get("survival")
+        if not isinstance(objective, dict):
+            raise ValueError("Original Titania II requires its captured survival objective")
+        duration = objective.get("seconds")
+        protected_id = objective.get("protected_ship_id")
+        target = [ship for ship in scene["ships"]
+            if ship.get("entity_id") == protected_id]
+        if (objective.get("defending_side") != player_side or
+                type(duration) not in (int, float) or
+                not math.isfinite(duration) or duration not in (330, 480) or
+                not is_int(protected_id, 1, (1 << 63) - 1) or
+                len(target) != 1 or target[0].get("side") != player_side or
+                target[0].get("ship_type") != 23):
+            raise ValueError(
+                "Original Titania II requires its source 330/480-second HumanTarget objective"
+            )
+        dialogue["under_heavy_fire"] = duration == 480
+        kind = "titania_beenoculars"
     else:
         kind = "titania_minesweeper"
     return {"campaign_dialogue": {kind: dialogue}}
