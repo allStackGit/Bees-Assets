@@ -380,7 +380,7 @@ pub fn squad_tab_rect(width: usize, height: usize,
 /// pure coordinate contract for display and click handling; never cache
 /// button identities or duplicate registry indexes in client state.
 pub fn shooting_rect(width: usize, height: usize, index: usize) -> Option<HudRect> {
-    if width < 980 || height < 520 || index >= 40 { return None; }
+    if width < 740 || height < 370 || index >= 40 { return None; }
     const COLS: usize = 4;
     const ROWS: usize = 10;
     const W: usize = 170;

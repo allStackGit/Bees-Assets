@@ -2124,7 +2124,9 @@ impl NativeClient {
         // a weapon state until the native host accepts a typed input. A
         // press captured by this modal cannot become a world selection.
         if !allows_input || self.renderer.selection.squads().is_empty() ||
-            self.renderer.size().0 < 980 || self.renderer.size().1 < 520 {
+            !crate::presentation::shooting_menu_available(
+                self.renderer.size().0, self.renderer.size().1,
+            ) {
             self.renderer.show_shooting_menu = false;
         }
         let menu_was_open = self.renderer.show_shooting_menu;
@@ -2224,7 +2226,9 @@ impl NativeClient {
         ) {
             if self.renderer.selection.squads().is_empty() {
                 self.input_feedback = "Select squads first";
-            } else if self.renderer.size().0 < 980 || self.renderer.size().1 < 520 {
+            } else if !crate::presentation::shooting_menu_available(
+                self.renderer.size().0, self.renderer.size().1,
+            ) {
                 self.input_feedback = "Enlarge the window to choose shooting priorities";
             } else {
                 self.renderer.show_shooting_menu = true;

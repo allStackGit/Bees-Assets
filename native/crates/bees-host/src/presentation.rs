@@ -232,6 +232,10 @@ pub use tactical_hud::HudAction;
 #[cfg(feature = "client")]
 pub(crate) use tactical_hud::{hud_button_clicked, retreat_button_rect, speed_button_rect};
 
+pub(crate) fn shooting_menu_available(width: usize, height: usize) -> bool {
+    tactical_hud::shooting_rect(width, height, 0).is_some()
+}
+
 pub(crate) const BATTLE_SPEEDS: [f32; 3] = [1.0, 1.5, 2.0];
 
 pub(crate) fn next_battle_speed(current: f32) -> u8 {
