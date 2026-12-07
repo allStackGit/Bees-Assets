@@ -252,19 +252,26 @@ class CompactObservationPool:
         return cls(width, offsets, positions, torch.from_numpy(values))
 
     @classmethod
-    def from_rows(cls, rows, width, *, max_bytes):
-        """Pack mixed dense, wire and existing compact rows in bounded runs."""
+    def from_rows(cls, rows, width, *, max_bytes, table=None):
+        """Pack rows or exact typed wire row IDs in bounded native runs."""
         from bees_wan_transport import CollectorObservation
 
         blocks = (width+BLOCK-1)//BLOCK
-        if not rows or blocks>np.iinfo(np.uint16).max:
+        if len(rows) == 0 or blocks>np.iinfo(np.uint16).max:
             return None
+        if table is not None and table.width != width:
+            raise ValueError("Typed observation width differs from the training ABI.")
         bitmap_bytes = (width+7)//8
         block_bytes = BLOCK//8
         full,tail = divmod(width,BLOCK)
         # A homogeneous run amortizes NumPy dispatch while retaining the
         # exact focal/group row order. Existing compact rows never expand.
         def runs():
+            if table is not None:
+                for start in range(0,len(rows),128):
+                    stop = min(start+128,len(rows))
+                    yield start,stop,rows[start:stop]
+                return
             start = 0
             while start<len(rows):
                 kind = type(rows[start])
@@ -273,6 +280,31 @@ class CompactObservationPool:
                     stop += 1
                 yield start,stop,rows[start:stop]
                 start = stop
+
+        def contiguous_indices(chunk):
+            lo = int(chunk[0])
+            return lo if (int(chunk[-1])-lo+1 == len(chunk)
+                          and np.all(chunk[1:] == chunk[:-1]+1)) else None
+
+        def scalar_bitmap(chunk):
+            if table is None:
+                return np.frombuffer(b"".join(row.occupancy for row in chunk),
+                                     dtype=np.uint8).reshape(len(chunk),bitmap_bytes)
+            lo = contiguous_indices(chunk)
+            return table.occupancy[lo:lo+len(chunk)] if lo is not None else table.occupancy[chunk]
+
+        def scalar_values(chunk):
+            if table is None:
+                return np.frombuffer(b"".join(row.values for row in chunk),dtype=np.uint32)
+            lo = contiguous_indices(chunk)
+            if lo is not None:
+                return table.values[int(table.offsets[lo]):int(table.offsets[lo+len(chunk)])].view(np.uint32)
+            # Only noncontiguous rows need a bounded gather. Join exact
+            # byte slices rather than building a dense/scattered float array.
+            data = memoryview(table.values)
+            return np.frombuffer(b"".join(
+                data[int(table.offsets[i]):int(table.offsets[i+1])]
+                for i in chunk.tolist()),dtype=np.uint32)
 
         def dense_blocks(chunk):
             dense = np.stack(chunk).view(np.uint32)
@@ -289,9 +321,8 @@ class CompactObservationPool:
         reserved = 0
         for start,stop,chunk in runs():
             first = chunk[0]
-            if isinstance(first,CollectorObservation):
-                bitmap = np.frombuffer(b"".join(row.occupancy for row in chunk),
-                                       dtype=np.uint8).reshape(len(chunk),bitmap_bytes)
+            if table is not None or isinstance(first,CollectorObservation):
+                bitmap = scalar_bitmap(chunk)
                 complete,extra = divmod(bitmap_bytes,block_bytes)
                 counts = np.count_nonzero(np.bitwise_or.reduce(
                     bitmap[:,:complete*block_bytes].reshape(len(chunk),complete,block_bytes),
@@ -315,15 +346,14 @@ class CompactObservationPool:
         count = 0
         for start,stop,chunk in runs():
             first = chunk[0]
-            if isinstance(first,CollectorObservation):
-                bitmap = np.frombuffer(b"".join(row.occupancy for row in chunk),
-                                       dtype=np.uint8).reshape(len(chunk),bitmap_bytes)
+            if table is not None or isinstance(first,CollectorObservation):
+                bitmap = scalar_bitmap(chunk)
                 # Pad to the block stride logically. A scalar's flat index
                 # then directly identifies both its block and in-block
                 # offset, avoiding two wide row/column integer temporaries.
                 scalars = np.flatnonzero(np.unpackbits(
                     bitmap,axis=1,count=blocks*BLOCK,bitorder="little"))
-                bits = np.frombuffer(b"".join(row.values for row in chunk),dtype=np.uint32)
+                bits = scalar_values(chunk)
                 if len(bits)!=len(scalars):
                     raise ValueError("Collector bitmap does not match its scalar values.")
                 nonzero = bits!=0

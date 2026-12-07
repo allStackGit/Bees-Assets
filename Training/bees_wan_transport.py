@@ -445,6 +445,11 @@ def _restore_observation_field(field_type, state, table, indices, lengths, *, co
             end = start + count
             list.append(field, rows[start:end])
             start = end
+    if compact:
+        # The original trajectory can pack its optimizer rows directly
+        # from this table. Stock list semantics remain available; the
+        # staging path verifies identities before borrowing the arrays.
+        field._bees_observation_refs = (table, indices, lengths)
     return field
 
 
@@ -530,7 +535,8 @@ def _typed_observation_reductions(payload, *, typed_fields=False):
                 indices = np.asarray([ref[1][1] for ref in refs], dtype=np.int32)
                 lengths = np.asarray([len(group) for group in field], dtype=np.int32) if key in ragged else None
                 reductions[id(field)] = (_restore_typed_observation_field,
-                    (type(field), dict(vars(field)), table, indices, lengths))
+                    (type(field), {k:v for k,v in vars(field).items()
+                                   if k != "_bees_observation_refs"}, table, indices, lengths))
     return reductions
 
 

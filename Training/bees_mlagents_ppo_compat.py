@@ -4041,6 +4041,50 @@ def _prepare_poca_observation_chunk(policy, buffer):
         # Do not apply the optimizer's 6 GiB promotion reserve to a bounded
         # CPU conversion which reduces the live working set.
         bound = min(bound,max(0,(available-512*1024**2)//4))
+    # Typed transport already recorded exact identity and ragged group
+    # indices. Borrow those arrays before the stock buffer is modified.
+    # Consume the sidecars so a small later buffer cannot pin the row
+    # cache of the entire upload unnecessarily.
+    focal_refs = getattr(focal, "__dict__", {}).pop("_bees_observation_refs", None)
+    group_refs = getattr(groups, "__dict__", {}).pop("_bees_observation_refs", None)
+    if focal_refs is not None:
+        table, focal_ids, lengths = focal_refs
+        if (lengths is None and len(focal_ids)==count and table.width==BEES_OBSERVATION_SIZE
+                and all(row is table._rows[i] for row,i in zip(focal,focal_ids.tolist()))):
+            row_ids = focal_ids
+            lookups = np.empty((count,0),dtype=np.int32) if not maximum else None
+            if maximum and group_refs is not None:
+                group_table, group_ids, group_lengths = group_refs
+                if (group_table is table and group_lengths is not None
+                        and len(group_lengths)==count
+                        and tuple(group_lengths.tolist())==tuple(map(len,groups))):
+                    from itertools import chain
+                    if all(row is table._rows[i] for row,i in
+                           zip(chain.from_iterable(groups),group_ids.tolist())):
+                        # Preserve distinct focal samples and the stock
+                        # identity map's last-focal/first-extra ordering.
+                        _, codes = np.unique(np.concatenate((focal_ids,group_ids)),
+                                             return_inverse=True)
+                        mapping = np.full(int(codes.max())+1,-1,dtype=np.int32)
+                        np.maximum.at(mapping,codes[:count],np.arange(count,dtype=np.int32))
+                        group_codes = codes[count:]
+                        missing = np.flatnonzero(mapping[group_codes]<0)
+                        if len(missing):
+                            _, first = np.unique(group_codes[missing],return_index=True)
+                            extras = missing[np.sort(first)]
+                            mapping[group_codes[extras]] = count+np.arange(len(extras),dtype=np.int32)
+                            row_ids = np.concatenate((focal_ids,group_ids[extras]))
+                        lookups = np.full((count,maximum),-1,dtype=np.int32)
+                        starts = np.cumsum(group_lengths,dtype=np.int64)-group_lengths
+                        owners = np.repeat(np.arange(count,dtype=np.int32),group_lengths)
+                        slots = np.arange(len(group_ids))-np.repeat(starts,group_lengths)
+                        lookups[owners,slots] = mapping[group_codes]
+            if lookups is not None:
+                pool = CompactObservationPool.from_rows(
+                    row_ids,BEES_OBSERVATION_SIZE,max_bytes=bound,table=table)
+                if pool is not None:
+                    return _prepare_poca_compact_chunk(policy,pool,count,lookups,bound)
+                return None
     rows = list(focal)
     objects = {id(row):i for i,row in enumerate(rows)}
     lookups = np.full((count,maximum),-1,dtype=np.int32)
