@@ -2237,8 +2237,8 @@ fn apply_player_input(host: &mut RolloutHost, action: NativePlayerInput)
                 NativePlayerInput::LockOn(_) => "Squad cannot change Lock On",
                 NativePlayerInput::Chase(_) => "Squad cannot change Chase",
                 NativePlayerInput::Select(_) => "Selection has no controllable squads",
-                NativePlayerInput::PlutoFleetPractice { .. } => "Fleet practice transition is unavailable",
-                NativePlayerInput::PlutoPushbackCombatReady { .. } => "Campaign combat transition is unavailable",
+                NativePlayerInput::PlutoFleetPractice { .. } => "Fleet practice transition was rejected",
+                NativePlayerInput::PlutoPushbackCombatReady { .. } => "Campaign combat release was rejected",
                 NativePlayerInput::ActivateRetreat { .. } =>
                     "Campaign retreat corridor is not available",
                 NativePlayerInput::Surrender { .. } => "Surrender is not available",
