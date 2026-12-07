@@ -270,12 +270,16 @@ class CompactObservationPool:
 
     @classmethod
     def from_rows(cls, rows, width, *, max_bytes, table=None, require_savings=True,
-                  segment_ends=None):
+                  segment_ends=None,return_backing=False):
         """Pack rows or typed wire IDs in bounded native runs.
 
         Optional segment ends retain independently addressable trajectory
         pools in one allocation, with a separate zero sentinel per segment.
+        The staging worker may borrow that allocation to gather cohort
+        metadata without making another copy of the compact blocks.
         """
+        if return_backing and segment_ends is None:
+            raise ValueError("Shared backing requires typed observation segments.")
         if segment_ends is not None:
             segment_ends = np.asarray(segment_ends,dtype=np.int64)
             if (table is None or not len(segment_ends) or segment_ends[-1]!=len(rows)
@@ -448,7 +452,7 @@ class CompactObservationPool:
                 result.append(cls(width,offsets[first:last+1]-lo,
                                   positions[lo:hi],backing[lo+segment:hi+segment+1]))
                 first = last
-            return result
+            return (result,values) if return_backing else result
         values[count].fill(0)
         if count!=reserved:
             positions = positions[:count].copy()
@@ -478,7 +482,7 @@ class CompactObservationPool:
         return self.values.detach().numpy()[lookup[rows,columns//BLOCK],columns%BLOCK]
 
     @staticmethod
-    def focal_moments_batch(pools,counts):
+    def focal_moments_batch(pools,counts,*,backing=None):
         """One native reduction per block column across a bounded cohort."""
         if len(pools)==1:
             return [pools[0].focal_moments(counts[0])]
@@ -486,15 +490,26 @@ class CompactObservationPool:
         ends = [int(pool.offsets[count]) for pool,count in zip(pools,counts)]
         positions = np.concatenate([pool.positions[:end].astype(np.int64)+i*blocks
                                     for i,(pool,end) in enumerate(zip(pools,ends))])
-        values = np.concatenate([pool.values[:end].detach().numpy()
-                                 for pool,end in zip(pools,ends)],axis=0)
+        if backing is None:
+            values = np.concatenate([pool.values[:end].detach().numpy()
+                                     for pool,end in zip(pools,ends)],axis=0)
+            indices = slice(None)
+        else:
+            # Focal prefixes already live in the shared cohort allocation.
+            # Gather one column at a time, not a duplicate block matrix.
+            bases = np.cumsum([0,*[len(pool.positions)+1 for pool in pools[:-1]]],
+                              dtype=np.int64)
+            indices = np.concatenate([np.arange(base,base+end,dtype=np.int64)
+                                      for base,end in zip(bases,ends)])
+            values = backing
         size = len(pools)*blocks
         sums = np.empty((size,BLOCK),dtype=np.float64)
         squares = np.empty_like(sums)
         for column in range(BLOCK):
-            x = values[:,column].astype(np.float64)
+            x = values[indices,column].astype(np.float64)
             sums[:,column] = np.bincount(positions,weights=x,minlength=size)
-            squares[:,column] = np.bincount(positions,weights=x*x,minlength=size)
+            np.square(x,out=x)
+            squares[:,column] = np.bincount(positions,weights=x,minlength=size)
         mean = sums.reshape(len(pools),-1)[:,:width]/np.asarray(counts)[:,None]
         square_sum = squares.reshape(len(pools),-1)[:,:width]
         m2 = np.maximum(0.,square_sum-np.asarray(counts)[:,None]*mean*mean)
