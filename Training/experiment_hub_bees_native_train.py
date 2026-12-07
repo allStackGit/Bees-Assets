@@ -924,6 +924,18 @@ class EventProgress:
                     value=snapshot.get(source)
                     if type(value) is int and 0<=value<=1e12:
                         metrics["wan_"+source]={"value":value,"unit":"count"}
+                for source,unit in (
+                    ("experience_pool_enabled","count"),
+                    ("experience_pool_queued_bytes","bytes"),("experience_pool_capacity_bytes","bytes"),
+                    ("experience_pool_headroom_bytes","bytes"),("experience_pool_reserve_bytes","bytes"),
+                    ("experience_pool_queued_steps","count"),("experience_pool_handoff_steps","count"),
+                    ("experience_pool_handoff_target_steps","count"),("experience_pool_local_frames","count"),
+                    ("experience_pool_local_frame_capacity","count"),("experience_pool_memory_pressure","count"),
+                    ("upload_rejected_pool_full_total","count"),
+                ):
+                    value=snapshot.get(source)
+                    if type(value) is int and 0<=value<=1e12:
+                        metrics["wan_"+source]={"value":value,"unit":unit}
                 for source in ("curriculum_stage", "curriculum_current_steps", "curriculum_replay_steps",
                                "curriculum_previous_stage_steps"):
                     value=snapshot.get(source)
@@ -1111,6 +1123,13 @@ class EventProgress:
                 ):
                     value=collector.get(source)
                     if type(value) is int and 0<=value<=1e12:
+                        metrics[f"collector_{index}_{source}"]={"value":value,"unit":unit}
+                for source,unit in (
+                    ("experience_pool_headroom_bytes","bytes"),("experience_pool_reserve_bytes","bytes"),
+                    ("experience_pool_blocked_workers","count"),("experience_pool_blocked_worker_seconds_total","seconds"),
+                ):
+                    value=collector.get(source)
+                    if type(value) in (int,float) and math.isfinite(value) and 0<=value<=1e12:
                         metrics[f"collector_{index}_{source}"]={"value":value,"unit":unit}
                 blocked_seconds=collector.get("upload_blocked_worker_seconds_total")
                 if type(blocked_seconds) in (int,float) and 0<=blocked_seconds<=1e12:
@@ -2372,13 +2391,19 @@ def main():
         if not state["bootstrap_done"]:
             delivered=[sample.get("broker_ppo_delivered_steps_total") for sample in samples]
             pending=[sample.get("broker_pending_remote_experiences") for sample in samples]
-            limits=[sample.get("broker_pending_remote_experience_limit") for sample in samples]
+            # This is a useful-backlog signal, not a producer admission
+            # limit. The pool may hold much more than the decoded window.
+            limits=[(4*sample["broker_experience_pool_handoff_target_steps"]
+                     if sample.get("broker_experience_pool_enabled")==1
+                     and type(sample.get("broker_experience_pool_handoff_target_steps")) is int
+                     else sample.get("broker_pending_remote_experience_limit")) for sample in samples]
             if (any(type(x) is not int or x<0 for x in delivered+pending) or
                     any(type(x) is not int or x<=0 for x in limits)):
                 state["bootstrap_sample"]=None
                 state.pop("bootstrap_backlog_at",None)
                 return
-            pressure=any(n>=limit/4 for n,limit in zip(pending,limits))
+            pressure=(any(n>=limit/4 for n,limit in zip(pending,limits)) or
+                      any(sample.get("broker_experience_pool_memory_pressure")==1 for sample in samples))
             if pressure:
                 since=state.setdefault("bootstrap_backlog_at",now)
             else:

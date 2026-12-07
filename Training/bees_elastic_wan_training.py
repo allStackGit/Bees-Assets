@@ -482,6 +482,36 @@ class CapacityDiagnostics:
         pending["reported"] = True
 
 
+class _ExperienceFrameQueue(queue.Queue):
+    """Compact reservoir; account stored frames under the queue's own mutex."""
+    def __init__(self):
+        super().__init__(maxsize=0)
+        self.bytes = self.steps = self.local_frames = 0
+
+    def _account(self, item, sign):
+        self.bytes += sign * int(item.get("estimated_bytes", 1024))
+        self.steps += sign * int(item.get("step_count", 0))
+        self.local_frames += sign * int(hasattr(item.get("serialized_payload"), "fd"))
+
+    def _put(self, item):
+        super()._put(item)
+        self._account(item, 1)
+
+    def _get(self):
+        item = super()._get()
+        self._account(item, -1)
+        return item
+
+    def restore_prefix_locked(self, items):
+        for item in reversed(items):
+            self.queue.appendleft(item)
+            self._account(item, 1)
+
+    def usage(self):
+        with self.mutex:
+            return self.bytes, self.steps, self.local_frames
+
+
 class ElasticWanBroker(base.WanActorBroker):
     def __init__(
         self,
@@ -594,6 +624,24 @@ class ElasticWanBroker(base.WanActorBroker):
         ]
         self._pending_experience_limit = 2 * max(buffer_sizes, default=16384)
         self._curriculum_window_size = max(buffer_sizes, default=16384)
+        # The isolated full-team, unlimited-lag learner can retain admitted
+        # experience without policy expiry. Store compact frames in a RAM-sized
+        # reservoir; the small decoded work window limits only learner ingress.
+        self._pool_memory = None
+        self._pool_capacity_bytes = self._pool_fd_capacity = 0
+        self._pool_handoff_target_steps = max(8192, min(65536, self._curriculum_window_size//4))
+        if (self.threaded_mode and self.max_policy_lag == MAX_THREADED_POLICY_LAG
+                and self.local_envs == 0 and self._hybrid_self_play_ratio is not None
+                and getattr(self, "preserve_compact_admission", False) and behaviors
+                and all(supports_full_team_returns(settings) for settings in behaviors.values())):
+            from bees_runtime_capacity import ExperiencePoolMemory, experience_pool_fd_limit
+            self._pool_memory = ExperiencePoolMemory.create(learner=True)
+            if self._pool_memory is not None:
+                self._pool_capacity_bytes = self._pool_memory.available-self._pool_memory.reserve
+                fd_limit = experience_pool_fd_limit()
+                self._pool_fd_capacity = max(1, fd_limit//2) if fd_limit is not None else 0
+                self._trajectory_batches = _ExperienceFrameQueue()
+                self._upload_rejections["experience_pool"] = 0
         self._pending_experiences = 0
         self._decoding_experiences = 0
         self._decode_admissions = {}
@@ -627,6 +675,8 @@ class ElasticWanBroker(base.WanActorBroker):
             "typed_trajectory_actions": self.threaded_mode,
             "typed_trajectory_observations": self.threaded_mode,
             "typed_trajectory_observation_fields": self.threaded_mode,
+            "experience_pool": self._pool_memory is not None,
+            "experience_pool_reserve_bytes": self._pool_memory.reserve if self._pool_memory is not None else 0,
             "mlagents_version": base.EXPECTED_MLAGENTS_VERSION,
             "session_id": self.session_id,
             "max_actors": self.options.max_actors,
@@ -1032,9 +1082,10 @@ class ElasticWanBroker(base.WanActorBroker):
                 ),
                 **self._pipeline_snapshot,
                 "pending_remote_experiences": self._pending_experiences + self._decoding_experiences,
-                "pending_remote_experience_limit": self._pending_experience_limit,
+                "pending_remote_experience_limit": self._pending_experience_limit if self._pool_memory is None else 0,
                 "trajectory_queue_depth": self._trajectory_batches.qsize(),
-                "trajectory_queue_capacity": self.options.max_queued_batches,
+                "trajectory_queue_capacity": self._trajectory_batches.maxsize,
+                **self._pool_metrics_locked(),
                 "broker_backpressure_total": self.diagnostics._backpressure_total,
                 "duplicate_uploads_total": self._duplicate_uploads_total,
                 **self.upload_admission_snapshot(),
@@ -1264,6 +1315,11 @@ class ElasticWanBroker(base.WanActorBroker):
             return True
 
     def _prune_policy_queue_locked(self) -> None:
+        # In this negotiated mode all admitted versions remain eligible when
+        # an immutable role's version increases. Control resets still discard
+        # the queue and every drain revalidates its selected generations.
+        if self._pool_memory is not None:
+            return
         scan_count = self._trajectory_batches.qsize()
         retained: List[Mapping[str, Any]] = []
         for _ in range(scan_count):
@@ -1354,10 +1410,97 @@ class ElasticWanBroker(base.WanActorBroker):
                 int(batch.get("step_count", 0) or 0)
             )
 
+    def _pool_storage_full_locked(self, incoming_bytes=0):
+        used, _, frames = self._trajectory_batches.usage()
+        return (used >= self._pool_capacity_bytes
+                or used + incoming_bytes > self._pool_capacity_bytes
+                or (self._pool_fd_capacity > 0 and frames >= self._pool_fd_capacity))
+
+    def _pool_handoff_room_locked(self):
+        _, queued_steps, _ = self._trajectory_batches.usage()
+        handed_off = max(0, self._pending_experiences-queued_steps)
+        return max(0, self._pool_handoff_target_steps-handed_off)
+
+    def _pool_metrics_locked(self):
+        if self._pool_memory is None:
+            return {}
+        used, queued, frames = self._trajectory_batches.usage()
+        headroom = self._pool_memory.sample()
+        pressure = (headroom <= self._pool_memory.reserve
+                    or used >= self._pool_capacity_bytes
+                    or (self._pool_fd_capacity > 0 and frames >= self._pool_fd_capacity))
+        return {
+            "experience_pool_enabled": 1,
+            "experience_pool_queued_bytes": used,
+            "experience_pool_capacity_bytes": self._pool_capacity_bytes,
+            "experience_pool_headroom_bytes": headroom,
+            "experience_pool_reserve_bytes": self._pool_memory.reserve,
+            "experience_pool_queued_steps": queued,
+            "experience_pool_handoff_steps": max(0, self._pending_experiences-queued),
+            "experience_pool_handoff_target_steps": self._pool_handoff_target_steps,
+            "experience_pool_local_frames": frames,
+            "experience_pool_local_frame_capacity": self._pool_fd_capacity,
+            "experience_pool_memory_pressure": int(pressure),
+            "upload_rejected_pool_full_total": self._upload_rejections["experience_pool"],
+        }
+
+    def _pool_body_reason_locked(self, body_bytes):
+        if not body_bytes:
+            return None
+        if self._pool_storage_full_locked(body_bytes):
+            return "experience_pool"
+        if self._upload_buffered_body_bytes + body_bytes > base.MAX_BUFFERED_UPLOAD_BODY_BYTES:
+            return "body_budget"
+        headroom = self._pool_memory.sample()
+        requested = body_bytes + self._upload_buffered_body_bytes
+        # When the reservoir is empty, allow a bounded amount of incoming
+        # work to finish a partial update rather than deadlocking the learner
+        # at the soft reserve. Keep a hard decompression/working-memory floor.
+        _, queued_steps, _ = self._trajectory_batches.usage()
+        reserve = self._pool_memory.reserve
+        if not queued_steps and self._pending_experiences < self._pool_handoff_target_steps:
+            reserve = min(reserve, 2*base.MAX_DECOMPRESSED_PAYLOAD_BYTES)
+        return "experience_pool" if headroom < reserve + requested else None
+
+    def wait_upload_admission(self, incoming_steps, wait_seconds, body_bytes=0):
+        if self._pool_memory is None:
+            return super().wait_upload_admission(incoming_steps, wait_seconds, body_bytes)
+        deadline = time.monotonic()+wait_seconds
+        with self._condition:
+            while True:
+                reason = self.upload_admission_failure(incoming_steps)
+                if reason is None:
+                    reason = self._pool_body_reason_locked(body_bytes)
+                remaining = deadline-time.monotonic()
+                if reason is None or reason == "broker_closed" or remaining <= 0:
+                    return reason
+                # Actual OS headroom can change without a broker notification.
+                self._condition.wait(min(0.25, remaining))
+
+    def reserve_upload_body(self, length):
+        if self._pool_memory is None:
+            return super().reserve_upload_body(length)
+        deadline = time.monotonic()+2.0
+        with self._condition:
+            while not self._closed:
+                if self._pool_body_reason_locked(length) is None:
+                    self._upload_buffered_body_bytes += length
+                    return True
+                remaining = deadline-time.monotonic()
+                if remaining <= 0:
+                    break
+                self._condition.wait(min(0.25, remaining))
+            return False
+
     def upload_admission_failure(self, incoming_steps=0) -> Optional[str]:
         with self._condition:
             if self._closed:
                 return "broker_closed"
+            if self._pool_memory is not None:
+                # Local frames and arrived HTTP bodies already own memory.
+                # Admit them into compact storage independently of the
+                # learner's decoded working window and soft RAM reserve.
+                return "experience_pool" if self._pool_storage_full_locked() else None
             if self._trajectory_batches.qsize() + len(self._decode_admissions) >= self.options.max_queued_batches:
                 return "broker_queue"
             pending = self._pending_experiences + self._decoding_experiences
@@ -1549,7 +1692,7 @@ class ElasticWanBroker(base.WanActorBroker):
         else:
             item["trajectories"] = trajectories
         queue_started = time.perf_counter() if timings is not None else 0.0
-        pending_experience_limited = False
+        pending_experience_limited = pool_limited = False
         try:
             # Coordinate queue admission with the learner's fair snapshot drain. This keeps
             # requeueing of unselected batches lossless while producers continue concurrently.
@@ -1582,13 +1725,18 @@ class ElasticWanBroker(base.WanActorBroker):
                     # Transfer the claim atomically into the accepted queue.
                     # The HTTP finally block safely releases unused claims.
                     self.release_decode_admission(decode_admission)
-                if self._trajectory_batches.qsize() + len(self._decode_admissions) >= self.options.max_queued_batches:
-                    raise queue.Full
-                if self.threaded_mode and self.max_policy_lag > 0:
-                    pending = self._pending_experiences + self._decoding_experiences
-                    if (pending > 0 and pending + step_count > self._pending_experience_limit):
-                        pending_experience_limited = True
+                if self._pool_memory is not None:
+                    if self._pool_storage_full_locked(item["estimated_bytes"]):
+                        pool_limited = True
                         raise queue.Full
+                else:
+                    if self._trajectory_batches.qsize() + len(self._decode_admissions) >= self.options.max_queued_batches:
+                        raise queue.Full
+                    if self.threaded_mode and self.max_policy_lag > 0:
+                        pending = self._pending_experiences + self._decoding_experiences
+                        if (pending > 0 and pending + step_count > self._pending_experience_limit):
+                            pending_experience_limited = True
+                            raise queue.Full
                 group = self._registrations[actor_id].get("supply_group")
                 item["supply_group"] = group
                 self._trajectory_batches.put_nowait(item)
@@ -1605,11 +1753,14 @@ class ElasticWanBroker(base.WanActorBroker):
                 self._accepted_steps_by_actor[actor_id] += step_count
                 self._record_policy_lag_locked('accepted', item['policy_versions'], step_count)
                 self._record_duration_batch_locked('accepted', item)
+                if self._pool_memory is not None:
+                    self._condition.notify_all()
                 if policy_lag > 0:
                     self._accepted_stale_batches += 1
                     self._accepted_stale_steps += step_count
         except queue.Full:
             self.observe_upload_rejection(
+                "experience_pool" if pool_limited else
                 "pending_experiences" if pending_experience_limited else "broker_queue"
             )
             self.diagnostics.observe_backpressure()
@@ -1916,6 +2067,9 @@ class ElasticWanBroker(base.WanActorBroker):
             return ()
 
         with self._condition:
+            room = None if self._pool_memory is None else self._pool_handoff_room_locked()
+            if room is not None and room <= 0:
+                return ()
             # Fair scheduling needs a bounded lookahead, not a full O(queue)
             # scan of hundreds of pending batches on every learner tick.
             incoming = self._trajectory_batches
@@ -1923,7 +2077,7 @@ class ElasticWanBroker(base.WanActorBroker):
                 scan_count = min(len(incoming.queue), max(32, maximum * 4))
                 if not scan_count:
                     return ()
-                prefix = [incoming.queue.popleft() for _ in range(scan_count)]
+                prefix = [incoming._get() for _ in range(scan_count)]
                 incoming.not_full.notify_all()
 
             candidates: List[Tuple[int, Mapping[str, Any]]] = []
@@ -1981,6 +2135,8 @@ class ElasticWanBroker(base.WanActorBroker):
             # Under backlog amortize Python handoff overhead across up to
             # four critic batches, keeping the existing byte cap.
             max_steps = 8192 if self.threaded_mode and self.max_policy_lag > 0 and len(candidates)>=8 else 2048
+            if room is not None:
+                max_steps = min(max_steps, room)
             max_bytes = 64 * 1024 * 1024
             while len(chosen) < maximum:
                 progressed = False
@@ -2014,7 +2170,10 @@ class ElasticWanBroker(base.WanActorBroker):
                 # Elastic producers hold the same outer condition.
                 incoming = self._trajectory_batches
                 with incoming.not_empty:
-                    incoming.queue.extendleft(reversed(remaining))
+                    if self._pool_memory is not None:
+                        incoming.restore_prefix_locked(remaining)
+                    else:
+                        incoming.queue.extendleft(reversed(remaining))
                     incoming.not_empty.notify_all()
 
             if chosen:
@@ -2282,7 +2441,7 @@ class ElasticWanBroker(base.WanActorBroker):
             "remote_steps_per_second": remote_sps,
             "trainer_steps_per_second": trainer_sps or 0.0,
             "trajectory_queue_batches": self._trajectory_batches.qsize(),
-            "trajectory_queue_capacity": self.options.max_queued_batches,
+            "trajectory_queue_capacity": self._trajectory_batches.maxsize,
             "backpressure_last_minute": backpressure_recent,
         }
         with self._condition:
@@ -2305,7 +2464,8 @@ class ElasticWanBroker(base.WanActorBroker):
                                              self._discarded_stale_trajectory_steps),
                 ppo_delivered_steps_total=self._ppo_delivered_steps_total,
                 pending_remote_experiences=self._pending_experiences,
-                pending_remote_experience_limit=self._pending_experience_limit,
+                pending_remote_experience_limit=self._pending_experience_limit if self._pool_memory is None else 0,
+                **self._pool_metrics_locked(),
                 broker_backpressure_total=self.diagnostics._backpressure_total,
                 duplicate_uploads_total=self._duplicate_uploads_total,
                 **self.upload_admission_snapshot(),
@@ -2341,10 +2501,13 @@ class ElasticWanBroker(base.WanActorBroker):
         # Keep diagnostics topology state in sync after lease expiry even if no new registration occurs.
         if len(active) != self.diagnostics._remote_actors or sum(active.values()) != self.diagnostics._remote_envs:
             self.diagnostics.topology_changed(len(active), sum(active.values()))
-        self.diagnostics.maybe_report(
-            self._trajectory_batches.qsize(),
-            self.options.max_queued_batches,
-        )
+        if self._pool_memory is not None:
+            with self._condition:
+                used, _, _ = self._trajectory_batches.usage()
+            self.diagnostics.maybe_report(used, self._pool_capacity_bytes)
+        else:
+            self.diagnostics.maybe_report(
+                self._trajectory_batches.qsize(), self.options.max_queued_batches)
         try:
             self._write_hub_wan_snapshot(active)
         except (OSError, ValueError, RuntimeError) as exc:
@@ -2369,7 +2532,9 @@ class ElasticWanBroker(base.WanActorBroker):
                 f"accepted_team1={accepted.get('1', 0)} "
                 f"accepted_other={accepted.get('other', 0)} "
                 f"ppo_delivered={ppo_delivered} "
-                f"pending_experiences={self._pending_experiences}/{self._pending_experience_limit} "
+                f"pending_experiences={self._pending_experiences} "
+                f"pending_step_limit={self._pending_experience_limit if self._pool_memory is None else 0} "
+                f"pool={self._pool_metrics_locked()} "
                 f"ghost_discarded={pipeline.get('ghost_discarded_steps_total', 0)} "
                 f"ghost_input_queue={pipeline.get('ghost_input_queue_depth', 0)} "
                 f"learning_queue={pipeline.get('learning_queue_depth', 0)} "

@@ -917,6 +917,12 @@ class ElasticActorSession(worker.ActorSession):
             ("ppo_updates_in_flight", "broker_ppo_updates_in_flight"),
             ("pending_remote_experiences", "broker_pending_remote_experiences"),
             ("pending_remote_experience_limit", "broker_pending_remote_experience_limit"),
+            ("experience_pool_enabled", "broker_experience_pool_enabled"),
+            ("experience_pool_queued_bytes", "broker_experience_pool_queued_bytes"),
+            ("experience_pool_capacity_bytes", "broker_experience_pool_capacity_bytes"),
+            ("experience_pool_memory_pressure", "broker_experience_pool_memory_pressure"),
+            ("experience_pool_handoff_target_steps", "broker_experience_pool_handoff_target_steps"),
+            ("upload_rejected_pool_full_total", "broker_upload_rejected_pool_full_total"),
         ):
             value = state.get(remote_key)
             if value is not None:
@@ -1226,21 +1232,17 @@ class ElasticActorSession(worker.ActorSession):
         clock = state.get("sampled_monotonic_ns")
         pressure_fields = ("broker_backpressure_total", "upload_rejected_body_budget_total",
                            "upload_decoder_waits_total")
-        pressure = tuple(state.get(key) for key in pressure_fields)
-        pending = state.get("pending_remote_experiences")
-        pending_limit = state.get("pending_remote_experience_limit")
-        queued = state.get("trajectory_queue_depth")
-        queue_limit = state.get("trajectory_queue_capacity")
+        pressure = tuple(state.get(key) for key in pressure_fields) + (state.get("upload_rejected_pool_full_total", 0),)
+        from bees_runtime_capacity import broker_supply_has_capacity
+        supply_has_capacity = broker_supply_has_capacity(state)
         valid = (
             stable and group is not None and len(siblings) == self._supply_group_size
             and str(self.actor_id) in siblings and type(clock) is int and clock > 0
             and all(type(mapping.get(key)) is int and mapping[key] >= 0
                     for mapping in (counts, revisions, accepted, consumed) for key in siblings)
             and all(profiles.get(key) for key in siblings)
-            and all(type(value) is int and value >= 0 for value in
-                    (*pressure, pending, pending_limit, queued, queue_limit))
-            and pending_limit > 0 and queue_limit > 0
-            and pending < 0.8 * pending_limit and queued < 0.8 * queue_limit
+            and all(type(value) is int and value >= 0 for value in pressure)
+            and supply_has_capacity is True
             and used < 0.85 * limit and vram < 0.95
             and not state.get("capacity_trial_active")
             and state.get("supply_trial_count") == 0
@@ -1411,21 +1413,16 @@ class ElasticActorSession(worker.ActorSession):
         if now<capacity["local_deadline"]:
             return
 
-        fields=("pending_remote_experiences","pending_remote_experience_limit",
-                "trajectory_queue_depth","trajectory_queue_capacity","broker_backpressure_total",
-                "upload_rejected_body_budget_total","upload_decoder_waits_total")
-        values=[state.get(key) for key in fields]
-        if any(type(value) is not int or value<0 for value in values):
+        from bees_runtime_capacity import broker_supply_has_capacity
+        supply_has_capacity = broker_supply_has_capacity(state)
+        fields=("broker_backpressure_total","upload_rejected_body_budget_total","upload_decoder_waits_total")
+        pressure=tuple(state.get(key) for key in fields)+(state.get("upload_rejected_pool_full_total",0),)
+        if supply_has_capacity is None or any(type(value) is not int or value<0 for value in pressure):
             complete("broker supply telemetry unavailable",next_axis=False)
             return
-        pending,pending_limit,queued,queue_limit,backpressure,body_rejects,decode_waits=values
-        if not pending_limit or not queue_limit:
-            complete("broker supply limits unavailable",next_axis=False)
-            return
-        pressure=(backpressure,body_rejects,decode_waits)
         previous_pressure=capacity["local_pressure"]
         capacity["local_pressure"]=pressure
-        if (pending>=0.8*pending_limit or queued>=0.8*queue_limit or
+        if (not supply_has_capacity or
                 (previous_pressure is not None and
                  any(value>previous for value,previous in zip(pressure,previous_pressure)))):
             complete("central supply pressure; switch to coupled throughput tuning",next_axis=False)

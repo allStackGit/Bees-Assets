@@ -329,7 +329,17 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
         if release_token is not None:
             self.release_shared_memory(release_token)
         released = time.perf_counter()
-        if wait_seconds > 0:
+        if self._pool_memory is not None:
+            # Work-window capacity is a receiver-side constraint only. Keep
+            # accepting compact experience into the reservoir while the
+            # trainer drains or updates. Sleep on the same release condition
+            # rather than repeatedly fetching an empty descriptor.
+            with self._condition:
+                self._condition.wait_for(
+                    lambda: self._closed or (self._trajectory_batches.qsize()
+                                              and self._pool_handoff_room_locked() > 0),
+                    timeout=max(0.0, wait_seconds))
+        elif wait_seconds > 0:
             # Wait for data without holding the broker's policy/control lock.
             # Release the queue mutex before the fair drain takes that lock.
             incoming = self._trajectory_batches
@@ -531,6 +541,11 @@ class IsolatedElasticWanBroker:
         self._compact_learner_rows = bool(threaded_mode and run_options.behaviors
             and all(supports_full_team_returns(settings)
                     for settings in run_options.behaviors.values()))
+        from bees_runtime_capacity import experience_pool_fd_limit
+        fd_limit = experience_pool_fd_limit()
+        # Older Python mmap duplicates its FD; if the hard limit is small,
+        # use the copied path rather than pinning descriptors through PPO.
+        self._retain_local_mappings = fd_limit is None or fd_limit >= 8192
         self._worker_diagnostics = bool(options.worker_diagnostics)
         self._drain_ack = threading.local()
         self._drain_metrics = self._new_drain_metrics(time.perf_counter())
@@ -655,7 +670,7 @@ class IsolatedElasticWanBroker:
                             raise ValueError("Local trajectory frame changed size.")
                         # A private mapping of the sealed memfd provides
                         # writable NumPy storage without eager copies.
-                        verified_local = self._compact_learner_rows
+                        verified_local = self._compact_learner_rows and self._retain_local_mappings
                         local_mapping=mmap.mmap(
                             fd,length,access=mmap.ACCESS_COPY if verified_local else mmap.ACCESS_READ)
                     finally:

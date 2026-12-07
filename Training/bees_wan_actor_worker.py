@@ -3090,8 +3090,11 @@ class BrokerClient:
         if not isinstance(value, Mapping):
             raise RuntimeError("WAN broker state response is malformed")
         if self._demand_admission:
+            if value.get("experience_pool_memory_pressure") == 1:
+                self._admission_pressure = True
             for depth, limit in (("trajectory_queue_depth", "trajectory_queue_capacity"),
-                                 ("pending_remote_experiences", "pending_remote_experience_limit")):
+                                 ("pending_remote_experiences", "pending_remote_experience_limit"),
+                                 ("experience_pool_queued_bytes", "experience_pool_capacity_bytes")):
                 used, capacity = value.get(depth), value.get(limit)
                 if type(used) is int and type(capacity) is int and capacity > 0 and used >= capacity * 0.75:
                     self._admission_pressure = True
@@ -4089,7 +4092,21 @@ class ActorSession:
         self._effective_actor_cpus = None
         self._requested_gather_index = 0
         self._actual_gather_index = 0
-        self._upload_queue: queue.Queue = queue.Queue(maxsize=upload_queue_size)
+        # A negotiated pool uses actual machine memory as the storage gate.
+        # Upload workers continue consuming this FIFO even under pressure.
+        self._experience_pool_memory = None
+        if session.get("experience_pool") is True:
+            from bees_runtime_capacity import ExperiencePoolMemory
+            reserve = session.get("experience_pool_reserve_bytes") if getattr(
+                client, "_local_shared_trajectory_upload", False) else None
+            if type(reserve) is not int or reserve <= 0:
+                reserve = None
+            self._experience_pool_memory = ExperiencePoolMemory.create(reserve=reserve)
+        self._pool_blocked_workers = frozenset()
+        self._pool_blocked_worker_seconds = 0.0
+        self._pool_blocked_sample_at = time.monotonic()
+        self._upload_queue: queue.Queue = queue.Queue(
+            maxsize=0 if self._experience_pool_memory is not None else upload_queue_size)
         # Deferred cohorts are bounded by the completed decisions of workers
         # that have not been allowed to issue another STEP. The uploader,
         # not the rollout thread, promotes them when queue space opens.
@@ -4273,9 +4290,18 @@ class ActorSession:
                 blocked = len(self._upload_blocked_since)
                 blocked_seconds = self._upload_blocked_seconds + sum(
                     max(0.,now-start) for start in self._upload_blocked_since.values())
+                pool_memory = self._experience_pool_memory
+                pool_metrics = ({
+                    "experience_pool_headroom_bytes": pool_memory.available,
+                    "experience_pool_reserve_bytes": pool_memory.reserve,
+                    "experience_pool_blocked_workers": len(self._pool_blocked_workers),
+                    "experience_pool_blocked_worker_seconds_total": self._pool_blocked_worker_seconds
+                        + max(0.,now-self._pool_blocked_sample_at)*len(self._pool_blocked_workers),
+                } if pool_memory is not None else {})
         else:
             upload_pending = upload_inflight = deferred = deferred_total = blocked = 0
             blocked_seconds = 0.0
+            pool_metrics = {}
         with self._throughput_lock:
             if not force and now - self._last_throughput_write < 1.0:
                 return
@@ -4324,6 +4350,7 @@ class ActorSession:
                 "upload_deferred_batches_total": deferred_total,
                 "upload_blocked_workers": blocked,
                 "upload_blocked_worker_seconds_total": blocked_seconds,
+                **pool_metrics,
                 "upload_workers": getattr(self, "upload_workers", 1),
                 "active_upload_workers": self._active_upload_workers,
                 "inference_threads": self._actual_inference_threads,
@@ -5439,14 +5466,26 @@ class ActorSession:
         # Read only: the normal dispatch path owns acknowledgement of the
         # upload wake pipe. Diagnostics must not consume it.
         with self._upload_pending_lock:
-            return frozenset(self._upload_blocked_since)
+            return frozenset(self._upload_blocked_since) | self._pool_blocked_workers
 
     def _blocked_upload_workers(self):
         with self._upload_pending_lock:
             if self._upload_wake_pending:
                 self._upload_wake_read.recv_bytes()
                 self._upload_wake_pending = False
-            return frozenset(self._upload_blocked_since)
+            if self._experience_pool_memory is not None:
+                now = time.monotonic()
+                self._pool_blocked_worker_seconds += (
+                    max(0.,now-self._pool_blocked_sample_at)*len(self._pool_blocked_workers))
+                self._pool_blocked_sample_at = now
+                pressure = self._experience_pool_memory.sample() <= self._experience_pool_memory.reserve
+                # Never stop the only source of a drainable cohort. Let a
+                # worker finish enough of its active battle to publish data
+                # when the uploader has nothing to consume. Already issued
+                # inference and STEP work is not cancelled.
+                self._pool_blocked_workers = (frozenset(w.worker_id for w in self.manager.env_workers)
+                    if pressure and self._upload_pending else frozenset())
+            return frozenset(self._upload_blocked_since) | self._pool_blocked_workers
 
     def _promote_deferred_uploads(self):
         with self._upload_pending_lock:
