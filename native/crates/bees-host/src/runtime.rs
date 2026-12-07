@@ -703,7 +703,20 @@ where
     ) -> Result<(), &'static str> {
         let world = self.simulation.world_mut(index)
             .ok_or("rendered frame selected a missing Level")?;
+        world.state.combat.use_realtime_game_scout_clock();
         world.state.schedule_rendered_frame(fixed_steps)
+    }
+
+    /// Match ordinary Unity Scout cooldowns to real elapsed time, independent
+    /// of pause state and the selected game speed. Policy Scout cooldowns
+    /// remain on the simulation's fixed-step clock.
+    pub fn advance_realtime_game_scout_cooldowns(
+        &mut self, index: usize, wall_delta_seconds: f32,
+    ) -> Result<(), &'static str> {
+        let world = self.simulation.world_mut(index)
+            .ok_or("rendered frame selected a missing Level")?;
+        world.state.combat.advance_realtime_game_scout_cooldowns(wall_delta_seconds);
+        Ok(())
     }
 
     /// Add one rendered frame's scaled game time to the selected Level.

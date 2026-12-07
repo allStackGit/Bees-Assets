@@ -312,6 +312,7 @@ pub struct NativeClient {
     previous_frame: Instant,
     /// Scaled game time elapsed in the latest rendered client frame.
     rendered_frame_delta_seconds: f32,
+    realtime_frame_delta_seconds: f32,
     left_was_down: bool,
     right_was_down: bool,
     /// Presentation-only camera grab; no player input or physical tick.
@@ -529,6 +530,7 @@ impl NativeClient {
             source_zoom_by_world: Vec::new(), source_camera_motion: Vec::new(),
             next_step: now, pending_steps: 0, previous_frame: now,
             rendered_frame_delta_seconds: 0.0, left_was_down: false,
+            realtime_frame_delta_seconds: 0.0,
             right_was_down: false, middle_drag_last: None, right_press: None, last_left_press: None, double_left_press: false,
             input_feedback: "",
             result_controls: None,
@@ -763,6 +765,12 @@ impl NativeClient {
 
     pub fn rendered_frame_delta_seconds(&self) -> f32 {
         self.rendered_frame_delta_seconds
+    }
+
+    /// Unscaled wall time since the prior rendered frame. Unity's ordinary
+    /// Scout Beacon cooldown uses realtimeSinceStartup, even while paused.
+    pub fn realtime_frame_delta_seconds(&self) -> f32 {
+        self.realtime_frame_delta_seconds
     }
 
     pub fn set_source_game_speeds(&mut self, speeds: Vec<f32>) {
@@ -1441,7 +1449,9 @@ impl NativeClient {
             }
         }
         let now = Instant::now();
-        let elapsed = now.duration_since(self.previous_frame).as_secs_f32().min(0.1);
+        let realtime_elapsed = now.duration_since(self.previous_frame).as_secs_f32();
+        self.realtime_frame_delta_seconds = realtime_elapsed;
+        let elapsed = realtime_elapsed.min(0.1);
         self.previous_frame = now;
         let owner = (view.world_id, view.episode_revision);
         if self.selection_owner != Some(owner) {

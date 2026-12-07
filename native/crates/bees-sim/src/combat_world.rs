@@ -1344,6 +1344,10 @@ pub struct CombatWorld {
     /// Non-policy gameplay Scouts retain charges/cooldown across HiveMind
     /// command replacement, rather than each Scouting command resetting it.
     game_scout_runtime: HashMap<i64, PolicyScoutRuntime>,
+    /// Ordinary gameplay Scouts use Unity's realtimeSinceStartup cooldown.
+    /// Interactive rendered Levels opt in; headless/training Worlds retain
+    /// the fixed-step clock.
+    realtime_game_scout_clock: bool,
     /// Player-initiated specials execute after the next fixed-step event
     /// buffer reset. Do not spawn physical ships from an idle UI frame.
     pending_player_scout_beacons: Vec<i64>,
@@ -1638,6 +1642,7 @@ impl CombatWorld {
             queen_spawn_ids: Vec::new(),
             queen_spawn_measurements: QueenSpawnMeasurements::default(),
             game_scout_runtime: HashMap::new(),
+            realtime_game_scout_clock: false,
             pending_player_scout_beacons: Vec::new(),
             navigation_requests: NavigationRequests::new(),
             game_ship_steering: HashMap::new(),

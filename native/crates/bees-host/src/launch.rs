@@ -17246,12 +17246,20 @@ fn run_battle(
             };
             let rendered_delta = if releasing_recovered_fire { 0.0 }
                 else { client.rendered_frame_delta_seconds() };
+            let realtime_scout_delta = if releasing_recovered_fire { 0.0 }
+                else { client.realtime_frame_delta_seconds() };
             rendered_source_timer_delta_seconds = rendered_delta;
             let timer_callback_deferred = !matches!(&action,
                 Ok(bees_host::client::NativeClientAction::Step) |
                 Ok(bees_host::client::NativeClientAction::Inputs { step: true, .. })
             );
             for index in 0..host.simulation().world_count() {
+                if let Err(error) = host.advance_realtime_game_scout_cooldowns(
+                    index, realtime_scout_delta,
+                ) {
+                    failed_window = Some(format!("native Scout realtime clock: {error}"));
+                    break 'battle;
+                }
                 if let Err(error) = host.accumulate_rendered_frame_time(
                     index, rendered_delta, timer_callback_deferred,
                 ) {

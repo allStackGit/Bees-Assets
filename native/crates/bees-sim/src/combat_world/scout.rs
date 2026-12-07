@@ -180,6 +180,22 @@ impl CombatWorld {
         self.game_scout_runtime.contains_key(&scout_id)
     }
 
+    /// Interactive Levels mirror Scout.BeaconClock, which uses
+    /// Time.realtimeSinceStartup outside training. The host advances this
+    /// clock once per rendered frame, including while the simulation is
+    /// paused; fixed-step training and headless Worlds keep scaled time.
+    pub fn use_realtime_game_scout_clock(&mut self) {
+        self.realtime_game_scout_clock = true;
+    }
+
+    /// Advance only non-policy gameplay Scouts on Unity's wall clock.
+    pub fn advance_realtime_game_scout_cooldowns(&mut self, dt: f32) {
+        if !self.realtime_game_scout_clock || !dt.is_finite() || dt <= 0.0 { return; }
+        for scout in self.game_scout_runtime.values_mut() {
+            scout.remaining_cooldown = (scout.remaining_cooldown - dt).max(0.0);
+        }
+    }
+
     /// Progress of the source Scout's ChargingBar. Disabled or exhausted
     /// Scouts hide it. The side cap and pending inputs affect deployment,
     /// while the charge itself follows the ship's persisted cooldown.
@@ -492,9 +508,11 @@ impl CombatWorld {
     /// Scaled game time, not wall time; BTreeMap order is already stable.
     /// The fresh Scout is initially charged exactly as Unity Setup intends.
     pub(super) fn advance_scout_beacon_cooldowns(&mut self, dt: f32) {
-        for runtime in self.game_scout_runtime.values_mut() {
-            runtime.remaining_cooldown =
-                (runtime.remaining_cooldown - dt).max(0.0);
+        if !self.realtime_game_scout_clock {
+            for runtime in self.game_scout_runtime.values_mut() {
+                runtime.remaining_cooldown =
+                    (runtime.remaining_cooldown - dt).max(0.0);
+            }
         }
         for runtime in self.policy_ship_runtime.values_mut() {
             let Some(PolicyShipSpecial::Scout(scout)) =
