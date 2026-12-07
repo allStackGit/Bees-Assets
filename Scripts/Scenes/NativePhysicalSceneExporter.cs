@@ -268,6 +268,7 @@ internal static class NativePhysicalSceneExporter
         public bool can_override_bounds;
         public int initial_charge_phase;
         public float initial_charge_elapsed_seconds;
+        public List<long> initial_charge_hit_ship_ids = new List<long>();
         public long carrier_id;
         public Vector2 last_carrier_position;
         public Vector2 offset_from_center;
@@ -617,7 +618,7 @@ internal static class NativePhysicalSceneExporter
     [Serializable]
     private sealed class PhysicalScene
     {
-        public int schema_version = 49;
+        public int schema_version = 50;
         public SourceTargetingContext targeting_context;
         public int source_frame_count = Time.frameCount;
         // Stage.Pool.ItemCount is the source's shared next-identity
@@ -2630,6 +2631,9 @@ internal static class NativePhysicalSceneExporter
             result.can_override_bounds = barge.CanOverrideBounds;
             result.initial_charge_phase = chargePhase;
             result.initial_charge_elapsed_seconds = chargeElapsed;
+            if (chargePhase == 2 &&
+                !barge.TryCopyNativeChargeHitShipIds(result.initial_charge_hit_ship_ids))
+                throw new InvalidOperationException("Cannot export Barge charge contact history: " + ship.Id);
             weapon = barge.Charge;
         }
         else if (ship is Queen)

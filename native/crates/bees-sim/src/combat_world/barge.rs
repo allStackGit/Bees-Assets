@@ -55,10 +55,12 @@ pub(super) struct GameBargeCharge {
 /// Source Barge wind-up, active charge, or cooldown captured from a
 /// player-triggered ChargeForward. Command-owned charges retain their
 /// command director state separately and are not accepted as scene seeds.
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct GameBargeChargeInitialState {
     pub phase: u8,
     pub elapsed_seconds: f32,
+    #[serde(default)]
+    pub hit_ship_ids: Vec<i64>,
 }
 
 impl CombatWorld {
@@ -144,13 +146,27 @@ impl CombatWorld {
         &mut self, ship_id: i64, initial: GameBargeChargeInitialState,
     ) -> Result<(), CombatWorldError> {
         if !(1..=3).contains(&initial.phase) ||
-            !initial.elapsed_seconds.is_finite() || initial.elapsed_seconds < 0.0 {
+            !initial.elapsed_seconds.is_finite() || initial.elapsed_seconds < 0.0 ||
+            (initial.phase != 2 && !initial.hit_ship_ids.is_empty()) {
             return Err(CombatWorldError::InvalidPolicyBarge);
         }
         let &index = self.ship_by_id.get(&ship_id)
             .ok_or(CombatWorldError::UnknownShip)?;
         let Some(&(power, can_override_bounds)) = self.game_barge_player_config.get(&ship_id)
             else { return Err(CombatWorldError::InvalidPolicyBarge) };
+        let side = self.ships[index].side;
+        let mut unique_hits = HashSet::with_capacity(initial.hit_ship_ids.len());
+        for &target_id in &initial.hit_ship_ids {
+            let Some(&target_index) = self.ship_by_id.get(&target_id) else {
+                return Err(CombatWorldError::InvalidPolicyBarge);
+            };
+            if target_id <= 0 || target_id == ship_id || !unique_hits.insert(target_id) ||
+                self.ships[target_index].side == side ||
+                self.ships[target_index].vitals.is_dead() ||
+                !self.physics.ships()[target_index].active {
+                return Err(CombatWorldError::InvalidPolicyBarge);
+            }
+        }
         if self.ships[index].ship_type != 0 || self.ships[index].vitals.is_dead() ||
             !self.physics.ships()[index].active ||
             self.policy_ship_runtime.contains_key(&ship_id) ||
@@ -171,6 +187,9 @@ impl CombatWorld {
             waiting_for_new_charge: false,
             pending_rendered_transitions: 0,
         });
+        self.barge_charge_hits.extend(
+            initial.hit_ship_ids.into_iter().map(|target_id| (ship_id, target_id))
+        );
         self.physics.ships_mut()[index].motion.cannot_change_movement_orders = true;
         Ok(())
     }

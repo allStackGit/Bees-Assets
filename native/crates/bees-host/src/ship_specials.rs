@@ -45,7 +45,7 @@ impl NativeAuthoredShipSpecial {
         -> Option<GameBargeChargeInitialState>
     {
         match self {
-            Self::Barge { initial_manual_charge, .. } => *initial_manual_charge,
+            Self::Barge { initial_manual_charge, .. } => initial_manual_charge.clone(),
             _ => None,
         }
     }

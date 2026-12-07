@@ -57,7 +57,21 @@ namespace Assets.Scripts.Entities.Ships
             elapsed = phase == 0 ? 0f : Mathf.Max(0f, Time.time - _chargePhaseStartedAt);
             return phase >= 0 && phase <= 3 && !float.IsNaN(elapsed) &&
                 !float.IsInfinity(elapsed) &&
-                !WaitingForNewCharge && (phase != 2 || ShipsHit.Count == 0);
+                !WaitingForNewCharge;
+        }
+
+        internal bool TryCopyNativeChargeHitShipIds(List<long> hitShipIds)
+        {
+            if (hitShipIds == null) return false;
+            foreach (Ship ship in ShipsHit)
+            {
+                if (ship == null || ship.Id <= 0 || ship.Level != Level || ship.Side == Side ||
+                    (!ship.IsDead && !Level.State.Ships.Contains(ship)))
+                    return false;
+                if (!ship.IsDead) hitShipIds.Add(ship.Id);
+            }
+            hitShipIds.Sort();
+            return true;
         }
 
         /// <summary>
