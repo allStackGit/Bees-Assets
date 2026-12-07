@@ -709,6 +709,9 @@ pub struct CampaignProgress<'a> {
     /// committed terminal battle receipts, including defeated missions.
     campaign_score: i64,
     score_history_complete: bool,
+    /// Imported source campaign character-contact baseline. The mission
+    /// ledger can establish contact later for native-only career history.
+    pub(super) imported_scientists_met: bool,
     match_results: CareerMatchResults,
     imported_match_wins: Option<[u64; 2]>,
     player_match_totals: NativePlayerMatchCounts,
@@ -3122,7 +3125,9 @@ impl BattleCatalog {
             self.battles.iter().filter_map(|entry| entry.mission.as_ref())
                 .any(|mission| mission.preparation.is_some())
         {
-            progress.imported_codex = super::UnityLibraryProgress::for_career(output, campaign).codex_known;
+            let imported = super::UnityLibraryProgress::for_career(output, campaign);
+            progress.imported_codex = imported.codex_known;
+            progress.imported_scientists_met = imported.has_met_scientists == Some(true);
         }
         let record = |directory: &Path, progress: &mut CampaignProgress<'a>| -> io::Result<()> {
             #[derive(Deserialize)]

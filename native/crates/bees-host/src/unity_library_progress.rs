@@ -38,6 +38,8 @@ pub(super) struct UnityLibraryProgress {
     pub campaign_tooltips: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mouse_edge_scrolling: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_met_scientists: Option<bool>,
     #[serde(default)]
     pub has_seen_carrier_intro: bool,
     #[serde(default)]
@@ -89,6 +91,8 @@ struct SourceProfile {
     has_seen_build_interface: bool,
     #[serde(default)]
     has_played_before: bool,
+    #[serde(default)]
+    has_met_alejandra_and_emilia: Option<bool>,
 }
 
 pub(super) fn valid_commander_name(name: &str) -> bool {
@@ -238,6 +242,7 @@ impl UnityLibraryProgress {
                 .filter(|name| valid_commander_name(name)).map(str::to_owned),
             campaign_tooltips: input.show_tooltips,
             mouse_edge_scrolling: input.use_mouse_scrolling,
+            has_met_scientists: input.has_met_alejandra_and_emilia,
             has_seen_carrier_intro: input.has_seen_carrier_intro,
             has_seen_build_interface: input.has_seen_build_interface,
             has_played_before: input.has_played_before,
@@ -264,6 +269,9 @@ impl UnityLibraryProgress {
                 }
                 existing.campaign_tooltips = profile.campaign_tooltips.or(existing.campaign_tooltips);
                 existing.mouse_edge_scrolling = profile.mouse_edge_scrolling.or(existing.mouse_edge_scrolling);
+                if existing.has_met_scientists.is_none() {
+                    existing.has_met_scientists = profile.has_met_scientists;
+                }
                 existing.has_seen_carrier_intro |= profile.has_seen_carrier_intro;
                 existing.has_seen_build_interface |= profile.has_seen_build_interface;
                 existing.has_played_before |= profile.has_played_before;
@@ -271,6 +279,7 @@ impl UnityLibraryProgress {
                 expected.commander_name.clone_from(&existing.commander_name);
                 expected.campaign_tooltips = existing.campaign_tooltips;
                 expected.mouse_edge_scrolling = existing.mouse_edge_scrolling;
+                expected.has_met_scientists = existing.has_met_scientists;
                 expected.has_seen_carrier_intro = existing.has_seen_carrier_intro;
                 expected.has_seen_build_interface = existing.has_seen_build_interface;
                 expected.has_played_before = existing.has_played_before;

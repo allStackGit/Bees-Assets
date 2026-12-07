@@ -5762,8 +5762,10 @@ fn launch_catalog_battle(
             deployed_squads: None,
             fleet_inspection: fleet_inspection.as_ref(),
             codex_known: codex_known.as_deref(),
-            met_scientists: (mission.met_scientists_after.is_some() ||
+            met_scientists: (progress.imported_scientists_met ||
+                mission.met_scientists_after.is_some() ||
                 !mission.met_scientists_after_any.is_empty()).then(||
+                    progress.imported_scientists_met ||
                     mission.met_scientists_after.iter()
                         .chain(&mission.met_scientists_after_any)
                         .any(|earlier| progress.completed(earlier))),
