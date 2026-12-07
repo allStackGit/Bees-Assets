@@ -298,7 +298,7 @@ class IndependentEvaluationRows(SelectedObservationRows):
             raise ValueError("Invalid independent evaluation measurements")
         for name, measurement in sorted(metrics.items()):
             if (not isinstance(name, str) or
-                    not re.fullmatch(r"[a-z][a-z0-9_]{0,23}", name) or
+                    not re.fullmatch(r"[a-z][a-z0-9_]{0,47}", name) or
                     not isinstance(measurement, dict) or
                     set(measurement) != {"value", "unit"} or
                     type(measurement["value"]) not in (int, float) or
