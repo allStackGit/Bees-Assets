@@ -6011,6 +6011,8 @@ impl NativeSoftwareRenderer {
                     if let Some((name, count)) = special {
                         lines.push(format!("{name} this battle: {count}"));
                     }
+                } else if matches!(ship.ship_type, 0 | 10 | 17 | 18 | 19 | 22) {
+                    lines.push("This battle's special action history unavailable".to_owned());
                 }
             } else {
                 lines.push("This battle's activity is unavailable".to_owned());

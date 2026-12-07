@@ -6636,6 +6636,8 @@ pub fn connect_remote_with_trust(
                                             lines.push(format!("{label} this battle: {count}"));
                                         }
                                     }
+                                } else if matches!(ship_type, Some(0 | 10 | 17 | 18 | 19 | 22)) {
+                                    lines.push("This battle's special action history unavailable".to_owned());
                                 }
                             } else {
                                 lines.push("This battle's activity is unavailable".to_owned());
