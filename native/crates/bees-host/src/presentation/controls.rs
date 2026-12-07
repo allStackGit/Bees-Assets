@@ -411,7 +411,6 @@ impl UnityHotkeys {
             .into_iter().filter(|&button| window.get_mouse_down(button))
             .map(UnityInput::Mouse));
         let down = &self.down_inputs;
-        let pressed = window.get_keys_pressed(KeyRepeat::No);
         for chord in self.chords.values_mut() {
             chord.event_keys.clear();
             let held_count = chord.keys.iter()
@@ -440,7 +439,7 @@ impl UnityHotkeys {
                 // persisted Unity chord order so Windows and Linux dispatch
                 // the same action key for that exact chord.
                 let pressed_key = |input: &UnityInput| match input {
-                    UnityInput::Key(key) if pressed.contains(key) => Some(*key),
+                    UnityInput::Key(key) if window.is_key_pressed(*key, KeyRepeat::No) => Some(*key),
                     _ => None,
                 };
                 let action_key = chord.keys.iter().filter_map(pressed_key).find(|key|
