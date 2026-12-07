@@ -21,6 +21,8 @@ pub(super) struct PolicyBargeCharge {
     pub(super) phase: u8,
     pub(super) elapsed: f32,
     pub(super) heading: u16,
+    #[serde(default)]
+    pub(super) pending_rendered_transitions: u8,
 }
 
 /// A scripted Barge runs the same authored phase durations and physical
@@ -464,6 +466,23 @@ impl CombatWorld {
                 charge.pending_rendered_transitions |= pending;
             }
         }
+        for runtime in self.policy_ship_runtime.values_mut() {
+            let Some(PolicyShipSpecial::Barge(charge)) = runtime.special.as_mut()
+                else { continue };
+            if charge.phase == 0 { continue; }
+            charge.elapsed += dt;
+            let transition = match charge.phase {
+                1 if charge.elapsed >= WINDUP => Some((2, RENDERED_BARGE_ACTIVATE)),
+                2 if charge.elapsed >= CHARGING => Some((3, RENDERED_BARGE_STOP)),
+                3 if charge.elapsed >= COOLDOWN => Some((0, RENDERED_BARGE_FINISH)),
+                _ => None,
+            };
+            if let Some((phase, pending)) = transition {
+                charge.phase = phase;
+                charge.elapsed = 0.0;
+                charge.pending_rendered_transitions |= pending;
+            }
+        }
     }
 
     fn stop_game_barge_charge(
@@ -625,6 +644,7 @@ impl CombatWorld {
         runtime.special = Some(PolicyShipSpecial::Barge(PolicyBargeCharge {
             power: charge_power, phase: 0, elapsed: 0.0,
             heading: STOP_MOVEMENT,
+            pending_rendered_transitions: 0,
         }));
         Ok(())
     }
@@ -642,7 +662,8 @@ impl CombatWorld {
         else {
             return Err(CombatWorldError::InvalidPolicyBarge);
         };
-        if barge.phase != 0 || self.ships[index].vitals.is_dead() {
+        if barge.phase != 0 || barge.pending_rendered_transitions != 0 ||
+            self.ships[index].vitals.is_dead() {
             return Ok(false);
         }
         barge.phase = 1;
@@ -662,11 +683,26 @@ impl CombatWorld {
     pub(super) fn advance_policy_barge_phases(
         &mut self, dt: f32,
     ) -> Result<(), CombatWorldError> {
+        let rendered_clock = self.rendered_game_clock;
         // BTreeMap gives stable IDs without sorting or a temporary vector.
         // Only phase transitions change world-owned health and events.
         for (&ship_id, runtime) in &mut self.policy_ship_runtime {
             let Some(PolicyShipSpecial::Barge(barge)) =
                 runtime.special.as_mut() else { continue };
+            if rendered_clock {
+                if barge.pending_rendered_transitions & RENDERED_BARGE_ACTIVATE != 0 {
+                    barge.pending_rendered_transitions &= !RENDERED_BARGE_ACTIVATE;
+                    let index = self.ship_by_id[&ship_id];
+                    let motion = &mut self.physics.ships_mut()[index].motion;
+                    barge.heading = motion.rotation_degrees.round_ties_even()
+                        .rem_euclid(360.0) as u16;
+                    motion.current_speed = CHARGE_SPEED;
+                    motion.movement_direction = barge.heading;
+                    motion.cannot_change_movement_orders = true;
+                    self.events.push(CombatEvent::BargeChargeActivated { ship_id });
+                }
+                continue;
+            }
             if barge.phase == 0 { continue; }
             barge.elapsed += dt;
             let index = self.ship_by_id[&ship_id];
@@ -705,7 +741,39 @@ impl CombatWorld {
                 ))) { Some(ship_id) } else { None }
             );
             let Some(ship_id) = ended else { break };
-            self.finish_policy_barge_charge(ship_id)?;
+            self.finish_policy_barge_charge(ship_id, false)?;
+        }
+        if rendered_clock {
+            loop {
+                let stopping = self.policy_ship_runtime.iter().find_map(|(&ship_id, runtime)|
+                    if matches!(runtime.special, Some(PolicyShipSpecial::Barge(barge))
+                        if barge.pending_rendered_transitions & RENDERED_BARGE_STOP != 0)
+                    { Some(ship_id) } else { None }
+                );
+                let Some(ship_id) = stopping else { break };
+                if let Some(PolicyShipSpecial::Barge(barge)) = self.policy_ship_runtime
+                    .get_mut(&ship_id).and_then(|runtime| runtime.special.as_mut()) {
+                    barge.pending_rendered_transitions &= !RENDERED_BARGE_STOP;
+                }
+                self.finish_policy_barge_charge(ship_id, true)?;
+            }
+            loop {
+                let finishing = self.policy_ship_runtime.iter().find_map(|(&ship_id, runtime)|
+                    if matches!(runtime.special, Some(PolicyShipSpecial::Barge(barge))
+                        if barge.pending_rendered_transitions & RENDERED_BARGE_FINISH != 0)
+                    { Some(ship_id) } else { None }
+                );
+                let Some(ship_id) = finishing else { break };
+                if let Some(PolicyShipSpecial::Barge(barge)) = self.policy_ship_runtime
+                    .get_mut(&ship_id).and_then(|runtime| runtime.special.as_mut()) {
+                    barge.pending_rendered_transitions &= !RENDERED_BARGE_FINISH;
+                }
+                let index = self.ship_by_id[&ship_id];
+                let motion = &mut self.physics.ships_mut()[index].motion;
+                motion.current_speed = motion.base_speed;
+                motion.cannot_change_movement_orders = false;
+                motion.stop_moving();
+            }
         }
         Ok(())
     }
@@ -713,7 +781,7 @@ impl CombatWorld {
     /// End the active rush exactly once: source StopCharge applies the
     /// fixed 200-damage exhaustion before the 10-second cooldown.
     fn finish_policy_barge_charge(
-        &mut self, ship_id: i64,
+        &mut self, ship_id: i64, rendered_transition: bool,
     ) -> Result<(), CombatWorldError> {
         let Some(&index) = self.ship_by_id.get(&ship_id) else {
             return Err(CombatWorldError::UnknownShip);
@@ -722,7 +790,10 @@ impl CombatWorld {
             self.policy_ship_runtime.get_mut(&ship_id)
                 .and_then(|runtime| runtime.special.as_mut())
         else { return Ok(()) };
-        if barge.phase != 2 && barge.phase != 4 { return Ok(()); }
+        if barge.phase != 2 && barge.phase != 4 &&
+            !(rendered_transition && matches!(barge.phase, 0 | 3))
+        { return Ok(()); }
+        let rendered_phase = rendered_transition.then_some((barge.phase, barge.elapsed));
         barge.phase = 3;
         barge.elapsed = 0.0;
         let motion = &mut self.physics.ships_mut()[index].motion;
@@ -742,6 +813,13 @@ impl CombatWorld {
             });
             if delta.killed {
                 self.retire_dead_ship(index, 0, 0)?;
+            }
+        }
+        if let Some((phase, elapsed)) = rendered_phase {
+            if let Some(PolicyShipSpecial::Barge(barge)) = self.policy_ship_runtime
+                .get_mut(&ship_id).and_then(|runtime| runtime.special.as_mut()) {
+                barge.phase = phase;
+                barge.elapsed = elapsed;
             }
         }
         Ok(())
@@ -805,7 +883,7 @@ impl CombatWorld {
                     break;
                 }
                 if !enemy_killed {
-                    self.finish_policy_barge_charge(ship_id)?;
+                    self.finish_policy_barge_charge(ship_id, false)?;
                     break;
                 }
             }
