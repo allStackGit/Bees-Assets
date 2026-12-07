@@ -889,10 +889,10 @@ pub struct NativeSquadCommandDirector {
 impl NativeSquadCommandDirector {
     pub fn new() -> Self { Self::default() }
 
-    /// Attach a source player movement controller to movement state
+    /// Attach an imported movement controller to movement state
     /// already imported into the same CombatWorld. This restores timers and
     /// ownership without reissuing the physical order or firing callbacks.
-    pub fn restore_imported_player_move_command(
+    pub fn restore_imported_move_command(
         &mut self,
         roster: &NativeSquadRoster,
         world: &impl CombatRecoveryView,

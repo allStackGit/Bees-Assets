@@ -222,11 +222,11 @@ pub struct NativeAuthoredSquad {
     pub mother_squad_item_id: Option<i64>,
     pub queen_id: Option<i64>,
     pub queen_wave_sequence: Option<u64>,
-    pub initial_player_move_to_point: Option<NativeAuthoredPlayerMoveCommand>,
+    pub initial_move_command: Option<NativeAuthoredMoveCommand>,
 }
 
 #[derive(Clone, Copy)]
-pub struct NativeAuthoredPlayerMoveCommand {
+pub struct NativeAuthoredMoveCommand {
     pub sequence: u64,
     pub command_kind: bees_hivemind::dispatch::LocalCommandKind,
     pub command_poll: bees_sim::timer::ScaledTimer,
@@ -835,20 +835,20 @@ impl NativeSceneAssets {
         // while retaining the source Level's squad creation order.
         let mut squads = authored.squads;
         squads.sort_unstable_by_key(|squad| squad.owner.squad_id);
-        let mut imported_player_commands = Vec::new();
+        let mut imported_move_commands = Vec::new();
         for squad in squads {
             let owner = squad.owner;
-            let initial_command = squad.initial_player_move_to_point;
+            let initial_command = squad.initial_move_command;
             squad.register(&combat, events.roster_mut()).map_err(NativeSceneBuildError::Squad)?;
             if let Some(command) = initial_command {
-                imported_player_commands.push((owner, command));
+                imported_move_commands.push((owner, command));
             }
         }
         if !events.roster().covers_live_roster(&combat) {
             return Err(NativeSceneBuildError::IncompleteSquadRoster);
         }
-        for (owner, command) in imported_player_commands {
-            events.restore_imported_player_move_command(
+        for (owner, command) in imported_move_commands {
+            events.restore_imported_move_command(
                 &combat, owner, command.sequence, command.command_kind,
                 command.command_poll, command.timeout,
             ).map_err(NativeSceneBuildError::Command)?;

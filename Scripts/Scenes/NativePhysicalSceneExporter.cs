@@ -295,11 +295,11 @@ internal static class NativePhysicalSceneExporter
         public string opponent_id_decimal;
         public List<string> banned_strategies = new List<string>();
         public string shooting_strategy;
-        public SourceActivePlayerMoveCommand initial_player_move_to_point;
+        public SourceActiveMoveCommand initial_move_command;
     }
 
     [Serializable]
-    private sealed class SourceActivePlayerMoveCommand
+    private sealed class SourceActiveMoveCommand
     {
         public long command_id;
         public string kind;
@@ -1044,7 +1044,7 @@ internal static class NativePhysicalSceneExporter
                     (!isUncreditedRandomMove &&
                         (active.HasStoredOutcomeRecord || active.HasShootingStrategy)) ||
                     active.HasEnemy ||
-                    !squad.IsUserControlled || !squad.CanAcceptUserInput ||
+                    (isPointMove && (!squad.IsUserControlled || !squad.CanAcceptUserInput)) ||
                     squad.HasCommandQueue || squad.CommandQueue.Count != 0 ||
                     squad.CommandQueueEmptyAction != null ||
                     active.CommandTimer == null || active.TimeoutTimer == null ||
@@ -1058,7 +1058,7 @@ internal static class NativePhysicalSceneExporter
                     active.TimeoutTimer.IsRecurring)
                     throw new InvalidOperationException(
                         "Only an unqueued MoveToPoint or MoveToRandom command can be imported with its active timers: " + squad.ItemId);
-                sourceSquad.initial_player_move_to_point = new SourceActivePlayerMoveCommand {
+                sourceSquad.initial_move_command = new SourceActiveMoveCommand {
                     command_id = active.ItemId,
                     kind = isPointMove ? "move-to-point" : "move-to-random",
                     command_poll = new SourceTimerState {
