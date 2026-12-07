@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 
-use crate::rl_shaping::{EpisodeShaping, RewardEmission};
+use crate::rl_shaping::{EpisodeShaping, RewardEmission, TacticalRewardSource};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum DiscoveryKind {
@@ -167,7 +167,7 @@ impl EpisodeDiscoveryLedger {
             }
         };
         let result = if raw > 0.0 {
-            shaping.add_raw_for_side(side, raw)
+            shaping.add_raw_for_side_from(side, raw, TacticalRewardSource::Discovery)
         } else { None };
         if result.as_ref().is_some_and(|r| r.amount != 0.0) {
             self.sightings.measurements.rewarded += 1;

@@ -22,11 +22,43 @@ pub const MAX_POSITIVE_SHAPING: f32 = 0.2;
 pub const MAX_NEGATIVE_SHAPING: f32 = 0.2;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TacticalRewardSourceBudget {
+    pub positive_raw: f64,
+    pub negative_raw: f64,
+    pub positive_emitted: f64,
+    pub negative_emitted: f64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TacticalRewardSourceTotals {
+    pub damage: TacticalRewardSourceBudget,
+    pub unattributed_damage: TacticalRewardSourceBudget,
+    pub capability: TacticalRewardSourceBudget,
+    pub projectile_miss: TacticalRewardSourceBudget,
+    pub projectile_near_miss: TacticalRewardSourceBudget,
+    pub discovery: TacticalRewardSourceBudget,
+    pub other: TacticalRewardSourceBudget,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TacticalRewardSource {
+    Damage,
+    UnattributedDamage,
+    Capability,
+    ProjectileMiss,
+    ProjectileNearMiss,
+    Discovery,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TacticalShaping {
     positive_raw: f64,
     negative_raw: f64,
     positive_emitted: f64,
     negative_emitted: f64,
+    #[serde(default)]
+    pub sources: TacticalRewardSourceTotals,
 }
 
 impl TacticalShaping {
@@ -40,6 +72,10 @@ impl TacticalShaping {
     /// generic so all other tactical events can share this single budget
     /// rather than opening independent category-specific reward caps.
     pub fn apply(&mut self, raw_signed: f32) -> f32 {
+        self.apply_from(raw_signed, TacticalRewardSource::Other)
+    }
+
+    fn apply_from(&mut self, raw_signed: f32, source: TacticalRewardSource) -> f32 {
         if !raw_signed.is_finite() || raw_signed == 0.0 {
             return 0.0;
         }
@@ -55,6 +91,22 @@ impl TacticalShaping {
             ((maximum + *raw_total) * (maximum + *raw_total + added));
         *raw_total += added;
         *emitted += bounded_increment;
+        let source_budget = match source {
+            TacticalRewardSource::Damage => &mut self.sources.damage,
+            TacticalRewardSource::UnattributedDamage => &mut self.sources.unattributed_damage,
+            TacticalRewardSource::Capability => &mut self.sources.capability,
+            TacticalRewardSource::ProjectileMiss => &mut self.sources.projectile_miss,
+            TacticalRewardSource::ProjectileNearMiss => &mut self.sources.projectile_near_miss,
+            TacticalRewardSource::Discovery => &mut self.sources.discovery,
+            TacticalRewardSource::Other => &mut self.sources.other,
+        };
+        if raw_signed > 0.0 {
+            source_budget.positive_raw += added;
+            source_budget.positive_emitted += bounded_increment;
+        } else {
+            source_budget.negative_raw += added;
+            source_budget.negative_emitted += bounded_increment;
+        }
         sign * bounded_increment.max(0.0) as f32
     }
 }
@@ -150,10 +202,16 @@ impl EpisodeShaping {
     /// Used for misses, discovery and hazards as well as TSV. This is the
     /// same shared budget, never a new allowance per reward category.
     pub fn add_raw_for_side(&mut self, side: i32, raw: f32) -> Option<RewardEmission> {
+        self.add_raw_for_side_from(side, raw, TacticalRewardSource::Other)
+    }
+
+    pub fn add_raw_for_side_from(
+        &mut self, side: i32, raw: f32, source: TacticalRewardSource,
+    ) -> Option<RewardEmission> {
         let index = self.sides.iter().position(|value| *value == side)?;
         Some(RewardEmission {
             side,
-            amount: self.accumulators[index].apply(raw),
+            amount: self.accumulators[index].apply_from(raw, source),
         })
     }
 
@@ -171,7 +229,7 @@ impl EpisodeShaping {
         self.damage_measurements.capability_outcomes += 1;
         let raw = (tsv_value as f32 /
             self.combined_starting_tsv as f32) * TSV_REWARD_SCALE;
-        self.add_raw_for_side(side, raw)
+        self.add_raw_for_side_from(side, raw, TacticalRewardSource::Capability)
     }
 
     /// Unity distinguishes fleet damage from lost mined cargo. A lethal hit
@@ -215,11 +273,13 @@ impl EpisodeShaping {
         let raw = (tsv as f32 / self.combined_starting_tsv as f32)
             * TSV_REWARD_SCALE;
         let attacker = if hit.attacker_side != hit.target_side && !hit.self_inflicted {
-            self.add_raw_for_side(hit.attacker_side, raw)
+            self.add_raw_for_side_from(hit.attacker_side, raw, TacticalRewardSource::Damage)
         } else {
             None
         };
-        let victim = self.add_raw_for_side(hit.target_side, -raw);
+        let victim = self.add_raw_for_side_from(
+            hit.target_side, -raw, TacticalRewardSource::Damage,
+        );
         HitShaping { attacker, victim }
     }
 
@@ -346,8 +406,11 @@ impl EpisodeShaping {
     pub fn record_resolved_projectile_miss(
         &mut self, side: i32, near: bool,
     ) -> Option<RewardEmission> {
-        self.add_raw_for_side(
-            side, if near { RAW_NEAR_MISS_REWARD } else { -RAW_MISS_PENALTY },
+        self.add_raw_for_side_from(
+            side,
+            if near { RAW_NEAR_MISS_REWARD } else { -RAW_MISS_PENALTY },
+            if near { TacticalRewardSource::ProjectileNearMiss }
+                else { TacticalRewardSource::ProjectileMiss },
         )
     }
 
@@ -367,7 +430,9 @@ impl EpisodeShaping {
         if tsv <= 0 { return None; }
         let raw = (tsv as f32 / self.combined_starting_tsv as f32)
             * TSV_REWARD_SCALE;
-        self.add_raw_for_side(victim_side, -raw)
+        self.add_raw_for_side_from(
+            victim_side, -raw, TacticalRewardSource::UnattributedDamage,
+        )
     }
 }
 
