@@ -976,7 +976,8 @@ impl NativeClient {
         self.audio.set_gameplay_enabled(
             self.game_audio_enabled.get(self.selected_world).copied().unwrap_or(true),
         );
-        self.audio.observe_combat(world_id, episode_revision, tick, combat,
+        self.audio.observe_combat(world_id, episode_revision, tick,
+            fixed_step_seconds, combat,
             Aabb { min: camera.center - half, max: camera.center + half });
     }
 

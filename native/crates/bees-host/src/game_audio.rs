@@ -5,7 +5,7 @@
 //! The mixer has bounded voices and sound clips are preloaded at client
 //! startup, avoiding file I/O during combat frames.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
@@ -25,6 +25,8 @@ use crate::unity_scene_snapshot::NativeMusicLocation;
 const MAX_EFFECT_VOICES: usize = 16;
 const MAX_ACTIVE_WARP_AUDIO: usize = 16;
 const MAX_NEW_EFFECTS_PER_FRAME: usize = 8;
+const MAX_DELAYED_EXPLOSIONS: usize = 256;
+pub(crate) const BEEHIVE_FINAL_BLAST_SECONDS: f32 = 1.4;
 const MUSIC_VOLUME: f32 = 0.14;
 const EFFECT_VOLUME: f32 = 0.30;
 const TITANIA_INTRO_END: f32 = 26.565_215;
@@ -253,6 +255,9 @@ pub struct NativeAudioMeasurements {
     pub beam_voices_stopped: u64,
     pub expired_beam_cues_skipped: u64,
     pub duplicate_remote_launch_cues_skipped: u64,
+    pub beehive_final_blast_sounds_scheduled: u64,
+    pub beehive_final_blast_sounds_played: u64,
+    pub beehive_final_blast_sounds_dropped: u64,
     /// Actual important source events admitted after displacing an
     /// ordinary shot in the same bounded rendered-frame sound budget.
     pub high_priority_frame_cues_preserved: u64,
@@ -271,6 +276,13 @@ pub struct NativeAudioMeasurements {
     pub muted: bool,
     pub music_level: f32,
     pub effects_level: f32,
+}
+
+#[derive(Clone, Copy)]
+struct DelayedExplosion {
+    due_tick: u64,
+    effect: Effect,
+    position: Vec2,
 }
 
 #[derive(Clone, Copy)]
@@ -296,6 +308,7 @@ pub struct NativeGameAudio {
     last_tick: Option<u64>,
     // Last seen physical tick, not a second projectile identity allocator.
     seen_projectiles: HashMap<i64, u64>,
+    delayed_explosions: VecDeque<DelayedExplosion>,
     // UI-only WarpGate opening/looping clips, bound to the actual
     // CombatWorld gate lifetime. Never stored in a policy/checkpoint.
     seen_warp_gates: HashMap<i64, u64>,
@@ -345,6 +358,7 @@ impl NativeGameAudio {
             menu_music_selected: false,
             current_episode: None, last_tick: None,
             seen_projectiles: HashMap::new(),
+            delayed_explosions: VecDeque::new(),
             seen_warp_gates: HashMap::new(),
             warp_audio_frame: 0,
             warp_gate_openings: HashMap::new(),
@@ -362,6 +376,37 @@ impl NativeGameAudio {
             music_level: self.music_level,
             effects_level: self.effects_level,
             ..self.measurements
+        }
+    }
+
+    fn schedule_delayed_explosion(
+        &mut self, due_tick: u64, effect: Effect, position: Vec2,
+    ) {
+        if self.delayed_explosions.len() == MAX_DELAYED_EXPLOSIONS {
+            self.delayed_explosions.pop_front();
+            self.measurements.beehive_final_blast_sounds_dropped += 1;
+        }
+        self.delayed_explosions.push_back(DelayedExplosion {
+            due_tick, effect, position,
+        });
+        self.measurements.beehive_final_blast_sounds_scheduled += 1;
+    }
+
+    fn queue_due_delayed_explosions(
+        &mut self, tick: u64, visible: Aabb,
+        effects: &mut [Option<SoundCue>; MAX_NEW_EFFECTS_PER_FRAME],
+        effects_len: &mut usize,
+    ) {
+        while self.delayed_explosions.front().is_some_and(|sound| sound.due_tick <= tick) {
+            let sound = self.delayed_explosions.pop_front()
+                .expect("front checked above");
+            if !on_screen(visible, sound.position) {
+                self.measurements.beehive_final_blast_sounds_dropped += 1;
+                continue;
+            }
+            queue_frame_effect(effects, effects_len,
+                SoundCue { effect: sound.effect, beam_id: None }, &mut self.measurements);
+            self.measurements.beehive_final_blast_sounds_played += 1;
         }
     }
 
@@ -929,6 +974,7 @@ impl NativeGameAudio {
             self.current_episode = Some(scope);
             self.last_tick = None;
             self.seen_projectiles.clear();
+            self.delayed_explosions.clear();
         }
         if self.last_tick.is_some_and(|previous| tick < previous) { return; }
         self.set_gameplay_enabled(state["activate_audio"].as_bool().unwrap_or(true));
@@ -938,6 +984,7 @@ impl NativeGameAudio {
                 self.measurements.gameplay_audio_disabled_ticks.saturating_add(1);
             self.last_tick = Some(tick);
             self.seen_projectiles.clear();
+            self.delayed_explosions.clear();
             self.stop_ended_beams(|_| false);
             return;
         }
@@ -959,6 +1006,7 @@ impl NativeGameAudio {
         // mixing queue on the stack, including during large battles.
         let mut effects = [None; MAX_NEW_EFFECTS_PER_FRAME];
         let mut effects_len = 0;
+        self.queue_due_delayed_explosions(tick, visible, &mut effects, &mut effects_len);
         // Explicit server launch events take precedence over observing the
         // corresponding still-live shot in the same snapshot. No double
         // weapon sound when both forms of evidence are present.
@@ -1000,6 +1048,13 @@ impl NativeGameAudio {
                 else { continue };
             if !x.is_finite() || !y.is_finite() ||
                 !on_screen(visible, Vec2::new(x as f32, y as f32)) {
+                continue;
+            }
+            let position = Vec2::new(x as f32, y as f32);
+            if let Some(play_at_tick) = event["play_at_tick"].as_u64()
+                .filter(|&play_at_tick| play_at_tick > tick)
+            {
+                self.schedule_delayed_explosion(play_at_tick, effect, position);
                 continue;
             }
             let beam_id = (active_beams.is_some() && event["projectile_type"].as_u64() == Some(8))
@@ -1072,12 +1127,12 @@ impl NativeGameAudio {
         &mut self, view: &NativeRenderWorldView<'_>, visible: Aabb,
     ) {
         self.observe_combat(view.world_id, view.episode_revision,
-            view.tick, view.combat, visible);
+            view.tick, view.fixed_step_seconds, view.combat, visible);
     }
 
     pub(crate) fn observe_combat(
         &mut self, world_id: WorldId, episode_revision: u64, tick: u64,
-        combat: &CombatWorld, visible: Aabb,
+        fixed_step_seconds: f32, combat: &CombatWorld, visible: Aabb,
     ) {
         let scope = (world_id, episode_revision);
         if self.current_episode != Some(scope) {
@@ -1086,6 +1141,7 @@ impl NativeGameAudio {
             self.current_episode = Some(scope);
             self.last_tick = None;
             self.seen_projectiles.clear();
+            self.delayed_explosions.clear();
         }
         if self.last_tick == Some(tick) { return; }
         if !self.gameplay_enabled {
@@ -1093,6 +1149,7 @@ impl NativeGameAudio {
                 self.measurements.gameplay_audio_disabled_ticks.saturating_add(1);
             self.last_tick = Some(tick);
             self.seen_projectiles.clear();
+            self.delayed_explosions.clear();
             self.stop_ended_beams(|_| false);
             return;
         }
@@ -1109,6 +1166,9 @@ impl NativeGameAudio {
         self.stop_ended_beams(|id| combat.render_projectile(id).is_some());
         let mut new_effects = [None; MAX_NEW_EFFECTS_PER_FRAME];
         let mut new_effects_len = 0;
+        self.queue_due_delayed_explosions(
+            tick, visible, &mut new_effects, &mut new_effects_len,
+        );
         // Source Weapon.PlaySoundEffect runs on the firing command, not on
         // the first later frame that happens to contain an airborne shot.
         // Projectiles can collide and retire within one fixed tick. The
@@ -1163,6 +1223,28 @@ impl NativeGameAudio {
         // including shots that collide and disappear in the same step.
         self.seen_projectiles.retain(|_, seen| *seen == tick);
         for event in combat.events() {
+            if let CombatEvent::ShipDied { victim_id, end_kill: false, .. } = event {
+                if combat.ship(*victim_id).is_some_and(|ship|
+                    ship.ship_type == bees_sim::combat_world::BEEHIVE_TYPE)
+                {
+                    if let Some(position) = combat.ship_body(*victim_id)
+                        .map(|body| body.motion.position)
+                        .filter(|point| point.is_finite())
+                    {
+                        let delay_ticks = if fixed_step_seconds.is_finite() &&
+                            fixed_step_seconds > 0.0
+                        {
+                            (BEEHIVE_FINAL_BLAST_SECONDS / fixed_step_seconds)
+                                .ceil().min(u64::MAX as f32) as u64
+                        } else { 70 };
+                        self.schedule_delayed_explosion(
+                            tick.saturating_add(delay_ticks), Effect::MediumExplosion,
+                            position,
+                        );
+                    }
+                    continue;
+                }
+            }
             let (effect, point): (Effect, Option<Vec2>) = match event {
                 CombatEvent::ShipDied { victim_id, end_kill: false, .. } => (
                     match combat.ship(*victim_id) {

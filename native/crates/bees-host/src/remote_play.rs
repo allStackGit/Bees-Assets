@@ -3279,6 +3279,16 @@ fn collect_remote_audio(
             let mut cue = json!({
                 "effect": effect, "x": point.x, "y": point.y, "tick": view.tick,
             });
+            if let CombatEvent::ShipDied { victim_id, end_kill: false, .. } = event {
+                if view.combat.ship(*victim_id).is_some_and(|ship|
+                    ship.ship_type == bees_sim::combat_world::BEEHIVE_TYPE)
+                {
+                    let delay_ticks = (crate::game_audio::BEEHIVE_FINAL_BLAST_SECONDS /
+                        view.fixed_step_seconds)
+                        .ceil().max(0.0).min(u64::MAX as f32) as u64;
+                    cue["play_at_tick"] = json!(view.tick.saturating_add(delay_ticks));
+                }
+            }
             if let Some((id, kind)) = launched {
                 cue["projectile_id"] = json!(id);
                 cue["projectile_type"] = json!(kind);
