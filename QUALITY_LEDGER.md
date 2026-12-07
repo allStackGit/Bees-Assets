@@ -20,12 +20,6 @@ Current unresolved high-value maintainability/clarity debt found by touched-code
 **Improvement:** Continue extracting cohesive collaborators behind the existing serialized scene facade—for example fleet/squad editing, build/economy, level-option authoring and presentation/drag-drop—while keeping Unity references and persistence behavior stable.  
 **Why deferred:** A decomposition is broad and serialized-scene sensitive; doing it during a documentation-only seeding pass would create disproportionate regression risk.
 
-### QUAL-004 — Split schema-like identity maps from the general `Utilities` hub
-**Location:** `Scripts/Utilities.cs`  
-**Problem:** `Utilities` combines persistent/protocol-sensitive conversion tables (ship letters/types, command/strategy names, sides) with unrelated math, random, file, JSON/XML, UI, scene and transport helpers. The broad dependency surface makes it difficult to tell which changes are compatibility-sensitive and forces agents to load a large unrelated file for simple lookups.  
-**Improvement:** Extract stable conversion/identity registries and other cohesive helper families behind compatibility-preserving APIs, leaving `Utilities` as a thinner facade during migration. Add direct tests for mappings that participate in Hive Mind/database protocol identity.  
-**Why deferred:** The mappings are widely referenced and some are persistent learning/schema contracts; extraction needs explicit compatibility and full-suite validation.
-
 ## Entry format
 
 ### QUAL-XXX — Short title
