@@ -772,7 +772,7 @@ def _shared_frozen_policy(template, client, key):
 
     return SharedFrozenPolicy()
 
-def _merge_local_decisions(requests, action_spec):
+def _merge_local_decisions(requests, action_spec, *, scratch=None):
     from mlagents_envs.base_env import DecisionSteps
 
     steps = [request[0] for request in requests]
@@ -780,7 +780,7 @@ def _merge_local_decisions(requests, action_spec):
         return steps[0]
     from bees_mlagents_structured_policy import CompactLocalDecisions
     if any(isinstance(row,CompactLocalDecisions) for row in steps):
-        compact=CompactLocalDecisions.merge(steps,action_spec)
+        compact=CompactLocalDecisions.merge(steps,action_spec,scratch=scratch)
         if compact is not None:
             return compact
         steps=[row.dense() if isinstance(row,CompactLocalDecisions) else row for row in steps]
@@ -861,10 +861,9 @@ class _InferenceGraphCache:
         self.next_lane = 0
         self.entries = collections.OrderedDict()
         self.candidates = collections.OrderedDict()
-        # Prepared inputs own pinned allocations. PyTorch's host allocator
-        # retains them through the asynchronous copy; no staging slot wait.
         # Independent pinned output destinations cover outstanding cohorts.
-        # Excess work may allocate its own destination, never block launch.
+        # The shared owner holds its reusable input storage until D2H
+        # completes; direct actor callers retain allocator-owned inputs.
         self.output_slots = queue.SimpleQueue()
         for _ in range(max(4, 4*len(self.streams))):
             self.output_slots.put({})
@@ -2235,13 +2234,15 @@ def run_local_inference_owner(directory: Path) -> int:
                                   compact_agents=sum(len(steps) for steps in compact_requests),
                                   compact_observation_bytes=sum(steps.observations.nbytes for steps in compact_requests),
                                   compact_observation_dense_bytes=sum(len(steps)*BEES_OBSERVATION_SIZE*4 for steps in compact_requests))
-                    combined=_merge_local_decisions(group,policy.behavior_spec.action_spec)
-                    ids=[agent for _,local_ids,_ in group for agent in local_ids]
-                    add_stage(merge_cpu_seconds=time.thread_time()-stage_cpu)
-                    # Slot ownership includes the host input until D2H
-                    # finishes. No write or allocator reuse can race DMA.
+                    # Reuse native merge destinations and pinned staging
+                    # buffers only after the prior cohort has completed.
                     used_slots={item[6] for item in active.values()}
                     input_slot=next(i for i in range(len(input_slots)) if i not in used_slots)
+                    scratch=input_slots[input_slot].setdefault("merge",{})
+                    combined=_merge_local_decisions(group,policy.behavior_spec.action_spec,
+                                                    scratch=scratch)
+                    ids=[agent for _,local_ids,_ in group for agent in local_ids]
+                    add_stage(merge_cpu_seconds=time.thread_time()-stage_cpu)
                     plan_cpu=time.thread_time()
                     host_plan=(None if getattr(policy,"bees_batch_inference_safe",False)
                                else _prepare_structured_inference(policy,combined,graph_cache,
