@@ -732,8 +732,9 @@ def author(args) -> tuple[dict, dict, dict]:
     if len(source_map_objects) != len(scene.get("map_objects", [])):
         raise ValueError("original scene contains duplicate MapObject identities")
     source_linked_statics = {
-        row["entity_id"]: copy.deepcopy(row)
-        for row in scene.get("layout", {}).get("add_static_boxes", [])
+        row["entity_id"]: (key, copy.deepcopy(row))
+        for key in ("add_static_boxes", "add_static_circles")
+        for row in scene.get("layout", {}).get(key, [])
     }
     run = load_json(args.source_run)
     if (scene.get("native_game_schema") != 1 or
@@ -1690,7 +1691,6 @@ def author(args) -> tuple[dict, dict, dict]:
             raise ValueError("no source-compatible entity IDs remain for MapObjects")
         bounds = scene["bounds"]
         layout = scene.setdefault("layout", {})
-        statics = layout.setdefault("add_static_boxes", [])
         for index, (original_id, x, y) in enumerate(args.map_objects):
             source = source_map_objects.get(original_id)
             if source is None or source.get("kind") != "fire_tank":
@@ -1706,6 +1706,7 @@ def author(args) -> tuple[dict, dict, dict]:
                 raise ValueError(
                     f"Fire Tank {original_id} needs its exact linked source static obstacle"
                 )
+            static_key, source_static = source_static
             obj_id = next_object_id + index * 2
             new_link_id = obj_id + 1
             object_delta = [
@@ -1726,7 +1727,7 @@ def author(args) -> tuple[dict, dict, dict]:
             # The existing FireTankKilled event retires this exact linked
             # obstacle; no extra damage callback or second registry exists.
             scene.setdefault("map_objects", []).append(tank)
-            statics.append(obstacle)
+            layout.setdefault(static_key, []).append(obstacle)
     all_static_boxes = args.static_boxes + args.lethal_static_boxes
     all_static_polygons = args.static_polygons + args.lethal_static_polygons
     all_static_circles = args.static_circles + args.lethal_static_circles
