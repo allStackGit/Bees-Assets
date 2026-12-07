@@ -4620,10 +4620,9 @@ class ActorSession:
             if torch.device(actor_device).type != "cpu":
                 raise RuntimeError("Shared local GPU collectors must not own CUDA contexts.")
             self._local_inference = LocalInferencePool(Path(inference_directory))
-            # Gather ready environments within a short, event-interruptible
-            # window. The former 250 us window fragmented requests into
-            # nearly single-agent forwards even with spare GPU capacity.
-            self._requested_gather_index = READY_GATHER_MICROSECONDS.index(2000)
+            # The shared GPU owner already batches across collectors.
+            # Do not hold a ready Unity player for another player locally.
+            self._requested_gather_index = 0
         self._ensure_unity_timer_directory()
         factory = learn.create_environment_factory(
             options.env_settings.env_path,
@@ -5509,6 +5508,10 @@ class ActorSession:
             from mlagents.torch_utils import torch
             torch.set_num_threads(target)
             self._actual_inference_threads=torch.get_num_threads()
+        # Shared inference has one device-side batching authority. Keep
+        # the wire profile valid even if an older allocation requested a delay.
+        if self._local_inference is not None:
+            self._requested_gather_index=0
         gather=self._requested_gather_index
         if gather!=self._actual_gather_index:
             self.manager._bees_ready_gather_seconds=READY_GATHER_MICROSECONDS[gather]/1e6
