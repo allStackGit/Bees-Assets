@@ -19,6 +19,8 @@ namespace Assets.Scripts.Entities.Ships
         public Animator Animator;
         private bool _rlShotQueued;
         private bool _animatorResetPending;
+        private bool _arenaChargeRunning;
+        internal bool OwnsArenaAnimation => Level != null && Level.HasOwnedSimulationClock;
         protected bool IsRlShotQueued => _rlShotQueued;
         public override bool RlShotInProgress => IsRlControlled ? _rlShotQueued :
             LaserBuilderAnimation != null && LaserBuilderAnimation.activeSelf;
@@ -36,6 +38,7 @@ namespace Assets.Scripts.Entities.Ships
         }
         public override void ClearData()
         {
+            CancelArenaChargeAnimation();
             base.ClearData();
             _rlShotQueued = false;
             LaserBuilderAnimation.SetActive(false);
@@ -46,18 +49,56 @@ namespace Assets.Scripts.Entities.Ships
         public override void Activate()
         {
             base.Activate();
-            Animator.enabled = true;
-            if (_animatorResetPending)
+            Animator.enabled = !OwnsArenaAnimation;
+            if (_animatorResetPending && !OwnsArenaAnimation)
             {
                 ResetAnimatorWhenSafe();
             }
         }
         public override void Deactivate()
         {
+            CancelArenaChargeAnimation();
             base.Deactivate();
             _rlShotQueued = false;
             Animator.enabled = false;
         }
+        internal void BeginArenaChargeAnimation()
+        {
+            if (!OwnsArenaAnimation || _arenaChargeRunning || !isActiveAndEnabled)
+                return;
+            var events = Assets.Scripts.Levels.Level.GetArenaAnimationEvents(Animator, "Fire");
+            if (events.Length != 1 || events[0].functionName != "Fire")
+                throw new System.InvalidOperationException("Unexpected arena laser charge events.");
+            Animator.enabled = false;
+            _arenaChargeRunning = true;
+            Level.StartArenaRoutine(this, AdvanceArenaCharge(events[0].time));
+        }
+
+        internal void CancelArenaChargeAnimation()
+        {
+            if (_arenaChargeRunning && Level != null)
+                Level.CancelArenaRoutines(this);
+            _arenaChargeRunning = false;
+        }
+
+        private IEnumerator AdvanceArenaCharge(float delay)
+        {
+            var level = Level;
+            float elapsed = 0f;
+            while (elapsed + 0.000001f < delay)
+            {
+                yield return null;
+                if (!_arenaChargeRunning || Level != level || !isActiveAndEnabled ||
+                    !LaserBuilderAnimation.activeInHierarchy)
+                    yield break;
+                // FullShipTurret pauses its authored animation when a
+                // scripted aim is not aligned. Retain that speed contract.
+                elapsed += level.SimulationDeltaTime * Mathf.Max(0f, Animator.speed);
+            }
+            _arenaChargeRunning = false;
+            ActuallyShoot();
+        }
+
         private void ResetAnimatorWhenSafe()
         {
             if (Animator == null)
@@ -85,6 +126,7 @@ namespace Assets.Scripts.Entities.Ships
             {
                 _rlShotQueued = true;
                 LaserBuilderAnimation.SetActive(true);
+                BeginArenaChargeAnimation();
             }
         }
         public void ActuallyShoot() // [projectile-method] [note] this actually sends the projectile once the animation is finished
