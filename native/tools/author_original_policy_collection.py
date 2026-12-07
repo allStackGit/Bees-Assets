@@ -105,7 +105,8 @@ def planned_coverage_summary(missions: list[dict], stage_count: int) -> dict:
 def configured_plan(plan: dict, collection: dict) -> list[dict]:
     required = {"schema_version", "missions", "model_slots", "timeout_seconds",
                 "decision_period", "episodes_per_world", "rotation_rounds_per_stage"}
-    allowed = required | {"python", "source_ai_tactics", "fixed_holdout"}
+    allowed = required | {"python", "source_ai_tactics", "fixed_holdout",
+                          "decision_period_by_model_slot"}
     if (not required.issubset(plan) or set(plan) - allowed or
             plan["schema_version"] != 1 or
             not isinstance(plan["missions"], list) or
@@ -127,6 +128,13 @@ def configured_plan(plan: dict, collection: dict) -> list[dict]:
             "original training collection requires distinct v26 model slots, "
             "bounded episode and rotation controls and at least two source missions"
         )
+    periods = plan.get("decision_period_by_model_slot", {})
+    if (not isinstance(periods, dict) or
+            any(not isinstance(slot, str) or not slot.isdecimal() or
+                int(slot) not in plan["model_slots"].values() or
+                not integer(value, 1, 10000)
+                for slot, value in periods.items())):
+        raise ValueError("per-model decision periods must name selected slots and use 1..10000")
     try:
         from math import isfinite
         if not isfinite(plan["timeout_seconds"]):
@@ -222,6 +230,7 @@ def author_collection(original_collection: Path, source_plan: Path,
                 item["seed"], config.get("source_ai_tactics", "aggressive"),
                 squad_ids=selectors(item, "policy_squad_ids", 1, (1 << 63) - 1),
                 sides=selectors(item, "policy_sides", 1, 2),
+                decision_period_by_model_slot=config.get("decision_period_by_model_slot", {}),
             )
             run = unit / "run.json"
             coverage = planned_physical_coverage(
@@ -353,6 +362,7 @@ def author_collection(original_collection: Path, source_plan: Path,
             "source_plan_sha256": plan_sha,
             "canonical_policy_worker_sha256": worker_sha,
             "model_slots": config["model_slots"],
+            "decision_period_by_model_slot": config.get("decision_period_by_model_slot", {}),
             "episodes_per_world": config["episodes_per_world"],
             "stages": stages,
             "authored_missions": prepared,

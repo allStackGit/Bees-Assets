@@ -61,6 +61,19 @@ def strict_model_slots(text: str) -> dict[str, int]:
     return {"0": first, "1": second}
 
 
+def strict_decision_period_overrides(values: list[str], slots: dict[str, int]) -> dict[str, int]:
+    overrides = {}
+    for value in values:
+        parts = value.split(":")
+        if len(parts) != 2 or not all(part.isdecimal() for part in parts):
+            raise ValueError("decision period overrides must be SLOT:PERIOD")
+        slot, period = map(int, parts)
+        if slot not in slots.values() or not 1 <= period <= 10000 or slot in overrides:
+            raise ValueError("decision period override must name a selected model slot once and use 1..10000")
+        overrides[slot] = period
+    return {str(slot): period for slot, period in sorted(overrides.items())}
+
+
 def reward_baselines(scene: dict) -> tuple[dict[int, int], list[int]]:
     """Use only original scene-owned physical game reward denominators."""
     bee, human = scene["bee_side"], scene["human_side"]
@@ -226,7 +239,14 @@ def source_actors(scene: dict, ids: set[int]) -> tuple[list[dict], set[int]]:
 
 def author_policy(source: dict, game: dict, ids: set[int], slots: dict[str, int],
                   timeout: float, period: int, episodes: int,
-                  seed: int, tactics: str) -> tuple[dict, dict, dict]:
+                  seed: int, tactics: str,
+                  decision_period_by_model_slot: dict[str, int] | None = None
+                  ) -> tuple[dict, dict, dict]:
+    decision_period_by_model_slot = decision_period_by_model_slot or {}
+    if any(not key.isdecimal() or int(key) not in slots.values() or
+           type(value) is not int or not 1 <= value <= 10000
+           for key, value in decision_period_by_model_slot.items()):
+        raise ValueError("per-model decision periods must name selected model slots and use 1..10000")
     if (type(timeout) not in (float, int) or
             not math.isfinite(timeout) or not 1 <= timeout <= 86400 or
             type(period) is not int or not 1 <= period <= 10000 or
@@ -318,6 +338,8 @@ def author_policy(source: dict, game: dict, ids: set[int], slots: dict[str, int]
         } for item in participants],
     }
     level["model_slots"] = slots
+    if decision_period_by_model_slot:
+        level["decision_period_by_model_slot"] = decision_period_by_model_slot
     level["seed"] = seed
     level.pop("episode_seeds", None)
     # The original game command director is the ONLY non-learner owner.
@@ -364,6 +386,7 @@ def author_policy(source: dict, game: dict, ids: set[int], slots: dict[str, int]
         "discovery_baselines": denominators,
         "model_slots": slots,
         "decision_period": period,
+        "decision_period_by_model_slot": decision_period_by_model_slot,
         "episodes_per_world": episodes,
         "timeout_seconds": timeout,
     }
@@ -375,7 +398,8 @@ def author(output: Path, original_run: Path, model_manifest: Path | None,
            slots: dict[str, int], timeout: float, period: int,
            episodes: int, seed: int, tactics: str,
            squad_ids: set[int] | None = None,
-           sides: set[int] | None = None) -> dict:
+           sides: set[int] | None = None,
+           decision_period_by_model_slot: dict[str, int] | None = None) -> dict:
     run_path = original_run.resolve(strict=True)
     original = read(run_path)
     if (not isinstance(original.get("levels"), list) or len(original["levels"]) != 1 or
@@ -397,11 +421,12 @@ def author(output: Path, original_run: Path, model_manifest: Path | None,
     hashes = {str(path): file_sha256(path) for path in inputs}
     annotated, run, receipt = author_policy(
         source, original, ship_ids, slots, timeout, period, episodes, seed,
-        tactics,
+        tactics, decision_period_by_model_slot,
     )
     identity = hashlib.sha256(json.dumps(
         {"inputs": hashes, "actors": sorted(ship_ids),
          "slots": slots, "timeout": timeout, "period": period,
+         "decision_period_by_model_slot": decision_period_by_model_slot or {},
          "episodes": episodes, "seed": seed, "tactics": tactics,
          "interpreter": python},
         sort_keys=True, separators=(",", ":"),
@@ -472,19 +497,25 @@ def main() -> None:
                         help="two genuine model slots for team0,team1 (default 0,1)")
     parser.add_argument("--timeout-seconds", type=float, required=True)
     parser.add_argument("--decision-period", type=int, default=1)
+    parser.add_argument("--decision-period-by-model-slot", action="append", default=[],
+                        metavar="SLOT:PERIOD",
+                        help="override a selected model slot's period; repeat as needed")
     parser.add_argument("--episodes-per-world", type=int, default=1)
     parser.add_argument("--seed", required=True, type=int)
     parser.add_argument("--source-ai-tactics", default="aggressive",
                         choices=("aggressive", "circle", "right-swipe", "left-swipe",
                                  "in-and-out", "mixed"))
     args = parser.parse_args()
+    slots = strict_model_slots(args.model_slots)
+    periods = strict_decision_period_overrides(args.decision_period_by_model_slot, slots)
     print(json.dumps(author(
         args.output_directory, args.native_game_run,
         args.model_manifest, args.policy_worker, args.python,
-        set(args.policy_ship), strict_model_slots(args.model_slots),
+        set(args.policy_ship), slots,
         args.timeout_seconds, args.decision_period,
         args.episodes_per_world, args.seed, args.source_ai_tactics,
         squad_ids=set(args.policy_squad), sides=set(args.policy_side),
+        decision_period_by_model_slot=periods,
     ), sort_keys=True), flush=True)
 
 
