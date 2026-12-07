@@ -6549,9 +6549,9 @@ pub fn connect_remote_with_trust(
                 state["ships"].as_array()).into_iter().flatten().find(|ship|
                     ship["id"].as_i64()==hovered_ship
             ) {
-                let name=ship["ship_type"].as_u64()
-                    .and_then(|kind|u8::try_from(kind).ok())
-                    .and_then(|kind|source_ship_catalog().by_type(kind))
+                let ship_type = ship["ship_type"].as_u64()
+                    .and_then(|kind| u8::try_from(kind).ok());
+                let name=ship_type.and_then(|kind|source_ship_catalog().by_type(kind))
                     .map_or("Unknown ship",|class|class.name.as_str());
                 let owner=match ship["side"].as_i64() {
                     Some(1)=>"Bees", Some(2)=>"Humans", _=>"Neutral",
@@ -6590,9 +6590,10 @@ pub fn connect_remote_with_trust(
                             state["world_id"].as_u64()==Some(world) &&
                             state["episode_revision"].as_u64()==Some(revision));
                         if current && ship["id"].as_i64()==Some(id) {
-                            let miner = matches!(ship["ship_type"].as_u64(), Some(4 | 9));
+                            let miner = matches!(ship_type, Some(4 | 9));
                             if let Some(career) = &result.career {
-                                append_fleet_career(&mut lines, career, miner);
+                                append_fleet_career(&mut lines, career,
+                                    ship_type.unwrap_or(u8::MAX), miner);
                             } else {
                                 lines.push("Permanent FleetShip career unavailable".to_owned());
                             }
