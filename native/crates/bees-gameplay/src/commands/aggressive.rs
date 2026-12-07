@@ -1,8 +1,8 @@
 //! Unity Aggressive: reach enemies, confirm range on three consecutive
 //! command polls, then hold a position if all weapon target checks pass.
-//! StartCoroutine(MoveTowardsEnemiesAcrossFrames) is modeled as one ship
-//! order per simulation step. Unity resumes on render frames instead, so
-//! variable-render-rate timing parity still needs runtime qualification.
+//! StartCoroutine(MoveTowardsEnemiesAcrossFrames) resumes once per rendered
+//! frame in interactive Worlds and once per fixed step in headless/training.
+//! Interactive timing is owned by the Level frame boundary.
 //! Only canonical CombatWorld movement and targeting apply.
 
 use super::NativeCommandSelection;
@@ -326,9 +326,10 @@ impl AggressiveRun {
     }
 
     /// StartCoroutine runs the first ship immediately, then resumes by
-    /// one ship per Unity frame. Called every Level fixed step when pending;
-    /// the live Level snapshot is refreshed even without a due command
-    /// timer, since a target may die between yielded coroutine frames.
+    /// one ship per Unity frame. Interactive Levels call this at the rendered
+    /// frame boundary; fixed-step Worlds call it during each simulation step.
+    /// The live Level snapshot is refreshed even without a due command timer,
+    /// since a target may die between yielded coroutine frames.
     pub(super) fn resume_coroutine_one_ship(
         &mut self,
         world: &mut CombatWorld,

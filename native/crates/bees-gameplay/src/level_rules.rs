@@ -1692,10 +1692,16 @@ impl<M, A> NativeLevelState<M, A> {
     where M: NativeLevelCommandContext
     {
         let mut environment_changed = false;
-        if !terminal && !self.scheduled_frame_has_physics_steps &&
+        let resume_rendered_coroutine = self.scheduled_frame_has_physics_steps &&
+            self.events.commands().has_pending_aggressive_coroutine();
+        if !terminal && (!self.scheduled_frame_has_physics_steps || resume_rendered_coroutine) &&
             !self.events.is_failed()
         {
-            let timer_dt = self.scheduled_frame_current_delta_seconds;
+            let timer_dt = if self.scheduled_frame_has_physics_steps {
+                0.0
+            } else {
+                self.scheduled_frame_current_delta_seconds
+            };
             self.command_input_measurements.level_timer_callbacks =
                 self.command_input_measurements.level_timer_callbacks.saturating_add(1);
             self.command_input_measurements.level_timer_elapsed_microseconds =

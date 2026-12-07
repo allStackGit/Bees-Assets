@@ -189,6 +189,12 @@ impl CombatWorld {
         self.rendered_game_clock = true;
     }
 
+    /// Interactive Levels resume Unity `yield return null` gameplay work at
+    /// rendered-frame boundaries. Headless and training Worlds stay fixed-step.
+    pub fn uses_rendered_game_clock(&self) -> bool {
+        self.rendered_game_clock
+    }
+
     /// Advance interactive gameplay Scouts on Unity's wall clock. Policy
     /// control changes who chooses the action, not the Scout's source clock.
     pub fn advance_realtime_game_scout_cooldowns(&mut self, dt: f32) {

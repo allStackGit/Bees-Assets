@@ -2436,7 +2436,7 @@ impl NativeSquadCommandDirector {
             circle_snapshot, swipe_snapshot, aggressive_snapshot,
             bombing_snapshot, charge_snapshot,
             |_, _, _| Err(GameCommandError::MissingScoutingContext),
-            finished,
+            false, finished,
         )
     }
 
@@ -2469,6 +2469,7 @@ impl NativeSquadCommandDirector {
         mut scouting_center: impl FnMut(
             SquadLifetime, &CombatWorld, &NativeSquadEntry,
         ) -> Result<Vec2, GameCommandError>,
+        allow_rendered_coroutine: bool,
         finished: &mut Vec<FinishedNativeCommand>,
     ) -> Result<(), GameCommandError> {
         if !dt.is_finite() || dt < 0.0 {
@@ -2690,7 +2691,9 @@ impl NativeSquadCommandDirector {
                         due_snapshot = Some(snapshot);
                     }
                 }
-                if completed.is_none() && aggressive.has_pending_coroutine() {
+                if completed.is_none() && aggressive.has_pending_coroutine() &&
+                    (!world.uses_rendered_game_clock() || allow_rendered_coroutine)
+                {
                     let roster = roster.ok_or(GameCommandError::MissingCombatSnapshot)?;
                     let snapshot = if aggressive.coroutine_needs_target() {
                         Some(match due_snapshot {
@@ -3005,6 +3008,12 @@ impl NativeSquadCommandDirector {
         }
         self.measurements.completed += finished.len() as u64;
         Ok(())
+    }
+
+    pub(crate) fn has_pending_aggressive_coroutine(&self) -> bool {
+        self.active.values().any(|command|
+            command.aggressive.as_ref().is_some_and(AggressiveRun::has_pending_coroutine)
+        )
     }
 
     pub(crate) fn unsettled_command_count(&self) -> usize {

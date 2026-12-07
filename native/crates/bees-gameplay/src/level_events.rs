@@ -2012,6 +2012,7 @@ impl NativeLevelEventProcessor {
             |owner, enemy, world, need| aggressive_snapshot(owner, enemy, world, roster, need),
             |owner, enemy, world, need| bombing_snapshot(owner, enemy, world, roster, need),
             |owner, enemy, world, need| charge_snapshot(owner, enemy, world, roster, need), scouting_center,
+            allow_same_tick,
             &mut self.timed_finished,
         ) {
             self.failed = true;
