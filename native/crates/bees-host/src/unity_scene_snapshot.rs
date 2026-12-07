@@ -78,7 +78,7 @@ mod saved_squad_formation;
 mod native_squad_merge;
 pub use saved_squad_formation::{NativeSavedSquadFormation, NativeSquadFormationKind};
 
-const SNAPSHOT_VERSION: u32 = 43;
+const SNAPSHOT_VERSION: u32 = 44;
 
 /// Uranus II scripts six physical MiningAsteroids and then moves each
 /// source-owned collider to a particular location before play. Use the
@@ -850,6 +850,8 @@ struct UnityShipSpecial {
     power: i32,
     can_override_bounds: Option<bool>,
     carrier_id: i64,
+    #[serde(default)]
+    last_carrier_position: Option<UnityVec2>,
     offset_from_center: UnityVec2,
     refill_distance: f32,
     scout_enabled: bool,
@@ -912,11 +914,16 @@ impl UnityShipSpecial {
             ("fire-barge", 10) => NativeAuthoredShipSpecial::FireBarge { power: self.power },
             ("yellow-jacket", 22) => NativeAuthoredShipSpecial::YellowJacket { power: self.power },
             ("striker", 19) if self.carrier_id >= 0 &&
+                (schema < 44 || self.last_carrier_position
+                    .is_some_and(|point| point.into_vec().is_finite())) &&
                 self.offset_from_center.into_vec().is_finite() &&
                 self.refill_distance.is_finite() && self.refill_distance > 0.0 =>
                 NativeAuthoredShipSpecial::Striker { power: self.power, carrier: GameStrikerCarrier {
                     carrier_id: (self.carrier_id != 0).then_some(self.carrier_id),
-                    last_carrier_position: Vec2::ZERO,
+                    last_carrier_position: if schema < 44 { Vec2::ZERO } else {
+                        self.last_carrier_position.expect("schema 44 requires Striker position")
+                            .into_vec()
+                    },
                     offset_from_center: self.offset_from_center.into_vec(),
                     refill_distance: self.refill_distance,
                 } },

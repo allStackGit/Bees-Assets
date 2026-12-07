@@ -235,6 +235,7 @@ internal static class NativePhysicalSceneExporter
         // guessed Level-wide mobility default.
         public bool can_override_bounds;
         public long carrier_id;
+        public Vector2 last_carrier_position;
         public Vector2 offset_from_center;
         public float refill_distance;
         public bool scout_enabled;
@@ -556,7 +557,7 @@ internal static class NativePhysicalSceneExporter
     [Serializable]
     private sealed class PhysicalScene
     {
-        public int schema_version = 43;
+        public int schema_version = 44;
         public SourceTargetingContext targeting_context;
         public int source_frame_count = Time.frameCount;
         // Stage.Pool.ItemCount is the source's shared next-identity
@@ -2293,6 +2294,7 @@ internal static class NativePhysicalSceneExporter
             // its loaded Bomb, but cannot reload from a missing Carrier.
             result.carrier_id = striker.Carrier != null && !striker.Carrier.IsDead
                 ? striker.Carrier.Id : 0;
+            result.last_carrier_position = striker.LastCarrierPosition;
             result.offset_from_center = ship.OffsetFromCenter;
             // Source Striker.CheckCarrierReload uses the fixed 15-unit radius.
             result.refill_distance = 15f;

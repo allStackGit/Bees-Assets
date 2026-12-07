@@ -357,6 +357,8 @@ enum GameShipSpecial {
         power: i32,
         #[serde(default)]
         carrier_id: Option<i64>,
+        #[serde(default)]
+        last_carrier_position: Option<[f32; 2]>,
         offset_from_center: [f32; 2],
         refill_distance: f32,
     },
@@ -959,16 +961,21 @@ impl NativePhysicalScene {
                     if ship.ship_type == 22 && *power >= 0 =>
                     Some(NativeAuthoredShipSpecial::YellowJacket { power: *power }),
                 Some(GameShipSpecial::Striker {
-                    power, carrier_id, offset_from_center, refill_distance,
+                    power, carrier_id, last_carrier_position,
+                    offset_from_center, refill_distance,
                 }) if ship.ship_type == 19 && *power >= 0 &&
                     carrier_id.is_none_or(|id| id > 0 && id != ship.entity_id) &&
+                    last_carrier_position.is_none_or(|point|
+                        Vec2::new(point[0], point[1]).is_finite()) &&
                     Vec2::new(offset_from_center[0], offset_from_center[1]).is_finite() &&
                     refill_distance.is_finite() && *refill_distance > 0.0 =>
                     Some(NativeAuthoredShipSpecial::Striker {
                         power: *power,
                         carrier: GameStrikerCarrier {
                             carrier_id: *carrier_id,
-                            last_carrier_position: Vec2::ZERO,
+                            last_carrier_position: last_carrier_position.map_or(
+                                Vec2::ZERO, |point| Vec2::new(point[0], point[1]),
+                            ),
                             offset_from_center: Vec2::new(
                                 offset_from_center[0], offset_from_center[1],
                             ),
