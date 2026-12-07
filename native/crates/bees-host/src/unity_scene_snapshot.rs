@@ -4974,8 +4974,9 @@ impl NativePhysicalScene {
                 }
                 match &mut new_ship.special {
                     Some(NativeAuthoredShipSpecial::Scout {
-                        dropped, remaining_cooldown_seconds, ..
+                        enabled, dropped, remaining_cooldown_seconds, ..
                     }) => {
+                        *enabled = true;
                         *dropped = 0;
                         *remaining_cooldown_seconds = 0.0;
                     }

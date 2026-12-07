@@ -3178,6 +3178,9 @@ pub(super) fn archive(
             (if side == 0 { -75.0 } else { 75.0 }) + offset[0], offset[1],
         ]);
         ship["user_controlled"] = json!(controlled);
+        if specialist_type == 18 {
+            ship["special"]["enabled"] = json!(true);
+        }
         scene["ships"].as_array_mut().ok_or_else(||
             invalid("native specialist fleet lost its physical scene ships"))?
             .push(ship);
@@ -3322,6 +3325,9 @@ pub(super) fn archive(
                     let mut ship = template.clone();
                     ship["entity_id"] = json!(ship_id);
                     ship["fleet_ship_id"] = json!(ship_id);
+                    if scout {
+                        ship["special"]["enabled"] = json!(true);
+                    }
                     if !scout && !miner {
                         ship["special_weapon"]["weapon_id"] = json!(weapon_id);
                     }

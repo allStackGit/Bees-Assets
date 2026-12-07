@@ -383,8 +383,9 @@ def materialize(scene: dict, run: dict) -> tuple[dict, dict, int]:
                     "initial_active_waves": [],
                 })
             elif special_kind == "scout":
-                clone_special["dropped"] = 0
-                clone_special["remaining_cooldown_seconds"] = 0.0
+                # Game scenes author only the ability switch and Beacon
+                # prefab. Native runtime counters start fresh on creation.
+                clone_special["enabled"] = True
 
             weapon = ship.get("special_weapon")
             if weapon is not None:
