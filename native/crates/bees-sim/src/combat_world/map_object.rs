@@ -121,6 +121,19 @@ impl CombatWorld {
     fn break_fire_tank_obstacle(&mut self, tank_id: i64, linked_id: i64, origin: Vec2)
         -> Result<(), CombatWorldError>
     {
+        if let Some(index) = self.pieces.iter().position(|piece|
+            piece.entity_id == linked_id && piece.active) {
+            let position = self.pieces[index].pose.position;
+            if self.retire_asteroid_piece(index) {
+                self.events.push(CombatEvent::FireTankObstacleBrokenApart {
+                    object_id: tank_id,
+                    obstacle_id: linked_id,
+                    origin,
+                    bounds: Aabb { min: position, max: position },
+                });
+            }
+            return Ok(());
+        }
         let Some(&index) = self.obstacle_by_id.get(&linked_id) else {
             return Ok(());
         };

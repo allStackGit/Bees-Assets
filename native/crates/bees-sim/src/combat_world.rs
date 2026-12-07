@@ -6888,15 +6888,27 @@ impl CombatWorld {
             if !self.pieces[index].active { continue; }
             self.pieces[index].advance(dt);
             if !self.pieces[index].active {
-                let piece = &self.pieces[index];
-                self.piece_profile_order.remove(piece.entity_id);
-                self.pooled_piece_prototypes.push(piece.prototype);
-                self.free_piece_slots.push(index);
-                self.events.push(CombatEvent::AsteroidPieceEnded {
-                    piece_id: piece.entity_id,
-                });
+                self.reclaim_asteroid_piece(index);
             }
         }
+    }
+
+    /// Finish pool and profile bookkeeping after either the source fade timer
+    /// or base Obstacle.Kill retires an asteroid fragment.
+    fn reclaim_asteroid_piece(&mut self, index: usize) {
+        let piece = &self.pieces[index];
+        self.piece_profile_order.remove(piece.entity_id);
+        self.pooled_piece_prototypes.push(piece.prototype);
+        self.free_piece_slots.push(index);
+        self.events.push(CombatEvent::AsteroidPieceEnded {
+            piece_id: piece.entity_id,
+        });
+    }
+
+    pub(super) fn retire_asteroid_piece(&mut self, index: usize) -> bool {
+        if !self.pieces[index].kill() { return false; }
+        self.reclaim_asteroid_piece(index);
+        true
     }
 
     /// Real child asteroids join this CombatWorld, using the SAME exact

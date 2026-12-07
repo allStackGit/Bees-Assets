@@ -295,6 +295,15 @@ impl AsteroidPieceState {
         else { 1.0 - (self.half_seconds as f32 / 10.0) }
     }
 
+    /// Base Obstacle.Kill used by a Fire Tank target ends the visual piece
+    /// immediately and cancels its fade timer.
+    pub(crate) fn kill(&mut self) -> bool {
+        if !self.active { return false; }
+        self.active = false;
+        self.timer.cancel();
+        true
+    }
+
     /// Returns the authored fade-color index, if one was reached this step.
     /// The piece deactivates when the ninth scheduled callback is due.
     pub fn advance(&mut self, dt: f32) -> Option<u8> {

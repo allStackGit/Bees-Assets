@@ -159,6 +159,7 @@ pub(crate) fn repair_titania1_fire_tank_links(
         NativeAuthoredEntity::PolygonObstacle { entity_id, .. } |
         NativeAuthoredEntity::FullCollisionAsteroid { entity_id, .. } => Some(*entity_id),
         NativeAuthoredEntity::MiningAsteroid { obstacle, .. } => Some(obstacle.entity_id),
+        NativeAuthoredEntity::AsteroidPiece(piece) => Some(piece.entity_id),
         _ => None,
     }).collect();
     let tanks: Vec<_> = entities.iter().enumerate().filter_map(|(index, entity)| {
@@ -177,7 +178,8 @@ pub(crate) fn repair_titania1_fire_tank_links(
     }
 
     let mut candidates = authored_obstacle_bodies(entities)?.into_iter()
-        .filter(|body| targets.contains(&body.id)).collect::<Vec<_>>();
+        .filter(|body| targets.contains(&body.id))
+        .map(|body| (body.id, body.pose.position)).collect::<Vec<_>>();
     // Navigation placement intentionally omits MapBorder. Fire Tank target
     // repair follows the source Obstacle component list, which can include
     // border boxes, so materialize those only for this authoring pass.
@@ -192,24 +194,29 @@ pub(crate) fn repair_titania1_fire_tank_links(
                 pose.ok_or("Native level live border has no pose")?, *corners)
         } else { asset.prepare_spawn(*entity_id, *pose) }
             .map_err(|_| "Native level border obstacle has invalid geometry")?;
-        if body.active { candidates.push(body); }
+        if body.active { candidates.push((body.id, body.pose.position)); }
+    }
+    for entity in entities.iter() {
+        if let NativeAuthoredEntity::AsteroidPiece(piece) = entity {
+            if piece.active { candidates.push((piece.entity_id, piece.pose.position)); }
+        }
     }
     assigned.clear();
     let mut repaired = Vec::with_capacity(tanks.len());
     for (index, position, _) in tanks {
-        let wall = candidates.iter().filter(|body| !assigned.contains(&body.id))
-            .min_by(|left, right|
-                (left.pose.position - position).length_squared().total_cmp(
-                    &(right.pose.position - position).length_squared()))
+        let obstacle = candidates.iter().filter(|(id, _)| !assigned.contains(id))
+            .min_by(|(_, left), (_, right)|
+                (*left - position).length_squared().total_cmp(
+                    &(*right - position).length_squared()))
             .ok_or("Titania I has too few active source obstacles")?;
-        assigned.insert(wall.id);
-        repaired.push((index, wall.id));
+        assigned.insert(obstacle.0);
+        repaired.push((index, obstacle.0));
     }
-    for (index, wall) in repaired {
+    for (index, obstacle_id) in repaired {
         let NativeAuthoredEntity::MapObject { object, .. } = &mut entities[index] else {
             unreachable!("selected Fire Tank");
         };
-        object.fire_tank.as_mut().expect("selected Fire Tank").target_obstacle_id = Some(wall);
+        object.fire_tank.as_mut().expect("selected Fire Tank").target_obstacle_id = Some(obstacle_id);
     }
     Ok(())
 }
