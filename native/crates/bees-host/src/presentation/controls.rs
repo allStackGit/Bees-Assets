@@ -1139,7 +1139,8 @@ impl NativeControls {
     }
 
     pub(crate) fn menu_pressed(&self, window: &Window, allow_escape: bool) -> bool {
-        (allow_escape && window.is_key_pressed(Key::Escape, KeyRepeat::No)) ||
+        (allow_escape && self.unity.binding("Open Menu").is_none() &&
+            window.is_key_pressed(Key::Escape, KeyRepeat::No)) ||
             self.unity.pressed("Open Menu") == Some(true)
     }
 
