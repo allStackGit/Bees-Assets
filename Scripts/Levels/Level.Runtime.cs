@@ -67,8 +67,94 @@ namespace Assets.Scripts.Levels
             _timerCollectionVersion++;
         }
 
+        // Only manually stepped arenas use this small routine scheduler.
+        // Legacy gameplay continues to use Unity coroutines unchanged.
+        private sealed class ArenaRoutine
+        {
+            internal MonoBehaviour Owner;
+            internal System.Collections.IEnumerator Body;
+            internal double ReadyAt;
+            internal long ReadyTick;
+            internal bool Canceled;
+        }
+
+        private readonly List<ArenaRoutine> _arenaRoutines = new List<ArenaRoutine>();
+        private readonly List<ArenaRoutine> _readyArenaRoutines = new List<ArenaRoutine>();
+        private long _arenaRoutineTick;
+
+        internal void StartArenaRoutine(MonoBehaviour owner, System.Collections.IEnumerator body)
+        {
+            if (!HasOwnedSimulationClock)
+            {
+                owner.StartCoroutine(body);
+                return;
+            }
+
+            var routine = new ArenaRoutine { Owner = owner, Body = body };
+            _arenaRoutines.Add(routine);
+            ResumeArenaRoutine(routine);
+        }
+
+        private void ResumeArenaRoutine(ArenaRoutine routine)
+        {
+            if (routine.Canceled || routine.Owner == null || !routine.Owner.gameObject.activeInHierarchy ||
+                !routine.Body.MoveNext())
+            {
+                routine.Canceled = true;
+                return;
+            }
+
+            // A null yield resumes on the next arena update. A float
+            // yield is an explicit delay in this arena's simulation time.
+            // Never silently interpret an engine-owned yield instruction.
+            object wait = routine.Body.Current;
+            float seconds = wait == null ? 0f :
+                wait is float delay && delay >= 0f && !float.IsInfinity(delay)
+                    ? delay : throw new InvalidOperationException("Unsupported arena routine yield.");
+            routine.ReadyAt = _ownedSimulationTime.Value + seconds;
+            routine.ReadyTick = _arenaRoutineTick + 1;
+        }
+
+        internal void CancelArenaRoutines(MonoBehaviour owner)
+        {
+            for (int i = 0; i < _arenaRoutines.Count; i++)
+                if (ReferenceEquals(_arenaRoutines[i].Owner, owner))
+                    _arenaRoutines[i].Canceled = true;
+        }
+
+        private void ClearArenaRoutines()
+        {
+            foreach (ArenaRoutine routine in _arenaRoutines)
+                routine.Canceled = true;
+            _arenaRoutines.Clear();
+        }
+
+        private void AdvanceArenaRoutines()
+        {
+            if (!HasOwnedSimulationClock || _arenaRoutines.Count == 0)
+                return;
+            _arenaRoutineTick++;
+            _readyArenaRoutines.Clear();
+            foreach (ArenaRoutine routine in _arenaRoutines)
+                if (!routine.Canceled && routine.ReadyTick <= _arenaRoutineTick &&
+                    routine.ReadyAt <= _ownedSimulationTime.Value + 1e-7)
+                    _readyArenaRoutines.Add(routine);
+            // Callbacks may spawn or cancel routines or even reset this
+            // arena. A snapshot prevents invalidating the active traversal.
+            foreach (ArenaRoutine routine in _readyArenaRoutines)
+                ResumeArenaRoutine(routine);
+            _readyArenaRoutines.Clear();
+            _arenaRoutines.RemoveAll(routine => routine.Canceled);
+        }
+
         private readonly List<ScaledTimer> _loopTimers = new List<ScaledTimer>();
         void Update()
+        {
+            if (!HasOwnedSimulationClock)
+                AdvanceGameplayUpdate();
+        }
+
+        internal void AdvanceGameplayUpdate()
         {
             using var profile = global::RlTrainingStageProfile.Measure(global::RlTrainingStageProfile.Stage.LevelUpdate);
             if (State.GameOver && !State.LevelEnded)
@@ -104,6 +190,7 @@ namespace Assets.Scripts.Levels
                     Pathfinder.Update();
                 }
                 UpdateTimers();
+                AdvanceArenaRoutines();
             }
         }
 
