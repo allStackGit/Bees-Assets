@@ -636,6 +636,12 @@ def original_audio_paths() -> list[tuple[Path, Path]]:
 
 def write_launchers(output: Path, binary_name: str,
                     server_binary: str | None = None) -> None:
+    linux_save_root = (
+        'data_home="${XDG_DATA_HOME:-}"\n'
+        'case "$data_home" in /*) ;; *) '
+        'data_home="${HOME:?HOME must be set when XDG_DATA_HOME is not absolute}/.local/share" ;; esac\n'
+        'save="$data_home/bees-native"\n'
+    )
     windows_start = (
         "@echo off\n"
         "setlocal EnableExtensions DisableDelayedExpansion\n"
@@ -665,7 +671,7 @@ def write_launchers(output: Path, binary_name: str,
                 "#!/bin/sh\n"
                 "set -eu\n"
                 'cd "$(dirname "$0")"\n'
-                'save="${XDG_DATA_HOME:-$HOME/.local/share}/bees-native"\n'
+                + linux_save_root +
                 'mkdir -p "$save/battles"\n'
                 f'run="$save/battles/{name}-$(date +%Y%m%d-%H%M%S)-$$"\n'
                 f'exec "./{binary_name}" play "examples/{name}.run.json" '
@@ -690,7 +696,7 @@ def write_launchers(output: Path, binary_name: str,
             "#!/bin/sh\n"
             "set -eu\n"
             'cd "$(dirname "$0")"\n'
-            'save="${XDG_DATA_HOME:-$HOME/.local/share}/bees-native"\n'
+            + linux_save_root +
             'mkdir -p "$save"\n'
             f'exec "./{binary_name}" library "examples/native-library.json" '
             '--output-dir "$save" "$@"\n',
@@ -765,7 +771,7 @@ def write_launchers(output: Path, binary_name: str,
                 '  echo "Set BEES_NATIVE_REMOTE_SIDE_TOKENS_FILE or BEES_NATIVE_REMOTE_SIDE_TOKENS" >&2\n'
                 '  exit 2\n'
                 'fi\n'
-                'save="${XDG_DATA_HOME:-$HOME/.local/share}/bees-native"\n'
+                + linux_save_root +
                 'if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then\n'
                 '  printf "Usage: %s PACKAGED-RUN-JSON\\n" "$0" >&2\n'
                 '  exit 2\n'
@@ -815,7 +821,7 @@ def write_launchers(output: Path, binary_name: str,
                 '  exit 2\n'
                 'fi\n'
                 'catalog="$1"; mission="$2"\n'
-                'save="${XDG_DATA_HOME:-$HOME/.local/share}/bees-native"\n'
+                + linux_save_root +
                 'default="$save/campaigns/$(basename "$catalog" .json)"\n'
                 'run="${BEES_NATIVE_SERVER_OUTPUT_DIR:-$default}"\n'
                 'mkdir -p "$run"\n'
