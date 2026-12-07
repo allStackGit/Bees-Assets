@@ -945,6 +945,7 @@ fn choose_fleet_items(
     let formation_at = |index: usize| formations.get(index).filter(|items| !items.is_empty());
     let can_inspect = formations.iter().any(|items| !items.is_empty());
     let campaign = matches!(picker, FleetPicker::Campaign(_));
+    let can_show_guide = !matches!(picker, FleetPicker::Reserve);
     let allow_fixed_only = campaign && squads.iter().any(|squad| squad.required);
     let (window_title, heading, units, action, selected_label) = match picker {
         FleetPicker::Reserve =>
@@ -968,6 +969,14 @@ fn choose_fleet_items(
     const INSPECT_COLUMN: std::ops::Range<f32> = 500.0..620.0;
     while window.is_open() {
         if window.is_key_pressed(Key::Escape, KeyRepeat::No) { return Ok(None); }
+        if can_show_guide && (window.is_key_pressed(Key::F1, KeyRepeat::No) ||
+            window.is_key_pressed(Key::H, KeyRepeat::No))
+        {
+            show_fleet_deployment_guide(&mut window, &mut pixels)?;
+            mouse_down = window.get_mouse_down(MouseButton::Left);
+            pressed = None;
+            continue;
+        }
         navigate_rows(&window, &mut selected, &mut first, squads.len());
         let hover = super::virtual_window_mouse(&window, WIDTH, HEIGHT).and_then(|(x, y)| {
             if !(52.0..(WIDTH - 52) as f32).contains(&x) { return None; }
@@ -1072,13 +1081,94 @@ fn choose_fleet_items(
         text::draw_centered(&mut pixels, WIDTH, START_TOP + 3,
             action, 1, if can_start { TEXT } else { MUTED });
         let hint = feedback.as_deref().unwrap_or(if can_inspect {
-            "Space: toggle deployment   I: inspect squad   Esc: cancel"
+            "Space: toggle   I: inspect   H / F1: guide   Esc: cancel"
+        } else if can_show_guide {
+            "Click or press Space to toggle   H / F1: guide   Esc: cancel"
         } else { "Click or press Space to toggle   Esc: cancel" });
         text::draw_centered(&mut pixels, WIDTH, HEIGHT - 32,
             text::fit(hint, WIDTH - 104), 1, MUTED);
         window.update_with_buffer(&pixels, WIDTH, HEIGHT)?;
     }
     Ok(None)
+}
+
+fn show_fleet_deployment_guide(
+    window: &mut Window, pixels: &mut [u32],
+) -> Result<(), minifb::Error> {
+    const PAGES: [(&str, [&str; 4]); 4] = [
+        ("DEPLOY YOUR FLEET", [
+            "Select saved squads to bring into this battle.",
+            "DEPLOY squads enter the battle; RESERVE squads stay out.",
+            "Use Space or click a row to switch its deployment state.",
+            "Campaign missions keep required squads selected.",
+        ]),
+        ("MANAGE SUPPLY", [
+            "The counter shows the supply used by required and selected squads.",
+            "When a supply cap is shown, optional squads must fit within it.",
+            "A red counter means the current deployment exceeds that cap.",
+            "Remove an optional squad to free its supply.",
+        ]),
+        ("INSPECT SQUADS", [
+            "Select a row and press I, or click Inspect, to view its formation.",
+            "The preview shows the hulls and saved positions in the squad.",
+            "Press Escape or Enter to return to this deployment list.",
+            "Required squads can be inspected but cannot be removed.",
+        ]),
+        ("READY TO LAUNCH", [
+            "Review the selected squads and supply counter before launch.",
+            "Press F or click the launch bar to validate this deployment.",
+            "If validation finds a problem, its message appears below the list.",
+            "Press Escape at any time to leave without changing the battle.",
+        ]),
+    ];
+    let mut page = 0_usize;
+    let mut mouse_down = window.get_mouse_down(MouseButton::Left);
+    while window.is_open() {
+        if window.is_key_pressed(Key::Escape, KeyRepeat::No) ||
+            window.is_key_pressed(Key::F1, KeyRepeat::No) ||
+            window.is_key_pressed(Key::H, KeyRepeat::No)
+        { return Ok(()); }
+        if window.is_key_pressed(Key::Left, KeyRepeat::No) ||
+            window.is_key_pressed(Key::Backspace, KeyRepeat::No)
+        { page = page.saturating_sub(1); }
+        if window.is_key_pressed(Key::Right, KeyRepeat::No) ||
+            window.is_key_pressed(Key::Enter, KeyRepeat::No) ||
+            window.is_key_pressed(Key::Space, KeyRepeat::No)
+        {
+            if page + 1 == PAGES.len() { return Ok(()); }
+            page += 1;
+        }
+        let mouse = super::virtual_window_mouse(window, WIDTH, HEIGHT);
+        let down = window.get_mouse_down(MouseButton::Left);
+        if down && !mouse_down && mouse.is_some_and(|(x, y)| y >= 420.0 && y < 458.0 &&
+            ((120.0..360.0).contains(&x) || (600.0..840.0).contains(&x)))
+        {
+            let (x, _) = mouse.expect("guide click has a position");
+            if x < 360.0 { page = page.saturating_sub(1); }
+            else if page + 1 == PAGES.len() { return Ok(()); }
+            else { page += 1; }
+        }
+        mouse_down = down;
+
+        pixels.fill(0x080e19);
+        for y in 58..393 { pixels[y * WIDTH + 70..WIDTH - 70 + y * WIDTH].fill(0x142235); }
+        let (title, lines) = PAGES[page];
+        text::draw_centered(pixels, WIDTH, 83, title, 2, TEXT);
+        for (index, line) in lines.iter().enumerate() {
+            text::draw_at(pixels, WIDTH, 112, 163 + index * 42,
+                text::fit(line, WIDTH - 224), 1, TEXT);
+        }
+        text::draw_centered(pixels, WIDTH, 367,
+            &format!("{} / {}", page + 1, PAGES.len()), 1, MUTED);
+        for (x, label) in [(120, "Back"), (600, "Next / Close")] {
+            for y in 420..458 { pixels[y * WIDTH + x..y * WIDTH + x + 240].fill(0x1a3b40); }
+            text::draw_centered(pixels, WIDTH, 432, label, 1, TEXT);
+        }
+        text::draw_centered(pixels, WIDTH, 482,
+            "Left / Backspace: previous   Right / Enter / Space: next   Esc: close", 1, MUTED);
+        window.update_with_buffer(pixels, WIDTH, HEIGHT)?;
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
