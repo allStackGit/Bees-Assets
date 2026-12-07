@@ -3907,6 +3907,9 @@ impl NativeSoftwareRenderer {
                 self.draw_fire_tank(tank.entity_id, tank.health, tank.max_health,
                     body.pose, tank.fire_tank_smoke_elapsed_seconds,
                     view.tick as f32 * view.fixed_step_seconds);
+            } else if let Some(visual) = body.source_visual.as_ref() {
+                self.fill_shape(&visual.shape, body.pose, visual.color, visual.alpha);
+                counts.terrain_sprite_draws += 1;
             } else if obstacle.kind == bees_sim::obstacle::ObstacleKind::MiningAsteroid &&
                 body.source_mining_prefab_number.is_some_and(|prefab|
                     self.draw_mining_asteroid_art(prefab, body.pose.position, body.pose.rotation_degrees)) {

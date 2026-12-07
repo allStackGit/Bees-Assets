@@ -404,6 +404,8 @@ internal static class NativePhysicalSceneExporter
         public int layer, health, max_health, explosion_power;
         public Vector2 position, linear_velocity, circle_offset;
         public float rotation_degrees, angular_velocity_degrees, circle_radius;
+        public List<Vector2> visual_vertices = new List<Vector2>();
+        public Vector4 visual_color;
         public List<Vector2> collider_vertices = new List<Vector2>();
         public List<SourceColliderPath> collider_paths = new List<SourceColliderPath>();
     }
@@ -2001,29 +2003,8 @@ internal static class NativePhysicalSceneExporter
         };
         if (obstacle.ObstacleType == ConfigData.ObstacleTypes.StaticObstacle ||
             obstacle.ObstacleType == ConfigData.ObstacleTypes.MapBorder)
-        {
-            SpriteRenderer renderer = obstacle.GetComponent<SpriteRenderer>();
-            if (renderer != null && renderer.enabled && renderer.gameObject.activeInHierarchy &&
-                renderer.sprite != null)
-            {
-                Bounds bounds = renderer.sprite.bounds;
-                Vector2[] corners = {
-                    new Vector2(bounds.min.x, bounds.min.y),
-                    new Vector2(bounds.max.x, bounds.min.y),
-                    new Vector2(bounds.max.x, bounds.max.y),
-                    new Vector2(bounds.min.x, bounds.max.y),
-                };
-                Quaternion unrotate = Quaternion.Euler(0f, 0f, -entity.rotation_degrees);
-                foreach (Vector2 corner in corners)
-                {
-                    Vector2 world = renderer.transform.TransformPoint(corner);
-                    Vector2 mapLocal = map.InverseTransformPoint(world);
-                    entity.visual_vertices.Add(unrotate * (mapLocal - entity.position));
-                }
-                Color tint = renderer.color;
-                entity.visual_color = new Vector4(tint.r, tint.g, tint.b, tint.a);
-            }
-        }
+            entity.visual_color = CaptureRootSpriteVisual(map, obstacle.transform,
+                entity.position, entity.rotation_degrees, entity.visual_vertices);
         if (obstacle is MiningAsteroid)
         {
             // Source mining asteroids are authored PolygonCollider2D
@@ -2248,6 +2229,8 @@ internal static class NativePhysicalSceneExporter
             angular_velocity_degrees = obj.Body != null
                 ? obj.Body.angularVelocity : 0f,
         };
+        entry.visual_color = CaptureRootSpriteVisual(map, obj.transform,
+            entry.position, entry.rotation_degrees, entry.visual_vertices);
         if (obj is CanisterBomb tank)
         {
             entry.explosion_power = tank.Power;
@@ -2266,6 +2249,33 @@ internal static class NativePhysicalSceneExporter
         entry.circle_offset = shape.offset;
         entry.circle_radius = shape.radius;
         snapshot.map_objects.Add(entry);
+    }
+
+    private static Vector4 CaptureRootSpriteVisual(
+        Transform map, Transform root, Vector2 rootPosition, float rootRotation,
+        List<Vector2> vertices)
+    {
+        SpriteRenderer renderer = root.GetComponent<SpriteRenderer>();
+        if (renderer == null || !renderer.enabled ||
+            !renderer.gameObject.activeInHierarchy || renderer.sprite == null)
+            return Vector4.zero;
+
+        Bounds bounds = renderer.sprite.bounds;
+        Vector2[] corners = {
+            new Vector2(bounds.min.x, bounds.min.y),
+            new Vector2(bounds.max.x, bounds.min.y),
+            new Vector2(bounds.max.x, bounds.max.y),
+            new Vector2(bounds.min.x, bounds.max.y),
+        };
+        Quaternion unrotate = Quaternion.Euler(0f, 0f, -rootRotation);
+        foreach (Vector2 corner in corners)
+        {
+            Vector2 world = renderer.transform.TransformPoint(corner);
+            Vector2 mapLocal = map.InverseTransformPoint(world);
+            vertices.Add(unrotate * (mapLocal - rootPosition));
+        }
+        Color tint = renderer.color;
+        return new Vector4(tint.r, tint.g, tint.b, tint.a);
     }
 
     private static SourceCollider ExportShipSupportZone(Level level, Ship ship, Collider2D collider)

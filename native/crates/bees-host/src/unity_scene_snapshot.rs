@@ -1299,18 +1299,25 @@ struct UnityObstacle {
 fn source_obstacle_visual(
     obstacle: &UnityObstacle,
 ) -> Result<Option<bees_sim::physics::NativeObstacleVisual>, NativeSnapshotError> {
-    if obstacle.visual_vertices.is_empty() {
+    source_quad_visual(obstacle.entity_id, &obstacle.visual_vertices, obstacle.visual_color)
+}
+
+fn source_quad_visual(
+    entity_id: i64,
+    vertices: &[UnityVec2],
+    color: Option<UnityVec4>,
+) -> Result<Option<bees_sim::physics::NativeObstacleVisual>, NativeSnapshotError> {
+    if vertices.is_empty() {
         return Ok(None);
     }
-    if obstacle.visual_vertices.len() != 4 {
-        return Err(NativeSnapshotError::InvalidObstacle(obstacle.entity_id));
+    if vertices.len() != 4 {
+        return Err(NativeSnapshotError::InvalidObstacle(entity_id));
     }
-    let color = obstacle.visual_color
-        .ok_or(NativeSnapshotError::InvalidObstacle(obstacle.entity_id))?;
+    let color = color.ok_or(NativeSnapshotError::InvalidObstacle(entity_id))?;
     let visual = bees_sim::physics::NativeObstacleVisual::new(
-        obstacle.visual_vertices.iter().map(|point| point.into_vec()).collect(),
+        vertices.iter().map(|point| point.into_vec()).collect(),
         [color.x, color.y, color.z, color.w],
-    ).ok_or(NativeSnapshotError::InvalidObstacle(obstacle.entity_id))?;
+    ).ok_or(NativeSnapshotError::InvalidObstacle(entity_id))?;
     Ok(Some(visual))
 }
 
@@ -1345,6 +1352,10 @@ struct UnityMapObject {
     angular_velocity_degrees: f32,
     collider_kind: String,
     collider_vertices: Vec<UnityVec2>,
+    #[serde(default)]
+    visual_vertices: Vec<UnityVec2>,
+    #[serde(default)]
+    visual_color: Option<UnityVec4>,
     #[serde(default)]
     collider_paths: Vec<UnityColliderPath>,
     circle_offset: UnityVec2,
@@ -7551,7 +7562,7 @@ impl NativePhysicalScene {
                 }
                 _ => return Err(NativeSnapshotError::InvalidMapObject(id)),
             };
-            let body = ObstacleBody::new(
+            let mut body = ObstacleBody::new(
                 id,
                 Pose {
                     position: entry.position.into_vec(),
@@ -7561,6 +7572,9 @@ impl NativePhysicalScene {
                 shape,
                 entry.linear_velocity.into_vec(),
                 entry.angular_velocity_degrees,
+            ).map_err(|_| NativeSnapshotError::InvalidMapObject(id))?;
+            body.source_visual = source_quad_visual(
+                id, &entry.visual_vertices, entry.visual_color,
             ).map_err(|_| NativeSnapshotError::InvalidMapObject(id))?;
             entities.push(NativeAuthoredEntity::MapObject { object, body });
         }
