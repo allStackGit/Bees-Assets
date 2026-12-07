@@ -14,7 +14,7 @@ import math
 import re
 from pathlib import Path
 
-from carrier_family import carrier_parent_id, source_carrier_groups
+from carrier_family import carrier_parent_id, source_carrier_groups, squad_members
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 MAX_SQUAD_MEMBERS = 10
@@ -805,7 +805,7 @@ def author(args) -> tuple[dict, dict, dict]:
     # The primary scene remains authoritative for any shared class, so
     # authoring an unrelated class cannot silently alter existing combat.
     blueprints: dict[tuple[int, int], dict] = {}
-    carrier_blueprints: dict[int, tuple[dict, list]] = {}
+    carrier_blueprints: dict[int, tuple[dict, list, int]] = {}
 
     def register_archetypes(source: dict) -> None:
         # Ordinary existing source FleetShips are preferred. A reserve
@@ -833,7 +833,15 @@ def author(args) -> tuple[dict, dict, dict]:
                     continue
                 groups = source_carrier_groups(source, parent, inert=inert)
                 if groups is not None:
-                    carrier_blueprints[parent["side"]] = (parent, groups)
+                    source_squads = source.get(
+                        "fleet_template_squads" if inert else "squads", ()
+                    )
+                    owner = next((squad for squad in source_squads
+                                  if parent["entity_id"] in squad_members(squad)), None)
+                    if owner is not None:
+                        carrier_blueprints[parent["side"]] = (
+                            parent, groups, owner.get("shooting_strategy_id", 1),
+                        )
 
     register_archetypes(scene)
     source_archetypes = getattr(args, "archetype_scenes", ())
@@ -855,6 +863,8 @@ def author(args) -> tuple[dict, dict, dict]:
     requested = {1: list(args.bees), 2: list(args.humans)}
     authored_positions = getattr(args, "authored_ship_positions", {})
     carrier_offsets: dict[int, dict[int, list[list[float]]]] = {}
+    carrier_group_sizes: dict[int, dict[int, list[int]]] = {}
+    carrier_shooting_strategies: dict[int, int] = {}
     for side, units in requested.items():
         carrier_count = next((count for kind, count in units if kind == 5), 0)
         if not carrier_count:
@@ -864,7 +874,7 @@ def author(args) -> tuple[dict, dict, dict]:
             raise ValueError(
                 f"side {side} Carrier requires a complete source-authored Drone/Striker deck"
             )
-        root, groups = family
+        root, groups, shooting_strategy = family
         offsets: dict[int, list[list[float]]] = {}
         for _, children in groups:
             for child in children:
@@ -874,6 +884,12 @@ def author(args) -> tuple[dict, dict, dict]:
                     for axis in range(2)
                 ])
         carrier_offsets[side] = offsets
+        carrier_group_sizes[side] = {
+            kind: [len(children) for _, children in groups
+                   if children and children[0]["ship_type"] == kind]
+            for kind in (8, 19)
+        }
+        carrier_shooting_strategies[side] = shooting_strategy
         explicit = dict(units)
         for kind in (8, 19):
             capacity = len(offsets.get(kind, ())) * carrier_count
@@ -1338,11 +1354,13 @@ def author(args) -> tuple[dict, dict, dict]:
         squad_id = squad_base + (side - 1) * side_span
 
         def add_group(members: list[int], wave: int | None,
-                      parent: int | None = None) -> int:
+                      parent: int | None = None,
+                      shooting_strategy_id: int = 1) -> int:
             nonlocal squad_id
             group = {
                 "item_id": squad_id, "side": side,
-                "members": members, "shooting_strategy_id": 1,
+                "members": members,
+                "shooting_strategy_id": shooting_strategy_id,
                 "user_controlled": side in controlled,
                 "can_accept_input": side in controlled, "command_bans": [],
             }
@@ -1374,6 +1392,7 @@ def author(args) -> tuple[dict, dict, dict]:
             matching = by_kind[(side, kind)]
             for wave in [None, *range(len(waves))]:
                 members = [id for id in matching if deferred_owner.get(id) == wave]
+                strategy = carrier_shooting_strategies.get(side, 1) if kind == 5 else 1
                 if wave is None and (side, kind) in squad_sizes_by_type:
                     # Source SavedSquad composition is significant to
                     # formation movement, HiveMind and campaign rewards.
@@ -1381,11 +1400,13 @@ def author(args) -> tuple[dict, dict, dict]:
                     # ten-hull grouping or a synthetic training squad.
                     start = 0
                     for count in squad_sizes_by_type[(side, kind)]:
-                        add_group(members[start:start + count], wave)
+                        add_group(members[start:start + count], wave,
+                                  shooting_strategy_id=strategy)
                         start += count
                 else:
                     for start in range(0, len(members), MAX_SQUAD_MEMBERS):
-                        add_group(members[start:start + MAX_SQUAD_MEMBERS], wave)
+                        add_group(members[start:start + MAX_SQUAD_MEMBERS], wave,
+                                  shooting_strategy_id=strategy)
         for parent in by_kind.get((side, 5), []):
             wave = deferred_owner.get(parent)
             # Preserve Drone-then-Striker pair order across multiple
@@ -1395,12 +1416,21 @@ def author(args) -> tuple[dict, dict, dict]:
                        if carrier_of[id] == parent]
                 for kind in (8, 19)
             }
-            for start in range(0, max(map(len, per_type.values()), default=0),
-                               MAX_SQUAD_MEMBERS):
-                for kind in (8, 19):
-                    members = per_type[kind][start:start + MAX_SQUAD_MEMBERS]
+            for kind in (8, 19):
+                sizes = carrier_group_sizes.get(side, {}).get(kind, ())
+                offset = 0
+                for size in sizes:
+                    members = per_type[kind][offset:offset + size]
+                    offset += size
                     if members:
-                        add_group(members, wave, parent)
+                        add_group(
+                            members, wave, parent,
+                            carrier_shooting_strategies.get(side, 1),
+                        )
+                if offset != len(per_type[kind]):
+                    raise ValueError(
+                        f"side {side} Carrier child groups differ from their authored deck"
+                    )
     deferred_squad_ids = {id for groups in wave_squads for id in groups}
     if hive is not None:
         # Each source squad retains one explicit opponent identity. Player
@@ -1559,7 +1589,7 @@ def author(args) -> tuple[dict, dict, dict]:
             family = carrier_blueprints.get(side)
             if family is None:
                 raise ValueError("reserve Carrier needs a complete source-authored family")
-            root, groups = family
+            root, groups, _ = family
             parent = reserve_hull(root, center.copy())
             for source_squad, children in groups:
                 squad = copy.deepcopy(source_squad)
