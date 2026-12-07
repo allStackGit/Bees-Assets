@@ -820,6 +820,28 @@ fn clone_hull(
     ship["user_controlled"] = json!(user_controlled);
     ship["position"] = json!(position);
     ship["formation_offset"] = json!(offset);
+    ship["mined_cargo"] = json!(0);
+    let special_kind = ship["special"]["kind"].as_str().map(str::to_owned);
+    match special_kind.as_deref() {
+        // Unity Queen.Setup starts a new immediate spawn timer; no campaign
+        // wave, minion count, or timer progress belongs to a reconstructed
+        // FreePlay hull.
+        Some("queen") => {
+            let spawn = ship["special"]["spawn"].as_object_mut()
+                .ok_or_else(|| invalid("Queen prototype has no spawn state"))?;
+            spawn.insert("initial_until_next_wave_seconds".into(), json!(0.0));
+            spawn.insert("initial_start_immediate".into(), json!(true));
+            spawn.insert("initial_next_wave_sequence".into(), json!(0));
+            spawn.insert("initial_minions_spawned".into(), json!(0));
+            spawn.insert("initial_max_concurrent_waves".into(), json!(0));
+            spawn.insert("initial_active_waves".into(), json!([]));
+        }
+        // Scout.Setup re-enables beacon drops and starts fully charged.
+        // Cooldown/drop counters are runtime-owned, so only the authored
+        // game-scene switch is represented here.
+        Some("scout") => ship["special"]["enabled"] = json!(true),
+        _ => {}
+    }
     if ship["special_weapon"].is_object() {
         ship["special_weapon"]["weapon_id"] = json!(next_identity(next_ship)?);
     }
