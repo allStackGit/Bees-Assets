@@ -41,8 +41,15 @@ const AGENT=`
         {
             AgentIncrementStep();
         }
+
+        public void BeesArenaDiscardDecision()
+        {
+            m_RequestDecision = false;
+            m_RequestAction = false;
+        }
 `;
 const ACADEMY=`
+#if UNITY_EDITOR || UNITY_STANDALONE
         public RpcCommunicator BeesArenaCommunicator()
         {
             if (!(Communicator is RpcCommunicator rpc))
@@ -54,12 +61,14 @@ const ACADEMY=`
         // contract, but never invoke its global per-step Agent callbacks.
         public void BeesArenaBeginManualStepping()
         {
+            BeesArenaCommunicator().BeesArenaEnable();
             AutomaticSteppingEnabled = false;
             if (!m_HadFirstReset)
                 ForcedFullReset();
             if (m_TotalStepCount == 0)
                 m_TotalStepCount = 1;
         }
+#endif
 `;
 const RPC=`
         // Exactly one outstanding unary exchange for the existing Python
@@ -70,11 +79,14 @@ const RPC=`
         private UnityRLInitializationOutputProto m_BeesArenaSentSpecs;
         private ulong m_BeesArenaSentSequence;
         private ulong m_BeesArenaCompletedSequence;
-        private bool m_BeesArenaReceivedReset;
+        private ulong m_BeesArenaResetSequence;
+        private bool m_BeesArenaEnabled;
+
+        internal void BeesArenaEnable() { m_BeesArenaEnabled = true; }
 
         public bool BeesArenaExchangePending => m_BeesArenaCall != null;
         public bool BeesArenaHasOutput => m_NeedCommunicateThisStep;
-        public bool BeesArenaReceivedReset => m_BeesArenaReceivedReset;
+        public ulong BeesArenaResetSequence => m_BeesArenaResetSequence;
         public ulong BeesArenaNextSequence => checked(m_BeesArenaSentSequence + 1);
         public ulong BeesArenaCompletedSequence => m_BeesArenaCompletedSequence;
 
@@ -121,12 +133,16 @@ const RPC=`
             var input = response.UnityInput.RlInput;
             if (input.Command == CommandProto.Reset)
             {
-                // A reset during active stepping would invalidate all pending
-                // agent identities and observations. Only the initial vendor
-                // reset handshake is supported by this collector contract.
-                if (m_BeesArenaReceivedReset || m_NeedCommunicateThisStep)
-                    throw new InvalidOperationException("Unexpected reset during owned arena stepping.");
-                m_BeesArenaReceivedReset = true;
+                // RESET is a process-wide control boundary, not an action
+                // acknowledgement. Discard the unsent frame and invalidate
+                // all outstanding obligations before the ordinary vendor reset.
+                foreach (var list in m_CurrentUnityRlOutput.AgentInfos.Values)
+                    list.Value.Clear();
+                m_OrderedAgentsRequestingDecisions.Clear();
+                m_LastActionsReceived.Clear();
+                m_NeedCommunicateThisStep = false;
+                SideChannelManager.GetSideChannelMessage();
+                m_BeesArenaResetSequence = m_BeesArenaSentSequence;
             }
             else if (input.Command == CommandProto.Quit)
             {
@@ -171,7 +187,8 @@ function patchSources(directory) {
     return {
         'Runtime/Agent.cs':insert(original['Runtime/Agent.cs'],'        void SendInfo()\n',AGENT),
         'Runtime/Academy.cs':insert(original['Runtime/Academy.cs'],'        public void EnvironmentStep()\n',ACADEMY),
-        'Runtime/Communicator/RpcCommunicator.cs':insert(original['Runtime/Communicator/RpcCommunicator.cs'],'        public void DecideBatch()\n',RPC),
+        'Runtime/Communicator/RpcCommunicator.cs':insert(original['Runtime/Communicator/RpcCommunicator.cs'],'        public void DecideBatch()\n',RPC)
+            .replace('public void DecideBatch()\n        {','public void DecideBatch()\n        {\n            if (m_BeesArenaEnabled) return;'),
     };
 }
 function prepare(project) {
