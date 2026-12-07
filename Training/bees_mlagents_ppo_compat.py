@@ -3036,7 +3036,27 @@ def _poca_staged_focal_tensor(parts, size):
     return _poca_cpu_tensor(dense, torch.float32)
 
 
-def _poca_normalize_staged_focal(parts, vectors):
+def _poca_merge_focal_moments(parts):
+    """Compute the unchanged logical batch's moments without reading the model."""
+    import numpy as np
+
+    if not parts or any(part.get("normalization_moments") is None for part in parts):
+        return None
+    count = 0
+    mean = np.zeros(BEES_OBSERVATION_SIZE,dtype=np.float64)
+    m2 = np.zeros_like(mean)
+    for part in parts:
+        n = part["rows"]
+        local_mean,local_m2 = part["normalization_moments"]
+        delta = local_mean-mean
+        combined = count+n
+        m2 += local_m2 + delta*delta*(count*n/combined)
+        mean += delta*(n/combined)
+        count = combined
+    return np.stack((mean,m2))
+
+
+def _poca_normalize_staged_focal(parts, vectors, *, prepared_moments=None):
     """Update every stock normalizer channel using bounded device-local tiles.
 
     The compact source is exact, including negative zero and NaNs. Preserve
@@ -3069,18 +3089,9 @@ def _poca_normalize_staged_focal(parts, vectors):
     # sum((x-new_mean)*(x-old_mean)) = M2 + n*(mean-new_mean)*(mean-old_mean).
     # Compute in float64 on the CPU to avoid cancellation in the merge;
     # the resulting normalizer buffers retain their original float32 ABI.
-    if all(part.get("normalization_moments") is not None for part in parts):
-        count = 0
-        mean = np.zeros(BEES_OBSERVATION_SIZE, dtype=np.float64)
-        m2 = np.zeros_like(mean)
-        for part in parts:
-            n = part["rows"]
-            local_mean, local_m2 = part["normalization_moments"]
-            delta = local_mean-mean
-            combined = count+n
-            m2 += local_m2 + delta*delta*(count*n/combined)
-            mean += delta*(n/combined)
-            count = combined
+    moments = (prepared_moments if prepared_moments is not None else
+               _poca_merge_focal_moments(parts))
+    if moments is not None:
         device_moments = {}
         with torch.no_grad():
             for normalizer, stage in normalizers:
@@ -3090,7 +3101,7 @@ def _poca_normalize_staged_focal(parts, vectors):
                         # Only two ABI-width vectors, rather than the entire
                         # batch of 7,743-channel observations, cross PCIe.
                         device_moments[device] = torch.from_numpy(
-                            np.stack((mean,m2))).to(device=device,dtype=torch.float32)
+                            moments).to(device=device,dtype=torch.float32)
                     batch_mean, batch_m2 = device_moments[device]
                     steps = normalizer.normalization_steps + size
                     delta = batch_mean-normalizer.running_mean
@@ -3214,7 +3225,10 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers, *, p
                 )
                 normalized = False
                 if prepared_current_limits is not None:
-                    normalized = _poca_normalize_staged_focal(parts, (actor_vector, critic_vector))
+                    normalized = _poca_normalize_staged_focal(
+                        parts,(actor_vector,critic_vector),
+                        prepared_moments=(None if prepared_value_input is None else
+                                          prepared_value_input.get("moments")))
                 if not normalized:
                     if current_observations_cpu is None:
                         with learner_stage("trajectory.observations.copy"):
@@ -10695,7 +10709,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                                  .astype(np.int32, copy=False) for part in parts])
         merged = _merge_agent_buffers(buffers)
         return {"merged": merged, "counts": counts, "limits": limits,
-                "source": _poca_staged_value_source(parts, counts, limits)}
+                "source": _poca_staged_value_source(parts, counts, limits),
+                "moments": _poca_merge_focal_moments(parts)}
 
     def _schedule_poca_value_input(trainer, step, boundary):
         """Prepare only one closed FIFO critic cohort, never a whole PPO copy."""
