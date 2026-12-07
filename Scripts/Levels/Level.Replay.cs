@@ -34,7 +34,7 @@ namespace Assets.Scripts.Levels
             {
                 throw new InvalidOperationException("A level must belong to a stage before recording inputs.");
             }
-            ActiveReplayTrace.Record(Stage.FixedUpdates, kind, payload);
+            ActiveReplayTrace.Record(SimulationFixedUpdates, kind, payload);
         }
     }
 }
