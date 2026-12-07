@@ -2111,19 +2111,16 @@ internal static class NativePhysicalSceneExporter
                         entity.collider_paths.Add(exported);
                 }
             }
-            else if (obstacle.Collider is BoxCollider2D box && box.edgeRadius == 0f)
+            else if (obstacle.Collider is BoxCollider2D box)
             {
-                entity.kind = "box";
-                Vector2 half = box.size * 0.5f;
-                Vector2 center = box.offset;
-                Vector2[] corners = {
-                    center + new Vector2(-half.x, -half.y),
-                    center + new Vector2(half.x, -half.y),
-                    center + new Vector2(half.x, half.y),
-                    center + new Vector2(-half.x, half.y)
-                };
-                ExportColliderVertices(map, box, entity.position,
-                    entity.rotation_degrees, corners, entity.collider_vertices);
+                SourceCollider shape = ExportColliderShape(
+                    map, box, entity.position, entity.rotation_degrees);
+                entity.kind = shape.kind;
+                entity.collider_vertices = shape.vertices;
+                entity.collider_paths = shape.paths;
+                entity.collider_kind = shape.kind;
+                entity.circle_offset = shape.offset;
+                entity.circle_radius = shape.radius;
             }
             else if (obstacle.Collider is CircleCollider2D circle)
             {
@@ -2584,20 +2581,32 @@ internal static class NativePhysicalSceneExporter
         var shape = new SourceCollider();
         if (collider is BoxCollider2D box)
         {
-            if (box.edgeRadius != 0f)
-                throw new InvalidOperationException(
-                    "Rounded authored box is not representable: " + collider.name);
-            shape.kind = "box";
             Vector2 h = box.size * 0.5f;
-            Vector2 c = box.offset;
-            Vector2[] corners = {
-                c + new Vector2(-h.x, -h.y),
-                c + new Vector2(h.x, -h.y),
-                c + new Vector2(h.x, h.y),
-                c + new Vector2(-h.x, h.y),
-            };
-            ExportColliderVertices(map, box, rootPosition,
-                rootRotation, corners, shape.vertices);
+            if (!IsFinite(h.x) || !IsFinite(h.y) || h.x <= 0f || h.y <= 0f ||
+                !IsFinite(box.offset.x) || !IsFinite(box.offset.y) ||
+                !IsFinite(box.edgeRadius) || box.edgeRadius < 0f)
+                throw new InvalidOperationException(
+                    "Invalid authored BoxCollider2D dimensions or edge radius: " + collider.name);
+            if (box.edgeRadius == 0f)
+            {
+                shape.kind = "box";
+                Vector2 c = box.offset;
+                Vector2[] corners = {
+                    c + new Vector2(-h.x, -h.y),
+                    c + new Vector2(h.x, -h.y),
+                    c + new Vector2(h.x, h.y),
+                    c + new Vector2(-h.x, h.y),
+                };
+                ExportColliderVertices(map, box, rootPosition,
+                    rootRotation, corners, shape.vertices);
+            }
+            else
+            {
+                shape.kind = "polygon";
+                Vector2[] rounded = RoundedBoxColliderVertices(box);
+                ExportColliderVertices(map, box, rootPosition,
+                    rootRotation, rounded, shape.vertices);
+            }
         }
         else if (collider is PolygonCollider2D polygon)
         {
@@ -2651,6 +2660,38 @@ internal static class NativePhysicalSceneExporter
                 collider.GetType().Name);
         }
         return shape;
+    }
+
+    // Native physics consumes convex polygons. Preserve Unity's rounded-box
+    // edge radius with eight chords per quarter arc, then transform every
+    // sampled source point through the actual collider hierarchy.
+    private static Vector2[] RoundedBoxColliderVertices(BoxCollider2D box)
+    {
+        Vector2 half = box.size * 0.5f;
+        float radius = Mathf.Min(box.edgeRadius, Mathf.Min(half.x, half.y));
+        Vector2 center = box.offset;
+        Vector2[] arcCenters = {
+            center + new Vector2(half.x - radius, -half.y + radius),
+            center + new Vector2(half.x - radius, half.y - radius),
+            center + new Vector2(-half.x + radius, half.y - radius),
+            center + new Vector2(-half.x + radius, -half.y + radius),
+        };
+        float[] startAngles = { -90f, 0f, 90f, 180f };
+        var points = new List<Vector2>(32);
+        for (int corner = 0; corner < 4; corner++)
+        {
+            for (int step = 0; step <= 8; step++)
+            {
+                float angle = (startAngles[corner] + step * 90f / 8f) * Mathf.Deg2Rad;
+                Vector2 point = arcCenters[corner] + radius *
+                    new Vector2(Mathf.Cos(angle), Mathf.Sin(angle));
+                if (points.Count == 0 || (point - points[points.Count - 1]).sqrMagnitude > 1e-8f)
+                    points.Add(point);
+            }
+        }
+        if (points.Count > 1 && (points[0] - points[points.Count - 1]).sqrMagnitude <= 1e-8f)
+            points.RemoveAt(points.Count - 1);
+        return points.ToArray();
     }
 
     private static List<SourceSelfWeapon> ExportNonTurretSelfWeapons(Ship ship)
