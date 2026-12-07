@@ -78,7 +78,7 @@ mod saved_squad_formation;
 mod native_squad_merge;
 pub use saved_squad_formation::{NativeSavedSquadFormation, NativeSquadFormationKind};
 
-const SNAPSHOT_VERSION: u32 = 47;
+const SNAPSHOT_VERSION: u32 = 48;
 
 /// Uranus II scripts six physical MiningAsteroids and then moves each
 /// source-owned collider to a particular location before play. Use the
@@ -578,6 +578,8 @@ struct UnitySnapshot {
     carrier_carry_striker_max: Option<i32>,
     source_frame_count: Option<i32>,
     schema_version: u32,
+    #[serde(default)]
+    source_level_options_id: Option<i32>,
     level_name: String,
     stage_name: String,
     #[serde(default)]
@@ -1198,6 +1200,8 @@ struct UnitySquad {
     initial_move_command: Option<UnityInitialMoveCommand>,
     #[serde(default)]
     initial_aggressive_command: Option<UnityInitialAggressiveCommand>,
+    #[serde(default)]
+    initial_scripted_queue_repeat: bool,
     #[serde(default)]
     initial_scripted_queue: Vec<UnityScriptedCommand>,
 }
@@ -7996,6 +8000,10 @@ impl NativePhysicalScene {
             if !squad_ids.insert(squad.item_id) {
                 return Err(NativeSnapshotError::DuplicateSquad(squad.item_id));
             }
+            if squad.initial_scripted_queue_repeat &&
+                squad.initial_scripted_queue.is_empty() {
+                return Err(NativeSnapshotError::InvalidScriptedQueue);
+            }
             if !squad.initial_scripted_queue.is_empty() {
                 let active_is_scripted_move = squad.initial_move_command.as_ref()
                     .is_some_and(|command| command.scripted &&
@@ -8129,14 +8137,35 @@ impl NativePhysicalScene {
                     }
                     orders.push(order);
                 }
-                imported_scripted_queues.push(
-                    crate::policy_only_metadata::NativeScriptedQueuePlan {
-                        squad_item_id: squad.item_id,
-                        repeat: false,
-                        activation: crate::policy_only_metadata::NativeScriptedActivation::Immediate,
-                        orders,
-                    },
-                );
+                if squad.initial_scripted_queue_repeat {
+                    let member_is_honeybee = squad.member_ids.len() == 1 &&
+                        ship_types.get(&squad.member_ids[0]) == Some(&14);
+                    let active_is_pluto_opening = raw.source_level_options_id == Some(0) &&
+                        squad.side == raw.bee_side && member_is_honeybee &&
+                        squad.initial_move_command.as_ref().is_some_and(|command|
+                            command.scripted && command.kind.as_deref() == Some("move-to-point") &&
+                            (command.destination.x - 70.0).abs() <= 0.001 &&
+                            (command.destination.y + 30.0).abs() <= 0.001);
+                    let pending_are_pluto_random_moves = orders.len() == 5 &&
+                        orders.iter().all(|order| matches!(order,
+                            crate::policy_only_metadata::NativeScriptedOrder::MoveToRandom { range }
+                                if (*range - 16.0).abs() <= f32::EPSILON));
+                    if raw.schema_version < 48 || !active_is_pluto_opening ||
+                        !pending_are_pluto_random_moves {
+                        return Err(NativeSnapshotError::InvalidScriptedQueue);
+                    }
+                    // Pluto I's native campaign setup owns the repeat callback and
+                    // reconstructs this exact sequence once the opening move ends.
+                } else {
+                    imported_scripted_queues.push(
+                        crate::policy_only_metadata::NativeScriptedQueuePlan {
+                            squad_item_id: squad.item_id,
+                            repeat: false,
+                            activation: crate::policy_only_metadata::NativeScriptedActivation::Immediate,
+                            orders,
+                        },
+                    );
+                }
             }
             let saved_squad_id = match squad.saved_squad_id {
                 Some(0) => None,

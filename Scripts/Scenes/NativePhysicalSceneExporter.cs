@@ -453,6 +453,7 @@ internal static class NativePhysicalSceneExporter
         public string shooting_strategy;
         public SourceActiveMoveCommand initial_move_command;
         public SourceActiveAggressiveCommand initial_aggressive_command;
+        public bool initial_scripted_queue_repeat;
         public List<SourceScriptedCommand> initial_scripted_queue =
             new List<SourceScriptedCommand>();
     }
@@ -582,7 +583,7 @@ internal static class NativePhysicalSceneExporter
     [Serializable]
     private sealed class PhysicalScene
     {
-        public int schema_version = 47;
+        public int schema_version = 48;
         public SourceTargetingContext targeting_context;
         public int source_frame_count = Time.frameCount;
         // Stage.Pool.ItemCount is the source's shared next-identity
@@ -1258,9 +1259,24 @@ internal static class NativePhysicalSceneExporter
                 bool isAggressive = active is Aggressive &&
                     active.CommandType == ConfigData.CommandTypes.Aggressive;
                 bool isUncreditedRandomMove = isRandomMove && active.OutcomeId == 0;
+                MoveToPoint honeybeeOpeningMove = active as MoveToPoint;
+                Vector2 honeybeeOpeningDestination = honeybeeOpeningMove != null
+                    ? level.Map.Transform.InverseTransformPoint(honeybeeOpeningMove.Destination)
+                    : Vector2.zero;
+                bool repeatPlutoHoneybeeQueue = level.CurrentLevelOptions != null &&
+                    level.CurrentLevelOptions.Id == 0 && squad.Side == ConfigData.Configuration.AISide &&
+                    members.Count == 1 && members[0].ShipType == ConfigData.ShipTypes.Honeybee &&
+                    isPointMove && honeybeeOpeningMove != null &&
+                    Mathf.Abs(honeybeeOpeningDestination.x - 70f) <= 0.001f &&
+                    Mathf.Abs(honeybeeOpeningDestination.y + 30f) <= 0.001f &&
+                    squad.CommandQueue.Count == 5 && squad.CommandQueueEmptyAction != null &&
+                    squad.CommandQueue.All(queued => queued is MoveToRandom random &&
+                        random.CommandType == ConfigData.CommandTypes.MoveToRandom &&
+                        !random.HasEnemy && random.ExportRange() == 16);
                 bool canContinueScriptedQueue = active != null &&
                     (isPointMove || isRandomMove || isAggressive) && !active.IsHiveMindCommand &&
-                    squad.CommandQueue.Count > 0 && squad.CommandQueueEmptyAction == null;
+                    squad.CommandQueue.Count > 0 &&
+                    (squad.CommandQueueEmptyAction == null || repeatPlutoHoneybeeQueue);
                 bool hasQueueState = squad.HasCommandQueue ||
                     squad.CommandQueue.Count > 0 || squad.CommandQueueEmptyAction != null;
                 if (!squad.HasCommand || active == null || active.IsDead || active.IsFinalized ||
@@ -1369,9 +1385,12 @@ internal static class NativePhysicalSceneExporter
                     };
                 }
                 if (canContinueScriptedQueue)
+                {
+                    sourceSquad.initial_scripted_queue_repeat = repeatPlutoHoneybeeQueue;
                     foreach (Command queued in squad.CommandQueue)
                         sourceSquad.initial_scripted_queue.Add(
                             CaptureScriptedCommand(level, squad, queued));
+                }
             }
             long motherSquadItemId = 0;
             foreach (Ship ship in members)
