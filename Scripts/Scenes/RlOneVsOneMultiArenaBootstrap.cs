@@ -27,7 +27,11 @@ internal sealed class RlOneVsOneMultiArenaBootstrap : MonoBehaviour
 
     internal const string IndependentArenasFlag = "--bees-independent-arenas";
     internal static readonly bool IndependentArenasRequested =
+#if BEES_INDEPENDENT_ARENA_PLAYER
+        true;
+#else
         Array.IndexOf(Environment.GetCommandLineArgs(), IndependentArenasFlag) >= 0;
+#endif
 
     internal static bool UsesOwnedArenas(Stage stage) =>
         IndependentArenasRequested && RlOneVsOneTrainingBootstrap.IsActiveFor(stage);
