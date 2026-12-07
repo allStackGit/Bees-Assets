@@ -1745,6 +1745,50 @@ internal static class NativePhysicalSceneExporter
                 target_squad_item_id = command.EnemySquad.ItemId,
             };
 
+        if (command is Hold &&
+            command.CommandType == ConfigData.CommandTypes.Hold &&
+            !command.HasEnemy)
+            return new SourceScriptedCommand { kind = "hold" };
+
+        if (command is ClosestFriendly &&
+            command.CommandType == ConfigData.CommandTypes.ClosestFriendly &&
+            !command.HasEnemy)
+            return new SourceScriptedCommand { kind = "closest-friendly" };
+
+        if (command is Retreat &&
+            command.CommandType == ConfigData.CommandTypes.Retreat &&
+            command.HasEnemy && command.EnemySquad != null &&
+            !command.EnemySquad.IsDead && command.EnemySquad.Level == level &&
+            command.EnemySquad.Side != squad.Side && command.EnemySquad.ItemId > 0)
+            return new SourceScriptedCommand {
+                kind = "retreat",
+                target_squad_item_id = command.EnemySquad.ItemId,
+            };
+
+        if (command.HasEnemy && command.EnemySquad != null &&
+            !command.EnemySquad.IsDead && command.EnemySquad.Level == level &&
+            command.EnemySquad.Side != squad.Side && command.EnemySquad.ItemId > 0)
+        {
+            string kind = null;
+            if (command is BombingRun && command.CommandType == ConfigData.CommandTypes.BombingRun)
+                kind = "bombing-run";
+            else if (command is Charge && command.CommandType == ConfigData.CommandTypes.Charge)
+                kind = "charge";
+            else if (command is CircleSquad && command.CommandType == ConfigData.CommandTypes.CircleSquad)
+                kind = "circle-squad";
+            else if (command is SwipeSquad && command.CommandType == ConfigData.CommandTypes.RightSwipe)
+                kind = "right-swipe";
+            else if (command is SwipeSquad && command.CommandType == ConfigData.CommandTypes.LeftSwipe)
+                kind = "left-swipe";
+            else if (command is InAndOut && command.CommandType == ConfigData.CommandTypes.InAndOut)
+                kind = "in-and-out";
+            if (kind != null)
+                return new SourceScriptedCommand {
+                    kind = kind,
+                    target_squad_item_id = command.EnemySquad.ItemId,
+                };
+        }
+
         throw new InvalidOperationException(
             "Unsupported prepared command in a running scripted queue.");
     }

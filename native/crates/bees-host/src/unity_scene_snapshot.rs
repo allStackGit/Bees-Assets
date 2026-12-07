@@ -8021,6 +8021,47 @@ impl NativePhysicalScene {
                             crate::policy_only_metadata::NativeScriptedOrder::Aggressive {
                                 enemy_squad_item_id: command.target_squad_item_id,
                             },
+                        "retreat" if command.target_squad_item_id > 0 && command.range == 0.0 &&
+                            command.destination.x == 0.0 && command.destination.y == 0.0 =>
+                            crate::policy_only_metadata::NativeScriptedOrder::Retreat {
+                                enemy_squad_item_id: command.target_squad_item_id,
+                            },
+                        "bombing-run" if command.target_squad_item_id > 0 && command.range == 0.0 &&
+                            command.destination.x == 0.0 && command.destination.y == 0.0 =>
+                            crate::policy_only_metadata::NativeScriptedOrder::BombingRun {
+                                enemy_squad_item_id: command.target_squad_item_id,
+                            },
+                        "charge" if command.target_squad_item_id > 0 && command.range == 0.0 &&
+                            command.destination.x == 0.0 && command.destination.y == 0.0 =>
+                            crate::policy_only_metadata::NativeScriptedOrder::Charge {
+                                enemy_squad_item_id: command.target_squad_item_id,
+                            },
+                        "circle-squad" if command.target_squad_item_id > 0 && command.range == 0.0 &&
+                            command.destination.x == 0.0 && command.destination.y == 0.0 =>
+                            crate::policy_only_metadata::NativeScriptedOrder::CircleSquad {
+                                enemy_squad_item_id: command.target_squad_item_id,
+                            },
+                        "right-swipe" if command.target_squad_item_id > 0 && command.range == 0.0 &&
+                            command.destination.x == 0.0 && command.destination.y == 0.0 =>
+                            crate::policy_only_metadata::NativeScriptedOrder::RightSwipe {
+                                enemy_squad_item_id: command.target_squad_item_id,
+                            },
+                        "left-swipe" if command.target_squad_item_id > 0 && command.range == 0.0 &&
+                            command.destination.x == 0.0 && command.destination.y == 0.0 =>
+                            crate::policy_only_metadata::NativeScriptedOrder::LeftSwipe {
+                                enemy_squad_item_id: command.target_squad_item_id,
+                            },
+                        "in-and-out" if command.target_squad_item_id > 0 && command.range == 0.0 &&
+                            command.destination.x == 0.0 && command.destination.y == 0.0 =>
+                            crate::policy_only_metadata::NativeScriptedOrder::InAndOut {
+                                enemy_squad_item_id: command.target_squad_item_id,
+                            },
+                        "hold" if command.target_squad_item_id == 0 && command.range == 0.0 &&
+                            command.destination.x == 0.0 && command.destination.y == 0.0 =>
+                            crate::policy_only_metadata::NativeScriptedOrder::Hold,
+                        "closest-friendly" if command.target_squad_item_id == 0 && command.range == 0.0 &&
+                            command.destination.x == 0.0 && command.destination.y == 0.0 =>
+                            crate::policy_only_metadata::NativeScriptedOrder::ClosestFriendly,
                         _ => return Err(NativeSnapshotError::InvalidScriptedQueue),
                     };
                     if !order.valid() {
