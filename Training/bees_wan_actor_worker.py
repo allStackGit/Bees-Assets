@@ -3093,8 +3093,7 @@ class BrokerClient:
             if value.get("experience_pool_memory_pressure") == 1:
                 self._admission_pressure = True
             for depth, limit in (("trajectory_queue_depth", "trajectory_queue_capacity"),
-                                 ("pending_remote_experiences", "pending_remote_experience_limit"),
-                                 ("experience_pool_queued_bytes", "experience_pool_capacity_bytes")):
+                                 ("pending_remote_experiences", "pending_remote_experience_limit")):
                 used, capacity = value.get(depth), value.get(limit)
                 if type(used) is int and type(capacity) is int and capacity > 0 and used >= capacity * 0.75:
                     self._admission_pressure = True
@@ -4097,11 +4096,7 @@ class ActorSession:
         self._experience_pool_memory = None
         if session.get("experience_pool") is True:
             from bees_runtime_capacity import ExperiencePoolMemory
-            reserve = session.get("experience_pool_reserve_bytes") if getattr(
-                client, "_local_shared_trajectory_upload", False) else None
-            if type(reserve) is not int or reserve <= 0:
-                reserve = None
-            self._experience_pool_memory = ExperiencePoolMemory.create(reserve=reserve)
+            self._experience_pool_memory = ExperiencePoolMemory.create()
         self._pool_blocked_workers = frozenset()
         self._pool_blocked_worker_seconds = 0.0
         self._pool_blocked_sample_at = time.monotonic()

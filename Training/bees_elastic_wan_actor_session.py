@@ -1161,9 +1161,11 @@ class ElasticActorSession(worker.ActorSession):
                 if line.startswith("0::")
             )
             cgroup = Path("/sys/fs/cgroup") / relative.lstrip("/")
-            used = int((cgroup / "memory.current").read_text())
-            maximum=(cgroup/"memory.max").read_text().strip()
-            limit=min(capacity["limit"],int(maximum)) if maximum!="max" else capacity["limit"]
+            from bees_runtime_capacity import cgroup_memory_sample
+            memory = cgroup_memory_sample(cgroup)
+            used = memory["working_set_bytes"]
+            maximum = memory["limit_bytes"]
+            limit = min(capacity["limit"], maximum) if maximum is not None else capacity["limit"]
         from bees_runtime_capacity import cpu_and_memory
         _,available=cpu_and_memory()
         if available is None:
@@ -1230,9 +1232,10 @@ class ElasticActorSession(worker.ActorSession):
         accepted = state.get("accepted_steps_by_actor", {})
         consumed = state.get("consumed_steps_by_actor", {})
         clock = state.get("sampled_monotonic_ns")
-        pressure_fields = ("broker_backpressure_total", "upload_rejected_body_budget_total",
-                           "upload_decoder_waits_total")
-        pressure = tuple(state.get(key) for key in pressure_fields) + (state.get("upload_rejected_pool_full_total", 0),)
+        pressure_fields = (("upload_rejected_pool_full_total",) if state.get("experience_pool_enabled")==1
+                           else ("broker_backpressure_total", "upload_rejected_body_budget_total",
+                                 "upload_decoder_waits_total"))
+        pressure = tuple(state.get(key) for key in pressure_fields)
         from bees_runtime_capacity import broker_supply_has_capacity
         supply_has_capacity = broker_supply_has_capacity(state)
         valid = (
@@ -1243,7 +1246,7 @@ class ElasticActorSession(worker.ActorSession):
             and all(profiles.get(key) for key in siblings)
             and all(type(value) is int and value >= 0 for value in pressure)
             and supply_has_capacity is True
-            and used < 0.85 * limit and vram < 0.95
+            and used < limit - self._ram_reserve(limit) and vram < 0.95
             and not state.get("capacity_trial_active")
             and state.get("supply_trial_count") == 0
         )
@@ -1289,6 +1292,10 @@ class ElasticActorSession(worker.ActorSession):
         # Nonoverlapping measurements, never mix incompatible layouts.
         capacity.pop("supply_profile_baseline", None)
 
+    def _ram_reserve(self, limit):
+        from bees_runtime_capacity import experience_memory_reserve
+        return experience_memory_reserve(limit)
+
     def _discover_remote_population(self, state, capacity, desired, stable,
                                     used, limit, available, vram, now, target):
         """Independent coordinate search over simulation, inference and transport.
@@ -1325,7 +1332,7 @@ class ElasticActorSession(worker.ActorSession):
             # Sample a small joint grid inside the current conservative RAM
             # envelope. CPU/Unity/inference contention can produce a plateau
             # in every single-coordinate direction of an unsuitable start.
-            room=int(max(0,min(0.75*limit-used,available-512*1048576))/
+            room=int(max(0,min(limit-used,available)-self._ram_reserve(limit))/
                      max(1,capacity.get("actor_memory_bytes",used)/max(1,desired)))
             upper=min(self._allocation_env_limit,desired+room)
             populations={desired,(desired+upper)//2,upper}
@@ -1415,8 +1422,9 @@ class ElasticActorSession(worker.ActorSession):
 
         from bees_runtime_capacity import broker_supply_has_capacity
         supply_has_capacity = broker_supply_has_capacity(state)
-        fields=("broker_backpressure_total","upload_rejected_body_budget_total","upload_decoder_waits_total")
-        pressure=tuple(state.get(key) for key in fields)+(state.get("upload_rejected_pool_full_total",0),)
+        fields=(("upload_rejected_pool_full_total",) if state.get("experience_pool_enabled")==1
+                else ("broker_backpressure_total","upload_rejected_body_budget_total","upload_decoder_waits_total"))
+        pressure=tuple(state.get(key) for key in fields)
         if supply_has_capacity is None or any(type(value) is not int or value<0 for value in pressure):
             complete("broker supply telemetry unavailable",next_axis=False)
             return
@@ -1472,7 +1480,7 @@ class ElasticActorSession(worker.ActorSession):
                 for count,value in memory.items()
                 if count<desired and value<memory[desired]]
         marginal=max(slopes,default=capacity.get("actor_memory_bytes",memory[desired])/desired)
-        room=int(max(0,min(0.75*limit-peak,available-512*1048576))/max(1,marginal))
+        room=int(max(0,min(limit-peak,available)-self._ram_reserve(limit))/max(1,marginal))
         rates[current]=rate
         if axis=="cpu_profile":
             upper=len(capacity["cpu_profiles"])-1
@@ -1662,7 +1670,8 @@ class ElasticActorSession(worker.ActorSession):
             self._record_measured_supply_profile(state, capacity, stable, used, limit, vram)
         # Lease pressure always wins over trial ownership. A safety shrink
         # invalidates any other actor's measurement via the topology epoch.
-        if used >= 0.85*limit and desired > 1:
+        if (min(limit-used,available) <= self._ram_reserve(limit) and desired > 1
+                and not (self._experience_pool_memory is not None and self._upload_pending)):
             count = max(1, desired*3//4)
             if axis!="environments" and capacity["granted"]:
                 set_allocation(capacity["global_best"],"RAM safety rollback")
@@ -1790,7 +1799,7 @@ class ElasticActorSession(worker.ActorSession):
                   for count,value in memory.items()
                   if count<desired and value<memory[desired]]
         marginal = max(slopes, default=capacity.get("actor_memory_bytes", memory[desired])/desired)
-        room = int(max(0, min(0.75*limit-peak, available-512*1048576))/max(1,marginal))
+        room = int(max(0, min(limit-peak,available)-self._ram_reserve(limit))/max(1,marginal))
         print(f"[Bees remote capacity] measured {axis}={allocation} completed_minibatches_per_second={rate:.2f} "
               f"ram={peak/limit:.1%} vram={vram:.1%}",flush=True)
         from bees_capacity_search import best_population, next_population_probe

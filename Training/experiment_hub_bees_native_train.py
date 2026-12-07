@@ -26,7 +26,7 @@ import uuid
 import yaml
 from tensorboard.backend.event_processing.event_file_loader import EventFileLoader
 from bees_unity_port_reservation import reserve_base_port
-from bees_runtime_capacity import MAX_NATIVE_REMOTE_ENVS, cgroup_memory_sample
+from bees_runtime_capacity import MAX_NATIVE_REMOTE_ENVS, cgroup_memory_sample, experience_memory_reserve
 from bees_unity_worker_runtime import StagedUnityPlayer, clone_or_copy
 from bees_hub_episode_metrics import EpisodeMetrics
 
@@ -2239,6 +2239,19 @@ def main():
                          bootstrap_sample=None,bootstrap_rates={},bootstrap_rate_windows={},bootstrap_finished=False,
                          bootstrap_route_rates={},bootstrap_route_finished=False,recheck_rate=None)
         count=sum(targets)
+        pool_enabled = all(sample.get("broker_experience_pool_enabled")==1 for sample in samples)
+        reserve = experience_memory_reserve(memory_limit)
+        ram_budget = memory_limit-reserve
+        ram_room = max(0, ram_budget-memory["working_set_bytes"])
+        queued_bytes = min((sample.get("broker_experience_pool_queued_bytes",0)
+                            for sample in samples), default=0) if pool_enabled else 0
+        # Compact experience belongs to the reservoir, not to the marginal
+        # cost of an additional Unity player. Never subtract it from the
+        # actual free-memory check used to authorize a new allocation.
+        working_ratio = max(0, memory["working_set_bytes"]-queued_bytes)/memory_limit
+        pool_has_backlog = pool_enabled and (
+            any(sample.get("broker_pending_remote_experiences",0)>0 for sample in samples)
+            or any(sample.get("upload_pending_batches",0)>0 for sample in samples))
         vram_ratio=leased_vram_ratio(leased_pcis)
         if vram_ratio is None:
             if not state["vram_warning"]:
@@ -2276,7 +2289,11 @@ def main():
             # using current total RAM per player, including fixed overhead.
             # Keep large or memory-heavy trials on the original serial path.
             projected = memory_ratio*(1+2*growth/max(1,sum(targets)))
-            parallel = (collectors if growth==0 else
+            # Pool occupancy changes independently of topology. Do not
+            # launch concurrent allocations against the same headroom.
+            if growth and pool_enabled and ram_room <= 0 and not emergency:
+                return
+            parallel = (collectors if growth==0 else 1 if pool_enabled else
                         min(collectors,4) if vram_ratio is not None and vram_ratio<0.70
                         and (memory_ratio<0.50 or (growth<=collectors*2 and projected<0.78)) else
                         2 if vram_ratio is not None and vram_ratio<0.80
@@ -2309,7 +2326,8 @@ def main():
             advance_transition(emergency=emergency)
         # Do not wait for a measurement window while nearing the hard RAM
         # limit. Reconcile the actual actor counts before further expansion.
-        if memory_ratio>=0.85 and count>collectors and now-state["last_resize"]>=15:
+        if (ram_room <= 0 and not pool_has_backlog and count>collectors
+                and now-state["last_resize"]>=15):
             set_count(max(collectors,count*3//4),"memory headroom",emergency=True)
             state.update(best_rate=None,best_count=None,settled=False,
                          direction=1,start_count=None,rates={},reason="RAM headroom",
@@ -2381,7 +2399,7 @@ def main():
             return
         if now<state["deadline"]:
             return
-        state["peak_ratio"]=max(state["peak_ratio"],memory_ratio)
+        state["peak_ratio"]=max(state["peak_ratio"],working_ratio)
         state["peak_vram"]=max(state["peak_vram"],vram_ratio)
         # Supply discovery is a short, memory-bounded screen. A completed
         # PPO update alone does not indicate adequate experience supply:
@@ -2389,21 +2407,23 @@ def main():
         # Switch to completed optimizer throughput only after supply
         # screening finishes or broker pressure persists across a window.
         if not state["bootstrap_done"]:
-            delivered=[sample.get("broker_ppo_delivered_steps_total") for sample in samples]
-            pending=[sample.get("broker_pending_remote_experiences") for sample in samples]
-            # This is a useful-backlog signal, not a producer admission
-            # limit. The pool may hold much more than the decoded window.
-            limits=[(4*sample["broker_experience_pool_handoff_target_steps"]
-                     if sample.get("broker_experience_pool_enabled")==1
-                     and type(sample.get("broker_experience_pool_handoff_target_steps")) is int
-                     else sample.get("broker_pending_remote_experience_limit")) for sample in samples]
-            if (any(type(x) is not int or x<0 for x in delivered+pending) or
-                    any(type(x) is not int or x<=0 for x in limits)):
+            delivered=[sample.get("staged_steps_total" if pool_enabled else
+                                  "broker_ppo_delivered_steps_total") for sample in samples]
+            if any(type(x) is not int or x<0 for x in delivered):
                 state["bootstrap_sample"]=None
                 state.pop("bootstrap_backlog_at",None)
                 return
-            pressure=(any(n>=limit/4 for n,limit in zip(pending,limits)) or
-                      any(sample.get("broker_experience_pool_memory_pressure")==1 for sample in samples))
+            if pool_enabled:
+                pressure = (ram_room <= 0 or any(
+                    sample.get("broker_experience_pool_memory_pressure")==1 for sample in samples))
+            else:
+                pending=[sample.get("broker_pending_remote_experiences") for sample in samples]
+                limits=[sample.get("broker_pending_remote_experience_limit") for sample in samples]
+                if (any(type(x) is not int or x<0 for x in pending) or
+                        any(type(x) is not int or x<=0 for x in limits)):
+                    state["bootstrap_sample"]=None
+                    return
+                pressure=any(n>=limit/4 for n,limit in zip(pending,limits))
             if pressure:
                 since=state.setdefault("bootstrap_backlog_at",now)
             else:
@@ -2426,7 +2446,7 @@ def main():
             # Include short optimizer-active intervals in wall-clock supply
             # samples rather than restarting a 25s timer on every update.
             # The final objective still counts only completed optimizer work.
-            current=(now,max(delivered))
+            current=(now,sum(delivered) if pool_enabled else max(delivered))
             previous=state["bootstrap_sample"]
             if previous is None or current[1]<previous[1]:
                 state["bootstrap_sample"]=current
@@ -2457,9 +2477,9 @@ def main():
                     for other,value in memory_samples.items()
                     if other<count and memory_samples[count]>value]
             marginal=max(slopes,default=memory_samples[count]/count)
-            room=int(max(0,0.75*memory_limit-memory_samples[count])/max(marginal,1))
+            room=int(max(0,min(ram_room,ram_budget-memory_samples[count]))/max(marginal,1))
             upper=min(64*collectors,count+room)
-            log(f"[Bees adaptive bootstrap] envs={count} delivered_training_rows_per_second={rate:.2f} "
+            log(f"[Bees adaptive bootstrap] envs={count} experience_supply_rows_per_second={rate:.2f} "
                   f"peak_ram={peak:.1%} peak_vram={peak_vram:.1%}",flush=True)
             # Bootstrap is only a supply screen, not the final optimizer
             # search. Once a two-window measurement materially regresses
@@ -2479,7 +2499,7 @@ def main():
                     growth=min(growth,max(collectors,count//4))
             target=min(upper,count+max(collectors,growth))
             if (not regressed and target>count and target not in rates and
-                    peak<0.75 and peak_vram<0.90):
+                    peak_vram<0.90):
                 set_count(target,"bootstrap delivered experience supply")
             else:
                 state.update(bootstrap_finished=True,bootstrap_sample=None)
@@ -2528,7 +2548,7 @@ def main():
         slopes=[(memory_samples[count]-value)/(count-other)
                 for other,value in memory_samples.items() if other<count and memory_samples[count]>value]
         marginal=max(slopes,default=memory_samples[count]/count)
-        headroom=max(0,0.75*memory_limit-memory_samples[count])
+        headroom=max(0,min(ram_room,ram_budget-memory_samples[count]))
         room=int(headroom/max(marginal,1))
         log(f"[Bees adaptive sample] envs={count} completed_minibatches_per_second={rate:.2f} "
               f"updates_per_hour={update_rate*3600:.2f} cpu={utilization:.1%} "
@@ -2559,7 +2579,7 @@ def main():
         # No CPU-busy or optimizer-busy proxy decides optimality. Only
         # completed optimizer work and measured memory headroom do.
         upper=min(64*collectors,count+room)
-        if peak>=0.75 or peak_vram>=0.90:
+        if peak_vram>=0.90:
             upper=count
         target,direction=next_population_probe(
             rates,count,collectors,upper,state["direction"],step_floor=collectors,

@@ -628,16 +628,15 @@ class ElasticWanBroker(base.WanActorBroker):
         # experience without policy expiry. Store compact frames in a RAM-sized
         # reservoir; the small decoded work window limits only learner ingress.
         self._pool_memory = None
-        self._pool_capacity_bytes = self._pool_fd_capacity = 0
+        self._pool_fd_capacity = 0
         self._pool_handoff_target_steps = max(8192, min(65536, self._curriculum_window_size//4))
         if (self.threaded_mode and self.max_policy_lag == MAX_THREADED_POLICY_LAG
                 and self.local_envs == 0 and self._hybrid_self_play_ratio is not None
                 and getattr(self, "preserve_compact_admission", False) and behaviors
                 and all(supports_full_team_returns(settings) for settings in behaviors.values())):
             from bees_runtime_capacity import ExperiencePoolMemory, experience_pool_fd_limit
-            self._pool_memory = ExperiencePoolMemory.create(learner=True)
+            self._pool_memory = ExperiencePoolMemory.create()
             if self._pool_memory is not None:
-                self._pool_capacity_bytes = self._pool_memory.available-self._pool_memory.reserve
                 fd_limit = experience_pool_fd_limit()
                 self._pool_fd_capacity = max(1, fd_limit//2) if fd_limit is not None else 0
                 self._trajectory_batches = _ExperienceFrameQueue()
@@ -1410,20 +1409,10 @@ class ElasticWanBroker(base.WanActorBroker):
                 int(batch.get("step_count", 0) or 0)
             )
 
-    def _pool_storage_full_locked(self, incoming_bytes=0):
-        used, _, frames = self._trajectory_batches.usage()
-        return (used >= self._pool_capacity_bytes
-                or used + incoming_bytes > self._pool_capacity_bytes
-                or (self._pool_fd_capacity > 0 and frames >= self._pool_fd_capacity))
+    def _pool_fd_full_locked(self):
+        _, _, frames = self._trajectory_batches.usage()
+        return self._pool_fd_capacity > 0 and frames >= self._pool_fd_capacity
 
-    def _pool_soft_full_locked(self):
-        # Do not keep absorbing new local frames at the soft RAM reserve
-        # merely because the raw byte ceiling was calculated before Unity
-        # and the optimizer allocated their working sets. If there is
-        # useful queued work, let the independent receiver drain it first.
-        _, queued_steps, _ = self._trajectory_batches.usage()
-        return (queued_steps >= self._pool_handoff_target_steps
-                and self._pool_memory.sample() <= self._pool_memory.reserve)
 
     def _pool_handoff_room_locked(self):
         _, queued_steps, _ = self._trajectory_batches.usage()
@@ -1435,13 +1424,12 @@ class ElasticWanBroker(base.WanActorBroker):
             return {}
         used, queued, frames = self._trajectory_batches.usage()
         headroom = self._pool_memory.sample()
-        pressure = (headroom <= self._pool_memory.reserve
-                    or used >= self._pool_capacity_bytes
-                    or (self._pool_fd_capacity > 0 and frames >= self._pool_fd_capacity))
+        capacity = used + max(0, headroom-self._pool_memory.reserve)
+        pressure = headroom <= self._pool_memory.reserve
         return {
             "experience_pool_enabled": 1,
             "experience_pool_queued_bytes": used,
-            "experience_pool_capacity_bytes": self._pool_capacity_bytes,
+            "experience_pool_capacity_bytes": capacity,
             "experience_pool_headroom_bytes": headroom,
             "experience_pool_reserve_bytes": self._pool_memory.reserve,
             "experience_pool_queued_steps": queued,
@@ -1456,20 +1444,21 @@ class ElasticWanBroker(base.WanActorBroker):
     def _pool_body_reason_locked(self, body_bytes):
         if not body_bytes:
             return None
-        if self._pool_storage_full_locked(body_bytes):
-            return "experience_pool"
-        if self._upload_buffered_body_bytes + body_bytes > base.MAX_BUFFERED_UPLOAD_BODY_BYTES:
-            return "body_budget"
         headroom = self._pool_memory.sample()
+        # Reserve outstanding HTTP bodies against the same live job
+        # headroom. Retaining the reservation through decode is conservative
+        # but prevents concurrent arrivals from all spending the same RAM.
         requested = body_bytes + self._upload_buffered_body_bytes
-        # When the reservoir is empty, allow a bounded amount of incoming
-        # work to finish a partial update rather than deadlocking the learner
-        # at the soft reserve. Keep a hard decompression/working-memory floor.
-        _, queued_steps, _ = self._trajectory_batches.usage()
-        reserve = self._pool_memory.reserve
-        if not queued_steps and self._pending_experiences < self._pool_handoff_target_steps:
-            reserve = min(reserve, 2*base.MAX_DECOMPRESSED_PAYLOAD_BYTES)
-        return "experience_pool" if headroom < reserve + requested else None
+        return "experience_pool" if headroom < self._pool_memory.reserve + requested else None
+
+    def upload_admission_snapshot(self):
+        with self._condition:
+            result = super().upload_admission_snapshot()
+            if self._pool_memory is not None:
+                result["upload_buffered_body_limit_bytes"] = max(
+                    self._upload_buffered_body_bytes,
+                    self._pool_memory.sample()-self._pool_memory.reserve)
+            return result
 
     def wait_upload_admission(self, incoming_steps, wait_seconds, body_bytes=0):
         if self._pool_memory is None:
@@ -1506,12 +1495,10 @@ class ElasticWanBroker(base.WanActorBroker):
             if self._closed:
                 return "broker_closed"
             if self._pool_memory is not None:
-                # Local frames and arrived HTTP bodies already own memory.
-                # Keep the ownership transfer moving at the soft reserve
-                # until enough compact work is queued to feed the receiver.
-                # Never gate admission on the decoded working window alone.
-                return ("experience_pool" if (self._pool_storage_full_locked()
-                        or self._pool_soft_full_locked()) else None)
+                # These uploads already own their memory. Blocking transfer
+                # would strand experience on the producer side of the drain.
+                # Gate new production and new HTTP bodies, not ownership.
+                return None
             if self._trajectory_batches.qsize() + len(self._decode_admissions) >= self.options.max_queued_batches:
                 return "broker_queue"
             pending = self._pending_experiences + self._decoding_experiences
@@ -1737,8 +1724,7 @@ class ElasticWanBroker(base.WanActorBroker):
                     # The HTTP finally block safely releases unused claims.
                     self.release_decode_admission(decode_admission)
                 if self._pool_memory is not None:
-                    if (self._pool_storage_full_locked(item["estimated_bytes"])
-                            or self._pool_soft_full_locked()):
+                    if (hasattr(serialized_payload, "fd") and self._pool_fd_full_locked()):
                         pool_limited = True
                         raise queue.Full
                 else:
@@ -2515,8 +2501,9 @@ class ElasticWanBroker(base.WanActorBroker):
             self.diagnostics.topology_changed(len(active), sum(active.values()))
         if self._pool_memory is not None:
             with self._condition:
-                used, _, _ = self._trajectory_batches.usage()
-            self.diagnostics.maybe_report(used, self._pool_capacity_bytes)
+                pool = self._pool_metrics_locked()
+            self.diagnostics.maybe_report(pool["experience_pool_queued_bytes"],
+                                          pool["experience_pool_capacity_bytes"])
         else:
             self.diagnostics.maybe_report(
                 self._trajectory_batches.qsize(), self.options.max_queued_batches)

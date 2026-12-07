@@ -89,6 +89,66 @@ def cpu_and_memory():
 
 
 
+def experience_memory_reserve(limit):
+    # One transient allocation allowance inside the assigned RAM budget.
+    # All resident simulation/learner/experience memory is already charged.
+    return max(512*1024**2, int(limit)//20)
+
+
+def experience_memory_limit():
+    """Find the tightest assigned ceiling (not free RAM at startup)."""
+    import psutil
+    limit = int(psutil.virtual_memory().total)
+    lease = os.environ.get("BEES_REMOTE_ADAPT_RAM_MB")
+    if lease:
+        limit = min(limit, int(lease)*1024**2)
+    if os.name == "posix":
+        try:
+            base = Path("/sys/fs/cgroup")
+            relative = next(line.split(":", 2)[2]
+                            for line in Path("/proc/self/cgroup").read_text().splitlines()
+                            if line.startswith("0::"))
+            cg = (base / relative.lstrip("/")).resolve()
+            if cg != base and base not in cg.parents:
+                cg = base
+            while True:
+                try:
+                    maximum = (cg / "memory.max").read_text().strip()
+                    if maximum != "max":
+                        limit = min(limit, int(maximum))
+                except OSError:
+                    pass
+                if cg == base:
+                    break
+                cg = cg.parent
+        except (OSError, ValueError, StopIteration):
+            pass
+    return limit
+
+
+def experience_memory_headroom(limit):
+    _, available = cpu_and_memory()
+    if available is None:
+        return None
+    # Windows leases are enforced at the job/process-tree boundary, not by
+    # Linux cgroup counters. Use the same private-byte accounting as the
+    # remote supervisor instead of treating all host RAM as the job's.
+    if os.name == "nt" and os.environ.get("BEES_REMOTE_ADAPT_ROOT_PID"):
+        import psutil
+        try:
+            root = psutil.Process(int(os.environ["BEES_REMOTE_ADAPT_ROOT_PID"]))
+            used = 0
+            for proc in [root, *root.children(recursive=True)]:
+                try:
+                    used += int(proc.memory_info().private)
+                except psutil.NoSuchProcess:
+                    continue
+            available = min(available, max(0, limit-used))
+        except (psutil.Error, OSError, ValueError):
+            return None
+    return min(limit, available)
+
+
 class ExperiencePoolMemory:
     """Sample actual host/cgroup headroom, including other job processes.
 
@@ -96,30 +156,29 @@ class ExperiencePoolMemory:
     treating every free byte as experience storage. The producer gate is
     sampled, so already-issued decisions and uploads must be allowed to finish.
     """
-    def __init__(self, available, reserve):
+    def __init__(self, limit, available):
         import time
+        self.limit = int(limit)
         self.available = int(available)
-        self.reserve = int(reserve)
+        self.reserve = experience_memory_reserve(limit)
         self.sampled_at = time.monotonic()
 
     @classmethod
-    def create(cls, *, learner=False, reserve=None):
-        _, available = cpu_and_memory()
-        if available is None:
+    def create(cls):
+        try:
+            limit = experience_memory_limit()
+            available = experience_memory_headroom(limit)
+        except (ImportError, OSError, ValueError):
             return None
-        gib = 1024**3
-        if reserve is None:
-            reserve = (min(8*gib, max(2*gib, available//3)) if learner
-                       else min(2*gib, max(gib//2, available//4)))
-        if learner and available-reserve <= gib:
+        if available is None or limit <= 0:
             return None
-        return cls(available, reserve)
+        return cls(limit, available)
 
     def sample(self):
         import time
         now = time.monotonic()
         if now-self.sampled_at >= 0.25:
-            _, available = cpu_and_memory()
+            available = experience_memory_headroom(self.limit)
             self.available = max(0, available) if available is not None else 0
             self.sampled_at = now
         return self.available
@@ -144,13 +203,8 @@ def experience_pool_fd_limit():
 def broker_supply_has_capacity(state):
     """Storage headroom is distinct from the learner's decoded work window."""
     if state.get("experience_pool_enabled") == 1:
-        used = state.get("experience_pool_queued_bytes")
-        limit = state.get("experience_pool_capacity_bytes")
         pressure = state.get("experience_pool_memory_pressure")
-        if (type(used) is not int or type(limit) is not int or limit <= 0
-                or used < 0 or pressure not in (0, 1)):
-            return None
-        return not pressure and used < 0.8*limit
+        return not bool(pressure) if type(pressure) is int and pressure in (0, 1) else None
     pending = state.get("pending_remote_experiences")
     pending_limit = state.get("pending_remote_experience_limit")
     queued = state.get("trajectory_queue_depth")
