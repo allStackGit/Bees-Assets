@@ -156,7 +156,10 @@ def source_capture_path(
         raise ValueError(f"selected bundle scene disagrees for mission {source_id}")
     snapshot = json.loads(raw)
     if (not isinstance(snapshot, dict) or
+            type(entry.get("source_level_map_index")) is not int or
+            type(snapshot.get("source_level_options_id")) is not int or
             snapshot.get("source_level_options_id") != source_id or
+            type(snapshot.get("source_level_map_index")) is not int or
             snapshot.get("source_level_map_index") != entry.get("source_level_map_index") or
             snapshot.get("source_level_options_name") != entry.get("source_level_options_name")):
         raise ValueError(f"physical capture index metadata disagrees for mission {source_id}")
@@ -189,7 +192,9 @@ def validate_original_campaign_sources(configuration: dict, sources: list[Path])
         snapshot = json.loads(source.read_text(encoding="utf-8"))
         context = snapshot.get("targeting_context") if isinstance(snapshot, dict) else None
         if (not isinstance(snapshot, dict) or
+                type(snapshot.get("source_level_options_id")) is not int or
                 snapshot.get("source_level_options_id") != mission_id or
+                type(snapshot.get("source_level_map_index")) is not int or
                 snapshot.get("source_level_options_name") != name or
                 snapshot.get("source_level_map_index") != map_index or
                 not isinstance(context, dict) or context.get("user_side") != 2 or
