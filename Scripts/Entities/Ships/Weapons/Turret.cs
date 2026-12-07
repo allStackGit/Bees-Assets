@@ -106,8 +106,12 @@ namespace Assets.Scripts.Entities.Ships.Weapons
             PieceTransform.eulerAngles = new Vector3(0, 0, OriginalRotation);
         }
 
+        internal void AdvanceArenaFixedScripts() => FixedUpdate();
+
         private void FixedUpdate()
         {
+            if (Level != null && Level.HasOwnedSimulationClock && !Level.IsAdvancingArenaFixedScripts)
+                return;
             using var profile = global::RlTrainingStageProfile.Measure(global::RlTrainingStageProfile.Stage.TurretFixedUpdate);
             if (!Ship.IsCeaseFire)
             {
