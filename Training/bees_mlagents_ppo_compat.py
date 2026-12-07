@@ -10633,40 +10633,94 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         target._bees_observation_chunks = chunks
         return result
 
+    def _collect_poca_preparation(trainer, *, wait=False):
+        """Retire finished CPU work in original queue order, never wait in advance()."""
+        pending = getattr(trainer, "_bees_poca_preparation", None)
+        if not pending:
+            return False
+        progress = False
+        while pending:
+            future, steps = pending[0]
+            if not wait and not future.done():
+                break
+            # Only the trainer owns the ready deque and all bookkeeping.
+            records = future.result()
+            pending.popleft()
+            trainer._bees_poca_preparing_experiences -= steps
+            trainer._bees_poca_staged_trajectories.extend(records)
+            trainer._bees_poca_staged_experiences += steps
+            progress = True
+        return progress
+
+    def _prepare_poca_records(trajectories, policy, factorized, compact):
+        # Read only the immutable observation/action ABI and the exclusively
+        # owned trajectories. No model, stats, broker or trainer mutation.
+        records = []
+        for trajectory in trajectories:
+            buffer = materialize_poca_trajectory(trajectory)
+            if factorized:
+                _compact_factorized_poca_buffer_group_observations(buffer)
+            else:
+                buffer._bees_prepared_observations = (
+                    _prepare_staged_compact_observations(policy, buffer)
+                    if compact else None)
+                if compact:
+                    buffer._bees_prepared_actions = _prepare_poca_action_chunk(buffer)
+            records.append((trajectory, buffer))
+        return records
+
     def _stage_poca_trajectories(trainer):
+        from collections import deque
         from mlagents.trainers.agent_processor import AgentManagerQueue
 
         if getattr(trainer, "_bees_poca_staged_trajectories", None) is None:
-            from collections import deque
-
             trainer._bees_poca_staged_trajectories = deque()
             trainer._bees_poca_staged_experiences = 0
+        if getattr(trainer, "_bees_poca_preparation", None) is None:
+            trainer._bees_poca_preparation = deque()
+            trainer._bees_poca_preparing_experiences = 0
+        pending = trainer._bees_poca_preparation
+        queried = _collect_poca_preparation(trainer)
         staged = trainer._bees_poca_staged_trajectories
         staged_experiences = int(trainer._bees_poca_staged_experiences)
-        # One complete next PPO buffer is enough to keep the learner continuously
-        # busy when the in-flight update finishes.  Holding a second full buffer here
-        # duplicated several GiB of 7,743-float focal/group observations and eventually
-        # forced the optimizer's packed group cache onto the slower ragged path.
-        staging_limit = (
-            int(trainer.hyperparameters.buffer_size)
-            + POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES
-        )
-        update_future = getattr(trainer, "_bees_poca_update_future", None)
-        if trainer.threaded and update_future is None:
-            # When the model is idle, feed it incrementally instead of
-            # spending an entire update's worth of time staging first.
-            # During an optimizer update the full next-batch allowance
-            # remains available for overlapping CPU-only preparation.
-            staging_limit = min(staging_limit, 4 * POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES)
-        queried = False
+        preparing = int(trainer._bees_poca_preparing_experiences)
+        update = getattr(trainer, "_bees_poca_update_future", None)
+        if update is not None and update.done():
+            return queried
+        staging_limit = int(trainer.hyperparameters.buffer_size) + POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES
+        if trainer.threaded and update is None:
+            staging_limit = min(staging_limit, 4*POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES)
+        if staged_experiences+preparing >= staging_limit:
+            return queried
+
+        factorized = bool(getattr(trainer.optimizer, "_bees_factorized_poca", False))
+        compact = not factorized and _can_stage_compact_observations(trainer)
+        policy = trainer.policy
+        # Keep the stock/factorized fallback on the owner thread. The compact
+        # feed-forward Bees path is independent of live parameters.
+        async_prepare = trainer.threaded and compact
+        if async_prepare:
+            cpus, available = _poca_cpu_resources()
+            # Bounded tasks on the existing shared CPU pool, leaving a lane
+            # for the active optimizer's own input plans. No extra threads.
+            width = 2 if cpus >= 8 and available is not None and available >= 1024**3 else 1
+            if cpus >= 16 and available is not None and available >= 2*1024**3:
+                width = 3
+            if len(pending) >= width:
+                return queried
+            from bees_runtime_capacity import PocaExecutor
+            executor = getattr(trainer, "_bees_poca_stage_executor", None)
+            if executor is None:
+                executor = trainer._bees_poca_stage_executor = PocaExecutor()
+
         for trajectory_queue in trainer.trajectory_queues:
-            if update_future is not None and update_future.done():
-                break
             remaining = trajectory_queue.qsize()
             drain = getattr(trajectory_queue, "_bees_drain_trajectories", None)
-            while remaining > 0 and staged_experiences < staging_limit:
-                if update_future is not None and update_future.done():
-                    break
+            while remaining > 0 and staged_experiences+preparing < staging_limit:
+                if update is not None and update.done():
+                    return queried
+                if async_prepare and len(pending) >= width:
+                    return queried
                 if drain is None:
                     try:
                         trajectories = [trajectory_queue.get_nowait()]
@@ -10674,88 +10728,34 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                         break
                     removed = 1
                 else:
-                    # Bound work between optimizer-completion checks. Keep
-                    # the entire dequeued cohort; do not interrupt preparation
-                    # after its reservations have already been released.
-                    experience_budget = staging_limit - staged_experiences
+                    budget = staging_limit-staged_experiences-preparing
                     if trainer.threaded:
-                        experience_budget = min(experience_budget, 8 * POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES)
-                    trajectories, removed = drain(remaining, experience_budget)
+                        # A compact preparation task is at most one critic
+                        # cohort, except for an indivisible longer trajectory.
+                        budget = min(budget, POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES)
+                    trajectories, removed = drain(remaining, budget)
                     if not removed:
                         break
                 remaining -= removed
                 if not trajectories:
                     continue
                 queried = True
-                factorized = bool(getattr(trainer.optimizer, "_bees_factorized_poca", False))
-                attach_sidecar = not factorized
-                # Resolve device/model eligibility on the owning learner thread;
-                # worker threads only read the frozen policy's observation ABI.
-                compact = attach_sidecar and _can_stage_compact_observations(trainer)
-                policy = trainer.policy
-
-                def prepare(buffer):
-                    if factorized:
-                        _compact_factorized_poca_buffer_group_observations(buffer)
-                    elif attach_sidecar:
-                        buffer._bees_prepared_observations = (
-                            _prepare_staged_compact_observations(policy, buffer)
-                            if compact else None)
-                        if compact:
-                            buffer._bees_prepared_actions = _prepare_poca_action_chunk(buffer)
-                    return buffer
-
-                def append_prepared(trajectory, buffer):
-                    nonlocal staged_experiences
-                    staged.append((trajectory, buffer))
-                    staged_experiences += len(trajectory.steps)
-
-                width = 1
-                if (factorized or compact) and len(trajectories) >= 2 and sum(
-                        len(trajectory.steps) for trajectory in trajectories) >= 512:
-                    cpu_capacity, available = _poca_cpu_resources()
-                    if (cpu_capacity >= 8 and available is not None
-                            and available >= POCA_PACKED_GROUP_CACHE_MIN_RAM_RESERVE_BYTES + 1024**3):
-                        width = (4 if cpu_capacity >= 16 and available >=
-                                 POCA_PACKED_GROUP_CACHE_MIN_RAM_RESERVE_BYTES + 3*1024**3 else 2)
-                if width > 1:
-                    from bees_runtime_capacity import PocaExecutor
-                    # Parallelize native NumPy packing over independent
-                    # trajectories, preserving FIFO and bounded temporary
-                    # memory. Never concurrently prepare aliases of a buffer.
-                    executor = getattr(trainer, "_bees_poca_stage_executor", None)
-                    if executor is None:
-                        # Reuse the CPU-only workers across ingress cohorts
-                        # and PPO updates. The existing width/memory limits
-                        # still bound the number of submitted preparations.
-                        executor = trainer._bees_poca_stage_executor = PocaExecutor()
-                    for start in range(0, len(trajectories), width):
-                        wave = trajectories[start:start + width]
-                        buffers = [materialize_poca_trajectory(trajectory) for trajectory in wave]
-                        if len({id(buffer) for buffer in buffers}) != len(buffers):
-                            for trajectory, buffer in zip(wave, buffers):
-                                append_prepared(trajectory, prepare(buffer))
-                            continue
-                        pending = [executor.submit(prepare, buffer) for buffer in buffers[1:]]
-                        try:
-                            append_prepared(wave[0], prepare(buffers[0]))
-                            for trajectory, future in zip(wave[1:], pending):
-                                append_prepared(trajectory, future.result())
-                        except BaseException:
-                            # A persistent pool must not leave failed-cohort
-                            # preparations running against buffers after an error.
-                            for future in pending:
-                                future.cancel()
-                            for future in pending:
-                                try:
-                                    future.result()
-                                except BaseException:
-                                    pass
-                            raise
+                steps = sum(len(t.steps) for t in trajectories)
+                if async_prepare:
+                    future = executor.submit(_prepare_poca_records, trajectories,
+                                             policy, factorized, compact)
+                    pending.append((future, steps))
+                    preparing += steps
+                    trainer._bees_poca_preparing_experiences = preparing
                 else:
-                    for trajectory in trajectories:
-                        append_prepared(trajectory, prepare(materialize_poca_trajectory(trajectory)))
-        trainer._bees_poca_staged_experiences = staged_experiences
+                    records = _prepare_poca_records(trajectories, policy, factorized, compact)
+                    staged.extend(records)
+                    staged_experiences += steps
+                    trainer._bees_poca_staged_experiences = staged_experiences
+                    if trainer.threaded:
+                        # Return control before another potentially expensive
+                        # fallback cohort; publication never waits a full buffer.
+                        return queried
         return queried
 
     def _drain_prepared_poca_trajectories(trainer):
@@ -10852,7 +10852,13 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             pending = []
             pending_experiences = 0
 
-        while staged and not trainer._is_ready_update():
+        # Return regularly to the CPU producer while model-side work is
+        # running. Otherwise a full ready deque would starve the producer
+        # until the entire next update had been assembled.
+        processed = 0
+        work_budget = (4*POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES if trainer.threaded
+                       else float("inf"))
+        while staged and processed < work_budget and not trainer._is_ready_update():
             trajectory, buffer = staged[0]
             trajectory_experiences = len(trajectory.steps)
             boundary = next_bookkeeping_boundary()
@@ -10877,6 +10883,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 continue
 
             trajectory, buffer = remove_staged()
+            processed += trajectory_experiences
             if (
                 not pending
                 and boundary is not None
@@ -10918,7 +10925,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 )
         print(
             "[Bees PPO pipeline] async update complete "
-            f"staged_experiences={int(trainer._bees_poca_staged_experiences)}",
+            f"staged_experiences={int(trainer._bees_poca_staged_experiences)} "
+            f"preparing_experiences={getattr(trainer, '_bees_poca_preparing_experiences', 0)}",
             flush=True,
         )
         return True
@@ -11000,6 +11008,10 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 return
 
             _drain_prepared_poca_trajectories(self)
+            # Refill preparation promptly, including when a critic batch
+            # completed while CPU tasks were outstanding.
+            if self.threaded:
+                queried = _stage_poca_trajectories(self) or queried
 
         if self.should_still_train and self._is_ready_update():
             # PyTorch's profiler is deliberately kept on ML-Agents' original trainer
@@ -11058,6 +11070,10 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             self._bees_poca_update_executor = None
         staging_executor = getattr(self, "_bees_poca_stage_executor", None)
         if staging_executor is not None:
+            # Keep every admitted trajectory across an intermediate save.
+            # Joining the outstanding bounded tasks is sufficient; no model
+            # dependent work is allowed on these CPU workers.
+            _collect_poca_preparation(self, wait=True)
             staging_executor.shutdown(wait=True)
             self._bees_poca_stage_executor = None
         started = time.perf_counter()
