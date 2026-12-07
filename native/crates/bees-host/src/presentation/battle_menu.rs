@@ -1329,6 +1329,60 @@ pub fn show_library_notice(title: &str, details: &[String]) -> Result<(), minifb
     show_details(title, &lines, false).map(|_| ())
 }
 
+pub fn confirm_disable_campaign_tips() -> Result<bool, minifb::Error> {
+    let mut window = Window::new("Bees | Campaign tips", WIDTH, HEIGHT, WindowOptions {
+        resize: true, scale_mode: ScaleMode::AspectRatioStretch, ..WindowOptions::default()
+    })?;
+    window.set_target_fps(30);
+    let mut pixels = vec![0; WIDTH * HEIGHT];
+    let mut mouse_down = false;
+    let mut pressed = None;
+    while window.is_open() {
+        if window.is_key_pressed(Key::Y, KeyRepeat::No) { return Ok(true); }
+        if window.is_key_pressed(Key::N, KeyRepeat::No) ||
+            window.is_key_pressed(Key::Enter, KeyRepeat::No) ||
+            window.is_key_pressed(Key::Escape, KeyRepeat::No)
+        {
+            return Ok(false);
+        }
+        let hover = super::virtual_window_mouse(&window, WIDTH, HEIGHT)
+            .and_then(|(x, y)| {
+                if !(350.0..398.0).contains(&y) { return None; }
+                if (145.0..380.0).contains(&x) { Some(true) }
+                else if (420.0..655.0).contains(&x) { Some(false) }
+                else { None }
+            });
+        let down = window.get_mouse_down(MouseButton::Left);
+        if down && !mouse_down { pressed = hover; }
+        if !down && mouse_down {
+            if let Some(disable) = pressed.take().filter(|&choice| hover == Some(choice)) {
+                return Ok(disable);
+            }
+        }
+        mouse_down = down;
+        pixels.fill(0x080e19);
+        text::draw_centered(&mut pixels, WIDTH, 92,
+            "Returning to the campaign?", 2, TEXT);
+        text::draw_centered(&mut pixels, WIDTH, 173,
+            "Would you like to turn off campaign tips?", 1, MUTED);
+        let (yes_color, no_color) = match hover {
+            Some(true) => (0x255052, 0x1a3b40),
+            Some(false) => (0x1a3b40, 0x255052),
+            None => (0x1a3b40, 0x1a3b40),
+        };
+        for y in 350..398 {
+            pixels[y * WIDTH + 145..y * WIDTH + 380].fill(yes_color);
+            pixels[y * WIDTH + 420..y * WIDTH + 655].fill(no_color);
+        }
+        text::draw_at(&mut pixels, WIDTH, 200, 367, "Yes, turn off tips", 1, TEXT);
+        text::draw_at(&mut pixels, WIDTH, 476, 367, "No, keep tips", 1, TEXT);
+        text::draw_centered(&mut pixels, WIDTH, 438,
+            "Y: disable   N / Enter / Esc: keep tips", 1, MUTED);
+        window.update_with_buffer(&pixels, WIDTH, HEIGHT)?;
+    }
+    Ok(false)
+}
+
 fn show_details(title: &str, details: &[String], can_name: bool) -> Result<bool, minifb::Error> {
     let mut window = Window::new(&format!("Bees | {title}"), WIDTH, HEIGHT, WindowOptions {
         resize: true, scale_mode: ScaleMode::AspectRatioStretch, ..WindowOptions::default()

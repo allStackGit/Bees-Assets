@@ -218,6 +218,7 @@ pub use battle_menu::{
     NativeNameMenuRow, NativeNameTarget,
     NativeCampaignMenuStats, NativeCampaignDebrief, select_battle, select_library,
     show_audio_settings, show_campaign_intermission, show_campaign_debrief, show_library_notice,
+    confirm_disable_campaign_tips,
     choose_freeplay_squads, choose_campaign_squads, choose_freeplay_reserve,
     enter_saved_squad_name, enter_saved_squad_color,
     select_library_list, FreeplaySquadRow, edit_freeplay_formation, FreeplayFormationSlot,

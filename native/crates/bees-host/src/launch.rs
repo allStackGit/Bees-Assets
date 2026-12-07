@@ -13384,6 +13384,7 @@ fn run_campaign_game_menu(
         NativeDeleteSquadMenuRow, NativeTacticsMenuRow,
         NativeNameMenuRow, NativeNameTarget, NativeCampaignMenuStats,
         select_battle, select_library, show_campaign_intermission, show_library_notice,
+        confirm_disable_campaign_tips,
         NativeCampaignIntermission, NativeControls,
     };
 
@@ -13407,6 +13408,21 @@ fn run_campaign_game_menu(
         .map(Path::to_owned).unwrap_or_else(|| default_native_user_save_root(root));
     let audio_preferences = profile_root.join("audio-settings.json");
     let mut controls = NativeControls::load_for_profile(Some(&profile_root))?;
+    let has_campaign_missions = catalog.battles.iter()
+        .any(|entry| entry.mission.is_some());
+    let has_attempted_campaign = catalog.battles.iter()
+        .filter_map(|entry| entry.mission.as_ref())
+        .any(|mission| progress.attempted(&mission.id));
+    if !hosted && has_campaign_missions && !has_attempted_campaign &&
+        controls.has_played_before() && controls.show_campaign_tooltips() &&
+        confirm_disable_campaign_tips()?
+    {
+        if let Err(error) = controls.disable_campaign_tooltips() {
+            eprintln!("Could not save campaign tip preference: {error}");
+            show_library_notice("Campaign tips preference was not saved",
+                &[error.to_string()])?;
+        }
+    }
     // Scenario cap values are immutable authored Level options. Cache the
     // parsed cap once per route/config; progress can redirect a mission to
     // a different physical Level after the preceding result.

@@ -490,6 +490,8 @@ struct ImportedViewPreferences {
     campaign_tooltips: Option<bool>,
     mouse_edge_scrolling: Option<bool>,
     #[serde(default)]
+    has_played_before: bool,
+    #[serde(default)]
     has_seen_carrier_intro: bool,
     #[serde(default)]
     has_seen_build_interface: bool,
@@ -773,6 +775,20 @@ impl NativeControls {
 
     pub(crate) fn show_campaign_tooltips(&self) -> bool {
         self.camera.campaign_tooltips.or(self.imported_view.campaign_tooltips).unwrap_or(true)
+    }
+
+    pub(crate) fn has_played_before(&self) -> bool {
+        self.imported_view.has_played_before
+    }
+
+    pub(crate) fn disable_campaign_tooltips(&mut self) -> io::Result<()> {
+        let previous = self.camera.campaign_tooltips;
+        self.camera.campaign_tooltips = Some(false);
+        if let Err(error) = self.save_view_preferences() {
+            self.camera.campaign_tooltips = previous;
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub(crate) fn has_seen_carrier_intro(&self) -> bool {
