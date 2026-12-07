@@ -260,7 +260,7 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
             else:
                 metadata = {
                     key: value for key, value in batch.items()
-                    if key != "serialized_payload"
+                    if key not in ("serialized_payload", "_generation_key")
                 }
                 is_worker_payload = True
             if (is_worker_payload and isinstance(serialized, bytes)

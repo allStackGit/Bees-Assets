@@ -5424,6 +5424,8 @@ class ActorSession:
                             self._upload_pending_workers.pop(id(batch), None)
                         if self._upload_pending == 0:
                             self._upload_idle.set()
+                            if self._pool_blocked_workers:
+                                self._signal_upload_space_locked()
                     # Idle upload threads must not pin the last acknowledged
                     # trajectory cohort (potentially tens of MiB per lane).
                     first = batches = trajectories = payload = candidate = additional = batch = None
@@ -5461,7 +5463,8 @@ class ActorSession:
         # Read only: the normal dispatch path owns acknowledgement of the
         # upload wake pipe. Diagnostics must not consume it.
         with self._upload_pending_lock:
-            return frozenset(self._upload_blocked_since) | self._pool_blocked_workers
+            return (self._pool_blocked_workers if self._experience_pool_memory is not None
+                    else frozenset(self._upload_blocked_since))
 
     def _blocked_upload_workers(self):
         # The OS sample can involve filesystem reads. Never hold the
@@ -5483,9 +5486,13 @@ class ActorSession:
                 # inference and STEP work is not cancelled.
                 self._pool_blocked_workers = (frozenset(w.worker_id for w in self.manager.env_workers)
                     if pressure and self._upload_pending else frozenset())
-            return frozenset(self._upload_blocked_since) | self._pool_blocked_workers
+                return self._pool_blocked_workers
+            return frozenset(self._upload_blocked_since)
 
     def _promote_deferred_uploads(self):
+        if self._experience_pool_memory is not None:
+            # A RAM-gated FIFO never enters the legacy fixed-slot deferral path.
+            return
         with self._upload_pending_lock:
             promoted = False
             while self._deferred_uploads:
@@ -5502,7 +5509,7 @@ class ActorSession:
     def _enqueue_upload(self, payload: Mapping[str, Any]) -> bool:
         if self.stop.is_set():
             return False
-        workers = set()
+        workers = set() if self._experience_pool_memory is None else None
         maximum_worker = -1
         for trajectory in payload.get("trajectories", ()):
             agent_id = getattr(trajectory, "agent_id", "")
@@ -5511,8 +5518,9 @@ class ActorSession:
                 raise RuntimeError("Cannot track an upload with an invalid global worker identity.")
             worker = int(prefix)
             maximum_worker = max(maximum_worker, worker)
-            workers.add(worker-self.worker_offset)
-        if not workers:
+            if workers is not None:
+                workers.add(worker-self.worker_offset)
+        if workers is not None and not workers:
             # A ghost-only cohort has no per-worker identity. Bound it by
             # withholding new steps from the currently registered workers.
             workers.update(w.worker_id for w in self.manager.env_workers)
@@ -5520,7 +5528,9 @@ class ActorSession:
             self._upload_pending += 1
             self._upload_pending_workers[id(payload)] = maximum_worker
             self._upload_idle.clear()
-            if self._deferred_uploads:
+            if workers is None:
+                self._upload_queue.put_nowait(payload)
+            elif self._deferred_uploads:
                 self._deferred_uploads.append((payload, workers))
                 self._deferred_uploads_total += 1
                 self._refresh_blocked_upload_workers_locked()

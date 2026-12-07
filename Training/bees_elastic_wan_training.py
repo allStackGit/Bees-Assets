@@ -1715,6 +1715,9 @@ class ElasticWanBroker(base.WanActorBroker):
                 policy_lag = self._validate_policy_versions(item["policy_versions"])
                 item["policy_lag_at_submit"] = int(policy_lag)
                 item["collection_learner_update"] = self._collection_learner_update_locked(item["policy_versions"])
+                if self.max_policy_lag > 0:
+                    item["_generation_key"] = (item["control_epoch"], item["learning_team_epoch"],
+                                               frozenset(item["policy_versions"].items()))
                 if decode_admission is not None:
                     claimed_steps = self._decode_admissions.get(decode_admission)
                     if claimed_steps is None or (claimed_steps and claimed_steps != step_count):
@@ -2078,12 +2081,20 @@ class ElasticWanBroker(base.WanActorBroker):
                 incoming.not_full.notify_all()
 
             candidates: List[Tuple[int, Mapping[str, Any]]] = []
+            by_actor: Dict[int, Deque[Tuple[int, Mapping[str, Any]]]] = (
+                collections.defaultdict(collections.deque)
+            )
             generations = {}
             for ordinal, batch in enumerate(prefix):
                 # All policy/control changes take the same outer condition.
                 # Validate a shared generation once for the whole fair scan.
                 versions = batch.get("policy_versions")
-                if (self.max_policy_lag > 0 and isinstance(versions, dict)
+                identity = batch.get("_generation_key")
+                if identity is not None:
+                    if identity not in generations:
+                        generations[identity] = self._batch_is_current(batch)
+                    current = generations[identity]
+                elif (self.max_policy_lag > 0 and isinstance(versions, dict)
                         and all(type(k) is str and type(v) is int for k,v in versions.items())
                         and type(batch.get("control_epoch")) is int
                         and (batch.get("learning_team_epoch") is None
@@ -2096,7 +2107,11 @@ class ElasticWanBroker(base.WanActorBroker):
                 else:
                     current = self._batch_is_current(batch)
                 if current:
-                    candidates.append((ordinal, batch))
+                    entry = (ordinal, batch)
+                    candidates.append(entry)
+                    actor_id = (batch["actor_id"] if batch.get("_generation_key") is not None
+                                else self._validate_actor_id(batch.get("actor_id")))
+                    by_actor[actor_id].append(entry)
                 else:
                     self._discarded_stale_batches += 1
                     discarded = int(batch.get("step_count", 0) or 0)
@@ -2108,13 +2123,6 @@ class ElasticWanBroker(base.WanActorBroker):
             if not candidates:
                 self._condition.notify_all()
                 return ()
-
-            by_actor: Dict[int, Deque[Tuple[int, Mapping[str, Any]]]] = (
-                collections.defaultdict(collections.deque)
-            )
-            for ordinal, batch in candidates:
-                actor_id = self._validate_actor_id(batch.get("actor_id"))
-                by_actor[actor_id].append((ordinal, batch))
 
             actor_ids = sorted(by_actor)
             start = self._fair_drain_cursor % len(actor_ids)
@@ -2158,9 +2166,11 @@ class ElasticWanBroker(base.WanActorBroker):
                 if not progressed:
                     break
 
-            chosen_ordinals = {ordinal for ordinal, _batch in chosen}
-            remaining = [batch for ordinal,batch in candidates
-                         if ordinal not in chosen_ordinals]
+            remaining = []
+            if len(chosen) != len(candidates):
+                chosen_ordinals = {ordinal for ordinal, _batch in chosen}
+                remaining = [batch for ordinal,batch in candidates
+                             if ordinal not in chosen_ordinals]
             if remaining:
                 # Return the unselected prefix ahead of unscanned arrivals,
                 # preserving per-actor order and avoiding repeated queue locks.
