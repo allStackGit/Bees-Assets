@@ -1673,16 +1673,6 @@ document.addEventListener('DOMContentLoaded', () => {
             /^[a-z][a-z0-9_-]{0,47}$/.test(key)&&Array.isArray(metrics)&&
             metrics.every(metric=>
                 typeof metric==='string'&&/^metric:[a-z0-9_]{1,100}$/.test(metric))));
-    // Track which recommended evaluation metrics have already been offered
-    // for this exact set of selected jobs. A manual deselection remains
-    // effective until the comparison changes or a genuinely new metric arrives.
-    const comparisonEvaluationDefaults=new Map(
-        Object.entries(savedView.compareEvaluationDefaults||{}).filter(([key,value])=>
-            /^[a-z][a-z0-9_-]{0,47}$/.test(key)&&value&&
-            typeof value.runs==='string'&&value.runs.length<=1024&&
-            Array.isArray(value.seen)&&value.seen.length<=512&&
-            value.seen.every(metric=>typeof metric==='string'&&
-                /^metric:eval_[a-z0-9_]{1,95}$/.test(metric))));
     const jobMetricChoicesByProject=new Map();
     if(Array.isArray(savedView.beesTrainMetrics)&&savedView.beesTrainMetrics.every(key=>typeof key==='string'&&/^[a-z][a-z0-9_]{0,63}$/.test(key)))
         jobMetricChoicesByProject.set('bees_native',new Set(savedView.beesTrainMetrics));
@@ -1695,7 +1685,6 @@ document.addEventListener('DOMContentLoaded', () => {
                 compareMetrics:Object.fromEntries(comparisonMetricOverrides),
                 beesTrainMetrics:jobMetricChoicesByProject.has('bees_native')
                     ?[...jobMetricChoicesByProject.get('bees_native')]:undefined,
-                compareEvaluationDefaults:Object.fromEntries(comparisonEvaluationDefaults),
             }));
         }catch {} // Private browsing can disable session storage.
     }
@@ -3030,28 +3019,12 @@ document.addEventListener('DOMContentLoaded', () => {
         if(!(project==='bees_native'&&runs.some(run=>Array.isArray(run.job.metric_selection)))&&
             !automatic.some(key=>!key.startsWith('metric:eval_')))
             automatic.unshift(...trainingAvailable.slice(0,5));
-        const runIdentity=runs.map(run=>run.job.id).sort().join(',');
-        const rememberedDefaults=comparisonEvaluationDefaults.get(project);
-        const seen=new Set(rememberedDefaults?.runs===runIdentity
-            ?rememberedDefaults.seen:[]);
-        // The picker may defer replacing its native options while focused.
-        // Only mark recommendations as offered once the matching options
-        // actually exist, so a later refresh can add deferred receipts.
-        const visibleKeys=new Set([...metricSelect.options].map(option=>option.value));
-        const recommendations=[...new Set(evaluationChoices.flat())]
-            .filter(key=>visibleKeys.has(key));
-        const newDefaults=recommendations.filter(key=>!seen.has(key));
-        const metricChoices=[...new Set([
-            ...(override!==undefined?matchingOverride:automatic),...newDefaults,
-        ])].filter(key=>availableKeys.has(key));
-        if(comparisonProject===project&&runs.length&&
-            (newDefaults.length||rememberedDefaults?.runs!==runIdentity)) {
-            comparisonEvaluationDefaults.set(project,{runs:runIdentity,
-                seen:[...new Set([...seen,...recommendations])].slice(-512)});
-            if(override!==undefined&&newDefaults.length)
-                comparisonMetricOverrides.set(project,[...new Set([...override,...newDefaults])]);
-            saveView();
-        }
+        // A manual selection (including an empty selection) is authoritative.
+        // Evaluation recommendations belong only to automatic/default mode;
+        // they must never be merged back into a saved viewer override.
+        const metricChoices=[...new Set(override!==undefined
+            ?matchingOverride:[...automatic,...evaluationChoices.flat()])]
+            .filter(key=>availableKeys.has(key));
         for(const option of metricSelect.options)
             option.selected=metricChoices.includes(option.value);
         metricSelect.dataset.metricProject=project;
