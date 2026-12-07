@@ -17,7 +17,8 @@ namespace Assets.Scripts.Entities.Ships
         public ChargingBar ChargingBar;
         public bool CanDropBeacons;
 
-        private float BeaconClock => Stage != null && Stage.IsTraining ? Time.time : Time.realtimeSinceStartup;
+        private float BeaconClock => Stage != null && Stage.IsTraining
+            ? (Level != null ? Level.SimulationTime : Time.time) : Time.realtimeSinceStartup;
 
         public bool IsBeaconReady =>
             CanDropBeacons &&
