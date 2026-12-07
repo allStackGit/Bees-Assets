@@ -273,7 +273,8 @@ impl CombatWorld {
                     cooldown_fraction: 0.0, phase: 0.0,
                 },
             Some(PolicyShipSpecial::Barge(barge)) => {
-                let ready = barge.phase == 0;
+                let ready = barge.phase == 0 &&
+                    barge.pending_rendered_transitions == 0;
                 PolicySpecialObservations {
                     has_special: true, ready,
                     resource_fraction: if ready { 1.0 } else { 0.0 },
@@ -362,7 +363,8 @@ impl CombatWorld {
                     Some(PolicyShipSpecial::Striker(striker)) => striker.ready,
                     Some(PolicyShipSpecial::FireBarge) |
                     Some(PolicyShipSpecial::YellowJacket { .. }) => true,
-                    Some(PolicyShipSpecial::Barge(barge)) => barge.phase == 0,
+                    Some(PolicyShipSpecial::Barge(barge)) =>
+                        barge.phase == 0 && barge.pending_rendered_transitions == 0,
                     Some(PolicyShipSpecial::Scout(scout)) =>
                         self.policy_scout_ready(ship_id, scout),
                 },
