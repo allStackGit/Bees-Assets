@@ -11275,7 +11275,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             records.append((trajectory, buffer))
         return records
 
-    def _stage_poca_trajectories(trainer):
+    def _stage_poca_trajectories(trainer, *, value_step=None, value_boundary=None):
         from collections import deque
         from mlagents.trainers.agent_processor import AgentManagerQueue
 
@@ -11293,9 +11293,13 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         update = getattr(trainer, "_bees_poca_update_future", None)
         if update is not None and update.done():
             return queried
-        if update is not None:
-            _schedule_poca_value_input(trainer, trainer.get_step,
-                                       _poca_bookkeeping_boundary(trainer))
+        if trainer.threaded:
+            # Critic-ready work is on the consumer's immediate critical
+            # path. Submit it before filling every spare staging lane.
+            if value_step is None:
+                value_step = trainer.get_step
+                value_boundary = _poca_bookkeeping_boundary(trainer)
+            _schedule_poca_value_input(trainer,value_step,value_boundary)
         # Do not read cgroups, memory.stat and host memory on empty polls.
         # The ready deque has already been retired above.
         queue_snapshot = [(q,q.qsize()) for q in trainer.trajectory_queues]
@@ -11338,7 +11342,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             from bees_runtime_capacity import poca_stage_workers
             lanes = poca_stage_workers(cpus)
             lookahead = len(getattr(trainer, "_bees_poca_value_input", None) or ())
-            width = max(1, lanes-lookahead)
+            reserved = max(lookahead,int(bool(staged) and lanes>1))
+            width = max(1,lanes-reserved)
             if available is None:
                 width = 1
             else:
@@ -11475,12 +11480,11 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 # FIFO ownership and the existing bookkeeping boundary stay
                 # on this thread; submitted tasks only prepare immutable data.
                 if trainer.threaded:
-                    _stage_poca_trajectories(trainer)
-                # The subsequent group is closed under the same size and
-                # summary/checkpoint boundary. Build its CPU input while
-                # this one uses the model, then revalidate it on consumption.
-                if boundary is None or next_step < boundary:
-                    _schedule_poca_value_input(trainer, next_step, boundary)
+                    # The current cohort has been removed but has not
+                    # advanced trainer.get_step yet. Schedule against the
+                    # projected step before filling trajectory workers.
+                    _stage_poca_trajectories(trainer,value_step=next_step,
+                                             value_boundary=boundary)
                 _process_prepared_poca_trajectory_batch(
                     trainer, trajectories, buffers,
                     prepared_value_input=prepared_value_input,
@@ -11494,7 +11498,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         processed = 0
         work_budget = (4*POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES if trainer.threaded
                        else float("inf"))
-        while staged and processed < work_budget and not trainer._is_ready_update():
+        # Yield at a completed critic cohort, rather than arbitrarily
+        # splitting its FIFO prefix and discarding an already prepared plan.
+        while staged and (processed<work_budget or pending) and not trainer._is_ready_update():
             trajectory, buffer = staged[0]
             trajectory_experiences = len(trajectory.steps)
             boundary = _poca_bookkeeping_boundary(trainer)
