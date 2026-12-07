@@ -317,6 +317,9 @@ pub struct NativeAuthoredLevel<M, A> {
     /// Present for imported Unity runs, where combat objects and generated
     /// squads consume the same authoritative Stage identity stream.
     pub entity_id_allocator: Option<Arc<std::sync::atomic::AtomicI64>>,
+    /// Unity Configuration used by LevelConstructor for automatic Carrier
+    /// deck creation. None is a historical scene without this source data.
+    pub carrier_deck_configuration: Option<NativeCarrierDeckConfiguration>,
     /// Preserve both unique Stage entity ID and true owning faction for
     /// every future-authored reinforcement hull.
     pub reserved_ship_ids: Vec<(i64, i32)>,
@@ -374,6 +377,13 @@ pub struct NativeAuthoredLevel<M, A> {
     pub groups: Option<NativeAuthoredGroups>,
     pub metadata: M,
     pub allocate_minion: A,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeCarrierDeckConfiguration {
+    pub squad_count: i32,
+    pub drones_per_squad: i32,
+    pub strikers_per_squad: i32,
 }
 
 #[derive(Clone)]

@@ -580,7 +580,7 @@ internal static class NativePhysicalSceneExporter
     [Serializable]
     private sealed class PhysicalScene
     {
-        public int schema_version = 45;
+        public int schema_version = 46;
         public SourceTargetingContext targeting_context;
         public int source_frame_count = Time.frameCount;
         // Stage.Pool.ItemCount is the source's shared next-identity
@@ -598,6 +598,12 @@ internal static class NativePhysicalSceneExporter
         // -1 means that this capture did not provide a positive source cap.
         public int source_level_supply_capacity = -1;
         public int source_level_supply_player_side;
+        // LevelConstructor creates these Carrier children for initial and
+        // reinforcement deployments. Preserve the loaded source settings so
+        // native staging never substitutes stock or inferred capacities.
+        public int carrier_squad_count;
+        public int carrier_carry_drone_max;
+        public int carrier_carry_striker_max;
         public string level_name;
         public string stage_name;
         // Stage-level sound effects and music activation; menu audio remains client-owned.
@@ -797,6 +803,9 @@ internal static class NativePhysicalSceneExporter
                 ? level.CurrentLevelOptions.SupplyCapacity : -1,
             source_level_supply_player_side = level.HasPlayer
                 ? ConfigData.Configuration.UserSide : 0,
+            carrier_squad_count = ConfigData.Configuration.CarrierSquadCount,
+            carrier_carry_drone_max = ConfigData.Configuration.CarrierCarryDroneMax,
+            carrier_carry_striker_max = ConfigData.Configuration.CarrierCarryStrikerMax,
             targeting_context = new SourceTargetingContext { has_player = level.HasPlayer, user_side = ConfigData.Configuration.UserSide },
             level_name = !string.IsNullOrEmpty(level.Name)
                 ? level.Name : level.gameObject.name,

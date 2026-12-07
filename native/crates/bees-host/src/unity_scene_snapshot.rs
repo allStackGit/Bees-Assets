@@ -78,7 +78,7 @@ mod saved_squad_formation;
 mod native_squad_merge;
 pub use saved_squad_formation::{NativeSavedSquadFormation, NativeSquadFormationKind};
 
-const SNAPSHOT_VERSION: u32 = 45;
+const SNAPSHOT_VERSION: u32 = 46;
 
 /// Uranus II scripts six physical MiningAsteroids and then moves each
 /// source-owned collider to a particular location before play. Use the
@@ -570,6 +570,12 @@ struct UnitySnapshot {
     targeting_context: Option<UnityTargetingContext>,
     #[serde(default)]
     source_pool_item_count: Option<i64>,
+    #[serde(default)]
+    carrier_squad_count: Option<i32>,
+    #[serde(default)]
+    carrier_carry_drone_max: Option<i32>,
+    #[serde(default)]
+    carrier_carry_striker_max: Option<i32>,
     source_frame_count: Option<i32>,
     schema_version: u32,
     level_name: String,
@@ -1401,6 +1407,7 @@ pub enum NativeSnapshotError {
     Malformed(serde_json::Error),
     UnsupportedSchema(u32),
     InvalidSourcePoolFrontier,
+    InvalidCarrierDeckConfiguration,
     InvalidLevelBounds,
     InvalidCameraZoom,
     MissingWeaponRankingClock,
@@ -1831,6 +1838,9 @@ pub struct NativePhysicalScene {
     pub targeting_context: Option<bees_gameplay::squad_targeting::NativeTargetingContext>,
     /// Unity's next unused Stage identity, including retired pooled objects.
     pub source_pool_item_count: Option<i64>,
+    /// Exact source Configuration values used by LevelConstructor when it
+    /// creates Carrier deck squads. Older captures omit this contract.
+    pub carrier_deck_configuration: Option<crate::scene_builder::NativeCarrierDeckConfiguration>,
     bee_side: i32,
     pub human_side: i32,
     pub source_frame_count: Option<i32>,
@@ -6353,6 +6363,7 @@ impl NativePhysicalScene {
             } else { None };
         Ok(NativeAuthoredLevel {
             entity_id_allocator: None,
+            carrier_deck_configuration: self.carrier_deck_configuration,
             reserved_ship_ids: Vec::new(),
             extraction: None,
             campaign_dialogue: None,
@@ -6582,6 +6593,26 @@ impl NativePhysicalScene {
             Some(frontier)
         } else {
             raw.source_pool_item_count
+        };
+        let carrier_deck_configuration = if raw.schema_version >= 46 {
+            match (raw.carrier_squad_count,
+                raw.carrier_carry_drone_max, raw.carrier_carry_striker_max) {
+                (Some(count), Some(drones), Some(strikers))
+                    if [count, drones, strikers].iter().all(|value| *value <= 4096) &&
+                        (count.max(0) as usize).checked_mul(
+                            (drones.max(0) as usize).saturating_add(
+                                strikers.max(0) as usize,
+                            ),
+                        ).is_some_and(|ships| ships <= 4096) =>
+                    Some(crate::scene_builder::NativeCarrierDeckConfiguration {
+                        squad_count: count,
+                        drones_per_squad: drones,
+                        strikers_per_squad: strikers,
+                    }),
+                _ => return Err(NativeSnapshotError::InvalidCarrierDeckConfiguration),
+            }
+        } else {
+            None
         };
         if raw.native_policy_authored_episode &&
             (raw.schema_version < 35 ||
@@ -8448,6 +8479,7 @@ impl NativePhysicalScene {
             bee_side: raw.bee_side,
             human_side: raw.human_side,
             source_pool_item_count,
+            carrier_deck_configuration,
             source_frame_count: raw.source_frame_count,
             targeting_context,
             schema_version: raw.schema_version,
