@@ -113,17 +113,26 @@ def split_rebound_policy_lifetimes(
     rebound_agents = {record[0] for record in rebindings}
     affected_frames = [[], []]
     frames_scanned = 0
+    identity_lookups = 0
+    policy_rows_examined = 0
     for source_index, source in enumerate((ticks, boundaries)):
         for tick, frame in source.items():
             frames_scanned += 1
             affected = False
-            for agent, row in frame.items():
-                if agent in rebound_agents:
-                    affected = True
-                    binding = int(row["ship"]), int(row["binding_revision"])
-                    previous = observed[agent].get(binding)
-                    if previous is None or tick < previous:
-                        observed[agent][binding] = tick
+            if len(rebound_agents) < len(frame):
+                identity_lookups += len(rebound_agents)
+                rows = ((agent, frame[agent]) for agent in rebound_agents
+                        if agent in frame)
+            else:
+                policy_rows_examined += len(frame)
+                rows = ((agent, row) for agent, row in frame.items()
+                        if agent in rebound_agents)
+            for agent, row in rows:
+                affected = True
+                binding = int(row["ship"]), int(row["binding_revision"])
+                previous = observed[agent].get(binding)
+                if previous is None or tick < previous:
+                    observed[agent][binding] = tick
             if affected:
                 affected_frames[source_index].append((tick, frame))
 
@@ -207,6 +216,12 @@ def split_rebound_policy_lifetimes(
         measurements["rebound_frame_dictionaries_rebuilt"] = (
             measurements.get("rebound_frame_dictionaries_rebuilt", 0) +
             rebuilt_ticks + rebuilt_boundaries
+        )
+        measurements["rebound_frame_membership_lookups"] = (
+            measurements.get("rebound_frame_membership_lookups", 0) + identity_lookups
+        )
+        measurements["rebound_policy_rows_examined"] = (
+            measurements.get("rebound_policy_rows_examined", 0) + policy_rows_examined
         )
     return (
         ticks, boundaries, enrolled, teams, learners,
@@ -2129,6 +2144,10 @@ def main():
             capture_stats.get("rebound_frame_dictionaries_scanned", 0),
         "rebound_frame_dictionaries_rebuilt":
             capture_stats.get("rebound_frame_dictionaries_rebuilt", 0),
+        "rebound_frame_membership_lookups":
+            capture_stats.get("rebound_frame_membership_lookups", 0),
+        "rebound_policy_rows_examined":
+            capture_stats.get("rebound_policy_rows_examined", 0),
         "dynamic_policy_admissions_without_decisions":
             capture_stats.get("dynamic_policy_admissions_without_decisions", 0),
         "dynamic_policy_decision_phases_max":
