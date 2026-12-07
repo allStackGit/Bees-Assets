@@ -961,6 +961,8 @@ class EventProgress:
                     ("compact_requests","count"),("compact_agents","count"),
                     ("compact_observation_bytes","bytes"),("compact_observation_dense_bytes","bytes"),
                     ("host_plan_cpu_seconds","seconds"),("prepare_forward_cpu_seconds","seconds"),
+                    ("native_plan_batches","count"),("native_plan_agents","count"),
+                    ("native_plan_fallback_batches","count"),
                     ("device_completion_wall_seconds","seconds"),("device_completion_count","count"),
                     ("dispatch_capacity_wait_wall_seconds","seconds"),("dispatch_capacity_wait_count","count"),
                     ("batch_assembly_wall_seconds","seconds"),("batch_assembly_count","count"),
