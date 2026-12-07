@@ -13,6 +13,15 @@ use crate::map_object::{FireTankConfig, MapObjectKind};
 
 const FIRE_TANK_EXPLOSION_TYPE: u8 = 15;
 
+fn embedded_piece_half_extents(prefab_number: u8) -> Option<Vec2> {
+    static PALETTE: std::sync::OnceLock<
+        Option<crate::asteroid_fragments::AsteroidFragmentPalette>
+    > = std::sync::OnceLock::new();
+    PALETTE.get_or_init(||
+        crate::asteroid_fragments::AsteroidFragmentPalette::embedded().ok()
+    ).as_ref().and_then(|palette| palette.piece_half_extents(prefab_number))
+}
+
 impl CombatWorld {
     /// Register a real MapObject collider in the same KinematicPhysics as
     /// ordinary projectiles and static obstacles. The Level supplies exact
@@ -127,8 +136,7 @@ impl CombatWorld {
             let position = piece.pose.position;
             let half = self.fragmentation.as_ref()
                 .and_then(|config| config.palette.piece_half_extents(piece.prototype.prefab_number))
-                .or_else(|| crate::asteroid_fragments::AsteroidFragmentPalette::embedded()
-                    .ok()?.piece_half_extents(piece.prototype.prefab_number))
+                .or_else(|| embedded_piece_half_extents(piece.prototype.prefab_number))
                 .ok_or(CombatWorldError::InvalidFragmentationConfiguration)?;
             let radians = piece.pose.rotation_degrees.to_radians();
             let (sin, cos) = radians.sin_cos();
