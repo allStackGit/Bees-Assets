@@ -434,7 +434,79 @@ def _typed_observation_reductions(payload):
     return reductions
 
 
-def encode_trajectory_frame(payload, *, typed_actions=False, typed_observations=False):
+class LocalTrajectoryFrame:
+    """Own an immutable Linux memfd until admission/learner handoff ends.
+
+    No filesystem name to clean up, no resource-tracker ownership ambiguity,
+    and no mutable sender buffer after the authenticated descriptor arrives.
+    """
+    def __init__(self, fd, size):
+        self.fd = fd
+        self.size = size
+
+    def __len__(self):
+        return self.size
+
+    def close(self):
+        import os
+        fd,self.fd = self.fd,-1
+        if fd>=0:
+            os.close(fd)
+
+    def __del__(self):
+        self.close()
+
+    @classmethod
+    def create(cls, parts):
+        import fcntl
+        import os
+        fd = os.memfd_create("bees-trajectory",os.MFD_CLOEXEC|os.MFD_ALLOW_SEALING)
+        size = 0
+        try:
+            for part in parts:
+                with memoryview(part).cast("B") as view:
+                    offset = 0
+                    while offset<len(view):
+                        written = os.write(fd,view[offset:])
+                        if written<=0:
+                            raise OSError("Incomplete local trajectory frame.")
+                        offset += written
+                    size += offset
+            fcntl.fcntl(fd,fcntl.F_ADD_SEALS,fcntl.F_SEAL_SEAL|fcntl.F_SEAL_SHRINK|
+                        fcntl.F_SEAL_GROW|fcntl.F_SEAL_WRITE)
+            return cls(fd,size)
+        except BaseException:
+            os.close(fd)
+            raise
+
+    @classmethod
+    def receive(cls, fd, size):
+        import fcntl
+        import os
+        import stat
+        try:
+            info = os.fstat(fd)
+            seals = fcntl.F_SEAL_SEAL|fcntl.F_SEAL_SHRINK|fcntl.F_SEAL_GROW|fcntl.F_SEAL_WRITE
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid()
+                    or info.st_size!=size or size<=0
+                    or fcntl.fcntl(fd,fcntl.F_GET_SEALS)&seals!=seals):
+                raise ValueError("Local trajectory descriptor is not an immutable owned frame.")
+            return cls(fd,size)
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def map(self):
+        import mmap
+        return mmap.mmap(self.fd,self.size,access=mmap.ACCESS_READ)
+
+    def reader_path(self):
+        import os
+        return f"/proc/{os.getpid()}/fd/{self.fd}"
+
+
+def encode_trajectory_frame(payload, *, typed_actions=False, typed_observations=False,
+                            local_frame=False):
     chunks = []
 
     def externalize(buffer):
@@ -460,12 +532,14 @@ def encode_trajectory_frame(payload, *, typed_actions=False, typed_observations=
     else:
         metadata = pickle.dumps(payload, protocol=5, buffer_callback=externalize)
     if not chunks:
-        return metadata
-    table = b"".join(_FRAME_LENGTH.pack(chunk.nbytes) for chunk in chunks)
-    return b"".join((
-        _FRAME_HEADER.pack(_FRAME_MAGIC, len(metadata), len(chunks)),
-        table, metadata, *chunks,
-    ))
+        parts = (metadata,)
+    else:
+        table = b"".join(_FRAME_LENGTH.pack(chunk.nbytes) for chunk in chunks)
+        parts = (_FRAME_HEADER.pack(_FRAME_MAGIC, len(metadata), len(chunks)),
+                 table, metadata, *chunks)
+    # The local writer copies each external buffer directly into its final
+    # sealed backing store, not into a joined Python bytes object first.
+    return LocalTrajectoryFrame.create(parts) if local_frame else b"".join(parts)
 
 
 def decode_trajectory_frame(data, *, own_buffers=False, preserve_compact=False,
