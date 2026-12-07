@@ -60,9 +60,51 @@ namespace Assets.Scripts.Levels
         }
 
         // Use the physics world that actually owns this Level, not the
-        // process-wide default world. All current Levels are still in the
-        // default scene until independent scene ownership is implemented.
+        // process-wide default world.
         internal PhysicsScene2D ArenaPhysicsScene => gameObject.scene.GetPhysicsScene2D();
+
+        // Invoked before gameplay setup by an arena scheduler. Existing
+        // synchronous training and ordinary game scenes never call this.
+        internal void CreateIsolatedArenaPhysicsScene()
+        {
+            if (State != null || HasOwnedSimulationClock ||
+                !ArenaPhysicsScene.Equals(Physics2D.defaultPhysicsScene))
+                throw new InvalidOperationException("Arena physics must be isolated before setup.");
+            Transform parent = transform.parent;
+            // World-space targeting uses Level.GetPosition() as the map
+            // offset. Preserve that coordinate contract when detaching.
+            if (parent != null && (parent.position != Vector3.zero ||
+                parent.rotation != Quaternion.identity || parent.lossyScale != Vector3.one))
+                throw new InvalidOperationException("Arena root requires an identity stage transform.");
+            var isolated = SceneManager.CreateScene(
+                $"BeesArena-{GetInstanceID()}", new CreateSceneParameters(LocalPhysicsMode.Physics2D));
+            transform.SetParent(null, true);
+            SceneManager.MoveGameObjectToScene(gameObject, isolated);
+        }
+
+        // Pooled gameplay objects may still be parented to a different
+        // arena. Move the complete hierarchy before attaching it to the
+        // destination, so colliders join that arena's actual physics world.
+        internal static void AttachArenaObject(Transform child, Transform parent, bool worldPositionStays = true)
+        {
+            if (child.gameObject.scene != parent.gameObject.scene)
+            {
+                Vector3 localPosition = child.localPosition;
+                Quaternion localRotation = child.localRotation;
+                Vector3 localScale = child.localScale;
+                child.SetParent(null, true);
+                SceneManager.MoveGameObjectToScene(child.gameObject, parent.gameObject.scene);
+                child.SetParent(parent, worldPositionStays);
+                if (!worldPositionStays)
+                {
+                    child.localPosition = localPosition;
+                    child.localRotation = localRotation;
+                    child.localScale = localScale;
+                }
+                return;
+            }
+            child.SetParent(parent, worldPositionStays);
+        }
         // If the Hive Mind is active, get commands from the server.
         // Dedicated ML-Agents training is owned by the RlOneVsOne policy adapters.
         public bool HasObstacles, ActivateCollisionAsteroids, ActivateMining, ActivateFogOfWar, ActivateLoadingShipsMidLevel;
