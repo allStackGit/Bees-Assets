@@ -60,6 +60,8 @@ namespace Assets.Scripts.Entities.Ships
             // Minion waves are delayed coroutines. A pooled Queen must never inherit a
             // suspended spawn from its previous lifecycle.
             StopAllCoroutines();
+            if (Level != null)
+                Level.CancelArenaRoutines(this);
             base.ClearData();
             MinionSquadsCount = 0;
             CurrentMinionSquad = null;
@@ -107,7 +109,7 @@ namespace Assets.Scripts.Entities.Ships
             // minions receive no scripted movement orders; the RL policy owns them immediately.
             CurrentMinionSquad = null;
             int waveMinionCount = MinionCount;
-            StartCoroutine(SpawnMinionWave(waveMinionCount));
+            Level.StartArenaRoutine(this, SpawnMinionWave(waveMinionCount));
         }
 
         private IEnumerator SpawnMinionWave(int waveMinionCount)
@@ -119,7 +121,7 @@ namespace Assets.Scripts.Entities.Ships
                 while (elapsed < targetElapsed)
                 {
                     yield return null;
-                    elapsed += Time.deltaTime;
+                    elapsed += Level.SimulationDeltaTime;
                 }
 
                 SpawnMinion(shipIndex);
@@ -198,6 +200,8 @@ namespace Assets.Scripts.Entities.Ships
             // Once this lifecycle dies, no active wave may create children through a dead
             // or subsequently reused Queen wrapper.
             StopAllCoroutines();
+            if (Level != null)
+                Level.CancelArenaRoutines(this);
             base.Kill(killer, killerFleetShip, killerSavedSquad, endKill);
         }
 
