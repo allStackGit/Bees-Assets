@@ -78,7 +78,7 @@ namespace Assets.Scripts.Entities.Projectiles
             }
             StartingPosition = startingPosition;
             _previousRlShotPosition = startingPosition;
-            Transform.parent = Level.Map.Transform;
+            Assets.Scripts.Levels.Level.AttachArenaObject(Transform, Level.Map.Transform);
             Transform.localPosition = StartingPosition;
             IsDead = false;
             Level.State.AddProjectile(this);
