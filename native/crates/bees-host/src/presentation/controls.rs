@@ -580,17 +580,27 @@ fn inherited_settings_path<'a>(profile: &'a Path, legacy: Option<&'a Path>) -> &
 impl NativeControls {
     pub(crate) fn load_for_profile(profile_root: Option<&Path>) -> io::Result<Self> {
         let controls_override = std::env::var_os("BEES_NATIVE_CONTROLS");
-        let legacy_path = controls_override.as_ref().map(PathBuf::from).or_else(||
-            std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from)
-                .or_else(|| std::env::var_os("APPDATA").map(PathBuf::from))
-                .or_else(|| std::env::var_os("HOME")
-                    .map(|home| PathBuf::from(home).join(".config")))
-                .map(|root| root.join("bees-native").join("controls.json"))
-        );
+        let legacy_path = controls_override.as_ref().map(PathBuf::from).or_else(|| {
+            let config_root = if cfg!(windows) {
+                std::env::var_os("APPDATA").map(PathBuf::from)
+                    .filter(|path| path.is_absolute())
+                    .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from)
+                        .filter(|path| path.is_absolute())
+                        .map(|profile| profile.join("AppData").join("Roaming")))
+            } else {
+                std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from)
+                    .filter(|path| path.is_absolute())
+                    .or_else(|| std::env::var_os("HOME")
+                        .map(PathBuf::from)
+                        .filter(|path| path.is_absolute())
+                        .map(|home| home.join(".config")))
+            };
+            config_root.map(|root| root.join("bees-native").join("controls.json"))
+        });
         let scope = profile_root.filter(|_| controls_override.is_none());
         let path = scope.map(|root| root.join("controls.json")).or_else(|| legacy_path.clone())
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound,
-                "no profile folder, XDG_CONFIG_HOME, APPDATA or HOME for native controls"))?;
+                "no profile folder or platform config directory for native controls"))?;
         let load_keys_path = inherited_settings_path(&path, legacy_path.as_deref());
         let (keys, unity, notice, settings_unreadable) = match Self::load_keys(load_keys_path) {
             Ok((keys, unity)) => {
