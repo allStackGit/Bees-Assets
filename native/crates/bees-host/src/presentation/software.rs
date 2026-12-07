@@ -6399,7 +6399,6 @@ impl NativeSoftwareRenderer {
             ) * 0.35;
             let direction = direction + spread;
             let direction = direction * direction.length_squared().sqrt().recip();
-            let rotation = next_source_random_float(&mut random) * 360.0;
             let speed = config.min_speed + (config.max_speed - config.min_speed) *
                 next_source_random_float(&mut random);
             let velocity = direction * speed;
@@ -6409,6 +6408,9 @@ impl NativeSoftwareRenderer {
                 next_source_random_float(&mut random));
             let scale = config.min_scale + (config.max_scale - config.min_scale) *
                 next_source_random_float(&mut random);
+            // Obstacle.BreakApart samples the piece rotation in Setup only
+            // after speed, spin, lifetime and scale have been selected.
+            let rotation = next_source_random_float(&mut random) * 360.0;
             self.obstacle_debris.push(ObstacleDebris {
                 born, position, velocity, rotation, spin, lifetime,
                 damping: config.damping, scale,
