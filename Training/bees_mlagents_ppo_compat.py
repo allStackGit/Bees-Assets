@@ -2539,7 +2539,7 @@ def _poca_staged_value_source(parts, counts, limits):
 
 def _evaluate_poca_trajectory_batch(
     trainer, merged, trajectories, current_observations_cpu, normalized_device_inputs=None,
-    prepared_current_limits=None, prepared_current_parts=None,
+    prepared_current_limits=None, prepared_current_parts=None, prepared_value_input=None,
 ):
     """Evaluate feed-forward POCA value, baseline and bootstrap targets in batches."""
 
@@ -2590,9 +2590,8 @@ def _evaluate_poca_trajectory_batch(
         getattr(trainer.optimizer, "_bees_factorized_poca", False)
     )
     # CPU-only preparation must not hold the inference/optimizer GPU lock.
-    current_counts = _poca_groupmate_counts(
-        trainer.policy, merged, merged.num_experiences,
-    )
+    current_counts = (prepared_value_input["counts"] if prepared_value_input is not None else
+                      _poca_groupmate_counts(trainer.policy, merged, merged.num_experiences))
     current_valid_rows = _poca_groupmate_valid_row_indices(current_counts)
     if skip_bootstrap:
         next_cpu = []
@@ -2689,8 +2688,14 @@ def _evaluate_poca_trajectory_batch(
             and getattr(body.observation_encoder, "_bees", False)
             and len(getattr(body.observation_encoder, "processors", ())) == 1):
         with learner_stage("trajectory.group_cpu_preparation"):
-            compact_source = _poca_staged_value_source(
-                prepared_current_parts, current_counts, slot_limits)
+            # For observed returns the staged limits already include all
+            # required current rows. A lookahead built with the same limits
+            # can be used without assembling another packed union.
+            if prepared_value_input is not None and prepared_value_input["limits"] == slot_limits:
+                compact_source = prepared_value_input["source"]
+            else:
+                compact_source = _poca_staged_value_source(
+                    prepared_current_parts, current_counts, slot_limits)
     if compact_source is None and current_observations_cpu is None:
         with learner_stage("trajectory.observations.copy"):
             current_observations_cpu = _poca_staged_focal_tensor(
@@ -3159,7 +3164,7 @@ def _poca_shared_duel_value(critic, group_obs, group_actions, value_memories=Non
     )
 
 
-def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers):
+def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers, *, prepared_value_input=None):
     """Finish a CPU-materialized trajectory batch once the learner model is available."""
 
     import numpy as np
@@ -3180,7 +3185,8 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers):
             for key in parts[0]["limits"]
         }
     with learner_stage("trajectory.merge_and_normalize"):
-        merged = _merge_agent_buffers(buffers)
+        merged = (prepared_value_input["merged"] if prepared_value_input is not None
+                  else _merge_agent_buffers(buffers))
         current_observations_cpu = None
         if prepared_current_limits is None:
             with learner_stage("trajectory.observations.copy"):
@@ -3234,6 +3240,7 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers):
             normalization_inputs,
             prepared_current_limits,
             parts if prepared_current_limits is not None else None,
+            prepared_value_input=prepared_value_input,
         )
     normalization_inputs.clear()
     for part in parts:
@@ -10660,6 +10667,83 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         target._bees_observation_chunks = chunks
         return result
 
+    def _poca_bookkeeping_boundary(trainer):
+        summary = trainer._next_summary_step or trainer._get_next_interval_step(trainer.summary_freq)
+        save = trainer._next_save_step or trainer._get_next_interval_step(
+            trainer.trainer_settings.checkpoint_interval)
+        steps = [step for step in (summary, save) if step > trainer.get_step]
+        return min(steps) if steps else None
+
+    def _prepare_poca_value_input(buffers, parts, limits):
+        import numpy as np
+        # No live model or device state is read on this worker.
+        counts = np.concatenate([np.count_nonzero(part["groups"] >= 0, axis=1)
+                                 .astype(np.int32, copy=False) for part in parts])
+        merged = _merge_agent_buffers(buffers)
+        return {"merged": merged, "counts": counts, "limits": limits,
+                "source": _poca_staged_value_source(parts, counts, limits)}
+
+    def _schedule_poca_value_input(trainer, step, boundary):
+        """Prepare only one closed FIFO critic cohort, never a whole PPO copy."""
+        if (not trainer.threaded or getattr(trainer, "_bees_poca_value_input", None) is not None
+                or not _can_stage_compact_observations(trainer)):
+            return
+        body = trainer.optimizer.critic.network_body
+        if (next(trainer.optimizer.critic.parameters()).device.type != "cuda"
+                or not getattr(body.observation_encoder, "_bees", False)
+                or len(getattr(body.observation_encoder, "processors", ())) != 1):
+            return
+        staged = trainer._bees_poca_staged_trajectories
+        if not staged:
+            return
+        buffers, parts = [], []
+        count = 0
+        closed = False
+        for trajectory, buffer in staged:
+            rows = len(trajectory.steps)
+            if not rows or (boundary is not None and step + count + rows >= boundary):
+                closed = bool(count)
+                break
+            if count and count + rows > POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES:
+                closed = True
+                break
+            # This fast path uses the observed full-team return contract.
+            # Other return modes can need additional bootstrap slot limits.
+            part = getattr(buffer, "_bees_prepared_observations", None)
+            if (getattr(trajectory, "observed_team_tail", None) is None
+                    or part is None or part["rows"] != rows):
+                return
+            buffers.append(buffer)
+            parts.append(part)
+            count += rows
+            if count >= POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES:
+                closed = True
+                break
+        if not closed or not buffers:
+            return
+        limits = {key: max(part["limits"][key] for part in parts)
+                  for key in parts[0]["limits"]}
+        from bees_runtime_capacity import PocaExecutor
+        executor = getattr(trainer, "_bees_poca_stage_executor", None)
+        if executor is None:
+            executor = trainer._bees_poca_stage_executor = PocaExecutor()
+        future = executor.submit(_prepare_poca_value_input, buffers, parts, limits)
+        trainer._bees_poca_value_input = (tuple(id(buffer) for buffer in buffers), future)
+
+    def _take_poca_value_input(trainer, buffers):
+        pending = getattr(trainer, "_bees_poca_value_input", None)
+        if pending is None:
+            return None
+        trainer._bees_poca_value_input = None
+        expected, future = pending
+        if expected == tuple(id(buffer) for buffer in buffers):
+            return future.result()
+        # A control boundary or stale filtering changed the cohort. Join
+        # before any of its original parts can be mutated by bookkeeping.
+        if not future.cancel():
+            future.result()
+        return None
+
     def _collect_poca_preparation(trainer, *, wait=False):
         """Retire finished CPU work in original queue order, never wait in advance()."""
         pending = getattr(trainer, "_bees_poca_preparation", None)
@@ -10721,6 +10805,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         update = getattr(trainer, "_bees_poca_update_future", None)
         if update is not None and update.done():
             return queried
+        if update is not None:
+            _schedule_poca_value_input(trainer, trainer.get_step,
+                                       _poca_bookkeeping_boundary(trainer))
         staging_limit = int(trainer.hyperparameters.buffer_size) + POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES
         if trainer.threaded and update is None:
             staging_limit = min(staging_limit, 4*POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES)
@@ -10797,24 +10884,6 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         pending = []
         pending_experiences = 0
 
-        def next_bookkeeping_boundary():
-            next_summary = trainer._next_summary_step
-            if next_summary == 0:
-                next_summary = trainer._get_next_interval_step(
-                    trainer.summary_freq
-                )
-            next_save = trainer._next_save_step
-            if next_save == 0:
-                next_save = trainer._get_next_interval_step(
-                    trainer.trainer_settings.checkpoint_interval
-                )
-            candidates = [
-                step
-                for step in (next_summary, next_save)
-                if step > trainer.get_step
-            ]
-            return min(candidates) if candidates else None
-
         def remove_staged():
             trajectory, buffer = staged.popleft()
             trainer._bees_poca_staged_experiences = max(
@@ -10877,11 +10946,20 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                             lag, delivered=False, ghost=False,
                         )
             current = [record for record, keep in zip(pending, accepted) if keep]
+            buffers = [record[1] for record in current]
+            prepared_value_input = _take_poca_value_input(trainer, buffers)
             if current:
+                trajectories = [record[0] for record in current]
+                next_step = trainer.get_step + sum(len(t.steps) for t in trajectories)
+                boundary = _poca_bookkeeping_boundary(trainer)
+                # The subsequent group is closed under the same size and
+                # summary/checkpoint boundary. Build its CPU input while
+                # this one uses the model, then revalidate it on consumption.
+                if boundary is None or next_step < boundary:
+                    _schedule_poca_value_input(trainer, next_step, boundary)
                 _process_prepared_poca_trajectory_batch(
-                    trainer,
-                    [record[0] for record in current],
-                    [record[1] for record in current],
+                    trainer, trajectories, buffers,
+                    prepared_value_input=prepared_value_input,
                 )
             pending = []
             pending_experiences = 0
@@ -10895,7 +10973,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         while staged and processed < work_budget and not trainer._is_ready_update():
             trajectory, buffer = staged[0]
             trajectory_experiences = len(trajectory.steps)
-            boundary = next_bookkeeping_boundary()
+            boundary = _poca_bookkeeping_boundary(trainer)
 
             if (
                 pending
@@ -10924,6 +11002,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 and trainer.get_step != 0
                 and trainer.get_step + trajectory_experiences >= boundary
             ):
+                _take_poca_value_input(trainer, ())
                 if still_current(trajectory, {}):
                     if getattr(trajectory, "observed_team_tail", None) is None:
                         original_poca_process_trajectory(trainer, trajectory)
@@ -10933,6 +11012,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
 
             if not trajectory.steps:
                 flush_pending()
+                _take_poca_value_input(trainer, ())
                 if still_current(trajectory, {}):
                     original_poca_process_trajectory(trainer, trajectory)
                 continue
