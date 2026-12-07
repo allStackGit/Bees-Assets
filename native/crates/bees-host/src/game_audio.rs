@@ -637,6 +637,7 @@ impl NativeGameAudio {
             TITANIA_LOOP_END - TITANIA_INTRO_END,
         );
         if let Some(handle) = self.handle.as_ref() {
+            let mut started = 0u64;
             if let Ok(file) = File::open(&path) {
                 if let Ok(source) = Decoder::new(BufReader::new(file)) {
                     if let Ok(sink) = Sink::try_new(handle) {
@@ -645,6 +646,7 @@ impl NativeGameAudio {
                         if self.paused { sink.pause(); }
                         self.music.push(sink);
                         self.measurements.music_tracks_started += 1;
+                        started += 1;
                     }
                 }
             }
@@ -659,9 +661,11 @@ impl NativeGameAudio {
                         if self.paused { sink.pause(); }
                         self.music.push(sink);
                         self.measurements.music_tracks_started += 1;
+                        started += 1;
                     }
                 }
             }
+            self.measurements.music_tracks_missing += 2 - started;
         }
     }
 
