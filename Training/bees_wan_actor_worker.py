@@ -902,7 +902,7 @@ class _InferenceGraphCache:
             self.lane = 0 if available is None else min(available)
             self.stream = self.streams[self.lane]
             return self.stream
-        layout = host_plan[-1]
+        layout = host_plan.layout if hasattr(host_plan,"layout") else host_plan[-1]
         order = [(self.next_lane+i)%len(self.streams) for i in range(len(self.streams))]
         if available is not None:
             order = [i for i in order if i in available]
@@ -970,7 +970,12 @@ class _InferenceGraphCache:
         # and Python forward closures whose values are already captured.
         if not self.enabled or host_plan is None:
             return None
-        (device, _, _, _, _, graph_buckets, _, indices, features, layout) = host_plan
+        if hasattr(host_plan,"layout"):
+            device,indices,features,layout=(host_plan.device,host_plan.indices,
+                                           host_plan.flat,host_plan.layout)
+            graph_buckets=True
+        else:
+            (device, _, _, _, _, graph_buckets, _, indices, features, layout) = host_plan
         if not graph_buckets or layout is None:
             return None
         key = (id(policy), layout, self.lane)
