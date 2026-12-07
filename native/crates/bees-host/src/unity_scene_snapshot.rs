@@ -4802,6 +4802,13 @@ impl NativePhysicalScene {
         // source template; never substitute hull-class guesses.
         let highest_original_squad_id = self.source_squads.iter()
             .map(|squad| squad.item_id).max().unwrap_or(0);
+        // Special weapon IDs share the authored entity namespace. Reserve
+        // above every source entity/weapon and every requested clone hull so
+        // adding a copied Bomb cannot collide with a later clone's ship ID.
+        let mut next_clone_weapon_id = new_ids.iter().copied()
+            .chain(layout.clone_squads.iter()
+                .flat_map(|clone| clone.ship_ids.iter().copied()))
+            .max().unwrap_or(0).checked_add(1).unwrap_or(i64::MAX);
         let mut new_squad_ids = HashSet::new();
         let mut cloned_squads = Vec::new();
         for clone in &layout.clone_squads {
@@ -4833,16 +4840,26 @@ impl NativePhysicalScene {
                     NativeAuthoredEntity::Ship(ship) if ship.entity_id == source_id => Some(ship),
                     _ => None,
                 }).ok_or(invalid("native clone template ship is missing"))?;
-                // These carry source-only relationship IDs and extra
-                // lifecycle owners. Until fully native special/child fleet
-                // authoring exists, never clone those relationships blindly.
+                // Standalone Barge specialists have no parent or child
+                // ownership to remap. Their exact Bomb contact geometry and
+                // power are copied below with a fresh weapon identity.
+                // Strikers, Scouts, Queens, policy ships and Carrier children
+                // retain distinct live lifecycle ownership and stay excluded.
+                let standalone_special = matches!(
+                    (source.ship_type, source.special.as_ref()),
+                    (0, Some(NativeAuthoredShipSpecial::Barge { .. })) |
+                    (10, Some(NativeAuthoredShipSpecial::FireBarge { .. })) |
+                    (22, Some(NativeAuthoredShipSpecial::YellowJacket { .. }))
+                );
+                let ordinary_ship = source.special.is_none() &&
+                    source.special_weapon.is_none();
                 if source.policy.is_some() || source.motion.is_policy_controlled ||
-                    source.special.is_some() || source.special_weapon.is_some() ||
+                    !(ordinary_ship || standalone_special) ||
                     source.drone_carrier_id.is_some() || source.vitals.is_dead() ||
                     source.motion.is_moving || source.motion.has_target_coordinates ||
                     source.motion.body_velocity.length_squared() != 0.0
                 {
-                    return Err(invalid("native squad clones require stationary ordinary game ships, not policy, special or carrier children"));
+                    return Err(invalid("native squad clones require stationary ordinary ships or standalone Barge specialists, not policy ships or carrier-linked children"));
                 }
                 if clone.count_as_fleet_value && !self.fleet.get(source_id)
                     .is_some_and(|value| value.has_persistent_fleet_value)
@@ -4861,6 +4878,16 @@ impl NativePhysicalScene {
                 new_ship.motion.position = position;
                 new_ship.fleet_ship_id =
                     clone.count_as_fleet_value.then_some(new_id);
+                if let Some(weapon) = &mut new_ship.special_weapon {
+                    let weapon_id = next_clone_weapon_id;
+                    if weapon_id <= 0 || weapon_id == i64::MAX ||
+                        !new_ids.insert(weapon_id)
+                    {
+                        return Err(invalid("native cloned Bomb weapon identities are exhausted or duplicated"));
+                    }
+                    weapon.weapon_id = weapon_id;
+                    next_clone_weapon_id = weapon_id + 1;
+                }
                 // Fresh Ship.Setup clears the source combat/kill history.
                 // The clone has never latched a valid target-bounds entry at
                 // its new map location or recorded a target victim.
