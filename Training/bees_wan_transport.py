@@ -370,16 +370,13 @@ class _TypedObservationTable:
             rows = self._rows = [None] * len(self.occupancy)
             # One flat buffer view per table, rather than two NumPy slice
             # objects and two new buffer exporters per distinct observation.
-            self._bitmap_view = memoryview(self.occupancy).cast("B")
-            self._values_view = memoryview(self.values)
+            self._row_backing = _WireObservationBacking(
+                self.width,memoryview(self.occupancy).cast("B"),
+                memoryview(self.values),self.offsets)
         return rows
 
     def _make_row(self, index):
-        stride = (self.width+7)//8
-        start = index*stride
-        lo,hi = int(self.offsets[index]),int(self.offsets[index+1])
-        return CollectorObservation(self.width,self._bitmap_view[start:start+stride],
-                                    self._values_view[lo:hi])
+        return _WireObservationRow(self._row_backing,index)
 
     def row(self, index):
         if type(index) is not int or not 0 <= index < len(self.occupancy):
@@ -892,6 +889,39 @@ class CollectorObservation:
     def __reduce_ex__(self, protocol):
         return (_restore_collector_observation,
                 (self.width, bytes(self.occupancy), bytes(self.values)))
+
+
+class _WireObservationBacking(NamedTuple):
+    width: int
+    bitmap: Any
+    values: Any
+    offsets: Any
+
+
+class _WireObservationRow(CollectorObservation):
+    """List-compatible sparse reference; no per-row slices on the wire path.
+
+    The backing owns only typed storage, not the table's row cache, so row
+    references cannot create a table/row reference cycle. Stock fallback
+    consumers can still read the exact bitmap and value bytes on demand.
+    """
+    __slots__ = ("_backing","_index")
+
+    def __init__(self, backing, index):
+        self._backing,self._index = backing,index
+        self.width = backing.width
+
+    @property
+    def occupancy(self):
+        stride = (self.width+7)//8
+        start = self._index*stride
+        return self._backing.bitmap[start:start+stride]
+
+    @property
+    def values(self):
+        offsets = self._backing.offsets
+        lo,hi = int(offsets[self._index]),int(offsets[self._index+1])
+        return self._backing.values[lo:hi]
 
 
 class TerminalExperience(NamedTuple):

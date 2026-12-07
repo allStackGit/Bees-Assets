@@ -3996,7 +3996,7 @@ def _select_poca_ragged_group_obs(
     ]
 
 
-def _prepare_poca_compact_chunk(policy,pool,count,lookups,bound):
+def _prepare_poca_compact_chunk(policy,pool,count,lookups,bound, *, table=None, row_ids=None):
     """Derive all sidecar metadata from consumed columns and occupied blocks."""
     import numpy as np
     from bees_poca_compact_observations import PreparedObservationChunks, WeaponSetIndex
@@ -4049,7 +4049,8 @@ def _prepare_poca_compact_chunk(policy,pool,count,lookups,bound):
     return {"pool":pool,"rows":count,"groups":lookups,"limits":limits,
             "presence":presence,"weapons":weapons,"movement":movement,
             "normalization_moments":moments,"faction":faction.copy(),
-            "fingerprints":PreparedObservationChunks.fingerprints(pool) if lookups.shape[1] else None}
+            "fingerprints":PreparedObservationChunks.fingerprints(
+                pool,table=table,row_ids=row_ids) if lookups.shape[1] else None}
 
 
 def _prepare_poca_observation_chunk(policy, buffer):
@@ -4118,7 +4119,8 @@ def _prepare_poca_observation_chunk(policy, buffer):
                 pool = CompactObservationPool.from_rows(
                     row_ids,BEES_OBSERVATION_SIZE,max_bytes=bound,table=table)
                 if pool is not None:
-                    return _prepare_poca_compact_chunk(policy,pool,count,lookups,bound)
+                    return _prepare_poca_compact_chunk(
+                        policy,pool,count,lookups,bound,table=table,row_ids=row_ids)
                 return None
     rows = list(focal)
     objects = {id(row):i for i,row in enumerate(rows)}

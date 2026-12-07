@@ -904,15 +904,33 @@ class PreparedObservationChunks:
         self.weapon_metadata_bytes = 0
 
     @staticmethod
-    def fingerprints(pool):
+    def fingerprints(pool, *, table=None, row_ids=None):
         import hashlib
         values = pool.values.detach().numpy()
         result = []
-        for lo, hi in zip(pool.offsets[:-1], pool.offsets[1:]):
-            digest = hashlib.blake2b(digest_size=16)
-            digest.update(pool.positions[lo:hi].view(np.uint8))
-            digest.update(values[lo:hi].view(np.uint8).reshape(-1))
-            result.append(digest.digest())
+        cached = None
+        if table is not None and row_ids is not None and len(row_ids)==len(pool):
+            # A wire table spans all trajectories in one upload. The same
+            # verified observation ID always packs to the same exact block
+            # bytes, even when it appears in another ship's group. Share
+            # immutable digests across preparation tasks. Concurrent cache
+            # misses may hash the same row, but publish identical bytes.
+            cached = getattr(table,"_block_fingerprints",None)
+            if cached is None:
+                cached = table.__dict__.setdefault(
+                    "_block_fingerprints",[None]*len(table.occupancy))
+            row_ids = row_ids.tolist()
+        for index,(lo,hi) in enumerate(zip(pool.offsets[:-1],pool.offsets[1:])):
+            identity = row_ids[index] if cached is not None else None
+            key = cached[identity] if cached is not None else None
+            if key is None:
+                digest = hashlib.blake2b(digest_size=16)
+                digest.update(pool.positions[lo:hi].view(np.uint8))
+                digest.update(values[lo:hi].view(np.uint8).reshape(-1))
+                key = digest.digest()
+                if cached is not None:
+                    cached[identity] = key
+            result.append(key)
         return result
 
     @staticmethod
