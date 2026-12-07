@@ -1080,6 +1080,8 @@ struct UnityTurret {
     #[serde(default)]
     is_rl_controlled: bool,
     #[serde(default)]
+    target_ship_id: i64,
+    #[serde(default)]
     target_point: UnityVec2,
     #[serde(default)]
     targeting_timer_elapsed: f32,
@@ -6542,6 +6544,8 @@ impl NativePhysicalScene {
                     !weapon.projectile_value.is_finite() ||
                     !weapon.projectile_speed.is_finite() ||
                     weapon.targeting_passes > 3 ||
+                    weapon.target_ship_id < 0 ||
+                    (weapon.is_firing_manually && weapon.target_ship_id != 0) ||
                     !weapon.target_point.into_vec().is_finite() ||
                     !weapon.targeting_timer_elapsed.is_finite() ||
                     weapon.targeting_timer_elapsed < 0.0 ||
@@ -6583,6 +6587,8 @@ impl NativePhysicalScene {
                     is_aligned_with_target: weapon.is_aligned_with_target,
                     manual_target: (weapon.is_firing_manually &&
                         !weapon.is_rl_controlled).then_some(weapon.target_point.into_vec()),
+                    target_ship_id: (weapon.target_ship_id > 0)
+                        .then_some(weapon.target_ship_id),
                     target_point: weapon.target_point.into_vec(),
                     targeting_timer_elapsed: weapon.targeting_timer_elapsed,
                     spec: NativeTurretSpec {

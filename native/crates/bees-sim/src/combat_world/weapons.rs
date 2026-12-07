@@ -449,6 +449,20 @@ impl CombatWorld {
         Ok(())
     }
 
+    /// Restore the live Unity Turret.TargetShip selection used by the next
+    /// authored targeting pass. Range and validity are rechecked by combat.
+    pub fn restore_turret_target_ship(
+        &mut self, ship_id: i64, slot: usize, target_id: i64,
+    ) -> Result<(), CombatWorldError> {
+        if target_id <= 0 { return Err(CombatWorldError::InvalidPolicyTurret); }
+        let mount = self.ship_weapons.get_mut(&ship_id)
+            .and_then(|weapons| weapons.turrets.get_mut(slot))
+            .and_then(Option::as_mut)
+            .ok_or(CombatWorldError::InvalidPolicyTurret)?;
+        mount.automatic.get_or_insert_with(Default::default).target = Some(target_id);
+        Ok(())
+    }
+
     /// Whether this live ship owns an installed turret controller. This is
     /// read from the same mount registry that drives targeting and firing.
     pub fn ship_has_turrets(&self, ship_id: i64) -> bool {
