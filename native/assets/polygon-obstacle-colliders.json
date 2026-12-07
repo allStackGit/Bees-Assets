@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "source": "Prefabs/Entities/Obstacles/Polygon Obstacle.prefab gameplay Collider",
+  "source": "Prefabs/Entities/Obstacles/Polygon Obstacle.prefab and Forest/Block (2).prefab gameplay Colliders",
   "obstacles": [
     {
       "name": "Polygon Obstacle",
@@ -848,6 +848,96 @@
           [
             13.625000499999999,
             -71.25
+          ]
+        ]
+      }
+    },
+    {
+      "name": "Block (2)",
+      "obstacle_type": 0,
+      "layer": 19,
+      "authored_health": 0,
+      "default_pose": {
+        "position": [
+          -32.8,
+          -179.2
+        ],
+        "rotation_degrees": 0
+      },
+      "shape": {
+        "kind": "polygon",
+        "vertices": [
+          [
+            -18.113575,
+            0.56134033
+          ],
+          [
+            -12.403233,
+            0.33966064
+          ],
+          [
+            -14.608513,
+            -3.7597961
+          ],
+          [
+            -14.846527,
+            -9.197845
+          ],
+          [
+            -14.288078,
+            -20.045258
+          ],
+          [
+            -3.2046814,
+            -15.17955
+          ],
+          [
+            4.600155,
+            -23.4702
+          ],
+          [
+            12.67815,
+            -23.334106
+          ],
+          [
+            28.682224,
+            -15.774292
+          ],
+          [
+            30.237576,
+            -9.666458
+          ],
+          [
+            19.099058,
+            0.46826172
+          ],
+          [
+            15.539501,
+            19.817749
+          ],
+          [
+            10.182154,
+            29.409409
+          ],
+          [
+            3.3413296,
+            30.033905
+          ],
+          [
+            -4.652256,
+            25.01976
+          ],
+          [
+            -4.504917,
+            11.125183
+          ],
+          [
+            -14.001659,
+            13.8824005
+          ],
+          [
+            -19.294552,
+            6.235962
           ]
         ]
       }

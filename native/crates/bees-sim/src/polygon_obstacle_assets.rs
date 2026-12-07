@@ -4,6 +4,7 @@
 //! The 208-vertex concave outline is imported with its prefab root scale.
 
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::collider_asset_shape::RawShape;
@@ -29,10 +30,10 @@ impl From<PhysicsError> for PolygonObstacleAssetError {
 }
 
 pub struct PolygonObstacleCatalog {
-    shape: ShipShape,
+    shapes: HashMap<String, ShipShape>,
+    health_by_name: HashMap<String, i32>,
     collision_layer: u8,
     default_pose: Pose,
-    pub authored_health: i32,
 }
 
 #[derive(Deserialize)]
@@ -57,34 +58,55 @@ struct RawPose {
 
 impl PolygonObstacleCatalog {
     pub fn embedded() -> Result<Self, PolygonObstacleAssetError> {
-        let mut manifest: Manifest = serde_json::from_str(MANIFEST)
+        let manifest: Manifest = serde_json::from_str(MANIFEST)
             .map_err(|error| PolygonObstacleAssetError::Malformed(error.to_string()))?;
-        if manifest.schema_version != 1 || manifest.obstacles.len() != 1 {
+        if manifest.schema_version != 1 || manifest.obstacles.is_empty() {
             return Err(PolygonObstacleAssetError::InvalidAsset);
         }
-        let raw = manifest.obstacles.pop().ok_or(PolygonObstacleAssetError::InvalidAsset)?;
-        if raw.name != "Polygon Obstacle" || raw.obstacle_type != 0 ||
-            raw.layer >= 32 || raw.authored_health < 0 ||
-            !raw.default_pose.rotation_degrees.is_finite() ||
-            raw.default_pose.position.iter().any(|v| !v.is_finite()) {
-            return Err(PolygonObstacleAssetError::InvalidAsset);
+        let mut shapes = HashMap::with_capacity(manifest.obstacles.len());
+        let mut health_by_name = HashMap::with_capacity(manifest.obstacles.len());
+        let mut default_pose = None;
+        let mut collision_layer = None;
+        let mut common_layer = None;
+        for raw in manifest.obstacles {
+            if raw.name.is_empty() || raw.obstacle_type != 0 || raw.layer >= 32 ||
+                raw.authored_health < 0 || !raw.default_pose.rotation_degrees.is_finite() ||
+                raw.default_pose.position.iter().any(|v| !v.is_finite()) {
+                return Err(PolygonObstacleAssetError::InvalidAsset);
+            }
+            let shape = raw.shape.into_shape()
+                .ok_or(PolygonObstacleAssetError::InvalidAsset)?;
+            if !matches!(&shape, ShipShape::Polygon(_) | ShipShape::CompoundPolygon(_)) ||
+                shapes.contains_key(&raw.name) {
+                return Err(PolygonObstacleAssetError::InvalidAsset);
+            }
+            if common_layer.is_some_and(|layer| layer != raw.layer) {
+                return Err(PolygonObstacleAssetError::InvalidAsset);
+            }
+            common_layer = Some(raw.layer);
+            if raw.name == "Polygon Obstacle" {
+                default_pose = Some(Pose {
+                    position: Vec2::new(raw.default_pose.position[0], raw.default_pose.position[1]),
+                    rotation_degrees: raw.default_pose.rotation_degrees,
+                });
+                collision_layer = Some(raw.layer);
+            }
+            health_by_name.insert(raw.name.clone(), raw.authored_health);
+            shapes.insert(raw.name, shape);
         }
-        let shape = raw.shape.into_shape()
-            .ok_or(PolygonObstacleAssetError::InvalidAsset)?;
-        if !matches!(&shape, ShipShape::Polygon(_) | ShipShape::CompoundPolygon(_)) {
+        if !shapes.contains_key("Polygon Obstacle") {
             return Err(PolygonObstacleAssetError::InvalidAsset);
         }
         Ok(Self {
-            shape,
-            collision_layer: raw.layer,
-            default_pose: Pose {
-                position: Vec2::new(
-                    raw.default_pose.position[0], raw.default_pose.position[1],
-                ),
-                rotation_degrees: raw.default_pose.rotation_degrees,
-            },
-            authored_health: raw.authored_health,
+            default_pose: default_pose.ok_or(PolygonObstacleAssetError::InvalidAsset)?,
+            collision_layer: collision_layer.ok_or(PolygonObstacleAssetError::InvalidAsset)?,
+            shapes,
+            health_by_name,
         })
+    }
+
+    pub fn authored_health_for(&self, name: Option<&str>) -> Option<i32> {
+        self.health_by_name.get(name.unwrap_or("Polygon Obstacle")).copied()
     }
 
     /// All worlds share the same immutable collider vertices. The level
@@ -94,9 +116,9 @@ impl PolygonObstacleCatalog {
         entity_id: i64,
         override_pose: Option<Pose>,
     ) -> Result<(CombatObstacle, ObstacleBody), PolygonObstacleAssetError> {
-        self.prepare_spawn_with_shape(
-            entity_id, override_pose, self.shape.clone(),
-        )
+        self.prepare_spawn_with_shape(entity_id, override_pose,
+            self.shapes.get("Polygon Obstacle").cloned()
+                .ok_or(PolygonObstacleAssetError::InvalidAsset)?)
     }
 
     /// Apply a current source transform scale to the original 208-vertex
@@ -114,13 +136,21 @@ impl PolygonObstacleCatalog {
     pub fn scaled_local_paths(
         &self, scale: [f32; 2],
     ) -> Result<Vec<Vec<Vec2>>, PolygonObstacleAssetError> {
+        self.scaled_local_paths_for(None, scale)
+    }
+
+    pub fn scaled_local_paths_for(
+        &self, name: Option<&str>, scale: [f32; 2],
+    ) -> Result<Vec<Vec<Vec2>>, PolygonObstacleAssetError> {
         let [sx, sy] = scale;
         if !sx.is_finite() || !sy.is_finite() ||
             !(1.0e-4..=4096.0).contains(&sx) ||
             !(1.0e-4..=4096.0).contains(&sy) {
             return Err(PolygonObstacleAssetError::InvalidAsset);
         }
-        let source_paths: Vec<&[Vec2]> = match &self.shape {
+        let shape = self.shapes.get(name.unwrap_or("Polygon Obstacle"))
+            .ok_or(PolygonObstacleAssetError::InvalidAsset)?;
+        let source_paths: Vec<&[Vec2]> = match shape {
             ShipShape::Polygon(vertices) => vec![vertices],
             ShipShape::CompoundPolygon(paths) => paths.iter().map(AsRef::as_ref).collect(),
             _ => return Err(PolygonObstacleAssetError::InvalidAsset),

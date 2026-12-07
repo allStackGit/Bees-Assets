@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// Extract the authored gameplay PolygonCollider2D from the standalone
-// Polygon Obstacle prefab, excluding its child ProximityCollider.
+// Extract authored gameplay PolygonCollider2D shapes, excluding child
+// proximity sensors and preserving each map prefab's exact root transform.
 // The primary collider's local vertices and root Transform scale are
 // combined once; default placement is stored separately for map overrides.
 
@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const sourcePath = path.join(root, 'Prefabs', 'Entities', 'Obstacles', 'Polygon Obstacle.prefab');
+const forestBlockPath = path.join(root, 'Prefabs', 'Entities', 'Obstacles', 'Forest', 'Block (2).prefab');
 const output = path.join(root, 'native', 'assets', 'polygon-obstacle-colliders.json');
 
 export function importPolygonObstacle(text, name = 'Polygon Obstacle', isTrigger = 1, expectedType = 0) {
@@ -127,7 +128,13 @@ export function importPolygonObstacle(text, name = 'Polygon Obstacle', isTrigger
 
 if (process.argv[1] &&
     path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-    const data = JSON.stringify(importPolygonObstacle(fs.readFileSync(sourcePath, 'utf8')), null, 2) + '\n';
+    const base = importPolygonObstacle(fs.readFileSync(sourcePath, 'utf8'));
+    const forest = importPolygonObstacle(fs.readFileSync(forestBlockPath, 'utf8'), 'Block (2)', 0, 0);
+    const data = JSON.stringify({
+        schema_version: 1,
+        source: 'Prefabs/Entities/Obstacles/Polygon Obstacle.prefab and Forest/Block (2).prefab gameplay Colliders',
+        obstacles: [...base.obstacles, ...forest.obstacles],
+    }, null, 2) + '\n';
     if (process.argv.includes('--check')) {
         if (!fs.existsSync(output) || fs.readFileSync(output, 'utf8') !== data) {
             process.stderr.write('Polygon obstacle catalog differs from Unity source: ' + output + '\n');

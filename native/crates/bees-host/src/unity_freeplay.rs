@@ -443,7 +443,8 @@ fn add_named_terrain(
             }),
             LegacyStaticShape::Polygon { vertices } =>
                 layout.add_static_polygons.push(NativePlacedStaticPolygon {
-                    entity_id, position, rotation_degrees, local_vertices: Some(vertices),
+                    entity_id, position, rotation_degrees, prefab_name: None,
+                    local_vertices: Some(vertices),
                     local_scale: None, kills_ships_on_contact: false, authored_health: Some(health),
                     source_terrain_visual: visual,
                 }),

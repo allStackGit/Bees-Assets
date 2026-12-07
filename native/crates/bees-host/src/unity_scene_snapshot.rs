@@ -1523,6 +1523,10 @@ impl NativePlacedStaticBox {
 #[serde(deny_unknown_fields)]
 pub struct NativePlacedStaticPolygon {
     pub entity_id: i64,
+    /// Optional exact prefab identity from the embedded source polygon catalog.
+    /// Omission preserves the original standalone Polygon Obstacle default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefab_name: Option<String>,
     pub position: [f32; 2],
     pub rotation_degrees: f32,
     /// Omit to use the verified immutable source Polygon Obstacle outline;
@@ -1564,10 +1568,15 @@ impl NativePlacedStaticPolygon {
                 }
                 Ok(Some(vec![path]))
             }
-            (None, Some(scale)) => catalog.scaled_local_paths(scale)
+            (None, Some(scale)) => catalog.scaled_local_paths_for(self.prefab_name.as_deref(), scale)
                 .map(Some)
                 .map_err(|_| invalid("scaled source polygon collider is invalid")),
-            (None, None) => Ok(None),
+            (None, None) => match self.prefab_name.as_deref() {
+                Some(_) => catalog.scaled_local_paths_for(
+                    self.prefab_name.as_deref(), [1.0, 1.0],
+                ).map(Some).map_err(|_| invalid("source polygon prefab is invalid")),
+                None => Ok(None),
+            },
         }
     }
 }
@@ -4761,6 +4770,9 @@ impl NativePhysicalScene {
             if !valid_placement_id(placement.entity_id) || !new_ids.insert(placement.entity_id) {
                 return Err(invalid("new polygon needs a unique native or post-capture identity"));
             }
+            if polygons.authored_health_for(placement.prefab_name.as_deref()).is_none() {
+                return Err(invalid("new polygon requires a verified source prefab"));
+            }
             let position = Vec2::new(placement.position[0], placement.position[1]);
             let pose = Pose { position, rotation_degrees: placement.rotation_degrees };
             if !position.is_finite() || !pose.rotation_degrees.is_finite() {
@@ -4772,9 +4784,9 @@ impl NativePhysicalScene {
             if placement.source_terrain_visual.is_some_and(|visual| visual != 1) {
                 return Err(invalid("unknown authored terrain artwork"));
             }
-            let prepared = match placement.resolved_vertices(polygons)? {
-                Some(vertices) => polygons.prepare_spawn_live_polygon(
-                    placement.entity_id, pose, vertices,
+            let prepared = match placement.resolved_paths(polygons)? {
+                Some(paths) => polygons.prepare_spawn_live_paths(
+                    placement.entity_id, pose, paths,
                 ),
                 None => polygons.prepare_spawn(placement.entity_id, Some(pose)),
             };
@@ -5164,9 +5176,11 @@ impl NativePhysicalScene {
             });
         }
         for placement in &layout.add_static_polygons {
+            let authored_health = polygons.authored_health_for(placement.prefab_name.as_deref())
+                .ok_or(invalid("native polygon prefab is absent from the source catalog"))?;
             self.source_static_discovery_values
                 .insert(placement.entity_id,
-                    placement.authored_health.unwrap_or(polygons.authored_health).max(1));
+                    placement.authored_health.unwrap_or(authored_health).max(1));
             self.entities.push(NativeAuthoredEntity::PolygonObstacle {
                 entity_id: placement.entity_id,
                 kills_ships_on_contact: placement.kills_ships_on_contact,

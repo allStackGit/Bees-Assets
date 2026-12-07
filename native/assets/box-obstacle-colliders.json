@@ -987,6 +987,30 @@
       }
     },
     {
+      "name": "Block (7)",
+      "obstacle_type": 0,
+      "layer": 19,
+      "authored_health": 0,
+      "default_pose": {
+        "position": [
+          -160.6,
+          112.3
+        ],
+        "rotation_degrees": 0
+      },
+      "shape": {
+        "kind": "box",
+        "offset": [
+          0,
+          0
+        ],
+        "half_extents": [
+          10,
+          10
+        ]
+      }
+    },
+    {
       "name": "Block (8)",
       "obstacle_type": 0,
       "layer": 19,

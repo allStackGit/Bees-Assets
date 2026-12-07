@@ -66,12 +66,11 @@ parsed.push(...createBoxObstacleBatch([
 ]));
 // These map families are independent root prefabs with real BoxCollider2D
 // primary shapes. Import the physical component rather than approximating
-// their broad art bounds. Forest Block (2) is polygonal and Block (7) points
-// at an external prefab collider, so neither is silently treated as a box.
+// their broad art bounds. Forest Block (2) is imported by the polygon catalog.
 for (const folderName of ['The Wall', 'Forest', 'Maze']) {
     const folder = path.join(obstacles, folderName);
     const excluded = folderName === 'Forest'
-        ? new Set(['Block (2)', 'Block (7)']) : new Set();
+        ? new Set(['Block (2)']) : new Set();
     for (const file of fs.readdirSync(folder).filter(name => name.endsWith('.prefab')).sort()) {
         const name = file.slice(0, -'.prefab'.length);
         if (excluded.has(name)) continue;
@@ -88,7 +87,7 @@ parsed.push(...appendNestedBoxVariants(parsed, threePaths).slice(parsed.length))
 const expectedNames = [...names,
     ...['The Wall', 'Forest', 'Maze'].flatMap(folderName => {
         const excluded = folderName === 'Forest'
-            ? new Set(['Block (2)', 'Block (7)']) : new Set();
+            ? new Set(['Block (2)']) : new Set();
         return fs.readdirSync(path.join(obstacles, folderName))
             .filter(file => file.endsWith('.prefab') &&
                 !excluded.has(file.slice(0, -'.prefab'.length)))
