@@ -358,6 +358,14 @@ public class Stage : Scene
     /// </summary>
     private void SpawnLevels()
     {
+        bool independent = RlOneVsOneMultiArenaBootstrap.UsesOwnedArenas(this);
+        if (independent)
+        {
+            if (IsRendering || !Unity.MLAgents.Academy.Instance.IsCommunicatorOn ||
+                typeof(Unity.MLAgents.Agent).GetMethod("BeesArenaSendDecision") == null)
+                throw new System.InvalidOperationException("Independent arenas require a headless worker with the patched ML-Agents package.");
+            Unity.MLAgents.Academy.Instance.AutomaticSteppingEnabled = false;
+        }
         //Debug.Log($"Spawning stage levels");
         //transform.position = LevelLayouts[LevelCount][0];
         for (_spawn_i = 0; _spawn_i < LevelCount; _spawn_i++)
@@ -370,6 +378,11 @@ public class Stage : Scene
             _spawn_level.transform.parent = transform;
             _spawn_level.gameObject.SetActive(true);
             _spawn_level.transform.localPosition = LevelLayouts[LevelCount][_spawn_i];
+            if (independent)
+            {
+                _spawn_level.CreateIsolatedArenaPhysicsScene();
+                _spawn_level.OwnSimulationClock(Time.time, FixedDeltaTime);
+            }
             Levels.Add(_spawn_level);
 
         }
