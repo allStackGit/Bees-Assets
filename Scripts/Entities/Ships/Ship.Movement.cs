@@ -286,7 +286,7 @@ namespace Assets.Scripts.Entities.Ships
             IsMoving = true;
             _differenceInAngleToPoint = TryRotateTowardsMovementTarget(_movementRotation);
             bool updatedVelocity = false;
-            if (_differenceInAngleToPoint != 0 || Stage.FixedUpdates % 10 == 0 || _maxSpeed != CurrentSpeed)
+            if (_differenceInAngleToPoint != 0 || Level.SimulationFixedUpdates % 10 == 0 || _maxSpeed != CurrentSpeed)
             {
                 _maxSpeed = CurrentSpeed;
                 _tempAngle = (Rotation - 180) * Mathf.Deg2Rad;
@@ -322,7 +322,7 @@ namespace Assets.Scripts.Entities.Ships
                      IsShipWithinRange(TargetEnemyShipToFollow))
             {
                 SetCurrentSpeed(TargetEnemyShipToFollow.CurrentSpeed);
-                if (Level.Stage.FixedUpdates % 10 == 0 && DistanceTo(TargetEnemyShipToFollow) < HalfMaxRange)
+                if (Level.SimulationFixedUpdates % 10 == 0 && DistanceTo(TargetEnemyShipToFollow) < HalfMaxRange)
                 {
                     EndDestination();
                 }
