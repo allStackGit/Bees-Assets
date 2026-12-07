@@ -3906,6 +3906,9 @@ impl NativeSoftwareRenderer {
             } else if let Some(tank) = object.filter(|_| is_fire_tank) {
                 self.draw_fire_tank(tank.entity_id, tank.health, tank.max_health,
                     body.pose, tank.fire_tank_sprite_variant,
+                    tank.fire_tank_smoke_positions,
+                    tank.fire_tank_smoke_frames_per_second,
+                    tank.fire_tank_has_smoke,
                     tank.fire_tank_smoke_elapsed_seconds,
                     view.tick as f32 * view.fixed_step_seconds);
             } else if let Some(visual) = body.source_visual.as_ref() {
@@ -6413,21 +6416,28 @@ impl NativeSoftwareRenderer {
     /// or replica of the authoritative MapObject is needed on a LAN peer.
     pub(super) fn draw_fire_tank(&mut self, entity_id: i64, health: i32,
         max_health: i32, pose: Pose, variant: Option<u8>,
+        smoke_positions: Option<[Vec2; 3]>, smoke_fps: Option<f32>,
+        has_smoke: Option<bool>,
         smoke_elapsed_seconds: Option<f32>,
         seconds: f32) -> bool {
         let Some(stage) = super::fire_tank_sprite_stage(health, max_health) else {
             return false;
         };
         self.draw_fire_tank_stage(entity_id, stage, pose, variant,
+            smoke_positions, smoke_fps, has_smoke,
             smoke_elapsed_seconds.unwrap_or(seconds))
     }
 
     /// A visible damage sprite does not require knowing the physical
     /// MapObject's exact health. Use the identical artwork in both clients.
     pub(super) fn draw_fire_tank_stage(&mut self, entity_id: i64, stage: u8,
-        pose: Pose, source_variant: Option<u8>, smoke_elapsed_seconds: f32) -> bool {
+        pose: Pose, source_variant: Option<u8>,
+        smoke_positions: Option<[Vec2; 3]>, smoke_fps: Option<f32>,
+        has_smoke: Option<bool>, smoke_elapsed_seconds: f32) -> bool {
         if entity_id <= 0 || stage > 3 || !pose.position.is_finite() ||
-            !pose.rotation_degrees.is_finite() || !smoke_elapsed_seconds.is_finite() { return false; }
+            !pose.rotation_degrees.is_finite() || !smoke_elapsed_seconds.is_finite() ||
+            smoke_fps.is_some_and(|fps| !fps.is_finite()) ||
+            smoke_positions.is_some_and(|points| points.iter().any(|point| !point.is_finite())) { return false; }
         static BODY: OnceLock<SpriteAtlas> = OnceLock::new();
         static SMOKE: OnceLock<SpriteAtlas> = OnceLock::new();
         let body = BODY.get_or_init(|| SpriteAtlas::decode(include_bytes!("../../../../assets/fire-tank-body.rgba")));
@@ -6442,7 +6452,7 @@ impl NativeSoftwareRenderer {
         let angle = pose.rotation_degrees.to_radians();
         let drawn = self.draw_sprite(&body.sprites[variant * STAGES + stage], pose.position, angle,
             self.camera.pixels_per_unit / body.pixels_per_unit, 1.0);
-        if stage == 0 { return drawn; }
+        if stage == 0 || has_smoke == Some(false) { return drawn; }
 
         let smoke = SMOKE.get_or_init(|| SpriteAtlas::decode(include_bytes!("../../../../assets/fire-tank-smoke.rgba")));
         let frame_count = smoke.sprites.len();
@@ -6450,9 +6460,14 @@ impl NativeSoftwareRenderer {
         // Reduce the frame before adding each plume's offset. A very long
         // running Level can saturate a float-to-usize cast; adding the plume
         // first would then overflow in debug builds.
-        let frame = ((smoke_elapsed_seconds * 5.0) as usize) % frame_count;
+        let fps = smoke_fps.unwrap_or(5.0);
+        let frame = if fps > 0.0 {
+            ((smoke_elapsed_seconds * fps) as usize) % frame_count
+        } else { 0 };
         // CanisterBomb.SmokePositions, in prefab-local coordinates.
-        let offsets = [Vec2::new(2.25, -1.2), Vec2::new(-2.65, 1.4), Vec2::new(-5.1, -0.2)];
+        let offsets = smoke_positions.unwrap_or([
+            Vec2::new(2.25, -1.2), Vec2::new(-2.65, 1.4), Vec2::new(-5.1, -0.2),
+        ]);
         for (plume, &offset) in offsets[..stage].iter().enumerate() {
             self.draw_sprite(&smoke.sprites[(frame + plume) % frame_count],
                 pose.transform_point(offset), angle, self.camera.pixels_per_unit / smoke.pixels_per_unit, 1.0);

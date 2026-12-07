@@ -477,8 +477,14 @@ impl RemoteArtwork {
                     .unwrap_or(visual_seconds);
                 let variant = obstacle["fire_tank_sprite_variant"].as_u64()
                     .and_then(|value| u8::try_from(value).ok());
+                let smoke_positions = serde_json::from_value::<[Vec2; 3]>(
+                    obstacle["fire_tank_smoke_positions"].clone()).ok();
+                let smoke_fps = obstacle["fire_tank_smoke_frames_per_second"]
+                    .as_f64().map(|value| value as f32);
+                let has_smoke = obstacle["fire_tank_has_smoke"].as_bool();
                 if self.raster.draw_fire_tank_stage(id, stage,
-                    Pose { position: point, rotation_degrees: angle }, variant, smoke_elapsed) {
+                    Pose { position: point, rotation_degrees: angle }, variant,
+                    smoke_positions, smoke_fps, has_smoke, smoke_elapsed) {
                     self.fire_tanks.insert(id);
                     stats.fire_tank_sprite_draws += 1;
                 }

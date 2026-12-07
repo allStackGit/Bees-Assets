@@ -642,6 +642,12 @@ struct GameMapObject {
     linked_obstacle_id: Option<i64>,
     #[serde(default)]
     fire_tank_sprite_variant: Option<u8>,
+    #[serde(default)]
+    fire_tank_smoke_positions: Option<[[f32; 2]; 3]>,
+    #[serde(default)]
+    fire_tank_smoke_frames_per_second: Option<f32>,
+    #[serde(default)]
+    fire_tank_has_smoke: Option<bool>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -1596,6 +1602,25 @@ impl NativePhysicalScene {
                     return Err(invalid("invalid Fire Tank source sprite variant"));
                 }
                 object.fire_tank_sprite_variant = Some(variant);
+            }
+            match (source.fire_tank_smoke_positions,
+                source.fire_tank_smoke_frames_per_second,
+                source.fire_tank_has_smoke)
+            {
+                (Some(raw_positions), Some(frames_per_second), Some(has_smoke)) => {
+                    let positions = raw_positions.map(|[x, y]| Vec2::new(x, y));
+                    if object.kind != bees_sim::map_object::MapObjectKind::FireTank ||
+                        !frames_per_second.is_finite() ||
+                        positions.iter().any(|point| !point.is_finite())
+                    {
+                        return Err(invalid("invalid Fire Tank smoke presentation state"));
+                    }
+                    object.fire_tank_smoke_positions = Some(positions);
+                    object.fire_tank_smoke_frames_per_second = Some(frames_per_second);
+                    object.fire_tank_has_smoke = Some(has_smoke);
+                }
+                (None, None, None) => {},
+                _ => return Err(invalid("partial Fire Tank smoke presentation state")),
             }
             let body = ObstacleBody::new(
                 id, Pose { position, rotation_degrees: source.rotation_degrees },

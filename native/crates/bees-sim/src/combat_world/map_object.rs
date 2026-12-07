@@ -44,6 +44,18 @@ impl CombatWorld {
                 variant > 1 || object.kind != MapObjectKind::FireTank) {
             return Err(CombatWorldError::InvalidObstacle);
         }
+        let smoke_state_count = usize::from(object.fire_tank_smoke_positions.is_some()) +
+            usize::from(object.fire_tank_smoke_frames_per_second.is_some()) +
+            usize::from(object.fire_tank_has_smoke.is_some());
+        if smoke_state_count != 0 && (smoke_state_count != 3 ||
+            object.kind != MapObjectKind::FireTank ||
+            !object.fire_tank_smoke_frames_per_second
+                .is_some_and(f32::is_finite) ||
+            object.fire_tank_smoke_positions.is_some_and(|points|
+                points.iter().any(|point| !point.is_finite())))
+        {
+            return Err(CombatWorldError::InvalidObstacle);
+        }
         // Validate at the world boundary as well as in the constructor:
         // canonical object records expose their fields for snapshots.
         if let Some(config) = object.fire_tank {

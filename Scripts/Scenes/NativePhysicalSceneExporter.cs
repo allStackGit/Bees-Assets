@@ -405,6 +405,9 @@ internal static class NativePhysicalSceneExporter
         public int fire_tank_sprite_variant = -1;
         public Vector2 position, linear_velocity, circle_offset;
         public float rotation_degrees, angular_velocity_degrees, circle_radius;
+        public bool fire_tank_smoke_captured, fire_tank_has_smoke;
+        public float fire_tank_smoke_frames_per_second;
+        public Vector2[] fire_tank_smoke_positions = new Vector2[0];
         public List<Vector2> visual_vertices = new List<Vector2>();
         public Vector4 visual_color;
         public List<Vector2> collider_vertices = new List<Vector2>();
@@ -2237,6 +2240,13 @@ internal static class NativePhysicalSceneExporter
             if (!tank.TryCopyNativeSpriteVariant(out entry.fire_tank_sprite_variant))
                 throw new InvalidOperationException(
                     "Cannot export a Fire Tank without its initialized source sprite variant: " + obj.name);
+            if (!tank.TryCopyNativeSmokeState(
+                out entry.fire_tank_smoke_positions,
+                out entry.fire_tank_smoke_frames_per_second,
+                out entry.fire_tank_has_smoke))
+                throw new InvalidOperationException(
+                    "Cannot export invalid Fire Tank smoke state: " + obj.name);
+            entry.fire_tank_smoke_captured = true;
             entry.explosion_power = tank.Power;
             if (tank.TargetObstacle != null)
             {

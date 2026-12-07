@@ -3815,6 +3815,13 @@ fn current_state(
             if let Some(variant) = map.and_then(|object| object.fire_tank_sprite_variant) {
                 projection["fire_tank_sprite_variant"] = json!(variant);
             }
+            if let Some(positions) = map.and_then(|object| object.fire_tank_smoke_positions) {
+                projection["fire_tank_smoke_positions"] = json!(positions);
+                projection["fire_tank_smoke_frames_per_second"] = json!(
+                    map.and_then(|object| object.fire_tank_smoke_frames_per_second));
+                projection["fire_tank_has_smoke"] = json!(
+                    map.and_then(|object| object.fire_tank_has_smoke));
+            }
             if let Some(elapsed) = map.and_then(|object|
                 object.fire_tank_smoke_elapsed_seconds)
             {

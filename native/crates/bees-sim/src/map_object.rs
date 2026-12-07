@@ -53,6 +53,14 @@ pub struct CombatMapObject {
     /// None is retained for authored native objects and older captures.
     #[serde(default)]
     pub fire_tank_sprite_variant: Option<u8>,
+    /// Live CanisterBomb smoke child positions and authored animation rate.
+    /// None keeps the source prefab defaults for native-authored/old scenes.
+    #[serde(default)]
+    pub fire_tank_smoke_positions: Option<[crate::geometry::Vec2; 3]>,
+    #[serde(default)]
+    pub fire_tank_smoke_frames_per_second: Option<f32>,
+    #[serde(default)]
+    pub fire_tank_has_smoke: Option<bool>,
     /// Cosmetic CanisterBomb smoke clock, advanced by the owning fixed-step
     /// world so off-screen and remote renderers share the damage boundary.
     #[serde(default)]
@@ -74,6 +82,9 @@ impl CombatMapObject {
             entity_id, kind, health: max_health, max_health,
             fire_tank: None,
             fire_tank_sprite_variant: None,
+            fire_tank_smoke_positions: None,
+            fire_tank_smoke_frames_per_second: None,
+            fire_tank_has_smoke: None,
             fire_tank_smoke_elapsed_seconds: None,
         })
     }
@@ -104,6 +115,9 @@ impl CombatMapObject {
                 target_obstacle_id,
             }),
             fire_tank_sprite_variant: None,
+            fire_tank_smoke_positions: None,
+            fire_tank_smoke_frames_per_second: None,
+            fire_tank_has_smoke: None,
             fire_tank_smoke_elapsed_seconds: None,
         })
     }

@@ -1364,6 +1364,14 @@ struct UnityMapObject {
     linked_obstacle_id: i64,
     #[serde(default = "no_fire_tank_sprite_variant")]
     fire_tank_sprite_variant: i16,
+    #[serde(default)]
+    fire_tank_smoke_captured: bool,
+    #[serde(default)]
+    fire_tank_has_smoke: bool,
+    #[serde(default)]
+    fire_tank_smoke_frames_per_second: f32,
+    #[serde(default)]
+    fire_tank_smoke_positions: Vec<UnityVec2>,
 }
 
 fn no_fire_tank_sprite_variant() -> i16 { -1 }
@@ -7536,6 +7544,29 @@ impl NativePhysicalScene {
                     return Err(NativeSnapshotError::InvalidMapObject(id));
                 }
                 object.fire_tank_sprite_variant = Some(entry.fire_tank_sprite_variant as u8);
+            }
+            if entry.fire_tank_smoke_captured {
+                if object.kind != bees_sim::map_object::MapObjectKind::FireTank ||
+                    entry.fire_tank_smoke_positions.len() != 3 ||
+                    !entry.fire_tank_smoke_frames_per_second.is_finite()
+                {
+                    return Err(NativeSnapshotError::InvalidMapObject(id));
+                }
+                let positions = entry.fire_tank_smoke_positions.iter()
+                    .map(|point| point.into_vec()).collect::<Vec<_>>();
+                let positions: [Vec2; 3] = positions.try_into()
+                    .map_err(|_| NativeSnapshotError::InvalidMapObject(id))?;
+                if positions.iter().any(|point| !point.is_finite()) {
+                    return Err(NativeSnapshotError::InvalidMapObject(id));
+                }
+                object.fire_tank_smoke_positions = Some(positions);
+                object.fire_tank_smoke_frames_per_second =
+                    Some(entry.fire_tank_smoke_frames_per_second);
+                object.fire_tank_has_smoke = Some(entry.fire_tank_has_smoke);
+            } else if !entry.fire_tank_smoke_positions.is_empty() ||
+                entry.fire_tank_has_smoke
+            {
+                return Err(NativeSnapshotError::InvalidMapObject(id));
             }
             object.health = entry.health;
 

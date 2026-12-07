@@ -29,6 +29,36 @@ namespace Assets.Scripts.Entities
             return true;
         }
 
+        public bool TryCopyNativeSmokeState(
+            out Vector2[] positions, out float framesPerSecond, out bool hasSmoke)
+        {
+            positions = new Vector2[DamageStageCount - 1];
+            for (int i = 0; i < positions.Length; i++)
+            {
+                if (SmokePositions != null && i < SmokePositions.Length)
+                {
+                    positions[i] = SmokePositions[i];
+                }
+            }
+
+            framesPerSecond = SmokeFramesPerSecond;
+            hasSmoke = SmokeSprites != null && SmokeSprites.Length > 0;
+            if (float.IsNaN(framesPerSecond) || float.IsInfinity(framesPerSecond))
+            {
+                return false;
+            }
+
+            for (int i = 0; i < positions.Length; i++)
+            {
+                if (float.IsNaN(positions[i].x) || float.IsInfinity(positions[i].x) ||
+                    float.IsNaN(positions[i].y) || float.IsInfinity(positions[i].y))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
         public RocketExplosion Explosion;
         public int Power;
         public Obstacle TargetObstacle;
