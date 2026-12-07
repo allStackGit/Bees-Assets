@@ -1942,6 +1942,7 @@ internal static class NativePhysicalSceneExporter
         string path = Path.Combine(directory, "native-physical-capture-index.json");
         var merged = new List<PhysicalCaptureReference>();
         var positions = new Dictionary<string, int>();
+        var legacyPositions = new Dictionary<string, int>();
         if (File.Exists(path))
         {
             PhysicalCaptureIndex previous = JsonUtility.FromJson<PhysicalCaptureIndex>(
@@ -1954,10 +1955,10 @@ internal static class NativePhysicalSceneExporter
                     "Existing native physical capture index is invalid: " + path);
             }
             foreach (PhysicalCaptureReference capture in previous.captures)
-                MergeCapture(merged, positions, capture);
+                MergeCapture(merged, positions, legacyPositions, capture);
         }
         foreach (PhysicalCaptureReference capture in captures)
-            MergeCapture(merged, positions, capture);
+            MergeCapture(merged, positions, legacyPositions, capture);
         // Older index versions listed scene-only captures. They cannot be
         // consumed as a physics-complete native Level, so keep only bundles
         // created by the current all-active export path.
@@ -1977,6 +1978,7 @@ internal static class NativePhysicalSceneExporter
     private static void MergeCapture(
         List<PhysicalCaptureReference> captures,
         Dictionary<string, int> positions,
+        Dictionary<string, int> legacyPositions,
         PhysicalCaptureReference capture)
     {
         if (capture == null || string.IsNullOrEmpty(capture.file) ||
@@ -2013,17 +2015,14 @@ internal static class NativePhysicalSceneExporter
         // Uncatalogued scenes (ID -1) remain separate entries.
         string key = capture.source_level_options_id + ":" +
             (capture.bundle_sha256 ?? capture.sha256);
+        string legacyKey = capture.source_level_options_id + ":" + capture.sha256;
         if (capture.source_level_options_id >= 0 && hasBundle)
         {
-            int legacy = captures.FindIndex(previous =>
-                previous.source_level_options_id == capture.source_level_options_id &&
-                previous.sha256 == capture.sha256 &&
-                (string.IsNullOrEmpty(previous.bundle_sha256) ||
-                 string.IsNullOrEmpty(previous.physics_matrix_sha256) ||
-                 string.IsNullOrEmpty(previous.stage_palette_sha256)));
-            if (legacy >= 0)
+            if (legacyPositions.TryGetValue(legacyKey, out int legacy))
             {
                 captures[legacy] = capture;
+                legacyPositions.Remove(legacyKey);
+                positions.Remove(legacyKey);
                 positions[key] = legacy;
                 return;
             }
@@ -2035,7 +2034,11 @@ internal static class NativePhysicalSceneExporter
             return;
         }
         if (capture.source_level_options_id >= 0)
+        {
             positions.Add(key, captures.Count);
+            if (!hasBundle)
+                legacyPositions[legacyKey] = captures.Count;
+        }
         captures.Add(capture);
     }
 
