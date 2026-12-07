@@ -3226,6 +3226,9 @@ def _poca_normalize_staged_focal(parts, vectors, *, prepared_moments=None):
     for part in parts:
         pool = part["pool"]
         count = part["rows"]
+        from bees_poca_compact_observations import SegmentedCompactObservationPool
+        if isinstance(pool,SegmentedCompactObservationPool):
+            pool = pool.subset(np.arange(count,dtype=np.int64))
         stop = int(pool.offsets[count])
         row_ids = np.repeat(np.arange(offset, offset+count, dtype=np.int64),
                             np.diff(pool.offsets[:count+1]))
@@ -4118,7 +4121,7 @@ def _select_poca_ragged_group_obs(
     ]
 
 
-def _poca_compact_features(gather,row_counts,focal_counts):
+def _poca_compact_features(gather,row_counts,focal_counts,*,raw=False):
     """Read narrow structured columns once across a bounded cohort."""
     import numpy as np
     from bees_mlagents_structured_policy import (
@@ -4153,6 +4156,8 @@ def _poca_compact_features(gather,row_counts,focal_counts):
         BEES_CAPABILITY_SPECIAL_PHASE_INDEX,FACTION_INDEX]).T
     movement = ((mobile>0.5)&~(np.isclose(ship_type,BEES_BARGE_SHIP_TYPE_SCALAR,
                                     rtol=0.,atol=1.e-5)&(phase>1.e-6))).astype(np.float32)
+    if raw:
+        return presence,weapon_present,movement,faction
     result = []
     start = 0
     for n,count in zip(row_counts,focal_counts):
@@ -4295,49 +4300,71 @@ def _prepare_poca_typed_cohort(policy,buffers,available):
             grouped.setdefault(table,[]).append((index,rows,lookups))
     bound = min(64*1024**2,max(0,available//4)) if available is not None else 64*1024**2
     result = {}
+    from bees_poca_compact_observations import (
+        SegmentedCompactObservationPool,WeaponSetIndex,wire_observation_identities)
+    if not _is_bees_action_spec(policy.behavior_spec.action_spec):
+        return {}
     for table,records in grouped.items():
-        # Bound the logical dense size of each conversion, even for an
-        # unusually large fleet. Long individual trajectories use the
-        # existing bounded single-trajectory path.
-        start = 0
-        while start<len(records):
-            stop = start
-            count = 0
-            while stop<len(records):
-                rows = len(records[stop][1])
-                if count and (count+rows)*BEES_OBSERVATION_SIZE*4>bound:
-                    break
-                count += rows
-                stop += 1
-                if count*BEES_OBSERVATION_SIZE*4>=bound:
-                    break
-            cohort = records[start:stop]
-            start = stop
+        # A cohort may contain many appearances of the same decision.
+        # Bound the unique physical allocation, not the repeated rows.
+        from collections import deque
+        pending = deque([records])
+        while pending:
+            cohort = pending.popleft()
             if len(cohort)<2:
                 continue
             try:
                 row_ids = np.concatenate([rows for _,rows,_ in cohort])
-                ends = np.cumsum([len(rows) for _,rows,_ in cohort],dtype=np.int64)
-                packed = CompactObservationPool.from_rows(
-                    row_ids,BEES_OBSERVATION_SIZE,max_bytes=bound,table=table,
-                    require_savings=False,segment_ends=ends,return_backing=True)
-                if packed is None:
+                unique,inverse = np.unique(row_ids,return_inverse=True)
+                if len(unique)*BEES_OBSERVATION_SIZE*4>4*bound:
+                    middle = len(cohort)//2
+                    pending.extendleft((cohort[middle:],cohort[:middle]))
                     continue
-                pools,backing = packed
-                counts = [buffers[index].num_experiences for index,_,_ in cohort]
-                moments = (CompactObservationPool.focal_moments_batch(pools,counts,backing=backing)
-                           if policy.network_settings.normalize else [None]*len(pools))
-                features = _poca_cohort_features(pools,backing,counts,workspace)
-                for (index,rows,lookups),pool,n,moment,feature in zip(cohort,pools,counts,moments,features):
-                    part = _prepare_poca_compact_chunk(
-                        policy,pool,n,lookups,bound,table=table,row_ids=rows,
-                        workspace=workspace,prepared_moments=moment,moments_prepared=True,
-                        prepared_features=feature)
-                    if part is not None:
-                        result[index] = part
+                backing = CompactObservationPool.from_rows(
+                    unique,BEES_OBSERVATION_SIZE,max_bytes=bound,table=table,
+                    require_savings=False)
+                if backing is None:
+                    middle = len(cohort)//2
+                    pending.extendleft((cohort[middle:],cohort[:middle]))
+                    continue
+                lookup = backing.cpu_lookup(workspace=workspace)
+                presence,flags,movement,faction = _poca_compact_features(
+                    lambda rows,columns:backing.cpu_gather(rows,columns,lookup),
+                    [len(backing)],[len(backing)],raw=True)
+                weapons = WeaponSetIndex.build([(backing,None)],presence,
+                    max_bytes=min(bound,32*1024**2),retain_keys=True,compact_lookup=lookup)
+                cursor = 0
+                for index,rows,lookups in cohort:
+                    n = buffers[index].num_experiences
+                    selected = inverse[cursor:cursor+len(rows)].astype(np.int32,copy=False)
+                    cursor += len(rows)
+                    pool = SegmentedCompactObservationPool(
+                        [backing],np.zeros(len(selected),dtype=np.int32),selected,
+                        backing.offsets[selected+1]-backing.offsets[selected])
+                    masks = {name:mask[selected] for name,mask in presence.items()}
+                    limits = {}
+                    for name,mask in masks.items():
+                        if name!="parent":
+                            occupied = np.flatnonzero(mask.any(axis=0))
+                            limits[name] = int(occupied[-1])+1 if len(occupied) else 1
+                    occupied = np.flatnonzero(flags[selected].any(axis=0))
+                    limits["entity_weapons"] = int(occupied[-1])+1 if len(occupied) else 1
+                    part_weapons = None
+                    if weapons is not None:
+                        part_weapons = weapons.subset(selected)
+                        part_weapons.keys = weapons.keys
+                        part_weapons.shared_keys = True
+                    result[index] = {
+                        "pool":pool,"rows":n,"groups":lookups,"limits":limits,
+                        "presence":masks,"weapons":part_weapons,
+                        "movement":movement[selected[:n]],"faction":faction[selected[:n]],
+                        "normalization_moments":(pool.focal_moments(n)
+                            if policy.network_settings.normalize else None),
+                        "wire_identities":wire_observation_identities(table,rows),
+                        "fingerprints":None}
             except (MemoryError,RuntimeError):
-                # Earlier successful parts remain authoritative; the
-                # normal single-trajectory path handles any missing ones.
+                # Earlier completed parts remain valid; unprepared
+                # trajectories follow the existing bounded single path.
                 continue
     return result
 

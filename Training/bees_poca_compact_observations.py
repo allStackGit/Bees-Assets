@@ -881,10 +881,41 @@ class SegmentedCompactObservationPool(CompactObservationPool):
     minibatch (or an explicitly admitted GPU replica) is gathered.
     """
     def __init__(self, pools, source, rows, counts):
-        self.pools = tuple(pools)
-        self.source = np.asarray(source,dtype=np.int32)
-        self.rows = np.asarray(rows,dtype=np.int32)
-        self.width = self.pools[0].width
+        # Flatten logical trajectory views into physical storage. One
+        # immutable backing may occur in many trajectory and update maps.
+        source = np.asarray(source,dtype=np.int32)
+        rows = np.asarray(rows,dtype=np.int32)
+        physical = []
+        identities = {}
+        def register(pool):
+            key = id(pool)
+            if key not in identities:
+                identities[key] = len(physical)
+                physical.append(pool)
+            return identities[key]
+        if any(isinstance(pool,SegmentedCompactObservationPool) for pool in pools):
+            owners = np.empty(len(source),dtype=np.int32)
+            local = np.empty(len(rows),dtype=np.int32)
+            order = np.argsort(source,kind="stable")
+            for group in np.split(order,np.flatnonzero(np.diff(source[order]))+1):
+                if not len(group):
+                    continue
+                pool = pools[int(source[group[0]])]
+                selected = rows[group]
+                if isinstance(pool,SegmentedCompactObservationPool):
+                    remap = np.asarray([register(p) for p in pool.pools],dtype=np.int32)
+                    owners[group] = remap[pool.source[selected]]
+                    local[group] = pool.rows[selected]
+                else:
+                    owners[group] = register(pool)
+                    local[group] = selected
+            self.source,self.rows = owners,local
+        else:
+            remap = np.asarray([register(pool) for pool in pools],dtype=np.int32)
+            self.source,self.rows = remap[source],rows
+        self.pools = tuple(physical)
+        self._row_owner_ref = None
+        self.width = pools[0].width
         self.blocks = self.pools[0].blocks
         self.weapon_index = None
         self.feature_counts = None
@@ -995,6 +1026,41 @@ class SegmentedCompactObservationPool(CompactObservationPool):
             result._prepare_resident_index()
         return result
 
+    def copy_prefix_into(self,destination):
+        self.copy_selected_into(np.arange(len(destination),dtype=np.int64),destination)
+
+    def copy_selected_into(self,ids,destination):
+        ids = np.asarray(ids,dtype=np.int64)
+        if len(ids)!=len(destination):
+            raise ValueError("Invalid segmented observation destination.")
+        for start in range(0,len(ids),CHUNK_ROWS):
+            stop = min(len(ids),start+CHUNK_ROWS)
+            self.subset(ids[start:stop]).copy_prefix_into(destination[start:stop])
+
+    def focal_moments(self,count):
+        # Preserve multiplicity of focal decisions without copying blocks.
+        # Shared trajectory views have one backing; other logical unions
+        # use the exact bounded fallback.
+        if len(self.pools)!=1:
+            return self.subset(np.arange(count,dtype=np.int64)).focal_moments(count)
+        pool = self.pools[0]
+        ids = self.rows[:count]
+        _,_,blocks = pool._selection(ids)
+        positions = pool.positions[blocks]
+        values = pool.values.detach().numpy()
+        sums = np.empty((self.blocks,BLOCK),dtype=np.float64)
+        squares = np.empty_like(sums)
+        for col in range(BLOCK):
+            x = values[blocks,col].astype(np.float64)
+            sums[:,col] = np.bincount(positions,weights=x,minlength=self.blocks)
+            np.square(x,out=x)
+            squares[:,col] = np.bincount(positions,weights=x,minlength=self.blocks)
+        mean = sums.reshape(-1)[:self.width]/count
+        square_sum = squares.reshape(-1)[:self.width]
+        if np.isfinite(mean).all() and np.isfinite(square_sum).all():
+            return mean,np.maximum(0.,square_sum-count*mean*mean)
+        return None
+
     def to(self, device):
         if torch.device(device)==self.device:
             return self
@@ -1037,14 +1103,21 @@ class CompactObservationRow:
         self._owner = owner
         self._index = index
 
+    def _resolve(self):
+        pool = self._owner.pool
+        mapping = self._owner.mapping
+        index = self._index if mapping is None else int(mapping[self._index])
+        if isinstance(pool,SegmentedCompactObservationPool):
+            return pool.pools[int(pool.source[index])],int(pool.rows[index])
+        return pool,index
+
     @property
     def pool(self):
-        return self._owner.pool
+        return self._resolve()[0]
 
     @property
     def index(self):
-        mapping = self._owner.mapping
-        return self._index if mapping is None else int(mapping[self._index])
+        return self._resolve()[1]
 
     @property
     def shape(self):
@@ -1371,6 +1444,8 @@ class PreparedObservationChunks:
         self.weapon_keys = {}
         self.weapon_active = []
         self.weapon_metadata_bytes = 0
+        self._weapon_mapping_cache = {}
+        self._physical_pools = set()
 
     @staticmethod
     def fingerprints(pool, *, table=None, row_ids=None):
@@ -1453,7 +1528,14 @@ class PreparedObservationChunks:
                     self.focal[identity] = self.rows+row
         chunk["canonical"] = ids
         self.rows += chunk["rows"]
-        self.nbytes += (pool.nbytes + chunk["groups"].nbytes
+        storage_bytes = 0
+        for physical in (pool.pools if isinstance(pool,SegmentedCompactObservationPool) else (pool,)):
+            if id(physical) not in self._physical_pools:
+                self._physical_pools.add(id(physical))
+                storage_bytes += physical.nbytes
+        if isinstance(pool,SegmentedCompactObservationPool):
+            storage_bytes += pool.source.nbytes+pool.rows.nbytes+pool.offsets.nbytes
+        self.nbytes += (storage_bytes + chunk["groups"].nbytes
                         + sum(mask.nbytes for mask in chunk["presence"].values())
                         + chunk["movement"].nbytes + chunk["faction"].nbytes
                         + (ids.nbytes + len(pool)*256 if ids is not None else 0)
@@ -1464,16 +1546,24 @@ class PreparedObservationChunks:
             # Intern exact occupied weapon-set bit keys during ingestion,
             # so repeated sets across trajectories still share one ID.
             # Bound the extra CPU metadata independently of packed rows.
-            mapping = np.empty(len(weapons.active),dtype=np.int32)
-            for i,key in enumerate(weapons.keys):
-                key = bytes(key)
-                identity = self.weapon_keys.get(key)
-                if identity is None:
-                    identity = len(self.weapon_active)
-                    self.weapon_keys[key] = identity
-                    self.weapon_active.append(weapons.active[i].copy())
-                    self.weapon_metadata_bytes += len(key)+160
-                mapping[i] = identity
+            cached = self._weapon_mapping_cache.get(id(weapons.keys))
+            if cached is not None:
+                mapping = cached[1]
+            else:
+                mapping = np.empty(len(weapons.active),dtype=np.int32)
+                for i,key in enumerate(weapons.keys):
+                    key = bytes(key)
+                    identity = self.weapon_keys.get(key)
+                    if identity is None:
+                        identity = len(self.weapon_active)
+                        self.weapon_keys[key] = identity
+                        self.weapon_active.append(weapons.active[i].copy())
+                        self.weapon_metadata_bytes += len(key)+160
+                    mapping[i] = identity
+                if getattr(weapons,"shared_keys",False):
+                    # Retain the key object to prevent Python ID reuse.
+                    self._weapon_mapping_cache[id(weapons.keys)] = (weapons.keys,mapping)
+                    self.weapon_metadata_bytes += weapons.keys.nbytes+mapping.nbytes
             for ids in weapons.ids.values():
                 valid = ids>=0
                 ids[valid] = mapping[ids[valid]]
@@ -1487,6 +1577,7 @@ class PreparedObservationChunks:
     def _drop_weapons(self):
         self.weapon_keys = None
         self.weapon_active.clear()
+        self._weapon_mapping_cache.clear()
         self.weapon_metadata_bytes = 0
         for chunk in self.chunks:
             chunk.pop("weapon_ids",None)
@@ -1543,6 +1634,10 @@ class PreparedObservationChunks:
         """Assemble the logical pool, optionally retaining existing block storage."""
         if not self.chunks:
             return None
+        # Logical trajectory views already share physical storage. Keep
+        # their final union indexed, including on the CPU fallback.
+        segmented = segmented or any(isinstance(p["pool"],SegmentedCompactObservationPool)
+                                     for p in self.chunks)
         # All focal rows remain distinct PPO samples. Interned group rows
         # resolve to the first equal focal row if present, otherwise an extra.
         remap = np.asarray(self.focal, dtype=np.int64)
