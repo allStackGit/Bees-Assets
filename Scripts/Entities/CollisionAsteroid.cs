@@ -48,7 +48,7 @@ namespace Assets.Scripts.Entities
                     global::RlOneVsOneTrainingBootstrap.OptionsFor(level).HealthRatio)
                 : OriginalHealth;
             Health = EffectiveMaxHealth;
-            transform.parent = Level.Map.Transform;
+            Assets.Scripts.Levels.Level.AttachArenaObject(transform, Level.Map.Transform);
             Level.State.AddObstacle(this);
             MapPointsIndex = Level.Pathfinder.AddObstacle(this);
 
