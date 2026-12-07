@@ -201,6 +201,20 @@ def challenge(
     if not isinstance(slots, dict) or str(team) not in slots:
         raise ValueError("selected run has no real model route for the opponent team")
     slots[str(team)] = learner_slot
+    # A playable challenge enrolls only the trained opponent agents. Keep
+    # their slot's timing override and discard the now-unused self-play
+    # opponent slot, which the native policy metadata correctly rejects.
+    periods = level.get("decision_period_by_model_slot", {})
+    if (not isinstance(periods, dict) or any(
+            not isinstance(slot, str) or not slot.isdecimal() or
+            str(int(slot)) != slot or type(period) is not int or
+            not 1 <= period <= 0xFFFFFFFF
+            for slot, period in periods.items())):
+        raise ValueError("selected Level has invalid per-model decision periods")
+    if periods:
+        level["decision_period_by_model_slot"] = {
+            str(learner_slot): periods[str(learner_slot)]
+        } if str(learner_slot) in periods else {}
     level.pop("groups", None)  # The source scene now has only opponent agents.
     level["scene"] = "challenge.scene.json"
     if (type(run.get("max_rounds")) is not int or
