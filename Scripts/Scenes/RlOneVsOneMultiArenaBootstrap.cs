@@ -22,6 +22,27 @@ internal sealed class RlOneVsOneMultiArenaBootstrap : MonoBehaviour
 
     private Stage _stage;
     private bool _applied;
+    private RlOwnedArenaScheduler _scheduler;
+    private RlMlAgentsArenaExchange _exchange;
+
+    internal const string IndependentArenasFlag = "--bees-independent-arenas";
+    internal static readonly bool IndependentArenasRequested =
+        Array.IndexOf(Environment.GetCommandLineArgs(), IndependentArenasFlag) >= 0;
+
+    internal static bool UsesOwnedArenas(Stage stage) =>
+        IndependentArenasRequested && RlOneVsOneTrainingBootstrap.IsActiveFor(stage);
+
+    internal static void StartOwnedScheduler(Stage stage)
+    {
+        if (!UsesOwnedArenas(stage))
+            return;
+        var bootstrap = stage.GetComponent<RlOneVsOneMultiArenaBootstrap>();
+        if (bootstrap == null || bootstrap._scheduler != null)
+            throw new InvalidOperationException("Independent arena bootstrap is missing or already active.");
+        bootstrap._exchange = new RlMlAgentsArenaExchange();
+        bootstrap._scheduler = new RlOwnedArenaScheduler(stage.Levels, bootstrap._exchange);
+        Debug.Log("Bees independent arena scheduler enabled.");
+    }
 
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
     private static void Install()
@@ -98,6 +119,27 @@ internal sealed class RlOneVsOneMultiArenaBootstrap : MonoBehaviour
     private void Update()
     {
         RlTrainingStageProfile.Tick();
+        if (_scheduler != null)
+        {
+            try
+            {
+                if (_exchange.PollReset())
+                    _scheduler.ResetBoundaries();
+                _scheduler.Pump(Math.Max(1, _stage.Levels.Count * 2));
+                _exchange.Flush();
+            }
+            catch (Exception exception)
+            {
+                Debug.LogException(exception);
+                _scheduler = null;
+                enabled = false;
+                if (!Application.isEditor)
+                    Application.Quit(2);
+                else
+                    throw;
+            }
+            return;
+        }
         if (_applied || _stage == null || !ConfigData.AreAllSettingsLoaded)
         {
             return;
@@ -345,6 +387,18 @@ internal sealed class RlOwnedArenaScheduler
         }
     }
 
+    internal void ResetBoundaries()
+    {
+        if (_pumping)
+            throw new InvalidOperationException("Cannot reset arenas while pumping.");
+        foreach (Slot slot in _slots)
+        {
+            slot.Decisions.Clear();
+            slot.Sequence = checked(slot.Sequence + 1);
+            slot.CurrentPhase = Phase.Discover;
+        }
+    }
+
     // Bounded useful work per call. A full sweep without a state transition
     // means there is no runnable work; return to the host event loop.
     internal int Pump(int maximumTicks)
@@ -399,6 +453,118 @@ internal sealed class RlOwnedArenaScheduler
         {
             _pumping = false;
         }
+    }
+}
+
+/// <summary>
+/// Bind only the explicit Bees extension methods in the pinned ML-Agents
+/// package. Ordinary editor and nontraining builds remain source-compatible
+/// with the stock package. Delegate binding happens once, not per decision.
+/// </summary>
+internal sealed class RlMlAgentsArenaExchange : IRlOwnedArenaExchange
+{
+    private sealed class Obligation
+    {
+        internal ulong Boundary;
+        internal ulong Frame;
+        internal readonly List<RlOneVsOneAgent> Agents = new List<RlOneVsOneAgent>();
+    }
+
+    private readonly Dictionary<Level, Obligation> _obligations =
+        new Dictionary<Level, Obligation>();
+    private readonly Func<bool> _poll, _begin;
+    private readonly Func<ulong> _nextFrame, _completedFrame, _resetFrame;
+    private readonly Action<Unity.MLAgents.Agent> _send, _apply, _discard;
+    internal static Action<Unity.MLAgents.Agent> IncrementAgentStep;
+    private ulong _seenReset;
+
+    private static T Bind<T>(object target, string name) where T : Delegate
+    {
+        var method = target.GetType().GetMethod(name);
+        if (method == null)
+            throw new InvalidOperationException("Missing pinned Bees ML-Agents extension: " + name);
+        return (T)method.CreateDelegate(typeof(T), target);
+    }
+
+    private static Action<Unity.MLAgents.Agent> BindAgent(string name)
+    {
+        var method = typeof(Unity.MLAgents.Agent).GetMethod(name);
+        if (method == null)
+            throw new InvalidOperationException("Missing pinned Bees Agent extension: " + name);
+        return (Action<Unity.MLAgents.Agent>)method.CreateDelegate(typeof(Action<Unity.MLAgents.Agent>));
+    }
+
+    internal RlMlAgentsArenaExchange()
+    {
+        var academy = Unity.MLAgents.Academy.Instance;
+        var communicatorMethod = academy.GetType().GetMethod("BeesArenaCommunicator");
+        if (communicatorMethod == null)
+            throw new InvalidOperationException("Build worker with the Bees ML-Agents arena adapter.");
+        object communicator = communicatorMethod.Invoke(academy, null);
+        _poll = Bind<Func<bool>>(communicator, "BeesArenaPollExchange");
+        _begin = Bind<Func<bool>>(communicator, "BeesArenaBeginExchange");
+        _nextFrame = Bind<Func<ulong>>(communicator, "get_BeesArenaNextSequence");
+        _completedFrame = Bind<Func<ulong>>(communicator, "get_BeesArenaCompletedSequence");
+        _resetFrame = Bind<Func<ulong>>(communicator, "get_BeesArenaResetSequence");
+        _send = BindAgent("BeesArenaSendDecision");
+        _apply = BindAgent("BeesArenaApplyDecision");
+        _discard = BindAgent("BeesArenaDiscardDecision");
+        IncrementAgentStep = BindAgent("BeesArenaIncrementStep");
+        Bind<Action>(academy, "BeesArenaBeginManualStepping")();
+    }
+
+    internal bool PollReset()
+    {
+        _poll();
+        ulong reset = _resetFrame();
+        if (reset == _seenReset)
+            return false;
+        _seenReset = reset;
+        foreach (var entry in _obligations.Values)
+        {
+            foreach (var agent in entry.Agents)
+                _discard(agent);
+            entry.Agents.Clear();
+        }
+        return true;
+    }
+
+    internal void Flush() => _begin();
+
+    public bool TryPublishBoundary(Level arena, ulong sequence,
+        IReadOnlyList<RlOneVsOneAgent> decisions, out bool awaitingActions)
+    {
+        awaitingActions = decisions.Count != 0;
+        if (!awaitingActions)
+            return true;
+        if (!_obligations.TryGetValue(arena, out var entry))
+        {
+            entry = new Obligation();
+            _obligations.Add(arena, entry);
+        }
+        if (entry.Agents.Count != 0)
+            throw new InvalidOperationException("An arena already owns an outstanding action boundary.");
+        entry.Boundary = sequence;
+        entry.Frame = _nextFrame();
+        foreach (var agent in decisions)
+        {
+            _send(agent);
+            entry.Agents.Add(agent);
+        }
+        return true;
+    }
+
+    public bool TryApplyActions(Level arena, ulong sequence)
+    {
+        if (!_obligations.TryGetValue(arena, out var entry) ||
+            entry.Boundary != sequence || entry.Agents.Count == 0)
+            throw new InvalidOperationException("Missing arena action obligation.");
+        if (_completedFrame() < entry.Frame)
+            return false;
+        foreach (var agent in entry.Agents)
+            _apply(agent);
+        entry.Agents.Clear();
+        return true;
     }
 }
 
