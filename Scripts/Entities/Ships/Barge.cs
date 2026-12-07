@@ -120,6 +120,8 @@ namespace Assets.Scripts.Entities.Ships
 
         public override void ClearData()
         {
+            if (Level != null)
+                Level.CancelArenaRoutines(this);
             base.ClearData();
             _chargeLifecycleId++;
             ShipsHit.Clear();
@@ -242,7 +244,7 @@ namespace Assets.Scripts.Entities.Ships
 
                 if ((ship.Health > 0 || Level.State.GameOver) && gameObject.activeSelf)
                 {
-                    StartCoroutine(StopCharge(_chargeLifecycleId));
+                    BeginStopCharge(_chargeLifecycleId);
                 }
             }
         }
@@ -256,6 +258,24 @@ namespace Assets.Scripts.Entities.Ships
 
             SetChargePhase(1);
             return true;
+        }
+
+        // Preserve the original Unity coroutine caller in normal gameplay.
+        // An independently stepped arena resumes the same iterator on its own clock.
+        internal void BeginCharge(Ship target = null, MonoBehaviour coroutineOwner = null)
+        {
+            if (Level != null && Level.HasOwnedSimulationClock)
+                Level.StartArenaRoutine(this, ChargeForward(target));
+            else
+                (coroutineOwner != null ? coroutineOwner : this).StartCoroutine(ChargeForward(target));
+        }
+
+        internal void BeginStopCharge(int lifecycleId = -1, MonoBehaviour coroutineOwner = null)
+        {
+            if (Level != null && Level.HasOwnedSimulationClock)
+                Level.StartArenaRoutine(this, StopCharge(lifecycleId));
+            else
+                (coroutineOwner != null ? coroutineOwner : this).StartCoroutine(StopCharge(lifecycleId));
         }
 
         public IEnumerator ChargeForward(Ship target = null)
@@ -275,7 +295,7 @@ namespace Assets.Scripts.Entities.Ships
             {
                 BargeLoadingChargeAnimation.SetActive(true);
             }
-            yield return _chargeBuildDelay;
+            yield return Level != null && Level.HasOwnedSimulationClock ? (object)ChargeBuildDelaySeconds : _chargeBuildDelay;
 
             if (IsDead || lifecycleId != _chargeLifecycleId)
             {
@@ -312,10 +332,10 @@ namespace Assets.Scripts.Entities.Ships
             }
             CannotChangeMovementOrders = true;
 
-            yield return _chargeDuration;
+            yield return Level != null && Level.HasOwnedSimulationClock ? (object)ChargeDurationSeconds : _chargeDuration;
             if (!IsDead && lifecycleId == _chargeLifecycleId)
             {
-                StartCoroutine(StopCharge(lifecycleId));
+                BeginStopCharge(lifecycleId);
             }
         }
 
@@ -359,7 +379,7 @@ namespace Assets.Scripts.Entities.Ships
                 {
                     ChargingBar.DrainBar();
                 }
-                yield return _chargeCooldown;
+                yield return Level != null && Level.HasOwnedSimulationClock ? (object)ChargeCooldownSeconds : _chargeCooldown;
 
                 if (!IsDead && lifecycleId == _chargeLifecycleId)
                 {
@@ -370,6 +390,8 @@ namespace Assets.Scripts.Entities.Ships
 
         public void ResetCharge()
         {
+            if (Level != null)
+                Level.CancelArenaRoutines(this);
             _chargeLifecycleId++;
             IsCharging = false;
             HasStartedCharging = false;
@@ -411,7 +433,7 @@ namespace Assets.Scripts.Entities.Ships
                 if (WaitingForNewCharge)
                 {
                     WaitingForNewCharge = false;
-                    StartCoroutine(ChargeForward());
+                    BeginCharge();
                 }
             }
         }
