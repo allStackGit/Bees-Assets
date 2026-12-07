@@ -293,6 +293,17 @@ internal sealed class RlOneVsOneEpisodeCoordinator : MonoBehaviour
 
     private void Update()
     {
+        if (_level == null || !_level.HasOwnedSimulationClock)
+            AdvanceArenaUpdate();
+    }
+
+    internal static void AdvanceArenaUpdate(Level level)
+    {
+        GetCoordinator(level, false)?.AdvanceArenaUpdate();
+    }
+
+    private void AdvanceArenaUpdate()
+    {
         using var profile = global::RlTrainingStageProfile.Measure(global::RlTrainingStageProfile.Stage.EpisodeUpdate);
         if (_stage == null || !_stage.IsTrainingNueralNetwork || _level == null || _level.State == null)
         {
