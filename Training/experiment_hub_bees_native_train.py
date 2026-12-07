@@ -2242,7 +2242,7 @@ def main():
                          bootstrap_route_rates={},bootstrap_route_finished=False,recheck_rate=None)
         count=sum(targets)
         pool_enabled = all(sample.get("broker_experience_pool_enabled")==1 for sample in samples)
-        reserve = experience_memory_reserve(memory_limit)
+        reserve = experience_memory_reserve(memory_limit, learner=pool_enabled)
         ram_budget = memory_limit-reserve
         ram_room = max(0, ram_budget-memory["working_set_bytes"])
         queued_bytes = min((sample.get("broker_experience_pool_queued_bytes",0)
@@ -2251,9 +2251,6 @@ def main():
         # cost of an additional Unity player. Never subtract it from the
         # actual free-memory check used to authorize a new allocation.
         working_ratio = max(0, memory["working_set_bytes"]-queued_bytes)/memory_limit
-        pool_has_backlog = pool_enabled and (
-            any(sample.get("broker_pending_remote_experiences",0)>0 for sample in samples)
-            or any(sample.get("upload_pending_batches",0)>0 for sample in samples))
         vram_ratio=leased_vram_ratio(leased_pcis)
         if vram_ratio is None:
             if not state["vram_warning"]:
@@ -2510,7 +2507,7 @@ def main():
             log(f"[Bees adaptive bootstrap] envs={count} experience_supply_rows_per_second={rate:.2f} "
                   f"peak_ram={peak:.1%} peak_vram={peak_vram:.1%}",flush=True)
             # Bootstrap is only a supply screen, not the final optimizer
-            # search. Once a two-window measurement materially regresses
+            # search. Once a two-window measurement stops improving
             # beyond the best of at least three populations, do not spend
             # another full trial escalating into the same contention.
             # The optimizer objective subsequently explores around the
