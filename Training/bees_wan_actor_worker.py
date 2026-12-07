@@ -874,7 +874,6 @@ class _InferenceGraphCache:
         self.evictions = self.memory_skips = self.admission_skips = 0
         self.accesses = 0
         self.last_used = {}
-        self.next_pressure_probe = 0
         self.capture_seconds = 0.0
         self.replay_gpu_seconds = 0.0
         self.replay_samples = 0
@@ -1002,50 +1001,21 @@ class _InferenceGraphCache:
             self.candidates.popitem(last=False)
         pressure = (len(self.entries)>=self.max_entries
                     or torch.cuda.memory_reserved()>self.max_reserved)
-        # Protect the working set: accumulated misses alone are not proof
-        # that a new layout is worth destroying a frequently replayed graph.
-        # Limit expensive allocator trims/replacements to one per 256 calls
-        # under pressure, and replace only a genuinely cold LRU entry.
-        if visits<(32 if pressure else 4):
+        # Capture repeated layouts only while there is headroom. Never
+        # synchronize every inference stream or trim the allocator to
+        # admit a layout on the decision hot path.
+        if pressure:
+            self.admission_skips += 1
             self.eager += 1
             return forward(packed,masks),None
-        if pressure:
-            victim = next(iter(self.entries),None)
-            if (self.accesses<self.next_pressure_probe
-                    or (victim is not None and
-                        self.accesses-self.last_used[victim]<256)):
-                self.admission_skips += 1
-                self.eager += 1
-                return forward(packed,masks),None
-            self.next_pressure_probe = self.accesses+256
-        # Retain bounded private pools on the borrowed GPU; the owner's
-        # process allocator is also capped independently by the supervisor.
-        # Capture only with physical room for a new graph and the existing
-        # learner reserve. Never evict allocations still in flight.
+        if visits<4:
+            self.eager += 1
+            return forward(packed,masks),None
         free,_ = torch.cuda.mem_get_info()
         if free < (1024 if self.overflow else 512)*1024**2:
             self.memory_skips += 1
             self.eager += 1
             return forward(packed,masks),None
-        if torch.cuda.memory_reserved()>self.max_reserved:
-            # First release unused eager allocations; do not evict a
-            # useful capture merely to reclaim ordinary allocator cache.
-            self.synchronize()
-            torch.cuda.empty_cache()
-        if len(self.entries)>=self.max_entries or torch.cuda.memory_reserved()>self.max_reserved:
-            if not self.entries:
-                self.memory_skips += 1
-                self.eager += 1
-                return forward(packed,masks),None
-            self.synchronize()
-            victim,_ = self.entries.popitem(last=False)
-            self.last_used.pop(victim,None)
-            self.evictions += 1
-            torch.cuda.empty_cache()
-            if torch.cuda.memory_reserved()>self.max_reserved:
-                self.memory_skips += 1
-                self.eager += 1
-                return forward(packed,masks),None
         graph = torch.cuda.CUDAGraph()
         capture_started = time.perf_counter()
         try:
@@ -1076,6 +1046,24 @@ class _InferenceGraphCache:
         self.last_used[key] = self.accesses
         self.candidates.pop(key,None)
         return output,host
+
+    def trim_at_policy_boundary(self):
+        # All outstanding decisions have completed before the caller enters
+        # a model mutation boundary. Admit changing workload layouts by
+        # releasing cold captures here, not between live actions.
+        if (not self.entries or not any(v>=32 for v in self.candidates.values())
+                or (len(self.entries)<self.max_entries
+                    and self.torch.cuda.memory_reserved()<=self.max_reserved)):
+            return
+        count=max(1,len(self.entries)//4)
+        for key in tuple(self.entries):
+            if count<=0 or self.accesses-self.last_used.get(key,0)<256:
+                break
+            del self.entries[key]
+            self.last_used.pop(key,None)
+            self.evictions+=1
+            count-=1
+        self.torch.cuda.empty_cache()
 
     def finish_timings(self):
         pending = []
@@ -1761,6 +1749,10 @@ def run_local_inference_owner(directory: Path) -> int:
                 if not output.ready():
                     continue
                 del active[lane]
+                add_stage(device_completion_wall_seconds=time.perf_counter()-submitted,
+                          device_completion_count=1,
+                          completion_queue_wait_wall_seconds=0.0,
+                          completion_queue_wait_count=1)
                 deliver(group,count,output,started,submitted)
                 return True
             if not wait:
@@ -1791,7 +1783,6 @@ def run_local_inference_owner(directory: Path) -> int:
                     else:
                         available=set(range(len(graph_cache.streams)))-active.keys()
                         stream=graph_cache.select_stream(policy,host_plan,available)
-                        stream.wait_stream(torch.cuda.current_stream())
                         with torch.cuda.stream(stream):
                             output=_evaluate_structured_inference(
                                 policy,combined,ids,graph_cache,defer=True,
@@ -1886,14 +1877,31 @@ def run_local_inference_owner(directory: Path) -> int:
                 continue
             # A policy bind, retirement or snapshot replacement cannot
             # change model storage until all earlier actions are delivered.
-            if first[1][0] != "infer":
+            command=first[1][0]
+            snapshot_mutates=(command=="snapshot-ready" and first[1][2]=="ready"
+                and first[1][4] is None
+                and any(binding[0]!="prefetch"
+                        for _,binding,_ in snapshot_waiters.get(first[1][1],())))
+            mutates=(command not in ("infer","stats","prefetch","snapshot-ready")
+                     or snapshot_mutates)
+            if mutates:
                 while retire_wave(wait=True):
                     pass
                 close_primary_lease()
                 graph_cache.finish_timings()
+                # Trimming is safe after every prior decision has retired.
+                # Borrowed devices retain their separate ownership rules.
+                if not overflow:
+                    with try_overflow_gpu() as admitted:
+                        if admitted:
+                            graph_cache.trim_at_policy_boundary()
                 identities_dirty = True
-            elif identities_dirty:
+            elif command=="infer" and identities_dirty:
                 refresh_batch_identities()
+                # New/updated weights were written on the default stream.
+                # Establish this dependency once per policy boundary.
+                for stream in graph_cache.streams:
+                    stream.wait_stream(torch.cuda.current_stream())
                 identities_dirty = False
             # Wait for execution capacity BEFORE choosing batch membership.
             # Requests arriving while all credits are occupied then join
