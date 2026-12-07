@@ -468,7 +468,10 @@ impl CombatWorld {
     pub fn restore_turret_target_asteroid(
         &mut self, ship_id: i64, slot: usize, target_id: i64,
     ) -> Result<(), CombatWorldError> {
-        if self.live_automatic_asteroid(target_id).is_none() {
+        // Scene construction is ordered by entity ID, so the asteroid can
+        // be scheduled for insertion after its owning ship. The snapshot
+        // parser validates the source ID; aiming rechecks liveness at runtime.
+        if target_id <= 0 {
             return Err(CombatWorldError::InvalidObstacle);
         }
         let mount = self.ship_weapons.get_mut(&ship_id)

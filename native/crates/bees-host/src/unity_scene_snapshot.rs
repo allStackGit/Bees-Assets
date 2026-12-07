@@ -6320,6 +6320,9 @@ impl NativePhysicalScene {
             .filter(|obstacle| obstacle.kind == "full-asteroid")
             .map(|obstacle| obstacle.entity_id)
             .collect::<HashSet<_>>();
+        let source_ship_sides = raw.ships.iter()
+            .map(|ship| (ship.entity_id, ship.side))
+            .collect::<HashMap<_, _>>();
         let mut entities = Vec::with_capacity(
             raw.ships.len().saturating_add(raw.obstacles.len())
                 .saturating_add(raw.map_objects.len())
@@ -6556,6 +6559,9 @@ impl NativePhysicalScene {
                     weapon.targeting_passes > 3 ||
                     weapon.target_ship_id < 0 ||
                     (weapon.is_firing_manually && weapon.target_ship_id != 0) ||
+                    (weapon.target_ship_id > 0 &&
+                        source_ship_sides.get(&weapon.target_ship_id)
+                            .is_none_or(|&side| side == ship.side)) ||
                     weapon.target_asteroid_id < 0 ||
                     (weapon.target_asteroid_id > 0 &&
                         (!source_asteroid_ids.contains(&weapon.target_asteroid_id) ||
