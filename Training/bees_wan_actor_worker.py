@@ -1047,13 +1047,16 @@ class _InferenceGraphCache:
         self.candidates.pop(key,None)
         return output,host
 
+    def needs_boundary_trim(self):
+        return (bool(self.entries) and any(v>=32 for v in self.candidates.values())
+                and (len(self.entries)>=self.max_entries
+                     or self.torch.cuda.memory_reserved()>self.max_reserved))
+
     def trim_at_policy_boundary(self):
         # All outstanding decisions have completed before the caller enters
         # a model mutation boundary. Admit changing workload layouts by
         # releasing cold captures here, not between live actions.
-        if (not self.entries or not any(v>=32 for v in self.candidates.values())
-                or (len(self.entries)<self.max_entries
-                    and self.torch.cuda.memory_reserved()<=self.max_reserved)):
+        if not self.needs_boundary_trim():
             return
         count=max(1,len(self.entries)//4)
         for key in tuple(self.entries):
@@ -1685,6 +1688,7 @@ def run_local_inference_owner(directory: Path) -> int:
     # owned until the D2H completion event has been observed and decoded.
     active = {}
     input_slots = [{} for _ in graph_cache.streams]
+    streams_need_weight_fence = True
     primary_lease = PrimaryInferenceLease()
 
     def close_primary_lease():
@@ -1761,6 +1765,7 @@ def run_local_inference_owner(directory: Path) -> int:
         return False
 
     def launch_cohort(key,group,combined,ids,host_plan,assembly_started,input_slot):
+        nonlocal streams_need_weight_fence
         lease_started=time.perf_counter()
         try:
             with primary_lease.slot() as admitted:
@@ -1776,6 +1781,12 @@ def run_local_inference_owner(directory: Path) -> int:
                     return
                 policy=policies[key]
                 stage_cpu=time.thread_time()
+                # Weight publication occurs on the default stream. Fence
+                # each execution stream once, under the actual device lease.
+                if streams_need_weight_fence:
+                    for stream in graph_cache.streams:
+                        stream.wait_stream(torch.cuda.current_stream())
+                    streams_need_weight_fence=False
                 with torch.inference_mode():
                     if getattr(policy,"bees_batch_inference_safe",False):
                         info=policy.get_action(combined.dense() if isinstance(combined,CompactLocalDecisions) else combined,0)
@@ -1891,17 +1902,14 @@ def run_local_inference_owner(directory: Path) -> int:
                 graph_cache.finish_timings()
                 # Trimming is safe after every prior decision has retired.
                 # Borrowed devices retain their separate ownership rules.
-                if not overflow:
+                if not overflow and graph_cache.needs_boundary_trim():
                     with try_overflow_gpu() as admitted:
                         if admitted:
                             graph_cache.trim_at_policy_boundary()
                 identities_dirty = True
+                streams_need_weight_fence = True
             elif command=="infer" and identities_dirty:
                 refresh_batch_identities()
-                # New/updated weights were written on the default stream.
-                # Establish this dependency once per policy boundary.
-                for stream in graph_cache.streams:
-                    stream.wait_stream(torch.cuda.current_stream())
                 identities_dirty = False
             # Wait for execution capacity BEFORE choosing batch membership.
             # Requests arriving while all credits are occupied then join
@@ -2256,6 +2264,7 @@ def run_local_inference_owner(directory: Path) -> int:
                     close_primary_lease()
                     collect_unused()
                     identities_dirty = True
+                    streams_need_weight_fence = True
             now = time.monotonic()
             publish_statistics(now,memory_changed=shared_primary or overflow)
             if now - window_start >= 30:
