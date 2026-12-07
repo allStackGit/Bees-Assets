@@ -4902,6 +4902,11 @@ impl NativePhysicalScene {
         if !removed.is_empty() {
             self.entities.retain(|entity| !removed.contains(&entity.entity_id()));
             self.source_static_discovery_values.retain(|id, _| !removed.contains(id));
+            for discovery in &mut self.initial_discovery {
+                discovery.obstacle_ids.retain(|id| !removed.contains(id));
+                discovery.mining_asteroid_ids.retain(|id| !removed.contains(id));
+                discovery.map_object_ids.retain(|id| !removed.contains(id));
+            }
         }
         for entity in &mut self.entities {
             if let NativeAuthoredEntity::Ship(ship) = entity {
@@ -4958,6 +4963,9 @@ impl NativePhysicalScene {
         if !omitted_ship_ids.is_empty() {
             self.entities.retain(|entity|
                 !omitted_ship_ids.contains(&entity.entity_id()));
+            for discovery in &mut self.initial_discovery {
+                discovery.ship_ids.retain(|id| !omitted_ship_ids.contains(id));
+            }
             self.source_squads.retain(|squad|
                 !omitted_squads.contains(&squad.item_id));
             for id in omitted_ship_ids {
