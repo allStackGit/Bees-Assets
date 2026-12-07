@@ -78,7 +78,7 @@ mod saved_squad_formation;
 mod native_squad_merge;
 pub use saved_squad_formation::{NativeSavedSquadFormation, NativeSquadFormationKind};
 
-const SNAPSHOT_VERSION: u32 = 46;
+const SNAPSHOT_VERSION: u32 = 47;
 
 /// Uranus II scripts six physical MiningAsteroids and then moves each
 /// source-owned collider to a particular location before play. Use the
@@ -1244,6 +1244,10 @@ struct UnityScriptedCommand {
     range: f32,
     #[serde(default)]
     target_squad_item_id: i64,
+    #[serde(default)]
+    target_entity_id: i64,
+    #[serde(default)]
+    target_entity_ids: Vec<i64>,
 }
 
 #[derive(Deserialize)]
@@ -8006,6 +8010,14 @@ impl NativePhysicalScene {
                 }
                 let mut orders = Vec::with_capacity(squad.initial_scripted_queue.len());
                 for command in &squad.initial_scripted_queue {
+                    if command.target_entity_id != 0 &&
+                        (raw.schema_version < 47 || command.kind != "full-retreat") {
+                        return Err(NativeSnapshotError::InvalidScriptedQueue);
+                    }
+                    if !command.target_entity_ids.is_empty() &&
+                        (raw.schema_version < 47 || command.kind != "heal") {
+                        return Err(NativeSnapshotError::InvalidScriptedQueue);
+                    }
                     let order = match command.kind.as_str() {
                         "move-to-point" if command.target_squad_item_id == 0 && command.range == 0.0 =>
                             crate::policy_only_metadata::NativeScriptedOrder::MoveToPoint {
@@ -8076,6 +8088,29 @@ impl NativePhysicalScene {
                                 human_side: raw.human_side,
                             }
                         }
+                        "full-retreat" if raw.schema_version >= 47 &&
+                            command.target_entity_id > 0 && command.target_squad_item_id == 0 &&
+                            command.target_entity_ids.is_empty() &&
+                            command.range == 0.0 && command.destination.x == 0.0 &&
+                            command.destination.y == 0.0 &&
+                            ship_types.get(&command.target_entity_id) == Some(&20) &&
+                            ship_sides.get(&command.target_entity_id) == Some(&squad.side) =>
+                            crate::policy_only_metadata::NativeScriptedOrder::FullRetreat {
+                                warp_gate_id: command.target_entity_id,
+                            },
+                        "heal" if raw.schema_version >= 47 &&
+                            command.target_entity_id == 0 && command.target_squad_item_id == 0 &&
+                            !command.target_entity_ids.is_empty() &&
+                            command.target_entity_ids.len() <= 256 && command.range == 0.0 &&
+                            command.destination.x == 0.0 && command.destination.y == 0.0 &&
+                            command.target_entity_ids.iter().all(|id|
+                                ship_types.get(id) == Some(&2) &&
+                                ship_sides.get(id) == Some(&squad.side)) =>
+                            crate::policy_only_metadata::NativeScriptedOrder::Heal {
+                                beehive_ids: std::sync::Arc::from(
+                                    command.target_entity_ids.clone(),
+                                ),
+                            },
                         _ => return Err(NativeSnapshotError::InvalidScriptedQueue),
                     };
                     if !order.valid() {

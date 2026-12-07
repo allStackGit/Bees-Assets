@@ -494,6 +494,8 @@ internal static class NativePhysicalSceneExporter
         public Vector2 destination;
         public float range;
         public long target_squad_item_id;
+        public long target_entity_id;
+        public List<long> target_entity_ids = new List<long>();
     }
 
     [Serializable]
@@ -580,7 +582,7 @@ internal static class NativePhysicalSceneExporter
     [Serializable]
     private sealed class PhysicalScene
     {
-        public int schema_version = 46;
+        public int schema_version = 47;
         public SourceTargetingContext targeting_context;
         public int source_frame_count = Time.frameCount;
         // Stage.Pool.ItemCount is the source's shared next-identity
@@ -1759,6 +1761,27 @@ internal static class NativePhysicalSceneExporter
             command.CommandType == ConfigData.CommandTypes.Scouting &&
             !command.HasEnemy)
             return new SourceScriptedCommand { kind = "scouting" };
+
+        if (command is FullRetreat retreat &&
+            command.CommandType == ConfigData.CommandTypes.FullRetreat &&
+            !command.HasEnemy && retreat.TargetWarpGate != null &&
+            !retreat.TargetWarpGate.IsDead && retreat.TargetWarpGate.Level == level &&
+            retreat.TargetWarpGate.Side == squad.Side && retreat.TargetWarpGate.Id > 0)
+            return new SourceScriptedCommand {
+                kind = "full-retreat",
+                target_entity_id = retreat.TargetWarpGate.Id,
+            };
+
+        if (command is Heal heal &&
+            command.CommandType == ConfigData.CommandTypes.Heal &&
+            !command.HasEnemy && heal.TargetBeehives != null &&
+            heal.TargetBeehives.Count > 0 && heal.TargetBeehives.All(beehive =>
+                beehive != null && !beehive.IsDead && beehive.Level == level &&
+                beehive.Side == squad.Side && beehive.Id > 0))
+            return new SourceScriptedCommand {
+                kind = "heal",
+                target_entity_ids = heal.TargetBeehives.Select(beehive => beehive.Id).ToList(),
+            };
 
         if (command is Retreat &&
             command.CommandType == ConfigData.CommandTypes.Retreat &&
