@@ -306,6 +306,8 @@ namespace Assets.Scripts.Entities.Ships
             Body.linearVelocity = Vector2.zero;
             base.Deactivate();
             StopAllCoroutines();
+            if (Level != null)
+                Level.CancelArenaRoutines(this);
             if (HasWeapons)
             {
                 for (int i = 0; i < Weapons.Count; i++)
