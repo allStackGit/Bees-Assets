@@ -9,9 +9,8 @@ using UnityEngine;
 using UnityEngine.SceneManagement;
 
 /// <summary>
-/// Opt-in process-local arena parallelism for the dedicated RL training scene. The existing training
-/// bootstrap remains the source of truth for every gameplay/training setting; this component only
-/// raises Stage.LevelCount and gives the additional Levels non-overlapping world-space origins.
+/// Process-local independent arena scheduling for dedicated RL training. The existing training
+/// bootstrap remains the source of truth for gameplay/training settings.
 /// </summary>
 [DefaultExecutionOrder(-9999)]
 internal sealed class RlOneVsOneMultiArenaBootstrap : MonoBehaviour
@@ -25,16 +24,9 @@ internal sealed class RlOneVsOneMultiArenaBootstrap : MonoBehaviour
     private RlOwnedArenaScheduler _scheduler;
     private RlMlAgentsArenaExchange _exchange;
 
-    internal const string IndependentArenasFlag = "--bees-independent-arenas";
-    internal static readonly bool IndependentArenasRequested =
-#if BEES_INDEPENDENT_ARENA_PLAYER
-        true;
-#else
-        Array.IndexOf(Environment.GetCommandLineArgs(), IndependentArenasFlag) >= 0;
-#endif
-
     internal static bool UsesOwnedArenas(Stage stage) =>
-        IndependentArenasRequested && RlOneVsOneTrainingBootstrap.IsActiveFor(stage);
+        RlOneVsOneTrainingBootstrap.IsActiveFor(stage) &&
+        !RlOneVsOneTrainingBootstrap.ObserveRealtimeRequested;
 
     internal static void StartOwnedScheduler(Stage stage)
     {
