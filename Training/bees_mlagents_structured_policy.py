@@ -1413,8 +1413,17 @@ class CompactLocalDecisions:
 
 def prepare_packed_inference(policy, observations, *, compact=False, graph_buckets=False,
                              action_mask=None, compact_observations=None,
-                             padded_batch_size=None, allow_cpu=False):
-    """Construct only the host-side observation plan, without a GPU lease."""
+                             padded_batch_size=None, allow_cpu=False, host_buffers=None):
+    """Construct the host plan; optional caller-owned storage survives until D2H."""
+    def pinned(name, size, dtype):
+        if host_buffers is None:
+            return torch.empty(size,dtype=dtype,device="cpu",pin_memory=True)
+        storage=host_buffers.get(name)
+        if storage is None or storage.numel()<size or storage.dtype!=dtype:
+            capacity=1 << max(0,(size-1).bit_length()) if size else 1
+            storage=torch.empty(capacity,dtype=dtype,device="cpu",pin_memory=True)
+            host_buffers[name]=storage
+        return storage[:size]
     import numpy as np
     actor = getattr(policy, "actor", None)
     body = getattr(actor, "network_body", None)
@@ -1542,10 +1551,9 @@ def prepare_packed_inference(policy, observations, *, compact=False, graph_bucke
         # The dispatcher writes directly into allocator-owned pinned
         # memory. The GPU submission lane can issue DMA immediately,
         # without a second host copy or waiting for an older staging slot.
-        index_storage = torch.empty(sum(graph_index_lengths.get(name,len(a))
+        index_storage = pinned("indices",sum(graph_index_lengths.get(name,len(a))
                                     for name,a in arrays)
-                                +sum(len(a) for _,a,_ in segments),
-                                    dtype=torch.int64,device="cpu",pin_memory=True)
+                                +sum(len(a) for _,a,_ in segments),torch.int64)
         index_values = index_storage.numpy()
         offset = 0
         for i,(name,array) in enumerate(arrays):
@@ -1591,8 +1599,8 @@ def prepare_packed_inference(policy, observations, *, compact=False, graph_bucke
             from math import prod
             shapes = {name:graph_shapes.get(name,value.shape)
                       for name,value in features.items()}
-            feature_storage = torch.empty(sum(prod(shape) for shape in shapes.values()),
-                                          dtype=torch.float32,device="cpu",pin_memory=True)
+            feature_storage = pinned("features",sum(prod(shape) for shape in shapes.values()),
+                                     torch.float32)
             flat_values = feature_storage.numpy()
             offset = 0
             for name,value in features.items():
