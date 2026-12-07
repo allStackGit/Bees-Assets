@@ -920,8 +920,15 @@ class SegmentedCompactObservationPool(CompactObservationPool):
         values = torch.empty((len(positions)+1,BLOCK),dtype=torch.float32,
                              device=target,pin_memory=pin and target.type=="cpu")
         values[-1].zero_()
+        from bees_native_observation_pack import compact_block_gatherer
+        native_gather = compact_block_gatherer(
+            self.pools,self.source,self.rows,ids,offsets)
 
         def gather(first,last,destination_values):
+            if native_gather is not None:
+                native_gather(first,last,positions[int(offsets[first]):int(offsets[last])],
+                              destination_values)
+                return
             # All destinations are relative to one contiguous output slab.
             # Group only this slab's rows by source, not the entire update.
             base = int(offsets[first])

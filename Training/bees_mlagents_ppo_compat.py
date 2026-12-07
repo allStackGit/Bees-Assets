@@ -4501,21 +4501,24 @@ def _take_prepared_poca_observations(policy, buffer, size, groupmate_counts):
         except (MemoryError,RuntimeError):
             return None
         print(f"[Bees PPO compact] recovered full staged coverage rows={size}",flush=True)
-    _,available = _poca_cpu_resources()
-    # finish() copies compressed blocks, not the full dense observation
-    # matrix. Reserve for that bounded copy rather than demand room for
-    # the much larger cache which this path is intended to avoid.
+    from mlagents.torch_utils import default_device
+    from bees_native_observation_pack import available as native_gather_available
+    # Native gathering can stream directly into the admitted GPU pool or
+    # selected pinned minibatch slabs. Avoid allocating a full host union
+    # before the GPU copy. Other devices retain the contiguous fast path.
     result = None
-    if available is None or prepared.nbytes <= max(0,available-512*1024**2):
-        try:
-            result = prepared.finish()
-        except (MemoryError,RuntimeError):
-            pass
-    if result is None:
-        # A second complete compact allocation is optional. Keep the
-        # existing immutable chunks and gather only selected PPO rows.
+    if default_device().type=="cuda" and native_gather_available():
         result = prepared.finish_segmented()
-        print(f"[Bees PPO compact] using segmented storage rows={size}",flush=True)
+    else:
+        _,available = _poca_cpu_resources()
+        if available is None or prepared.nbytes <= max(0,available-512*1024**2):
+            try:
+                result = prepared.finish()
+            except (MemoryError,RuntimeError):
+                pass
+        if result is None:
+            result = prepared.finish_segmented()
+            print(f"[Bees PPO compact] using segmented storage rows={size}",flush=True)
     if result is None or not np.array_equal((result["groups"]>=0).sum(axis=1),groupmate_counts):
         return None
     try:

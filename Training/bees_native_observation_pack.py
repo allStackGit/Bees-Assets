@@ -141,6 +141,39 @@ int scalar_blocks(const uint8_t *bitmap, const uint8_t *source,
     return 1;
 }
 
+/* Copy selected immutable observation blocks directly into the final slab.
+ * The logical union supplies source-pool and row indices; no per-slab sort,
+ * expanded block-index vector or NumPy scatter is required. */
+int gather_block_rows(const int32_t *owners, const int32_t *rows,
+                      int64_t logical_rows, const int64_t *ids,
+                      int64_t n, const int64_t *dest_offsets,
+                      const int64_t *source_rows, int64_t npools,
+                      const int64_t *const *offsets,
+                      const uint16_t *const *positions,
+                      const uint32_t *const *values,
+                      uint16_t *dest_positions, uint32_t *dest_values) {
+    int64_t base=dest_offsets[0];
+    for (int64_t r=0; r<n; ++r) {
+        int64_t id=ids[r];
+        if (id<0 || id>=logical_rows) return 0;
+        int32_t owner=owners[id], row=rows[id];
+        if (owner<0 || owner>=npools || row<0 || row>=source_rows[owner])
+            return 0;
+        int64_t first=offsets[owner][row], end=offsets[owner][row+1];
+        int64_t dest=dest_offsets[r]-base;
+        int64_t count=end-first;
+        if (count<0 || dest<0 || dest_offsets[r+1]-dest_offsets[r]!=count)
+            return 0;
+        if (count) {
+            memcpy(dest_positions+dest,positions[owner]+first,
+                   (size_t)count*sizeof(uint16_t));
+            memcpy(dest_values+dest*32,values[owner]+first*32,
+                   (size_t)count*32*sizeof(uint32_t));
+        }
+    }
+    return 1;
+}
+
 #include <math.h>
 
 /* Sources are part-major, then family-major. Descriptors hold source row
@@ -269,6 +302,9 @@ def _library():
         native.scalar_blocks.argtypes=[_PTR,_PTR,_PTR,_I64,_I64,_I64,
                                        _PTR,_I64,_PTR,_PTR,_PTR,_I64,_PTR,_PTR]
         native.scalar_blocks.restype=_INT
+        native.gather_block_rows.argtypes=[_PTR,_PTR,_I64,_PTR,_I64,_PTR,
+                                           _PTR,_I64,_PTR,_PTR,_PTR,_PTR,_PTR]
+        native.gather_block_rows.restype=_INT
         print("[Bees native packing] C observation packer enabled.",flush=True)
         return native
     except (OSError,subprocess.SubprocessError) as exc:
@@ -378,6 +414,38 @@ def pack_scalar_blocks(table, rows, *, max_bytes, require_savings, segment_ends=
     else:
         values[-1].fill(0)
     return True,(offsets,positions,values)
+
+
+def compact_block_gatherer(pools, owners, rows, ids, offsets):
+    """Create one native gather descriptor, reused across bounded GPU slabs."""
+    native=_library()
+    if native is None:
+        return None
+    owners=np.require(owners,dtype=np.int32,requirements=["C","A"])
+    rows=np.require(rows,dtype=np.int32,requirements=["C","A"])
+    ids=np.require(ids,dtype=np.int64,requirements=["C","A"])
+    offsets=np.require(offsets,dtype=np.int64,requirements=["C","A"])
+    if any(pool.device.type!="cpu" or pool.offsets.dtype!=np.int64
+           or not pool.offsets.flags.c_contiguous or not pool.offsets.flags.aligned
+           or pool.positions.dtype!=np.uint16 or not pool.positions.flags.c_contiguous
+           or not pool.positions.flags.aligned or not pool.values.is_contiguous()
+           for pool in pools):
+        return None
+    counts=np.asarray([len(pool) for pool in pools],dtype=np.int64)
+    source_offsets=(_PTR*len(pools))(*(pool.offsets.ctypes.data for pool in pools))
+    source_positions=(_PTR*len(pools))(*(pool.positions.ctypes.data for pool in pools))
+    source_values=(_PTR*len(pools))(*(pool.values.data_ptr() for pool in pools))
+
+    def gather(first,last,positions,values):
+        # The closure holds the source storage alive until the synchronous
+        # native call returns, including when a pinned output slab is used.
+        if not native.gather_block_rows(
+                owners.ctypes.data,rows.ctypes.data,len(owners),
+                ids[first:last].ctypes.data,last-first,offsets[first:last+1].ctypes.data,
+                counts.ctypes.data,len(pools),source_offsets,source_positions,source_values,
+                positions.ctypes.data,values.ctypes.data):
+            raise RuntimeError("Invalid compact observation gather map.")
+    return gather
 
 
 def _graph_scratch(scratch,key,shape,dtype):
