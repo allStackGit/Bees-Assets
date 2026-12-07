@@ -24,6 +24,7 @@ const SOURCE_MAP_BORDER_ALPHA: u8 = 210;
 pub(crate) struct BeaconAlertWorkspace {
     pub alerts: HashSet<i64>,
     beacon_ids: HashSet<i64>,
+    beacons: Vec<(usize, i64, i32, Vec2, f32)>,
     grid: HashMap<(i32, i32), Vec<usize>>,
     overflow: Vec<usize>,
     candidates: Vec<usize>,
@@ -69,15 +70,18 @@ pub(crate) fn beacon_alerts_for(
         }
         return (candidates, hull_tests, 0);
     }
-    let beacons: Vec<_> = ships.iter().enumerate().filter_map(|(index, (ship, body))| {
+    workspace.beacons.clear();
+    let beacon_ids = &workspace.beacon_ids;
+    let beacons = &mut workspace.beacons;
+    beacons.extend(ships.iter().enumerate().filter_map(|(index, (ship, body))| {
         let id = ship.entity_id;
-        if !workspace.beacon_ids.contains(&id) ||
+        if !beacon_ids.contains(&id) ||
             ship.ship_type != bees_sim::ship_assets::BEACON_TYPE { return None; }
         let radius = view.player_authority.player_fog_vision_radius(id)?;
         (radius.is_finite() && radius > 0.0)
             .then_some((index, id, ship.side, body.motion.position, radius))
-    }).collect();
-    if beacons.is_empty() { return (0, 0, 0); }
+    }));
+    if workspace.beacons.is_empty() { return (0, 0, 0); }
 
     const CELL: f32 = 128.0;
     const MAX_BODY_CELLS: i64 = 64;
@@ -92,7 +96,7 @@ pub(crate) fn beacon_alerts_for(
     workspace.overflow.clear();
     workspace.candidates.clear();
     let mut indexed_cells = 0;
-    if beacons.len() > 1 {
+    if workspace.beacons.len() > 1 {
         for (index, (_, body)) in ships.iter().enumerate() {
             let Some(bounds) = body.primary_bounds() else {
                 workspace.overflow.push(index);
@@ -126,8 +130,9 @@ pub(crate) fn beacon_alerts_for(
 
     let mut candidate_count = 0;
     let mut hull_tests = 0;
-    for &(beacon_index, beacon_id, side, origin, radius) in &beacons {
-        let indices: &[usize] = if beacons.len() == 1 {
+    for beacon_index in 0..workspace.beacons.len() {
+        let (ship_index, beacon_id, side, origin, radius) = workspace.beacons[beacon_index];
+        let indices: &[usize] = if workspace.beacons.len() == 1 {
             workspace.candidates.clear();
             workspace.candidates.extend(0..ships.len());
             &workspace.candidates
@@ -161,7 +166,7 @@ pub(crate) fn beacon_alerts_for(
         candidate_count += indices.len();
         let radius_squared = radius * radius;
         for &index in indices {
-            if index == beacon_index { continue; }
+            if index == ship_index { continue; }
             let (enemy, body) = ships[index];
             if enemy.side == side { continue; }
             hull_tests += 1;
