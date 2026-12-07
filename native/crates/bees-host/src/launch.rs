@@ -11801,6 +11801,12 @@ fn restart_library_career(save_root: &Path, games: &[&NativeLibraryGame]) -> Res
     let base = career_saves::library_base(save_root, &game.kind, &game.id);
     let started = Instant::now();
     let generation = career_saves::restart(&base)?;
+    if game.kind == "campaign" {
+        match bees_host::presentation::NativeControls::load_for_profile(Some(save_root)) {
+            Ok(mut controls) => controls.reset_build_interface_intro(),
+            Err(error) => eprintln!("Could not reset Shipyard introduction progress: {error}"),
+        }
+    }
     println!("{}", json!({
         "kind": "native_library_career_restarted", "game_id": game.id, "game_kind": game.kind,
         "generation": generation, "commit_wall_seconds": started.elapsed().as_secs_f64(),

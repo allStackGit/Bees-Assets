@@ -516,6 +516,8 @@ struct BattleViewPreferences {
     campaign_tooltips: Option<bool>,
     has_seen_carrier_intro: bool,
     has_seen_build_interface: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    build_interface_intro_override: Option<bool>,
     /// Render pacing only; deterministic physics and PPO step cadence are
     /// independent of the user's presentation frame rate.
     render_fps: Option<u32>,
@@ -868,15 +870,32 @@ impl NativeControls {
     }
 
     pub(crate) fn has_seen_build_interface(&self) -> bool {
-        self.camera.has_seen_build_interface || self.imported_view.has_seen_build_interface
+        self.camera.build_interface_intro_override.unwrap_or(
+            self.camera.has_seen_build_interface || self.imported_view.has_seen_build_interface,
+        )
     }
 
     pub(crate) fn complete_build_interface_intro(&mut self) {
         if self.has_seen_build_interface() { return; }
+        let previous_override = self.camera.build_interface_intro_override;
         self.camera.has_seen_build_interface = true;
+        self.camera.build_interface_intro_override = Some(true);
         if let Err(error) = self.save_view_preferences() {
             self.camera.has_seen_build_interface = false;
+            self.camera.build_interface_intro_override = previous_override;
             eprintln!("Could not save Shipyard introduction progress: {error}");
+        }
+    }
+
+    pub(crate) fn reset_build_interface_intro(&mut self) {
+        let previous_seen = self.camera.has_seen_build_interface;
+        let previous_override = self.camera.build_interface_intro_override;
+        self.camera.has_seen_build_interface = false;
+        self.camera.build_interface_intro_override = Some(false);
+        if let Err(error) = self.save_view_preferences() {
+            self.camera.has_seen_build_interface = previous_seen;
+            self.camera.build_interface_intro_override = previous_override;
+            eprintln!("Could not reset Shipyard introduction progress: {error}");
         }
     }
 
