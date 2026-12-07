@@ -355,6 +355,9 @@ internal static class NativePhysicalSceneExporter
         public string kind;
         public long entity_id;
         public string prefab_name;
+        // Identifies composite source artwork whose child renderers are
+        // packaged in the native terrain sprite catalog.
+        public string visual_prefab_guid;
         public int prefab_number;
         public int speed, health, effective_max_health;
         public int half_seconds;
@@ -1981,6 +1984,8 @@ internal static class NativePhysicalSceneExporter
         var entity = new SourceObstacle {
             entity_id = obstacle.Id,
             prefab_name = prefab.name,
+            visual_prefab_guid = AssetDatabase.AssetPathToGUID(
+                AssetDatabase.GetAssetPath(prefab)),
             // A map-authored obstacle may have a nested parent. The
             // physical world and native simulation both use Level-local
             // coordinates, not the immediate parent-local transform.

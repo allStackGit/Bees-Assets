@@ -1245,6 +1245,8 @@ struct UnityObstacle {
     kind: String,
     entity_id: i64,
     prefab_name: String,
+    #[serde(default)]
+    visual_prefab_guid: Option<String>,
     prefab_number: u8,
     speed: i32,
     health: i32,
@@ -7305,7 +7307,10 @@ impl NativePhysicalScene {
                         ),
                         source_visual: source_visual.clone(),
                         kills_ships_on_contact: obstacle.kills_ships_on_contact,
-                        source_terrain_visual: None,
+                        source_terrain_visual: (obstacle.is_map_border != Some(true) &&
+                            obstacle.visual_prefab_guid.as_deref() ==
+                                Some("ae1039ce8a41d7444af952a5f2b8d702"))
+                            .then_some(1),
                     }
                 },
                 "circle" => {
