@@ -5469,6 +5469,10 @@ class ActorSession:
             return frozenset(self._upload_blocked_since) | self._pool_blocked_workers
 
     def _blocked_upload_workers(self):
+        # The OS sample can involve filesystem reads. Never hold the
+        # uploader's queue/accounting lock across them.
+        memory = self._experience_pool_memory
+        pressure = memory is not None and memory.sample() <= memory.reserve
         with self._upload_pending_lock:
             if self._upload_wake_pending:
                 self._upload_wake_read.recv_bytes()
@@ -5478,7 +5482,6 @@ class ActorSession:
                 self._pool_blocked_worker_seconds += (
                     max(0.,now-self._pool_blocked_sample_at)*len(self._pool_blocked_workers))
                 self._pool_blocked_sample_at = now
-                pressure = self._experience_pool_memory.sample() <= self._experience_pool_memory.reserve
                 # Never stop the only source of a drainable cohort. Let a
                 # worker finish enough of its active battle to publish data
                 # when the uploader has nothing to consume. Already issued

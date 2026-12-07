@@ -546,6 +546,9 @@ class IsolatedElasticWanBroker:
         # Older Python mmap duplicates its FD; if the hard limit is small,
         # use the copied path rather than pinning descriptors through PPO.
         self._retain_local_mappings = fd_limit is None or fd_limit >= 8192
+        self._local_mapping_fd_limit = fd_limit
+        self._local_mapping_fd_sample = 0.0
+        self._local_mapping_fd_room = True
         self._worker_diagnostics = bool(options.worker_diagnostics)
         self._drain_ack = threading.local()
         self._drain_metrics = self._new_drain_metrics(time.perf_counter())
@@ -602,6 +605,20 @@ class IsolatedElasticWanBroker:
                 by_object[key] = (base.encode_payload(wire), base._policy_identity_digest(wire))
             cohort[name] = by_object[key]
         return self._broker.publish_policy_cohort_wire(cohort, learner_update)
+
+    def _can_retain_local_mapping(self):
+        if not self._retain_local_mappings:
+            return False
+        if self._local_mapping_fd_limit is None or not os.path.isdir("/proc/self/fd"):
+            return True
+        now = time.monotonic()
+        if now-self._local_mapping_fd_sample >= 0.5:
+            self._local_mapping_fd_sample = now
+            try:
+                self._local_mapping_fd_room = len(os.listdir("/proc/self/fd")) < self._local_mapping_fd_limit//2
+            except OSError:
+                self._local_mapping_fd_room = False
+        return self._local_mapping_fd_room
 
     @staticmethod
     def _new_drain_metrics(started):
@@ -670,7 +687,7 @@ class IsolatedElasticWanBroker:
                             raise ValueError("Local trajectory frame changed size.")
                         # A private mapping of the sealed memfd provides
                         # writable NumPy storage without eager copies.
-                        verified_local = self._compact_learner_rows and self._retain_local_mappings
+                        verified_local = self._compact_learner_rows and self._can_retain_local_mapping()
                         local_mapping=mmap.mmap(
                             fd,length,access=mmap.ACCESS_COPY if verified_local else mmap.ACCESS_READ)
                     finally:
