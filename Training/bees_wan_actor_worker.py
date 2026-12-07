@@ -2638,6 +2638,7 @@ class BrokerClient:
         # long polls use their independent urllib connections.
         self._upload_connections = threading.local()
         self._raw_trajectory_upload = False
+        self._local_shared_trajectory_upload = False
         self._adaptive_trajectory_upload = False
         self._upload_receipts_enabled = False
         self._prepared_poca_behaviors = frozenset()
@@ -2652,6 +2653,8 @@ class BrokerClient:
         self._encoding_lock = threading.Lock()
         self._encoding_totals = {"raw_upload_requests_total":0,
                                  "compressed_upload_requests_total":0,
+                                 "local_shared_upload_requests_total":0,
+                                 "local_shared_upload_bytes_total":0,
                                  "upload_serialized_bytes_total":0,
                                  "upload_wire_bytes_total":0,
                                  "upload_admission_checks_total":0,
@@ -2744,6 +2747,10 @@ class BrokerClient:
         self._upload_connections.connection = None
         if connection is not None:
             connection.close()
+        local = getattr(self._upload_connections,"local_socket",None)
+        self._upload_connections.local_socket = None
+        if local is not None:
+            local.close()
 
     def close(self) -> None:
         self._upload_connections.encoded_cohort = None
@@ -2923,6 +2930,11 @@ class BrokerClient:
             and os.environ.get("BEES_LOCAL_TRAJECTORY_UPLOAD") == "1"
             and value.get("raw_trajectory_upload") is True
         )
+        self._local_shared_trajectory_upload = (
+            self._raw_trajectory_upload and value.get("local_shared_trajectory_upload") is True
+            and bool(os.environ.get("BEES_LOCAL_UPLOAD_SOCKET"))
+            and hasattr(os,"memfd_create")
+        )
         if self._encoding_session != value.get("session_id"):
             self._encoding_session = value.get("session_id")
         self._upload_receipts_enabled = value.get("idempotent_trajectory_upload") is True
@@ -3056,8 +3068,44 @@ class BrokerClient:
         finally:
             self._admission_lock.release()
 
+    def _submit_local_frame(self,payload,frame):
+        from multiprocessing.connection import Client
+        from multiprocessing.reduction import send_handle
+        local=self._upload_connections
+        started=time.perf_counter()
+        try:
+            conn=getattr(local,"local_socket",None)
+            if conn is None:
+                conn=Client("\0"+os.environ["BEES_LOCAL_UPLOAD_SOCKET"],family="AF_UNIX",
+                            authkey=self.token.encode("utf-8"))
+                local.local_socket=conn
+            conn.send((payload["session_id"],_trajectory_step_count(payload["trajectories"]),len(frame)))
+            send_handle(conn,frame.fd,0)
+            if not conn.poll(self.timeout):
+                raise TimeoutError("Local trajectory acknowledgment timed out.")
+            status,detail=conn.recv()
+        except (EOFError,OSError) as exc:
+            self._close_upload_connection()
+            raise BrokerUnavailable("Local trajectory broker unavailable.") from exc
+        finally:
+            profiler=getattr(self,"_rollout_profiler",None)
+            if profiler is not None:
+                profiler.observe("upload_http",time.perf_counter()-started)
+        if status=="accepted":
+            return
+        if status=="backpressure":
+            raise BrokerBackpressure(str(detail))
+        if status=="session-changed":
+            raise BrokerSessionChanged(str(detail))
+        if status=="actor-claim-required":
+            raise BrokerActorSlotChanged(str(detail))
+        if status=="stale-actor-state":
+            raise BrokerStaleActor(str(detail))
+        raise RuntimeError("Local trajectory upload rejected: "+str(detail))
+
     def trajectories(self, payload: Mapping[str, Any]) -> None:
-        self._check_upload_demand(payload)
+        if not self._local_shared_trajectory_upload:
+            self._check_upload_demand(payload)
         # Each uploader retains its immutable wire request across retries.
         from bees_wan_transport import UploadEncoding
 
@@ -3097,16 +3145,18 @@ class BrokerClient:
                 from bees_wan_transport import encode_trajectory_frame
                 serialized = encode_trajectory_frame(
                     wire, typed_actions=self._typed_trajectory_actions,
-                    typed_observations=self._typed_trajectory_observations)
+                    typed_observations=self._typed_trajectory_observations,
+                    local_frame=self._local_shared_trajectory_upload)
             else:
                 serialized = pickle.dumps(wire,protocol=pickle.HIGHEST_PROTOCOL)
             # Prepared arrays and their source cohort need not coexist with
             # the immutable serialized request for the whole HTTP round trip.
             del wire
             size = len(serialized)
-            raw = size<=wan.MAX_COMPRESSED_PAYLOAD_BYTES and (
+            raw = self._local_shared_trajectory_upload or (
+                size<=wan.MAX_COMPRESSED_PAYLOAD_BYTES and (
                 self._raw_trajectory_upload or (self._adaptive_trajectory_upload and
-                    local.encoding.choose_raw(size,wan.MAX_COMPRESSED_PAYLOAD_BYTES,self.timeout)))
+                    local.encoding.choose_raw(size,wan.MAX_COMPRESSED_PAYLOAD_BYTES,self.timeout))))
             body = serialized if raw else wan._compress_payload(serialized)
             del serialized
             encode_seconds = time.perf_counter()-started
@@ -3116,9 +3166,12 @@ class BrokerClient:
             local.encoded_cohort = (payload,body,raw,size,encode_seconds)
         started = time.perf_counter()
         try:
-            self._request("POST","/trajectories",encoded_upload=body,raw_upload=raw,
-                          upload_steps=(_trajectory_step_count(payload["trajectories"])
-                                        if self._demand_admission else None))
+            if self._local_shared_trajectory_upload:
+                self._submit_local_frame(payload,body)
+            else:
+                self._request("POST","/trajectories",encoded_upload=body,raw_upload=raw,
+                              upload_steps=(_trajectory_step_count(payload["trajectories"])
+                                            if self._demand_admission else None))
         except BrokerBackpressure:
             if self._demand_admission:
                 self._admission_pressure = True
@@ -3131,12 +3184,17 @@ class BrokerClient:
             local.encoded_cohort = None
             raise
         else:
-            local.encoding.observe(raw,size,len(body),encode_seconds,time.perf_counter()-started)
+            if not self._local_shared_trajectory_upload:
+                local.encoding.observe(raw,size,len(body),encode_seconds,time.perf_counter()-started)
             with self._encoding_lock:
-                key = "raw_upload_requests_total" if raw else "compressed_upload_requests_total"
-                self._encoding_totals[key] += 1
+                if self._local_shared_trajectory_upload:
+                    self._encoding_totals["local_shared_upload_requests_total"] += 1
+                    self._encoding_totals["local_shared_upload_bytes_total"] += size
+                else:
+                    key = "raw_upload_requests_total" if raw else "compressed_upload_requests_total"
+                    self._encoding_totals[key] += 1
+                    self._encoding_totals["upload_wire_bytes_total"] += len(body)
                 self._encoding_totals["upload_serialized_bytes_total"] += size
-                self._encoding_totals["upload_wire_bytes_total"] += len(body)
             local.encoded_cohort = None
 
     def reset_ack(self, payload: Mapping[str, Any]) -> None:
