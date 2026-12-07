@@ -2563,6 +2563,66 @@ fn apply_native_arena(
     Ok(())
 }
 
+/// Put generated obstacle identities beyond Unity's complete Stage pool
+/// namespace and all cloned hull/weapon identities. A long-lived source
+/// Level can legitimately have exhausted the small IDs used by old native
+/// terrain presets.
+fn rebase_generated_terrain_ids(
+    scene: &Value, layout: &mut NativeLevelLayout,
+) -> Result<(), Box<dyn Error>> {
+    let mut highest = 0_i64;
+    if let Some(next_source_id) = scene["source_pool_item_count"].as_i64()
+        .filter(|id| *id > 0)
+    {
+        highest = highest.max(next_source_id - 1);
+    }
+    for field in ["ships", "obstacles", "asteroid_pieces", "map_objects", "projectiles"] {
+        if let Some(entries) = scene[field].as_array() {
+            for entry in entries {
+                if let Some(id) = entry["entity_id"].as_i64() {
+                    highest = highest.max(id);
+                }
+            }
+        }
+    }
+    let cloned_hulls = layout.clone_squads.iter()
+        .flat_map(|clone| clone.ship_ids.iter().copied())
+        .collect::<Vec<_>>();
+    highest = highest.max(cloned_hulls.iter().copied().max().unwrap_or(0));
+    // Clone Bomb IDs are allocated immediately above the largest source or
+    // cloned hull ID. Reserve one slot per clone so generated terrain cannot
+    // collide with any of those new weapon identities.
+    let clone_weapon_reserve = i64::try_from(cloned_hulls.len())
+        .map_err(|_| invalid("native clone weapon identity reserve overflow"))?;
+    highest = highest.checked_add(clone_weapon_reserve)
+        .ok_or_else(|| invalid("native generated entity identity exhausted"))?;
+
+    let mut next = highest.checked_add(1)
+        .ok_or_else(|| invalid("native generated entity identity exhausted"))?;
+    let mut remapped = HashMap::new();
+    let mut assign = |id: &mut i64| -> Result<(), Box<dyn Error>> {
+        if *id <= 0 || remapped.contains_key(&*id) {
+            return Err(invalid("generated native terrain has duplicate or invalid identity").into());
+        }
+        let replacement = next;
+        next = next.checked_add(1)
+            .ok_or_else(|| invalid("generated native terrain identity exhausted"))?;
+        remapped.insert(*id, replacement);
+        *id = replacement;
+        Ok(())
+    };
+    for placement in &mut layout.add_static_boxes { assign(&mut placement.entity_id)?; }
+    for placement in &mut layout.add_map_borders { assign(&mut placement.entity_id)?; }
+    for placement in &mut layout.add_static_polygons { assign(&mut placement.entity_id)?; }
+    for placement in &mut layout.add_fire_tanks { assign(&mut placement.entity_id)?; }
+    for tank in &mut layout.add_fire_tanks {
+        if let Some(&replacement) = remapped.get(&tank.linked_obstacle_id) {
+            tank.linked_obstacle_id = replacement;
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 enum DeploymentAxis {
     Horizontal,
@@ -3901,6 +3961,7 @@ pub(super) fn archive(
             deployment_axis.rotate_custom_terrain(&mut scene, &mut cloned)?;
         }
     }
+    rebase_generated_terrain_ids(&scene, &mut cloned)?;
     run["levels"][0]["native_layout"] = serde_json::to_value(&cloned)?;
     // Clamp the extraction trigger inside its physical arena, leaving
     // space for the collider and activation radius on smaller maps.
