@@ -21,6 +21,20 @@ import tempfile
 from native_training_artifacts import atomic_json, file_sha256, sync_directory
 
 
+# Keep aligned with NativePhysicalScene::SNAPSHOT_VERSION. Version 35 added
+# the complete physical source identity/capability contract; later schema
+# versions remain compatible because the native importer validates each
+# added field according to its source version.
+FULL_PHYSICAL_SOURCE_SCHEMA_MIN = 35
+FULL_PHYSICAL_SOURCE_SCHEMA_MAX = 43
+
+
+def has_supported_full_physical_schema(scene: dict) -> bool:
+    version = scene.get("schema_version")
+    return (type(version) is int and
+            FULL_PHYSICAL_SOURCE_SCHEMA_MIN <= version <= FULL_PHYSICAL_SOURCE_SCHEMA_MAX)
+
+
 def read(path: Path) -> dict:
     source = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(source, dict):
@@ -84,7 +98,7 @@ def original_timer(source: dict) -> dict | None:
 
 
 def required_source(scene: dict) -> tuple[dict, list[float], list[float]]:
-    if (not is_int(scene.get("schema_version"), 35, 35) or
+    if (not has_supported_full_physical_schema(scene) or
             scene.get("native_game_schema") is not None or
             not isinstance(scene.get("stage_name"), str) or
             not scene["stage_name"] or
@@ -97,7 +111,11 @@ def required_source(scene: dict) -> tuple[dict, list[float], list[float]]:
             type(scene.get("fixed_dt_seconds")) not in (int, float) or
             not math.isfinite(scene["fixed_dt_seconds"]) or
             not 0 < scene["fixed_dt_seconds"] < 1):
-        raise ValueError("Expected source schema35 full physical Level, not an artificial game or training snapshot")
+        raise ValueError(
+            f"Expected a full physical Unity Level (schema "
+            f"{FULL_PHYSICAL_SOURCE_SCHEMA_MIN}..{FULL_PHYSICAL_SOURCE_SCHEMA_MAX}), "
+            "not an artificial game or training snapshot"
+        )
     bounds_min = vector(scene.get("min"), "min")
     bounds_max = vector(scene.get("max"), "max")
     half_extents = vector(scene.get("half_map_extents"), "half_map_extents")

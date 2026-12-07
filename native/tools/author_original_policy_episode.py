@@ -23,7 +23,13 @@ from pathlib import Path
 import shutil
 import tempfile
 
-from author_original_unity_level import canonical_original_ai, vector
+from author_original_unity_level import (
+    FULL_PHYSICAL_SOURCE_SCHEMA_MAX,
+    FULL_PHYSICAL_SOURCE_SCHEMA_MIN,
+    canonical_original_ai,
+    has_supported_full_physical_schema,
+    vector,
+)
 from native_training_artifacts import atomic_json, file_sha256, sync_directory
 
 
@@ -134,7 +140,7 @@ def select_original_fleet_actors(
 
 def source_actors(scene: dict, ids: set[int]) -> tuple[list[dict], set[int]]:
     """Validate every requested policy actor before changing physical ownership."""
-    if (scene.get("schema_version") != 35 or
+    if (not has_supported_full_physical_schema(scene) or
             scene.get("native_game_schema") is not None or
             scene.get("native_policy_capabilities_captured") is not True or
             scene.get("has_policy_episode") is not False or
@@ -143,7 +149,9 @@ def source_actors(scene: dict, ids: set[int]) -> tuple[list[dict], set[int]]:
             not isinstance(scene.get("squads"), list) or
             not isinstance(scene.get("targeting_context"), dict)):
         raise ValueError(
-            "requires the new original Unity schema35 non-HiveMind source "
+            f"requires a full physical Unity schema "
+            f"{FULL_PHYSICAL_SOURCE_SCHEMA_MIN}..{FULL_PHYSICAL_SOURCE_SCHEMA_MAX} "
+            "non-HiveMind source "
             "with complete independently captured physical policy capabilities"
         )
     by_id = {ship.get("entity_id"): ship for ship in scene["ships"]}
