@@ -211,8 +211,15 @@ namespace Assets.Scripts.Entities.Projectiles
             }
         }
 
+        internal void AdvanceArenaFixedScripts() => FixedUpdate();
+
+        protected bool ArenaFixedScriptsAllowed => Level == null ||
+            !Level.HasOwnedSimulationClock || Level.IsAdvancingArenaFixedScripts;
+
         protected virtual void FixedUpdate()
         {
+            if (!ArenaFixedScriptsAllowed)
+                return;
             using var profile = global::RlTrainingStageProfile.Measure(global::RlTrainingStageProfile.Stage.ProjectileFixedUpdate);
             if (IsDead)
             {
