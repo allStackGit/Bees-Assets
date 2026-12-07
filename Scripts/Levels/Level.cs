@@ -78,7 +78,7 @@ namespace Assets.Scripts.Levels
                 parent.rotation != Quaternion.identity || parent.lossyScale != Vector3.one))
                 throw new InvalidOperationException("Arena root requires an identity stage transform.");
             var isolated = SceneManager.CreateScene(
-                $"BeesArena-{GetInstanceID()}", new CreateSceneParameters(LocalPhysicsMode.Physics2D));
+                $"BeesArena-{GetEntityId()}", new CreateSceneParameters(LocalPhysicsMode.Physics2D));
             transform.SetParent(null, true);
             SceneManager.MoveGameObjectToScene(gameObject, isolated);
         }
