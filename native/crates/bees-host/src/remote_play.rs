@@ -3364,11 +3364,16 @@ fn collect_remote_audio(
                     });
                 }
             }
-            if let CombatEvent::FireTankObstacleBrokenApart { obstacle_id, origin, bounds, .. } = event {
+            if let CombatEvent::FireTankObstacleBrokenApart {
+                obstacle_id, origin, bounds, debris, ..
+            } = event {
                 cue["obstacle_debris"] = json!({
                     "id": obstacle_id, "origin": [origin.x, origin.y],
                     "bounds": [[bounds.min.x, bounds.min.y], [bounds.max.x, bounds.max.y]],
                 });
+                if let Some(config) = debris {
+                    cue["obstacle_debris"]["settings"] = json!(config);
+                }
             }
             if let Some(index) = displaced {
                 let removed = pending.remove(index);

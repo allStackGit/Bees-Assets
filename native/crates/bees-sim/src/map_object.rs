@@ -33,6 +33,40 @@ pub struct FireTankConfig {
     pub target_obstacle_id: Option<i64>,
 }
 
+/// Source CanisterBomb settings passed to Obstacle.BreakApart. These affect
+/// presentation only; the deterministic debris never enters combat physics.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FireTankDebrisConfig {
+    pub count: u32,
+    pub min_speed: f32,
+    pub max_speed: f32,
+    pub max_spin: f32,
+    pub lifetime: f32,
+    pub damping: f32,
+    pub min_scale: f32,
+    pub max_scale: f32,
+}
+
+impl FireTankDebrisConfig {
+    pub fn valid(self) -> bool {
+        self.count <= 8192 && self.min_speed.is_finite() && self.min_speed >= 0.0 &&
+            self.max_speed.is_finite() && self.max_speed >= self.min_speed &&
+            self.max_spin.is_finite() && self.max_spin >= 0.0 &&
+            self.lifetime.is_finite() && self.lifetime > 0.0 &&
+            self.damping.is_finite() && self.damping >= 0.0 &&
+            self.min_scale.is_finite() && self.min_scale >= 0.0 &&
+            self.max_scale.is_finite() && self.max_scale >= self.min_scale
+    }
+}
+
+impl Default for FireTankDebrisConfig {
+    fn default() -> Self {
+        Self { count: 24, min_speed: 4.0, max_speed: 11.0, max_spin: 360.0,
+            lifetime: 1.5, damping: 1.25, min_scale: 3.0, max_scale: 6.0 }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MapObjectDamage {
     pub before: i32,
@@ -61,6 +95,8 @@ pub struct CombatMapObject {
     pub fire_tank_smoke_frames_per_second: Option<f32>,
     #[serde(default)]
     pub fire_tank_has_smoke: Option<bool>,
+    #[serde(default)]
+    pub fire_tank_debris: Option<FireTankDebrisConfig>,
     /// Cosmetic CanisterBomb smoke clock, advanced by the owning fixed-step
     /// world so off-screen and remote renderers share the damage boundary.
     #[serde(default)]
@@ -85,6 +121,7 @@ impl CombatMapObject {
             fire_tank_smoke_positions: None,
             fire_tank_smoke_frames_per_second: None,
             fire_tank_has_smoke: None,
+            fire_tank_debris: None,
             fire_tank_smoke_elapsed_seconds: None,
         })
     }
@@ -118,6 +155,7 @@ impl CombatMapObject {
             fire_tank_smoke_positions: None,
             fire_tank_smoke_frames_per_second: None,
             fire_tank_has_smoke: None,
+            fire_tank_debris: None,
             fire_tank_smoke_elapsed_seconds: None,
         })
     }

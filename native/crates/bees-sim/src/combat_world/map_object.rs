@@ -44,9 +44,9 @@ impl CombatWorld {
                 variant > 1 || object.kind != MapObjectKind::FireTank) {
             return Err(CombatWorldError::InvalidObstacle);
         }
-        let smoke_state_count = usize::from(object.fire_tank_smoke_positions.is_some()) +
-            usize::from(object.fire_tank_smoke_frames_per_second.is_some()) +
-            usize::from(object.fire_tank_has_smoke.is_some());
+        let smoke_state_count = object.fire_tank_smoke_positions.is_some() as usize +
+            object.fire_tank_smoke_frames_per_second.is_some() as usize +
+            object.fire_tank_has_smoke.is_some() as usize;
         if smoke_state_count != 0 && (smoke_state_count != 3 ||
             object.kind != MapObjectKind::FireTank ||
             !object.fire_tank_smoke_frames_per_second
@@ -54,6 +54,10 @@ impl CombatWorld {
             object.fire_tank_smoke_positions.is_some_and(|points|
                 points.iter().any(|point| !point.is_finite())))
         {
+            return Err(CombatWorldError::InvalidObstacle);
+        }
+        if object.fire_tank_debris.is_some_and(|debris|
+            object.kind != MapObjectKind::FireTank || !debris.valid()) {
             return Err(CombatWorldError::InvalidObstacle);
         }
         // Validate at the world boundary as well as in the constructor:
@@ -150,6 +154,8 @@ impl CombatWorld {
     fn break_fire_tank_obstacle(&mut self, tank_id: i64, linked_id: i64, origin: Vec2)
         -> Result<(), CombatWorldError>
     {
+        let debris = self.map_objects.get(&tank_id)
+            .and_then(|object| object.fire_tank_debris);
         if let Some(index) = self.pieces.iter().position(|piece|
             piece.entity_id == linked_id && piece.active) {
             let piece = &self.pieces[index];
@@ -171,6 +177,7 @@ impl CombatWorld {
                     obstacle_id: linked_id,
                     origin,
                     bounds,
+                    debris,
                 });
             }
             return Ok(());
@@ -226,6 +233,7 @@ impl CombatWorld {
             obstacle_id: linked_id,
             origin,
             bounds,
+            debris,
         });
         Ok(())
     }

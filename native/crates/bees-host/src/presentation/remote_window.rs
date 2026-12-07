@@ -540,8 +540,12 @@ impl RemoteArtwork {
                 let (Some(min), Some(max)) =
                     (point_from_wire(&bounds[0]), point_from_wire(&bounds[1]))
                     else { continue };
+                let settings = serde_json::from_value::<bees_sim::map_object::FireTankDebrisConfig>(
+                    debris["settings"].clone()).ok();
                 if born<=tick && tick.saturating_sub(born) as f32 * dt < 1.8 {
-                    self.raster.record_obstacle_debris(born, id, origin, Aabb { min, max });
+                    self.raster.record_obstacle_debris(
+                        born, id, origin, Aabb { min, max }, settings,
+                    );
                     stats.obstacle_debris_events_received += 1;
                 }
             }

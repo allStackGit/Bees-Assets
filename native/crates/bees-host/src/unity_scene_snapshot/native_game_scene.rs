@@ -648,6 +648,8 @@ struct GameMapObject {
     fire_tank_smoke_frames_per_second: Option<f32>,
     #[serde(default)]
     fire_tank_has_smoke: Option<bool>,
+    #[serde(default)]
+    fire_tank_debris: Option<bees_sim::map_object::FireTankDebrisConfig>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -1621,6 +1623,14 @@ impl NativePhysicalScene {
                 }
                 (None, None, None) => {},
                 _ => return Err(invalid("partial Fire Tank smoke presentation state")),
+            }
+            if let Some(debris) = source.fire_tank_debris {
+                if object.kind != bees_sim::map_object::MapObjectKind::FireTank ||
+                    !debris.valid()
+                {
+                    return Err(invalid("invalid Fire Tank debris presentation state"));
+                }
+                object.fire_tank_debris = Some(debris);
             }
             let body = ObstacleBody::new(
                 id, Pose { position, rotation_degrees: source.rotation_degrees },

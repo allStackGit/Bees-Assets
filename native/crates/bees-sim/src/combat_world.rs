@@ -419,6 +419,8 @@ pub enum CombatEvent {
         obstacle_id: i64,
         origin: Vec2,
         bounds: Aabb,
+        #[serde(default)]
+        debris: Option<crate::map_object::FireTankDebrisConfig>,
     },
     AsteroidDamaged {
         projectile_id: i64,

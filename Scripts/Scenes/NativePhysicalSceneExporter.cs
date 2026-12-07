@@ -408,6 +408,12 @@ internal static class NativePhysicalSceneExporter
         public bool fire_tank_smoke_captured, fire_tank_has_smoke;
         public float fire_tank_smoke_frames_per_second;
         public Vector2[] fire_tank_smoke_positions = new Vector2[0];
+        public bool fire_tank_debris_captured;
+        public int fire_tank_debris_count;
+        public float fire_tank_debris_min_speed, fire_tank_debris_max_speed;
+        public float fire_tank_debris_max_spin, fire_tank_debris_lifetime;
+        public float fire_tank_debris_damping;
+        public float fire_tank_debris_min_scale, fire_tank_debris_max_scale;
         public List<Vector2> visual_vertices = new List<Vector2>();
         public Vector4 visual_color;
         public List<Vector2> collider_vertices = new List<Vector2>();
@@ -2247,6 +2253,15 @@ internal static class NativePhysicalSceneExporter
                 throw new InvalidOperationException(
                     "Cannot export invalid Fire Tank smoke state: " + obj.name);
             entry.fire_tank_smoke_captured = true;
+            entry.fire_tank_debris_captured = true;
+            entry.fire_tank_debris_count = tank.ObstacleDebrisCount;
+            entry.fire_tank_debris_min_speed = tank.ObstacleDebrisMinSpeed;
+            entry.fire_tank_debris_max_speed = tank.ObstacleDebrisMaxSpeed;
+            entry.fire_tank_debris_max_spin = tank.ObstacleDebrisMaxSpin;
+            entry.fire_tank_debris_lifetime = tank.ObstacleDebrisLifetime;
+            entry.fire_tank_debris_damping = tank.ObstacleDebrisDamping;
+            entry.fire_tank_debris_min_scale = tank.ObstacleDebrisMinScale;
+            entry.fire_tank_debris_max_scale = tank.ObstacleDebrisMaxScale;
             entry.explosion_power = tank.Power;
             if (tank.TargetObstacle != null)
             {

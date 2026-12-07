@@ -574,6 +574,7 @@ struct ObstacleDebris {
     rotation: f32,
     spin: f32,
     lifetime: f32,
+    damping: f32,
     scale: f32,
     sprite: usize,
 }
@@ -6340,8 +6341,10 @@ impl NativeSoftwareRenderer {
         use bees_sim::combat_world::CombatEvent;
         if self.begin_obstacle_debris_frame(view.world_id, view.episode_revision, view.tick) {
             for event in view.combat.events() {
-                if let CombatEvent::FireTankObstacleBrokenApart { obstacle_id, origin, bounds, .. } = *event {
-                    self.record_obstacle_debris(view.tick, obstacle_id, origin, bounds);
+                if let CombatEvent::FireTankObstacleBrokenApart {
+                    obstacle_id, origin, bounds, debris, ..
+                } = *event {
+                    self.record_obstacle_debris(view.tick, obstacle_id, origin, bounds, debris);
                 }
             }
         }
@@ -6365,9 +6368,11 @@ impl NativeSoftwareRenderer {
     }
 
     pub(super) fn record_obstacle_debris(&mut self, born: u64, obstacle_id: i64,
-        origin: Vec2, bounds: Aabb) {
+        origin: Vec2, bounds: Aabb, config: Option<bees_sim::map_object::FireTankDebrisConfig>) {
         if !origin.is_finite() || !bounds.min.is_finite() || !bounds.max.is_finite() ||
             bounds.min.x > bounds.max.x || bounds.min.y > bounds.max.y { return; }
+        let config = config.unwrap_or_default();
+        if !config.valid() { return; }
         // Obstacle.BreakApart uses the original Unity/Mono System.Random
         // sequence. Keep this isolated from all authoritative gameplay RNG.
         let float_hash = |value: f32| if value == 0.0 { 0 } else { value.to_bits() as i32 };
@@ -6375,7 +6380,7 @@ impl NativeSoftwareRenderer {
             float_hash(origin.x) ^ float_hash(origin.y);
         let mut random = DotNetRandom::new(seed);
         let sprite_count = fire_tank_debris_atlas().sprites.len();
-        for _ in 0..24 {
+        for _ in 0..config.count {
             let sprite = random.next(sprite_count as u32) as usize;
             let position = bounds.min + Vec2::new(
                 (bounds.max.x - bounds.min.x) * next_source_random_float(&mut random),
@@ -6395,13 +6400,18 @@ impl NativeSoftwareRenderer {
             let direction = direction + spread;
             let direction = direction * direction.length_squared().sqrt().recip();
             let rotation = next_source_random_float(&mut random) * 360.0;
-            let speed = 4.0 + (11.0 - 4.0) * next_source_random_float(&mut random);
+            let speed = config.min_speed + (config.max_speed - config.min_speed) *
+                next_source_random_float(&mut random);
             let velocity = direction * speed;
-            let spin = -360.0 + (360.0 - -360.0) * next_source_random_float(&mut random);
-            let lifetime = 1.5 * (0.8 + (1.2 - 0.8) * next_source_random_float(&mut random));
-            let scale = 3.0 + (6.0 - 3.0) * next_source_random_float(&mut random);
+            let spin = -config.max_spin + (config.max_spin - -config.max_spin) *
+                next_source_random_float(&mut random);
+            let lifetime = config.lifetime * (0.8 + (1.2 - 0.8) *
+                next_source_random_float(&mut random));
+            let scale = config.min_scale + (config.max_scale - config.min_scale) *
+                next_source_random_float(&mut random);
             self.obstacle_debris.push(ObstacleDebris {
-                born, position, velocity, rotation, spin, lifetime, scale,
+                born, position, velocity, rotation, spin, lifetime,
+                damping: config.damping, scale,
                 sprite,
             });
         }
@@ -6414,7 +6424,9 @@ impl NativeSoftwareRenderer {
         for index in 0..self.obstacle_debris.len() {
             let piece = &self.obstacle_debris[index];
             let seconds = age(piece.born);
-            let position = piece.position + piece.velocity * (-(-1.25 * seconds).exp_m1() / 1.25);
+            let damping_distance = if piece.damping == 0.0 { seconds }
+                else { -(-piece.damping * seconds).exp_m1() / piece.damping };
+            let position = piece.position + piece.velocity * damping_distance;
             let alpha = ((1.0 - seconds / piece.lifetime) / 0.4).min(1.0);
             let angle = (piece.rotation + piece.spin * seconds).to_radians();
             let atlas = fire_tank_debris_atlas();

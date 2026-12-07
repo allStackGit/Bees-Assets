@@ -1372,6 +1372,24 @@ struct UnityMapObject {
     fire_tank_smoke_frames_per_second: f32,
     #[serde(default)]
     fire_tank_smoke_positions: Vec<UnityVec2>,
+    #[serde(default)]
+    fire_tank_debris_captured: bool,
+    #[serde(default)]
+    fire_tank_debris_count: i32,
+    #[serde(default)]
+    fire_tank_debris_min_speed: f32,
+    #[serde(default)]
+    fire_tank_debris_max_speed: f32,
+    #[serde(default)]
+    fire_tank_debris_max_spin: f32,
+    #[serde(default)]
+    fire_tank_debris_lifetime: f32,
+    #[serde(default)]
+    fire_tank_debris_damping: f32,
+    #[serde(default)]
+    fire_tank_debris_min_scale: f32,
+    #[serde(default)]
+    fire_tank_debris_max_scale: f32,
 }
 
 fn no_fire_tank_sprite_variant() -> i16 { -1 }
@@ -7567,6 +7585,27 @@ impl NativePhysicalScene {
                 entry.fire_tank_has_smoke
             {
                 return Err(NativeSnapshotError::InvalidMapObject(id));
+            }
+            if entry.fire_tank_debris_captured {
+                if object.kind != bees_sim::map_object::MapObjectKind::FireTank ||
+                    entry.fire_tank_debris_count < 0
+                {
+                    return Err(NativeSnapshotError::InvalidMapObject(id));
+                }
+                let debris = bees_sim::map_object::FireTankDebrisConfig {
+                    count: entry.fire_tank_debris_count as u32,
+                    min_speed: entry.fire_tank_debris_min_speed,
+                    max_speed: entry.fire_tank_debris_max_speed,
+                    max_spin: entry.fire_tank_debris_max_spin,
+                    lifetime: entry.fire_tank_debris_lifetime,
+                    damping: entry.fire_tank_debris_damping,
+                    min_scale: entry.fire_tank_debris_min_scale,
+                    max_scale: entry.fire_tank_debris_max_scale,
+                };
+                if !debris.valid() {
+                    return Err(NativeSnapshotError::InvalidMapObject(id));
+                }
+                object.fire_tank_debris = Some(debris);
             }
             object.health = entry.health;
 
