@@ -229,11 +229,11 @@ fn unity_key(code: u16) -> Option<UnityInput> {
         303 => UnityInput::Key(Key::RightShift), 304 => UnityInput::Key(Key::LeftShift),
         305 => UnityInput::Key(Key::RightCtrl), 306 => UnityInput::Key(Key::LeftCtrl),
         307 => UnityInput::Key(Key::RightAlt), 308 => UnityInput::Key(Key::LeftAlt),
-        // Unity distinguishes left/right Command, Apple and Windows keys.
-        // The native client exposes these as Super modifiers, so preserve
-        // the side instead of swapping Command or turning RightApple into Alt.
-        309 | 310 | 311 => UnityInput::Key(Key::LeftSuper),
-        312 | 313 | 314 => UnityInput::Key(Key::RightSuper),
+        // Unity: RightCommand=309, LeftCommand=310, LeftApple=311,
+        // RightApple=312, LeftWindows=313, RightWindows=314. The native
+        // client exposes these as Super modifiers; preserve their side.
+        310 | 311 | 313 => UnityInput::Key(Key::LeftSuper),
+        309 | 312 | 314 => UnityInput::Key(Key::RightSuper),
         319 => UnityInput::Key(Key::Menu),
         323 => UnityInput::Mouse(MouseButton::Left),
         324 => UnityInput::Mouse(MouseButton::Right),
