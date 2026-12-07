@@ -46,7 +46,6 @@ function usage() {
         'Usage: node Training/bees_build_workers.js [--platform linux|windows|both]',
         '       [--unity-editor /absolute/path/to/Editor/Unity] [--python EXECUTABLE]',
         '       [--install-root /absolute/worker/install/root] [--activate]',
-        '       [--independent-arenas] (experimental, pinned ML-Agents 4.2.0)',
         '       [--settings-snapshot /absolute/bees-training-settings.json]',
         '       [--inventory /absolute/private/machines.json] [--machine ID]...',
         '       [--apply] [--activate]',
@@ -70,7 +69,7 @@ function usage() {
 
 function options(argv) {
     const result = { platform: 'linux', editor: '', python: '', installRoot: '',
-        inventory: '', machines: [], apply: false, activate: false, independentArenas: false,
+        inventory: '', machines: [], apply: false, activate: false,
         settingsSnapshot: path.join(paths.beesRoot,'TrainingSettings','bees-training-settings.json') };
     for (let i = 0; i < argv.length; i++) {
         if (argv[i] === '-h' || argv[i] === '--help') return { help: true };
@@ -100,9 +99,6 @@ function options(argv) {
             if (result.machines.includes(value))
                 throw Error('--machine cannot be selected twice: '+value);
             result.machines.push(value);
-        } else if (name === '--independent-arenas') {
-            result.independentArenas = true;
-            continue;
         } else if (name === '--apply') {
             result.apply = true;
             continue;
@@ -289,17 +285,14 @@ async function build(argv = process.argv.slice(2)) {
         ? resolveCommand(arg.python)
         : resolveCommand(process.platform === 'win32' ? 'python' : 'python3');
     assertUnityProjectAvailableForBatchBuild();
-    if (arg.independentArenas) {
-        require('./bees_mlagents_arena_patch').prepare(paths.beesRoot);
-        // Unity resolves the embedded package and updates packages-lock.json
-        // before the immutable release source snapshot is taken.
-        fs.mkdirSync(paths.runtimeRoot,{recursive:true});
-        const log=path.join(paths.runtimeRoot,'independent-arena-import.log');
-        console.log('Importing and compiling pinned independent-arena ML-Agents package.');
-        runSync(editor,['-batchmode','-nographics','-quit','-projectPath',paths.beesRoot,
-            '-executeMethod','BeesCommandLineBuild.ValidateIndependentArenaPackage','-logFile',log],
-            {cwd:paths.beesRoot,stdio:'inherit'});
-    }
+    require('./bees_mlagents_arena_patch').prepare(paths.beesRoot);
+    // Resolve the required embedded package before taking the source snapshot.
+    fs.mkdirSync(paths.runtimeRoot,{recursive:true});
+    const log=path.join(paths.runtimeRoot,'independent-arena-import.log');
+    console.log('Importing and compiling pinned independent-arena ML-Agents package.');
+    runSync(editor,['-batchmode','-nographics','-quit','-projectPath',paths.beesRoot,
+        '-executeMethod','BeesCommandLineBuild.ValidateIndependentArenaPackage','-logFile',log],
+        {cwd:paths.beesRoot,stdio:'inherit'});
 
     const targets = arg.platform === 'both'
         ? [TARGETS.linux, TARGETS.windows]
@@ -335,17 +328,10 @@ async function build(argv = process.argv.slice(2)) {
 
     for (const target of targets) {
         const folder = path.join(root, target.folder);
-        const priorArenaBuild=process.env.BEES_BUILD_INDEPENDENT_ARENAS;
-        process.env.BEES_BUILD_INDEPENDENT_ARENAS=arg.independentArenas?'1':'0';
-        try {
-            await invokeUnityBuild(
-                editor, target.method, folder, target.entrypoint,
-                buildId + '-' + target.folder.toLowerCase() + '.log',
-            );
-        } finally {
-            if(priorArenaBuild===undefined)delete process.env.BEES_BUILD_INDEPENDENT_ARENAS;
-            else process.env.BEES_BUILD_INDEPENDENT_ARENAS=priorArenaBuild;
-        }
+        await invokeUnityBuild(
+            editor, target.method, folder, target.entrypoint,
+            buildId + '-' + target.folder.toLowerCase() + '.log',
+        );
         // Dedicated players run many independent simulations on one host.
         // The engine otherwise creates one asset-GC helper per host core
         // in every player, even though the pooled training scene rarely
@@ -429,7 +415,6 @@ async function build(argv = process.argv.slice(2)) {
         source_snapshot_sha256: sourceFingerprint,
         unity_version: version,
         packages_manifest_sha256: packagesSha,
-        independent_arenas: arg.independentArenas,
         artifacts,
         runtime:{
             archive:'bees-runtime.zip',
