@@ -1408,12 +1408,14 @@ def run_local_inference_owner(directory: Path) -> int:
                 raise ValueError("Shared inference mapping changed.")
             cursor = slot * _INFERENCE_SLOT_BYTES
             buffers = []
-            # One native copy into owner-owned storage. No NumPy array or
-            # delayed GPU transfer may reference a slot after acknowledgment.
-            with memoryview(shared_mapping) as source:
-                for size in sizes:
-                    buffers.append(bytearray(source[cursor:cursor+size]))
-                    cursor += size
+            # Borrow read-only array views. The client owns this slot until
+            # all cohort replies arrive; the scheduler reads it only while
+            # forming its independent, slot-owned host input plan. No reply
+            # can be sent until the corresponding inference has completed.
+            source=memoryview(shared_mapping)
+            for size in sizes:
+                buffers.append(source[cursor:cursor+size])
+                cursor += size
             decoded = pickle.loads(metadata, buffers=buffers)
             if not isinstance(decoded, tuple) or decoded[0] != "infer-async":
                 raise ValueError("Invalid shared inference message.")
@@ -1502,8 +1504,11 @@ def run_local_inference_owner(directory: Path) -> int:
         finally:
             replies.put(None)
             connection.close()
-            if shared_mapping is not None:
-                shared_mapping.close()
+            # Queued requests retain exported views even if their client
+            # exits. Drop the reader's reference instead of forcibly closing
+            # a mapping still owned by the dispatcher. Disconnect is ordered
+            # behind its earlier requests and drains their execution.
+            shared_mapping=None
             submit(owner, ("disconnect",))
 
     def accept():
