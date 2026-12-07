@@ -252,7 +252,7 @@ class CompactObservationPool:
         return cls(width, offsets, positions, torch.from_numpy(values))
 
     @classmethod
-    def from_rows(cls, rows, width, *, max_bytes, table=None):
+    def from_rows(cls, rows, width, *, max_bytes, table=None, require_savings=True):
         """Pack rows or exact typed wire row IDs in bounded native runs."""
         from bees_wan_transport import CollectorObservation
 
@@ -339,7 +339,7 @@ class CompactObservationPool:
             offsets[start+1:stop+1] += reserved
             reserved = int(offsets[stop])
         size = offsets.nbytes+reserved*(BLOCK*4+2)+BLOCK*4
-        if size>max_bytes or size*4>len(rows)*width*4*3:
+        if size>max_bytes or (require_savings and size*4>len(rows)*width*4*3):
             return None
         positions = np.empty(reserved,dtype=np.uint16)
         values = np.empty((reserved+1,BLOCK),dtype=np.float32)
@@ -764,7 +764,7 @@ class SegmentedCompactObservationPool(CompactObservationPool):
     Avoid allocating a second full observation pool. Only a selected
     minibatch (or an explicitly admitted GPU replica) is gathered.
     """
-    def __init__(self, pools, source, rows):
+    def __init__(self, pools, source, rows, counts):
         self.pools = tuple(pools)
         self.source = np.asarray(source,dtype=np.int32)
         self.rows = np.asarray(rows,dtype=np.int32)
@@ -772,11 +772,6 @@ class SegmentedCompactObservationPool(CompactObservationPool):
         self.blocks = self.pools[0].blocks
         self.weapon_index = None
         self.feature_counts = None
-        counts = np.empty(len(self.rows),dtype=np.int64)
-        for i,pool in enumerate(self.pools):
-            selected = np.flatnonzero(self.source==i)
-            local = self.rows[selected]
-            counts[selected] = pool.offsets[local+1]-pool.offsets[local]
         self.offsets = np.empty(len(counts)+1,dtype=np.int64)
         self.offsets[0] = 0
         np.cumsum(counts,out=self.offsets[1:])
@@ -1116,6 +1111,7 @@ class PreparedObservationChunks:
         total = sum(map(len,pools))
         source = np.empty(total,dtype=np.int32)
         rows = np.empty(total,dtype=np.int32)
+        counts = np.empty(total,dtype=np.int64)
         limits = {name:max(part["limits"][name] for part in self.chunks)
                   for name in self.chunks[0]["limits"]}
         presence = {name:np.empty((total,limits.get(name,mask.shape[1])),dtype=mask.dtype)
@@ -1131,6 +1127,7 @@ class PreparedObservationChunks:
                                      (extra,extra+tail,count,len(pool))):
                 source[first:last] = index
                 rows[first:last] = np.arange(lo,hi,dtype=np.int32)
+                counts[first:last] = np.diff(pool.offsets[lo:hi+1])
                 for name,mask in presence.items():
                     mask[first:last] = part["presence"][name][lo:hi,:mask.shape[1]]
             local = part["groups"]
@@ -1140,7 +1137,7 @@ class PreparedObservationChunks:
             dest[valid] = np.where(ids<count,ids+focal,ids-count+extra)
             focal += count
             extra += tail
-        pool = SegmentedCompactObservationPool(pools,source,rows)
+        pool = SegmentedCompactObservationPool(pools,source,rows,counts)
         pool.prepare_feature_counts(presence)
         return {"pool":pool,"presence":presence,"groups":groups,"limits":limits,
                 "movement":np.concatenate([part["movement"] for part in self.chunks]),

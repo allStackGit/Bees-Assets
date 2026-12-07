@@ -4053,7 +4053,7 @@ def _prepare_poca_compact_chunk(policy,pool,count,lookups,bound, *, table=None, 
                 pool,table=table,row_ids=row_ids) if lookups.shape[1] else None}
 
 
-def _prepare_poca_observation_chunk(policy, buffer):
+def _prepare_poca_observation_chunk(policy, buffer, *, recovery=False, memory_available=None):
     """Prepare a bounded trajectory's exact immutable features without model work."""
     import numpy as np
     from mlagents.trainers.trajectory import ObsUtil, GroupObsUtil
@@ -4071,12 +4071,14 @@ def _prepare_poca_observation_chunk(policy, buffer):
     # Bound compact storage for one trajectory. Leave room for the
     # collector and live optimizer.
     bound = 256*1024**2
-    _,available = _poca_cpu_resources()
+    available = memory_available
+    if available is None:
+        _,available = _poca_cpu_resources()
     if available is not None:
-        # A small lossless conversion releases the much larger dense rows.
-        # Do not apply the optimizer's 6 GiB promotion reserve to a bounded
-        # CPU conversion which reduces the live working set.
-        bound = min(bound,max(0,(available-512*1024**2)//4))
+        # Bounded row recovery must not reject a small conversion merely
+        # because the full optimizer workspace cannot fit. It never
+        # allocates the full wide PPO batch.
+        bound = min(bound,max(0,available//(2 if recovery else 4)))
     # Typed transport already recorded exact identity and ragged group
     # indices. Borrow those arrays before the stock buffer is modified.
     # Consume the sidecars so a small later buffer cannot pin the row
@@ -4117,7 +4119,8 @@ def _prepare_poca_observation_chunk(policy, buffer):
                         lookups[owners,slots] = mapping[group_codes]
             if lookups is not None:
                 pool = CompactObservationPool.from_rows(
-                    row_ids,BEES_OBSERVATION_SIZE,max_bytes=bound,table=table)
+                    row_ids,BEES_OBSERVATION_SIZE,max_bytes=bound,table=table,
+                    require_savings=not recovery)
                 if pool is not None:
                     return _prepare_poca_compact_chunk(
                         policy,pool,count,lookups,bound,table=table,row_ids=row_ids)
@@ -4136,7 +4139,8 @@ def _prepare_poca_observation_chunk(policy, buffer):
     if any(not isinstance(row,(np.ndarray,CompactObservationRow,CollectorObservation)) or row.dtype!=np.float32
            or row.shape!=(BEES_OBSERVATION_SIZE,) for row in rows):
         return None
-    pool = CompactObservationPool.from_rows(rows,BEES_OBSERVATION_SIZE,max_bytes=bound)
+    pool = CompactObservationPool.from_rows(rows,BEES_OBSERVATION_SIZE,max_bytes=bound,
+                                            require_savings=not recovery)
     if pool is None:
         return None
     return _prepare_poca_compact_chunk(policy,pool,count,lookups,bound)
@@ -4164,18 +4168,28 @@ def _take_prepared_poca_observations(policy, buffer, size, groupmate_counts):
 
     prepared = getattr(buffer,"_bees_observation_chunks",None)
     buffer._bees_observation_chunks = None
+    suffix = getattr(buffer,"_bees_observation_suffix",None) or {}
+    buffer._bees_observation_suffix = None
     if prepared is None or prepared.rows != size:
         # Preserve valid prefix chunks. A skipped trajectory must not
         # force every later observation back onto the wide cache path.
         if prepared is None or prepared.rows>size:
             prepared = PreparedObservationChunks()
         start = prepared.rows
+        from collections import deque
+        saved = deque(sorted((offset,part) for offset,part in suffix.items()
+                            if offset>=start and offset+part["rows"]<=size))
         try:
             while start<size:
-                stop = min(size,start+512)
+                if saved and saved[0][0]==start:
+                    _,part = saved.popleft()
+                    prepared.append(part)
+                    start += part["rows"]
+                    continue
+                stop = min(size,start+512,saved[0][0] if saved else size)
                 while True:
                     source = _poca_observation_slice(buffer,start,stop)
-                    part = _prepare_poca_observation_chunk(policy,source)
+                    part = _prepare_poca_observation_chunk(policy,source,recovery=True)
                     if part is not None or stop-start<=1:
                         break
                     stop = start+max(1,(stop-start)//2)
@@ -10577,9 +10591,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 and all(isinstance(provider, ExtrinsicRewardProvider)
                         for provider in trainer.optimizer.reward_signals.values()))
 
-    def _prepare_staged_compact_observations(policy, buffer):
+    def _prepare_staged_compact_observations(policy, buffer, *, memory_available=None):
         try:
-            return _prepare_poca_observation_chunk(policy, buffer)
+            return _prepare_poca_observation_chunk(policy,buffer,memory_available=memory_available)
         except (MemoryError, RuntimeError):
             return None
 
@@ -10646,6 +10660,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         eligible = _can_stage_compact_observations(self)
         if before==0 and eligible:
             chunks = PreparedObservationChunks()
+            self.update_buffer._bees_observation_suffix = {}
         part = getattr(trajectory_buffer,"_bees_prepared_observations",None)
         trajectory_buffer._bees_prepared_observations = None
         replacements = getattr(trajectory_buffer, "_bees_completed_observation_rows", None)
@@ -10663,6 +10678,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 try:
                     if chunks is not None and chunks.rows == before:
                         chunks.append(part)
+                    else:
+                        target._bees_observation_suffix[before] = part
                 except (MemoryError, RuntimeError):
                     chunks = None
                 target._bees_observation_chunks = chunks
@@ -10696,6 +10713,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 # the missing suffix in bounded chunks at update time.
                 if chunks is not None and chunks.rows==before:
                     chunks.append(part)
+                else:
+                    target._bees_observation_suffix[before] = part
                 replace_completed_observation_rows(target,source,before,part)
             except (MemoryError,RuntimeError):
                 chunks = None
@@ -10810,13 +10829,16 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         # owned trajectories. No model, stats, broker or trainer mutation.
         import numpy as np
         records = []
+        # One resource snapshot per bounded preparation cohort, not a
+        # cgroup/host probe for every individual ship trajectory.
+        available = _poca_cpu_resources()[1] if compact else None
         for trajectory in trajectories:
             buffer = materialize_poca_trajectory(trajectory)
             if factorized:
                 _compact_factorized_poca_buffer_group_observations(buffer)
             else:
                 buffer._bees_prepared_observations = (
-                    _prepare_staged_compact_observations(policy, buffer)
+                    _prepare_staged_compact_observations(policy,buffer,memory_available=available)
                     if compact else None)
                 if compact:
                     buffer._bees_prepared_actions = _prepare_poca_action_chunk(buffer)
