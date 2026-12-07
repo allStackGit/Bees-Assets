@@ -85,7 +85,7 @@ def load_manifest(path: Path) -> dict:
 def source_capture_path(
     base: Path, reference: dict, indexes: dict[Path, dict],
     index_digests: dict[Path, str],
-) -> tuple[Path, str, str, str]:
+) -> tuple[Path, str, str, str, str]:
     """Resolve one content-addressed Unity export through its batch index."""
     index_path = (base / reference["index"]).resolve(strict=True)
     index = indexes.get(index_path)
@@ -142,7 +142,7 @@ def source_capture_path(
             snapshot.get("source_level_map_index") != entry.get("source_level_map_index") or
             snapshot.get("source_level_options_name") != entry.get("source_level_options_name")):
         raise ValueError(f"physical capture index metadata disagrees for mission {source_id}")
-    return source, digest, file_sha256(matrix), file_sha256(palette)
+    return source, digest, file_sha256(matrix), file_sha256(palette), bundle_digest
 
 
 def validate_original_campaign_sources(configuration: dict, sources: list[Path]) -> None:
@@ -261,7 +261,7 @@ def author_collection(source_manifest: Path, destination: Path,
     for mission in configuration["missions"]:
         if "source" in mission:
             source = absolute(mission["source"])
-            source_inputs.append((source, file_sha256(source), None, None))
+            source_inputs.append((source, file_sha256(source), None, None, None))
         else:
             source_inputs.append(source_capture_path(
                 base, mission["source_capture"], capture_indexes,
@@ -276,7 +276,7 @@ def author_collection(source_manifest: Path, destination: Path,
     ]
     for index, (mission, source_input) in enumerate(
             zip(configuration["missions"], source_inputs), start=1):
-        _, _, captured_matrix_sha, captured_palette_sha = source_input
+        _, _, captured_matrix_sha, captured_palette_sha, _ = source_input
         if captured_matrix_sha is None:
             continue
         if captured_matrix_sha != collision_matrix_sha:
@@ -306,7 +306,7 @@ def author_collection(source_manifest: Path, destination: Path,
         frozen_source_root = Path(directory) / "verified-sources"
         frozen_source_root.mkdir()
         sources = []
-        for index, (source, expected_sha256, _, _) in enumerate(source_inputs, start=1):
+        for index, (source, expected_sha256, _, _, _) in enumerate(source_inputs, start=1):
             raw = source.read_bytes()
             if hashlib.sha256(raw).hexdigest() != expected_sha256:
                 raise ValueError(f"original mission {index} changed before it could be frozen")
@@ -355,6 +355,7 @@ def author_collection(source_manifest: Path, destination: Path,
                 "scene_sha256": result["native_scene_sha256"],
                 "source_original_level": result["original_level"],
                 "source_original_stage": result["original_stage"],
+                "source_capture_bundle_sha256": source_inputs[index - 1][4],
                 "source_receipt": f"{run_name}/original-source-receipt.json",
                 "source_receipt_sha256": file_sha256(
                     stage / run_name / "original-source-receipt.json"
