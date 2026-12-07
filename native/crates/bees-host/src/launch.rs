@@ -10597,6 +10597,9 @@ fn run_library_quick_battle_with_freeplay(
     sources: &OriginalGameSources, round_archive: NativeRoundArchive<'_>,
     freeplay: Option<&FreeplayRosterAccess<'_>>,
 ) -> Result<(), Box<dyn Error>> {
+    if let Ok(mut controls) = bees_host::presentation::NativeControls::load_for_profile(Some(save_root)) {
+        controls.mark_played_before();
+    }
     let root = save_root.join("battles").join(game_id);
     // Non-checkpointed quick battles remain independent: they can launch
     // in parallel and keep their original replay-recording behavior.
@@ -13468,6 +13471,7 @@ fn run_campaign_game_menu(
             if select_library(&rows, &mut resume_selected, launch_failed)?.is_none() {
                 break;
             }
+            controls.mark_played_before();
             if is_human_campaign {
                 controls.mark_human_campaign_started();
             }
@@ -14108,6 +14112,7 @@ fn run_campaign_game_menu(
             }
         };
         let entry = &catalog.battles[index];
+        controls.mark_played_before();
         if is_human_campaign {
             controls.mark_human_campaign_started();
         }

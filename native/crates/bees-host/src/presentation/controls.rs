@@ -518,6 +518,7 @@ struct BattleViewPreferences {
     edge_scrolling: Option<bool>,
     wasd_camera: Option<bool>,
     campaign_tooltips: Option<bool>,
+    has_played_before: bool,
     has_seen_carrier_intro: bool,
     has_seen_build_interface: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -860,7 +861,16 @@ impl NativeControls {
     }
 
     pub(crate) fn has_played_before(&self) -> bool {
-        self.imported_view.has_played_before
+        self.camera.has_played_before || self.imported_view.has_played_before
+    }
+
+    pub(crate) fn mark_played_before(&mut self) {
+        if self.has_played_before() { return; }
+        self.camera.has_played_before = true;
+        if let Err(error) = self.save_view_preferences() {
+            self.camera.has_played_before = false;
+            eprintln!("Could not save native play history: {error}");
+        }
     }
 
     pub(crate) fn disable_campaign_tooltips(&mut self) -> io::Result<()> {
