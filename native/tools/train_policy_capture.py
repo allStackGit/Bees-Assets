@@ -92,6 +92,7 @@ class GroupRewardSeries:
 
 def split_rebound_policy_lifetimes(
     ticks, boundaries, terminal, retirements, admissions, rebindings, learning_agents,
+    measurements=None,
 ):
     """Give each authenticated physical Agent lifetime a separate PPO trajectory.
 
@@ -111,8 +112,10 @@ def split_rebound_policy_lifetimes(
     observed = defaultdict(dict)
     rebound_agents = {record[0] for record in rebindings}
     affected_frames = [[], []]
+    frames_scanned = 0
     for source_index, source in enumerate((ticks, boundaries)):
         for tick, frame in source.items():
+            frames_scanned += 1
             affected = False
             for agent, row in frame.items():
                 if agent in rebound_agents:
@@ -172,6 +175,7 @@ def split_rebound_policy_lifetimes(
         # binding. Keep every other frame dictionary in place: duplicating
         # the complete episode here raises peak memory for large captures,
         # even though observations themselves are shared by reference.
+        rebuilt = 0
         for tick, frame in affected:
             changes = []
             for agent, row in frame.items():
@@ -191,12 +195,21 @@ def split_rebound_policy_lifetimes(
                     raise ValueError("two physical policy bindings share one trajectory slot")
                 updated[lifetime] = row
             source[tick] = updated
-        return source
+            rebuilt += 1
+        return source, rebuilt
 
+    ticks, rebuilt_ticks = split_frames(ticks, affected_frames[0])
+    boundaries, rebuilt_boundaries = split_frames(boundaries, affected_frames[1])
+    if measurements is not None:
+        measurements["rebound_frame_dictionaries_scanned"] = (
+            measurements.get("rebound_frame_dictionaries_scanned", 0) + frames_scanned
+        )
+        measurements["rebound_frame_dictionaries_rebuilt"] = (
+            measurements.get("rebound_frame_dictionaries_rebuilt", 0) +
+            rebuilt_ticks + rebuilt_boundaries
+        )
     return (
-        split_frames(ticks, affected_frames[0]),
-        split_frames(boundaries, affected_frames[1]),
-        enrolled, teams, learners,
+        ticks, boundaries, enrolled, teams, learners,
     )
 
 
@@ -411,6 +424,7 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
                     split_rebound_policy_lifetimes(
                         ticks, episode_boundaries, terminals[key],
                         retirements[key], enrolled, rebindings[key], learning_agents,
+                        stats,
                     )
                 )
                 rollout = _validate_dynamic_episode(
@@ -2111,6 +2125,10 @@ def main():
         "dynamic_policy_episodes": capture_stats.get("dynamic_policy_episodes", 0),
         "dynamic_policy_admissions": capture_stats.get("dynamic_policy_admissions", 0),
         "recycled_policy_bindings": capture_stats.get("recycled_policy_bindings", 0),
+        "rebound_frame_dictionaries_scanned":
+            capture_stats.get("rebound_frame_dictionaries_scanned", 0),
+        "rebound_frame_dictionaries_rebuilt":
+            capture_stats.get("rebound_frame_dictionaries_rebuilt", 0),
         "dynamic_policy_admissions_without_decisions":
             capture_stats.get("dynamic_policy_admissions_without_decisions", 0),
         "dynamic_policy_decision_phases_max":
