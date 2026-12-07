@@ -170,8 +170,8 @@ impl UnityInput {
             Self::Mouse(MouseButton::Left) => 323,
             Self::Mouse(MouseButton::Right) => 324,
             Self::Mouse(MouseButton::Middle) => 325,
-            Self::Mouse(MouseButton::Button4) => 326,
-            Self::Mouse(MouseButton::Button5) => 327,
+            Self::Mouse(MouseButton::Back) => 326,
+            Self::Mouse(MouseButton::Forward) => 327,
         }
     }
 }
@@ -180,7 +180,7 @@ fn unity_inputs_down(window: &Window) -> Vec<UnityInput> {
     let mut down = window.get_keys().into_iter()
         .map(UnityInput::Key).collect::<Vec<_>>();
     down.extend([MouseButton::Left, MouseButton::Right, MouseButton::Middle,
-        MouseButton::Button4, MouseButton::Button5]
+        MouseButton::Back, MouseButton::Forward]
         .into_iter().filter(|&button| window.get_mouse_down(button))
         .map(UnityInput::Mouse));
     down
@@ -213,12 +213,11 @@ fn unity_key(code: u16) -> Option<UnityInput> {
         46 => UnityInput::Key(Key::Period), 47 => UnityInput::Key(Key::Slash),
         59 => UnityInput::Key(Key::Semicolon), 61 => UnityInput::Key(Key::Equal),
         91 => UnityInput::Key(Key::LeftBracket), 92 => UnityInput::Key(Key::Backslash),
-        93 => UnityInput::Key(Key::RightBracket), 96 => UnityInput::Key(Key::GraveAccent),
+        93 => UnityInput::Key(Key::RightBracket), 96 => UnityInput::Key(Key::Backquote),
         127 => UnityInput::Key(Key::Delete),
         266 => UnityInput::Key(Key::NumPadDot), 267 => UnityInput::Key(Key::NumPadSlash),
         268 => UnityInput::Key(Key::NumPadAsterisk), 269 => UnityInput::Key(Key::NumPadMinus),
         270 => UnityInput::Key(Key::NumPadPlus), 271 => UnityInput::Key(Key::NumPadEnter),
-        272 => UnityInput::Key(Key::NumPadEquals),
         273 => UnityInput::Key(Key::Up), 274 => UnityInput::Key(Key::Down),
         275 => UnityInput::Key(Key::Right), 276 => UnityInput::Key(Key::Left),
         277 => UnityInput::Key(Key::Insert), 278 => UnityInput::Key(Key::Home),
@@ -241,8 +240,8 @@ fn unity_key(code: u16) -> Option<UnityInput> {
         323 => UnityInput::Mouse(MouseButton::Left),
         324 => UnityInput::Mouse(MouseButton::Right),
         325 => UnityInput::Mouse(MouseButton::Middle),
-        326 => UnityInput::Mouse(MouseButton::Button4),
-        327 => UnityInput::Mouse(MouseButton::Button5),
+        326 => UnityInput::Mouse(MouseButton::Back),
+        327 => UnityInput::Mouse(MouseButton::Forward),
         _ => return None,
     })
 }
