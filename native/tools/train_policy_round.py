@@ -18,6 +18,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 from tempfile import TemporaryDirectory, NamedTemporaryFile
 import time
 import traceback
@@ -210,6 +211,10 @@ def expand_rollout_worlds(config: dict, requested_worlds: int, world_start: int 
     config["levels"] = selected
 
 
+def _exit_after_owned_stage_signal(signum, _frame):
+    raise SystemExit(128 + signum)
+
+
 def run_stage(command, diagnostic_path):
     def run_owned(stdout):
         if os.name == "nt":
@@ -236,6 +241,15 @@ def run_stage(command, diagnostic_path):
             stderr=subprocess.STDOUT if stdout is not None else None,
             start_new_session=True,
         )
+        owned_signals = {}
+        if threading.current_thread() is threading.main_thread():
+            for signum in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):
+                if signum is None:
+                    continue
+                previous = signal.getsignal(signum)
+                if previous == signal.SIG_DFL:
+                    owned_signals[signum] = previous
+                    signal.signal(signum, _exit_after_owned_stage_signal)
         try:
             if all(hasattr(os, name) for name in (
                     "waitid", "P_PID", "WEXITED", "WNOWAIT")):
@@ -245,11 +259,22 @@ def run_stage(command, diagnostic_path):
             else:
                 process.wait()
         finally:
+            for signum in owned_signals:
+                signal.signal(signum, signal.SIG_IGN)
             try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            process.wait()
+                try:
+                    os.killpg(process.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                time.sleep(0.2)
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait()
+            finally:
+                for signum, previous in owned_signals.items():
+                    signal.signal(signum, previous)
         return process.returncode
 
     if diagnostic_path is None:
