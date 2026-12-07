@@ -1100,7 +1100,8 @@ def _structured_graph_eligible(policy):
             and actor.action_model._bees)
 
 
-def _prepare_structured_inference(policy, decisions, graph_cache=None, *, allow_cpu=False):
+def _prepare_structured_inference(policy, decisions, graph_cache=None, *, allow_cpu=False,
+                                  host_buffers=None):
     """Build the immutable host inputs before the inference-priority lock."""
     from bees_mlagents_structured_policy import prepare_packed_inference, CompactLocalDecisions
     if not _structured_graph_eligible(policy):
@@ -1127,7 +1128,7 @@ def _prepare_structured_inference(policy, decisions, graph_cache=None, *, allow_
         action_mask=allowed if use_graph else None,
         compact_observations=decisions.observations if compact_rows else None,
         padded_batch_size=bucket,
-        allow_cpu=allow_cpu)
+        allow_cpu=allow_cpu,host_buffers=host_buffers)
     return (use_graph, allowed, prepared)
 
 
@@ -1695,6 +1696,7 @@ def run_local_inference_owner(directory: Path) -> int:
     # Each stream has at most one outstanding cohort. Its storage remains
     # owned until the D2H completion event has been observed and decoded.
     active = {}
+    input_slots = [{} for _ in graph_cache.streams]
     primary_lease = PrimaryInferenceLease()
 
     def close_primary_lease():
@@ -1755,7 +1757,7 @@ def run_local_inference_owner(directory: Path) -> int:
         # Check each outstanding stream once; an unrelated slow stream
         # cannot prevent the release of a completed execution slot.
         while active:
-            for lane,(group,count,output,started,submitted,retained) in tuple(active.items()):
+            for lane,(group,count,output,started,submitted,retained,input_slot) in tuple(active.items()):
                 if not output.ready():
                     continue
                 del active[lane]
@@ -1766,7 +1768,7 @@ def run_local_inference_owner(directory: Path) -> int:
             time.sleep(0.00005)
         return False
 
-    def launch_cohort(key,group,combined,ids,host_plan,assembly_started):
+    def launch_cohort(key,group,combined,ids,host_plan,assembly_started,input_slot):
         lease_started=time.perf_counter()
         try:
             with primary_lease.slot() as admitted:
@@ -1800,7 +1802,7 @@ def run_local_inference_owner(directory: Path) -> int:
                           device_launch_count=1)
                 if callable(output) and hasattr(output,"ready"):
                     active[graph_cache.lane]=(group,len(combined),output,
-                                              assembly_started,submitted,host_plan)
+                                              assembly_started,submitted,host_plan,input_slot)
                 else:
                     deliver(group,len(combined),output,assembly_started,submitted)
                 release_started=time.perf_counter()
@@ -1810,6 +1812,15 @@ def run_local_inference_owner(directory: Path) -> int:
             # Do not release an input/output address while a partial GPU
             # operation may still be using it.
             graph_cache.synchronize()
+            # If lease cleanup failed after registering a completion, that
+            # cohort must not be delivered twice or retain its slot forever.
+            for lane,item in tuple(active.items()):
+                if item[0] is group:
+                    del active[lane]
+                    try:
+                        item[2]()  # return the pinned output slot
+                    except Exception:
+                        pass
             if isinstance(exc,torch.cuda.OutOfMemoryError) and overflow:
                 torch.cuda.empty_cache()
                 account(0,0,0,len(group),assembly_started,time.perf_counter())
@@ -2211,11 +2222,18 @@ def run_local_inference_owner(directory: Path) -> int:
                     combined=_merge_local_decisions(group,policy.behavior_spec.action_spec)
                     ids=[agent for _,local_ids,_ in group for agent in local_ids]
                     add_stage(merge_cpu_seconds=time.thread_time()-stage_cpu)
+                    # Slot ownership includes the host input until D2H
+                    # finishes. No write or allocator reuse can race DMA.
+                    used_slots={item[6] for item in active.values()}
+                    input_slot=next(i for i in range(len(input_slots)) if i not in used_slots)
+                    plan_cpu=time.thread_time()
                     host_plan=(None if getattr(policy,"bees_batch_inference_safe",False)
-                               else _prepare_structured_inference(policy,combined,graph_cache))
+                               else _prepare_structured_inference(policy,combined,graph_cache,
+                                     host_buffers=input_slots[input_slot]))
+                    add_stage(host_plan_cpu_seconds=time.thread_time()-plan_cpu)
                     add_stage(batch_assembly_wall_seconds=time.perf_counter()-assembly_started,
                               batch_assembly_count=1)
-                    launch_cohort(key,group,combined,ids,host_plan,assembly_started)
+                    launch_cohort(key,group,combined,ids,host_plan,assembly_started,input_slot)
                 except Exception as exc:
                     for _,_,result in group:
                         respond(result,error=exc)
