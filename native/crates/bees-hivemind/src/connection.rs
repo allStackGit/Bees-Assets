@@ -13,6 +13,7 @@
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::collections::{HashMap, BTreeMap};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 struct JournalPosition {
@@ -392,7 +393,7 @@ impl NativeHiveMindConnection {
         owner: SquadLifetime,
         ships: String,
         opponent_id: u64,
-        banned: impl IntoIterator<Item = String>,
+        banned: Arc<[String]>,
     ) -> Result<GetTargetingRequest, NativeConnectionError> {
         let hash = self.next_hash()?;
         Ok(self.session.request_targeting(

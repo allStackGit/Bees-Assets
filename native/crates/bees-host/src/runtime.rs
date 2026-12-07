@@ -4,6 +4,7 @@
 //! physics, or shadow command queues live here.
 
 use std::num::{NonZeroU32, NonZeroUsize};
+use std::sync::Arc;
 use bees_gameplay::inference::NativePolicyInference;
 use bees_gameplay::level_host::{
     NativeHiveMindFrameDelivery, NativeLevelActivationContext,
@@ -2137,7 +2138,7 @@ where
     pub fn request_strategy(
         &mut self, owner: SquadLifetime, enemy: Option<SquadLifetime>,
         matchup: String, shooting: String, opponent: u64,
-        banned: impl IntoIterator<Item=String>,
+        banned: Arc<[String]>,
     ) -> Result<GetStrategyRequest, DurableConnectionError> {
         let banned = self.driver.strategy_request_bans(&self.simulation, owner, banned)
             .map_err(DurableConnectionError::GameplayRequest)?;

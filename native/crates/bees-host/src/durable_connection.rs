@@ -11,6 +11,7 @@
 //! remain outside this module.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use bees_gameplay::level_host::{
     NativeHiveMindFrameDelivery, NativeHiveMindFrameError,
@@ -229,7 +230,7 @@ impl DurableHiveMindConnection {
         owner: SquadLifetime,
         ships: String,
         opponent_id: u64,
-        banned: impl IntoIterator<Item = String>,
+        banned: Arc<[String]>,
     ) -> Result<GetTargetingRequest, DurableConnectionError> {
         self.ensure_available()?;
         let request = self.connection.request_targeting(

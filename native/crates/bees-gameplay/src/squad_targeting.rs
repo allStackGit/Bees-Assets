@@ -1,6 +1,7 @@
 //! Source MatchupStrategy.SortSquads over the canonical Level roster/world.
 use bees_hivemind::{protocol::ValidatedTargetingSelection, session::SquadLifetime};
 use bees_sim::{combat_world::CombatWorld, ship_assets::ShipAssetCatalog, simulation::RandomStream};
+use std::sync::Arc;
 use crate::{commands::NativeSquadCommandDirector, squads::NativeSquadRoster};
 use crate::matchup_targeting::{NativeMatchupCandidate, LiveMatchupResolutionError};
 
@@ -45,7 +46,7 @@ pub fn select_enemy_squad(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NativeTargetingRequestInputs {
     pub ships: String,
-    pub banned: Vec<String>,
+    pub banned: Arc<[String]>,
 }
 
 #[derive(Debug)]
@@ -105,6 +106,7 @@ pub struct NativeSourceTargetingBatch<'a> {
     roster: &'a NativeSquadRoster,
     sides: [i32; 2],
     enemy_types: [Option<[bool; bees_sim::ship_assets::SHIP_TYPE_COUNT]>; 2],
+    banned_types: [Option<Arc<[String]>>; 2],
 }
 
 impl<'a> NativeSourceTargetingBatch<'a> {
@@ -120,7 +122,10 @@ impl<'a> NativeSourceTargetingBatch<'a> {
         {
             return Err(NativeTargetingSourceError::IncompleteRoster);
         }
-        Ok(Self { world, roster, sides, enemy_types: [None; 2] })
+        Ok(Self {
+            world, roster, sides, enemy_types: [None; 2],
+            banned_types: [None, None],
+        })
     }
 
     /// Number of complete enemy-roster scans this pulse. This is typically
@@ -183,14 +188,15 @@ impl<'a> NativeSourceTargetingBatch<'a> {
                 }
             }
             self.enemy_types[enemy_index] = Some(live_types);
+            self.banned_types[enemy_index] = Some(SOURCE_TYPE_LETTERS.iter()
+                .enumerate()
+                .filter(|(kind, _)| !live_types[*kind])
+                .map(|(_, letter)| format!("Type {}", char::from(*letter)))
+                .collect::<Vec<_>>().into());
         }
 
-        let live_types = self.enemy_types[enemy_index]
-            .as_ref().expect("enemy faction scan was just initialized");
-        let banned = SOURCE_TYPE_LETTERS.iter().enumerate()
-            .filter(|(kind, _)| !live_types[*kind])
-            .map(|(_, letter)| format!("Type {}", char::from(*letter)))
-            .collect();
+        let banned = Arc::clone(self.banned_types[enemy_index]
+            .as_ref().expect("enemy faction bans were just initialized"));
         Ok(NativeTargetingRequestInputs { ships, banned })
     }
 }

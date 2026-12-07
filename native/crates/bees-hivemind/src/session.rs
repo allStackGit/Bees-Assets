@@ -7,6 +7,7 @@
 //! server decision. Reconnect/session changes are handled by the transport.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::protocol::{
     GetStrategyRequest, GetStrategyResponse, GetTargetingRequest,
@@ -233,7 +234,7 @@ impl HiveMindSession {
         owner: SquadLifetime,
         ships: String,
         opponent_id: u64,
-        banned: impl IntoIterator<Item = String>,
+        banned: Arc<[String]>,
     ) -> Result<GetTargetingRequest, HiveMindSessionError> {
         if !owner.valid() { return Err(HiveMindSessionError::InvalidOwner); }
         if hash <= 0 || self.pending.contains_key(&hash) ||

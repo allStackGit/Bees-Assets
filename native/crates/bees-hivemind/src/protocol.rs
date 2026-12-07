@@ -7,6 +7,7 @@
 //! WebSocket, authentication, SQL, or a server event loop.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::fmt;
 
 use serde::de::{self, Visitor};
@@ -607,7 +608,7 @@ pub struct GetTargetingRequest {
     #[serde(rename = "OpponentId")]
     pub opponent_id: u64,
     #[serde(rename = "Banned")]
-    pub banned: Vec<String>,
+    pub banned: Arc<[String]>,
 }
 
 impl GetTargetingRequest {
@@ -615,24 +616,33 @@ impl GetTargetingRequest {
         hash: i64,
         ships: String,
         opponent_id: u64,
-        banned: impl IntoIterator<Item = String>,
+        banned: Arc<[String]>,
     ) -> Result<Self, HiveMindProtocolError> {
         if hash <= 0 || hash > MAX_SAFE_REQUEST_HASH || ships.is_empty() {
             return Err(HiveMindProtocolError::InvalidRequest);
         }
-        let mut seen = HashSet::new();
-        let mut bans = Vec::new();
-        for entry in banned {
+        let mut seen = [false; 26];
+        let mut duplicate = false;
+        for entry in banned.iter() {
             if !entry.starts_with("Type ") ||
                 entry.len() != 6 ||
                 !entry.as_bytes()[5].is_ascii_uppercase() {
                 return Err(HiveMindProtocolError::UnknownStrategy);
             }
-            if seen.insert(entry.clone()) { bans.push(entry); }
+            let index = usize::from(entry.as_bytes()[5] - b'A');
+            duplicate |= seen[index];
+            seen[index] = true;
         }
+        let banned = if duplicate {
+            let mut seen = [false; 26];
+            Arc::from(banned.iter().filter(|entry| {
+                let index = usize::from(entry.as_bytes()[5] - b'A');
+                if seen[index] { false } else { seen[index] = true; true }
+            }).cloned().collect::<Vec<_>>())
+        } else { banned };
         Ok(Self {
             message_type: TARGETING_REQUEST_TYPE.to_owned(),
-            hash, ships, opponent_id, banned: bans,
+            hash, ships, opponent_id, banned,
         })
     }
 }
