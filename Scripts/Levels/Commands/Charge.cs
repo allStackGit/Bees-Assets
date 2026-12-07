@@ -132,7 +132,8 @@ namespace Assets.Scripts.Levels.Commands
             Ship target = barge.Charge.TargetShip;
             return target != null &&
                    Utilities.IsRotatedTowards(barge, barge.GetDegreesTowardsPoint(target.GetPosition())) &&
-                   !Utilities.HasObstaclesInTheWay(barge.GetPosition() + levelOffset, target.GetPosition() + levelOffset) &&
+                   Level.ArenaPhysicsScene.Linecast(barge.GetPosition() + levelOffset,
+                       target.GetPosition() + levelOffset, ConfigData.ObstaclesLayerMask).collider == null &&
                    barge.Charge.ShipsWithinRange.ContainsKey(target.Id);
         }
 
