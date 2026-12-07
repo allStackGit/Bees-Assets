@@ -8,7 +8,7 @@ const path=require('node:path');
 const crypto=require('node:crypto');
 const {spawnSync}=require('node:child_process');
 const {validateProgress,MAX_PROGRESS_BYTES}=require('./experiment_hub_progress');
-const {fields:environmentFields,validateEnvironmentArgs,resolveCurriculum,stripMetricLoggingCurriculum,curriculumExtends}=require('./experiment_hub_bees_environment');
+const {fields:environmentFields,validateEnvironmentArgs,resolveCurriculum,stripMetricLoggingArgs,stripMetricLoggingCurriculum,curriculumExtends}=require('./experiment_hub_bees_environment');
 const trainerSettings=require('./experiment_hub_bees_hyperparameters');
 const {SUITES:BEES_FINAL_SUITES,validateDefinition,validateHistoricalOpponents,
     canonicalConditions,casesFor,hasPendingExternalEvaluation}=require('./experiment_hub_bees_evaluation');
@@ -512,8 +512,9 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
         };
     }
 
-    function stageFrozenOpponents(root,opponents,directory) {
-        if(!opponents?.length)return;
+    function stageFrozenOpponents(root,opponents,directory,resolveEvaluation=false) {
+        const environments={};
+        if(!opponents?.length)return environments;
         const destination=path.join(root,directory);
         fs.mkdirSync(destination,{mode:0o700});
         for(const opponent of opponents) {
@@ -533,11 +534,33 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
             const baseline=path.join(sourceRoot,'checkpoint-evaluations','baseline','model.onnx');
             let source=[completed,baseline].find(file=>fs.existsSync(file)&&
                 fs.realpathSync(file)===file&&fs.statSync(file).isFile()&&fileHash(file)===opponent.model_sha256);
+            let step;
             if(!source) {
                 const receipt=checkpointForJob(opponent.job_id,job.lineage_root_id||job.job_id);
                 if(receipt.sha256!==opponent.model_sha256)
                     throw Error('Frozen checkpoint opponent is no longer available on this machine.');
                 source=receipt.model;
+                step=receipt.steps_completed;
+            }else if(resolveEvaluation) {
+                const identity=path.join(path.dirname(source),'snapshot.json');
+                if(fs.realpathSync(identity)!==identity||!fs.statSync(identity).isFile()||
+                    fs.statSync(identity).size>4096)
+                    throw Error('Frozen opponent checkpoint coordinate is unavailable.');
+                const snapshot=JSON.parse(fs.readFileSync(identity,'utf8'));
+                if(snapshot.schema_version!==1||snapshot.model_sha256!==opponent.model_sha256)
+                    throw Error('Frozen opponent checkpoint coordinate differs from its model.');
+                step=snapshot.step;
+            }
+            if(resolveEvaluation) {
+                if(!Number.isSafeInteger(step)||step<0)
+                    throw Error('Frozen opponent checkpoint has no verified training coordinate.');
+                const stages=job.curriculum?.stages;
+                const stage=stages?.find(s=>step<s.end_step)||stages?.at(-1);
+                if(stages?.length&&(!stage||!Array.isArray(stage.environment_args)))
+                    throw Error('Frozen opponent resolved curriculum is unavailable.');
+                const args=stripMetricLoggingArgs(stage?.environment_args??job.environment_args)
+                    .filter(arg=>!arg.toLowerCase().startsWith('--rl-scenario-seed'));
+                environments[opponent.model_sha256]=validateEnvironmentArgs(args);
             }
             const target=path.join(destination,opponent.model_sha256+'.onnx');
             fs.copyFileSync(source,target,fs.constants.COPYFILE_EXCL);
@@ -545,6 +568,12 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                 throw Error('Frozen checkpoint opponent changed while copying.');
             fs.chmodSync(target,0o400);
         }
+        return environments;
+    }
+
+    function evaluationEnvironment(job,opponent) {
+        return (opponent.startsWith('frozen:')?job.evaluation_opponent_environments?.[opponent.slice(7)]:null)
+            ??job.evaluation_definition.environment_args;
     }
 
     function evaluationJob(context) {
@@ -573,6 +602,9 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
             suite_id:suite,profile:job.evaluation_profile,
             matches_per_case:job.evaluation_matches,seed:job.evaluation_seed??job.seed,
             ...(job.evaluation_profile==='design-v1'?canonicalConditions(validateDefinition(job)):{}),
+            ...(job.evaluation_opponent_environments?{opponent_environment_sha256:Object.fromEntries(
+                Object.entries(job.evaluation_opponent_environments).map(([sha,args])=>[
+                    sha,crypto.createHash('sha256').update(JSON.stringify(args)).digest('hex')]))}:{}),
             game_sha256:job.game_sha256,
             ...(job.game_identity_version===2?{
                 game_payload_sha256:job.game_payload_sha256,
@@ -772,7 +804,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                             proof.opponent_kind!=='onnx'||proof.opponent_sha256!==opponent.slice(7):
                             proof.opponent_script_sha256!==job.opponent_script_sha256||proof.opponent_path!=='scripted:'+opponent)||
                         (job.evaluation_profile==='design-v1'&&
-                            JSON.stringify(proof.benchmark?.env_args)!==JSON.stringify(job.evaluation_definition.environment_args))||
+                            JSON.stringify(proof.benchmark?.env_args)!==JSON.stringify(evaluationEnvironment(job,opponent)))||
                         proof.benchmark?.id!=='bees-native-'+label.replaceAll('_','-')||
                         proof.benchmark?.seed!==expectedSeed||proof.benchmark?.matches!==expectedMatches)
                         throw Error('Bees benchmark proof differs from its frozen model, runtime or scenario.');
@@ -971,7 +1003,8 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                 wan&&privateKey(key.path).fingerprint!==key.fingerprint)
                 throw Error('Bees Unity player, release or private WAN key changed after enrollment.');
             fs.mkdirSync(root,{mode:0o700});
-            stageFrozenOpponents(root,frozen.evaluationDefinition?.opponents,'evaluation-opponents');
+            const checkpointEnvironments=stageFrozenOpponents(root,frozen.evaluationDefinition?.opponents,
+                'evaluation-opponents',fs.readFileSync(runner,'utf8').includes('evaluation_opponent_environments'));
             stageFrozenOpponents(root,frozen.historicalOpponents,'historical-opponents');
             const job={
                 schema_version:wan?3:2,job_id:context.job_id,
@@ -1002,6 +1035,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                 evaluation_profile:frozen.profile,
                 ...(designEvaluation?{evaluation_outcomes_only:true}:{}),
                 ...(frozen.evaluationDefinition?{evaluation_definition:frozen.evaluationDefinition}:{}),
+                ...(Object.keys(checkpointEnvironments).length?{evaluation_opponent_environments:checkpointEnvironments}:{}),
                 evaluation_matches:frozen.matches,
                 evaluation_seed:frozen.evaluationSeed,
                 checkpoint_interval:frozen.interval,

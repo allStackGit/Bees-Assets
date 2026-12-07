@@ -95,6 +95,7 @@ function hubSharedEvaluationChart(row) {
         /^[a-f0-9]{64}$/.test(String(row.runtime_sha256||''));
 }
 function hubEvaluationMetricPrefix(row) {
+    if(row.suite_id==='bees_design_v1')return 'eval_bees_design_combined';
     return 'eval_'+String(row.suite_id||'').replace(/-/g,'_').slice(0,12)+
         '_'+String(row.suite_sha256||'').slice(0,12)+
         '_'+(hubSharedEvaluationChart(row)?'combined':
@@ -124,6 +125,7 @@ function hubEvaluationSuiteName(run,suiteId) {
 // Number identically named suite variants within this comparison, not by
 // truncated fingerprints. Exact IDs remain the matching keys.
 function hubEvaluationSuiteDisplayName(runs,run,receipt) {
+    if(receipt.suite_id==='bees_design_v1')return 'Bees combined evaluation';
     const name=hubEvaluationSuiteName(run,receipt.suite_id);
     const key=row=>JSON.stringify([row.suite_id,row.suite_sha256||null]);
     const variants=[...new Set(runs.flatMap(other=>
@@ -197,11 +199,13 @@ function hubEvaluationMetricPresentation(runs,metricKey) {
         const runtimeGroups=[...new Set(runs.flatMap(item=>item.evaluation_points||[])
             .filter(row=>row.suite_id===receipt.suite_id&&row.suite_sha256===receipt.suite_sha256)
             .map(row=>row.runtime_sha256||null))].sort();
-        const runtimeName=runtimeShas.length>1?'Multiple evaluators':
+        const suiteShas=[...new Set(runs.flatMap(item=>item.evaluation_points||[])
+            .filter(row=>hubEvaluationMetricPrefix(row)===prefix).map(row=>row.suite_sha256))];
+        const runtimeName=suiteShas.length>1?'Multiple benchmark definitions':runtimeShas.length>1?'Multiple evaluators':
             hubEvaluationRuntimeLabel(runtimeGroups,receipt.runtime_sha256);
         return {title:suiteName+' — '+metricName,suiteName,metricName,
             suiteId:receipt.suite_id,suiteSha:receipt.suite_sha256,
-            runtimeSha:receipt.runtime_sha256||null,runtimeShas,runtimeName,definition};
+            runtimeSha:receipt.runtime_sha256||null,runtimeShas,suiteShas,runtimeName,definition};
     }
     return null;
 }
@@ -214,7 +218,9 @@ function hubEvaluationMetricSummary(runs,metricKey,identity) {
     const samples=recorded.flatMap(({run,points})=>
         points.map(point=>({run,point})));
     const represented=recorded.filter(entry=>entry.points.length).length;
-    const descriptor=identity.suiteName+' · '+(identity.runtimeShas.length>1
+    const descriptor=identity.suiteName+' · '+(identity.suiteShas?.length>1
+        ?'Different benchmark definitions. Points share a metric name, not identical conditions; compare matching suite/runtime groups only.'
+        :identity.runtimeShas.length>1
         ?'Different evaluator runtimes. Compare matching evaluator groups only; marker shapes distinguish groups, guides stop when the runtime changes, and pooled means are disabled.'
         :/^[a-f0-9]{64}$/.test(identity.runtimeSha||'')
             ?'Matching frozen suite and evaluator identities for recorded points.'
@@ -354,9 +360,9 @@ function hubEvaluationPrefixConflicts(runs) {
     const seen=new Map(),conflicts=new Set();
     for(const run of runs)for(const row of run.evaluation_points||[]) {
         const prefix=hubEvaluationMetricPrefix(row);
-        const identity=JSON.stringify([
-            row.suite_id,row.suite_sha256,hubSharedEvaluationChart(row)?'combined':row.runtime_sha256||null,
-        ]);
+        const identity=JSON.stringify(row.suite_id==='bees_design_v1'
+            ?[row.suite_id]:[row.suite_id,row.suite_sha256,
+                hubSharedEvaluationChart(row)?'combined':row.runtime_sha256||null]);
         if(seen.has(prefix)&&seen.get(prefix)!==identity||
             runs.length>1&&!/^[a-f0-9]{64}$/.test(
                 String(row.runtime_sha256||'')))
@@ -3848,7 +3854,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 return genericKey===prefix||genericKey.startsWith(prefix+'_');
             }));
         const mixedRuntimes=Boolean(discreteEvaluation&&displayIdentity?.runtimeShas.length>1);
-        if(mixedRuntimes) {showAverage=false;showRolling=false;}
+        const mixedDefinitions=Boolean(discreteEvaluation&&displayIdentity?.suiteShas?.length>1);
+        if(mixedRuntimes||mixedDefinitions) {showAverage=false;showRolling=false;}
         const runtimeIndex=point=>displayIdentity?.runtimeShas.indexOf(
             point.evaluation_identity?.runtime_sha256||null)??0;
         const units=genericKey?[...new Set(runs.flatMap(run=>
@@ -4098,7 +4105,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 const recorded=run.valid.filter(usable);
                 for(const point of recorded) {
                     const currentX=hubComparisonAxisValue(point,xKey);
-                    const runtime=point.evaluation_identity.runtime_sha256;
+                    const runtime=point.evaluation_identity.suite_sha256+':'+point.evaluation_identity.runtime_sha256;
                     if(point.break_before||previousX!==null&&
                         (currentX<=previousX||runtime!==previousRuntime))drawGuide();
                     segment.push(point);

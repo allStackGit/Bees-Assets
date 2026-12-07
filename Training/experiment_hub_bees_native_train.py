@@ -216,7 +216,7 @@ def inspect_job(filename: Path, *, evaluation_only=False) -> dict:
     }
     wan_keys = {"wan_actors", "wan_broker_port", "wan_key_file",
                 "wan_key_fingerprint", "wan_release_sha256"}
-    optional_keys = {"checkpoint_interval", "evaluation_schedule", "evaluation_seed", "evaluation_definition", "evaluation_outcomes_only", "historical_opponents", "curriculum",
+    optional_keys = {"checkpoint_interval", "evaluation_schedule", "evaluation_seed", "evaluation_definition", "evaluation_opponent_environments", "evaluation_outcomes_only", "historical_opponents", "curriculum",
                      "game_payload_sha256", "game_identity_version", "local_collectors",
                      "inference_device", "max_policy_lag", "cpu_quota", "auto_envs", "wan_actor_slots", "wan_actor_capacity", "metric_logging_mask"}
     actual_keys = set(job) - optional_keys if isinstance(job, dict) else set()
@@ -390,6 +390,16 @@ def inspect_job(filename: Path, *, evaluation_only=False) -> dict:
             require_file(Path(job["output_root"]) / "evaluation-opponents" / (sha + ".onnx"), sha)
     elif "evaluation_definition" in job:
         raise ValueError("Unexpected Bees evaluation definition.")
+    environments = job.get("evaluation_opponent_environments")
+    if environments is not None:
+        expected = {o["model_sha256"] for o in job.get("evaluation_definition", {}).get("opponents", [])
+                    if isinstance(o, dict)}
+        if (not isinstance(environments, dict) or set(environments) != expected or
+                not all(isinstance(args, list) and len(args) <= 32 and
+                        all(isinstance(arg, str) and arg.startswith("--rl-") and
+                            not arg.lower().startswith("--rl-scenario-seed") for arg in args)
+                        for args in environments.values())):
+            raise ValueError("Invalid frozen opponent evaluation environments.")
     historical = job.get("historical_opponents", [])
     if not isinstance(historical, list) or len(historical) > 64:
         raise ValueError("Invalid frozen historical checkpoint pool.")
@@ -1402,6 +1412,14 @@ def benchmark_partition(job: dict, index: int, shard=None):
     return multiplier * (matches // count + int(shard < matches % count)), (seed + shard * 104729) % (2**31)
 
 
+def evaluation_environment(job: dict, opponent: str) -> list:
+    if opponent.startswith("frozen:"):
+        args = job.get("evaluation_opponent_environments", {}).get(opponent[7:])
+        if args is not None:
+            return args
+    return job["evaluation_definition"]["environment_args"]
+
+
 def benchmark_recipe(root: Path, job: dict, case: tuple, index: int, shard=None) -> Path:
     label,players,map_size,_ = case
     matches, seed = benchmark_partition(job, index, shard)
@@ -1424,7 +1442,7 @@ def benchmark_recipe(root: Path, job: dict, case: tuple, index: int, shard=None)
         ],
     }
     if job["evaluation_profile"] == "design-v1":
-        recipe["env_args"] = job["evaluation_definition"]["environment_args"]
+        recipe["env_args"] = evaluation_environment(job, case[3])
         if job["evaluation_definition"].get("faction_balanced") is True:
             recipe["faction_balanced"] = True
     file = root / ("recipe-"+label+("" if shard is None else f"-group-{shard}")+".json")
@@ -1470,7 +1488,7 @@ def collect_benchmark(evaluation_root: Path, report_file: Path, job: dict,
        (report.get("opponent_sha256") != opponent[7:] if opponent.startswith("frozen:") else
         report.get("opponent_script_sha256")!=job["opponent_script_sha256"]) or
        (job["evaluation_profile"] == "design-v1" and
-        source.get("env_args") != job["evaluation_definition"]["environment_args"]) or
+        source.get("env_args") != evaluation_environment(job, opponent)) or
        source.get("id")!="bees-native-"+label.replace("_","-") or
        source.get("seed")!=expected_seed or source.get("matches")!=expected_matches or
        summary.get("matches")!=expected_matches):
