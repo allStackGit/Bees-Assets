@@ -207,6 +207,7 @@ internal static class NativePhysicalSceneExporter
         public double projectile_speed;
         public byte targeting_passes;
         public bool ready_to_fire, is_aligned_with_target;
+        public bool is_firing_manually, is_rl_controlled;
         public Vector2 target_point;
         public float targeting_timer_elapsed;
         public string fire_pattern;
@@ -2271,6 +2272,8 @@ internal static class NativePhysicalSceneExporter
                 targeting_passes = (byte)turret.TargetingPasses,
                 ready_to_fire = turret.ReadyToFire,
                 is_aligned_with_target = turret.IsAlignedWithTargetPoint,
+                is_firing_manually = turret.IsFiringManually,
+                is_rl_controlled = turret.IsRlControlled,
                 target_point = turret.TargetPoint,
                 targeting_timer_elapsed = targetingTimerElapsed,
                 fire_pattern = pattern

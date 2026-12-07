@@ -1076,6 +1076,10 @@ struct UnityTurret {
     #[serde(default)]
     is_aligned_with_target: bool,
     #[serde(default)]
+    is_firing_manually: bool,
+    #[serde(default)]
+    is_rl_controlled: bool,
+    #[serde(default)]
     target_point: UnityVec2,
     #[serde(default)]
     targeting_timer_elapsed: f32,
@@ -6577,6 +6581,8 @@ impl NativePhysicalScene {
                     targeting_passes: weapon.targeting_passes,
                     ready_to_fire: weapon.ready_to_fire,
                     is_aligned_with_target: weapon.is_aligned_with_target,
+                    manual_target: (weapon.is_firing_manually &&
+                        !weapon.is_rl_controlled).then_some(weapon.target_point.into_vec()),
                     target_point: weapon.target_point.into_vec(),
                     targeting_timer_elapsed: weapon.targeting_timer_elapsed,
                     spec: NativeTurretSpec {

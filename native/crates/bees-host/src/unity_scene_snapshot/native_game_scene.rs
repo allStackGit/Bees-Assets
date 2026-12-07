@@ -1242,6 +1242,7 @@ impl NativePhysicalScene {
                     targeting_passes: 0,
                     ready_to_fire: false,
                     is_aligned_with_target: false,
+                    manual_target: None,
                     target_point: Vec2::ZERO,
                     targeting_timer_elapsed: 0.0,
                 });

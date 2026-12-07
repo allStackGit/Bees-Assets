@@ -436,6 +436,19 @@ impl CombatWorld {
         Ok(())
     }
 
+    /// Restore ordinary mouse/point fire for one source weapon mount.
+    pub fn restore_turret_manual_target(
+        &mut self, ship_id: i64, slot: usize, target: Vec2,
+    ) -> Result<(), CombatWorldError> {
+        if !target.is_finite() { return Err(CombatWorldError::InvalidPolicyTurret); }
+        let mount = self.ship_weapons.get_mut(&ship_id)
+            .and_then(|weapons| weapons.turrets.get_mut(slot))
+            .and_then(Option::as_mut)
+            .ok_or(CombatWorldError::InvalidPolicyTurret)?;
+        mount.manual_target = Some(target);
+        Ok(())
+    }
+
     /// Whether this live ship owns an installed turret controller. This is
     /// read from the same mount registry that drives targeting and firing.
     pub fn ship_has_turrets(&self, ship_id: i64) -> bool {

@@ -114,6 +114,7 @@ pub struct NativeAuthoredTurret {
     pub targeting_passes: u8,
     pub ready_to_fire: bool,
     pub is_aligned_with_target: bool,
+    pub manual_target: Option<Vec2>,
     pub target_point: Vec2,
     pub targeting_timer_elapsed: f32,
 }
@@ -1009,6 +1010,10 @@ pub(crate) fn spawn_authored_ship(
             turret.ready_to_fire, turret.is_aligned_with_target,
             turret.target_point, turret.targeting_timer_elapsed,
         ).map_err(NativeSceneBuildError::Combat)?;
+        if let Some(target) = turret.manual_target {
+            combat.restore_turret_manual_target(ship.entity_id, turret.slot, target)
+                .map_err(NativeSceneBuildError::Combat)?;
+        }
     }
     Ok((ship.special_weapon.is_some() || ship.special.is_some() ||
         ship.drone_carrier_id.is_some() || rank_alias.is_some())
