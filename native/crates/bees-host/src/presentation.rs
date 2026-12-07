@@ -39,15 +39,17 @@ fn insert_beacon_grid_index(
     free: &mut Vec<Vec<usize>>,
     free_indices_capacity: &mut usize,
     key: (i32, i32), ship_index: usize,
-) {
+) -> bool {
     if let Some(indices) = grid.get_mut(&key) {
         indices.push(ship_index);
-        return;
+        return false;
     }
+    let reused = !free.is_empty();
     let mut indices = free.pop().unwrap_or_default();
     *free_indices_capacity = (*free_indices_capacity).saturating_sub(indices.capacity());
     indices.push(ship_index);
     grid.insert(key, indices);
+    reused
 }
 
 /// Source Beacon.SetBeaconStatus reads ProximityCollider.NearbyEnemyShips:
@@ -58,11 +60,11 @@ pub(crate) fn beacon_alerts_for(
     view: &NativeRenderWorldView<'_>,
     ships: &[(&CombatShip, &ShipBody)], beacon_ids: impl IntoIterator<Item = i64>,
     workspace: &mut BeaconAlertWorkspace,
-) -> (usize, usize, usize) {
+) -> (usize, usize, usize, usize) {
     workspace.alerts.clear();
     workspace.beacon_ids.clear();
     workspace.beacon_ids.extend(beacon_ids);
-    if workspace.beacon_ids.is_empty() { return (0, 0, 0); }
+    if workspace.beacon_ids.is_empty() { return (0, 0, 0, 0); }
     if workspace.beacon_ids.len() == 1 {
         let id = *workspace.beacon_ids.iter().next().expect("one Beacon ID");
         let mut candidates = 0;
@@ -71,12 +73,12 @@ pub(crate) fn beacon_alerts_for(
             .copied().filter(|(ship, body)|
                 ship.ship_type == bees_sim::ship_assets::BEACON_TYPE &&
                 !ship.vitals.is_dead() && body.active)
-        else { return (0, 0, 0); };
+        else { return (0, 0, 0, 0); };
         let side = beacon.side;
         let origin = beacon_body.motion.position;
         let Some(radius) = view.player_authority.player_fog_vision_radius(id)
             .filter(|radius| radius.is_finite() && *radius > 0.0)
-        else { return (0, 0, 0); };
+        else { return (0, 0, 0, 0); };
         let radius_squared = radius * radius;
         for &(enemy, body) in ships {
             candidates += 1;
@@ -88,7 +90,7 @@ pub(crate) fn beacon_alerts_for(
                 break;
             }
         }
-        return (candidates, hull_tests, 0);
+        return (candidates, hull_tests, 0, 0);
     }
     workspace.beacons.clear();
     let beacon_ids = &workspace.beacon_ids;
@@ -101,7 +103,7 @@ pub(crate) fn beacon_alerts_for(
         (radius.is_finite() && radius > 0.0)
             .then_some((index, id, ship.side, body.motion.position, radius))
     }));
-    if workspace.beacons.is_empty() { return (0, 0, 0); }
+    if workspace.beacons.is_empty() { return (0, 0, 0, 0); }
 
     const CELL: f32 = 128.0;
     const MAX_BODY_CELLS: i64 = 64;
@@ -116,6 +118,7 @@ pub(crate) fn beacon_alerts_for(
     workspace.overflow.clear();
     workspace.candidates.clear();
     let mut indexed_cells = 0;
+    let mut reused_grid_buckets = 0;
     if workspace.beacons.len() > 1 {
         for (index, (_, body)) in ships.iter().enumerate() {
             let Some(bounds) = body.primary_bounds() else {
@@ -137,11 +140,11 @@ pub(crate) fn beacon_alerts_for(
             }
             for x in min_x..=max_x {
                 for y in min_y..=max_y {
-                    insert_beacon_grid_index(
+                    reused_grid_buckets += usize::from(insert_beacon_grid_index(
                         &mut workspace.grid, &mut workspace.grid_free,
                         &mut workspace.grid_free_indices_capacity,
                         (x, y), index,
-                    );
+                    ));
                     indexed_cells += 1;
                 }
             }
@@ -214,7 +217,7 @@ pub(crate) fn beacon_alerts_for(
             }
         }
     }
-    (candidate_count, hull_tests, indexed_cells)
+    (candidate_count, hull_tests, indexed_cells, reused_grid_buckets)
 }
 
 mod software;

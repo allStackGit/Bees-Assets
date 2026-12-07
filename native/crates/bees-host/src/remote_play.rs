@@ -558,6 +558,8 @@ pub struct RemotePlayMeasurements {
     #[serde(default)]
     pub beacon_alert_grid_cells_indexed: u64,
     #[serde(default)]
+    pub beacon_alert_grid_buckets_reused: u64,
+    #[serde(default)]
     pub weapon_overlay_requests: u64,
     /// On-demand, authority-checked native FleetShip inspections, separate
     /// from full-frame projection and physical simulation throughput.
@@ -3516,6 +3518,7 @@ fn current_state(
     measurements.beacon_alert_grid_candidates += beacon_counts.0 as u64;
     measurements.beacon_alert_hull_tests += beacon_counts.1 as u64;
     measurements.beacon_alert_grid_cells_indexed += beacon_counts.2 as u64;
+    measurements.beacon_alert_grid_buckets_reused += beacon_counts.3 as u64;
     // Only fogged battles require a visibility index. In clear battles
     // every real ship is visible; avoid building and hashing an entire
     // ship roster on every network state projection. Fogged contacts still

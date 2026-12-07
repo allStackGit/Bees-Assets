@@ -247,6 +247,7 @@ pub struct NativeRenderCounts {
     pub beacon_alert_hull_tests: usize,
     pub beacon_alert_grid_candidates: usize,
     pub beacon_alert_grid_cells_indexed: usize,
+    pub beacon_alert_grid_buckets_reused: usize,
     /// Actual backdrop pixels emitted by the native client, not an estimate.
     pub map_background_pixels: usize,
     /// Fast framebuffer copies used instead of per-pixel RGBA sampling.
@@ -3800,7 +3801,7 @@ impl NativeSoftwareRenderer {
 
     fn ensure_beacon_alerts(
         &mut self, view: &NativeRenderWorldView<'_>,
-    ) -> Option<(usize, usize, usize)> {
+    ) -> Option<(usize, usize, usize, usize)> {
         let frame = (view.world_id, view.episode_revision, view.tick,
             view.combat.events().len(), view.player_authority.player_viewer_side());
         if self.beacon_alert_frame == Some(frame) { return None; }
@@ -4065,10 +4066,11 @@ impl NativeSoftwareRenderer {
             let local_beacon = ship.ship_type == bees_sim::ship_assets::BEACON_TYPE &&
                 owner.is_some_and(|squad| view.is_local_player_squad(squad));
             let beacon_alert = if local_beacon {
-                if let Some((candidates, hull_tests, cells)) = self.ensure_beacon_alerts(view) {
+                if let Some((candidates, hull_tests, cells, reused)) = self.ensure_beacon_alerts(view) {
                     counts.beacon_alert_grid_candidates += candidates;
                     counts.beacon_alert_hull_tests += hull_tests;
                     counts.beacon_alert_grid_cells_indexed += cells;
+                    counts.beacon_alert_grid_buckets_reused += reused;
                 }
                 self.beacon_alert_workspace.alerts.contains(&ship.entity_id)
             } else { false };
