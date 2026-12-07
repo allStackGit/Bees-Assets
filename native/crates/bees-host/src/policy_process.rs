@@ -100,6 +100,22 @@ pub struct ResidentPolicyProcess {
     reload_measurements: PolicyReloadMeasurements,
 }
 
+/// Owns a freshly spawned child until its pipes have been transferred into
+/// the resident backend. This closes the small pre-backend failure window:
+/// `Child` alone does not terminate a process when dropped.
+struct SpawnedChild(Option<Child>);
+
+impl Drop for SpawnedChild {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            if !matches!(child.try_wait(), Ok(Some(_))) {
+                let _ = child.kill();
+            }
+            let _ = child.wait();
+        }
+    }
+}
+
 impl ResidentPolicyProcess {
     /// Supply a Command with script and model manifest arguments configured.
     /// The implementation forces binary pipes and inherited stderr.
@@ -107,13 +123,14 @@ impl ResidentPolicyProcess {
         command.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
-        let mut child = command.spawn()?;
-        let input = child.stdin.take()
+        let mut child = SpawnedChild(Some(command.spawn()?));
+        let running = child.0.as_mut().expect("spawned child is present");
+        let input = running.stdin.take()
             .ok_or(PolicyProcessError::MissingPipe("stdin"))?;
-        let output = child.stdout.take()
+        let output = running.stdout.take()
             .ok_or(PolicyProcessError::MissingPipe("stdout"))?;
         let mut backend = Self {
-            child,
+            child: child.0.take().expect("spawned child is present"),
             input: Some(BufWriter::new(input)),
             output: BufReader::new(output),
             sequence: 0,
