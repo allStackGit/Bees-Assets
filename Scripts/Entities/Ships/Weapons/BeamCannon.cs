@@ -81,7 +81,7 @@ namespace Assets.Scripts.Entities.Ships.Weapons
             if (!IsFiringLaserBeam)
             {
                 _beam = (LaserBeam) Stage.Pool.GetProjectileFromPool(ConfigData.ProjectileTypes.Beam);
-                _beam.Transform.parent = Level.Map.Transform;
+                Assets.Scripts.Levels.Level.AttachArenaObject(_beam.Transform, Level.Map.Transform);
 
                 if (IsFiringManually || IsFiringAtAsteroid)
                 {
