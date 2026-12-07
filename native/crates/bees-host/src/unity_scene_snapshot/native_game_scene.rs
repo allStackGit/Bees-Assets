@@ -1837,6 +1837,7 @@ impl NativePhysicalScene {
             has_obstacles: raw.randomize_static_obstacles || raw.activate_collision_asteroids,
             command_settings: settings,
             entities,
+            initial_discovery: Vec::new(),
             initial_projectiles: Vec::new(),
             native_mission: raw.mission,
             native_initial_full_asteroids: Some(raw.initial_random_full_asteroids),

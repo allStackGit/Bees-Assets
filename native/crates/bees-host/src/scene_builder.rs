@@ -281,6 +281,17 @@ pub struct NativeAuthoredGroups {
     pub participants: Vec<(i32, u64)>,
 }
 
+/// Faction-wide source knowledge that survives leaving vision range and
+/// observer death. Ship order preserves Unity's current HashSet traversal.
+#[derive(Clone)]
+pub struct NativeAuthoredDiscovery {
+    pub side: i32,
+    pub ship_ids: Vec<i64>,
+    pub obstacle_ids: Vec<i64>,
+    pub mining_asteroid_ids: Vec<i64>,
+    pub map_object_ids: Vec<i64>,
+}
+
 pub struct NativeAuthoredLevel<M, A> {
     /// Present for imported Unity runs, where combat objects and generated
     /// squads consume the same authoritative Stage identity stream.
@@ -307,6 +318,9 @@ pub struct NativeAuthoredLevel<M, A> {
     /// neural controllers. Mutually exclusive with lethal contact.
     pub constrain_map_borders: bool,
     pub entities: Vec<NativeAuthoredEntity>,
+    /// Initial Hive Mind learned visibility, restored before the first
+    /// native vision refresh so it cannot synthesize fresh source sightings.
+    pub discovery: Vec<NativeAuthoredDiscovery>,
     /// Active direct shots, PowerShots, Rockets, SplitterShots, LaserBeams,
     /// StrikerBombs and explosions captured from an initial Unity scene.
     /// Other lifecycles need more state.
@@ -516,6 +530,7 @@ impl NativeSceneAssets {
             return Err(NativeSceneBuildError::EmptyScene);
         }
         let entity_id_allocator = authored.entity_id_allocator;
+        let authored_discovery = authored.discovery;
         let mut combat = CombatWorld::new(
             authored.broadphase_bounds,
             authored.broadphase_cell_size,
@@ -900,6 +915,21 @@ impl NativeSceneAssets {
         world.state.metadata.initialize_navigation_from_world(
             &world.state.combat,
         ).map_err(NativeSceneBuildError::Navigation)?;
+        for discovery in authored_discovery {
+            let learned = world.state.combat.discovery_mut();
+            for (kind, ids) in [
+                (bees_sim::level_discovery::DiscoveryKind::Ship, discovery.ship_ids),
+                (bees_sim::level_discovery::DiscoveryKind::Obstacle, discovery.obstacle_ids),
+                (bees_sim::level_discovery::DiscoveryKind::MiningAsteroid, discovery.mining_asteroid_ids),
+                (bees_sim::level_discovery::DiscoveryKind::MapObject, discovery.map_object_ids),
+            ] {
+                for id in ids {
+                    learned.record(discovery.side, kind, id).map_err(|_|
+                        NativeSceneBuildError::Combat(CombatWorldError::InvalidObstacle),
+                    )?;
+                }
+            }
+        }
         // First native decision at tick zero observes initial physical
         // visibility, not an empty fabricated exploration grid.
         world.state.refresh_vision_and_rewards(0)

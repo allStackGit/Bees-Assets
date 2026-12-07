@@ -305,6 +305,16 @@ internal static class NativePhysicalSceneExporter
     }
 
     [Serializable]
+    private sealed class SourceHiveMindDiscovery
+    {
+        public int side;
+        public List<long> ship_ids = new List<long>();
+        public List<long> obstacle_ids = new List<long>();
+        public List<long> mining_asteroid_ids = new List<long>();
+        public List<long> map_object_ids = new List<long>();
+    }
+
+    [Serializable]
     private sealed class SourceTimerState
     {
         public float length_seconds, elapsed_seconds;
@@ -378,7 +388,7 @@ internal static class NativePhysicalSceneExporter
     [Serializable]
     private sealed class PhysicalScene
     {
-        public int schema_version = 40;
+        public int schema_version = 41;
         public SourceTargetingContext targeting_context;
         public int source_frame_count = Time.frameCount;
         // Stage.Pool.ItemCount is the source's shared next-identity
@@ -450,6 +460,8 @@ internal static class NativePhysicalSceneExporter
         public List<SourceObstacle> asteroid_pieces = new List<SourceObstacle>();
         public List<SourceMapObject> map_objects = new List<SourceMapObject>();
         public List<SourceProjectile> projectiles = new List<SourceProjectile>();
+        public List<SourceHiveMindDiscovery> hivemind_discovery =
+            new List<SourceHiveMindDiscovery>();
     }
 
     [Serializable]
@@ -563,6 +575,7 @@ internal static class NativePhysicalSceneExporter
         if (level.Stage.Pool == null || level.Stage.Pool.ItemCount < 0)
             throw new InvalidOperationException("Native source Level requires its live Stage pool identity.");
         var snapshot = new PhysicalScene {
+            hivemind_discovery = CaptureHiveMindDiscovery(level.State),
             source_pool_item_count = level.Stage.Pool.ItemCount,
             source_level_options_id = level.CurrentLevelOptions != null
                 ? level.CurrentLevelOptions.Id : -1,
@@ -1469,6 +1482,29 @@ internal static class NativePhysicalSceneExporter
         return obstacle != null && !obstacle.IsDead &&
             obstacle.gameObject.activeInHierarchy &&
             obstacle.Collider != null && obstacle.Collider.isActiveAndEnabled;
+    }
+
+    private static List<SourceHiveMindDiscovery> CaptureHiveMindDiscovery(GameState state)
+    {
+        var sides = new List<SourceHiveMindDiscovery>(2);
+        for (int sideIndex = 0; sideIndex < 2; sideIndex++)
+        {
+            var discovery = new SourceHiveMindDiscovery { side = sideIndex + 1 };
+            foreach (Ship ship in state.VisionCache[sideIndex])
+                if (ship != null && !ship.IsDead && ship.Id > 0)
+                    discovery.ship_ids.Add(ship.Id);
+            foreach (Obstacle obstacle in state.HiveMindObstacleCache[sideIndex])
+                if (obstacle != null && !obstacle.IsDead && obstacle.Id > 0)
+                    discovery.obstacle_ids.Add(obstacle.Id);
+            foreach (MiningAsteroid asteroid in state.HiveMindMiningAsteroidCache[sideIndex])
+                if (asteroid != null && !asteroid.IsDead && asteroid.Id > 0)
+                    discovery.mining_asteroid_ids.Add(asteroid.Id);
+            foreach (MapObject mapObject in state.HiveMindMapObjectCache[sideIndex])
+                if (mapObject != null && !mapObject.IsDead && mapObject.Id > 0)
+                    discovery.map_object_ids.Add(mapObject.Id);
+            sides.Add(discovery);
+        }
+        return sides;
     }
 
     private static void AddPhysicalObstacle(

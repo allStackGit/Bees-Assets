@@ -78,7 +78,7 @@ mod saved_squad_formation;
 mod native_squad_merge;
 pub use saved_squad_formation::{NativeSavedSquadFormation, NativeSquadFormationKind};
 
-const SNAPSHOT_VERSION: u32 = 40;
+const SNAPSHOT_VERSION: u32 = 41;
 
 /// Uranus II scripts six physical MiningAsteroids and then moves each
 /// source-owned collider to a particular location before play. Use the
@@ -623,6 +623,21 @@ struct UnitySnapshot {
     #[serde(default)]
     projectiles: Vec<UnityProjectile>,
     squads: Vec<UnitySquad>,
+    #[serde(default)]
+    hivemind_discovery: Vec<UnityHiveMindDiscovery>,
+}
+
+#[derive(Deserialize)]
+struct UnityHiveMindDiscovery {
+    side: i32,
+    #[serde(default)]
+    ship_ids: Vec<i64>,
+    #[serde(default)]
+    obstacle_ids: Vec<i64>,
+    #[serde(default)]
+    mining_asteroid_ids: Vec<i64>,
+    #[serde(default)]
+    map_object_ids: Vec<i64>,
 }
 
 #[derive(Deserialize)]
@@ -1291,6 +1306,7 @@ pub enum NativeSnapshotError {
     InvalidPolicySource(i64),
     InvalidEpisodeSource,
     InvalidGroupSource,
+    InvalidHiveMindDiscovery,
     InvalidNavigationSource,
     Navigation(NavigationError),
     Episode(NativeEpisodeRewardError),
@@ -1681,6 +1697,7 @@ pub struct NativePhysicalScene {
     pub has_obstacles: bool,
     pub command_settings: bees_gameplay::commands::HiveMindCommandSettings,
     pub entities: Vec<NativeAuthoredEntity>,
+    initial_discovery: Vec<crate::scene_builder::NativeAuthoredDiscovery>,
     pub initial_projectiles: Vec<NativeAuthoredProjectile>,
     pub initial_projectile_roots: Vec<NativeAuthoredProjectileRoot>,
     // Present only when a native-game scene explicitly owns its mission
@@ -7705,6 +7722,43 @@ impl NativePhysicalScene {
         }
         let fleet = NativeFleetInventory::from_source(fleet_values)
             .map_err(NativeSnapshotError::Fleet)?;
+        let mut initial_discovery = Vec::new();
+        if !raw.hivemind_discovery.is_empty() {
+            if raw.hivemind_discovery.len() != 2 { return Err(NativeSnapshotError::InvalidHiveMindDiscovery); }
+            let ship_ids = entities.iter().filter_map(|entity| match entity {
+                NativeAuthoredEntity::Ship(ship) => Some(ship.entity_id), _ => None,
+            }).collect::<HashSet<_>>();
+            let obstacle_ids = entities.iter().filter_map(|entity| match entity {
+                NativeAuthoredEntity::BoxObstacle { entity_id, .. } |
+                NativeAuthoredEntity::PolygonObstacle { entity_id, .. } => Some(*entity_id),
+                NativeAuthoredEntity::MiningAsteroid { obstacle, .. } => Some(obstacle.entity_id),
+                NativeAuthoredEntity::FullCollisionAsteroid { entity_id, .. } => Some(*entity_id),
+                _ => None,
+            }).collect::<HashSet<_>>();
+            let mining_ids = entities.iter().filter_map(|entity| match entity {
+                NativeAuthoredEntity::MiningAsteroid { obstacle, .. } => Some(obstacle.entity_id), _ => None,
+            }).collect::<HashSet<_>>();
+            let map_object_ids = entities.iter().filter_map(|entity| match entity {
+                NativeAuthoredEntity::MapObject { object, .. } => Some(object.entity_id), _ => None,
+            }).collect::<HashSet<_>>();
+            for (index, discovery) in raw.hivemind_discovery.into_iter().enumerate() {
+                let side = index as i32 + 1;
+                let unique_positive = |ids: &[i64]| ids.iter().all(|id| *id > 0) && ids.iter().copied().collect::<HashSet<_>>().len() == ids.len();
+                if discovery.side != side || !unique_positive(&discovery.ship_ids) ||
+                    !unique_positive(&discovery.obstacle_ids) || !unique_positive(&discovery.mining_asteroid_ids) ||
+                    !unique_positive(&discovery.map_object_ids) ||
+                    discovery.ship_ids.iter().any(|id| !ship_ids.contains(id) || source_ship_sides.get(id) == Some(&side)) ||
+                    discovery.obstacle_ids.iter().any(|id| !obstacle_ids.contains(id)) ||
+                    discovery.mining_asteroid_ids.iter().any(|id| !mining_ids.contains(id) || !discovery.obstacle_ids.contains(id)) ||
+                    discovery.map_object_ids.iter().any(|id| !map_object_ids.contains(id)) {
+                    return Err(NativeSnapshotError::InvalidHiveMindDiscovery);
+                }
+                initial_discovery.push(crate::scene_builder::NativeAuthoredDiscovery {
+                    side, ship_ids: discovery.ship_ids, obstacle_ids: discovery.obstacle_ids,
+                    mining_asteroid_ids: discovery.mining_asteroid_ids, map_object_ids: discovery.map_object_ids,
+                });
+            }
+        }
         Ok(Self {
             native_mission: None,
             native_initial_full_asteroids: None,
@@ -7739,6 +7793,7 @@ impl NativePhysicalScene {
             has_obstacles: raw.has_obstacles,
             command_settings,
             entities,
+            initial_discovery,
             initial_projectiles,
             initial_projectile_roots,
             fleet_templates: Vec::new(),
