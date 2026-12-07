@@ -265,6 +265,11 @@ fn plan_reinforcement_wave(
 ) -> Result<HashMap<i64, Vec2>, &'static str> {
     let mut construction_groups: Vec<Vec<&NativeAuthoredSquad>> = Vec::new();
     let mut carrier_group = HashMap::new();
+    let mut child_parents = Vec::with_capacity(squads.len());
+    // Establish every source Carrier's constructor group before resolving
+    // child squads. Unity constructs all SavedSquads in the batch before it
+    // creates the Carrier's generated deck, so authored child ordering must
+    // not make a valid parent in the same wave appear missing.
     for &squad in squads {
         let mut parent = None;
         let mut child_count = 0;
@@ -283,9 +288,7 @@ fn plan_reinforcement_wave(
             return Err("Reinforcement Carrier child squad mixes unrelated ships");
         }
         if let Some(parent) = parent {
-            let &group = carrier_group.get(&parent)
-                .ok_or("Reinforcement Carrier child precedes or lacks its parent")?;
-            construction_groups[group].push(squad);
+            child_parents.push(Some(parent));
         } else {
             let group = construction_groups.len();
             for id in &squad.members {
@@ -294,6 +297,14 @@ fn plan_reinforcement_wave(
                 }
             }
             construction_groups.push(vec![squad]);
+            child_parents.push(None);
+        }
+    }
+    for (&squad, parent) in squads.iter().zip(child_parents) {
+        if let Some(parent) = parent {
+            let &group = carrier_group.get(&parent)
+                .ok_or("Reinforcement Carrier child lacks its parent in the same wave")?;
+            construction_groups[group].push(squad);
         }
     }
     let mut placements = HashMap::new();
