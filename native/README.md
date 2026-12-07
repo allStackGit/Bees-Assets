@@ -3670,8 +3670,13 @@ CombatHit's optional `fire_barge_killer_credit` preserves the separate source
 chain-reaction command reward: the killer's command captured at Barge death,
 with impact-time fallback only when that captured outcome was zero. It carries
 positive physical TSV loss alongside the original friendly-fire penalty and
-defender attribution, through the same durable notification journal. This is
-accounting input; final accrual and StoreCommands settlement remain incomplete.
+defender attribution, through the same durable notification journal. The native
+command-credit ledger accrues these and ordinary hit/sighting/capability credits
+until a trustworthy episode boundary, then journals the prepared final batch.
+The durable connection checkpoints the exact StoreCommands payload before send
+and retains pending hashes or stale 409 reservations for recovery. This closes
+the game-owned accrual and transport-settlement path; complete Unity gameplay,
+campaign persistence and production service parity remain open work.
 
 ## Hive Mind / server migration boundary
 
