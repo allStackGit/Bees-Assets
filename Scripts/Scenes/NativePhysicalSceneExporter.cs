@@ -1671,11 +1671,11 @@ internal static class NativePhysicalSceneExporter
     {
         if (obj.Id <= 0 || !exportedIds.Add(obj.Id) ||
             obj.Health <= 0 || obj.MaxHealth <= 0 ||
-            obj.Health != obj.MaxHealth ||
+            obj.Health > obj.MaxHealth ||
             obj.Collider == null || !obj.Collider.isActiveAndEnabled)
         {
             throw new InvalidOperationException(
-                "Cannot export a partial/inactive physical MapObject: " + obj.name);
+                "Cannot export an invalid/inactive physical MapObject: " + obj.name);
         }
         Transform map = level.Map.Transform;
         Collider2D collider = obj.Collider;

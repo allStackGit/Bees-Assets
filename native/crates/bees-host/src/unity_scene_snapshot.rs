@@ -6906,7 +6906,7 @@ impl NativePhysicalScene {
         for entry in raw.map_objects {
             let id = entry.entity_id;
             if id <= 0 || !seen.insert(id) || entry.max_health <= 0 ||
-                entry.health != entry.max_health || entry.layer >= 32 ||
+                entry.health <= 0 || entry.health > entry.max_health || entry.layer >= 32 ||
                 !entry.position.into_vec().is_finite() ||
                 !entry.linear_velocity.into_vec().is_finite() ||
                 !entry.rotation_degrees.is_finite() ||
@@ -6914,7 +6914,7 @@ impl NativePhysicalScene {
             {
                 return Err(NativeSnapshotError::InvalidMapObject(id));
             }
-            let object = match entry.kind.as_str() {
+            let mut object = match entry.kind.as_str() {
                 "generic" if entry.explosion_power == 0 &&
                     entry.linked_obstacle_id == 0 =>
                 {
@@ -6930,6 +6930,7 @@ impl NativePhysicalScene {
                 ),
                 _ => return Err(NativeSnapshotError::InvalidMapObject(id)),
             }.map_err(|_| NativeSnapshotError::InvalidMapObject(id))?;
+            object.health = entry.health;
 
             let shape = match entry.collider_kind.as_str() {
                 "box" if entry.collider_vertices.len() == 4 => {
