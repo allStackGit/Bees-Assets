@@ -263,6 +263,9 @@ def native_game_run(
         raise ValueError("Native CPU physics/navigation worker count must be 1..128")
     if not isinstance(contract, dict):
         raise ValueError("Native authored mission Level contract must be an object")
+    contract = dict(contract)
+    if "campaign_dialogue" not in contract:
+        contract.update(source_campaign_level_contract(scene))
     forbidden = {"scene", "world_id", "level_id", "seed", "episode_seeds",
                  "model_slots", "policy_episode", "source"}
     if forbidden & set(contract):
@@ -389,6 +392,50 @@ def native_game_run(
         **({"hivemind": hivemind} if hivemind is not None else {}),
         "levels": [level],
     }
+
+
+def source_campaign_level_contract(scene: dict) -> dict:
+    """Derive only campaign dialogue fully identified by the physical source.
+
+    Derive only source dialogue fields determined by immutable LevelOptions
+    identity and the captured physical fleet. Runtime-generated actor IDs,
+    campaign-progress state, script queues, and reinforcement plans remain
+    in the explicit Level contract.
+    """
+    mission_id = scene.get("source_level_options_id")
+    supported_maps = {2: 0, 3: 0, 4: 1, 7: 2}
+    expected_map = supported_maps.get(mission_id)
+    if expected_map is None:
+        return {}
+    targeting = scene.get("targeting_context")
+    if (scene.get("source_level_map_index") != expected_map or
+            not isinstance(targeting, dict) or
+            targeting.get("has_player") is not True or
+            targeting.get("user_side") not in (1, 2)):
+        raise ValueError(
+            f"Original campaign mission {mission_id} lacks its source-authored map/player identity"
+        )
+    player_side = targeting["user_side"]
+    dialogue = {"player_side": player_side}
+    if mission_id == 2:
+        officer_bits = {18: 1, 12: 2, 13: 4, 7: 8}
+        dialogue["speaker_mask"] = 0
+        for ship in scene.get("ships", []):
+            if ship.get("side") == player_side:
+                dialogue["speaker_mask"] |= officer_bits.get(ship.get("ship_type"), 0)
+        kind = "pluto_pushback"
+    elif mission_id == 3:
+        protected = [ship.get("entity_id") for ship in scene.get("ships", [])
+            if ship.get("side") == player_side and ship.get("ship_type") == 23]
+        if len(protected) != 1 or not is_int(protected[0], 1, (1 << 63) - 1):
+            raise ValueError("Original Pluto IV needs one authored player HumanTarget")
+        dialogue["protected_ship_id"] = protected[0]
+        kind = "pluto_evacuation"
+    elif mission_id == 4:
+        kind = "neptune_seize_means"
+    else:
+        kind = "titania_minesweeper"
+    return {"campaign_dialogue": {kind: dialogue}}
 
 
 def author(output: Path, source_path: Path, matrix_path: Path,
