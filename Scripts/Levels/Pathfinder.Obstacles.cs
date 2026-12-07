@@ -288,7 +288,7 @@ namespace Assets.Scripts.Levels
                 return;
             }
 
-            int frame = Level.Stage.FixedUpdates;
+            int frame = Level.SimulationFixedUpdates;
             if (_dynamicLayerFrame == frame)
             {
                 return;
