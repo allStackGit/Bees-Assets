@@ -153,6 +153,7 @@ struct UnityHotkeys {
     codes: BTreeMap<String, Vec<u16>>,
     chords: BTreeMap<String, UnityChord>,
     unsupported: HashSet<String>,
+    down_inputs: Vec<UnityInput>,
     claimed: bool,
     window_was_inactive: bool,
 }
@@ -403,7 +404,13 @@ impl UnityHotkeys {
         let active = window.is_active();
         let block = captured || !active || self.window_was_inactive;
         self.window_was_inactive = !active;
-        let down = unity_inputs_down(window);
+        self.down_inputs.clear();
+        self.down_inputs.extend(window.get_keys().into_iter().map(UnityInput::Key));
+        self.down_inputs.extend([MouseButton::Left, MouseButton::Right,
+            MouseButton::Middle, MouseButton::Back, MouseButton::Forward]
+            .into_iter().filter(|&button| window.get_mouse_down(button))
+            .map(UnityInput::Mouse));
+        let down = &self.down_inputs;
         let pressed = window.get_keys_pressed(KeyRepeat::No);
         for chord in self.chords.values_mut() {
             chord.event_keys.clear();
@@ -428,20 +435,19 @@ impl UnityHotkeys {
                 // Dispatch one key pressed this frame that completes the
                 // exact chord. Held-key ordering is platform-dependent and
                 // cannot stand in for key-down order.
-                let pressed_chord_keys = chord.keys.iter().filter_map(|input|
-                    match input {
-                        UnityInput::Key(key) if pressed.contains(key) => Some(*key),
-                        _ => None,
-                    }).collect::<Vec<_>>();
                 // When multiple non-modifier keys arrive in one frame,
                 // minifb's event list order is backend-dependent. Use the
                 // persisted Unity chord order so Windows and Linux dispatch
                 // the same action key for that exact chord.
-                let action_key = pressed_chord_keys.iter().find(|key|
-                    !matches!(**key, Key::LeftShift | Key::RightShift |
+                let pressed_key = |input: &UnityInput| match input {
+                    UnityInput::Key(key) if pressed.contains(key) => Some(*key),
+                    _ => None,
+                };
+                let action_key = chord.keys.iter().filter_map(pressed_key).find(|key|
+                    !matches!(*key, Key::LeftShift | Key::RightShift |
                         Key::LeftCtrl | Key::RightCtrl | Key::LeftAlt |
                         Key::RightAlt | Key::LeftSuper | Key::RightSuper))
-                    .or_else(|| pressed_chord_keys.first()).copied();
+                    .or_else(|| chord.keys.iter().filter_map(pressed_key).next());
                 if let Some(key) = action_key {
                     chord.event_keys.push(key);
                 }
