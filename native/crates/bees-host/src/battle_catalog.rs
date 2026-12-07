@@ -699,7 +699,7 @@ pub struct CareerMatchResults {
 pub struct CampaignProgress<'a> {
     missions: HashMap<&'a str, MissionProgress>,
     imported_codex: Vec<u8>,
-    imported_campaign_ships: Vec<u8>,
+    imported_unlocked_ships: Vec<u8>,
     fleet: HashMap<i64, FleetProgress>,
     squads: HashMap<i64, SquadProgress>,
     battles_without_fleet_data: u64,
@@ -1024,7 +1024,7 @@ impl CampaignProgress<'_> {
     pub fn is_ship_unlocked(
         &self, shop: &BuildableShip,
     ) -> bool {
-        shop.purchasable && (self.imported_campaign_ships.contains(&shop.ship_type) ||
+        shop.purchasable && (self.imported_unlocked_ships.contains(&shop.ship_type) ||
             shop.unlocked_after.iter().all(|mission| self.completed(mission)))
     }
 
@@ -3128,7 +3128,13 @@ impl BattleCatalog {
         {
             let imported = super::UnityLibraryProgress::for_career(output, campaign);
             progress.imported_codex = imported.codex_known;
-            progress.imported_campaign_ships = imported.campaign_unlocked_ships.unwrap_or_default();
+            // Unity's Challenge squad editor uses faction-visible ships;
+            // only Campaign uses the separate UnlockedCampaignShips set.
+            progress.imported_unlocked_ships = if campaign == "original-human-challenge" {
+                imported.freeplay_visible_ships[1].clone().unwrap_or_default()
+            } else {
+                imported.campaign_unlocked_ships.unwrap_or_default()
+            };
             progress.imported_scientists_met = imported.has_met_scientists == Some(true);
         }
         let record = |directory: &Path, progress: &mut CampaignProgress<'a>| -> io::Result<()> {
