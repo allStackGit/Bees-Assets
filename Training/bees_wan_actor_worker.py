@@ -1688,7 +1688,10 @@ def run_local_inference_owner(directory: Path) -> int:
     # cannot occupy the completion credit of unrelated policies. The GPU
     # submission owner alone still changes graph/cache/lease state.
     lanes = len(graph_cache.streams)
-    max_waves = 2 if overflow else 2*lanes
+    # Each stream can have one plan being prepared, one device execution
+    # and one reply being completed. Do not let a slow reply consume the
+    # credit required to keep an independent stream supplied.
+    max_waves = 2 if overflow else 3*lanes
     from bees_runtime_capacity import cpu_and_memory
     available_cpus,_ = cpu_and_memory()
     preparation_lane = ThreadPoolExecutor(
@@ -1700,7 +1703,7 @@ def run_local_inference_owner(directory: Path) -> int:
     completion_lane = ThreadPoolExecutor(max_workers=2*len(graph_cache.streams),
         thread_name_prefix="bees-inference-complete")
     wave_futures = collections.deque()
-    primary_lease = PrimaryInferenceLease()
+    primary_lease = PrimaryInferenceLease(cohorts_per_wave=lanes)
 
     def close_primary_lease():
         with torch.cuda.device(execution_device):
