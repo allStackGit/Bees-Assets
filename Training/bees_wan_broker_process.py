@@ -358,10 +358,30 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
             # trainer drains or updates. Sleep on the same release condition
             # rather than repeatedly fetching an empty descriptor.
             with self._condition:
-                self._condition.wait_for(
-                    lambda: self._closed or (self._trajectory_batches.qsize()
-                                              and self._pool_handoff_room_locked() > 0),
-                    timeout=max(0.0, wait_seconds))
+                def ready():
+                    if self._closed:
+                        return True
+                    _,queued,_ = self._trajectory_batches.usage()
+                    if not queued:
+                        return False
+                    room = self._pool_handoff_room_locked()
+                    if room <= 0:
+                        return False
+                    if wait_seconds <= 0:
+                        return True
+                    # Refill a meaningful cohort when there is a reservoir.
+                    # Waking on every trajectory retirement fragmented the
+                    # already-full handoff into small RPC/decode operations.
+                    # At least seven eighths of the window remains admitted
+                    # until the next refill. Unbacklogged arrivals can
+                    # still be dispatched immediately.
+                    refill = min(4096,max(1,self._pool_handoff_target_steps//8))
+                    return queued < refill or room >= refill
+
+                available = self._condition.wait_for(
+                    ready, timeout=max(0.0,wait_seconds))
+                if not available or self._closed:
+                    return {"empty":True,"batches":0,"bytes":0}
         elif wait_seconds > 0:
             # Wait for data without holding the broker's policy/control lock.
             # Release the queue mutex before the fair drain takes that lock.
