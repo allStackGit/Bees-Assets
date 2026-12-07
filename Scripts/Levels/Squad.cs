@@ -419,7 +419,7 @@ namespace Assets.Scripts.Levels
                 SquadBoxColor = ConfigData.GetUIColor("squadbox-default-color");
             }
 
-            transform.parent = Level.Map.Transform;
+            Assets.Scripts.Levels.Level.AttachArenaObject(transform, Level.Map.Transform);
             if (IsUserControlled)
             {
                 _checkChaseTimer.Reuse(1, CheckChase, true);
