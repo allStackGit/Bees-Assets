@@ -4898,6 +4898,7 @@ impl CombatWorld {
         pose: Pose,
         velocity: Vec2,
         angular_velocity_degrees: f32,
+        health: i32,
         effective_max_health: i32,
     ) -> Result<(), CombatWorldError> {
         let stage = self.full_asteroid_stage.as_ref()
@@ -4917,14 +4918,16 @@ impl CombatWorld {
         let expected = stage.effective_health(profile.prefab_number)
             .map_err(|_| CombatWorldError::InvalidObstacle)?
             .unwrap_or(original);
-        if effective_max_health != expected {
+        if effective_max_health != expected || health <= 0 || health > effective_max_health {
             return Err(CombatWorldError::InvalidObstacle);
         }
-        let catalog = Arc::clone(&stage.catalog);
-        self.spawn_collision_asteroid(
-            &catalog, profile.prefab_number, entity_id, pose, velocity,
+        let (mut obstacle, body) = stage.catalog.prepare_spawn(
+            profile.prefab_number, entity_id, pose, velocity,
             angular_velocity_degrees, Some(effective_max_health),
-        )?;
+        ).map_err(|_| CombatWorldError::InvalidObstacle)?;
+        obstacle.vitals.as_mut()
+            .ok_or(CombatWorldError::InvalidObstacle)?.health = health;
+        self.add_obstacle(obstacle, body)?;
         self.active_full_asteroid_profiles.insert(entity_id, profile);
         self.full_asteroid_profile_order.insert(entity_id);
         Ok(())

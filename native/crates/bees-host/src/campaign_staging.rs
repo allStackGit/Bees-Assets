@@ -126,7 +126,7 @@ pub(crate) fn authored_obstacle_bodies(
                 NativeAuthoredEntity::MiningAsteroid { body, .. } => body.clone(),
                 NativeAuthoredEntity::FullCollisionAsteroid {
                     entity_id, profile, pose, velocity,
-                    angular_velocity_degrees, effective_max_health,
+                    angular_velocity_degrees, effective_max_health, ..
                 } => {
                     let (_, body) = asteroids
                         .prepare_spawn(profile.prefab_number, *entity_id,

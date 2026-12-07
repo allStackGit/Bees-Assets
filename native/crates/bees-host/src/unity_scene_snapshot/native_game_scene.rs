@@ -1519,6 +1519,7 @@ impl NativePhysicalScene {
             entities.push(NativeAuthoredEntity::FullCollisionAsteroid {
                 entity_id: id, profile: prototype, pose, velocity,
                 angular_velocity_degrees: asteroid.angular_velocity_degrees,
+                health: asteroid.effective_max_health,
                 effective_max_health: asteroid.effective_max_health,
             });
         }

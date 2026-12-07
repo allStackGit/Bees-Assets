@@ -1540,7 +1540,7 @@ internal static class NativePhysicalSceneExporter
         else if (obstacle is CollisionAsteroid full)
         {
             if (full.IsShard || full.IsDelayKilled ||
-                full.Health != full.EffectiveMaxHealth ||
+                full.Health <= 0 || full.Health > full.EffectiveMaxHealth ||
                 !prefab.name.StartsWith("Asteroid ", StringComparison.Ordinal) ||
                 !int.TryParse(
                     prefab.name.Substring("Asteroid ".Length),

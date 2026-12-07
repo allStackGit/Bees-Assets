@@ -171,6 +171,7 @@ pub enum NativeAuthoredEntity {
         pose: Pose,
         velocity: Vec2,
         angular_velocity_degrees: f32,
+        health: i32,
         effective_max_health: i32,
     },
     /// Live non-colliding asteroid fragment with its source-owned fade phase.
@@ -675,11 +676,11 @@ impl NativeSceneAssets {
                 }
                 NativeAuthoredEntity::FullCollisionAsteroid {
                     entity_id, profile, pose, velocity,
-                    angular_velocity_degrees, effective_max_health,
+                    angular_velocity_degrees, health, effective_max_health,
                 } => {
                     combat.spawn_authored_full_collision_asteroid(
                         entity_id, profile, pose, velocity,
-                        angular_velocity_degrees, effective_max_health,
+                        angular_velocity_degrees, health, effective_max_health,
                     ).map_err(NativeSceneBuildError::Combat)?;
                 }
                 NativeAuthoredEntity::MapObject { object, body } => {

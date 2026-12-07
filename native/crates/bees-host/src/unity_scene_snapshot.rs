@@ -2896,7 +2896,7 @@ impl NativePhysicalScene {
                 NativeAuthoredEntity::MapObject { body, .. } => body.clone(),
                 NativeAuthoredEntity::FullCollisionAsteroid {
                     entity_id, profile, pose, velocity,
-                    angular_velocity_degrees, effective_max_health,
+                    angular_velocity_degrees, effective_max_health, ..
                 } => assets.collision_asteroid_catalog().prepare_spawn(
                     profile.prefab_number, *entity_id, *pose, *velocity,
                     *angular_velocity_degrees, Some(*effective_max_health),
@@ -6852,11 +6852,10 @@ impl NativePhysicalScene {
                     }
                 },
                 "full-asteroid" => {
-                    // Partial asteroid durability, active shard-family
-                    // collisions, and delayed-kill state cannot be inferred
-                    // from appearance. Do not treat those as fresh spawns.
+                    // Active shard-family collisions and delayed-kill state
+                    // cannot be reconstructed from a single asteroid record.
                     if obstacle.is_shard || obstacle.health <= 0 ||
-                        obstacle.health != obstacle.effective_max_health ||
+                        obstacle.health > obstacle.effective_max_health ||
                         obstacle.prefab_number == 0 || obstacle.speed < 2 {
                         return Err(NativeSnapshotError::InvalidObstacle(obstacle.entity_id));
                     }
@@ -6869,6 +6868,7 @@ impl NativePhysicalScene {
                         pose,
                         velocity,
                         angular_velocity_degrees: obstacle.angular_velocity_degrees,
+                        health: obstacle.health,
                         effective_max_health: obstacle.effective_max_health,
                     }
                 },
