@@ -1040,6 +1040,8 @@ def install_elastic_wan_env_manager(
             ghost_queue = 0
             learning_queue = 0
             poca_staged = 0
+            poca_preparing = 0
+            poca_value_ready = 0
             poca_buffer = 0
             updates_in_flight = 0
             for trainer in controller.trainers.values():
@@ -1059,6 +1061,9 @@ def install_elastic_wan_env_manager(
                     pending.qsize() for pending in getattr(wrapped, "trajectory_queues", ())
                 )
                 poca_staged += int(getattr(wrapped, "_bees_poca_staged_experiences", 0))
+                poca_preparing += int(getattr(wrapped, "_bees_poca_preparing_experiences", 0))
+                value_input = getattr(wrapped, "_bees_poca_value_input", None)
+                poca_value_ready += int(value_input is not None and value_input[1].done())
                 buffer = getattr(wrapped, "update_buffer", None)
                 poca_buffer += int(getattr(buffer, "num_experiences", 0))
                 updates_in_flight += int(
@@ -1072,6 +1077,8 @@ def install_elastic_wan_env_manager(
                 "ghost_input_queue_depth": ghost_queue,
                 "learning_queue_depth": learning_queue,
                 "poca_staged_experiences": poca_staged,
+                "poca_preparing_experiences": poca_preparing,
+                "poca_value_input_ready": poca_value_ready,
                 "poca_update_buffer_experiences": poca_buffer,
                 "ppo_updates_in_flight": updates_in_flight,
             })

@@ -915,6 +915,8 @@ class EventProgress:
                                "accepted_learning_and_other_steps_total","accepted_stale_steps_total",
                                "consumed_stale_steps_total","discarded_stale_steps_total",
                                "ppo_delivered_steps_total","pending_remote_experiences",
+                               "poca_staged_experiences","poca_preparing_experiences",
+                               "poca_value_input_ready","poca_update_buffer_experiences",
                                "pending_remote_experience_limit","broker_backpressure_total",
                                "upload_decoder_capacity","upload_decoder_waits_total",
                                "duplicate_uploads_total",

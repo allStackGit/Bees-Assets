@@ -2691,7 +2691,8 @@ def _evaluate_poca_trajectory_batch(
             # For observed returns the staged limits already include all
             # required current rows. A lookahead built with the same limits
             # can be used without assembling another packed union.
-            if prepared_value_input is not None and prepared_value_input["limits"] == slot_limits:
+            if (prepared_value_input is not None and prepared_value_input["source"] is not None
+                    and prepared_value_input["limits"] == slot_limits):
                 compact_source = prepared_value_input["source"]
             else:
                 compact_source = _poca_staged_value_source(
@@ -10696,6 +10697,12 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         staged = trainer._bees_poca_staged_trajectories
         if not staged:
             return
+        cpus, available = _poca_cpu_resources()
+        lanes = min(4, max(1, cpus//4))
+        if (lanes < 3 or available is None or available < 1024**3
+                or len(getattr(trainer, "_bees_poca_preparation", ())) >= lanes-1):
+            # Leave an execution lane for optimizer input preparation.
+            return
         buffers, parts = [], []
         count = 0
         closed = False
@@ -10824,9 +10831,13 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             cpus, available = _poca_cpu_resources()
             # Bounded tasks on the existing shared CPU pool, leaving a lane
             # for the active optimizer's own input plans. No extra threads.
-            width = 2 if cpus >= 8 and available is not None and available >= 1024**3 else 1
-            if cpus >= 16 and available is not None and available >= 2*1024**3:
-                width = 3
+            lanes = min(4, max(1, cpus//4))
+            lookahead = int(getattr(trainer, "_bees_poca_value_input", None) is not None)
+            width = max(1, lanes-1-lookahead)
+            if available is None or available < 1024**3:
+                width = 1
+            elif available < 2*1024**3:
+                width = min(width, 2)
             if len(pending) >= width:
                 return queried
             from bees_runtime_capacity import PocaExecutor

@@ -2548,6 +2548,8 @@ class ElasticWanBroker(base.WanActorBroker):
                 f"ghost_input_queue={pipeline.get('ghost_input_queue_depth', 0)} "
                 f"learning_queue={pipeline.get('learning_queue_depth', 0)} "
                 f"poca_staged={pipeline.get('poca_staged_experiences', 0)} "
+                f"poca_preparing={pipeline.get('poca_preparing_experiences', 0)} "
+                f"poca_value_ready={pipeline.get('poca_value_input_ready', 0)} "
                 f"poca_buffer={pipeline.get('poca_update_buffer_experiences', 0)} "
                 f"updates_in_flight={pipeline.get('ppo_updates_in_flight', 0)}.",
                 flush=True,
