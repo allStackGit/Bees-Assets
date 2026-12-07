@@ -403,8 +403,11 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
     and reinforcement plans remain in the explicit Level contract.
     """
     mission_id = scene.get("source_level_options_id")
-    supported_maps = {1: 0, 2: 0, 3: 0, 4: 1, 5: 1, 6: 1, 7: 2, 8: 2, 9: 3, 11: 3}
-    expected_map = supported_maps.get(mission_id)
+    campaign_maps = {
+        0: 0, 1: 0, 2: 0, 3: 0, 4: 1, 5: 1,
+        6: 1, 7: 2, 8: 2, 9: 3, 10: 3, 11: 3,
+    }
+    expected_map = campaign_maps.get(mission_id)
     if expected_map is None:
         return {}
     targeting = scene.get("targeting_context")
@@ -414,6 +417,14 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
             targeting.get("user_side") not in (1, 2)):
         raise ValueError(
             f"Original campaign mission {mission_id} lacks its source-authored map/player identity"
+        )
+    if mission_id in (0, 10):
+        missing = ("the delayed Gunship actor identity and encounter commands"
+                   if mission_id == 0 else
+                   "the persisted scientist-contact campaign state")
+        raise ValueError(
+            f"Original campaign mission {mission_id} requires an explicit "
+            f"campaign_dialogue contract for {missing}"
         )
     player_side = targeting["user_side"]
     dialogue = {"player_side": player_side}
