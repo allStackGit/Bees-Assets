@@ -2053,7 +2053,12 @@ impl NativeLevelBatchDriver {
                         .map_err(|error| NativeLevelWindowError::PolicyDelivery { round, error })?;
                 }
             }
-            counts.rounds += 1;
+            // A staged setup window may have no live selected Worlds while
+            // a slower sibling Level is still joining HiveMind. Such a poll
+            // is not a simulation round and must not consume the run budget.
+            if selected_worlds.is_none() || step.worlds_stepped != 0 {
+                counts.rounds += 1;
+            }
             counts.world_steps += step.worlds_stepped;
             counts.policy_rows += step.policy_agents_inferred;
             counts.controller_bindings += step.controller_bindings;
