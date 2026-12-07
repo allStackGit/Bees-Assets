@@ -10546,19 +10546,27 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             return None
         return _prepare_staged_compact_observations(trainer.policy, buffer)
 
-    def _append_poca_rows(trainer, trajectory_buffer):
+    def _can_append_poca_rows_directly(trainer, trajectory_buffer):
         from mlagents.trainers.trainer.rl_trainer import RLTrainer
-
-        # Sequence-one resequencing is exactly a checked full-field extend.
-        # Avoid copying every field through get_batch() on the hot path.
-        if (original_poca_append_update_buffer is RLTrainer._append_to_update_buffer
+        return (original_poca_append_update_buffer is RLTrainer._append_to_update_buffer
                 and trainer.trainer_settings.network_settings.memory is None
-                and trajectory_buffer.check_length(list(trajectory_buffer.keys()))):
+                and trajectory_buffer.check_length(list(trajectory_buffer.keys())))
+
+    def _append_poca_rows(trainer, trajectory_buffer, *, direct=None, observations=None):
+        # Sequence-one resequencing is exactly a checked full-field extend.
+        # Borrow prepared observation references instead of appending the
+        # original rows and replacing the same range in a second pass.
+        if direct is None:
+            direct = _can_append_poca_rows_directly(trainer, trajectory_buffer)
+        if direct:
             if trainer.should_still_train:
                 target = trainer.update_buffer
                 before = target.num_experiences
                 for key, field in trajectory_buffer.items():
-                    target[key].extend(field)
+                    target[key].extend(observations.get(key, field)
+                                       if observations is not None else field)
+                if observations is not None:
+                    target._bees_compact_buffer_rows = True
                 if _can_stage_compact_observations(trainer):
                     chunks = [] if before == 0 else getattr(target, "_bees_action_chunks", None)
                     if chunks is not None:
@@ -10598,7 +10606,26 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             chunks = PreparedObservationChunks()
         part = getattr(trajectory_buffer,"_bees_prepared_observations",None)
         trajectory_buffer._bees_prepared_observations = None
-        result = _append_poca_rows(self, trajectory_buffer)
+        replacements = getattr(trajectory_buffer, "_bees_completed_observation_rows", None)
+        trajectory_buffer._bees_completed_observation_rows = None
+        direct = _can_append_poca_rows_directly(self, trajectory_buffer)
+        if (eligible and direct and replacements is not None and part is not None
+                and part["rows"] == trajectory_buffer.num_experiences
+                and all(len(trajectory_buffer[key]) == len(rows)
+                        for key, rows in replacements.items())):
+            result = _append_poca_rows(self, trajectory_buffer, direct=True,
+                                       observations=replacements)
+            target = self.update_buffer
+            after = target.num_experiences
+            if after > before:
+                try:
+                    if chunks is not None and chunks.rows == before:
+                        chunks.append(part)
+                except (MemoryError, RuntimeError):
+                    chunks = None
+                target._bees_observation_chunks = chunks
+            return result
+        result = _append_poca_rows(self, trajectory_buffer, direct=direct)
         target = self.update_buffer
         after = target.num_experiences
         if not eligible or after==before:
@@ -10666,6 +10693,13 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     if compact else None)
                 if compact:
                     buffer._bees_prepared_actions = _prepare_poca_action_chunk(buffer)
+                    part = buffer._bees_prepared_observations
+                    if part is not None:
+                        from bees_poca_compact_observations import prepare_completed_observation_rows
+                        try:
+                            buffer._bees_completed_observation_rows = prepare_completed_observation_rows(buffer, part)
+                        except (MemoryError, RuntimeError):
+                            buffer._bees_completed_observation_rows = None
             records.append((trajectory, buffer))
         return records
 
@@ -11010,7 +11044,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             _drain_prepared_poca_trajectories(self)
             # Refill preparation promptly, including when a critic batch
             # completed while CPU tasks were outstanding.
-            if self.threaded:
+            if self.threaded and not self._is_ready_update():
                 queried = _stage_poca_trajectories(self) or queried
 
         if self.should_still_train and self._is_ready_update():

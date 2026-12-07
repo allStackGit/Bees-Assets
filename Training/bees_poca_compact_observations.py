@@ -808,12 +808,11 @@ class CompactObservationRow:
         return result if dtype is None else result.astype(dtype, copy=False)
 
 
-def replace_completed_observation_rows(target, source, start, part):
-    """Release dense observations only after value/return calculation.
+def prepare_completed_observation_rows(source, part):
+    """Build exact replacement references without mutating the live buffer.
 
-    All original rows, including next-observation references and distinct
-    bootstrap tails, remain representable for the stock fallback. Copy an
-    unmatched tail so its NumPy view cannot pin a whole uploaded dense batch.
+    This is model-independent work. The trainer applies the replacements
+    only after critic and return evaluation have finished.
     """
     from mlagents.trainers.trajectory import ObsUtil, GroupObsUtil
 
@@ -844,7 +843,14 @@ def replace_completed_observation_rows(target, source, start, part):
             replacements[key] = (
                 [[reference(row) for row in group] for group in source[key]]
                 if grouped else [reference(row) for row in source[key]])
+    return replacements
+
+
+def replace_completed_observation_rows(target, source, start, part, *, replacements=None):
+    if replacements is None:
+        replacements = prepare_completed_observation_rows(source, part)
     target._bees_compact_buffer_rows = True
+    count = part["rows"]
     for key, values in replacements.items():
         target[key][start:start+count] = values
 
