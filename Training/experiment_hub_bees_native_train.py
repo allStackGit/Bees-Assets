@@ -2334,7 +2334,10 @@ def main():
             advance_transition(emergency=emergency)
         # Do not wait for a measurement window while nearing the hard RAM
         # limit. Reconcile the actual actor counts before further expansion.
-        if (ram_room <= 0 and not pool_has_backlog and count>collectors
+        # A full reservoir is not a reason to leave the learner without
+        # working RAM. Under genuine pressure, contract the Unity population
+        # even while the queued experience remains available to the learner.
+        if (ram_room <= 0 and count>collectors
                 and now-state["last_resize"]>=15):
             set_count(max(collectors,count*3//4),"memory headroom",emergency=True)
             state.update(best_rate=None,best_count=None,settled=False,
@@ -2422,7 +2425,17 @@ def main():
                 state.pop("bootstrap_backlog_at",None)
                 return
             if pool_enabled:
-                pressure = (ram_room <= 0 or any(
+                # A full decoded handoff window plus at least a PPO-scale
+                # reservoir is evidence of supply exceeding consumption,
+                # long before memory pressure appears. These are broker-wide
+                # counters mirrored by every collector; do not sum them.
+                pending = [sample.get("broker_pending_remote_experiences") for sample in samples]
+                targets_steps = [sample.get("broker_experience_pool_handoff_target_steps")
+                                 for sample in samples]
+                backlog = (all(type(n) is int and n>=0 for n in pending)
+                           and all(type(n) is int and n>0 for n in targets_steps)
+                           and min(pending)>=4*max(targets_steps))
+                pressure = (backlog or ram_room <= 0 or any(
                     sample.get("broker_experience_pool_memory_pressure")==1 for sample in samples))
             else:
                 pending=[sample.get("broker_pending_remote_experiences") for sample in samples]
@@ -2446,6 +2459,13 @@ def main():
                              measured_route=gpu_trial["count"])
                 state.pop("bootstrap_backlog_at",None)
                 gpu_trial.update(best_count=gpu_trial["count"],settled=True,population=None)
+                # Do not carry an inferior, oversized supply trial into
+                # optimizer search merely because a backlog ended the screen.
+                rates = state["bootstrap_rates"]
+                if rates:
+                    best = best_population(rates)
+                    if best<count:
+                        set_count(best,"retain measured supply baseline before optimizer search")
                 log("[Bees adaptive collectors] supply screen complete; switch to optimizer throughput objective.",flush=True)
                 return
             if state["bootstrap_finished"] or pressure:
@@ -2496,7 +2516,7 @@ def main():
             # The optimizer objective subsequently explores around the
             # retained population and can still grow if training improves.
             ordered=sorted(rates)
-            regressed=(len(ordered)>=3 and count>best and rate<rates[best]*0.95)
+            regressed=(len(ordered)>=3 and count>best and rate<=rates[best])
             previous_count=max((n for n in rates if n<count),default=None)
             growth=count if peak<0.50 and peak_vram<0.75 else count//2
             if previous_count is not None:
