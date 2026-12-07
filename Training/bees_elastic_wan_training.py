@@ -626,6 +626,7 @@ class ElasticWanBroker(base.WanActorBroker):
             "external_trajectory_buffers": self.threaded_mode,
             "typed_trajectory_actions": self.threaded_mode,
             "typed_trajectory_observations": self.threaded_mode,
+            "typed_trajectory_observation_fields": self.threaded_mode,
             "mlagents_version": base.EXPECTED_MLAGENTS_VERSION,
             "session_id": self.session_id,
             "max_actors": self.options.max_actors,
@@ -1977,9 +1978,9 @@ class ElasticWanBroker(base.WanActorBroker):
             # tiny incoming WAN batches even when hundreds were queued.
             # Bound each shared-memory transfer to one existing POCA critic
             # batch (2048 experiences) and its estimated observation memory.
-            # Under backlog amortize Python handoff overhead across two
-            # critic batches without increasing the shared-memory byte cap.
-            max_steps = 4096 if self.threaded_mode and self.max_policy_lag > 0 and len(candidates)>=8 else 2048
+            # Under backlog amortize Python handoff overhead across up to
+            # four critic batches, keeping the existing byte cap.
+            max_steps = 8192 if self.threaded_mode and self.max_policy_lag > 0 and len(candidates)>=8 else 2048
             max_bytes = 64 * 1024 * 1024
             while len(chosen) < maximum:
                 progressed = False

@@ -926,15 +926,27 @@ def install_elastic_wan_env_manager(
             # The broker remains the sole authority for freshness and accounting.
             candidates = []
             experience_count = 0
-            for _ in range(min(256, maximum)):
-                if experience_count >= experience_budget:
-                    break
-                try:
-                    item = original_queue_get_nowait(queue_self)
-                except AgentManagerQueue.Empty:
-                    break
-                candidates.append(item)
-                experience_count += len(item.steps)
+            count = min(256, maximum)
+            inner = getattr(queue_self, "_queue", None)
+            if isinstance(inner, queue.Queue):
+                # Match Queue.get_nowait semantics with a single lock.
+                with inner.not_full:
+                    while inner.queue and len(candidates) < count and experience_count < experience_budget:
+                        item = inner._get()
+                        candidates.append(item)
+                        experience_count += len(item.steps)
+                    if candidates:
+                        inner.not_full.notify_all()
+            else:
+                for _ in range(count):
+                    if experience_count >= experience_budget:
+                        break
+                    try:
+                        item = original_queue_get_nowait(queue_self)
+                    except AgentManagerQueue.Empty:
+                        break
+                    candidates.append(item)
+                    experience_count += len(item.steps)
             accepted = [True] * len(candidates)
             grouped = {}
             for index, item in enumerate(candidates):

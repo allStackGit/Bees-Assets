@@ -2753,6 +2753,7 @@ class BrokerClient:
         self._external_trajectory_buffers = False
         self._typed_trajectory_actions = False
         self._typed_trajectory_observations = False
+        self._typed_trajectory_observation_fields = False
         self._demand_admission = False
         self._admission_pressure = False
         self._admission_lock = threading.Lock()
@@ -3049,6 +3050,7 @@ class BrokerClient:
         self._external_trajectory_buffers = value.get("external_trajectory_buffers") is True
         self._typed_trajectory_actions = value.get("typed_trajectory_actions") is True
         self._typed_trajectory_observations = value.get("typed_trajectory_observations") is True
+        self._typed_trajectory_observation_fields = value.get("typed_trajectory_observation_fields") is True
         # Local uploaders face the same bounded broker queue as WAN actors.
         # Once congested, probe before retransmitting the multi-MiB body.
         # Healthy upload paths still incur no extra round trip.
@@ -3254,6 +3256,7 @@ class BrokerClient:
                 serialized = encode_trajectory_frame(
                     wire, typed_actions=self._typed_trajectory_actions,
                     typed_observations=self._typed_trajectory_observations,
+                    typed_observation_fields=self._typed_trajectory_observation_fields,
                     local_frame=self._local_shared_trajectory_upload)
             else:
                 serialized = pickle.dumps(wire,protocol=pickle.HIGHEST_PROTOCOL)

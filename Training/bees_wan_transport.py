@@ -367,13 +367,32 @@ class _TypedObservationTable:
     def row(self, index):
         if type(index) is not int or not 0 <= index < len(self.occupancy):
             raise ValueError("Invalid typed observation row index.")
-        start,end = map(int,self.offsets[index:index+2])
-        return CollectorObservation(self.width,memoryview(self.occupancy[index]),
-                                    memoryview(self.values[start:end]))
+        # Preserve identity across field-level and bootstrap references.
+        rows = self.__dict__.setdefault("_rows", {})
+        row = rows.get(index)
+        if row is None:
+            start,end = map(int,self.offsets[index:index+2])
+            row = CollectorObservation(self.width,memoryview(self.occupancy[index]),
+                                       memoryview(self.values[start:end]))
+            rows[index] = row
+        return row
+
+    def dense_row(self, index):
+        rows = self.__dict__.setdefault("_dense_rows", {})
+        if index not in rows:
+            rows[index] = self.row(index).__array__()
+        return rows[index]
+
+
+def _restore_verified_observation_table(width, occupancy, values, offsets):
+    # Admission already validated the identical immutable sealed frame.
+    table = _TypedObservationTable.__new__(_TypedObservationTable)
+    table.width,table.occupancy,table.values,table.offsets = width,occupancy,values,offsets
+    return table
 
 
 def _restore_typed_observation(table,index):
-    return table.row(index).__array__()
+    return table.dense_row(index)
 
 
 def _restore_typed_compact_observation(table,index):
@@ -389,7 +408,52 @@ def _admit_typed_observation(table, index):
     return None
 
 
-def _typed_observation_reductions(payload):
+def _validate_observation_field(field_type, state, table, indices, lengths):
+    import numpy as np
+    from mlagents.trainers.buffer import AgentBufferField
+
+    if (not isinstance(field_type, type) or not issubclass(field_type, AgentBufferField)
+            or not isinstance(state, dict) or type(table) is not _TypedObservationTable
+            or type(indices) is not np.ndarray or indices.dtype != np.int32
+            or indices.ndim != 1 or not len(indices)
+            or indices.min() < 0 or indices.max() >= len(table.occupancy)):
+        raise ValueError("Malformed typed observation field.")
+    if lengths is not None:
+        _validate_typed_group_lengths(indices, lengths)
+
+
+def _admit_typed_observation_field(field_type, state, table, indices, lengths):
+    _validate_observation_field(field_type, state, table, indices, lengths)
+    return _AdmissionActionField(len(indices) if lengths is None else len(lengths))
+
+
+def _restore_observation_field(field_type, state, table, indices, lengths, *, compact):
+    _validate_observation_field(field_type, state, table, indices, lengths)
+    field = field_type.__new__(field_type)
+    field.__dict__.update(state)
+    row = table.row if compact else table.dense_row
+    # Replace per-row pickle reducers with one typed reference vector.
+    rows = [row(index) for index in indices.tolist()]
+    if lengths is None:
+        list.extend(field, rows)
+    else:
+        start = 0
+        for count in lengths.tolist():
+            end = start + count
+            list.append(field, rows[start:end])
+            start = end
+    return field
+
+
+def _restore_typed_observation_field(field_type, state, table, indices, lengths):
+    return _restore_observation_field(field_type, state, table, indices, lengths, compact=False)
+
+
+def _restore_typed_compact_observation_field(field_type, state, table, indices, lengths):
+    return _restore_observation_field(field_type, state, table, indices, lengths, compact=True)
+
+
+def _typed_observation_reductions(payload, *, typed_fields=False):
     import numpy as np
     from mlagents.trainers.trajectory import ObsUtil, GroupObsUtil
 
@@ -431,6 +495,29 @@ def _typed_observation_reductions(payload):
             table = _TypedObservationTable(width,occupancy,values,offsets)
             reductions.update((id(row),(_restore_typed_observation,(table,index)))
                               for index,row in enumerate(rows))
+
+        if typed_fields:
+            fixed = (ObsUtil.get_name_at(0), ObsUtil.get_name_at_next(0))
+            ragged = (GroupObsUtil.get_name_at(0), GroupObsUtil.get_name_at_next(0))
+            for key in fixed + ragged:
+                field = trajectory.buffer.get(key)
+                if not isinstance(field, list) or not field or not hasattr(field, "__dict__"):
+                    continue
+                if key in ragged and not all(type(group) is list for group in field):
+                    continue
+                rows = [row for group in field for row in group] if key in ragged else field
+                if not rows:
+                    continue
+                refs = [reductions.get(id(row)) for row in rows]
+                if any(ref is None or ref[0] is not _restore_typed_observation for ref in refs):
+                    continue
+                table = refs[0][1][0]
+                if any(ref[1][0] is not table for ref in refs):
+                    continue
+                indices = np.asarray([ref[1][1] for ref in refs], dtype=np.int32)
+                lengths = np.asarray([len(group) for group in field], dtype=np.int32) if key in ragged else None
+                reductions[id(field)] = (_restore_typed_observation_field,
+                    (type(field), dict(vars(field)), table, indices, lengths))
     return reductions
 
 
@@ -506,7 +593,7 @@ class LocalTrajectoryFrame:
 
 
 def encode_trajectory_frame(payload, *, typed_actions=False, typed_observations=False,
-                            local_frame=False):
+                            typed_observation_fields=False, local_frame=False):
     chunks = []
 
     def externalize(buffer):
@@ -520,7 +607,7 @@ def encode_trajectory_frame(payload, *, typed_actions=False, typed_observations=
         import io
         reductions = _typed_action_reductions(payload) if typed_actions else {}
         if typed_observations:
-            reductions.update(_typed_observation_reductions(payload))
+            reductions.update(_typed_observation_reductions(payload, typed_fields=typed_observation_fields))
 
         class TypedActionPickler(pickle.Pickler):
             def reducer_override(self, value):
@@ -543,7 +630,7 @@ def encode_trajectory_frame(payload, *, typed_actions=False, typed_observations=
 
 
 def decode_trajectory_frame(data, *, own_buffers=False, preserve_compact=False,
-                            admission_only=False):
+                            admission_only=False, verified_local=False):
     # Admission needs trajectory metadata and terminal rewards, not a dense
     # observation matrix. Only use this resolver for brokers that forward the
     # original serialized frame to the learner.
@@ -552,6 +639,9 @@ def decode_trajectory_frame(data, *, own_buffers=False, preserve_compact=False,
     if admission_only and (own_buffers or not preserve_compact):
         raise ValueError("Admission-only trajectory decoding cannot own learner buffers.")
 
+    if verified_local and (admission_only or own_buffers or not preserve_compact or memoryview(data).readonly):
+        raise ValueError("Verified local decoding requires a private writable mapping of a sealed frame.")
+
     class AdmissionUnpickler(pickle.Unpickler):
         def find_class(self, module, name):
             if admission_only and module == __name__:
@@ -559,6 +649,12 @@ def decode_trajectory_frame(data, *, own_buffers=False, preserve_compact=False,
                     return _admit_typed_action_field
                 if name == "_restore_typed_observation":
                     return _admit_typed_observation
+                if name == "_restore_typed_observation_field":
+                    return _admit_typed_observation_field
+            if verified_local and module == __name__ and name == "_TypedObservationTable":
+                return _restore_verified_observation_table
+            if module == __name__ and name == "_restore_typed_observation_field":
+                return _restore_typed_compact_observation_field
             if module == __name__ and name == "_restore_collector_observation":
                 return _validated_collector_observation
             if module == __name__ and name == "_restore_typed_observation":
@@ -597,7 +693,8 @@ def decode_trajectory_frame(data, *, own_buffers=False, preserve_compact=False,
             chunk = view[offset:offset + size]
             # Only the learner mutates its own data or retains it after IPC
             # release. Admission is read-only and retains the original frame.
-            yield bytearray(chunk) if own_buffers else chunk.toreadonly()
+            yield (bytearray(chunk) if own_buffers else
+                   chunk if verified_local else chunk.toreadonly())
             offset += size
 
     external = buffers()
