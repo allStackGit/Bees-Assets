@@ -1271,6 +1271,8 @@ internal static class NativePhysicalSceneExporter
                     ship != null && ship.ShipType == ConfigData.ShipTypes.Barge) &&
                 !squad.HasCommand && active == null && squad.HasCommandQueue &&
                 squad.CommandQueueEmptyAction != null && pendingUranusBargeMove != null &&
+                !pendingUranusBargeMove.IsDead && !pendingUranusBargeMove.IsFinalized &&
+                pendingUranusBargeMove.Level == level && pendingUranusBargeMove.OutcomeId == 0 &&
                 pendingUranusBargeMove.CommandType == ConfigData.CommandTypes.MoveToPoint &&
                 !pendingUranusBargeMove.HasEnemy &&
                 Mathf.Abs(pendingUranusBargeDestination.x) <= 0.001f &&
@@ -1314,6 +1316,10 @@ internal static class NativePhysicalSceneExporter
                 squad.Side == ConfigData.Configuration.HumanSide &&
                 members.Count == 1 && members[0].ShipType == ConfigData.ShipTypes.Gunship &&
                 activePlutoGunshipArrivalMove != null && squad.HasCommand &&
+                !activePlutoGunshipArrivalMove.IsDead &&
+                !activePlutoGunshipArrivalMove.IsFinalized &&
+                activePlutoGunshipArrivalMove.Level == level &&
+                activePlutoGunshipArrivalMove.OutcomeId == 0 &&
                 activePlutoGunshipArrivalMove.CommandType == ConfigData.CommandTypes.MoveToPoint &&
                 !activePlutoGunshipArrivalMove.HasEnemy && squad.HasCommandQueue &&
                 squad.CommandQueue.Count == 0 && squad.CommandQueueEmptyAction != null &&
