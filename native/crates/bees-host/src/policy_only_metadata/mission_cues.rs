@@ -248,6 +248,8 @@ impl NativeMissionCue {
             (Self::PlutoAnomalyHoneybeeSpotted, CampaignCue::PlutoAnomalyHoneybeeSpotted) |
             (Self::PlutoScoutWithdrawing, CampaignCue::PlutoAnomalyScoutWithdrawing) |
             (Self::PlutoScoutReport, CampaignCue::PlutoAnomalyScoutReport) |
+            (Self::PlutoScoutReportComplete,
+                CampaignCue::PlutoAnomalyScoutReportComplete) |
             (Self::PlutoGunshipBriefingComplete, CampaignCue::PlutoAnomalyGunshipBriefingComplete) |
             (Self::PlutoGunshipContact, CampaignCue::PlutoAnomalyGunshipContact) |
             (Self::PlutoHoneybeeDestroyed, CampaignCue::PlutoAnomalyHoneybeeDestroyed) |
