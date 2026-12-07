@@ -38,7 +38,7 @@ namespace Assets.Scripts.Entities
         public void Setup(Level level, CollisionAsteroid parent)
         {
             base.Setup(level);
-            transform.parent = Level.Map.Transform;
+            Assets.Scripts.Levels.Level.AttachArenaObject(transform, Level.Map.Transform);
             transform.localPosition = parent.GetPosition();
             transform.localEulerAngles = new Vector3(0, 0, Utilities.RandomInt(360));
 
