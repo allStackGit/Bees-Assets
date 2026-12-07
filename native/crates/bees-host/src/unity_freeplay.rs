@@ -4643,9 +4643,8 @@ fn prepare_freeplay(
         }
         for entity in &scene.entities {
             match entity {
-                NativeAuthoredEntity::BoxObstacle { entity_id, prefab_name, .. }
-                    if stage.box_catalog().by_name(prefab_name)
-                        .is_some_and(|asset| asset.kind == ObstacleKind::StaticObstacle) =>
+                NativeAuthoredEntity::BoxObstacle { entity_id, obstacle_kind, .. }
+                    if *obstacle_kind == ObstacleKind::StaticObstacle =>
                     layout.remove_static_ids.push(*entity_id),
                 NativeAuthoredEntity::PolygonObstacle { entity_id, .. } =>
                     layout.remove_static_ids.push(*entity_id),

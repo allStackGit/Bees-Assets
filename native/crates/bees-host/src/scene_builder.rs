@@ -30,7 +30,7 @@ use bees_sim::navigation_movement::GameMovementProfile;
 use bees_sim::map_object::CombatMapObject;
 use bees_sim::projectile::ProjectileMotion;
 use bees_sim::physics::{ObstacleBody, ShipShape};
-use bees_sim::obstacle::CombatObstacle;
+use bees_sim::obstacle::{CombatObstacle, ObstacleKind};
 use bees_sim::simulation::{DotNetRandom, RandomStream, Simulation, World, WorldId};
 use crate::runtime::{NativeHostRuntime, HostInitError};
 use crate::durable_connection::DurableHiveMindConnection;
@@ -143,6 +143,8 @@ pub enum NativeAuthoredEntity {
     BoxObstacle {
         entity_id: i64,
         prefab_name: String,
+        obstacle_kind: ObstacleKind,
+        collision_layer: u8,
         pose: Option<Pose>,
         /// Exact Unity primary BoxCollider2D, for a live transformed scene.
         /// None is valid when explicitly spawning an unmodified prefab.
@@ -699,16 +701,16 @@ impl NativeSceneAssets {
                         .map_err(NativeSceneBuildError::Combat)?;
                 }
                 NativeAuthoredEntity::BoxObstacle {
-                    entity_id, prefab_name, pose, live_corners,
+                    entity_id, prefab_name, obstacle_kind, collision_layer,
+                    pose, live_corners,
                     kills_ships_on_contact,
                 } => {
                     if let Some(corners) = live_corners {
                         let pose = pose.ok_or(
                             NativeSceneBuildError::MissingLiveBoxPose(entity_id)
                         )?;
-                        combat.spawn_authored_box_obstacle(
-                            self.box_catalog(), &prefab_name, entity_id,
-                            pose, corners,
+                        combat.spawn_live_box_obstacle(
+                            entity_id, pose, collision_layer, obstacle_kind, corners,
                         ).map_err(NativeSceneBuildError::Combat)?;
                     } else {
                         combat.spawn_box_obstacle(

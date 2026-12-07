@@ -1261,6 +1261,8 @@ struct UnityObstacle {
     #[serde(default)]
     kills_ships_on_contact: bool,
     #[serde(default)]
+    is_map_border: Option<bool>,
+    #[serde(default)]
     has_entered_map: bool,
     #[serde(default)]
     has_touched_map_border: bool,
@@ -4656,9 +4658,8 @@ impl NativePhysicalScene {
             }
             let found = self.entities.iter().find(|entity| entity.entity_id() == id);
             let is_static = match found {
-                Some(NativeAuthoredEntity::BoxObstacle { prefab_name, .. }) =>
-                    boxes.by_name(prefab_name)
-                        .is_some_and(|asset| asset.kind == ObstacleKind::StaticObstacle),
+                Some(NativeAuthoredEntity::BoxObstacle { obstacle_kind, .. }) =>
+                    *obstacle_kind == ObstacleKind::StaticObstacle,
                 Some(NativeAuthoredEntity::PolygonObstacle { .. }) => true,
                 _ => false,
             };
@@ -4673,9 +4674,8 @@ impl NativePhysicalScene {
             }
             let found = self.entities.iter().find(|entity| entity.entity_id() == id);
             let is_border = match found {
-                Some(NativeAuthoredEntity::BoxObstacle { prefab_name, .. }) =>
-                    boxes.by_name(prefab_name)
-                        .is_some_and(|asset| asset.kind == ObstacleKind::MapBorder),
+                Some(NativeAuthoredEntity::BoxObstacle { obstacle_kind, .. }) =>
+                    *obstacle_kind == ObstacleKind::MapBorder,
                 _ => false,
             };
             if !is_border {
@@ -5155,24 +5155,23 @@ impl NativePhysicalScene {
         for (placement, is_static) in layout.add_static_boxes.iter().map(|p| (p, true))
             .chain(layout.add_map_borders.iter().map(|p| (p, false)))
         {
+            let asset = boxes.by_name(&placement.prefab_name)
+                .expect("validated immutable source box asset");
             if is_static {
-                let asset = boxes.by_name(&placement.prefab_name)
-                    .expect("validated immutable static box prefab");
                 self.source_static_discovery_values
                     .insert(placement.entity_id, placement.authored_health.unwrap_or(asset.authored_health).max(1));
             }
             self.entities.push(NativeAuthoredEntity::BoxObstacle {
                 entity_id: placement.entity_id,
                 prefab_name: placement.prefab_name.clone(),
+                obstacle_kind: asset.kind,
+                collision_layer: asset.collision_layer,
                 kills_ships_on_contact: placement.kills_ships_on_contact,
                 pose: Some(Pose {
                     position: Vec2::new(placement.position[0], placement.position[1]),
                     rotation_degrees: placement.rotation_degrees,
                 }),
-                live_corners: placement.resolved_corners(
-                    boxes.by_name(&placement.prefab_name)
-                        .expect("prevalidated immutable source box asset"),
-                )?,
+                live_corners: placement.resolved_corners(asset)?,
             });
         }
         for placement in &layout.add_static_polygons {
@@ -7134,9 +7133,16 @@ impl NativePhysicalScene {
             }
             let entity = match obstacle.kind.as_str() {
                 "box" => {
-                    if obstacle.collider_vertices.len() != 4 {
+                    if obstacle.collider_vertices.len() != 4 || obstacle.layer >= 32 {
                         return Err(NativeSnapshotError::InvalidObstacle(obstacle.entity_id));
                     }
+                    let obstacle_kind = match obstacle.is_map_border {
+                        Some(true) => ObstacleKind::MapBorder,
+                        Some(false) => ObstacleKind::StaticObstacle,
+                        None => boxes.by_name(&obstacle.prefab_name)
+                            .map(|asset| asset.kind)
+                            .ok_or(NativeSnapshotError::InvalidObstacle(obstacle.entity_id))?,
+                    };
                     let mut corners = [Vec2::ZERO; 4];
                     for (target, source) in corners.iter_mut()
                         .zip(obstacle.collider_vertices.iter())
@@ -7146,6 +7152,8 @@ impl NativePhysicalScene {
                     NativeAuthoredEntity::BoxObstacle {
                         entity_id: obstacle.entity_id,
                         prefab_name: obstacle.prefab_name,
+                        obstacle_kind,
+                        collision_layer: obstacle.layer,
                         pose: Some(pose),
                         live_corners: Some(corners),
                         kills_ships_on_contact: obstacle.kills_ships_on_contact,

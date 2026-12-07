@@ -5229,6 +5229,25 @@ impl CombatWorld {
         self.add_obstacle(obstacle, body)
     }
 
+    /// Spawn live Unity-authored box geometry without requiring a matching
+    /// prefab entry. The source snapshot supplies the actual obstacle kind,
+    /// layer, pose and transformed primary-collider corners.
+    pub fn spawn_live_box_obstacle(
+        &mut self, entity_id: i64, pose: Pose, layer: u8,
+        kind: ObstacleKind, corners: [Vec2; 4],
+    ) -> Result<(), CombatWorldError> {
+        if !matches!(kind, ObstacleKind::StaticObstacle | ObstacleKind::MapBorder) {
+            return Err(CombatWorldError::InvalidObstacle);
+        }
+        let shape = crate::box_obstacle_assets::live_box_shape(corners)
+            .map_err(|_| CombatWorldError::InvalidObstacle)?;
+        let body = ObstacleBody::new(entity_id, pose, layer, shape, Vec2::ZERO, 0.0)?;
+        let obstacle = CombatObstacle {
+            entity_id, kind, vitals: None, size_class: 0,
+        };
+        self.add_obstacle(obstacle, body)
+    }
+
     /// A generated box keeps the same collider path as an authored placement.
     pub fn spawn_next_authored_box_obstacle(
         &mut self, catalog: &BoxObstacleCatalog, prefab_name: &str,

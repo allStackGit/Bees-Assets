@@ -373,6 +373,7 @@ internal static class NativePhysicalSceneExporter
         // Original StaticObstacle.KillsShipsOnContact belongs to the
         // physical prefab instance, not to the episode controller.
         public bool kills_ships_on_contact;
+        public bool is_map_border;
         public Vector2 position, velocity;
         public float rotation_degrees, angular_velocity_degrees;
         public List<Vector2> collider_vertices = new List<Vector2>();
@@ -1983,7 +1984,8 @@ internal static class NativePhysicalSceneExporter
             effective_max_health = obstacle.OriginalHealth,
             layer = obstacle.Collider.gameObject.layer,
             kills_ships_on_contact = obstacle is StaticObstacle staticObstacle &&
-                !(obstacle is MapBorder) && staticObstacle.KillsShipsOnContact
+                !(obstacle is MapBorder) && staticObstacle.KillsShipsOnContact,
+            is_map_border = obstacle is MapBorder
         };
         if (obstacle is MiningAsteroid)
         {

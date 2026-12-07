@@ -98,17 +98,23 @@ pub(crate) fn authored_obstacle_bodies(
     for entity in entities {
             let body = match entity {
                 NativeAuthoredEntity::BoxObstacle {
-                    entity_id, prefab_name, pose, live_corners, ..
+                    entity_id, prefab_name, obstacle_kind, collision_layer,
+                    pose, live_corners, ..
                 } => {
-                    let asset = boxes
-                        .by_name(prefab_name)
-                        .ok_or("Native level obstacle lacks its source prefab")?;
-                    if asset.kind != ObstacleKind::StaticObstacle { continue; }
-                    let (_, body) = if let Some(corners) = live_corners {
-                        asset.prepare_spawn_live_box(*entity_id,
-                            pose.ok_or("Native level live box has no pose")?, *corners)
-                    } else { asset.prepare_spawn(*entity_id, *pose) }
-                        .map_err(|_| "Native level box obstacle has invalid geometry")?;
+                    if *obstacle_kind != ObstacleKind::StaticObstacle { continue; }
+                    let body = if let Some(corners) = live_corners {
+                        let shape = bees_sim::box_obstacle_assets::live_box_shape(*corners)
+                            .map_err(|_| "Native level box obstacle has invalid geometry")?;
+                        let pose = pose.ok_or("Native level live box has no pose")?;
+                        ObstacleBody::new(*entity_id, pose, *collision_layer,
+                            shape, Vec2::ZERO, 0.0)
+                            .map_err(|_| "Native level box obstacle has invalid geometry")?
+                    } else {
+                        let asset = boxes.by_name(prefab_name)
+                            .ok_or("Native level obstacle lacks its source prefab")?;
+                        asset.prepare_spawn(*entity_id, *pose)
+                            .map_err(|_| "Native level box obstacle has invalid geometry")?.1
+                    };
                     body
                 }
                 NativeAuthoredEntity::PolygonObstacle {
@@ -152,10 +158,10 @@ pub(crate) fn repair_titania1_fire_tank_links(
 ) -> Result<(), &'static str> {
     let boxes = BoxObstacleCatalog::embedded().map_err(|_| "Invalid source box assets")?;
     let targets: HashSet<_> = entities.iter().filter_map(|entity| match entity {
-        NativeAuthoredEntity::BoxObstacle { entity_id, prefab_name, .. } =>
-            boxes.by_name(prefab_name).filter(|asset| matches!(asset.kind,
-                ObstacleKind::StaticObstacle | ObstacleKind::MapBorder))
-                .map(|_| *entity_id),
+        NativeAuthoredEntity::BoxObstacle { entity_id, obstacle_kind, .. } =>
+            matches!(obstacle_kind,
+                ObstacleKind::StaticObstacle | ObstacleKind::MapBorder)
+                .then_some(*entity_id),
         NativeAuthoredEntity::PolygonObstacle { entity_id, .. } |
         NativeAuthoredEntity::FullCollisionAsteroid { entity_id, .. } => Some(*entity_id),
         NativeAuthoredEntity::MiningAsteroid { obstacle, .. } => Some(obstacle.entity_id),
@@ -185,15 +191,23 @@ pub(crate) fn repair_titania1_fire_tank_links(
     // border boxes, so materialize those only for this authoring pass.
     for entity in entities.iter() {
         let NativeAuthoredEntity::BoxObstacle {
-            entity_id, prefab_name, pose, live_corners, ..
+            entity_id, prefab_name, obstacle_kind, collision_layer,
+            pose, live_corners, ..
         } = entity else { continue; };
-        let Some(asset) = boxes.by_name(prefab_name)
-            .filter(|asset| asset.kind == ObstacleKind::MapBorder) else { continue; };
-        let (_, body) = if let Some(corners) = live_corners {
-            asset.prepare_spawn_live_box(*entity_id,
-                pose.ok_or("Native level live border has no pose")?, *corners)
-        } else { asset.prepare_spawn(*entity_id, *pose) }
-            .map_err(|_| "Native level border obstacle has invalid geometry")?;
+        if *obstacle_kind != ObstacleKind::MapBorder { continue; }
+        let body = if let Some(corners) = live_corners {
+            let shape = bees_sim::box_obstacle_assets::live_box_shape(*corners)
+                .map_err(|_| "Native level border obstacle has invalid geometry")?;
+            let pose = pose.ok_or("Native level live border has no pose")?;
+            ObstacleBody::new(*entity_id, pose, *collision_layer,
+                shape, Vec2::ZERO, 0.0)
+                .map_err(|_| "Native level border obstacle has invalid geometry")?
+        } else {
+            let asset = boxes.by_name(prefab_name)
+                .ok_or("Native level border lacks its source prefab")?;
+            asset.prepare_spawn(*entity_id, *pose)
+                .map_err(|_| "Native level border obstacle has invalid geometry")?.1
+        };
         if body.active { candidates.push((body.id, body.pose.position)); }
     }
     for entity in entities.iter() {
