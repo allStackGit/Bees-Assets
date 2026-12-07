@@ -88,6 +88,10 @@ pub struct NativeEpisodeFinal {
     /// Bee then Human, absent on ordinary games or legacy recovered episodes.
     #[serde(default)]
     pub faction_behavior: Option<[NativeFactionBehavior; 2]>,
+    /// Exact source-wide tactical shaping accumulators, Bee then Human.
+    /// Terminal and economic rewards remain in their dedicated fields.
+    #[serde(default)]
+    pub tactical_shaping: Option<[bees_sim::rl_shaping::TacticalShaping; 2]>,
 }
 
 /// Returned slices refer to the adapter's reused scratch memory. Consume
@@ -582,6 +586,7 @@ impl NativeEpisodeRewardCoordinator {
                 economic_rewards: EpisodeEconomicRewards::default(),
                 mission: self.terminal.mission_outcome(world, result),
                 faction_behavior: None,
+                tactical_shaping: None,
             }));
         };
         // Count real physical launches and positive enemy damage, not
@@ -651,6 +656,12 @@ impl NativeEpisodeRewardCoordinator {
                 economic_rewards: economic,
                 mission: self.terminal.mission_outcome(world, done.outcome),
                 faction_behavior: training.faction_behavior,
+                tactical_shaping: Some([
+                    training.shaping.snapshot_for_side(self.bee_side)
+                        .expect("episode shaping owns the Bee side"),
+                    training.shaping.snapshot_for_side(self.human_side)
+                        .expect("episode shaping owns the Human side"),
+                ]),
             })
         } else {
             None

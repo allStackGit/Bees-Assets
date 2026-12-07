@@ -794,6 +794,7 @@ impl DurableDiagnosticNotifications {
                 "extraction_victory": value.result.extraction_victory,
                 "duration_seconds": value.result.duration_seconds,
                 "faction_behavior": value.faction_behavior,
+                "tactical_shaping": value.tactical_shaping,
                 "bee_side_eliminated": value.result.bee_side_eliminated,
                 "human_side_eliminated": value.result.human_side_eliminated,
                 "bee_terminal": value.terminal_rewards.bee_terminal,

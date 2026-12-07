@@ -140,6 +140,13 @@ impl EpisodeShaping {
             .map(|index| &self.accumulators[index])
     }
 
+    /// Snapshot the exact side-wide source budget for terminal reporting.
+    /// The positive and negative pools include every tactical source that
+    /// participates in the Unity shaping budget.
+    pub fn snapshot_for_side(&self, side: i32) -> Option<TacticalShaping> {
+        self.for_side(side).copied()
+    }
+
     /// Used for misses, discovery and hazards as well as TSV. This is the
     /// same shared budget, never a new allowance per reward category.
     pub fn add_raw_for_side(&mut self, side: i32, raw: f32) -> Option<RewardEmission> {
