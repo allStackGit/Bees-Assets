@@ -58,7 +58,8 @@ public static class NativeEditorExportPaths
                 .Append(first == 31 ? "\n" : ",\n");
         }
         builder.Append("  ]\n}\n");
-        File.WriteAllText(output, builder.ToString(), new UTF8Encoding(false));
+        WriteSnapshotAtomically(output,
+            new UTF8Encoding(false).GetBytes(builder.ToString()), File.Exists(output));
         return Reference(output);
     }
 
@@ -114,7 +115,8 @@ public static class NativeEditorExportPaths
                     StringComparison.Ordinal))
                 throw new IOException("Original Stage palette hash collision: " + output);
         }
-        else File.WriteAllBytes(output, encoded);
+        else WriteSnapshotAtomically(output, encoded,
+            replaceExisting: !contentAddressed && File.Exists(output));
         Debug.Log("Exported Stage-specific native collision asteroids: " + output);
         return Reference(output);
     }
@@ -128,6 +130,34 @@ public static class NativeEditorExportPaths
         using (var sha = SHA256.Create())
             digest = sha.ComputeHash(new UTF8Encoding(false).GetBytes(identity));
         return BitConverter.ToString(digest).Replace("-", "").ToLowerInvariant();
+    }
+
+    internal static void WriteSnapshotAtomically(
+        string path, byte[] bytes, bool replaceExisting)
+    {
+        string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            using (var output = new FileStream(
+                temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                output.Write(bytes, 0, bytes.Length);
+                output.Flush(true);
+            }
+            if (replaceExisting)
+                File.Replace(temporary, path, null);
+            else
+                File.Move(temporary, path);
+        }
+        finally
+        {
+            if (File.Exists(temporary))
+            {
+                try { File.Delete(temporary); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+        }
     }
 
     private static NativeEditorArtifactReference Reference(string path)
@@ -1784,7 +1814,8 @@ internal static class NativePhysicalSceneExporter
         }
         else
         {
-            WriteSnapshotAtomically(path, encoded, File.Exists(path));
+            NativeEditorExportPaths.WriteSnapshotAtomically(
+                path, encoded, File.Exists(path));
         }
         Debug.Log("Exported native physical Level source: " + path);
         return new PhysicalCaptureReference {
@@ -1974,7 +2005,8 @@ internal static class NativePhysicalSceneExporter
 
         string json = JsonUtility.ToJson(new PhysicalCaptureIndex { captures = merged }, true) + "\n";
         byte[] encoded = new UTF8Encoding(false).GetBytes(json);
-        WriteSnapshotAtomically(path, encoded, File.Exists(path));
+        NativeEditorExportPaths.WriteSnapshotAtomically(
+            path, encoded, File.Exists(path));
     }
 
     private static void MergeCapture(
@@ -2060,33 +2092,6 @@ internal static class NativePhysicalSceneExporter
             Path.GetFileName(file) == file &&
             file.IndexOfAny(INVALID_ARTIFACT_PATH_CHARS) < 0 &&
             file.EndsWith(".json", StringComparison.Ordinal);
-    }
-
-    private static void WriteSnapshotAtomically(string path, byte[] bytes, bool replaceExisting)
-    {
-        string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-        try
-        {
-            using (var output = new FileStream(
-                temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-            {
-                output.Write(bytes, 0, bytes.Length);
-                output.Flush(true);
-            }
-            if (replaceExisting)
-                File.Replace(temporary, path, null);
-            else
-                File.Move(temporary, path);
-        }
-        finally
-        {
-            if (File.Exists(temporary))
-            {
-                try { File.Delete(temporary); }
-                catch (IOException) { }
-                catch (UnauthorizedAccessException) { }
-            }
-        }
     }
 
     private static SourceCollisionAsteroidTimer CaptureCollisionAsteroidTimer(Level level)
