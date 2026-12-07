@@ -650,8 +650,20 @@ class IsolatedElasticWanBroker:
     def _new_drain_metrics(started):
         return dict(started=started, calls=0, batches=0, bytes=0,
                     rpc_seconds=0.0, serialize_seconds=0.0, decode_seconds=0.0,
-                    frame_decode_seconds=0.0, mapping_seconds=0.0,
-                    queue_wait_seconds=0.0, selection_seconds=0.0, release_seconds=0.0)
+                    frame_decode_seconds=0.0, frame_decode_worker_seconds=0.0,
+                    mapping_seconds=0.0, queue_wait_seconds=0.0,
+                    selection_seconds=0.0, release_seconds=0.0)
+
+    @staticmethod
+    def _covered_seconds(intervals):
+        # Concurrent frame work overlaps. Keep wall-time measurements
+        # comparable with sequential runs, not the sum of worker durations.
+        covered = 0.0
+        end = 0.0
+        for first,last in sorted(intervals):
+            covered += max(0.0,last-max(first,end))
+            end = max(end,last)
+        return covered
 
     def _transfer(self, method: str, *args) -> Any:
         started = time.perf_counter()
@@ -671,7 +683,7 @@ class IsolatedElasticWanBroker:
         mapping = None
         decode_started = time.perf_counter()
         completed = False
-        frame_decode_seconds = mapping_seconds = 0.0
+        frame_decode_seconds = frame_decode_worker_seconds = mapping_seconds = 0.0
         try:
             inline = descriptor.get("inline_frames")
             if inline is not None:
@@ -742,7 +754,7 @@ class IsolatedElasticWanBroker:
                     else:
                         decoded = pickle.loads(fragment)
                 finally:
-                    decoded_seconds = time.perf_counter()-mapped
+                    decoded_at = time.perf_counter()
                     fragment.release()
                     if local_mapping is not None and not verified_local:
                         local_mapping.close()
@@ -754,7 +766,7 @@ class IsolatedElasticWanBroker:
                     # and only retained policy-current batches for handoff.
                     metadata["trajectories"] = decoded["trajectories"]
                     decoded = metadata
-                return decoded, mapped-frame_started, decoded_seconds
+                return decoded, frame_started, mapped, decoded_at
             # Decode independent admitted frames concurrently. Preserve
             # descriptor order and keep the parent mapping/token alive until
             # every task has finished, including on a decode failure.
@@ -766,8 +778,11 @@ class IsolatedElasticWanBroker:
             else:
                 decoded_frames = [decode_frame(frame) for frame in frames]
             restored = [item[0] for item in decoded_frames]
-            mapping_seconds = sum(item[1] for item in decoded_frames)
-            frame_decode_seconds = sum(item[2] for item in decoded_frames)
+            mapping_seconds = self._covered_seconds(
+                (item[1],item[2]) for item in decoded_frames)
+            frame_decode_seconds = self._covered_seconds(
+                (item[2],item[3]) for item in decoded_frames)
+            frame_decode_worker_seconds = sum(item[3]-item[2] for item in decoded_frames)
             result = tuple(restored) if multiple else restored[0]
             completed = True
         finally:
@@ -793,6 +808,7 @@ class IsolatedElasticWanBroker:
             metrics["serialize_seconds"] += float(descriptor["serialization_seconds"])
             metrics["decode_seconds"] += finished - decode_started
             metrics["frame_decode_seconds"] += frame_decode_seconds
+            metrics["frame_decode_worker_seconds"] += frame_decode_worker_seconds
             metrics["mapping_seconds"] += mapping_seconds
             for key in ("queue_wait_seconds", "selection_seconds", "release_seconds"):
                 metrics[key] += float(descriptor.get(key, 0.0))
@@ -807,6 +823,7 @@ class IsolatedElasticWanBroker:
                     f"mapping_unpickle_release_s={metrics['decode_seconds']:.3f} "
                     f"frame_mapping_s={metrics['mapping_seconds']:.3f} "
                     f"frame_decode_s={metrics['frame_decode_seconds']:.3f} "
+                    f"frame_decode_worker_s={metrics['frame_decode_worker_seconds']:.3f} "
                     f"broker_queue_wait_s={metrics['queue_wait_seconds']:.3f} "
                     f"broker_selection_s={metrics['selection_seconds']:.3f} "
                     f"broker_release_s={metrics['release_seconds']:.3f}",
