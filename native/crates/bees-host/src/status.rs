@@ -212,6 +212,9 @@ pub struct NativeHostStatusInterval {
     pub special_weapon_body_entries: u64,
     pub automatic_weapon_shots: u64,
     pub beam_target_restores: u64,
+    pub automatic_asteroid_target_refreshes: u64,
+    pub automatic_asteroid_candidates_examined: u64,
+    pub automatic_asteroid_targets_selected: u64,
     pub weapon_range_grid_rebuilds: u64,
     pub weapon_range_candidates: u64,
     pub weapon_range_exact_tests: u64,
@@ -438,6 +441,18 @@ impl NativeStatusSampler {
                 special_weapon_body_entries: diff(s.special_weapon_body_entries, p.special_weapon_body_entries)?,
                 automatic_weapon_shots: diff(s.automatic_weapon_shots, p.automatic_weapon_shots)?,
                 beam_target_restores: diff(s.beam_target_restores, p.beam_target_restores)?,
+                automatic_asteroid_target_refreshes: diff(
+                    s.automatic_asteroid_target_refreshes,
+                    p.automatic_asteroid_target_refreshes,
+                )?,
+                automatic_asteroid_candidates_examined: diff(
+                    s.automatic_asteroid_candidates_examined,
+                    p.automatic_asteroid_candidates_examined,
+                )?,
+                automatic_asteroid_targets_selected: diff(
+                    s.automatic_asteroid_targets_selected,
+                    p.automatic_asteroid_targets_selected,
+                )?,
                 sampled_physics_steps,
                 sampled_physics_p95_upper_nanos:
                     sampled_percentile_upper(&histogram, sampled_physics_steps, 95),

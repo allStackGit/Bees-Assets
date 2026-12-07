@@ -7513,6 +7513,15 @@ impl CombatWorld {
             special_weapon_body_entries: self.special_weapon_measurements.body_entries - special_before.body_entries,
             automatic_weapon_shots: self.automatic_weapon_measurements.shots - automatic_before.shots,
             beam_target_restores: self.automatic_weapon_measurements.beam_target_restores - automatic_before.beam_target_restores,
+            automatic_asteroid_target_refreshes:
+                self.automatic_weapon_measurements.asteroid_target_refreshes -
+                    automatic_before.asteroid_target_refreshes,
+            automatic_asteroid_candidates_examined:
+                self.automatic_weapon_measurements.asteroid_candidates_examined -
+                    automatic_before.asteroid_candidates_examined,
+            automatic_asteroid_targets_selected:
+                self.automatic_weapon_measurements.asteroid_targets_selected -
+                    automatic_before.asteroid_targets_selected,
             integrated_bodies: physics_counts.integrated_bodies,
             retired_collider_cache_vertices_released:
                 physics_counts.retired_collider_cache_vertices_released,
