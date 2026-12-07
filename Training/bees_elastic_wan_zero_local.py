@@ -1062,8 +1062,15 @@ def install_elastic_wan_env_manager(
                 )
                 poca_staged += int(getattr(wrapped, "_bees_poca_staged_experiences", 0))
                 poca_preparing += int(getattr(wrapped, "_bees_poca_preparing_experiences", 0))
-                value_input = getattr(wrapped, "_bees_poca_value_input", None)
-                poca_value_ready += int(value_input is not None and value_input[1].done())
+                value_inputs = getattr(wrapped, "_bees_poca_value_input", None)
+                # The trainer owns this FIFO and can retire plans concurrently.
+                # Snapshot the deque before inspecting futures; telemetry must
+                # never index or iterate over a changing live queue.
+                if value_inputs is not None:
+                    poca_value_ready += sum(
+                        future.done() and not future.cancelled()
+                        for _, future in value_inputs.copy()
+                    )
                 buffer = getattr(wrapped, "update_buffer", None)
                 poca_buffer += int(getattr(buffer, "num_experiences", 0))
                 updates_in_flight += int(
