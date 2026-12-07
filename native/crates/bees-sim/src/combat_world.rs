@@ -4349,7 +4349,7 @@ impl CombatWorld {
     pub fn advance_rendered_game_movement_timers(&mut self, dt: f32) {
         if !self.rendered_game_clock || !dt.is_finite() || dt < 0.0 { return; }
         for steering in self.game_ship_steering.values_mut() {
-            steering.advance_rendered_failed_path_retry(dt);
+            steering.advance_rendered_movement_timers(dt);
         }
         let nearby = &self.nearby_asteroids_by_ship;
         self.asteroid_navigation_refresh.retain(|ship_id, _|
@@ -7315,6 +7315,7 @@ impl CombatWorld {
                         let (_, preserved, restored_speed) = steering.fixed_step_at(
                             &mut ship.motion, dt, bomber_contact, refresh_game_velocity,
                             self.game_pursuits.get(&ship.id).copied(), point_speed,
+                            !self.rendered_game_clock,
                         );
                         game_velocity_preserved_steps += u64::from(preserved);
                         game_point_speed_restores += u64::from(restored_speed);

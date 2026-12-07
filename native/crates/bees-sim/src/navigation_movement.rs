@@ -357,6 +357,14 @@ impl GameShipSteering {
         }
     }
 
+    pub fn advance_rendered_movement_timers(&mut self, dt: f32) {
+        if self.tracked_replan_wait_seconds > 0.0 {
+            self.tracked_replan_wait_seconds =
+                (self.tracked_replan_wait_seconds - dt).max(0.0);
+        }
+        self.advance_rendered_failed_path_retry(dt);
+    }
+
     pub fn has_pending_path_retry(&self) -> bool {
         self.failed_path_retry_timer.is_some() ||
             self.rendered_failed_path_retry_due
@@ -411,7 +419,9 @@ impl GameShipSteering {
         dt: f32,
         selected_bomber_target_nearby: bool,
     ) -> MotionUpdate {
-        self.fixed_step_at(motion, dt, selected_bomber_target_nearby, true, None, None).0
+        self.fixed_step_at(
+            motion, dt, selected_bomber_target_nearby, true, None, None, true,
+        ).0
     }
 
     /// A complete Level supplies its shared tenth-tick velocity refresh.
@@ -421,10 +431,11 @@ impl GameShipSteering {
         &mut self, motion: &mut ShipMotion, dt: f32,
         selected_bomber_target_nearby: bool, refresh_velocity: bool,
         pursuit: Option<GamePursuit>, point_speed: Option<f32>,
+        advance_replan_clock: bool,
     ) -> (MotionUpdate, bool, bool) {
         // Most game ships never follow a moving A* target. Keep their
         // fixed-step hot path free of needless cooldown arithmetic.
-        if self.tracked_replan_wait_seconds > 0.0 {
+        if advance_replan_clock && self.tracked_replan_wait_seconds > 0.0 {
             self.tracked_replan_wait_seconds =
                 (self.tracked_replan_wait_seconds - dt).max(0.0);
         }
