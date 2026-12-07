@@ -9599,10 +9599,11 @@ class ExperimentHub {
             // A released, natively verified terminal checkpoint is immutable.
             // Each fork gets its own job/artifact owner; prequeued and active
             // stages retain the original single-successor safety contract.
-            const reusableCheckpoint=parent.status==='finished'&&
-                Boolean(parent.capacity_released_at)&&
-                parent.checkpoint_ready_verified===true&&
-                SHA256.test(String(parent.checkpoint_model_sha256||''));
+            const reusableCheckpoint=Boolean(parent.capacity_released_at)&&
+                SHA256.test(String(parent.checkpoint_model_sha256||''))&&
+                (parent.status==='finished'&&parent.checkpoint_ready_verified===true||
+                 parent.project_id==='bees_native'&&parent.status==='stopped'&&
+                    parent.checkpoint_stop_verified===true);
             if(!reusableCheckpoint&&next.jobs.some(j=>
                 (j.continuation_of_job_id===parent.id||
                  j.after_job_id===parent.id)&&occupiesSuccessorSlot(j,next.jobs)))
