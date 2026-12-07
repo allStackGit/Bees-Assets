@@ -403,7 +403,7 @@ def source_campaign_level_contract(scene: dict) -> dict:
     in the explicit Level contract.
     """
     mission_id = scene.get("source_level_options_id")
-    supported_maps = {1: 0, 2: 0, 3: 0, 4: 1, 5: 1, 7: 2, 9: 3, 11: 3}
+    supported_maps = {1: 0, 2: 0, 3: 0, 4: 1, 5: 1, 6: 1, 7: 2, 9: 3, 11: 3}
     expected_map = supported_maps.get(mission_id)
     if expected_map is None:
         return {}
@@ -484,6 +484,15 @@ def source_campaign_level_contract(scene: dict) -> dict:
             raise ValueError("Original Pluto IV needs one authored player HumanTarget")
         dialogue["protected_ship_id"] = protected[0]
         kind = "pluto_evacuation"
+    elif mission_id == 6:
+        # The source ending checks persistent CurrentShips ownership. This
+        # captured deployed-fleet value seeds standalone runs; campaign
+        # launches replace it from the authoritative fleet ledger.
+        dialogue["has_factory"] = any(
+            ship.get("side") == player_side and ship.get("ship_type") == 9
+            for ship in scene["ships"]
+        )
+        kind = "neptune_pressing_forward"
     elif mission_id == 4:
         kind = "neptune_seize_means"
     elif mission_id == 5:
