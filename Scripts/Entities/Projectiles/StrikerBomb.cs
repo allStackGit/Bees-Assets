@@ -115,6 +115,8 @@ namespace Assets.Scripts.Entities.Projectiles
         }
         protected override void FixedUpdate()
         {
+            if (!ArenaFixedScriptsAllowed)
+                return;
             if (!HasOriginalContactedShip())
             {
                 Kill();
