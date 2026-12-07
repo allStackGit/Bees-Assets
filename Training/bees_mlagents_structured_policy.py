@@ -1264,9 +1264,28 @@ _INFERENCE_ENTITY_FAMILIES = (
 )
 
 
-def _inference_concat(parts):
+def _inference_scratch(scratch,key,shape,dtype):
     import numpy as np
-    return parts[0] if len(parts)==1 else np.concatenate(parts,axis=0)
+    if scratch is None:
+        return np.empty(shape,dtype=dtype)
+    storage=scratch.get(key)
+    if (storage is None or len(storage)<shape[0] or storage.shape[1:]!=shape[1:]
+            or storage.dtype!=dtype):
+        capacity=1 << max(0,(shape[0]-1).bit_length()) if shape[0] else 1
+        storage=np.empty((capacity,*shape[1:]),dtype=dtype)
+        scratch[key]=storage
+    return storage[:shape[0]]
+
+
+def _inference_concat(parts,scratch=None,key=None):
+    import numpy as np
+    if len(parts)==1:
+        return parts[0]
+    if scratch is None:
+        return np.concatenate(parts,axis=0)
+    dtype=np.result_type(*(part.dtype for part in parts))
+    out=_inference_scratch(scratch,key,(sum(map(len,parts)),*parts[0].shape[1:]),dtype)
+    return np.concatenate(parts,axis=0,out=out)
 
 
 class CompactInferenceObservations:
@@ -1310,7 +1329,7 @@ class CompactInferenceObservations:
                    np.ascontiguousarray(values[:,FACTION_INDEX:FACTION_INDEX+1]),families)
 
     @classmethod
-    def merge(cls,parts):
+    def merge(cls,parts,*,scratch=None):
         if len(parts)==1:
             return parts[0]
         import numpy as np
@@ -1320,17 +1339,19 @@ class CompactInferenceObservations:
             # Offset each sparse index directly into its final merged
             # allocation instead of materializing one shifted array per
             # collector and then concatenating them.
-            indices=np.empty(sum(len(local) for local,_ in sources),dtype=np.int32)
+            indices=_inference_scratch(scratch,(name,"indices"),
+                (sum(len(local) for local,_ in sources),),np.dtype(np.int32))
             offset=cursor=0
             for part,(local,_) in zip(parts,sources):
                 end=cursor+len(local)
                 np.add(local,offset*slots,out=indices[cursor:end])
                 cursor=end
                 offset+=part.count
-            families[name]=(indices,_inference_concat([values for _,values in sources]))
-        return cls(sum(p.count for p in parts),_inference_concat([p.fixed for p in parts]),
-                   _inference_concat([p.self_weapons for p in parts]),
-                   _inference_concat([p.faction for p in parts]),families)
+            families[name]=(indices,_inference_concat([values for _,values in sources],
+                                                     scratch,(name,"rows")))
+        return cls(sum(p.count for p in parts),_inference_concat([p.fixed for p in parts],scratch,"fixed"),
+                   _inference_concat([p.self_weapons for p in parts],scratch,"self_weapons"),
+                   _inference_concat([p.faction for p in parts],scratch,"faction"),families)
 
     def dense(self):
         import numpy as np
@@ -1369,7 +1390,7 @@ class CompactLocalDecisions:
             group_reward=self.group_reward)
 
     @classmethod
-    def merge(cls,steps,action_spec,*,require_savings=False):
+    def merge(cls,steps,action_spec,*,require_savings=False,scratch=None):
         import numpy as np
         # For a bounded all-dense collector wave, scan the families once
         # rather than constructing six arrays per worker and then merging
@@ -1396,19 +1417,19 @@ class CompactLocalDecisions:
                 if packed is None:
                     return None
                 parts.append(packed)
-            observations=CompactInferenceObservations.merge(parts)
+            observations=CompactInferenceObservations.merge(parts,scratch=scratch)
         if require_savings and observations.nbytes>=observations.count*BEES_OBSERVATION_SIZE*4*0.8:
             return None
         masks=None
         if action_spec.discrete_size and any(row.action_mask is not None for row in steps):
             masks=[_inference_concat([
                 row.action_mask[i] if row.action_mask is not None else
-                np.zeros((len(row),width),dtype=bool) for row in steps])
+                np.zeros((len(row),width),dtype=bool) for row in steps],scratch,("mask",i))
                 for i,width in enumerate(action_spec.discrete_branches)]
-        return cls(observations,*[_inference_concat([row.reward for row in steps]),
-                    _inference_concat([row.agent_id for row in steps]),masks,
-                    _inference_concat([row.group_id for row in steps]),
-                    _inference_concat([row.group_reward for row in steps])])
+        return cls(observations,*[_inference_concat([row.reward for row in steps],scratch,"reward"),
+                    _inference_concat([row.agent_id for row in steps],scratch,"agent_id"),masks,
+                    _inference_concat([row.group_id for row in steps],scratch,"group_id"),
+                    _inference_concat([row.group_reward for row in steps],scratch,"group_reward")])
 
 
 def prepare_packed_inference(policy, observations, *, compact=False, graph_buckets=False,
