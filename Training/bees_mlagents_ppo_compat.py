@@ -10906,11 +10906,11 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 before = target.num_experiences
                 for key,field in trajectory_buffer.items():
                     incoming = observations.get(key,field) if observations is not None else field
-                    if isinstance(incoming,TypedActionField):
+                    if isinstance(incoming,(TypedActionField,TypedObservationField)):
                         incoming.append_to(target,key)
                     else:
                         destination = target[key]
-                        if isinstance(destination,TypedActionField):
+                        if isinstance(destination,(TypedActionField,TypedObservationField)):
                             destination = target[key] = destination.to_stock()
                         destination.extend(incoming)
                 if observations is not None:
@@ -11208,9 +11208,12 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
 
         fields = {}
         for key,rows in replacements.items():
-            field = AgentBufferField(rows)
-            field.padding_value = buffer[key].padding_value
-            fields[key] = field
+            if isinstance(rows,TypedObservationField):
+                fields[key] = rows
+            else:
+                field = AgentBufferField(rows)
+                field.padding_value = buffer[key].padding_value
+                fields[key] = field
         next_obs = [detach(row) for row in owner.next_obs]
         next_group_obs = [[detach(row) for row in group] for group in owner.next_group_obs]
         # Commit only after constructing every replacement successfully.
@@ -11245,8 +11248,11 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     if part is not None:
                         from bees_poca_compact_observations import prepare_completed_observation_rows
                         try:
-                            replacements = prepare_completed_observation_rows(buffer,part)
-                            if release_wire and getattr(trajectory,"observed_team_tail",None) is not None:
+                            detach_wire = (release_wire and
+                                getattr(trajectory,"observed_team_tail",None) is not None)
+                            replacements = prepare_completed_observation_rows(
+                                buffer,part,typed=detach_wire)
+                            if detach_wire:
                                 replacements = _release_prepared_wire_observations(
                                     trajectory,buffer,replacements)
                             buffer._bees_completed_observation_rows = replacements

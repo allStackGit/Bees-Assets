@@ -635,7 +635,16 @@ class TypedObservationField:
 
     @property
     def references(self):
-        return self.parts[0] if len(self.parts)==1 else None
+        # Wire staging accepts only original scalar-sparse tables.
+        # Completed block tables expose the same lazy field interface,
+        # but must never be sent back through scalar wire conversion.
+        return (self.parts[0] if len(self.parts)==1
+                and not getattr(self.parts[0][0],"_bees_completed_table",False)
+                else None)
+
+    def reset_field(self):
+        self.parts.clear()
+        self.count = 0
 
     def group_counts(self):
         import numpy as np

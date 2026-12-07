@@ -1033,7 +1033,42 @@ class CompactObservationRow:
         return result if dtype is None else result.astype(dtype, copy=False)
 
 
-def prepare_completed_observation_rows(source, part):
+class _CompletedObservationTable:
+    """Lazy typed row access over the same immutable blocks as PPO.
+
+    Retain the redirectable owner rather than the original pool so a
+    successful final-cache rebase can release its old block storage.
+    Only vendor fallback readers construct Python observation objects.
+    """
+    _bees_completed_table = True
+
+    def __init__(self, pool, extras):
+        owner = pool._row_owner_ref() if pool._row_owner_ref is not None else None
+        if owner is None:
+            owner = _CompactRowOwner(pool)
+            pool._row_owner_ref = weakref.ref(owner)
+        self.owner = owner
+        self.count = len(pool)
+        self.width = pool.width
+        self.extras = extras
+        self._rows = {}
+
+    def compact_rows(self, indices):
+        result = []
+        for index in indices.tolist():
+            if index >= self.count:
+                row = self.extras[index-self.count]
+            else:
+                row = self._rows.get(index)
+                if row is None:
+                    row = CompactObservationRow.__new__(CompactObservationRow)
+                    row._owner, row._index = self.owner,index
+                    self._rows[index] = row
+            result.append(row)
+        return result
+
+
+def prepare_completed_observation_rows(source, part, *, typed=False):
     """Build exact replacement references without mutating the live buffer.
 
     This is model-independent work. The trainer applies the replacements
@@ -1045,7 +1080,6 @@ def prepare_completed_observation_rows(source, part):
     count = part["rows"]
     focal_key = ObsUtil.get_name_at(0)
     group_key = GroupObsUtil.get_name_at(0)
-    rows = [CompactObservationRow(pool, i) for i in range(len(pool))]
     from bees_wan_transport import TypedObservationField
 
     focal = source[focal_key]
@@ -1068,6 +1102,56 @@ def prepare_completed_observation_rows(source, part):
                          and (field.references[2] is not None)==grouped)
                         or (grouped and not isinstance(field,TypedObservationField) and not any(field))
                         for _,grouped,field in next_fields)):
+            if typed:
+                # Focal samples stay distinct, group references retain their
+                # exact order, and next-only rows are detached once. No
+                # Python row objects or group lists are needed on this path.
+                focal_indices = np.arange(count,dtype=np.int32)
+                lengths_group = (group_refs[2] if group_refs is not None else
+                                 np.zeros(count,dtype=np.int32))
+                group_indices = np.ascontiguousarray(
+                    part["groups"][part["groups"]>=0],dtype=np.int32)
+                wire_ids = focal_ids
+                mapped = focal_indices
+                if len(group_indices):
+                    wire_ids = np.concatenate((wire_ids,group_refs[1]))
+                    mapped = np.concatenate((mapped,group_indices))
+                identities, inverse = np.unique(wire_ids,return_inverse=True)
+                last = np.zeros(len(identities),dtype=np.int64)
+                np.maximum.at(last,inverse,np.arange(len(inverse),dtype=np.int64))
+                destinations = mapped[last]
+                extras = []
+                extra_indices = {}
+
+                def remap(ids):
+                    locations = np.searchsorted(identities,ids)
+                    locations = np.minimum(locations,len(identities)-1)
+                    valid = identities[locations]==ids
+                    result = np.empty(len(ids),dtype=np.int32)
+                    result[valid] = destinations[locations[valid]]
+                    for identity in np.unique(ids[~valid]).tolist():
+                        index = extra_indices.get(identity)
+                        if index is None:
+                            index = len(pool)+len(extras)
+                            extra_indices[identity] = index
+                            extras.append(np.array(table.row(identity),dtype=np.float32,copy=True))
+                        result[ids==identity] = index
+                    return result
+
+                plans = {focal_key:(focal_indices,None),
+                         group_key:(group_indices,lengths_group)}
+                for key,grouped,field in next_fields:
+                    if isinstance(field,TypedObservationField):
+                        _,indices,lengths = field.references
+                        plans[key] = (remap(indices),lengths)
+                    else:
+                        plans[key] = (np.empty(0,dtype=np.int32),
+                                      np.zeros(len(field),dtype=np.int32))
+                completed = _CompletedObservationTable(pool,extras)
+                return {key:TypedObservationField(completed,indices,lengths,
+                               padding_value=source[key].padding_value)
+                        for key,(indices,lengths) in plans.items()}
+            rows = [CompactObservationRow(pool, i) for i in range(len(pool))]
             by_wire = dict(zip(focal_ids.tolist(),rows[:count]))
             packed_groups = []
             if part["groups"].shape[1]==0:
@@ -1106,6 +1190,7 @@ def prepare_completed_observation_rows(source, part):
                     replacements[key] = groups
             return replacements
 
+    rows = [CompactObservationRow(pool, i) for i in range(len(pool))]
     by_identity = {id(value): rows[i] for i, value in enumerate(source[focal_key])}
     groups = []
     for group, indices in zip(source[group_key], part["groups"]):
@@ -1136,7 +1221,10 @@ def replace_completed_observation_rows(target, source, start, part, *, replaceme
         replacements = prepare_completed_observation_rows(source, part)
     target._bees_compact_buffer_rows = True
     count = part["rows"]
+    from bees_wan_transport import TypedObservationField
     for key, values in replacements.items():
+        if isinstance(target[key],TypedObservationField):
+            target[key] = target[key].to_stock()
         target[key][start:start+count] = values
 
 
@@ -1146,6 +1234,7 @@ def restore_completed_observation_rows(buffer):
         return
     from mlagents.trainers.trajectory import ObsUtil, GroupObsUtil
 
+    from bees_wan_transport import TypedObservationField
     restored = {}
 
     def restore(row):
@@ -1165,6 +1254,8 @@ def restore_completed_observation_rows(buffer):
                          (GroupObsUtil.get_name_at_next(0), True)):
         if key in buffer:
             field = buffer[key]
+            if isinstance(field,TypedObservationField):
+                field = buffer[key] = field.to_stock()
             for index, row in enumerate(field):
                 field[index] = [restore(value) for value in row] if grouped else restore(row)
     buffer._bees_compact_buffer_rows = False
