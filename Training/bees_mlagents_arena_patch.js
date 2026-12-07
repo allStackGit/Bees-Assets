@@ -21,6 +21,7 @@ function insert(source,anchor,body) {
 const AGENT=`
         // Bees: use the existing Agent lifecycle, including reward reset,
         // sensor updates, action masks and vendor action buffers.
+        [UnityEngine.Scripting.Preserve]
         public void BeesArenaSendDecision()
         {
             if (!m_Initialized || !(m_Brain is RemotePolicy) || MaxStep != 0)
@@ -29,6 +30,7 @@ const AGENT=`
             SendInfo();
         }
 
+        [UnityEngine.Scripting.Preserve]
         public void BeesArenaApplyDecision()
         {
             if (!m_RequestAction || !(m_Brain is RemotePolicy))
@@ -37,11 +39,13 @@ const AGENT=`
             AgentStep();
         }
 
+        [UnityEngine.Scripting.Preserve]
         public void BeesArenaIncrementStep()
         {
             AgentIncrementStep();
         }
 
+        [UnityEngine.Scripting.Preserve]
         public void BeesArenaDiscardDecision()
         {
             m_RequestDecision = false;
@@ -50,6 +54,7 @@ const AGENT=`
 `;
 const ACADEMY=`
 #if UNITY_EDITOR || UNITY_STANDALONE
+        [UnityEngine.Scripting.Preserve]
         public RpcCommunicator BeesArenaCommunicator()
         {
             if (!(Communicator is RpcCommunicator rpc))
@@ -59,6 +64,7 @@ const ACADEMY=`
 
         // Preserve the first Academy reset and the late-agent initialization
         // contract, but never invoke its global per-step Agent callbacks.
+        [UnityEngine.Scripting.Preserve]
         public void BeesArenaBeginManualStepping()
         {
             BeesArenaCommunicator().BeesArenaEnable();
@@ -84,12 +90,30 @@ const RPC=`
 
         internal void BeesArenaEnable() { m_BeesArenaEnabled = true; }
 
+        [UnityEngine.Scripting.Preserve]
         public bool BeesArenaExchangePending => m_BeesArenaCall != null;
+        [UnityEngine.Scripting.Preserve]
+        public bool BeesArenaClosed => !m_IsOpen;
+        [UnityEngine.Scripting.Preserve]
         public bool BeesArenaHasOutput => m_NeedCommunicateThisStep;
+        [UnityEngine.Scripting.Preserve]
         public ulong BeesArenaResetSequence => m_BeesArenaResetSequence;
+        [UnityEngine.Scripting.Preserve]
         public ulong BeesArenaNextSequence => checked(m_BeesArenaSentSequence + 1);
+        [UnityEngine.Scripting.Preserve]
         public ulong BeesArenaCompletedSequence => m_BeesArenaCompletedSequence;
 
+        [UnityEngine.Scripting.Preserve]
+        public void BeesArenaWaitForProgress()
+        {
+            if (m_BeesArenaCall == null)
+                throw new InvalidOperationException("No outstanding exchange for stalled arenas.");
+            // Only called after the scheduler has found no runnable arena.
+            // Do not touch Unity objects on the gRPC completion thread.
+            m_BeesArenaCall.ResponseAsync.GetAwaiter().GetResult();
+        }
+
+        [UnityEngine.Scripting.Preserve]
         public bool BeesArenaBeginExchange()
         {
             if (!m_IsOpen)
@@ -118,6 +142,7 @@ const RPC=`
             return true;
         }
 
+        [UnityEngine.Scripting.Preserve]
         public bool BeesArenaPollExchange()
         {
             if (m_BeesArenaCall == null || !m_BeesArenaCall.ResponseAsync.IsCompleted)
@@ -146,6 +171,7 @@ const RPC=`
             }
             else if (input.Command == CommandProto.Quit)
             {
+                m_IsOpen = false;
                 UpdateEnvironmentWithInput(input);
                 return false;
             }
@@ -188,7 +214,8 @@ function patchSources(directory) {
         'Runtime/Agent.cs':insert(original['Runtime/Agent.cs'],'        void SendInfo()\n',AGENT),
         'Runtime/Academy.cs':insert(original['Runtime/Academy.cs'],'        public void EnvironmentStep()\n',ACADEMY),
         'Runtime/Communicator/RpcCommunicator.cs':insert(original['Runtime/Communicator/RpcCommunicator.cs'],'        public void DecideBatch()\n',RPC)
-            .replace('public void DecideBatch()\n        {','public void DecideBatch()\n        {\n            if (m_BeesArenaEnabled) return;'),
+            .replace('public void DecideBatch()\n        {','public void DecideBatch()\n        {\n            if (m_BeesArenaEnabled) return;')
+            .replace('public void Dispose()\n        {','public void Dispose()\n        {\n            if (m_BeesArenaCall != null)\n            {\n                m_BeesArenaCall.Dispose();\n                m_BeesArenaCall = null;\n                m_IsOpen = false;\n            }'),
     };
 }
 function prepare(project) {
