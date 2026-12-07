@@ -361,10 +361,9 @@ public class Stage : Scene
         bool independent = RlOneVsOneMultiArenaBootstrap.UsesOwnedArenas(this);
         if (independent)
         {
-            if (IsRendering || !Unity.MLAgents.Academy.Instance.IsCommunicatorOn ||
-                typeof(Unity.MLAgents.Agent).GetMethod("BeesArenaSendDecision") == null)
+            if (IsRendering || typeof(Unity.MLAgents.Agent).GetMethod("BeesArenaSendDecision") == null)
                 throw new System.InvalidOperationException("Independent arenas require a headless worker with the patched ML-Agents package.");
-            Unity.MLAgents.Academy.Instance.AutomaticSteppingEnabled = false;
+            Debug.Log($"[Bees training] Creating {LevelCount} isolated arena worlds.");
         }
         //Debug.Log($"Spawning stage levels");
         //transform.position = LevelLayouts[LevelCount][0];
@@ -380,8 +379,10 @@ public class Stage : Scene
             _spawn_level.transform.localPosition = LevelLayouts[LevelCount][_spawn_i];
             if (independent)
             {
+                Debug.Log($"[Bees training] Arena {_spawn_i}: isolate physics.");
                 _spawn_level.CreateIsolatedArenaPhysicsScene();
                 _spawn_level.OwnSimulationClock(Time.time, FixedDeltaTime);
+                Debug.Log($"[Bees training] Arena {_spawn_i}: physics ready.");
             }
             Levels.Add(_spawn_level);
 
@@ -392,7 +393,12 @@ public class Stage : Scene
     {
         for (_setup_i = 0; _setup_i < Levels.Count; _setup_i++)
         {
+            bool owned = Levels[_setup_i].HasOwnedSimulationClock;
+            if (owned)
+                Debug.Log($"[Bees training] Arena {_setup_i}: setup gameplay.");
             Levels[_setup_i].Setup(this, $"Level - #{_setup_i}");
+            if (owned)
+                Debug.Log($"[Bees training] Arena {_setup_i}: gameplay ready.");
         }
     }
 
@@ -502,6 +508,12 @@ public class Stage : Scene
         if (!IsTraining && !UnlockCamera)
         {
             InputManager.MaintainScrollBoundary();
+        }
+
+        if (RlOneVsOneMultiArenaBootstrap.UsesOwnedArenas(this))
+        {
+            Debug.Log("[Bees training] All arenas initialized; installing policy agents.");
+            RlOneVsOneAgent.InstallForStage(this);
         }
 
         _finalize_end = (Time.realtimeSinceStartup - StartTime) * 1000; // seconds to milliseconds
