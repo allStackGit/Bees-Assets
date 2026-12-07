@@ -3673,6 +3673,32 @@ impl CombatWorld {
         Ok(())
     }
 
+    /// Restore a collision plume whose source timer is still active at the
+    /// scene boundary. Its timer is independent from the asteroid death timer.
+    pub fn restore_asteroid_collision_plume(
+        &mut self,
+        entity_id: i64,
+        length_seconds: f32,
+        elapsed_seconds: f32,
+        partner: Option<i64>,
+        retired_partner_position: Option<Vec2>,
+    ) -> Result<(), CombatWorldError> {
+        if !self.asteroid_delayed_kills.contains_key(&entity_id) ||
+            (length_seconds != 0.15 && length_seconds != 0.25) ||
+            !elapsed_seconds.is_finite() || elapsed_seconds < 0.0 ||
+            partner.is_some_and(|id| id <= 0) ||
+            retired_partner_position.is_some_and(|position| !position.is_finite()) {
+            return Err(CombatWorldError::InvalidObstacle);
+        }
+        let timer = ScaledTimer::from_source_phase(
+            length_seconds, elapsed_seconds, false, false,
+        ).ok_or(CombatWorldError::InvalidObstacle)?;
+        self.asteroid_pending_plumes.insert(entity_id, PendingAsteroidPlume {
+            timer, partner, retired_partner_position,
+        });
+        Ok(())
+    }
+
     /// Includes both dormant slots and live shots. This is measured per
     /// world, so stress runs can distinguish peak concurrency from lifetime
     /// shot count without allocating additional instrumentation buffers.

@@ -1180,6 +1180,16 @@ struct UnityObstacle {
     is_delay_killed: bool,
     #[serde(default)]
     delay_kill_timer_elapsed: f32,
+    #[serde(default)]
+    has_pending_collision_plume: bool,
+    #[serde(default)]
+    collision_plume_timer_length: f32,
+    #[serde(default)]
+    collision_plume_timer_elapsed: f32,
+    #[serde(default)]
+    collision_plume_partner_id: i64,
+    #[serde(default)]
+    collision_plume_retired_partner_position: UnityVec2,
 }
 
 #[derive(Deserialize)]
@@ -6876,6 +6886,18 @@ impl NativePhysicalScene {
                             obstacle.delay_kill_timer_elapsed < 0.0)) ||
                         (!obstacle.is_delay_killed && (obstacle.health <= 0 ||
                             obstacle.delay_kill_timer_elapsed != 0.0)) ||
+                        (obstacle.has_pending_collision_plume &&
+                            (!obstacle.is_delay_killed ||
+                             (obstacle.collision_plume_timer_length != 0.15 &&
+                              obstacle.collision_plume_timer_length != 0.25) ||
+                             !obstacle.collision_plume_timer_elapsed.is_finite() ||
+                             obstacle.collision_plume_timer_elapsed < 0.0 ||
+                             obstacle.collision_plume_partner_id < 0 ||
+                             !obstacle.collision_plume_retired_partner_position.into_vec().is_finite())) ||
+                        (!obstacle.has_pending_collision_plume &&
+                            (obstacle.collision_plume_timer_length != 0.0 ||
+                             obstacle.collision_plume_timer_elapsed != 0.0 ||
+                             obstacle.collision_plume_partner_id != 0)) ||
                         obstacle.health > obstacle.effective_max_health ||
                         obstacle.prefab_number == 0 || obstacle.speed < 2 ||
                         obstacle.shard_family_id < 0 ||
@@ -6902,6 +6924,14 @@ impl NativePhysicalScene {
                             .then_some(obstacle.shard_family_id),
                         is_delay_killed: obstacle.is_delay_killed,
                         delay_kill_timer_elapsed: obstacle.delay_kill_timer_elapsed,
+                        collision_plume: obstacle.has_pending_collision_plume.then(|| (
+                            obstacle.collision_plume_timer_length,
+                            obstacle.collision_plume_timer_elapsed,
+                            (obstacle.collision_plume_partner_id > 0)
+                                .then_some(obstacle.collision_plume_partner_id),
+                            (obstacle.collision_plume_partner_id > 0).then_some(
+                                obstacle.collision_plume_retired_partner_position.into_vec()),
+                        )),
                     }
                 },
                 _ => return Err(NativeSnapshotError::UnsupportedObstacle(obstacle.entity_id)),

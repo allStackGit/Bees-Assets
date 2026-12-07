@@ -223,6 +223,10 @@ internal static class NativePhysicalSceneExporter
         public long shard_family_id;
         public bool is_delay_killed;
         public float delay_kill_timer_elapsed;
+        public bool has_pending_collision_plume;
+        public float collision_plume_timer_length, collision_plume_timer_elapsed;
+        public long collision_plume_partner_id;
+        public Vector2 collision_plume_retired_partner_position;
         public int layer;
         public bool is_shard;
         // Original StaticObstacle.KillsShipsOnContact belongs to the
@@ -1570,6 +1574,11 @@ internal static class NativePhysicalSceneExporter
             entity.has_touched_map_border = full.HasTouchedMapBorder;
             entity.is_delay_killed = full.IsDelayKilled;
             entity.delay_kill_timer_elapsed = delayKillTimerElapsed;
+            entity.has_pending_collision_plume = full.TryCopyNativeCollisionPlumeState(
+                out entity.collision_plume_timer_length,
+                out entity.collision_plume_timer_elapsed,
+                out entity.collision_plume_partner_id,
+                out entity.collision_plume_retired_partner_position);
             if (full.IsShard)
             {
                 long familyId = full.Id;

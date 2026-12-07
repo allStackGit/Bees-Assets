@@ -104,6 +104,32 @@ namespace Assets.Scripts.Entities
                 !float.IsNaN(elapsed) && !float.IsInfinity(elapsed) && elapsed >= 0f;
         }
 
+        public bool TryCopyNativeCollisionPlumeState(
+            out float length, out float elapsed, out long partnerId,
+            out Vector2 retiredPartnerPosition)
+        {
+            float sourceLength = _collisionAnimation.Length;
+            float sourceElapsed = _collisionAnimation.Elapsed;
+            long sourcePartnerId = LastHitAsteroid != null ? LastHitAsteroid.Id : 0;
+            Vector2 sourcePartnerPosition = LastHitAsteroid != null
+                ? LastHitAsteroid.GetPosition() : Vector2.zero;
+            bool pending = Level != null && Level.Timers.Contains(_collisionAnimation);
+            bool valid = pending && HasCollisionAnimation &&
+                (Mathf.Abs(sourceLength - 0.15f) <= 0.0001f ||
+                 Mathf.Abs(sourceLength - 0.25f) <= 0.0001f) &&
+                !float.IsNaN(sourceElapsed) && !float.IsInfinity(sourceElapsed) &&
+                sourceElapsed >= 0f && sourcePartnerId >= 0 &&
+                !float.IsNaN(sourcePartnerPosition.x) &&
+                !float.IsInfinity(sourcePartnerPosition.x) &&
+                !float.IsNaN(sourcePartnerPosition.y) &&
+                !float.IsInfinity(sourcePartnerPosition.y);
+            length = valid ? sourceLength : 0f;
+            elapsed = valid ? sourceElapsed : 0f;
+            partnerId = valid ? sourcePartnerId : 0;
+            retiredPartnerPosition = valid ? sourcePartnerPosition : Vector2.zero;
+            return valid;
+        }
+
         /// <summary>
         /// When the asteroid got killed in a collision with another asteroid. This calls the asteroid explosion animation, and spawns the asteroid pieces.
         /// A little bit later but before the animation finishes, the asteroids are killed.

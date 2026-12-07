@@ -175,6 +175,7 @@ pub enum NativeAuthoredEntity {
         is_shard: bool,
         is_delay_killed: bool,
         delay_kill_timer_elapsed: f32,
+        collision_plume: Option<(f32, f32, Option<i64>, Option<Vec2>)>,
         has_entered_map: bool,
         has_touched_map_border: bool,
         shard_family_id: Option<i64>,
@@ -683,6 +684,7 @@ impl NativeSceneAssets {
                     entity_id, profile, pose, velocity,
                     angular_velocity_degrees, health, effective_max_health,
                     is_shard, is_delay_killed, delay_kill_timer_elapsed,
+                    collision_plume,
                     has_entered_map, has_touched_map_border,
                     shard_family_id,
                 } => {
@@ -698,6 +700,11 @@ impl NativeSceneAssets {
                     if let Some(family_id) = shard_family_id {
                         combat.register_asteroid_shard(entity_id, family_id)
                             .map_err(NativeSceneBuildError::Combat)?;
+                    }
+                    if let Some((length, elapsed, partner, retired_position)) = collision_plume {
+                        combat.restore_asteroid_collision_plume(
+                            entity_id, length, elapsed, partner, retired_position,
+                        ).map_err(NativeSceneBuildError::Combat)?;
                     }
                 }
                 NativeAuthoredEntity::MapObject { object, body } => {
