@@ -5973,6 +5973,8 @@ impl NativeSoftwareRenderer {
             {
                 if let Some(career) = career {
                     append_fleet_career(&mut lines, career, matches!(ship.ship_type, 4 | 9));
+                } else {
+                    lines.push("Permanent FleetShip career unavailable".to_owned());
                 }
             }
             if let Some(in_combat) = view.combat.ship_in_combat(ship_id) {
@@ -6005,6 +6007,8 @@ impl NativeSoftwareRenderer {
                         lines.push(format!("{name} this battle: {count}"));
                     }
                 }
+            } else {
+                lines.push("This battle's activity is unavailable".to_owned());
             }
         }
         let displayed = lines.iter().map(String::as_str).collect::<Vec<_>>();
