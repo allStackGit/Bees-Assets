@@ -377,6 +377,8 @@ pub(super) struct GameQueenSpawn {
     #[serde(default)]
     initial_until_next_wave_seconds: Option<f32>,
     #[serde(default)]
+    initial_start_immediate: bool,
+    #[serde(default)]
     initial_next_wave_sequence: Option<u64>,
     #[serde(default)]
     initial_minions_spawned: Option<u64>,
@@ -431,6 +433,7 @@ impl GameQueenSpawn {
         let initial = bees_sim::combat_world::QueenSpawnInitialState {
             until_next_wave_seconds: self.initial_until_next_wave_seconds
                 .unwrap_or(self.spawn_frequency_seconds),
+            start_immediate: self.initial_start_immediate,
             next_sequence: self.initial_next_wave_sequence.unwrap_or(0),
             waves: self.initial_active_waves,
             minions_spawned: self.initial_minions_spawned.unwrap_or(0),

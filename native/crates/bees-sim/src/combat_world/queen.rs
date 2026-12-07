@@ -1,6 +1,7 @@
 //! Queen timed YellowJacket waves in the one authoritative CombatWorld.
 //! The source Queen's scaled timer and per-minion coroutine are translated
-//! into fixed-step schedules. Gameplay and MA-POCA use the same events,
+//! into rendered scaled-time schedules applied at fixed-step boundaries.
+//! Gameplay and MA-POCA use the same events,
 //! physical hull, weapon contacts, fleet identity, and side-cap checks.
 use super::*;
 
@@ -91,6 +92,8 @@ pub struct QueenWaveProgress {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct QueenSpawnInitialState {
     pub until_next_wave_seconds: f32,
+    #[serde(default)]
+    pub start_immediate: bool,
     pub next_sequence: u64,
     pub waves: Vec<QueenWaveProgress>,
     pub minions_spawned: u64,
@@ -98,9 +101,10 @@ pub struct QueenSpawnInitialState {
 }
 
 impl QueenSpawnInitialState {
-    pub fn fresh(spec: &QueenSpawnSpec) -> Self {
+    pub fn fresh(_spec: &QueenSpawnSpec) -> Self {
         Self {
-            until_next_wave_seconds: spec.spawn_frequency_seconds,
+            until_next_wave_seconds: 0.0,
+            start_immediate: true,
             next_sequence: 0,
             waves: Vec::new(),
             minions_spawned: 0,
@@ -157,16 +161,22 @@ pub(super) struct QueenRuntimeCheckpoint {
     seconds_between_minions: f32,
     spawn_point: Vec2,
     until_next_wave: f32,
+    #[serde(default)]
+    start_immediate: bool,
     next_sequence: u64,
     waves: Vec<QueenWave>,
+    #[serde(default)]
+    pending_rendered_deltas: Vec<f32>,
 }
 
 #[derive(Clone, Debug)]
 pub(super) struct QueenRuntime {
     pub spec: Arc<QueenSpawnSpec>,
     until_next_wave: f32,
+    start_immediate: bool,
     next_sequence: u64,
     waves: Vec<QueenWave>,
+    pending_rendered_deltas: Vec<f32>,
 }
 
 impl QueenRuntime {
@@ -175,8 +185,10 @@ impl QueenRuntime {
         let source = Self {
             spec: Arc::clone(&saved.spec),
             until_next_wave: saved.spec.spawn_frequency_seconds,
+            start_immediate: false,
             next_sequence: 0,
             waves: Vec::new(),
+            pending_rendered_deltas: Vec::new(),
         };
         source.prepare_restore(saved)
     }
@@ -185,15 +197,17 @@ impl QueenRuntime {
 
     pub(super) fn checkpoint(&self) -> QueenRuntimeCheckpoint {
         QueenRuntimeCheckpoint {
-            schema_version: 3,
+            schema_version: 4,
             spec: Arc::clone(&self.spec),
             minions_per_wave: self.spec.minions_per_wave,
             frequency_seconds: self.spec.spawn_frequency_seconds,
             seconds_between_minions: self.spec.seconds_between_minions,
             spawn_point: self.spec.spawn_point,
             until_next_wave: self.until_next_wave,
+            start_immediate: self.start_immediate,
             next_sequence: self.next_sequence,
             waves: self.waves.clone(),
+            pending_rendered_deltas: self.pending_rendered_deltas.clone(),
         }
     }
 
@@ -202,7 +216,7 @@ impl QueenRuntime {
     pub(super) fn prepare_restore(
         &self, saved: &QueenRuntimeCheckpoint,
     ) -> Option<Self> {
-        if !matches!(saved.schema_version, 2 | 3) ||
+        if !matches!(saved.schema_version, 2 | 3 | 4) ||
             !saved.spec.valid() ||
             saved.spec.as_ref() != self.spec.as_ref() ||
             saved.minions_per_wave != self.spec.minions_per_wave ||
@@ -210,6 +224,9 @@ impl QueenRuntime {
             saved.seconds_between_minions != self.spec.seconds_between_minions ||
             saved.spawn_point != self.spec.spawn_point ||
             !saved.until_next_wave.is_finite() ||
+            saved.pending_rendered_deltas.iter().any(|dt|
+                !dt.is_finite() || *dt < 0.0
+            ) ||
             saved.waves.iter().any(|wave|
                 !wave.elapsed_seconds.is_finite() ||
                 wave.elapsed_seconds < 0.0 ||
@@ -236,8 +253,10 @@ impl QueenRuntime {
         Some(Self {
             spec: Arc::clone(&self.spec),
             until_next_wave: saved.until_next_wave,
+            start_immediate: saved.start_immediate,
             next_sequence: saved.next_sequence,
             waves,
+            pending_rendered_deltas: saved.pending_rendered_deltas.clone(),
         })
     }
 }
@@ -280,8 +299,9 @@ impl CombatWorld {
         }).collect();
         self.game_queens.insert(queen_id, QueenRuntime {
             until_next_wave: initial.until_next_wave_seconds,
+            start_immediate: initial.start_immediate,
             next_sequence: initial.next_sequence,
-            waves, spec,
+            waves, spec, pending_rendered_deltas: Vec::new(),
         });
         self.queen_spawn_measurements.waves_started =
             self.queen_spawn_measurements.waves_started.saturating_add(initial.next_sequence);
@@ -303,12 +323,30 @@ impl CombatWorld {
         self.game_queens.iter().any(|(&id, runtime)| {
             let live = self.ship(id).is_some_and(|ship| !ship.vitals.is_dead()) &&
                 self.ship_body(id).is_some_and(|body| body.active);
-            live && runtime.spec.minions_per_wave > 0 &&
-                (runtime.until_next_wave < dt ||
-                runtime.waves.iter().any(|wave| wave.next_index < runtime.spec.minions_per_wave &&
-                    wave.elapsed_seconds + dt >=
-                        f32::from(wave.next_index) * runtime.spec.seconds_between_minions))
+            live && queen_will_spawn_during(runtime, if self.rendered_game_clock {
+                &runtime.pending_rendered_deltas
+            } else {
+                std::slice::from_ref(&dt)
+            })
         })
+    }
+
+    /// Queue rendered-frame timer and coroutine time for execution at the
+    /// next physical boundary. This preserves frame cadence without
+    /// mutating the physical roster during presentation work.
+    pub fn advance_rendered_game_queen_timers(&mut self, dt_seconds: f32) {
+        if !self.rendered_game_clock || !dt_seconds.is_finite() || dt_seconds < 0.0 {
+            return;
+        }
+        for runtime in self.game_queens.values_mut() {
+            // Repeated paused frames cannot advance a recurring timer or a
+            // coroutine. Keep the first zero-delta frame for an immediate
+            // callback or an already-due coroutine, then collapse the rest.
+            if dt_seconds == 0.0 && runtime.pending_rendered_deltas.last() == Some(&0.0) {
+                continue;
+            }
+            runtime.pending_rendered_deltas.push(dt_seconds);
+        }
     }
 
     /// Source rows (left-to-right, front-to-back) from
@@ -396,8 +434,9 @@ impl CombatWorld {
         Ok(true)
     }
 
-    /// Both the standalone rendered game and the headless policy Level
-    /// execute this timer inside their one CombatWorld fixed step. A dead
+    /// Headless policy Levels execute this timer on fixed time. The
+    /// standalone rendered game replays queued rendered-frame deltas at its
+    /// next fixed boundary. A dead
     /// Queen cannot start or complete a suspended wave. Each attempted
     /// minion enforces the current *live* faction cap independently.
     pub(super) fn advance_queen_waves(&mut self, dt: f32)
@@ -424,47 +463,15 @@ impl CombatWorld {
             }
             let mut runtime = self.game_queens.remove(&queen_id)
                 .expect("recorded Queen exists");
-            // Source ScaledTimer.Update invokes a recurring callback at
-            // most once per frame and uses strict elapsed > Length.
-            // Retain overflow for subsequent ticks, even for Length=0.
-            let previously_active = runtime.waves.len();
-            runtime.until_next_wave -= dt;
-            if runtime.until_next_wave < 0.0 {
-                // Source coroutines can overlap without a fixed wave
-                // count limit. Only one wave starts per fixed step, so
-                // no catch-up loop can allocate an unbounded burst.
-                runtime.next_sequence = runtime.next_sequence.checked_add(1)
-                    .ok_or(CombatWorldError::EntityIdExhausted)?;
-                runtime.waves.push(QueenWave {
-                    sequence: runtime.next_sequence,
-                    elapsed_seconds: 0.0, next_index: 0,
-                });
-                runtime.until_next_wave += runtime.spec.spawn_frequency_seconds;
-                self.queen_spawn_measurements.waves_started += 1;
-            }
-            self.queen_spawn_measurements.max_concurrent_waves =
-                self.queen_spawn_measurements.max_concurrent_waves.max(runtime.waves.len());
-            for wave_index in 0..runtime.waves.len() {
-                // Unity starts the newly created coroutine immediately.
-                // Its first minion arrives now, but its next yield has not
-                // yet accumulated a frame of Time.deltaTime.
-                if wave_index < previously_active {
-                    runtime.waves[wave_index].elapsed_seconds += dt;
-                }
-                loop {
-                    let wave = &runtime.waves[wave_index];
-                    if wave.next_index >= runtime.spec.minions_per_wave ||
-                        wave.elapsed_seconds <
-                            f32::from(wave.next_index) * runtime.spec.seconds_between_minions
-                    { break; }
-                    let minion_index = wave.next_index;
-                    // Queen.SpawnMinions clears CurrentMinionSquad at
-                    // each new wave. An older overlapping coroutine
-                    // subsequently joins the *current* group too.
-                    let sequence = runtime.next_sequence;
-                    runtime.waves[wave_index].next_index += 1;
-                    self.spawn_queen_minion(queen_id, &runtime, sequence, minion_index)?;
-                }
+            let rendered_deltas = std::mem::take(&mut runtime.pending_rendered_deltas);
+            let fixed_delta = [dt];
+            let deltas = if self.rendered_game_clock {
+                rendered_deltas.as_slice()
+            } else {
+                &fixed_delta
+            };
+            for &frame_dt in deltas {
+                advance_queen_frame(self, queen_id, &mut runtime, frame_dt)?;
             }
             runtime.waves.retain(|wave|
                 wave.next_index < runtime.spec.minions_per_wave);
@@ -472,4 +479,111 @@ impl CombatWorld {
         }
         Ok(())
     }
+}
+
+fn queen_will_spawn_during(runtime: &QueenRuntime, deltas: &[f32]) -> bool {
+    if runtime.spec.minions_per_wave == 0 { return false; }
+    let mut until_next_wave = runtime.until_next_wave;
+    let mut start_immediate = runtime.start_immediate;
+    let mut waves = runtime.waves.clone();
+    for &dt in deltas {
+        let previously_active = waves.len();
+        let start_wave = if start_immediate {
+            start_immediate = false;
+            until_next_wave = runtime.spec.spawn_frequency_seconds;
+            true
+        } else {
+            until_next_wave -= dt;
+            if until_next_wave < 0.0 {
+                until_next_wave += runtime.spec.spawn_frequency_seconds;
+                true
+            } else { false }
+        };
+        if start_wave {
+            let sequence = waves.last().map_or(1, |wave| wave.sequence.saturating_add(1));
+            waves.push(QueenWave { sequence, elapsed_seconds: 0.0, next_index: 0 });
+        }
+        if start_wave && runtime.spec.minions_per_wave > 0 { return true; }
+        for (index, wave) in waves.iter_mut().enumerate() {
+            if index < previously_active { wave.elapsed_seconds += dt; }
+            if wave.next_index < runtime.spec.minions_per_wave &&
+                wave.elapsed_seconds >= f32::from(wave.next_index) *
+                    runtime.spec.seconds_between_minions
+            { return true; }
+        }
+        waves.retain(|wave| wave.next_index < runtime.spec.minions_per_wave);
+    }
+    false
+}
+
+fn advance_queen_wave_coroutine(
+    world: &mut CombatWorld,
+    queen_id: i64,
+    runtime: &mut QueenRuntime,
+    wave_index: usize,
+    dt: f32,
+    advance_elapsed: bool,
+) -> Result<(), CombatWorldError> {
+    if advance_elapsed { runtime.waves[wave_index].elapsed_seconds += dt; }
+    loop {
+        let wave = &runtime.waves[wave_index];
+        if wave.next_index >= runtime.spec.minions_per_wave ||
+            wave.elapsed_seconds < f32::from(wave.next_index) *
+                runtime.spec.seconds_between_minions
+        { break; }
+        let minion_index = wave.next_index;
+        // Overlapping coroutines join the most recently created squad.
+        let sequence = runtime.next_sequence;
+        runtime.waves[wave_index].next_index += 1;
+        world.spawn_queen_minion(queen_id, runtime, sequence, minion_index)?;
+    }
+    Ok(())
+}
+
+fn advance_queen_frame(
+    world: &mut CombatWorld,
+    queen_id: i64,
+    runtime: &mut QueenRuntime,
+    dt: f32,
+) -> Result<(), CombatWorldError> {
+    let previously_active = runtime.waves.len();
+    let start_wave = if runtime.start_immediate {
+        runtime.start_immediate = false;
+        runtime.until_next_wave = runtime.spec.spawn_frequency_seconds;
+        true
+    } else {
+        runtime.until_next_wave -= dt;
+        if runtime.until_next_wave < 0.0 {
+            runtime.until_next_wave += runtime.spec.spawn_frequency_seconds;
+            true
+        } else { false }
+    };
+    if start_wave {
+        runtime.next_sequence = runtime.next_sequence.checked_add(1)
+            .ok_or(CombatWorldError::EntityIdExhausted)?;
+        runtime.waves.push(QueenWave {
+            sequence: runtime.next_sequence,
+            elapsed_seconds: 0.0, next_index: 0,
+        });
+        world.queen_spawn_measurements.waves_started += 1;
+    }
+    world.queen_spawn_measurements.max_concurrent_waves =
+        world.queen_spawn_measurements.max_concurrent_waves.max(runtime.waves.len());
+    // StartCoroutine runs synchronously through its first yield. Therefore
+    // a newly created wave attempts its first minions before older suspended
+    // coroutines resume later in this rendered frame.
+    if start_wave {
+        let new_wave_index = runtime.waves.len() - 1;
+        advance_queen_wave_coroutine(
+            world, queen_id, runtime, new_wave_index, dt, false,
+        )?;
+    }
+    for wave_index in 0..previously_active {
+        advance_queen_wave_coroutine(
+            world, queen_id, runtime, wave_index, dt, true,
+        )?;
+    }
+    runtime.waves.retain(|wave|
+        wave.next_index < runtime.spec.minions_per_wave);
+    Ok(())
 }

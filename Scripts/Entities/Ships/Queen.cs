@@ -41,6 +41,7 @@ namespace Assets.Scripts.Entities.Ships
         public int MaxConcurrentWaves { get; private set; }
         public float SecondsUntilNextWave => _spawnMinionsTimer.StartImmediate
             ? 0f : _spawnMinionsTimer.Length - _spawnMinionsTimer.Elapsed;
+        public bool SpawnTimerStartImmediate => _spawnMinionsTimer.StartImmediate;
         public QueenExplosionAnimation QueenExplosionAnimation;
 
         //private int _maxMinionsPerSquad = 16;

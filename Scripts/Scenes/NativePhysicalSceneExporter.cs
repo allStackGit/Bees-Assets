@@ -2171,6 +2171,7 @@ internal static class NativePhysicalSceneExporter
             seconds_between_minions = queen.TimeBetweenMinions,
             spawn_point = new[] { queen.SpawnPoint.x, queen.SpawnPoint.y },
             initial_until_next_wave_seconds = queen.SecondsUntilNextWave,
+            initial_start_immediate = queen.SpawnTimerStartImmediate,
             initial_next_wave_sequence = queen.NextWaveSequence,
             initial_minions_spawned = queen.MinionsSpawned,
             initial_max_concurrent_waves = queen.MaxConcurrentWaves,
