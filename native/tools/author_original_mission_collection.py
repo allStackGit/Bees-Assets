@@ -28,6 +28,7 @@ from native_training_artifacts import atomic_json, file_sha256, sync_directory
 class MissionSourceArtifacts:
     scene: Path
     scene_sha256: str
+    physical_schema_version: int
     physics_matrix_sha256: str | None = None
     stage_palette_sha256: str | None = None
     bundle_sha256: str | None = None
@@ -166,6 +167,7 @@ def source_capture_path(
     return MissionSourceArtifacts(
         scene=source,
         scene_sha256=digest,
+        physical_schema_version=snapshot["schema_version"],
         physics_matrix_sha256=file_sha256(matrix),
         stage_palette_sha256=file_sha256(palette),
         bundle_sha256=bundle_digest,
@@ -306,7 +308,13 @@ def author_collection(source_manifest: Path, destination: Path,
     for mission in configuration["missions"]:
         if "source" in mission:
             source = absolute(mission["source"])
-            source_inputs.append(MissionSourceArtifacts(source, file_sha256(source)))
+            snapshot = json.loads(source.read_text(encoding="utf-8-sig"))
+            if (not isinstance(snapshot, dict) or
+                    type(snapshot.get("schema_version")) is not int):
+                raise ValueError("original mission source has no Unity physical schema version")
+            source_inputs.append(MissionSourceArtifacts(
+                source, file_sha256(source), snapshot["schema_version"],
+            ))
         else:
             source_inputs.append(source_capture_path(
                 base, mission["source_capture"], capture_indexes,
@@ -409,6 +417,7 @@ def author_collection(source_manifest: Path, destination: Path,
                 "source_original_level": result["original_level"],
                 "source_original_stage": result["original_stage"],
                 "source_capture_bundle_sha256": source_inputs[index - 1].bundle_sha256,
+                "unity_physical_schema_version": source_inputs[index - 1].physical_schema_version,
                 "source_receipt": f"{run_name}/original-source-receipt.json",
                 "source_receipt_sha256": file_sha256(
                     stage / run_name / "original-source-receipt.json"
