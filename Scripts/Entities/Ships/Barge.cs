@@ -63,7 +63,7 @@ namespace Assets.Scripts.Entities.Ships
                     return 0f;
                 }
 
-                float elapsed = Mathf.Max(0f, Time.time - _chargePhaseStartedAt);
+                float elapsed = Mathf.Max(0f, (Level != null ? Level.SimulationTime : Time.time) - _chargePhaseStartedAt);
                 float remaining;
                 switch (_chargePhase)
                 {
@@ -425,7 +425,7 @@ namespace Assets.Scripts.Entities.Ships
         private void SetChargePhase(int phase)
         {
             _chargePhase = Mathf.Clamp(phase, 0, 3);
-            _chargePhaseStartedAt = _chargePhase == 0 ? 0f : Time.time;
+            _chargePhaseStartedAt = _chargePhase == 0 ? 0f : (Level != null ? Level.SimulationTime : Time.time);
         }
 
         public override void Kill(Ship killer, FleetShip killerFleetShip, SavedSquad killerSavedSquad, bool endKill = false)
