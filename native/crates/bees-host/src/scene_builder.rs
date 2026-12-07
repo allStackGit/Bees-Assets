@@ -155,7 +155,7 @@ pub enum NativeAuthoredEntity {
         object: CombatMapObject,
         body: ObstacleBody,
     },
-    /// Actual initial MiningAsteroid resource health and primary collider,
+    /// Actual remaining MiningAsteroid resource health and primary collider,
     /// not a decorative radius. Command/policy mining uses this same
     /// physical obstacle and the canonical fleet-credit event path.
     MiningAsteroid {

@@ -1510,16 +1510,15 @@ internal static class NativePhysicalSceneExporter
         if (obstacle is MiningAsteroid)
         {
             // Source mining asteroids are authored PolygonCollider2D
-            // resources, not asteroid-size approximations. The snapshot
-            // represents an initial fully stocked mine, never a partially
-            // extracted mid-episode resource.
+            // resources, not asteroid-size approximations. Preserve the live
+            // remaining resource health for mid-command scene handoff.
             if (!(obstacle.Collider is PolygonCollider2D polygon) ||
                 polygon.pathCount < 1 ||
                 obstacle.OriginalHealth <= 0 ||
-                obstacle.Health != obstacle.OriginalHealth)
+                obstacle.Health <= 0 || obstacle.Health > obstacle.OriginalHealth)
             {
                 throw new InvalidOperationException(
-                    "Only fully stocked authored polygon mining asteroids " +
+                    "Only live authored polygon mining asteroids with valid remaining health " +
                     "can be imported: " + obstacle.name);
             }
             entity.kind = "mining";

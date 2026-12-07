@@ -6811,7 +6811,7 @@ impl NativePhysicalScene {
                         paths.iter().any(|path: &Vec<Vec2>| path.len() < 3 ||
                             path.iter().any(|p| !p.is_finite())) ||
                         obstacle.health <= 0 ||
-                        obstacle.health != obstacle.effective_max_health ||
+                        obstacle.health > obstacle.effective_max_health ||
                         obstacle.layer >= 32
                     {
                         return Err(NativeSnapshotError::InvalidObstacle(obstacle.entity_id));
