@@ -69,6 +69,7 @@ pub struct NativeBatchedStepCounts {
 #[derive(Debug)]
 pub enum NativeBatchedStepError<SourceError, BackendError> {
     MissingWorld { index: usize },
+    WorldSelectionCount { expected: usize, actual: usize },
     Source { index: usize, error: SourceError },
     IncompleteObservations {
         index: usize, expected: usize, actual: usize,
@@ -130,10 +131,37 @@ where
         usize, &World<NativeLevelState<M, A>>, &mut NativeLevelInferenceBatch,
     ) -> Result<(), SourceError>,
 {
+    step_batched_levels_selected(simulation, batch, backend, build_observations,
+        decisions, None)
+}
+
+/// Advance only selected worlds while preserving shared inference and the
+/// ordinary per-world identity/decision validation. Unselected worlds do not
+/// consume policy rows or physical ticks.
+pub fn step_batched_levels_selected<M, A, B, F, SourceError>(
+    simulation: &mut Simulation<NativeLevelState<M, A>, NativeLevelRules>,
+    batch: &mut NativeLevelInferenceBatch,
+    backend: &mut B,
+    build_observations: &mut F,
+    decisions: &mut Vec<Decision>,
+    selected: Option<&[bool]>,
+) -> Result<NativeBatchedStepCounts,
+    NativeBatchedStepError<SourceError, B::Error>>
+where
+    M: NativeLevelRewardMetadata + NativeLevelCommandContext,
+    A: FnMut(SquadLifetime, i64) -> Result<SquadLifetime, SquadRosterError>,
+    B: NativePolicyInference,
+    F: FnMut(usize, &World<NativeLevelState<M, A>>, &mut NativeLevelInferenceBatch)
+        -> Result<(), SourceError>,
+{
     step_batched_levels_with_dispatch(
         simulation, batch, backend, build_observations, decisions,
+        selected,
         |simulation, batch, decisions, counts| {
             for index in 0..simulation.world_count() {
+                if selected.is_some_and(|selected| !selected.get(index).copied().unwrap_or(false)) {
+                    continue;
+                }
                 let world = simulation.world(index)
                     .ok_or(NativeBatchedStepError::MissingWorld { index })?;
                 if world.is_failed() || world.state.events.completed() ||
@@ -179,14 +207,43 @@ where
         usize, &World<NativeLevelState<M, A>>, &mut NativeLevelInferenceBatch,
     ) -> Result<(), SourceError>,
 {
+    step_batched_levels_parallel_selected(simulation, batch, backend,
+        build_observations, decisions, per_world_actions, serialized_worlds,
+        workers, None)
+}
+
+pub fn step_batched_levels_parallel_selected<M, A, B, F, SourceError>(
+    simulation: &mut Simulation<NativeLevelState<M, A>, NativeLevelRules>,
+    batch: &mut NativeLevelInferenceBatch,
+    backend: &mut B,
+    build_observations: &mut F,
+    decisions: &mut Vec<Decision>,
+    per_world_actions: &mut Vec<Option<Vec<Decision>>>,
+    serialized_worlds: &mut Vec<usize>,
+    workers: NonZeroUsize,
+    selected: Option<&[bool]>,
+) -> Result<NativeBatchedStepCounts,
+    NativeBatchedStepError<SourceError, B::Error>>
+where
+    M: NativeLevelRewardMetadata + NativeLevelCommandContext + Send,
+    A: FnMut(SquadLifetime, i64) -> Result<SquadLifetime, SquadRosterError> + Send,
+    B: NativePolicyInference,
+    F: FnMut(usize, &World<NativeLevelState<M, A>>, &mut NativeLevelInferenceBatch)
+        -> Result<(), SourceError>,
+{
     step_batched_levels_with_dispatch(
         simulation, batch, backend, build_observations, decisions,
+        selected,
         |simulation, batch, _decisions, counts| {
             per_world_actions.resize_with(simulation.world_count(), || None);
             per_world_actions.truncate(simulation.world_count());
             // Prepare ALL world actions and prove their current identity
             // before *any* physical world advances.
             for index in 0..simulation.world_count() {
+                if selected.is_some_and(|selected| !selected.get(index).copied().unwrap_or(false)) {
+                    per_world_actions[index] = None;
+                    continue;
+                }
                 let world = simulation.world(index)
                     .ok_or(NativeBatchedStepError::MissingWorld { index })?;
                 if world.is_failed() || world.state.events.completed() ||
@@ -251,6 +308,7 @@ fn step_batched_levels_with_dispatch<M, A, B, F, SourceError, D>(
     backend: &mut B,
     build_observations: &mut F,
     decisions: &mut Vec<Decision>,
+    selected: Option<&[bool]>,
     dispatch: D,
 ) -> Result<NativeBatchedStepCounts,
     NativeBatchedStepError<SourceError, B::Error>>
@@ -277,6 +335,9 @@ where
     };
     let observations_started = sample_phases.then(Instant::now);
     for index in 0..simulation.world_count() {
+        if selected.is_some_and(|selected| !selected.get(index).copied().unwrap_or(false)) {
+            continue;
+        }
         {
             let world = simulation.world_mut(index)
                 .ok_or(NativeBatchedStepError::MissingWorld { index })?;

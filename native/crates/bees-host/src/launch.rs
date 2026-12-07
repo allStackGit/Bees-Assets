@@ -1555,8 +1555,11 @@ type RolloutHost = NativeHostRuntime<NativePolicyOnlyMetadata, MinionAllocator,
     RolloutModel, DurableDiagnosticNotifications>;
 
 #[cfg(feature = "client")]
-fn finish_rendered_worlds(host: &mut RolloutHost) -> Result<(), String> {
+fn finish_rendered_worlds(host: &mut RolloutHost, selected: Option<&[bool]>) -> Result<(), String> {
     for index in 0..host.simulation().world_count() {
+        if selected.is_some_and(|selected| !selected.get(index).copied().unwrap_or(false)) {
+            continue;
+        }
         host.finish_rendered_frame(index)?;
     }
     Ok(())
@@ -17083,14 +17086,17 @@ fn run_battle(
                 break;
             }
         }
-        // Setup acknowledgment owns the original server Game ID and each
-        // imported Level. Never advance physics while a Level has not
-        // joined HiveMind. Poll reports lost readiness after setup.
-        // For recoverable gameplay, the same initial zero-round checkpoint
-        // must also be durable before the first player command or tick.
-        if network.as_ref().is_some_and(|session|
-            session.next_level != session.levels.len()) ||
-            host_checkpoint_file.is_some() && checkpointed_round.is_none()
+        // The initial World and launcher cursor must be durable before the
+        // first tick. Once a Level has acknowledged setup, let that World
+        // advance while later Levels finish joining the same server Game.
+        if host_checkpoint_file.is_some() && checkpointed_round.is_none() {
+            std::thread::sleep(Duration::from_millis(1));
+            continue 'battle;
+        }
+        let partially_ready = network.as_ref().is_some_and(|session|
+            session.setup_complete_levels.len() < session.levels.len());
+        if partially_ready && network.as_ref()
+            .is_some_and(|session| session.setup_complete_levels.is_empty())
         {
             std::thread::sleep(Duration::from_millis(1));
             continue 'battle;
@@ -17570,17 +17576,50 @@ fn run_battle(
         let count = nonzero(remaining.min(source_pulse_limit).min(checkpoint_limit)
             .min(u64::from(if remote_single_step || remote.is_some() { 1 }
                 else if view || playback.is_some() { client_step_budget }
+                else if partially_ready { 1 }
                 else { window.get() })) as u32, "window")?;
+        let selected_worlds = network.as_ref().filter(|_| partially_ready).map(|session|
+            config.levels.iter().map(|level|
+                session.setup_complete_levels.contains(&level.level_id)).collect::<Vec<_>>());
         #[cfg(feature = "client")]
         if client.as_ref().is_some_and(|_| view) {
             for index in 0..host.simulation().world_count() {
+                if selected_worlds.as_deref().is_some_and(|selected|
+                    !selected.get(index).copied().unwrap_or(false)) { continue; }
                 if let Err(error) = host.schedule_rendered_frame(index, count.get()) {
                     failed_window = Some(format!("native rendered frame scheduling: {error}"));
                     break 'battle;
                 }
             }
         }
-        let physical_result = if !view && playback.is_none() &&
+        let physical_result = if let Some(selected) = selected_worlds.as_deref() {
+            if !view && playback.is_none() && physical_workers.get() > 1 && config.levels.len() > 1 {
+                host.run_window_parallel_selected(count, delivery, physical_workers, selected)
+            } else {
+                #[cfg(feature = "client")]
+                {
+                    if let Some(client) = client.as_mut() {
+                        let selected_world = client.selected_world();
+                        host.run_window_selected_observing(count, delivery, selected, |simulation| {
+                            if let (Some(world), Some(fixed_step_seconds)) = (
+                                simulation.world(selected_world),
+                                simulation.world_fixed_step_seconds(selected_world),
+                            ) {
+                                client.observe_playable_tick(
+                                    world.id, world.episode_revision(), world.tick(), fixed_step_seconds,
+                                    &world.state.combat, world.state.events.roster(),
+                                    &world.state.metadata,
+                                );
+                            }
+                        })
+                    } else {
+                        host.run_window_selected(count, delivery, selected)
+                    }
+                }
+                #[cfg(not(feature = "client"))]
+                { host.run_window_selected(count, delivery, selected) }
+            }
+        } else if !view && playback.is_none() &&
             physical_workers.get() > 1 && config.levels.len() > 1
         {
             host.run_window_parallel(count, delivery, physical_workers)
@@ -17611,7 +17650,7 @@ fn run_battle(
         };
         #[cfg(feature = "client")]
         if client.as_ref().is_some_and(|_| view) {
-            if let Err(error) = finish_rendered_worlds(&mut host) {
+            if let Err(error) = finish_rendered_worlds(&mut host, selected_worlds.as_deref()) {
                 failed_window = Some(format!("native rendered frame completion: {error}"));
                 break;
             }

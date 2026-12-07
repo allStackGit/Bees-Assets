@@ -64,7 +64,7 @@ use crate::perception_world::{
     NativeWorldPerceptionError,
 };
 use crate::rollout::{
-    step_batched_levels, step_batched_levels_parallel,
+    step_batched_levels_selected, step_batched_levels_parallel_selected,
     reset_level_after_delivery,
     flush_all_squad_retirements, abort_failed_level, cancel_level,
     NativeBatchedStepCounts, NativeBatchedStepError, NativeLevelResetError,
@@ -1618,10 +1618,10 @@ impl NativeLevelBatchDriver {
         A: FnMut(SquadLifetime, i64) -> Result<SquadLifetime, SquadRosterError>,
         B: NativePolicyInference,
     {
-        self.step_with_dispatch(simulation, backend,
-            |simulation, batch, backend, mut build, decisions, _parallel_actions, _serialized_worlds| {
-                step_batched_levels(simulation, batch, backend,
-                    &mut build, decisions)
+        self.step_with_dispatch(simulation, backend, None,
+            |simulation, batch, backend, mut build, decisions, _parallel_actions, _serialized_worlds, selected| {
+                step_batched_levels_selected(simulation, batch, backend,
+                    &mut build, decisions, selected)
             })
     }
 
@@ -1643,10 +1643,48 @@ impl NativeLevelBatchDriver {
         A: FnMut(SquadLifetime, i64) -> Result<SquadLifetime, SquadRosterError> + Send,
         B: NativePolicyInference,
     {
-        self.step_with_dispatch(simulation, backend,
-            |simulation, batch, backend, mut build, decisions, parallel_actions, serialized_worlds| {
-                step_batched_levels_parallel(simulation, batch, backend,
-                    &mut build, decisions, parallel_actions, serialized_worlds, workers)
+        self.step_with_dispatch(simulation, backend, None,
+            |simulation, batch, backend, mut build, decisions, parallel_actions, serialized_worlds, selected| {
+                step_batched_levels_parallel_selected(simulation, batch, backend,
+                    &mut build, decisions, parallel_actions, serialized_worlds, workers, selected)
+            })
+    }
+
+    pub fn step_selected<M, A, B>(
+        &mut self,
+        simulation: &mut Simulation<NativeLevelState<M, A>, NativeLevelRules>,
+        backend: &mut B,
+        selected: &[bool],
+    ) -> Result<NativeBatchedStepCounts,
+        NativeBatchedStepError<NativeLevelSourceError<<M as NativeLevelObservationContext>::Error>, B::Error>>
+    where
+        M: NativeLevelRewardMetadata + NativeLevelCommandContext + NativeLevelObservationContext,
+        A: FnMut(SquadLifetime, i64) -> Result<SquadLifetime, SquadRosterError>,
+        B: NativePolicyInference,
+    {
+        self.step_with_dispatch(simulation, backend, Some(selected),
+            |simulation, batch, backend, mut build, decisions, _actions, _serialized, selected| {
+                step_batched_levels_selected(simulation, batch, backend, &mut build, decisions, selected)
+            })
+    }
+
+    pub fn step_parallel_selected<M, A, B>(
+        &mut self,
+        simulation: &mut Simulation<NativeLevelState<M, A>, NativeLevelRules>,
+        backend: &mut B,
+        workers: NonZeroUsize,
+        selected: &[bool],
+    ) -> Result<NativeBatchedStepCounts,
+        NativeBatchedStepError<NativeLevelSourceError<<M as NativeLevelObservationContext>::Error>, B::Error>>
+    where
+        M: NativeLevelRewardMetadata + NativeLevelCommandContext + NativeLevelObservationContext + Send,
+        A: FnMut(SquadLifetime, i64) -> Result<SquadLifetime, SquadRosterError> + Send,
+        B: NativePolicyInference,
+    {
+        self.step_with_dispatch(simulation, backend, Some(selected),
+            |simulation, batch, backend, mut build, decisions, actions, serialized, selected| {
+                step_batched_levels_parallel_selected(simulation, batch, backend, &mut build,
+                    decisions, actions, serialized, workers, selected)
             })
     }
 
@@ -1654,6 +1692,7 @@ impl NativeLevelBatchDriver {
         &mut self,
         simulation: &mut Simulation<NativeLevelState<M, A>, NativeLevelRules>,
         backend: &mut B,
+        selected: Option<&[bool]>,
         dispatch: D,
     ) -> Result<NativeBatchedStepCounts,
         NativeBatchedStepError<
@@ -1671,6 +1710,7 @@ impl NativeLevelBatchDriver {
                 &mut NativeLevelInferenceBatch)
                 -> Result<(), NativeLevelSourceError<M::Error>>,
             &mut Vec<Decision>, &mut Vec<Option<Vec<Decision>>>, &mut Vec<usize>,
+            Option<&[bool]>,
         ) -> Result<NativeBatchedStepCounts,
             NativeBatchedStepError<NativeLevelSourceError<M::Error>, B::Error>>,
     {
@@ -1684,6 +1724,13 @@ impl NativeLevelBatchDriver {
                 index: self.worlds.len().min(simulation.world_count()),
                 error: NativeLevelSourceError::UnregisteredWorldCount,
             });
+        }
+        if let Some(selected) = selected {
+            if selected.len() != simulation.world_count() {
+                return Err(NativeBatchedStepError::WorldSelectionCount {
+                    expected: simulation.world_count(), actual: selected.len(),
+                });
+            }
         }
         for (index, slot) in self.worlds.iter().enumerate() {
             let world = simulation.world(index)
@@ -1731,6 +1778,7 @@ impl NativeLevelBatchDriver {
             },
             &mut self.decisions, &mut self.parallel_actions,
             &mut self.parallel_serial_worlds,
+            selected,
         )
     }
     /// Drive a bounded synchronous rollout window across all registered
@@ -1767,7 +1815,7 @@ impl NativeLevelBatchDriver {
         self.run_window_with_step(
             simulation, backend, connection, sink, max_rounds, delivery_every,
             |driver, simulation, backend| driver.step(simulation, backend),
-            |_| {},
+            |_| {}, None,
         )
     }
 
@@ -1798,7 +1846,7 @@ impl NativeLevelBatchDriver {
         self.run_window_with_step(
             simulation, backend, connection, sink, max_rounds, delivery_every,
             |driver, simulation, backend| driver.step(simulation, backend),
-            observe,
+            observe, None,
         )
     }
 
@@ -1829,8 +1877,77 @@ impl NativeLevelBatchDriver {
             simulation, backend, connection, sink, max_rounds, delivery_every,
             |driver, simulation, backend|
                 driver.step_parallel(simulation, backend, workers),
-            |_| {},
+            |_| {}, None,
         )
+    }
+
+    pub fn run_window_selected<M, A, B, S>(
+        &mut self,
+        simulation: &mut Simulation<NativeLevelState<M, A>, NativeLevelRules>,
+        backend: &mut B,
+        connection: &mut NativeHiveMindConnection,
+        sink: &mut S,
+        max_rounds: NonZeroU32,
+        delivery_every: NonZeroU32,
+        selected: &[bool],
+    ) -> Result<NativeLevelWindowCounts,
+        NativeLevelWindowError<<M as NativeLevelObservationContext>::Error, B::Error, S::Error>>
+    where
+        M: NativeLevelRewardMetadata + NativeLevelCommandContext + NativeLevelObservationContext,
+        A: FnMut(SquadLifetime, i64) -> Result<SquadLifetime, SquadRosterError>,
+        B: NativePolicyInference,
+        S: NativeLevelNotificationSink,
+    {
+        self.run_window_with_step(simulation, backend, connection, sink, max_rounds, delivery_every,
+            |driver, simulation, backend| driver.step_selected(simulation, backend, selected),
+            |_| {}, Some(selected))
+    }
+
+    pub fn run_window_selected_observing<M, A, B, S, F>(
+        &mut self,
+        simulation: &mut Simulation<NativeLevelState<M, A>, NativeLevelRules>,
+        backend: &mut B,
+        connection: &mut NativeHiveMindConnection,
+        sink: &mut S,
+        max_rounds: NonZeroU32,
+        delivery_every: NonZeroU32,
+        selected: &[bool],
+        observe: F,
+    ) -> Result<NativeLevelWindowCounts,
+        NativeLevelWindowError<<M as NativeLevelObservationContext>::Error, B::Error, S::Error>>
+    where
+        M: NativeLevelRewardMetadata + NativeLevelCommandContext + NativeLevelObservationContext,
+        A: FnMut(SquadLifetime, i64) -> Result<SquadLifetime, SquadRosterError>,
+        B: NativePolicyInference,
+        S: NativeLevelNotificationSink,
+        F: FnMut(&Simulation<NativeLevelState<M, A>, NativeLevelRules>),
+    {
+        self.run_window_with_step(simulation, backend, connection, sink, max_rounds, delivery_every,
+            |driver, simulation, backend| driver.step_selected(simulation, backend, selected),
+            observe, Some(selected))
+    }
+
+    pub fn run_window_parallel_selected<M, A, B, S>(
+        &mut self,
+        simulation: &mut Simulation<NativeLevelState<M, A>, NativeLevelRules>,
+        backend: &mut B,
+        connection: &mut NativeHiveMindConnection,
+        sink: &mut S,
+        max_rounds: NonZeroU32,
+        delivery_every: NonZeroU32,
+        workers: NonZeroUsize,
+        selected: &[bool],
+    ) -> Result<NativeLevelWindowCounts,
+        NativeLevelWindowError<<M as NativeLevelObservationContext>::Error, B::Error, S::Error>>
+    where
+        M: NativeLevelRewardMetadata + NativeLevelCommandContext + NativeLevelObservationContext + Send,
+        A: FnMut(SquadLifetime, i64) -> Result<SquadLifetime, SquadRosterError> + Send,
+        B: NativePolicyInference,
+        S: NativeLevelNotificationSink,
+    {
+        self.run_window_with_step(simulation, backend, connection, sink, max_rounds, delivery_every,
+            |driver, simulation, backend| driver.step_parallel_selected(simulation, backend, workers, selected),
+            |_| {}, Some(selected))
     }
 
     fn run_window_with_step<M, A, B, S, D, F>(
@@ -1843,6 +1960,7 @@ impl NativeLevelBatchDriver {
         delivery_every: NonZeroU32,
         mut step: D,
         mut observe: F,
+        selected_worlds: Option<&[bool]>,
     ) -> Result<NativeLevelWindowCounts,
         NativeLevelWindowError<
             <M as NativeLevelObservationContext>::Error, B::Error, S::Error>>
@@ -1887,6 +2005,9 @@ impl NativeLevelBatchDriver {
             }
             if sink.captures_policy_boundaries() && step.worlds_stepped != 0 {
                 for index in 0..simulation.world_count() {
+                    if selected_worlds.is_some_and(|selected| !selected.get(index).copied().unwrap_or(false)) {
+                        continue;
+                    }
                     let world = simulation.world(index).expect("registered world");
                     if world.is_failed() || world.state.events.completed() ||
                         world.state.events.was_aborted()

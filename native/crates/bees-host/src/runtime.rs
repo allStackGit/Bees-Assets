@@ -1675,6 +1675,62 @@ where
         self.finish_window(result)
     }
 
+    pub fn run_window_selected(
+        &mut self,
+        rounds: NonZeroU32,
+        delivery_every: NonZeroU32,
+        selected: &[bool],
+    ) -> Result<NativeLevelWindowCounts,
+        HostWindowError<<M as NativeLevelObservationContext>::Error, B::Error, S::Error>>
+    {
+        let result = self.connection.with_level_lifecycle(|connection|
+            self.driver.run_window_selected(
+                &mut self.simulation, &mut self.model, connection,
+                &mut self.sink, rounds, delivery_every, selected,
+            )
+        ).map_err(HostWindowError::Connection)?;
+        self.finish_window(result)
+    }
+
+    pub fn run_window_selected_observing<F>(
+        &mut self,
+        rounds: NonZeroU32,
+        delivery_every: NonZeroU32,
+        selected: &[bool],
+        observe: F,
+    ) -> Result<NativeLevelWindowCounts,
+        HostWindowError<<M as NativeLevelObservationContext>::Error, B::Error, S::Error>>
+    where
+        F: FnMut(&Simulation<NativeLevelState<M, A>, NativeLevelRules>),
+    {
+        let result = self.connection.with_level_lifecycle(|connection|
+            self.driver.run_window_selected_observing(
+                &mut self.simulation, &mut self.model, connection,
+                &mut self.sink, rounds, delivery_every, selected, observe,
+            )
+        ).map_err(HostWindowError::Connection)?;
+        self.finish_window(result)
+    }
+
+    pub fn run_window_parallel_selected(
+        &mut self,
+        rounds: NonZeroU32,
+        delivery_every: NonZeroU32,
+        workers: NonZeroUsize,
+        selected: &[bool],
+    ) -> Result<NativeLevelWindowCounts,
+        HostWindowError<<M as NativeLevelObservationContext>::Error, B::Error, S::Error>>
+    where M: Send, A: Send
+    {
+        let result = self.connection.with_level_lifecycle(|connection|
+            self.driver.run_window_parallel_selected(
+                &mut self.simulation, &mut self.model, connection,
+                &mut self.sink, rounds, delivery_every, workers, selected,
+            )
+        ).map_err(HostWindowError::Connection)?;
+        self.finish_window(result)
+    }
+
     fn finish_window(
         &mut self,
         result: Result<NativeLevelWindowCounts,
