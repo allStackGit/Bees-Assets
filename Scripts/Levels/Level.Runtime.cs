@@ -67,6 +67,45 @@ namespace Assets.Scripts.Levels
             _timerCollectionVersion++;
         }
 
+        // Preserve authored gameplay event times without letting the
+        // global Animator clock advance a waiting arena. These controllers
+        // have one event-bearing clip; reject ambiguous future assets rather
+        // than inventing a charge or explosion duration.
+        private static readonly Dictionary<(RuntimeAnimatorController Controller, string Event), AnimationEvent[]>
+            _arenaAnimationEvents = new Dictionary<(RuntimeAnimatorController, string), AnimationEvent[]>();
+
+        internal static AnimationEvent[] GetArenaAnimationEvents(Animator animator, string requiredEvent)
+        {
+            var controller = animator != null ? animator.runtimeAnimatorController : null;
+            if (controller == null)
+                throw new InvalidOperationException("Arena gameplay animation has no controller.");
+            var key = (controller, requiredEvent);
+            if (_arenaAnimationEvents.TryGetValue(key, out var cached))
+                return cached;
+
+            AnimationEvent[] selected = null;
+            foreach (var clip in controller.animationClips)
+            {
+                var events = clip.events;
+                if (!Array.Exists(events, item => item.functionName == requiredEvent))
+                    continue;
+                if (selected != null)
+                    throw new InvalidOperationException("Ambiguous arena gameplay animation: " + controller.name);
+                selected = events;
+            }
+            if (selected == null)
+                throw new InvalidOperationException("Missing arena gameplay event " + requiredEvent + " in " + controller.name);
+            float previous = 0f;
+            foreach (var item in selected)
+            {
+                if (float.IsNaN(item.time) || float.IsInfinity(item.time) || item.time < previous)
+                    throw new InvalidOperationException("Invalid arena animation event order: " + controller.name);
+                previous = item.time;
+            }
+            _arenaAnimationEvents.Add(key, selected);
+            return selected;
+        }
+
         // Only manually stepped arenas use this small routine scheduler.
         // Legacy gameplay continues to use Unity coroutines unchanged.
         private sealed class ArenaRoutine
