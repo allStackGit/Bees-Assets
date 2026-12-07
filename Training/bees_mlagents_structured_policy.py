@@ -1307,7 +1307,23 @@ class CompactInferenceObservations:
                 sum(indices.nbytes+rows.nbytes for indices,rows in self.families.values()))
 
     @classmethod
+    def pack_native(cls,parts):
+        from bees_native_observation_pack import pack_parts
+        result=pack_parts(parts,width=BEES_OBSERVATION_SIZE,
+            families=_INFERENCE_ENTITY_FAMILIES,ranges=_NORMALIZED_FIXED_RANGES,
+            weapon_start=SELF_WEAPON_START,weapon_slots=BEES_WEAPON_SLOTS,
+            weapon_width=SELF_WEAPON_SIZE,faction_start=FACTION_INDEX)
+        return None if result is None else cls(*result)
+
+    @classmethod
     def pack(cls,values):
+        native=cls.pack_native((values,))
+        if native is not None:
+            return native
+        return cls.pack_numpy(values)
+
+    @classmethod
+    def pack_numpy(cls,values):
         import numpy as np
         if (not isinstance(values,np.ndarray) or values.dtype!=np.float32
                 or values.ndim!=2 or values.shape[1]!=BEES_OBSERVATION_SIZE or not len(values)):
@@ -1392,20 +1408,23 @@ class CompactLocalDecisions:
     @classmethod
     def merge(cls,steps,action_spec,*,require_savings=False,scratch=None):
         import numpy as np
-        # For a bounded all-dense collector wave, scan the families once
-        # rather than constructing six arrays per worker and then merging
-        # every family. The temporary dense copy is at most 64 rows.
-        if (len(steps)>1 and sum(map(len,steps))<=64
-                and all(not isinstance(row,cls) and len(row.obs)==1
-                        and isinstance(row.obs[0],np.ndarray)
-                        and row.obs[0].dtype==np.float32
-                        and row.obs[0].shape==(len(row),BEES_OBSERVATION_SIZE)
-                        for row in steps)):
-            observations=CompactInferenceObservations.pack(
+        # Native packing writes all dense worker chunks directly into a
+        # single sparse batch; neither concatenate wide observations nor
+        # merge intermediate sparse objects. Preserve the exact NumPy path
+        # on hosts without a usable native compiler.
+        all_dense=all(not isinstance(row,cls) and len(row.obs)==1
+                      and isinstance(row.obs[0],np.ndarray)
+                      and row.obs[0].dtype==np.float32
+                      and row.obs[0].shape==(len(row),BEES_OBSERVATION_SIZE)
+                      for row in steps)
+        observations=(CompactInferenceObservations.pack_native(tuple(row.obs[0] for row in steps))
+                      if all_dense else None)
+        if observations is None and all_dense and 1<len(steps) and sum(map(len,steps))<=64:
+            observations=CompactInferenceObservations.pack_numpy(
                 np.concatenate([row.obs[0] for row in steps],axis=0))
             if observations is None:
                 return None
-        else:
+        if observations is None:
             parts=[]
             for row in steps:
                 if isinstance(row,cls):
