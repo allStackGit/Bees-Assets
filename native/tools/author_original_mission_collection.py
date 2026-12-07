@@ -49,11 +49,18 @@ def load_manifest(path: Path) -> dict:
                     (not isinstance(mission["source"], str) or not mission["source"])) or
                 ("source_capture" in mission and
                     (not isinstance(mission["source_capture"], dict) or
-                     set(mission["source_capture"]) != {"index", "source_level_options_id"} or
+                     set(mission["source_capture"]) not in (
+                         {"index", "source_level_options_id"},
+                         {"index", "source_level_options_id", "sha256"},
+                     ) or
                      not isinstance(mission["source_capture"]["index"], str) or
                      not mission["source_capture"]["index"] or
                      type(mission["source_capture"]["source_level_options_id"]) is not int or
-                     mission["source_capture"]["source_level_options_id"] < 0)) or
+                     mission["source_capture"]["source_level_options_id"] < 0 or
+                     ("sha256" in mission["source_capture"] and
+                      (not isinstance(mission["source_capture"]["sha256"], str) or
+                       re.fullmatch(r"[0-9a-f]{64}",
+                           mission["source_capture"]["sha256"]) is None)))) or
                 any(field in mission and
                     (not isinstance(mission[field], str) or not mission[field])
                     for field in ("level_contract", "hivemind_config")) or
@@ -91,13 +98,17 @@ def source_capture_path(
         index_digests[index_path] = hashlib.sha256(index_bytes).hexdigest()
     captures = index["captures"]
     source_id = reference["source_level_options_id"]
+    requested_digest = reference.get("sha256")
     matches = [entry for entry in captures
         if isinstance(entry, dict) and
         type(entry.get("source_level_options_id")) is int and
-        entry["source_level_options_id"] == source_id]
+        entry["source_level_options_id"] == source_id and
+        (requested_digest is None or entry.get("sha256") == requested_digest)]
     if len(matches) != 1:
         raise ValueError(
-            f"capture index must contain exactly one source mission ID {source_id}")
+            f"capture index must contain exactly one selected source mission {source_id}"
+            + (f" with SHA-256 {requested_digest}" if requested_digest is not None else
+               "; specify sha256 when selecting among physical variants"))
     entry = matches[0]
     name, digest = entry.get("file"), entry.get("sha256")
     if (not isinstance(name, str) or not name or Path(name).name != name or

@@ -1582,7 +1582,7 @@ internal static class NativePhysicalSceneExporter
         Directory.CreateDirectory(directory);
         string path = Path.Combine(directory, "native-physical-capture-index.json");
         var merged = new List<PhysicalCaptureReference>();
-        var positions = new Dictionary<int, int>();
+        var positions = new Dictionary<string, int>();
         if (File.Exists(path))
         {
             PhysicalCaptureIndex previous = JsonUtility.FromJson<PhysicalCaptureIndex>(
@@ -1607,23 +1607,24 @@ internal static class NativePhysicalSceneExporter
 
     private static void MergeCapture(
         List<PhysicalCaptureReference> captures,
-        Dictionary<int, int> positions,
+        Dictionary<string, int> positions,
         PhysicalCaptureReference capture)
     {
         if (capture == null)
             throw new InvalidDataException("Native physical capture index contains a null entry.");
-        // A campaign mission ID has one current source capture. Re-exporting
-        // that mission updates its index entry while retaining all other
-        // missions captured in earlier Unity sessions. Uncatalogued scenes
-        // (ID -1) remain separate entries because they have no stable key.
+        // Keep distinct content-addressed variants of the same mission so a
+        // campaign manifest can select the intended physical snapshot by
+        // hash. Re-exporting identical content refreshes its one index row.
+        // Uncatalogued scenes (ID -1) remain separate entries.
+        string key = capture.source_level_options_id + ":" + capture.sha256;
         if (capture.source_level_options_id >= 0 &&
-            positions.TryGetValue(capture.source_level_options_id, out int position))
+            positions.TryGetValue(key, out int position))
         {
             captures[position] = capture;
             return;
         }
         if (capture.source_level_options_id >= 0)
-            positions.Add(capture.source_level_options_id, captures.Count);
+            positions.Add(key, captures.Count);
         captures.Add(capture);
     }
 
