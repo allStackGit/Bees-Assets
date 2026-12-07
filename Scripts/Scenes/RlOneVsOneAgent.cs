@@ -776,7 +776,7 @@ internal sealed class RlOneVsOneAgent : Agent
         }
         else if (_ship is Barge barge && barge.IsRlChargeReady)
         {
-            barge.StartCoroutine(barge.ChargeForward(FindNearestVisibleEnemy()));
+            barge.BeginCharge(FindNearestVisibleEnemy());
         }
         else if (_ship is Scout scout)
         {
