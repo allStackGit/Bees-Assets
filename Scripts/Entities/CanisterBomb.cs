@@ -138,7 +138,7 @@ namespace Assets.Scripts.Entities
             if (!IsDead)
             {
                 Explosion = (RocketExplosion)Level.Stage.Pool.GetProjectileFromPool(ConfigData.ProjectileTypes.FireTankExplosion);
-                Explosion.transform.parent = Level.Map.Transform;
+                Assets.Scripts.Levels.Level.AttachArenaObject(Explosion.transform, Level.Map.Transform);
                 Explosion.Setup(Level, LastHitProjectile.Weapon, LastHitProjectile.Shooter, null, transform.localPosition, 0, 0, Power);
                 Explosion.InheritCommandAttributionFrom(LastHitProjectile);
                 if (Explosion.Shooter != null)
