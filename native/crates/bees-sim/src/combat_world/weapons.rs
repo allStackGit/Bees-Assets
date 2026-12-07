@@ -217,6 +217,10 @@ pub(super) struct MountedTurret {
     /// lose an already-due fire pass.
     #[serde(default)]
     pending_game_targeting_passes: u32,
+    /// Authored Animator fire events completed between rendered frames and
+    /// the next canonical projectile-physics boundary.
+    #[serde(default)]
+    pending_game_animation_shots: u32,
     /// Active authored charging clip, shared by game and policy control.
     /// A policy targeting pass cannot restart an already queued clip.
     pub(super) charge_elapsed_seconds: Option<f32>,
@@ -306,6 +310,7 @@ impl MountedTurret {
             // a full RateOfFire/3 interval has elapsed.
             timer: ScaledTimer::new(spec.rate_of_fire / 3.0, true, true),
             pending_game_targeting_passes: 0,
+            pending_game_animation_shots: 0,
             charge_elapsed_seconds: None,
             game_charge_paused: false,
             active_beam_projectile_id: None,
@@ -430,6 +435,19 @@ impl CombatWorld {
         for (&ship_id, owner) in &mut self.ship_weapons {
             if policy_owners.contains_key(&ship_id) { continue; }
             for mount in owner.turrets.iter_mut().flatten() {
+                if let Some(elapsed) = mount.charge_elapsed_seconds {
+                    let advances = mount.spec.fire_pattern != NativeFirePattern::FullShipTurret ||
+                        !mount.game_charge_paused;
+                    let next = elapsed + if advances { dt_seconds } else { 0.0 };
+                    if mount.spec.fire_pattern.fire_event_seconds()
+                        .is_some_and(|event| next + 0.000001 >= event) {
+                        mount.charge_elapsed_seconds = None;
+                        mount.pending_game_animation_shots =
+                            mount.pending_game_animation_shots.saturating_add(1);
+                    } else {
+                        mount.charge_elapsed_seconds = Some(next);
+                    }
+                }
                 if let Some(due) = mount.timer.begin_update(dt_seconds) {
                     mount.timer.finish_update(due);
                     mount.pending_game_targeting_passes =
@@ -1175,29 +1193,36 @@ impl CombatWorld {
                 }
                 let mut launch_now = false;
                 let mut target_ship_at_launch = None;
-                if let Some(elapsed) = mount.charge_elapsed_seconds {
-                    let advancing = policy_controlled || !mount.game_charge_paused;
-                    let next = elapsed + if advancing { dt } else { 0.0 };
-                    if mount.spec.fire_pattern.fire_event_seconds()
-                        .is_some_and(|event| next + 0.000001 >= event) {
-                        // LaserBuilderControl.Fire -> ActuallyShoot:
-                        // the previously queued request survives later
-                        // policy fire=false, but cannot fire if ceased.
-                        mount.charge_elapsed_seconds = None;
-                        launch_now = !runtime.cease_fire && if policy_controlled {
-                            mount.state.is_rl_controlled
+                let rendered_game_timer = self.rendered_game_weapon_clock &&
+                    !policy_controlled;
+                if rendered_game_timer && mount.pending_game_animation_shots > 0 {
+                    mount.pending_game_animation_shots -= 1;
+                    launch_now = !runtime.cease_fire &&
+                        (manual_point.is_some() || automatic_points[slot].is_some()) &&
+                        mount.state.is_aligned_with_target;
+                } else if !rendered_game_timer {
+                    if let Some(elapsed) = mount.charge_elapsed_seconds {
+                        let advancing = policy_controlled || !mount.game_charge_paused;
+                        let next = elapsed + if advancing { dt } else { 0.0 };
+                        if mount.spec.fire_pattern.fire_event_seconds()
+                            .is_some_and(|event| next + 0.000001 >= event) {
+                            // LaserBuilderControl.Fire -> ActuallyShoot:
+                            // the previously queued request survives later
+                            // policy fire=false, but cannot fire if ceased.
+                            mount.charge_elapsed_seconds = None;
+                            launch_now = !runtime.cease_fire && if policy_controlled {
+                                mount.state.is_rl_controlled
+                            } else {
+                                (manual_point.is_some() || automatic_points[slot].is_some()) && mount.state.is_aligned_with_target
+                            };
                         } else {
-                            (manual_point.is_some() || automatic_points[slot].is_some()) && mount.state.is_aligned_with_target
-                        };
-                    } else {
-                        mount.charge_elapsed_seconds = Some(next);
+                            mount.charge_elapsed_seconds = Some(next);
+                        }
                     }
                 }
                 if launch_now && automatic && manual_point.is_none() {
                     target_ship_at_launch = mount.automatic_state().target;
                 }
-                let rendered_game_timer = self.rendered_game_weapon_clock &&
-                    !policy_controlled;
                 let timer_due = if rendered_game_timer {
                     None
                 } else {
