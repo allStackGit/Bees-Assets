@@ -3480,6 +3480,19 @@ impl NativeSoftwareRenderer {
             self.fog_visible_at(view, position)
     }
 
+    /// Unity tracks MapObjects through friendly weapon range trigger
+    /// contacts, independently of the ship fog stencil. Keep local
+    /// targeting and rendering on the same authoritative identity set.
+    fn player_visible_map_objects<'a>(
+        &self, view: &'a NativeRenderWorldView<'_>, side: i32,
+    ) -> Option<&'a HashSet<i64>> {
+        if !self.fog_override_off && view.player_authority.player_fog_of_war_enabled() {
+            view.combat.range_visible_map_objects_for_side(side)
+        } else {
+            Some(view.combat.range_visible_map_object_ids())
+        }
+    }
+
     /// Target selection uses cached authored hull overlap, with a small screen
     /// tolerance. This emits only identities; the host revalidates every action.
     pub fn pick_support_action(&self, view: &NativeRenderWorldView<'_>,
@@ -3495,11 +3508,13 @@ impl NativeSoftwareRenderer {
                 bottom_right: Vec2::new(start.x.max(point.x), start.y.min(point.y)),
             });
         }
-        if !self.fog_visible_at(view, point) { return None; }
         if mode == Mode::Mining {
             let radius = tactical_hud::OBSTACLE_TARGET_TOLERANCE_PIXELS / self.camera.pixels_per_unit;
-            return Some(Action::Mining { asteroid_id: self.pick_mining_asteroid(view, point, radius)? });
+            let side = view.roster.get(*self.selection.squads().first()?)?.side;
+            return Some(Action::Mining { asteroid_id:
+                self.pick_mining_asteroid(view, point, radius, side)? });
         }
+        if !self.fog_visible_at(view, point) { return None; }
         let radius = if mode == Mode::Guard { 0.0 }
             else { tactical_hud::SUPPORT_SHIP_TOLERANCE_PIXELS / self.camera.pixels_per_unit };
         let selected_side = self.selection.squads().first()
@@ -3539,16 +3554,19 @@ impl NativeSoftwareRenderer {
         }
     }
 
-    fn pick_mining_asteroid(&self, view: &NativeRenderWorldView<'_>, point: Vec2, radius: f32) -> Option<i64> {
+    fn pick_mining_asteroid(
+        &self, view: &NativeRenderWorldView<'_>, point: Vec2, radius: f32, side: i32,
+    ) -> Option<i64> {
         use bees_sim::obstacle::ObstacleKind;
 
+        let visible_objects = self.player_visible_map_objects(view, side)?;
         view.combat.render_obstacles().filter_map(|(obstacle, body)| {
             if obstacle.kind != ObstacleKind::MiningAsteroid { return None; }
             let exact = body.primary_overlaps_circle(point, 0.0);
             if !exact && (radius <= 0.0 || !body.primary_overlaps_circle(point, radius)) { return None; }
+            if !visible_objects.contains(&obstacle.entity_id) { return None; }
             let position = view.combat.mining_asteroid_position(obstacle.entity_id)?;
-            self.fog_visible_at(view, position)
-                .then_some((!exact, (position - point).length_squared(), obstacle.entity_id))
+            Some((!exact, (position - point).length_squared(), obstacle.entity_id))
         }).min_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)))
             .map(|(_, _, id)| id)
     }
@@ -3570,18 +3588,7 @@ impl NativeSoftwareRenderer {
             view.roster.get(owner).is_none_or(|squad| squad.side != selected_side)) {
             return None;
         }
-        // Unity's PlayerVisibleMapObjects is fed by friendly weapon
-        // RangeCollider contacts, not by ship fog circles. Use the same
-        // authoritative contact set that paints selectable MapObjects so
-        // a large collider can be targeted as soon as any part enters range.
-        let visible_objects = if !self.fog_override_off &&
-            view.player_authority.player_fog_of_war_enabled()
-        {
-            view.player_authority.player_viewer_side()
-                .and_then(|side| view.combat.range_visible_map_objects_for_side(side))?
-        } else {
-            view.combat.range_visible_map_object_ids()
-        };
+        let visible_objects = self.player_visible_map_objects(view, selected_side)?;
         let tolerance = tactical_hud::OBSTACLE_TARGET_TOLERANCE_PIXELS /
             self.camera.pixels_per_unit;
         let mut nearest = None;
@@ -3614,7 +3621,7 @@ impl NativeSoftwareRenderer {
         use bees_gameplay::player_inputs::NativePlayerSupportAction as Action;
         use bees_sim::combat_world::{BEEHIVE_TYPE, WARP_GATE_TYPE};
 
-        if !point.is_finite() || !self.fog_visible_at(view, point) { return None; }
+        if !point.is_finite() { return None; }
         let side = view.roster.get(*self.selection.squads().first()?)?.side;
         let mut direct = None;
         let mut nearby_enemy = None;
@@ -3651,7 +3658,8 @@ impl NativeSoftwareRenderer {
             return Some(Action::Attack { target: view.roster.owning_squad(id)? });
         }
 
-        self.pick_mining_asteroid(view, point, 0.0).map(|asteroid_id| Action::Mining { asteroid_id })
+        self.pick_mining_asteroid(view, point, 0.0, side)
+            .map(|asteroid_id| Action::Mining { asteroid_id })
     }
 
     /// Multiplayer's host-filtered projection uses exactly the same
