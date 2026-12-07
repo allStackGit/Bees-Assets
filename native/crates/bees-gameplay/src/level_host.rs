@@ -2100,7 +2100,10 @@ impl NativeLevelBatchDriver {
                         })?.notifications_accepted;
             }
             if step.worlds_stepped == 0 {
-                counts.stopped_with_no_live_worlds = true;
+                counts.stopped_with_no_live_worlds = (0..simulation.world_count()).all(|index|
+                    simulation.world(index).is_none_or(|world|
+                        world.is_failed() || world.state.events.is_failed() ||
+                        world.state.events.completed() || world.state.events.was_aborted()));
                 break;
             }
         }
