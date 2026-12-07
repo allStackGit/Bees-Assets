@@ -10399,8 +10399,10 @@ fn fish_tank_history_before_run(
 ) -> Result<Option<bees_host::presentation::FishTankScore>, Box<dyn Error>> {
     let Some((game, battle_name)) = numbered_library_battle(output) else { return Ok(None); };
     let score = archived_library_battle_history(game, true, Some(battle_name))?;
-    let imported = game.parent().and_then(Path::parent)
-        .map(UnityLibraryProgress::load).unwrap_or_default();
+    let imported = match game.parent().and_then(Path::parent) {
+        Some(root) => UnityLibraryProgress::load(root)?,
+        None => UnityLibraryProgress::default(),
+    };
     Ok(Some(bees_host::presentation::FishTankScore {
         bees: score.bee_wins.saturating_add(u64::from(imported.fish_tank_bee_wins)),
         humans: score.human_wins.saturating_add(u64::from(imported.fish_tank_human_wins)),
@@ -11157,7 +11159,7 @@ fn run_library_host(settings: &NativeSavedHost, save_root: &Path,
         matches!(entry.kind.as_str(), "campaign" | "challenge"));
     let static_battle = library.games.iter().position(|entry|
         entry.id == settings.game_id && entry.kind == "battle");
-    let imported = UnityLibraryProgress::load(save_root);
+    let imported = UnityLibraryProgress::load(save_root)?;
     if let Some(gate) = static_battle.or(campaign_index).and_then(|index| {
         let game = &library.games[index];
         (!imported_challenge_unlocked(game, &imported)).then_some(game.unlock_after.as_ref()).flatten()
@@ -11989,7 +11991,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
         trained = trained_library::load(save_root)?;
         let battles = save_root.join("battles");
         let (mut freeplay_totals, game_histories) = scan_library_match_history(&battles, &fish_tank_games)?;
-        let imported = UnityLibraryProgress::load(save_root);
+        let imported = UnityLibraryProgress::load(save_root)?;
         let commander_name = imported.commander_display_name(save_root);
         let mut freeplay_visible_ships = imported.freeplay_visible_ships.clone();
         let mut freeplay_unlocks = [Vec::new(), Vec::new()];
@@ -14334,10 +14336,13 @@ fn pending_fish_tank_unlock(
     catalog: &battle_catalog::BattleCatalog, career: &Path,
     progress: &battle_catalog::CampaignProgress<'_>,
 ) -> io::Result<Option<PathBuf>> {
-    let imported = career_saves::base_for_output(career).parent()
+    let imported_root = career_saves::base_for_output(career).parent()
         .filter(|root| root.file_name().is_some_and(|name| name == "campaigns"))
-        .and_then(Path::parent)
-        .is_some_and(|root| UnityLibraryProgress::load(root).fish_tank_unlocked);
+        .and_then(Path::parent);
+    let imported = match imported_root {
+        Some(root) => UnityLibraryProgress::load(root)?.fish_tank_unlocked,
+        None => false,
+    };
     if imported || completed_uranus_finale(catalog, progress) {
         return Ok(None);
     }

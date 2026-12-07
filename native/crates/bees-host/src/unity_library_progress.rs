@@ -152,14 +152,11 @@ impl UnityLibraryProgress {
         Ok(profile)
     }
 
-    pub fn load(save_root: &Path) -> Self {
+    pub fn load(save_root: &Path) -> io::Result<Self> {
         match Self::read(save_root) {
-            Ok(profile) => profile,
-            Err(error) if error.kind() == ErrorKind::NotFound => Self::default(),
-            Err(error) => {
-                eprintln!("Could not read imported Unity library progress: {error}");
-                Self::default()
-            }
+            Ok(profile) => Ok(profile),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(super::contextual("read native library progress", error)),
         }
     }
 
@@ -241,7 +238,10 @@ impl UnityLibraryProgress {
         if group.file_name().is_none_or(|name| name != "campaigns" && name != "challenges") {
             return Ok(Self::default());
         }
-        let mut profile = group.parent().map(Self::load).unwrap_or_default();
+        let mut profile = match group.parent() {
+            Some(root) => Self::load(root)?,
+            None => Self::default(),
+        };
         if generation.is_some_and(|generation| generation > 0) &&
             identity != "original-human-challenge"
         {
