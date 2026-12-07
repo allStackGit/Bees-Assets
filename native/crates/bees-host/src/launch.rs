@@ -1707,6 +1707,7 @@ struct RunNetwork {
     allow_insecure_loopback: bool,
     levels: Vec<i32>,
     next_level: usize,
+    setup_complete_levels: HashSet<i64>,
     server_game_id: Option<i64>,
     user_id: u64,
     version: f32,
@@ -1797,7 +1798,8 @@ impl RunNetwork {
                 .map_err(|error| contextual("HiveMind network startup", error))?,
             endpoint: config.endpoint.clone(),
             allow_insecure_loopback: config.allow_insecure_loopback,
-            levels, next_level: 0, server_game_id: game_id,
+            levels, next_level: 0, setup_complete_levels: HashSet::new(),
+            server_game_id: game_id,
             user_id, version: config.version,
             auth_ticket, steam_ticket, auth_retry_attempted: false,
             flush_seconds: config.shutdown_flush_seconds,
@@ -1837,11 +1839,9 @@ impl RunNetwork {
     // The launcher remains only the source of socket/setup readiness.
     fn issue_due_source_commands(&mut self, host: &mut RolloutHost) -> io::Result<()> {
         if !self.issue_source_commands { return Ok(()); }
-        let completed = self.next_level;
-        let levels = &self.levels;
+        let ready_levels = &self.setup_complete_levels;
         self.scheduler.issue_due_with_level_readiness(
-            host, self.worker.ready(), |id| levels.iter().position(|level|
-                i64::from(*level) == id).is_some_and(|index| index < completed),
+            host, self.worker.ready(), |id| ready_levels.contains(&id),
         )
     }
 
@@ -1851,11 +1851,9 @@ impl RunNetwork {
         mut recording: Option<(&mut fs::File, u64)>,
     ) -> io::Result<()> {
         if !self.issue_source_commands { return Ok(()); }
-        let completed = self.next_level;
-        let levels = &self.levels;
+        let ready_levels = &self.setup_complete_levels;
         let timer_levels = self.scheduler.issue_rendered_frame_with_level_readiness(
-            host, &self.worker, |id| levels.iter().position(|level|
-                i64::from(*level) == id).is_some_and(|index| index < completed),
+            host, &self.worker, |id| ready_levels.contains(&id),
             delta_seconds,
         )?;
         if timer_levels.is_empty() { return Ok(()); }
@@ -1876,11 +1874,9 @@ impl RunNetwork {
         if !self.issue_source_commands || !self.worker.ready() {
             return Ok(u64::MAX);
         }
-        let completed = self.next_level;
-        let levels = &self.levels;
+        let ready_levels = &self.setup_complete_levels;
         self.scheduler.rounds_until_next_pulse_with_level_readiness(host, |id|
-            levels.iter().position(|level| i64::from(*level) == id)
-                .is_some_and(|index| index < completed))
+            ready_levels.contains(&id))
     }
 
     fn poll(&mut self, host: &mut RolloutHost,
@@ -1982,6 +1978,11 @@ impl RunNetwork {
                         if self.server_game_id.is_some_and(|old| old != server_game_id) {
                             return Err(invalid("HiveMind reconnect acknowledged a different server Game"));
                         }
+                        let completed_level = *self.levels.get(self.next_level)
+                            .ok_or_else(|| invalid("HiveMind setup acknowledged an unknown Level"))?;
+                        if self.setup_complete_levels.contains(&i64::from(completed_level)) {
+                            return Err(invalid("HiveMind Level setup was acknowledged more than once"));
+                        }
                         // Commit the authenticated server Game ID through the
                         // SAME durable request-hash allocator before sending
                         // another Level setup or advancing any physical World.
@@ -1989,11 +1990,12 @@ impl RunNetwork {
                         host.connection_mut().accept_setup(
                             &self.run_identity, request_hash, server_game_id,
                         ).map_err(|error| contextual("durable HiveMind setup acceptance", error))?;
+                        self.setup_complete_levels.insert(i64::from(completed_level));
                         let durable_ack_sync_wall_seconds =
                             setup_commit_start.elapsed().as_secs_f64();
                         self.server_game_id = Some(server_game_id);
                         println!("{}", json!({"kind": "hivemind_setup", "request_hash": request_hash,
-                            "game_id": server_game_id, "level_id": self.levels[self.next_level],
+                            "game_id": server_game_id, "level_id": completed_level,
                             "durable_ack_sync_wall_seconds": durable_ack_sync_wall_seconds}));
                         self.next_level += 1;
                         if self.next_level < self.levels.len() {
