@@ -260,6 +260,18 @@ def author_collection(source_manifest: Path, destination: Path,
         raise ValueError(
             "atomic original campaign requires all twelve persisted source missions"
         )
+    if original_campaign_options is not None:
+        missing_contracts = [
+            index for index, mission in enumerate(configuration["missions"], start=1)
+            if not mission.get("level_contract")
+        ]
+        if missing_contracts:
+            raise ValueError(
+                "original campaign publication requires a source-authored Level "
+                "contract for every mission; physical Unity captures omit campaign "
+                "queues and mission lifecycle (missing missions: " +
+                ", ".join(map(str, missing_contracts)) + ")"
+            )
     base = source_manifest.parent
     absolute = lambda name: (base / name).resolve(strict=True)
     capture_indexes: dict[Path, dict] = {}
