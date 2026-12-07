@@ -11,6 +11,11 @@ namespace Assets.Scripts.Levels.Commands
         public List<Squad> OtherGuardSquads = new List<Squad>();
         public int GuardPosition;
 
+        public Squad ExportGuardedSquad()
+        {
+            return _guardedSquad;
+        }
+
         public void Execute(ConfigData.ShootingStrategyTypes shootingStrategy, long commandOutcomeId, long shootingStrategyOutcomeId, Squad guardedSquad)
         {
             if (IsHiveMindCommand)

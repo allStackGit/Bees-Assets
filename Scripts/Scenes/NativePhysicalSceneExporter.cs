@@ -1886,6 +1886,15 @@ internal static class NativePhysicalSceneExporter
             !command.HasEnemy)
             return new SourceScriptedCommand { kind = "hold" };
 
+        if (command is Guard guard &&
+            command.CommandType == ConfigData.CommandTypes.Guard &&
+            !command.HasEnemy && guard.ExportGuardedSquad() is Squad guarded &&
+            !guarded.IsDead && guarded.Level == level && guarded.Side == squad.Side &&
+            guarded != squad && guarded.ItemId > 0)
+            return new SourceScriptedCommand {
+                kind = "guard", target_squad_item_id = guarded.ItemId,
+            };
+
         if (command is Patrol patrol &&
             command.CommandType == ConfigData.CommandTypes.Patrol &&
             !command.HasEnemy)

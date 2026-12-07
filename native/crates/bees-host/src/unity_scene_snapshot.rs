@@ -8092,6 +8092,13 @@ impl NativePhysicalScene {
                                 top_left: command.top_left.into_vec(),
                                 bottom_right: command.bottom_right.into_vec(),
                             },
+                        "guard" if command.target_squad_item_id > 0 &&
+                            command.target_entity_id == 0 && command.target_entity_ids.is_empty() &&
+                            command.range == 0.0 && command.destination.x == 0.0 &&
+                            command.destination.y == 0.0 =>
+                            crate::policy_only_metadata::NativeScriptedOrder::Guard {
+                                friendly_squad_item_id: command.target_squad_item_id,
+                            },
                         "closest-friendly" if command.target_squad_item_id == 0 && command.range == 0.0 &&
                             command.destination.x == 0.0 && command.destination.y == 0.0 =>
                             crate::policy_only_metadata::NativeScriptedOrder::ClosestFriendly,
