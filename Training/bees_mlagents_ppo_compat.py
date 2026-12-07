@@ -2213,16 +2213,88 @@ def _record_poca_trajectory_batch_timing(
     )
 
 
-def _merge_agent_buffers(buffers):
-    """Concatenate trajectory buffers without copying their NumPy payloads."""
+def _merge_agent_buffers(buffers, *, critic_only=False, prepared_group_actions=None):
+    """Concatenate only the fields required by the consumer."""
+    from mlagents.trainers.buffer import AgentBuffer, BufferKey
+    from mlagents.trainers.trajectory import ObsUtil, GroupObsUtil
 
-    from mlagents.trainers.buffer import AgentBuffer
-
+    keys = None
+    if critic_only:
+        # Prepared full-team POCA uses current observations/actions and
+        # extrinsic rewards. Bootstrap rows are constructed independently
+        # from the trajectories. The original buffers remain authoritative
+        # for all subsequent per-trajectory and PPO bookkeeping.
+        keys = {ObsUtil.get_name_at(0),GroupObsUtil.get_name_at(0),
+                BufferKey.ENVIRONMENT_REWARDS,BufferKey.GROUP_REWARD,
+                BufferKey.GROUPMATE_REWARDS}
+        if prepared_group_actions is None:
+            keys.update((BufferKey.GROUP_CONTINUOUS_ACTION,BufferKey.GROUP_DISCRETE_ACTION))
     merged = AgentBuffer()
     for buffer in buffers:
         for key, field in buffer.items():
-            merged[key].extend(field)
+            if keys is None or key in keys:
+                merged[key].extend(field)
     return merged
+
+
+def _poca_merge_group_action_chunks(chunks, key, size, dtype):
+    """Combine position-major typed group arrays with stock zero padding."""
+    import numpy as np
+
+    if not chunks or not all(key in part[2] for part in chunks):
+        return None
+    groups = [part[2][key] for part in chunks]
+    maximum = max(map(len,groups),default=0)
+    if maximum==0:
+        return ()
+    shape = next(array.shape[1:] for group in groups for array in group)
+    if (sum(part[0] for part in chunks)!=size or
+            not all(all(array.shape[1:]==shape and len(array)==part[0]
+                        for array in group) for group,part in zip(groups,chunks))):
+        return None
+    packed = np.zeros((maximum,size,*shape),dtype=dtype)
+    start = 0
+    for group,part in zip(groups,chunks):
+        end = start+part[0]
+        for position,array in enumerate(group):
+            packed[position,start:end] = array
+        start = end
+    return tuple(packed)
+
+
+def _poca_prepare_group_action_batch(buffers):
+    import numpy as np
+    from mlagents.trainers.buffer import BufferKey
+
+    chunks = [getattr(buffer,"_bees_prepared_actions",None) for buffer in buffers]
+    if not chunks or any(part is None or part[0]!=buffer.num_experiences
+                         for part,buffer in zip(chunks,buffers)):
+        return None
+    size = sum(part[0] for part in chunks)
+    result = []
+    for key,dtype in ((BufferKey.GROUP_CONTINUOUS_ACTION,np.float32),
+                      (BufferKey.GROUP_DISCRETE_ACTION,np.int64)):
+        if not any(key in buffer for buffer in buffers):
+            result.append(())
+            continue
+        arrays = _poca_merge_group_action_chunks(chunks,key,size,dtype)
+        if arrays is None:
+            return None
+        result.append(arrays)
+    return tuple(result)
+
+
+def _poca_group_actions_from_arrays(arrays):
+    from itertools import zip_longest
+    from mlagents.torch_utils import torch
+    from mlagents.trainers.torch_entities.agent_action import AgentAction
+    from mlagents.trainers.torch_entities.utils import ModelUtils
+
+    continuous = [ModelUtils.list_to_tensor(array) for array in arrays[0]]
+    discrete = [ModelUtils.list_to_tensor(array,dtype=torch.long) for array in arrays[1]]
+    return [AgentAction(cont,None if disc is None else
+                        [disc[...,i] for i in range(disc.shape[-1])])
+            for cont,disc in zip_longest(continuous,discrete)]
 
 
 def _build_poca_next_observation_buffer(trajectories, n_obs):
@@ -2555,6 +2627,7 @@ def _poca_staged_value_source(parts, counts, limits):
 def _evaluate_poca_trajectory_batch(
     trainer, merged, trajectories, current_observations_cpu, normalized_device_inputs=None,
     prepared_current_limits=None, prepared_current_parts=None, prepared_value_input=None,
+    prepared_group_actions=None,
 ):
     """Evaluate feed-forward POCA value, baseline and bootstrap targets in batches."""
 
@@ -2746,8 +2819,10 @@ def _evaluate_poca_trajectory_batch(
     try:
         with learner_gpu_priority(), torch.no_grad():
             from mlagents.torch_utils import default_device
-            groupmate_actions = (AgentAction.group_from_buffer(merged)
-                                 if current_counts.any() else [])
+            groupmate_actions = ([] if not current_counts.any() else
+                                 _poca_group_actions_from_arrays(prepared_group_actions)
+                                 if prepared_group_actions is not None else
+                                 AgentAction.group_from_buffer(merged))
             _POCA_GROUP_BATCH_STATE.valid_rows = current_valid_rows
             _POCA_GROUP_BATCH_STATE.encoded_cache = {}
             primary_device = next(trainer.optimizer.critic.parameters()).device
@@ -3218,8 +3293,20 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers, *, p
             for key in parts[0]["limits"]
         }
     with learner_stage("trajectory.merge_and_normalize"):
-        merged = (prepared_value_input["merged"] if prepared_value_input is not None
-                  else _merge_agent_buffers(buffers))
+        from mlagents.trainers.torch_entities.components.reward_providers.extrinsic_reward_provider import ExtrinsicRewardProvider
+        critic_only = (prepared_current_limits is not None
+                       and all(getattr(t,"observed_team_tail",None) is not None for t in trajectories)
+                       and all(type(provider) is ExtrinsicRewardProvider
+                               and getattr(provider.evaluate,"__func__",None) is ExtrinsicRewardProvider.evaluate
+                               for provider in trainer.optimizer.reward_signals.values()))
+        if prepared_value_input is not None:
+            prepared_group_actions = prepared_value_input["group_actions"]
+            merged = prepared_value_input["merged"]
+        else:
+            prepared_group_actions = (_poca_prepare_group_action_batch(buffers)
+                                      if critic_only else None)
+            merged = _merge_agent_buffers(buffers,critic_only=critic_only,
+                                          prepared_group_actions=prepared_group_actions)
         current_observations_cpu = None
         if prepared_current_limits is None:
             with learner_stage("trajectory.observations.copy"):
@@ -3277,6 +3364,7 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers, *, p
             prepared_current_limits,
             parts if prepared_current_limits is not None else None,
             prepared_value_input=prepared_value_input,
+            prepared_group_actions=prepared_group_actions,
         )
     normalization_inputs.clear()
     for part in parts:
@@ -4415,22 +4503,9 @@ def _build_poca_update_tensor_cache(optimizer, buffer, *, normalized_advantages=
             # Pinned ML-Agents pads absent group actions with zero. Merge
             # position-major typed chunks directly into final storage,
             # including trajectories with fewer surviving teammates.
-            if chunks and all(key in part[2] for part in chunks):
-                groups = [part[2][key] for part in chunks]
-                maximum = max(map(len,groups),default=0)
-                if maximum == 0:
-                    return []
-                shape = next(array.shape[1:] for group in groups for array in group)
-                if all(all(array.shape[1:]==shape and len(array)==part[0]
-                           for array in group) for group,part in zip(groups,chunks)):
-                    packed = np.zeros((maximum,size,*shape),dtype=numpy_dtype)
-                    start = 0
-                    for group,part in zip(groups,chunks):
-                        end = start+part[0]
-                        for position,array in enumerate(group):
-                            packed[position,start:end] = array
-                        start = end
-                    return [_poca_cpu_tensor(array,torch_dtype) for array in packed]
+            packed = _poca_merge_group_action_chunks(chunks,key,size,numpy_dtype)
+            if packed is not None:
+                return [_poca_cpu_tensor(array,torch_dtype) for array in packed]
             return [_poca_cpu_tensor(arr, torch_dtype)
                     for arr in buffer[key].padded_to_batch(dtype=numpy_dtype)]
 
@@ -10743,15 +10818,18 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         steps = [step for step in (summary, save) if step > trainer.get_step]
         return min(steps) if steps else None
 
-    def _prepare_poca_value_input(buffers, parts, limits):
+    def _prepare_poca_value_input(buffers, parts, limits, critic_only):
         import numpy as np
         # No live model or device state is read on this worker.
         counts = np.concatenate([np.count_nonzero(part["groups"] >= 0, axis=1)
                                  .astype(np.int32, copy=False) for part in parts])
-        merged = _merge_agent_buffers(buffers)
+        group_actions = (_poca_prepare_group_action_batch(buffers) if critic_only else None)
+        merged = _merge_agent_buffers(buffers,critic_only=critic_only,
+                                      prepared_group_actions=group_actions)
         return {"merged": merged, "counts": counts, "limits": limits,
                 "source": _poca_staged_value_source(parts, counts, limits),
-                "moments": _poca_merge_focal_moments(parts)}
+                "moments": _poca_merge_focal_moments(parts),
+                "group_actions":group_actions}
 
     def _schedule_poca_value_input(trainer, step, boundary):
         """Prepare only one closed FIFO critic cohort, never a whole PPO copy."""
@@ -10803,7 +10881,11 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         executor = getattr(trainer, "_bees_poca_stage_executor", None)
         if executor is None:
             executor = trainer._bees_poca_stage_executor = PocaExecutor("stage")
-        future = executor.submit(_prepare_poca_value_input, buffers, parts, limits)
+        from mlagents.trainers.torch_entities.components.reward_providers.extrinsic_reward_provider import ExtrinsicRewardProvider
+        critic_only = all(type(provider) is ExtrinsicRewardProvider
+                          and getattr(provider.evaluate,"__func__",None) is ExtrinsicRewardProvider.evaluate
+                          for provider in trainer.optimizer.reward_signals.values())
+        future = executor.submit(_prepare_poca_value_input,buffers,parts,limits,critic_only)
         trainer._bees_poca_value_input = (tuple(id(buffer) for buffer in buffers), future)
 
     def _take_poca_value_input(trainer, buffers):
