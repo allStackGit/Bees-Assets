@@ -46,7 +46,9 @@ impl NativeAuthoredShipSpecial {
                 if policy { world.configure_policy_fire_barge(id, power)?; }
             }
             Self::Striker { power, carrier } => {
-                if policy { world.configure_policy_striker(id, carrier.carrier_id, power)?; }
+                if policy { world.configure_policy_striker(
+                    id, carrier.carrier_id, carrier.last_carrier_position, power,
+                )?; }
                 else { world.configure_game_striker(id, carrier)?; }
             }
             Self::Barge { power, can_override_bounds } => {

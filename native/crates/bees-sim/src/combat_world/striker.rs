@@ -237,12 +237,14 @@ impl CombatWorld {
         &mut self,
         striker_id: i64,
         carrier_id: Option<i64>,
+        last_carrier_position: Vec2,
         bomb_power: i32,
     ) -> Result<(), CombatWorldError> {
         let &ship_index = self.ship_by_id.get(&striker_id)
             .ok_or(CombatWorldError::UnknownShip)?;
         let ship = &self.ships[ship_index];
         if ship.ship_type != 19 || ship.vitals.is_dead() ||
+            !last_carrier_position.is_finite() ||
             !self.physics.ships()[ship_index].active || bomb_power < 0 {
             return Err(CombatWorldError::InvalidPolicyStriker);
         }
@@ -266,7 +268,7 @@ impl CombatWorld {
         }
         runtime.special = Some(PolicyShipSpecial::Striker(PolicyStrikerRuntime {
             carrier_id,
-            last_carrier_position: Vec2::ZERO,
+            last_carrier_position,
             bomb_power,
             ready: true, // Striker.ClearData: IsBombReady = true
             reload_timer: ScaledTimer::new(1.0, true, true),
@@ -616,7 +618,7 @@ mod tests {
         }
         world.set_ship_fleet_identity(1, 101).unwrap();
         world.bind_policy_ship(1, PolicyFrame::new(0), false).unwrap();
-        world.configure_policy_striker(1, Some(2), 25).unwrap();
+        world.configure_policy_striker(1, Some(2), Vec2::ZERO, 25).unwrap();
         world
     }
 
