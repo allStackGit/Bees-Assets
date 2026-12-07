@@ -2675,6 +2675,11 @@ def author_policy_scene(scene: dict, run: dict, args) -> tuple[dict, dict]:
                     "without a source policy or a scripted squad command"
                 )
     run["levels"][0]["scene"] = "battle.policy.scene.json"
+    period_overrides = getattr(args, "decision_period_by_model_slot", ())
+    if period_overrides:
+        run["levels"][0]["decision_period_by_model_slot"] = {
+            str(slot): period for slot, period in period_overrides
+        }
     run["run_id"] += "-policy"
     return scene, run
 
@@ -2687,6 +2692,21 @@ def fleet_template(value: str) -> tuple[int, int]:
     if not 0 <= kind < 24:
         raise argparse.ArgumentTypeError("fleet template type must be in 0..23")
     return side, kind
+
+
+def decision_period_override(value: str) -> tuple[int, int]:
+    """Parse one trainable model-slot decision period override."""
+    match = re.fullmatch(r"\s*(\d+)\s*:\s*(\d+)\s*", value)
+    if match is None:
+        raise argparse.ArgumentTypeError(
+            "decision period override requires MODEL_SLOT:POSITIVE_PERIOD"
+        )
+    slot, period = map(int, match.groups())
+    if slot > 0xFFFFFFFF or not 1 <= period <= 0xFFFFFFFF:
+        raise argparse.ArgumentTypeError(
+            "model slot must be uint32 and decision period must be positive uint32"
+        )
+    return slot, period
 
 
 def battle_parser() -> argparse.ArgumentParser:
@@ -2862,6 +2882,10 @@ def battle_parser() -> argparse.ArgumentParser:
                         help="with --arena-size: make physical border contact immediately damage/kill ships in both gameplay and training")
     parser.add_argument("--trainable", action="store_true",
                         help="also author a matching native MA-POCA policy scene and run")
+    parser.add_argument("--decision-period-by-model-slot", action="append",
+                        type=decision_period_override, default=[],
+                        metavar="SLOT:PERIOD",
+                        help="trainable run only: override a verified model slot's fixed-step decision period; repeatable")
     parser.add_argument("--policy-reinforcements", action="store_true",
                         help="with --trainable, enroll supported authored reinforcement ships "
                              "into their actual policy teams only on physical deployment "
@@ -2891,6 +2915,11 @@ def main() -> None:
         parser.error("HiveMind opponents and original command delay require --hivemind-run")
     if args.policy_reinforcements and not args.trainable:
         parser.error("--policy-reinforcements requires --trainable")
+    if args.decision_period_by_model_slot and not args.trainable:
+        parser.error("--decision-period-by-model-slot requires --trainable")
+    slots = [slot for slot, _ in args.decision_period_by_model_slot]
+    if len(slots) != len(set(slots)):
+        parser.error("--decision-period-by-model-slot may specify each model slot once")
     if args.under_heavy_fire and args.campaign_dialogue != "titania-beenoculars":
         parser.error("--under-heavy-fire requires --campaign-dialogue titania-beenoculars")
     if args.lethal_borders and args.arena_size is None:
@@ -2965,6 +2994,9 @@ def main() -> None:
                                 if s["user_controlled"]}),
         "fixed_rounds": run["max_rounds"],
         "objective": args.objective,
+        "decision_period_by_model_slot": dict(sorted(
+            getattr(args, "decision_period_by_model_slot", ())
+        )),
         "ai_tactics": args.ai_tactics,
         "arena_size": args.arena_size,
         "physical_map_borders": 4 if args.arena_size is not None else 0,
