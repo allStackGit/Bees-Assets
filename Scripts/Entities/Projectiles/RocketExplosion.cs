@@ -25,10 +25,48 @@ namespace Assets.Scripts.Entities.Projectiles
         {
             base.Activate();
             CircleCollider.enabled = true;
+            if (Level != null && Level.HasOwnedSimulationClock)
+            {
+                var events = Assets.Scripts.Levels.Level.GetArenaAnimationEvents(Animator, "Kill");
+                foreach (var item in events)
+                    if (item.functionName != nameof(Kill) &&
+                        item.functionName != nameof(SetHarmless) &&
+                        item.functionName != nameof(SetColliderSize))
+                        throw new System.InvalidOperationException("Unsupported arena explosion event: " + item.functionName);
+                Animator.enabled = false;
+                Level.StartArenaRoutine(this, AdvanceExplosionEvents(events, Id));
+            }
+        }
+
+        private System.Collections.IEnumerator AdvanceExplosionEvents(AnimationEvent[] events, long identity)
+        {
+            var level = Level;
+            float startedAt = level.SimulationTime;
+            foreach (var item in events)
+            {
+                while (level.SimulationTime - startedAt + 0.000001f < item.time)
+                    yield return null;
+                if (IsDead || Id != identity || Level != level || !isActiveAndEnabled)
+                    yield break;
+                switch (item.functionName)
+                {
+                    case nameof(SetColliderSize):
+                        SetColliderSize(item.intParameter);
+                        break;
+                    case nameof(SetHarmless):
+                        SetHarmless();
+                        break;
+                    case nameof(Kill):
+                        Kill();
+                        yield break;
+                }
+            }
         }
 
         public override void Deactivate()
         {
+            if (Level != null)
+                Level.CancelArenaRoutines(this);
             base.Deactivate();
             CircleCollider.enabled = false;
         }
