@@ -1362,7 +1362,11 @@ struct UnityMapObject {
     circle_radius: f32,
     explosion_power: i32,
     linked_obstacle_id: i64,
+    #[serde(default = "no_fire_tank_sprite_variant")]
+    fire_tank_sprite_variant: i16,
 }
+
+fn no_fire_tank_sprite_variant() -> i16 { -1 }
 
 #[derive(Debug)]
 pub enum NativeSnapshotError {
@@ -7501,6 +7505,7 @@ impl NativePhysicalScene {
             let id = entry.entity_id;
             if id <= 0 || !seen.insert(id) || entry.max_health <= 0 ||
                 entry.health <= 0 || entry.health > entry.max_health || entry.layer >= 32 ||
+                entry.fire_tank_sprite_variant < -1 ||
                 !entry.position.into_vec().is_finite() ||
                 !entry.linear_velocity.into_vec().is_finite() ||
                 !entry.rotation_degrees.is_finite() ||
@@ -7524,6 +7529,14 @@ impl NativePhysicalScene {
                 ),
                 _ => return Err(NativeSnapshotError::InvalidMapObject(id)),
             }.map_err(|_| NativeSnapshotError::InvalidMapObject(id))?;
+            if entry.fire_tank_sprite_variant >= 0 {
+                if object.kind != bees_sim::map_object::MapObjectKind::FireTank ||
+                    entry.fire_tank_sprite_variant > 1
+                {
+                    return Err(NativeSnapshotError::InvalidMapObject(id));
+                }
+                object.fire_tank_sprite_variant = Some(entry.fire_tank_sprite_variant as u8);
+            }
             object.health = entry.health;
 
             let shape = match entry.collider_kind.as_str() {

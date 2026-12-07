@@ -475,8 +475,10 @@ impl RemoteArtwork {
                 let smoke_elapsed = obstacle["fire_tank_smoke_elapsed_seconds"]
                     .as_f64().map(|seconds| seconds as f32)
                     .unwrap_or(visual_seconds);
+                let variant = obstacle["fire_tank_sprite_variant"].as_u64()
+                    .and_then(|value| u8::try_from(value).ok());
                 if self.raster.draw_fire_tank_stage(id, stage,
-                    Pose { position: point, rotation_degrees: angle }, smoke_elapsed) {
+                    Pose { position: point, rotation_degrees: angle }, variant, smoke_elapsed) {
                     self.fire_tanks.insert(id);
                     stats.fire_tank_sprite_draws += 1;
                 }

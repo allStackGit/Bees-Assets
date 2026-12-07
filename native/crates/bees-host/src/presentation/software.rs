@@ -3905,7 +3905,8 @@ impl NativeSoftwareRenderer {
                 counts.terrain_sprite_draws += draws;
             } else if let Some(tank) = object.filter(|_| is_fire_tank) {
                 self.draw_fire_tank(tank.entity_id, tank.health, tank.max_health,
-                    body.pose, tank.fire_tank_smoke_elapsed_seconds,
+                    body.pose, tank.fire_tank_sprite_variant,
+                    tank.fire_tank_smoke_elapsed_seconds,
                     view.tick as f32 * view.fixed_step_seconds);
             } else if let Some(visual) = body.source_visual.as_ref() {
                 self.fill_shape(&visual.shape, body.pose, visual.color, visual.alpha);
@@ -6411,19 +6412,20 @@ impl NativeSoftwareRenderer {
     /// Presentation uses only the visible damage state; no FireTankConfig
     /// or replica of the authoritative MapObject is needed on a LAN peer.
     pub(super) fn draw_fire_tank(&mut self, entity_id: i64, health: i32,
-        max_health: i32, pose: Pose, smoke_elapsed_seconds: Option<f32>,
+        max_health: i32, pose: Pose, variant: Option<u8>,
+        smoke_elapsed_seconds: Option<f32>,
         seconds: f32) -> bool {
         let Some(stage) = super::fire_tank_sprite_stage(health, max_health) else {
             return false;
         };
-        self.draw_fire_tank_stage(entity_id, stage, pose,
+        self.draw_fire_tank_stage(entity_id, stage, pose, variant,
             smoke_elapsed_seconds.unwrap_or(seconds))
     }
 
     /// A visible damage sprite does not require knowing the physical
     /// MapObject's exact health. Use the identical artwork in both clients.
     pub(super) fn draw_fire_tank_stage(&mut self, entity_id: i64, stage: u8,
-        pose: Pose, smoke_elapsed_seconds: f32) -> bool {
+        pose: Pose, source_variant: Option<u8>, smoke_elapsed_seconds: f32) -> bool {
         if entity_id <= 0 || stage > 3 || !pose.position.is_finite() ||
             !pose.rotation_degrees.is_finite() || !smoke_elapsed_seconds.is_finite() { return false; }
         static BODY: OnceLock<SpriteAtlas> = OnceLock::new();
@@ -6432,7 +6434,11 @@ impl NativeSoftwareRenderer {
         const STAGES: usize = 4;
         let stage = usize::from(stage);
         // Stable cosmetic variation across frames, independent of gameplay RNG.
-        let variant = entity_id as usize % (body.sprites.len() / STAGES);
+        let variant_count = body.sprites.len() / STAGES;
+        if variant_count == 0 { return false; }
+        let variant = source_variant.map(usize::from)
+            .unwrap_or_else(|| entity_id as usize % variant_count);
+        if variant >= variant_count { return false; }
         let angle = pose.rotation_degrees.to_radians();
         let drawn = self.draw_sprite(&body.sprites[variant * STAGES + stage], pose.position, angle,
             self.camera.pixels_per_unit / body.pixels_per_unit, 1.0);

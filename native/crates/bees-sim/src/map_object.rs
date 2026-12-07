@@ -49,6 +49,10 @@ pub struct CombatMapObject {
     pub health: i32,
     pub max_health: i32,
     pub fire_tank: Option<FireTankConfig>,
+    /// Source CanisterBomb sprite family selected once during prefab setup.
+    /// None is retained for authored native objects and older captures.
+    #[serde(default)]
+    pub fire_tank_sprite_variant: Option<u8>,
     /// Cosmetic CanisterBomb smoke clock, advanced by the owning fixed-step
     /// world so off-screen and remote renderers share the damage boundary.
     #[serde(default)]
@@ -69,6 +73,7 @@ impl CombatMapObject {
         Ok(Self {
             entity_id, kind, health: max_health, max_health,
             fire_tank: None,
+            fire_tank_sprite_variant: None,
             fire_tank_smoke_elapsed_seconds: None,
         })
     }
@@ -98,6 +103,7 @@ impl CombatMapObject {
                 explosion_power,
                 target_obstacle_id,
             }),
+            fire_tank_sprite_variant: None,
             fire_tank_smoke_elapsed_seconds: None,
         })
     }

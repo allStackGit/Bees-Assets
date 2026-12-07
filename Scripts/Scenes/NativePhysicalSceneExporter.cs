@@ -402,6 +402,7 @@ internal static class NativePhysicalSceneExporter
         public long entity_id, linked_obstacle_id;
         public string kind, collider_kind;
         public int layer, health, max_health, explosion_power;
+        public int fire_tank_sprite_variant = -1;
         public Vector2 position, linear_velocity, circle_offset;
         public float rotation_degrees, angular_velocity_degrees, circle_radius;
         public List<Vector2> visual_vertices = new List<Vector2>();
@@ -2233,6 +2234,9 @@ internal static class NativePhysicalSceneExporter
             entry.position, entry.rotation_degrees, entry.visual_vertices);
         if (obj is CanisterBomb tank)
         {
+            if (!tank.TryCopyNativeSpriteVariant(out entry.fire_tank_sprite_variant))
+                throw new InvalidOperationException(
+                    "Cannot export a Fire Tank without its initialized source sprite variant: " + obj.name);
             entry.explosion_power = tank.Power;
             if (tank.TargetObstacle != null)
             {

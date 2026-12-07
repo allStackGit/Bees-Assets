@@ -14,6 +14,20 @@ namespace Assets.Scripts.Entities
         private SpriteRenderer[] _smokeRenderers;
         private float _smokeFrameTimer;
         private int _smokeFrame;
+        private bool _hasDamageSpriteVariant;
+
+        public bool TryCopyNativeSpriteVariant(out int variant)
+        {
+            variant = 0;
+            if (!_hasDamageSpriteVariant || _spriteVariantStartIndex < 0 ||
+                _spriteVariantStartIndex % DamageStageCount != 0)
+            {
+                return false;
+            }
+
+            variant = _spriteVariantStartIndex / DamageStageCount;
+            return true;
+        }
 
         public RocketExplosion Explosion;
         public int Power;
@@ -33,6 +47,7 @@ namespace Assets.Scripts.Entities
 
         protected override void InitializeSprite()
         {
+            _hasDamageSpriteVariant = false;
             if (SpriteRenderer == null || Sprites == null || Sprites.Length < DamageStageCount)
             {
                 base.InitializeSprite();
@@ -41,6 +56,7 @@ namespace Assets.Scripts.Entities
 
             int variantCount = Sprites.Length / DamageStageCount;
             _spriteVariantStartIndex = Utilities.RandomInt(variantCount) * DamageStageCount;
+            _hasDamageSpriteVariant = true;
             _damageStage = 0;
             SpriteRenderer.sprite = Sprites[_spriteVariantStartIndex];
             InitializeSmokePlumes();

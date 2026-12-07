@@ -640,6 +640,8 @@ struct GameMapObject {
     explosion_power: Option<i32>,
     #[serde(default)]
     linked_obstacle_id: Option<i64>,
+    #[serde(default)]
+    fire_tank_sprite_variant: Option<u8>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -1573,7 +1575,7 @@ impl NativePhysicalScene {
             }
             let shape = source.collider.into_native()
                 .ok_or(invalid("native MapObject requires an exact valid collider"))?;
-            let object = match source.kind {
+            let mut object = match source.kind {
                 GameMapObjectKind::Generic if source.explosion_power.is_none() &&
                     source.linked_obstacle_id.is_none() =>
                     CombatMapObject::new(
@@ -1589,6 +1591,12 @@ impl NativePhysicalScene {
                 ),
                 _ => return Err(invalid("generic MapObject cannot have a Fire Tank blast or link")),
             }.map_err(|_| invalid("invalid native MapObject damage or explosion contract"))?;
+            if let Some(variant) = source.fire_tank_sprite_variant {
+                if variant > 1 || object.kind != bees_sim::map_object::MapObjectKind::FireTank {
+                    return Err(invalid("invalid Fire Tank source sprite variant"));
+                }
+                object.fire_tank_sprite_variant = Some(variant);
+            }
             let body = ObstacleBody::new(
                 id, Pose { position, rotation_degrees: source.rotation_degrees },
                 source.layer, shape, Vec2::ZERO, 0.0,

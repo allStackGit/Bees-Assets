@@ -39,7 +39,9 @@ impl CombatWorld {
         if object.entity_id <= 0 || object.max_health <= 0 ||
             object.health != object.max_health ||
             object.entity_id != body.id || !body.active ||
-            self.map_objects.contains_key(&object.entity_id) {
+            self.map_objects.contains_key(&object.entity_id) ||
+            object.fire_tank_sprite_variant.is_some_and(|variant|
+                variant > 1 || object.kind != MapObjectKind::FireTank) {
             return Err(CombatWorldError::InvalidObstacle);
         }
         // Validate at the world boundary as well as in the constructor:
