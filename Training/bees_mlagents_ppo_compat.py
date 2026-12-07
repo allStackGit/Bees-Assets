@@ -4137,11 +4137,9 @@ def _select_poca_ragged_group_obs(
     ]
 
 
-def _prepare_poca_compact_chunk(policy,pool,count,lookups,bound, *, table=None, row_ids=None,
-                                workspace=None, prepared_moments=None, moments_prepared=False):
-    """Derive all sidecar metadata from consumed columns and occupied blocks."""
+def _poca_compact_features(gather,row_counts,focal_counts):
+    """Read narrow structured columns once across a bounded cohort."""
     import numpy as np
-    from bees_poca_compact_observations import PreparedObservationChunks, WeaponSetIndex
     from bees_mlagents_structured_policy import (
         FACTION_INDEX, PARENT_START, PARENT_SIZE, ALLY_START, ALLY_COUNT, ALLY_SIZE,
         ENEMY_START, ENEMY_COUNT, ENEMY_SIZE, MINING_START, MINING_COUNT, MINING_SIZE,
@@ -4149,10 +4147,7 @@ def _prepare_poca_compact_chunk(policy,pool,count,lookups,bound, *, table=None, 
         COLLISION_COUNT, COLLISION_SIZE, ENTITY_BASE_SIZE, ENTITY_WEAPON_COUNT,
         OBSERVED_WEAPON_SIZE,
     )
-    if not _is_bees_action_spec(policy.behavior_spec.action_spec):
-        return None
-    lookup = pool.cpu_lookup(workspace=workspace)
-    rows = np.arange(len(pool),dtype=np.int64)[:,None]
+    rows = np.arange(sum(row_counts),dtype=np.int64)[:,None]
     families = {
         "parent": (PARENT_START,1,PARENT_SIZE),
         "allies": (ALLY_START,ALLY_COUNT,ALLY_SIZE),
@@ -4161,37 +4156,81 @@ def _prepare_poca_compact_chunk(policy,pool,count,lookups,bound, *, table=None, 
         "map_objects": (MAP_OBJECT_START,MAP_OBJECT_COUNT,MAP_OBJECT_SIZE),
         "collisions": (COLLISION_START,COLLISION_COUNT,COLLISION_SIZE),
     }
-    presence,limits = {},{}
-    weapon_highest = 0
+    presence = {}
+    weapon_present = np.zeros((len(rows),ENTITY_WEAPON_COUNT),dtype=np.bool_)
+    weapon_offsets = ENTITY_BASE_SIZE+np.arange(ENTITY_WEAPON_COUNT)*OBSERVED_WEAPON_SIZE
     for name,(start,slots,stride) in families.items():
         columns = start+np.arange(slots,dtype=np.int64)*stride
-        values = pool.cpu_gather(rows,columns,lookup)
-        finite_positive = np.isfinite(values)&(values>0)
-        presence[name] = values>0 if name=="parent" else finite_positive
-        if name!="parent":
-            occupied = np.flatnonzero(finite_positive.any(axis=0))
-            limits[name] = int(occupied[-1])+1 if len(occupied) else 1
-        if name in ("parent","allies","enemies") and weapon_highest<ENTITY_WEAPON_COUNT:
-            for weapon in range(ENTITY_WEAPON_COUNT-1,weapon_highest-1,-1):
-                flags = pool.cpu_gather(
-                    rows,columns+ENTITY_BASE_SIZE+weapon*OBSERVED_WEAPON_SIZE,lookup)
-                if np.any(np.isfinite(flags)&(flags>0)):
-                    weapon_highest = weapon+1
-                    break
-    limits["entity_weapons"] = max(1,weapon_highest)
-    focal = rows[:count]
-    mobile,ship_type,phase,faction = pool.cpu_gather(focal,[
+        values = gather(rows,columns)
+        positive = values>0
+        presence[name] = positive if name=="parent" else np.isfinite(values)&positive
+        if name in ("parent","allies","enemies"):
+            flags = gather(rows[:,:,None],columns[:,None]+weapon_offsets)
+            weapon_present |= (np.isfinite(flags)&(flags>0)).any(axis=1)
+    mobile,ship_type,phase,faction = gather(rows,[
         BEES_SELF_IS_MOBILE_INDEX,BEES_SELF_SHIP_TYPE_INDEX,
-        BEES_CAPABILITY_SPECIAL_PHASE_INDEX,FACTION_INDEX],lookup).T
+        BEES_CAPABILITY_SPECIAL_PHASE_INDEX,FACTION_INDEX]).T
     movement = ((mobile>0.5)&~(np.isclose(ship_type,BEES_BARGE_SHIP_TYPE_SCALAR,
                                     rtol=0.,atol=1.e-5)&(phase>1.e-6))).astype(np.float32)
+    result = []
+    start = 0
+    for n,count in zip(row_counts,focal_counts):
+        stop = start+n
+        masks = {name:mask[start:stop] for name,mask in presence.items()}
+        limits = {}
+        for name,mask in masks.items():
+            if name!="parent":
+                occupied = np.flatnonzero(mask.any(axis=0))
+                limits[name] = int(occupied[-1])+1 if len(occupied) else 1
+        occupied = np.flatnonzero(weapon_present[start:stop].any(axis=0))
+        limits["entity_weapons"] = int(occupied[-1])+1 if len(occupied) else 1
+        result.append((masks,limits,movement[start:start+count],faction[start:start+count].copy()))
+        start = stop
+    return result
+
+
+def _poca_cohort_features(pools,backing,counts,workspace):
+    """Gather from shared physical blocks with a single reusable lookup."""
+    import numpy as np
+    from bees_poca_compact_observations import BLOCK
+    row_counts = [len(pool) for pool in pools]
+    lookup = workspace.lookup(sum(row_counts),pools[0].blocks)
+    row_offset = block_offset = 0
+    for pool,n in zip(pools,row_counts):
+        local = lookup[row_offset:row_offset+n]
+        local.fill(block_offset+len(pool.positions))
+        rows = np.repeat(np.arange(n,dtype=np.int64),np.diff(pool.offsets))
+        local[rows,pool.positions] = block_offset+np.arange(len(pool.positions),dtype=np.int32)
+        row_offset += n
+        block_offset += len(pool.positions)+1
+
+    def gather(rows,columns):
+        columns = np.asarray(columns,dtype=np.int64)
+        return backing[lookup[rows,columns//BLOCK],columns%BLOCK]
+    return _poca_compact_features(gather,row_counts,counts)
+
+
+def _prepare_poca_compact_chunk(policy,pool,count,lookups,bound, *, table=None, row_ids=None,
+                                workspace=None, prepared_moments=None, moments_prepared=False,
+                                prepared_features=None):
+    """Derive all sidecar metadata from consumed columns and occupied blocks."""
+    from bees_poca_compact_observations import PreparedObservationChunks, WeaponSetIndex
+    if not _is_bees_action_spec(policy.behavior_spec.action_spec):
+        return None
+    if workspace is None:
+        workspace = _poca_preparation_workspace()
+    lookup = pool.cpu_lookup(workspace=workspace)
+    if prepared_features is None:
+        prepared_features = _poca_compact_features(
+            lambda rows,columns:pool.cpu_gather(rows,columns,lookup),[len(pool)],[count])[0]
+    presence,limits,movement,faction = prepared_features
     weapons = WeaponSetIndex.build([(pool,None)],presence,
                    max_bytes=min(bound,32*1024**2),retain_keys=True,compact_lookup=lookup)
     moments = (prepared_moments if moments_prepared else
                pool.focal_moments(count) if policy.network_settings.normalize else None)
     return {"pool":pool,"rows":count,"groups":lookups,"limits":limits,
             "presence":presence,"weapons":weapons,"movement":movement,
-            "normalization_moments":moments,"faction":faction.copy(),
+            "normalization_moments":moments,"faction":faction,
             "fingerprints":PreparedObservationChunks.fingerprints(
                 pool,table=table,row_ids=row_ids) if lookups.shape[1] else None}
 
@@ -4244,6 +4283,14 @@ def _poca_typed_observation_plan(buffer):
 _POCA_PREPARATION_LOCAL = threading.local()
 
 
+def _poca_preparation_workspace():
+    from bees_poca_compact_observations import CompactPreparationWorkspace
+    workspace = getattr(_POCA_PREPARATION_LOCAL,"workspace",None)
+    if workspace is None:
+        workspace = _POCA_PREPARATION_LOCAL.workspace = CompactPreparationWorkspace()
+    return workspace
+
+
 def _prepare_poca_typed_cohort(policy,buffers,available):
     """Pack same-table trajectories together without reconstructing rows.
 
@@ -4251,13 +4298,11 @@ def _prepare_poca_typed_cohort(policy,buffers,available):
     block storage is a set of nonoverlapping views into a cohort allocation.
     """
     import numpy as np
-    from bees_poca_compact_observations import CompactObservationPool,CompactPreparationWorkspace
+    from bees_poca_compact_observations import CompactObservationPool
     if (len(policy.behavior_spec.observation_specs)!=1 or
             tuple(policy.behavior_spec.observation_specs[0].shape)!=(BEES_OBSERVATION_SIZE,)):
         return {}
-    workspace = getattr(_POCA_PREPARATION_LOCAL,"workspace",None)
-    if workspace is None:
-        workspace = _POCA_PREPARATION_LOCAL.workspace = CompactPreparationWorkspace()
+    workspace = _poca_preparation_workspace()
     grouped = {}
     for index,buffer in enumerate(buffers):
         plan = _poca_typed_observation_plan(buffer)
@@ -4289,18 +4334,21 @@ def _prepare_poca_typed_cohort(policy,buffers,available):
             try:
                 row_ids = np.concatenate([rows for _,rows,_ in cohort])
                 ends = np.cumsum([len(rows) for _,rows,_ in cohort],dtype=np.int64)
-                pools = CompactObservationPool.from_rows(
+                packed = CompactObservationPool.from_rows(
                     row_ids,BEES_OBSERVATION_SIZE,max_bytes=bound,table=table,
-                    require_savings=False,segment_ends=ends)
-                if pools is None:
+                    require_savings=False,segment_ends=ends,return_backing=True)
+                if packed is None:
                     continue
+                pools,backing = packed
                 counts = [buffers[index].num_experiences for index,_,_ in cohort]
-                moments = (CompactObservationPool.focal_moments_batch(pools,counts)
+                moments = (CompactObservationPool.focal_moments_batch(pools,counts,backing=backing)
                            if policy.network_settings.normalize else [None]*len(pools))
-                for (index,rows,lookups),pool,n,moment in zip(cohort,pools,counts,moments):
+                features = _poca_cohort_features(pools,backing,counts,workspace)
+                for (index,rows,lookups),pool,n,moment,feature in zip(cohort,pools,counts,moments,features):
                     part = _prepare_poca_compact_chunk(
                         policy,pool,n,lookups,bound,table=table,row_ids=rows,
-                        workspace=workspace,prepared_moments=moment,moments_prepared=True)
+                        workspace=workspace,prepared_moments=moment,moments_prepared=True,
+                        prepared_features=feature)
                     if part is not None:
                         result[index] = part
             except (MemoryError,RuntimeError):
