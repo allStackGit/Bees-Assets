@@ -110,14 +110,19 @@ def split_rebound_policy_lifetimes(
     next_lifetime = max(teams, default=0) + 1
     observed = defaultdict(dict)
     rebound_agents = {record[0] for record in rebindings}
-    for source in (ticks, boundaries):
+    affected_frames = [[], []]
+    for source_index, source in enumerate((ticks, boundaries)):
         for tick, frame in source.items():
+            affected = False
             for agent, row in frame.items():
                 if agent in rebound_agents:
+                    affected = True
                     binding = int(row["ship"]), int(row["binding_revision"])
                     previous = observed[agent].get(binding)
                     if previous is None or tick < previous:
                         observed[agent][binding] = tick
+            if affected:
+                affected_frames[source_index].append((tick, frame))
 
     logical_by_binding = {}
     enrolled = dict(admissions)
@@ -162,20 +167,37 @@ def split_rebound_policy_lifetimes(
             logical_by_binding[agent, current] = lifetime
             previous, previous_start = current, joined
 
-    def split_frames(source):
-        remapped = {}
-        for tick, frame in source.items():
-            updated = {}
+    def split_frames(source, affected):
+        # Rebinding affects only the source Agent's rows at its new physical
+        # binding. Keep every other frame dictionary in place: duplicating
+        # the complete episode here raises peak memory for large captures,
+        # even though observations themselves are shared by reference.
+        for tick, frame in affected:
+            changes = []
             for agent, row in frame.items():
+                if agent not in rebound_agents:
+                    continue
                 binding = int(row["ship"]), int(row["binding_revision"])
                 lifetime = logical_by_binding.get((agent, binding), agent)
+                if lifetime != agent:
+                    changes.append((agent, lifetime))
+            if not changes:
+                continue
+            lifetimes = dict(changes)
+            updated = {}
+            for agent, row in frame.items():
+                lifetime = lifetimes.get(agent, agent)
                 if lifetime in updated:
                     raise ValueError("two physical policy bindings share one trajectory slot")
                 updated[lifetime] = row
-            remapped[tick] = updated
-        return remapped
+            source[tick] = updated
+        return source
 
-    return split_frames(ticks), split_frames(boundaries), enrolled, teams, learners
+    return (
+        split_frames(ticks, affected_frames[0]),
+        split_frames(boundaries, affected_frames[1]),
+        enrolled, teams, learners,
+    )
 
 
 def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha, learner_slot=None, stats=None):
