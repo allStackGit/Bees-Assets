@@ -222,12 +222,13 @@ pub struct NativeAuthoredSquad {
     pub mother_squad_item_id: Option<i64>,
     pub queen_id: Option<i64>,
     pub queen_wave_sequence: Option<u64>,
-    pub initial_player_move_to_point: Option<NativeAuthoredPlayerMoveToPoint>,
+    pub initial_player_move_to_point: Option<NativeAuthoredPlayerMoveCommand>,
 }
 
 #[derive(Clone, Copy)]
-pub struct NativeAuthoredPlayerMoveToPoint {
+pub struct NativeAuthoredPlayerMoveCommand {
     pub sequence: u64,
+    pub command_kind: bees_hivemind::dispatch::LocalCommandKind,
     pub command_poll: bees_sim::timer::ScaledTimer,
     pub timeout: bees_sim::timer::ScaledTimer,
 }
@@ -847,8 +848,8 @@ impl NativeSceneAssets {
             return Err(NativeSceneBuildError::IncompleteSquadRoster);
         }
         for (owner, command) in imported_player_commands {
-            events.restore_imported_player_move_to_point(
-                &combat, owner, command.sequence,
+            events.restore_imported_player_move_command(
+                &combat, owner, command.sequence, command.command_kind,
                 command.command_poll, command.timeout,
             ).map_err(NativeSceneBuildError::Command)?;
         }

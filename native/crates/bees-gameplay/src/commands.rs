@@ -889,15 +889,16 @@ pub struct NativeSquadCommandDirector {
 impl NativeSquadCommandDirector {
     pub fn new() -> Self { Self::default() }
 
-    /// Attach a source player MoveToPoint controller to movement state
+    /// Attach a source player movement controller to movement state
     /// already imported into the same CombatWorld. This restores timers and
     /// ownership without reissuing the physical order or firing callbacks.
-    pub fn restore_imported_player_move_to_point(
+    pub fn restore_imported_player_move_command(
         &mut self,
         roster: &NativeSquadRoster,
         world: &impl CombatRecoveryView,
         owner: SquadLifetime,
         sequence: u64,
+        command_kind: LocalCommandKind,
         command_poll: ScaledTimer,
         timeout: ScaledTimer,
     ) -> Result<(), GameCommandError> {
@@ -916,11 +917,20 @@ impl NativeSquadCommandDirector {
         {
             return Err(GameCommandError::InvalidCombatSnapshot);
         }
+        if !matches!(command_kind,
+            LocalCommandKind::MoveToPoint | LocalCommandKind::MoveToRandom) {
+            return Err(GameCommandError::InvalidCommandOrigin);
+        }
         let selection = NativeCommandSelection::local(
             NativeLocalCommandIdentity {
-                source: NativeLocalCommandSource::Player, sequence,
+                source: if command_kind == LocalCommandKind::MoveToRandom {
+                    NativeLocalCommandSource::Scripted
+                } else {
+                    NativeLocalCommandSource::Player
+                },
+                sequence,
             },
-            LocalCommandKind::MoveToPoint,
+            command_kind,
             StrategyIdentity { id: 1, name: bees_hivemind::protocol::SHOOTING_STRATEGIES[0] },
         )?;
         self.active.insert(owner, ActiveNativeCommand {

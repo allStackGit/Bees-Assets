@@ -788,18 +788,19 @@ impl NativeLevelEventProcessor {
         &mut self.commands
     }
 
-    /// Restore a source player's in-progress point command after the
+    /// Restore a source player's in-progress movement command after the
     /// imported roster and physical movement orders are installed.
-    pub fn restore_imported_player_move_to_point(
+    pub fn restore_imported_player_move_command(
         &mut self,
         world: &CombatWorld,
         owner: SquadLifetime,
         sequence: u64,
+        command_kind: bees_hivemind::dispatch::LocalCommandKind,
         command_poll: bees_sim::timer::ScaledTimer,
         timeout: bees_sim::timer::ScaledTimer,
     ) -> Result<(), GameCommandError> {
-        self.commands.restore_imported_player_move_to_point(
-            &self.roster, world, owner, sequence, command_poll, timeout,
+        self.commands.restore_imported_player_move_command(
+            &self.roster, world, owner, sequence, command_kind, command_poll, timeout,
         )?;
         let next_sequence = sequence.checked_add(1)
             .ok_or(GameCommandError::LocalCommandIdExhausted)?;

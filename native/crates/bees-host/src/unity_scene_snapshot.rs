@@ -78,7 +78,7 @@ mod saved_squad_formation;
 mod native_squad_merge;
 pub use saved_squad_formation::{NativeSavedSquadFormation, NativeSquadFormationKind};
 
-const SNAPSHOT_VERSION: u32 = 41;
+const SNAPSHOT_VERSION: u32 = 42;
 
 /// Uranus II scripts six physical MiningAsteroids and then moves each
 /// source-owned collider to a particular location before play. Use the
@@ -1181,12 +1181,14 @@ struct UnitySquad {
     custom_color: Option<UnityColor>,
     shooting_strategy: String,
     #[serde(default)]
-    initial_player_move_to_point: Option<UnityInitialPlayerMoveToPoint>,
+    initial_player_move_to_point: Option<UnityInitialPlayerMoveCommand>,
 }
 
 #[derive(Deserialize)]
-struct UnityInitialPlayerMoveToPoint {
+struct UnityInitialPlayerMoveCommand {
     command_id: i64,
+    #[serde(default)]
+    kind: Option<String>,
     command_poll: bees_sim::timer::ScaledTimer,
     timeout: bees_sim::timer::ScaledTimer,
 }
@@ -2003,7 +2005,7 @@ pub struct NativeSourceSquad {
     /// per-ship cease-fire but not the squad action-box state.
     pub cease_fire: Option<bool>,
     pub shooting: bees_hivemind::protocol::StrategyIdentity,
-    pub initial_player_move_to_point: Option<crate::scene_builder::NativeAuthoredPlayerMoveToPoint>,
+    pub initial_player_move_to_point: Option<crate::scene_builder::NativeAuthoredPlayerMoveCommand>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7574,8 +7576,16 @@ impl NativePhysicalScene {
                     !command.command_poll.canceled && command.command_poll.recurring &&
                     command.timeout.valid_recovery() && !command.timeout.canceled &&
                     !command.timeout.recurring =>
-                Some(crate::scene_builder::NativeAuthoredPlayerMoveToPoint {
+                Some(crate::scene_builder::NativeAuthoredPlayerMoveCommand {
                     sequence: command.command_id as u64,
+                    command_kind: match command.kind.as_deref() {
+                        Some("move-to-point") => bees_hivemind::dispatch::LocalCommandKind::MoveToPoint,
+                        Some("move-to-random") if raw.schema_version >= 42 =>
+                            bees_hivemind::dispatch::LocalCommandKind::MoveToRandom,
+                        None if raw.schema_version < 42 =>
+                            bees_hivemind::dispatch::LocalCommandKind::MoveToPoint,
+                        _ => return Err(NativeSnapshotError::InvalidSquad(squad.item_id)),
+                    },
                     command_poll: command.command_poll,
                     timeout: command.timeout,
                 }),

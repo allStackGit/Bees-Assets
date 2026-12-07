@@ -295,13 +295,14 @@ internal static class NativePhysicalSceneExporter
         public string opponent_id_decimal;
         public List<string> banned_strategies = new List<string>();
         public string shooting_strategy;
-        public SourceActivePlayerMoveToPoint initial_player_move_to_point;
+        public SourceActivePlayerMoveCommand initial_player_move_to_point;
     }
 
     [Serializable]
-    private sealed class SourceActivePlayerMoveToPoint
+    private sealed class SourceActivePlayerMoveCommand
     {
         public long command_id;
+        public string kind;
         public SourceTimerState command_poll, timeout;
     }
 
@@ -389,7 +390,7 @@ internal static class NativePhysicalSceneExporter
     [Serializable]
     private sealed class PhysicalScene
     {
-        public int schema_version = 41;
+        public int schema_version = 42;
         public SourceTargetingContext targeting_context;
         public int source_frame_count = Time.frameCount;
         // Stage.Pool.ItemCount is the source's shared next-identity
@@ -1032,10 +1033,17 @@ internal static class NativePhysicalSceneExporter
                 squad.HasCommandQueue || squad.CommandQueue.Count > 0)
             {
                 Command active = squad.GetCommand();
+                bool isPointMove = active is MoveToPoint &&
+                    active.CommandType == ConfigData.CommandTypes.MoveToPoint;
+                bool isRandomMove = active is MoveToRandom &&
+                    active.CommandType == ConfigData.CommandTypes.MoveToRandom;
+                bool isUncreditedRandomMove = isRandomMove && active.OutcomeId == 0;
                 if (!squad.HasCommand || active == null || active.IsDead || active.IsFinalized ||
-                    active is not MoveToPoint || active.IsHiveMindCommand ||
-                    active.ItemId <= 0 || active.OutcomeId != 0 || active.HasStoredOutcomeRecord ||
-                    active.HasShootingStrategy || active.HasEnemy ||
+                    (!isPointMove && !isRandomMove) || active.IsHiveMindCommand ||
+                    active.ItemId <= 0 || active.OutcomeId != 0 ||
+                    (!isUncreditedRandomMove &&
+                        (active.HasStoredOutcomeRecord || active.HasShootingStrategy)) ||
+                    active.HasEnemy ||
                     !squad.IsUserControlled || !squad.CanAcceptUserInput ||
                     squad.HasCommandQueue || squad.CommandQueue.Count != 0 ||
                     squad.CommandQueueEmptyAction != null ||
@@ -1049,9 +1057,10 @@ internal static class NativePhysicalSceneExporter
                     !IsFinite(active.TimeoutTimer.Elapsed) || active.TimeoutTimer.Elapsed < 0f ||
                     active.TimeoutTimer.IsRecurring)
                     throw new InvalidOperationException(
-                        "Only an unqueued player MoveToPoint command can be imported with its active timers: " + squad.ItemId);
-                sourceSquad.initial_player_move_to_point = new SourceActivePlayerMoveToPoint {
+                        "Only an unqueued MoveToPoint or MoveToRandom command can be imported with its active timers: " + squad.ItemId);
+                sourceSquad.initial_player_move_to_point = new SourceActivePlayerMoveCommand {
                     command_id = active.ItemId,
+                    kind = isPointMove ? "move-to-point" : "move-to-random",
                     command_poll = new SourceTimerState {
                         length_seconds = active.CommandTimer.Length,
                         elapsed_seconds = active.CommandTimer.Elapsed,
