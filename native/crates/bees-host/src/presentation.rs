@@ -19,6 +19,8 @@ use std::collections::{HashMap, HashSet};
 const SOURCE_STATIC_OBSTACLE_TINT: u32 = 0xb48080;
 const SOURCE_MAP_BORDER_TINT: u32 = 0xff8d75;
 const SOURCE_MAP_BORDER_ALPHA: u8 = 210;
+const MAX_BEACON_GRID_CACHED_BUCKETS: usize = 256;
+const MAX_BEACON_GRID_CACHED_INDICES: usize = 65_536;
 
 #[derive(Default)]
 pub(crate) struct BeaconAlertWorkspace {
@@ -26,8 +28,26 @@ pub(crate) struct BeaconAlertWorkspace {
     beacon_ids: HashSet<i64>,
     beacons: Vec<(usize, i64, i32, Vec2, f32)>,
     grid: HashMap<(i32, i32), Vec<usize>>,
+    grid_free: Vec<Vec<usize>>,
+    grid_free_indices_capacity: usize,
     overflow: Vec<usize>,
     candidates: Vec<usize>,
+}
+
+fn insert_beacon_grid_index(
+    grid: &mut HashMap<(i32, i32), Vec<usize>>,
+    free: &mut Vec<Vec<usize>>,
+    free_indices_capacity: &mut usize,
+    key: (i32, i32), ship_index: usize,
+) {
+    if let Some(indices) = grid.get_mut(&key) {
+        indices.push(ship_index);
+        return;
+    }
+    let mut indices = free.pop().unwrap_or_default();
+    *free_indices_capacity = (*free_indices_capacity).saturating_sub(indices.capacity());
+    indices.push(ship_index);
+    grid.insert(key, indices);
 }
 
 /// Source Beacon.SetBeaconStatus reads ProximityCollider.NearbyEnemyShips:
@@ -117,15 +137,32 @@ pub(crate) fn beacon_alerts_for(
             }
             for x in min_x..=max_x {
                 for y in min_y..=max_y {
-                    workspace.grid.entry((x, y)).or_default().push(index);
+                    insert_beacon_grid_index(
+                        &mut workspace.grid, &mut workspace.grid_free,
+                        &mut workspace.grid_free_indices_capacity,
+                        (x, y), index,
+                    );
                     indexed_cells += 1;
                 }
             }
         }
         // Moving fleets leave old cell keys empty after the workspace clear.
-        // Keep storage only for cells occupied by this snapshot so a long
-        // battle cannot grow the persistent render index without bound.
-        workspace.grid.retain(|_, indices| !indices.is_empty());
+        // Recycle a bounded number of their buckets before evicting the keys,
+        // so movement reuses index storage without retaining every traversed cell.
+        let free = &mut workspace.grid_free;
+        let free_capacity = &mut workspace.grid_free_indices_capacity;
+        workspace.grid.retain(|_, indices| {
+            if !indices.is_empty() { return true; }
+            let capacity = indices.capacity();
+            if free.len() < MAX_BEACON_GRID_CACHED_BUCKETS &&
+                (*free_capacity).checked_add(capacity)
+                    .is_some_and(|total| total <= MAX_BEACON_GRID_CACHED_INDICES)
+            {
+                *free_capacity += capacity;
+                free.push(std::mem::take(indices));
+            }
+            false
+        });
     }
 
     let mut candidate_count = 0;
