@@ -340,6 +340,18 @@ def materialize(scene: dict, run: dict) -> tuple[dict, dict, int]:
             ship["position"] = move_source_position(source_ship["position"], by, bounds)
             ship["mined_cargo"] = 0
             clone_special = ship.get("special")
+            if isinstance(ship.get("target_geometry"), dict):
+                ship["target_geometry"]["bounds_latched"] = False
+            if isinstance(ship.get("combat_activity"), dict):
+                ship["combat_activity"]["active"] = False
+                ship["combat_activity"]["elapsed_seconds"] = 0.0
+            if isinstance(ship.get("weapon_rank_source"), dict):
+                rank = ship["weapon_rank_source"]
+                rank["fleet_owner_ship_id"] = new_id
+                rank["last_killed"] = 0
+                rank["fleet_damage_done"] = 0
+            if ship.get("has_communication"):
+                ship["communication"] = [0.0, 0.0, 0.0, 0.0]
 
             # Match NativePhysicalScene::apply_native_layout: duplicate a
             # linked Drone/Striker only against its exact source Carrier.
