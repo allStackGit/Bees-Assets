@@ -1455,7 +1455,12 @@ def prepare_packed_inference(policy, observations, *, compact=False, graph_bucke
     # Sparse family encoders otherwise evaluate at least two padded rows
     # per observation even when a family is empty. Retain geometric graph
     # buckets and the inert sentinel, but halve the minimum padded work.
-    quantum = max(4, batch_size // 4)
+    # Shared-device slots favor stable layouts across variable workloads.
+    # All nonempty families with up to one entity per observation now
+    # share a capacity bucket; empty families remain genuinely empty.
+    # Direct actors keep their smaller original graph padding.
+    quantum = (max(4,batch_size+1) if host_buffers is not None
+               else max(4,batch_size//4))
     scope = {"graph_padded": True} if graph_buckets else {}
     arrays = []
     segments = []
