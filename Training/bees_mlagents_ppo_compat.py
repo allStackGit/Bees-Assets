@@ -1507,7 +1507,10 @@ def _normalize_poca_advantages(policy, batch, *, write_back=True):
         normalized = centered / (math.sqrt(max(0.0, variance)) + 1e-10)
 
     if write_back:
-        batch[BufferKey.ADVANTAGES].set(normalized)
+        field = batch[BufferKey.ADVANTAGES]
+        if isinstance(field,TypedActionField):
+            batch[BufferKey.ADVANTAGES] = field = field.to_stock()
+        field.set(normalized)
     return normalized
 
 
@@ -2978,6 +2981,7 @@ def _complete_poca_trajectory(
     value_next,
     prepared_rewards=None,
     prepared_mc_returns=None,
+    prepared_reward_totals=None,
 ):
     """Finish stock ML-Agents 1.1.0 POCA bookkeeping after batched value inference."""
 
@@ -2989,14 +2993,29 @@ def _complete_poca_trajectory(
     from mlagents.trainers.trainer.trainer_utils import lambda_return
 
     agent_id = trajectory.agent_id
+    # The compact feed-forward path already owns typed action chunks.
+    # Retain new scalar targets in exactly the same representation instead
+    # of manufacturing one Python scalar per row only to tensorize it again.
+    # Custom/prepopulated fields continue through the stock mutation path.
+    typed_targets = getattr(agent_buffer_trajectory,"_bees_prepared_actions",None) is not None
+
+    def store_target(key,values,*,replace=False):
+        field = agent_buffer_trajectory[key]
+        if (typed_targets and not len(field) and isinstance(values,np.ndarray)
+                and values.ndim==1 and len(values)==agent_buffer_trajectory.num_experiences):
+            array = np.ascontiguousarray(values)
+            agent_buffer_trajectory[key] = TypedActionField(
+                array,padding_value=field.padding_value)
+            return array
+        if replace:
+            field.set(values)
+        else:
+            field.extend(values)
+        return values
 
     for name, values in value_estimates.items():
-        agent_buffer_trajectory[
-            RewardSignalUtil.value_estimates_key(name)
-        ].extend(values)
-        agent_buffer_trajectory[
-            RewardSignalUtil.baseline_estimates_key(name)
-        ].extend(baseline_estimates[name])
+        store_target(RewardSignalUtil.value_estimates_key(name),values)
+        store_target(RewardSignalUtil.baseline_estimates_key(name),baseline_estimates[name])
         trainer._stats_reporter.add_stat(
             f"Policy/{trainer.optimizer.reward_signals[name].name.capitalize()} "
             "Baseline Estimate",
@@ -3008,22 +3027,22 @@ def _complete_poca_trajectory(
             np.mean(value_estimates[name]),
         )
 
-    trainer.collected_rewards["environment"][agent_id] += np.sum(
-        agent_buffer_trajectory[BufferKey.ENVIRONMENT_REWARDS]
-    )
-    trainer.collected_group_rewards[agent_id] += np.sum(
-        agent_buffer_trajectory[BufferKey.GROUP_REWARD]
-    )
+    if prepared_reward_totals is None:
+        environment_total = np.sum(agent_buffer_trajectory[BufferKey.ENVIRONMENT_REWARDS])
+        group_total = np.sum(agent_buffer_trajectory[BufferKey.GROUP_REWARD])
+    else:
+        environment_total,group_total,_ = prepared_reward_totals
+    trainer.collected_rewards["environment"][agent_id] += environment_total
+    trainer.collected_group_rewards[agent_id] += group_total
 
     evaluated_rewards = {}
     for name, reward_signal in trainer.optimizer.reward_signals.items():
         evaluate_result = (prepared_rewards[name] if prepared_rewards is not None else
                            reward_signal.evaluate(agent_buffer_trajectory)*reward_signal.strength)
-        agent_buffer_trajectory[RewardSignalUtil.rewards_key(name)].extend(
-            evaluate_result
-        )
-        evaluated_rewards[name] = evaluate_result
-        trainer.collected_rewards[name][agent_id] += np.sum(evaluate_result)
+        evaluated_rewards[name] = store_target(RewardSignalUtil.rewards_key(name),evaluate_result)
+        trainer.collected_rewards[name][agent_id] += (
+            prepared_reward_totals[2][name] if prepared_reward_totals is not None
+            else np.sum(evaluate_result))
 
     def reuse_array(key, values, dtype=None):
         field = agent_buffer_trajectory[key]
@@ -3086,12 +3105,8 @@ def _complete_poca_trajectory(
             np.asarray(lambd_returns)
             - np.asarray(baseline_estimate)
         )
-        agent_buffer_trajectory[RewardSignalUtil.returns_key(name)].set(
-            lambd_returns
-        )
-        agent_buffer_trajectory[RewardSignalUtil.advantage_key(name)].set(
-            local_advantage
-        )
+        lambd_returns = store_target(RewardSignalUtil.returns_key(name),lambd_returns,replace=True)
+        local_advantage = store_target(RewardSignalUtil.advantage_key(name),local_advantage,replace=True)
         tmp_advantages.append(local_advantage)
         # Reuse the exact arrays already used by stock trajectory bookkeeping.
         # The update cache need not reconstruct these scalars from Python lists.
@@ -3104,7 +3119,7 @@ def _complete_poca_trajectory(
         if len(tmp_advantages) == 1
         else np.mean(np.asarray(tmp_advantages, dtype=np.float32), axis=0)
     )
-    agent_buffer_trajectory[BufferKey.ADVANTAGES].set(global_advantages)
+    global_advantages = store_target(BufferKey.ADVANTAGES,global_advantages,replace=True)
     finalized_targets[BufferKey.ADVANTAGES] = np.ascontiguousarray(global_advantages,dtype=np.float32)
     agent_buffer_trajectory._bees_finalized_targets = finalized_targets
     before = trainer.update_buffer.num_experiences
@@ -3460,6 +3475,8 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers, *, p
                                   {name:array[offset:end] for name,array in batch_rewards.items()}),
                 prepared_mc_returns=(prepared_mc[trajectory_index][1]
                                      if prepared_mc[trajectory_index] is not None else None),
+                prepared_reward_totals=(prepared_mc[trajectory_index][2]
+                                        if prepared_mc[trajectory_index] is not None else None),
             )
             buffer._bees_prepared_mc = None
             offset = end
@@ -11154,8 +11171,12 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     reverse = local[::-1].copy()
                     reverse[0] = local[-1] + 1.0*np.asarray(continuation).reshape(-1)[0]
                     np.add.accumulate(reverse,dtype=local.dtype,out=reverse)
+                    from mlagents.trainers.buffer import BufferKey
+                    totals = (np.sum(buffer[BufferKey.ENVIRONMENT_REWARDS]),
+                              np.sum(buffer[BufferKey.GROUP_REWARD]),
+                              {"extrinsic":np.sum(rewards)})
                     buffer._bees_prepared_mc = ({"extrinsic":rewards},
-                                                {"extrinsic":reverse[::-1]})
+                                                {"extrinsic":reverse[::-1]},totals)
             records.append((trajectory, buffer))
         return records
 
@@ -11736,13 +11757,13 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             )
         if tensor_cache is None:
             from mlagents.trainers.buffer import BufferKey
-            update_buffer[BufferKey.ADVANTAGES].set(normalized_advantages)
             # The legacy optimizer expects actual vendor ndarray fields.
             # The packed and ragged cache paths can reconstruct bounded rows
             # from compact references without restoring a second full buffer.
             from bees_poca_compact_observations import restore_completed_observation_rows
             restore_completed_observation_rows(update_buffer)
             restore_typed_buffer_fields(update_buffer)
+            update_buffer[BufferKey.ADVANTAGES].set(normalized_advantages)
         if factorized_poca and tensor_cache is None:
             raise RuntimeError(
                 "Bees factorized POCA requires the cached feed-forward "
