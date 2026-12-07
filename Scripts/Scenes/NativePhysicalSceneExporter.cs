@@ -1266,7 +1266,27 @@ internal static class NativePhysicalSceneExporter
                 !pendingUranusBargeMove.HasEnemy &&
                 Mathf.Abs(pendingUranusBargeDestination.x) <= 0.001f &&
                 Mathf.Abs(pendingUranusBargeDestination.y) <= 0.001f;
+            Aggressive activeAggressive = active as Aggressive;
+            Squad aggressiveTarget = activeAggressive != null && activeAggressive.HasEnemy
+                ? activeAggressive.EnemySquad
+                : null;
+            List<Ship> aggressiveTargetMembers = aggressiveTarget != null
+                ? aggressiveTarget.GetShips()
+                : null;
+            bool nativePlutoGunshipAttackOwnsCallback = level.CurrentLevelOptions != null &&
+                level.CurrentLevelOptions.Id == 0 &&
+                squad.Side == ConfigData.Configuration.HumanSide &&
+                members.Count == 1 && members[0].ShipType == ConfigData.ShipTypes.Gunship &&
+                activeAggressive != null &&
+                activeAggressive.CommandType == ConfigData.CommandTypes.Aggressive &&
+                !activeAggressive.IsHiveMindCommand && aggressiveTarget != null &&
+                aggressiveTarget.Side == ConfigData.Configuration.AISide &&
+                aggressiveTargetMembers != null && aggressiveTargetMembers.Count == 1 &&
+                aggressiveTargetMembers[0].ShipType == ConfigData.ShipTypes.Honeybee &&
+                squad.HasCommandQueue && squad.CommandQueue.Count == 0 &&
+                squad.CommandQueueEmptyAction != null;
             if (!nativeUranusBargeQueueOwnsCallback &&
+                !nativePlutoGunshipAttackOwnsCallback &&
                 (squad.HasCommand || active != null ||
                  squad.HasCommandQueue || squad.CommandQueue.Count > 0))
             {
