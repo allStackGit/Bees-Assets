@@ -1977,15 +1977,23 @@ def run_local_inference_owner(directory: Path) -> int:
                     graph_cache.finish_timings()
                     publish_statistics(time.monotonic())
                 continue
-            # A policy bind, retirement or snapshot replacement cannot
-            # change model storage until all earlier actions are delivered.
-            if first[1][0] != "infer":
+            # Only commands capable of changing a live policy require a
+            # device/ownership barrier. Telemetry and CPU-only prefetch
+            # must not stall other collectors or fence their GPU work.
+            command = first[1][0]
+            readonly = command in ("stats","prefetch")
+            if command=="snapshot-ready":
+                _,identity,status,payload,error,_ = first[1]
+                readonly = (error is not None or status!="ready" or
+                            all(binding[0]=="prefetch"
+                                for _,binding,_ in snapshot_waiters.get(identity,())))
+            if command!="infer" and not readonly:
                 while retire_wave(wait=True):
                     pass
                 execution_lane.submit(close_primary_lease).result()
                 graph_cache.finish_timings()
                 identities_dirty = True
-            elif identities_dirty:
+            elif command=="infer" and identities_dirty:
                 refresh_batch_identities()
                 identities_dirty = False
             items = [first]
@@ -4042,6 +4050,9 @@ class ActorSession:
         # that have not been allowed to issue another STEP. The uploader,
         # not the rollout thread, promotes them when queue space opens.
         self._deferred_uploads = collections.deque()
+        self._deferred_uploads_total = 0
+        self._upload_blocked_seconds = 0.0
+        self._upload_blocked_since = {}
         from multiprocessing import Pipe
         self._upload_wake_read, self._upload_wake_write = Pipe(duplex=False)
         self._upload_wake_pending = False
@@ -4213,8 +4224,14 @@ class ActorSession:
             with upload_lock:
                 upload_pending = self._upload_pending
                 upload_inflight = self._upload_inflight
+                deferred = len(self._deferred_uploads)
+                deferred_total = self._deferred_uploads_total
+                blocked = len(self._upload_blocked_since)
+                blocked_seconds = self._upload_blocked_seconds + sum(
+                    max(0.,now-start) for start in self._upload_blocked_since.values())
         else:
-            upload_pending = upload_inflight = 0
+            upload_pending = upload_inflight = deferred = deferred_total = blocked = 0
+            blocked_seconds = 0.0
         with self._throughput_lock:
             if not force and now - self._last_throughput_write < 1.0:
                 return
@@ -4259,6 +4276,10 @@ class ActorSession:
                 "upload_queue_depth": self._upload_queue.qsize(),
                 "upload_pending_batches": upload_pending,
                 "upload_inflight_requests": upload_inflight,
+                "upload_deferred_batches": deferred,
+                "upload_deferred_batches_total": deferred_total,
+                "upload_blocked_workers": blocked,
+                "upload_blocked_worker_seconds_total": blocked_seconds,
                 "upload_workers": getattr(self, "upload_workers", 1),
                 "active_upload_workers": self._active_upload_workers,
                 "inference_threads": self._actual_inference_threads,
@@ -5355,7 +5376,17 @@ class ActorSession:
             return
         raise RuntimeError(f"WAN actor background task failed: {type(error).__name__}: {error}") from error
 
+    def _refresh_blocked_upload_workers_locked(self):
+        now=time.monotonic()
+        blocked={worker for _,workers in self._deferred_uploads for worker in workers}
+        for worker in tuple(self._upload_blocked_since):
+            if worker not in blocked:
+                self._upload_blocked_seconds += now-self._upload_blocked_since.pop(worker)
+        for worker in blocked:
+            self._upload_blocked_since.setdefault(worker,now)
+
     def _signal_upload_space_locked(self):
+        self._refresh_blocked_upload_workers_locked()
         if not self._upload_wake_pending:
             self._upload_wake_write.send_bytes(b"r")
             self._upload_wake_pending = True
@@ -5365,7 +5396,7 @@ class ActorSession:
             if self._upload_wake_pending:
                 self._upload_wake_read.recv_bytes()
                 self._upload_wake_pending = False
-            return {worker for _, workers in self._deferred_uploads for worker in workers}
+            return frozenset(self._upload_blocked_since)
 
     def _promote_deferred_uploads(self):
         with self._upload_pending_lock:
@@ -5404,11 +5435,15 @@ class ActorSession:
             self._upload_idle.clear()
             if self._deferred_uploads:
                 self._deferred_uploads.append((payload, workers))
+                self._deferred_uploads_total += 1
+                self._refresh_blocked_upload_workers_locked()
             else:
                 try:
                     self._upload_queue.put_nowait(payload)
                 except queue.Full:
                     self._deferred_uploads.append((payload, workers))
+                    self._deferred_uploads_total += 1
+                    self._refresh_blocked_upload_workers_locked()
         with self._throughput_lock:
             self._staged_steps_total += _trajectory_step_count(payload.get("trajectories", ()))
         return True
