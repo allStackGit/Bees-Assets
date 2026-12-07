@@ -168,9 +168,10 @@ impl UnityLibraryProgress {
         persist_atomic_json(&path, &name).map_err(|error| super::contextual("save native commander name", error))
     }
 
-    fn codex_types<'a>(names: impl Iterator<Item = &'a String>) -> io::Result<Vec<u8>> {
-        let catalog = bees_sim::ship_assets::ShipAssetCatalog::embedded()
-            .map_err(|error| super::contextual("original ship catalog", error))?;
+    fn codex_types<'a>(
+        names: impl Iterator<Item = &'a String>,
+        catalog: &bees_sim::ship_assets::ShipAssetCatalog,
+    ) -> Vec<u8> {
         let mut known = Vec::new();
         for name in names {
             if let Some(ship) = catalog.ships().iter().find(|ship| ship.name == *name) {
@@ -181,13 +182,14 @@ impl UnityLibraryProgress {
         }
         known.sort_unstable();
         known.dedup();
-        Ok(known)
+        known
     }
 
-    fn visible_freeplay_types(names: Option<&[String]>) -> io::Result<Option<Vec<u8>>> {
+    fn visible_freeplay_types(
+        names: Option<&[String]>,
+        catalog: &bees_sim::ship_assets::ShipAssetCatalog,
+    ) -> io::Result<Option<Vec<u8>>> {
         let Some(names) = names else { return Ok(None); };
-        let catalog = bees_sim::ship_assets::ShipAssetCatalog::embedded()
-            .map_err(|error| super::contextual("original ship catalog", error))?;
         let mut kinds = names.iter().map(|name| {
             catalog.ships().iter().find(|ship| ship.name == *name ||
                 ship.name.chars().filter(|ch| !ch.is_ascii_whitespace()).eq(name.chars()))
@@ -212,11 +214,13 @@ impl UnityLibraryProgress {
 
     pub fn import(source: &Path, save_root: &Path) -> io::Result<()> {
         let input: SourceProfile = read_json(source, MAX_SOURCE_BYTES)?;
+        let catalog = bees_sim::ship_assets::ShipAssetCatalog::embedded()
+            .map_err(|error| super::contextual("original ship catalog", error))?;
         let codex_known = Self::codex_types(input.visible_codex_bee_ship_types.iter()
-            .chain(&input.visible_codex_human_ship_types))?;
+            .chain(&input.visible_codex_human_ship_types), &catalog);
         let freeplay_visible_ships = [
-            Self::visible_freeplay_types(input.visible_bee_ship_types.as_deref())?,
-            Self::visible_freeplay_types(input.visible_human_ship_types.as_deref())?,
+            Self::visible_freeplay_types(input.visible_bee_ship_types.as_deref(), &catalog)?,
+            Self::visible_freeplay_types(input.visible_human_ship_types.as_deref(), &catalog)?,
         ];
         let profile = Self {
             schema_version: 1,
