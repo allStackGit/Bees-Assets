@@ -2104,6 +2104,18 @@ Unity to move entire squads or change static obstacle layouts. Add
 
 ```json
 "native_layout": {
+  "map_bounds": {"min":{"x":-140,"y":-110},"max":{"x":140,"y":110}},
+  "remove_map_border_ids": [301, 302, 303, 304],
+  "add_map_borders": [
+    {"entity_id":9002,"prefab_name":"Top Border","position":[0,110],
+     "rotation_degrees":0,"local_scale":[0.5,0.5]},
+    {"entity_id":9003,"prefab_name":"Top Border","position":[0,-110],
+     "rotation_degrees":0,"local_scale":[0.5,0.5]},
+    {"entity_id":9004,"prefab_name":"Top Border","position":[140,0],
+     "rotation_degrees":90,"local_scale":[0.39285713,0.5]},
+    {"entity_id":9005,"prefab_name":"Top Border","position":[-140,0],
+     "rotation_degrees":90,"local_scale":[0.39285713,0.5]}
+  ],
   "remove_static_ids": [300],
   "add_static_boxes": [
     {"entity_id": 9000, "prefab_name": "Big Wall",
@@ -2158,11 +2170,15 @@ removal of an unmapped parent are rejected. This is an actual initial
 placement, not a mid-battle copy.
 
 Validation is transactional at scene setup, and the same edits apply to
-every restarted episode and gameplay fingerprint. This feature applies only
-to gameplay Levels without captured policy reward baselines; modifying
-training discovery denominators and resizing a Level's map bounds are not
-claimed to be supported. It still starts from a verified source scene and
-prefab catalog, rather than inventing missing ship/weapon data.
+every restarted episode and gameplay fingerprint. An optional `map_bounds`
+object replaces the local playable AABB and resizes the navigation grid with
+it. Every captured MapBorder collider must be listed in
+`remove_map_border_ids`; replacements can be supplied through
+`add_map_borders` using exact corners or explicit prefab scale. New bounds
+must contain both authored starting positions and every surviving ship.
+Frozen training scenes cannot change bounds because that would alter their
+discovery geometry. Layouts still start from a verified source scene and
+prefab catalog, rather than inventing missing ship or weapon data.
 
 An explicit opposing target permits
 `{"kind":"aggressive","enemy_squad_item_id":52}`,

@@ -1460,6 +1460,11 @@ pub enum NativeSnapshotError {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeLevelLayout {
+    /// Replacement playable bounds, in the captured Level's local map frame.
+    /// Existing map-border colliders must be removed in the same edit so
+    /// they cannot remain at the old edges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub map_bounds: Option<Aabb>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remove_static_ids: Vec<i64>,
     /// Retire source MapBorder colliders when a layout installs a resized
@@ -4743,7 +4748,8 @@ impl NativePhysicalScene {
     ) -> Result<(), NativeSnapshotError> {
         use bees_sim::obstacle::ObstacleKind;
         let invalid = NativeSnapshotError::InvalidNativeLayout;
-        if layout.remove_static_ids.is_empty() && layout.remove_map_border_ids.is_empty() &&
+        if layout.map_bounds.is_none() && layout.remove_static_ids.is_empty() &&
+            layout.remove_map_border_ids.is_empty() &&
             layout.add_static_boxes.is_empty() &&
             layout.add_map_borders.is_empty() &&
             layout.add_static_polygons.is_empty() && layout.add_static_circles.is_empty() &&
@@ -4768,6 +4774,7 @@ impl NativePhysicalScene {
         }
         if !self.source_policy_bindings.is_empty() && (
             !layout.remove_map_object_ids.is_empty() || !layout.add_fire_tanks.is_empty() ||
+            layout.map_bounds.is_some() ||
             !layout.translate_squads.is_empty() ||
             !layout.clone_squads.is_empty() ||
             !layout.merge_squads.is_empty() ||
@@ -4777,6 +4784,58 @@ impl NativePhysicalScene {
             return Err(invalid(
                 "native policy layouts may only author initial static collider geometry",
             ));
+        }
+        let target_bounds = layout.map_bounds.unwrap_or(self.bounds);
+        let span = target_bounds.max - target_bounds.min;
+        let resized_grid = if layout.map_bounds.is_some() &&
+            target_bounds.min.is_finite() && target_bounds.max.is_finite() &&
+            span.x > 0.0 && span.y > 0.0
+        {
+            NavigationGrid::new(span.x, span.y).ok()
+        } else { None };
+        if layout.map_bounds.is_some() && resized_grid.is_none()
+        {
+            return Err(invalid("replacement Level map bounds are invalid or exceed navigation limits"));
+        }
+        if resized_grid.is_some_and(|grid| grid.cell_count() > 1_000_000) {
+            return Err(invalid("replacement Level exceeds one million navigation cells"));
+        }
+        let resized_navigation = if layout.map_bounds.is_some() {
+            let mut navigation = self.source_navigation;
+            navigation.map_width = span.x;
+            navigation.map_height = span.y;
+            let old_center = self.bounds.min + (self.bounds.max - self.bounds.min) * 0.5;
+            let new_center = target_bounds.min + span * 0.5;
+            let center_delta = new_center - old_center;
+            navigation.frame.origin_world +=
+                navigation.frame.x_axis_world * center_delta.x +
+                navigation.frame.y_axis_world * center_delta.y;
+            if !navigation.frame.valid() {
+                return Err(NativeSnapshotError::InvalidNavigationSource);
+            }
+            Some(navigation)
+        } else { None };
+        if layout.map_bounds.is_some() {
+            if let Some(positions) = self.starting_positions {
+                if positions.iter().any(|point|
+                    point.x < target_bounds.min.x || point.x > target_bounds.max.x ||
+                    point.y < target_bounds.min.y || point.y > target_bounds.max.y
+                ) {
+                    return Err(invalid("replacement map bounds exclude an authored starting position"));
+                }
+            }
+        }
+        if layout.map_bounds.is_some() {
+            let source_borders = self.entities.iter().filter_map(|entity| match entity {
+                NativeAuthoredEntity::BoxObstacle { entity_id, obstacle_kind, .. }
+                    if *obstacle_kind == ObstacleKind::MapBorder => Some(*entity_id),
+                NativeAuthoredEntity::StaticGeometryObstacle { entity_id, obstacle_kind, .. }
+                    if *obstacle_kind == ObstacleKind::MapBorder => Some(*entity_id),
+                _ => None,
+            }).collect::<HashSet<_>>();
+            if source_borders.iter().any(|id| !layout.remove_map_border_ids.contains(id)) {
+                return Err(invalid("resizing map bounds requires removing every captured map-border collider"));
+            }
         }
         let mut removed = HashSet::new();
         for &id in &layout.remove_static_ids {
@@ -4985,13 +5044,32 @@ impl NativePhysicalScene {
                 }
                 let destination = ship.motion.position + delta;
                 if !destination.is_finite() ||
-                    destination.x < self.bounds.min.x ||
-                    destination.x > self.bounds.max.x ||
-                    destination.y < self.bounds.min.y ||
-                    destination.y > self.bounds.max.y ||
+                    destination.x < target_bounds.min.x ||
+                    destination.x > target_bounds.max.x ||
+                    destination.y < target_bounds.min.y ||
+                    destination.y > target_bounds.max.y ||
                     placements.insert(id, destination).is_some()
                 {
                     return Err(invalid("native squad placement duplicates a ship or leaves the Level bounds"));
+                }
+            }
+        }
+        if layout.map_bounds.is_some() {
+            let removed_squad_ids = layout.remove_squads.iter().copied()
+                .collect::<HashSet<_>>();
+            let removed_ship_ids = self.source_squads.iter()
+                .filter(|squad| removed_squad_ids.contains(&squad.item_id))
+                .flat_map(|squad| squad.members.iter().copied())
+                .collect::<HashSet<_>>();
+            for entity in &self.entities {
+                let NativeAuthoredEntity::Ship(ship) = entity else { continue };
+                if removed_ship_ids.contains(&ship.entity_id) { continue; }
+                let position = placements.get(&ship.entity_id)
+                    .copied().unwrap_or(ship.motion.position);
+                if position.x < target_bounds.min.x || position.x > target_bounds.max.x ||
+                    position.y < target_bounds.min.y || position.y > target_bounds.max.y
+                {
+                    return Err(invalid("replacement map bounds exclude a live ship; move or remove its squad first"));
                 }
             }
         }
@@ -5134,8 +5212,8 @@ impl NativePhysicalScene {
                 }
                 let position = source.motion.position + delta;
                 if !position.is_finite() ||
-                    position.x < self.bounds.min.x || position.x > self.bounds.max.x ||
-                    position.y < self.bounds.min.y || position.y > self.bounds.max.y
+                    position.x < target_bounds.min.x || position.x > target_bounds.max.x ||
+                    position.y < target_bounds.min.y || position.y > target_bounds.max.y
                 {
                     return Err(invalid("native cloned ship placement is outside the authored map"));
                 }
@@ -5401,6 +5479,11 @@ impl NativePhysicalScene {
         }
         self.merge_native_layout_squads(&layout.merge_squads)?;
         self.install_native_squad_shortcuts(&layout.number_squads)?;
+        if layout.map_bounds.is_some() {
+            self.bounds = target_bounds;
+            self.source_navigation = resized_navigation
+                .expect("validated native map bounds have matching navigation dimensions");
+        }
         Ok(())
     }
 
