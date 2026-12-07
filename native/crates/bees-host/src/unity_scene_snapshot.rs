@@ -1176,6 +1176,10 @@ struct UnityObstacle {
     has_touched_map_border: bool,
     #[serde(default)]
     shard_family_id: i64,
+    #[serde(default)]
+    is_delay_killed: bool,
+    #[serde(default)]
+    delay_kill_timer_elapsed: f32,
 }
 
 #[derive(Deserialize)]
@@ -6865,9 +6869,13 @@ impl NativePhysicalScene {
                     }
                 },
                 "full-asteroid" => {
-                    // Delayed-kill state also owns a live timer and cannot
-                    // be inferred from the asteroid's current health alone.
-                    if obstacle.health <= 0 ||
+                    // Collision deaths remain physical until their source
+                    // timer expires; their live health is exactly zero.
+                    if (obstacle.is_delay_killed && (obstacle.health != 0 ||
+                            !obstacle.delay_kill_timer_elapsed.is_finite() ||
+                            obstacle.delay_kill_timer_elapsed < 0.0)) ||
+                        (!obstacle.is_delay_killed && (obstacle.health <= 0 ||
+                            obstacle.delay_kill_timer_elapsed != 0.0)) ||
                         obstacle.health > obstacle.effective_max_health ||
                         obstacle.prefab_number == 0 || obstacle.speed < 2 ||
                         obstacle.shard_family_id < 0 ||
@@ -6892,6 +6900,8 @@ impl NativePhysicalScene {
                         has_touched_map_border: obstacle.has_touched_map_border,
                         shard_family_id: (obstacle.shard_family_id > 0)
                             .then_some(obstacle.shard_family_id),
+                        is_delay_killed: obstacle.is_delay_killed,
+                        delay_kill_timer_elapsed: obstacle.delay_kill_timer_elapsed,
                     }
                 },
                 _ => return Err(NativeSnapshotError::UnsupportedObstacle(obstacle.entity_id)),

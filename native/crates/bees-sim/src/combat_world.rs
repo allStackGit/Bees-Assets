@@ -4915,6 +4915,8 @@ impl CombatWorld {
         health: i32,
         effective_max_health: i32,
         is_shard: bool,
+        is_delay_killed: bool,
+        delay_kill_timer_elapsed: f32,
     ) -> Result<(), CombatWorldError> {
         let stage = self.full_asteroid_stage.as_ref()
             .ok_or(CombatWorldError::InvalidFragmentationConfiguration)?;
@@ -4946,7 +4948,10 @@ impl CombatWorld {
                 .map_err(|_| CombatWorldError::InvalidObstacle)?
                 .unwrap_or(original)
         };
-        if effective_max_health != expected || health <= 0 || health > effective_max_health {
+        if effective_max_health != expected || health < 0 || health > effective_max_health ||
+            (is_delay_killed && (health != 0 || !delay_kill_timer_elapsed.is_finite() ||
+                delay_kill_timer_elapsed < 0.0)) ||
+            (!is_delay_killed && (health == 0 || delay_kill_timer_elapsed != 0.0)) {
             return Err(CombatWorldError::InvalidObstacle);
         }
         let (mut obstacle, body) = stage.catalog.prepare_spawn(
@@ -4955,7 +4960,16 @@ impl CombatWorld {
         ).map_err(|_| CombatWorldError::InvalidObstacle)?;
         obstacle.vitals.as_mut()
             .ok_or(CombatWorldError::InvalidObstacle)?.health = health;
-        self.add_obstacle(obstacle, body)?;
+        if is_delay_killed {
+            let timer = ScaledTimer::from_source_phase(
+                0.35, delay_kill_timer_elapsed, false, false,
+            ).ok_or(CombatWorldError::InvalidObstacle)?;
+            self.asteroid_delayed_kills.insert(entity_id, timer);
+        }
+        if let Err(error) = self.add_obstacle(obstacle, body) {
+            self.asteroid_delayed_kills.remove(&entity_id);
+            return Err(error);
+        }
         if is_shard {
             self.active_shard_prototypes.insert(entity_id, FragmentPrototype {
                 prefab_number: profile.prefab_number, speed: profile.speed,
@@ -5170,7 +5184,9 @@ impl CombatWorld {
         // while physics excludes it from all collisions.
         if !body.active || (matches!(obstacle.kind,
             ObstacleKind::CollisionAsteroid | ObstacleKind::MiningAsteroid) &&
-            !obstacle.vitals.is_some_and(|v| !v.is_dead && v.health > 0))
+            !obstacle.vitals.is_some_and(|v| !v.is_dead &&
+                (v.health > 0 || (obstacle.kind == ObstacleKind::CollisionAsteroid &&
+                    v.health == 0 && self.asteroid_delayed_kills.contains_key(&obstacle.entity_id)))))
         {
             return Err(CombatWorldError::InvalidObstacle);
         }

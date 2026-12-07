@@ -221,6 +221,8 @@ internal static class NativePhysicalSceneExporter
         public bool timer_start_immediate;
         public bool has_entered_map, has_touched_map_border;
         public long shard_family_id;
+        public bool is_delay_killed;
+        public float delay_kill_timer_elapsed;
         public int layer;
         public bool is_shard;
         // Original StaticObstacle.KillsShipsOnContact belongs to the
@@ -1540,8 +1542,10 @@ internal static class NativePhysicalSceneExporter
         }
         else if (obstacle is CollisionAsteroid full)
         {
-            if (full.IsDelayKilled ||
-                full.Health <= 0 || full.Health > full.EffectiveMaxHealth ||
+            float delayKillTimerElapsed = 0f;
+            if ((full.IsDelayKilled && !full.TryCopyNativeDelayKillState(out delayKillTimerElapsed)) ||
+                (full.IsDelayKilled ? full.Health != 0 : full.Health <= 0) ||
+                full.Health > full.EffectiveMaxHealth ||
                 !prefab.name.StartsWith("Asteroid ", StringComparison.Ordinal) ||
                 !int.TryParse(
                     prefab.name.Substring("Asteroid ".Length),
@@ -1564,6 +1568,8 @@ internal static class NativePhysicalSceneExporter
             entity.is_shard = full.IsShard;
             entity.has_entered_map = full.HasEnteredMap;
             entity.has_touched_map_border = full.HasTouchedMapBorder;
+            entity.is_delay_killed = full.IsDelayKilled;
+            entity.delay_kill_timer_elapsed = delayKillTimerElapsed;
             if (full.IsShard)
             {
                 long familyId = full.Id;

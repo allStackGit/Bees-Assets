@@ -96,6 +96,14 @@ namespace Assets.Scripts.Entities
         protected ScaledTimer _delayKillTimer = new ScaledTimer();
         private ScaledTimer _collisionAnimation = new ScaledTimer();
 
+        public bool TryCopyNativeDelayKillState(out float elapsed)
+        {
+            elapsed = _delayKillTimer.Elapsed;
+            return IsDelayKilled && !_delayKillTimer.IsCanceled &&
+                Mathf.Abs(_delayKillTimer.Length - 0.35f) <= 0.0001f &&
+                !float.IsNaN(elapsed) && !float.IsInfinity(elapsed) && elapsed >= 0f;
+        }
+
         /// <summary>
         /// When the asteroid got killed in a collision with another asteroid. This calls the asteroid explosion animation, and spawns the asteroid pieces.
         /// A little bit later but before the animation finishes, the asteroids are killed.

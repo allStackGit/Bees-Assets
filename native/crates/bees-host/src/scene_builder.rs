@@ -173,6 +173,8 @@ pub enum NativeAuthoredEntity {
         health: i32,
         effective_max_health: i32,
         is_shard: bool,
+        is_delay_killed: bool,
+        delay_kill_timer_elapsed: f32,
         has_entered_map: bool,
         has_touched_map_border: bool,
         shard_family_id: Option<i64>,
@@ -680,13 +682,14 @@ impl NativeSceneAssets {
                 NativeAuthoredEntity::FullCollisionAsteroid {
                     entity_id, profile, pose, velocity,
                     angular_velocity_degrees, health, effective_max_health,
-                    is_shard, has_entered_map, has_touched_map_border,
+                    is_shard, is_delay_killed, delay_kill_timer_elapsed,
+                    has_entered_map, has_touched_map_border,
                     shard_family_id,
                 } => {
                     combat.spawn_authored_full_collision_asteroid(
                         entity_id, profile, pose, velocity,
                         angular_velocity_degrees, health, effective_max_health,
-                        is_shard,
+                        is_shard, is_delay_killed, delay_kill_timer_elapsed,
                     ).map_err(NativeSceneBuildError::Combat)?;
                     combat.restore_asteroid_border_state(entity_id,
                         bees_sim::combat_world::AsteroidBorderState {

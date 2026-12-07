@@ -1522,6 +1522,8 @@ impl NativePhysicalScene {
                 health: asteroid.effective_max_health,
                 effective_max_health: asteroid.effective_max_health,
                 is_shard: false,
+                is_delay_killed: false,
+                delay_kill_timer_elapsed: 0.0,
                 has_entered_map: false,
                 has_touched_map_border: false,
                 shard_family_id: None,
