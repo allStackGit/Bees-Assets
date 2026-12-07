@@ -1242,6 +1242,8 @@ impl NativePhysicalScene {
                     targeting_passes: 0,
                     ready_to_fire: false,
                     is_aligned_with_target: false,
+                    is_rl_controlled: false,
+                    rl_fire_requested: false,
                     manual_target: None,
                     target_ship_id: None,
                     target_asteroid_id: None,

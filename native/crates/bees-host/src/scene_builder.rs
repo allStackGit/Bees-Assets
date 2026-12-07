@@ -114,6 +114,8 @@ pub struct NativeAuthoredTurret {
     pub targeting_passes: u8,
     pub ready_to_fire: bool,
     pub is_aligned_with_target: bool,
+    pub is_rl_controlled: bool,
+    pub rl_fire_requested: bool,
     pub manual_target: Option<Vec2>,
     pub target_ship_id: Option<i64>,
     pub target_asteroid_id: Option<i64>,
@@ -1012,6 +1014,7 @@ pub(crate) fn spawn_authored_ship(
         combat.restore_turret_targeting_state(
             ship.entity_id, turret.slot, turret.targeting_passes,
             turret.ready_to_fire, turret.is_aligned_with_target,
+            turret.is_rl_controlled, turret.rl_fire_requested,
             turret.target_point, turret.targeting_timer_elapsed,
         ).map_err(NativeSceneBuildError::Combat)?;
         if let Some(target) = turret.manual_target {

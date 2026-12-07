@@ -1080,6 +1080,8 @@ struct UnityTurret {
     #[serde(default)]
     is_rl_controlled: bool,
     #[serde(default)]
+    rl_fire_requested: bool,
+    #[serde(default)]
     target_ship_id: i64,
     #[serde(default)]
     target_asteroid_id: i64,
@@ -6565,6 +6567,8 @@ impl NativePhysicalScene {
                     weapon.targeting_passes > 3 ||
                     weapon.target_ship_id < 0 ||
                     (weapon.is_firing_manually && weapon.target_ship_id != 0) ||
+                    (weapon.rl_fire_requested && !weapon.is_rl_controlled) ||
+                    (weapon.is_rl_controlled && !ship.is_rl_policy_controlled) ||
                     (weapon.target_ship_id > 0 &&
                         source_ship_sides.get(&weapon.target_ship_id)
                             .is_none_or(|&side| side == ship.side)) ||
@@ -6618,6 +6622,8 @@ impl NativePhysicalScene {
                     targeting_passes: weapon.targeting_passes,
                     ready_to_fire: weapon.ready_to_fire,
                     is_aligned_with_target: weapon.is_aligned_with_target,
+                    is_rl_controlled: weapon.is_rl_controlled,
+                    rl_fire_requested: weapon.rl_fire_requested,
                     manual_target: (weapon.is_firing_manually &&
                         !weapon.is_rl_controlled).then_some(weapon.target_point.into_vec()),
                     target_ship_id: (weapon.target_ship_id > 0)

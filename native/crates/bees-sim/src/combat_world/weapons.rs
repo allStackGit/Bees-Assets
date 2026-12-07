@@ -417,6 +417,8 @@ impl CombatWorld {
         targeting_passes: u8,
         ready_to_fire: bool,
         is_aligned_with_target: bool,
+        is_rl_controlled: bool,
+        fire_requested: bool,
         target_world: Vec2,
         timer_elapsed_seconds: f32,
     ) -> Result<(), CombatWorldError> {
@@ -431,6 +433,8 @@ impl CombatWorld {
         mount.state.targeting_passes = targeting_passes;
         mount.state.ready_to_fire = ready_to_fire;
         mount.state.is_aligned_with_target = is_aligned_with_target;
+        mount.state.is_rl_controlled = is_rl_controlled;
+        mount.state.fire_requested = fire_requested;
         mount.state.target_world = target_world;
         mount.timer.elapsed_seconds = timer_elapsed_seconds;
         Ok(())
