@@ -1872,6 +1872,15 @@ where
         // Requests use their ORIGINAL connection allocator.
         scratch.issue.clear();
         scratch.home.clear();
+        // Preserve the former bounded first-pulse reservation. Once the
+        // high-water mark is reached, later timer beats reuse it directly.
+        let request_capacity = max_new_requests.min(64);
+        if scratch.issue.capacity() < request_capacity {
+            scratch.issue.reserve(request_capacity);
+        }
+        if scratch.staged.capacity() < request_capacity {
+            scratch.staged.reserve(request_capacity);
+        }
         let issue = &mut scratch.issue;
         let home = &mut scratch.home;
         for index in 0..self.simulation.world_count() {
