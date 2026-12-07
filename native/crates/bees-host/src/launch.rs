@@ -4667,6 +4667,24 @@ fn run_session_with_freeplay_access(
     round_archive: NativeRoundArchive<'_>,
     #[cfg(feature = "client")] freeplay: Option<&FreeplayRosterAccess<'_>>,
 ) -> Result<(), Box<dyn Error>> {
+    #[cfg(feature = "client")]
+    if play && view && matches!(round_archive,
+        NativeRoundArchive::QuickBattle |
+        NativeRoundArchive::GeneratedBattle |
+        NativeRoundArchive::SavedFreeplay { .. })
+    {
+        let save_root = output.as_deref().and_then(|path|
+            path.ancestors().find(|ancestor|
+                ancestor.file_name().is_some_and(|name| name == "battles"))
+                .and_then(Path::parent));
+        if let Some(save_root) = save_root {
+            if let Ok(mut controls) =
+                bees_host::presentation::NativeControls::load_for_profile(Some(save_root))
+            {
+                controls.mark_played_before();
+            }
+        }
+    }
     let mut config_path = config_path.canonicalize()?;
     let mut replay_number = 0_u64;
     let mut source_output = output.clone();
@@ -10597,9 +10615,6 @@ fn run_library_quick_battle_with_freeplay(
     sources: &OriginalGameSources, round_archive: NativeRoundArchive<'_>,
     freeplay: Option<&FreeplayRosterAccess<'_>>,
 ) -> Result<(), Box<dyn Error>> {
-    if let Ok(mut controls) = bees_host::presentation::NativeControls::load_for_profile(Some(save_root)) {
-        controls.mark_played_before();
-    }
     let root = save_root.join("battles").join(game_id);
     // Non-checkpointed quick battles remain independent: they can launch
     // in parallel and keep their original replay-recording behavior.
