@@ -1204,7 +1204,7 @@ internal sealed class RlOneVsOneEpisodeCoordinator : MonoBehaviour
         _episodeNumber++;
         _beeTeamId = GetPolicyTeamIdForSide(level, beeSide, _episodeNumber);
         _humanTeamId = GetPolicyTeamIdForSide(level, humanSide, _episodeNumber);
-        _episodeStartedAt = Time.time;
+        _episodeStartedAt = _level.SimulationTime;
         _beeStartingTsv = beeStartingTsv;
         _humanStartingTsv = humanStartingTsv;
         _beeShotsThisEpisode = 0;
@@ -2001,7 +2001,7 @@ internal sealed class RlOneVsOneEpisodeCoordinator : MonoBehaviour
         return -1;
     }
 
-    private float ElapsedEpisodeSeconds => Mathf.Max(0f, Time.time - _episodeStartedAt);
+    private float ElapsedEpisodeSeconds => Mathf.Max(0f, (_level != null ? _level.SimulationTime : Time.time) - _episodeStartedAt);
 
     private static int CountActiveShips(List<Ship> ships)
     {
