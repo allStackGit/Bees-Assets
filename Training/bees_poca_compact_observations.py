@@ -758,6 +758,103 @@ class CompactObservationPool:
 
 
 
+class SegmentedCompactObservationPool(CompactObservationPool):
+    """Logical focal/group row order over existing immutable CPU blocks.
+
+    Avoid allocating a second full observation pool. Only a selected
+    minibatch (or an explicitly admitted GPU replica) is gathered.
+    """
+    def __init__(self, pools, source, rows):
+        self.pools = tuple(pools)
+        self.source = np.asarray(source,dtype=np.int32)
+        self.rows = np.asarray(rows,dtype=np.int32)
+        self.width = self.pools[0].width
+        self.blocks = self.pools[0].blocks
+        self.weapon_index = None
+        self.feature_counts = None
+        counts = np.empty(len(self.rows),dtype=np.int64)
+        for i,pool in enumerate(self.pools):
+            selected = np.flatnonzero(self.source==i)
+            local = self.rows[selected]
+            counts[selected] = pool.offsets[local+1]-pool.offsets[local]
+        self.offsets = np.empty(len(counts)+1,dtype=np.int64)
+        self.offsets[0] = 0
+        np.cumsum(counts,out=self.offsets[1:])
+
+    @property
+    def device(self):
+        return torch.device("cpu")
+
+    @property
+    def dtype(self):
+        return torch.float32
+
+    @property
+    def nbytes(self):
+        return (sum(pool.nbytes for pool in self.pools)+self.source.nbytes
+                +self.rows.nbytes+self.offsets.nbytes)
+
+    @property
+    def device_bytes(self):
+        return int(self.offsets[-1])*(BLOCK*4+2)+BLOCK*4+self.offsets.nbytes
+
+    def subset(self, ids, device=None, *, pin=False, keep_metadata=False):
+        ids = np.asarray(ids,dtype=np.int64)
+        target = torch.device("cpu") if device is None else torch.device(device)
+        counts = self.offsets[ids+1]-self.offsets[ids]
+        offsets = np.empty(len(ids)+1,dtype=np.int64)
+        offsets[0] = 0
+        np.cumsum(counts,out=offsets[1:])
+        positions = np.empty(int(offsets[-1]),dtype=np.uint16)
+        values = torch.empty((len(positions)+1,BLOCK),dtype=torch.float32,
+                             device=target,pin_memory=pin and target.type=="cpu")
+        values[-1].zero_()
+        owners = self.source[ids]
+        order = np.argsort(owners,kind="stable")
+        boundaries = np.flatnonzero(np.diff(owners[order]))+1
+        for group in np.split(order,boundaries):
+            if not len(group):
+                continue
+            pool = self.pools[int(owners[group[0]])]
+            for start in range(0,len(group),CHUNK_ROWS):
+                selected = group[start:start+CHUNK_ROWS]
+                local = self.rows[ids[selected]]
+                sizes,local_offsets,packed = pool._selection(local)
+                destination = np.repeat(offsets[selected]-local_offsets[:-1],sizes)
+                destination += np.arange(len(packed),dtype=np.int64)
+                positions[destination] = pool.positions[packed]
+                if target.type=="cpu":
+                    values.numpy()[destination] = pool.values.detach().numpy()[packed]
+                else:
+                    source = pool.values.index_select(0,torch.from_numpy(packed))
+                    values.index_copy_(0,torch.from_numpy(destination).to(target),
+                                       transfer_tensor(source,target))
+        result = CompactObservationPool(self.width,offsets,positions,values)
+        if keep_metadata:
+            if self.weapon_index is not None:
+                result.weapon_index = self.weapon_index.subset(ids)
+            if self.feature_counts is not None:
+                result.feature_counts = self.feature_counts[ids]
+        return result
+
+    def to(self, device):
+        if torch.device(device)==self.device:
+            return self
+        return self.subset(np.arange(len(self),dtype=np.int64),device,
+                           keep_metadata=True)
+
+    def encoder_features(self, plan, device, ids=None):
+        if ids is None:
+            ids = np.arange(len(self),dtype=np.int64)
+        selected = self.subset(ids,pin=torch.device(device).type=="cuda")
+        return selected.encoder_features(plan,device)
+
+    def materialize(self, device, *, non_blocking=False):
+        selected = self.subset(np.arange(len(self),dtype=np.int64),
+                               pin=non_blocking and torch.device(device).type=="cuda")
+        return selected.materialize(device,non_blocking=non_blocking)
+
+
 class _CompactRowOwner:
     """One redirectable reference per staged pool, not per observation."""
 
@@ -1010,6 +1107,44 @@ class PreparedObservationChunks:
         self.weapon_metadata_bytes = 0
         for chunk in self.chunks:
             chunk.pop("weapon_ids",None)
+
+    def finish_segmented(self):
+        """Retain the original blocks; assemble only narrow row metadata."""
+        if not self.chunks:
+            return None
+        pools = [part["pool"] for part in self.chunks]
+        total = sum(map(len,pools))
+        source = np.empty(total,dtype=np.int32)
+        rows = np.empty(total,dtype=np.int32)
+        limits = {name:max(part["limits"][name] for part in self.chunks)
+                  for name in self.chunks[0]["limits"]}
+        presence = {name:np.empty((total,limits.get(name,mask.shape[1])),dtype=mask.dtype)
+                    for name,mask in self.chunks[0]["presence"].items()}
+        maximum = max(part["groups"].shape[1] for part in self.chunks)
+        groups = np.full((self.rows,maximum),-1,dtype=np.int32)
+        focal,extra = 0,self.rows
+        for index,part in enumerate(self.chunks):
+            count = part["rows"]
+            pool = part["pool"]
+            tail = len(pool)-count
+            for first,last,lo,hi in ((focal,focal+count,0,count),
+                                     (extra,extra+tail,count,len(pool))):
+                source[first:last] = index
+                rows[first:last] = np.arange(lo,hi,dtype=np.int32)
+                for name,mask in presence.items():
+                    mask[first:last] = part["presence"][name][lo:hi,:mask.shape[1]]
+            local = part["groups"]
+            valid = local>=0
+            dest = groups[focal:focal+count,:local.shape[1]]
+            ids = local[valid]
+            dest[valid] = np.where(ids<count,ids+focal,ids-count+extra)
+            focal += count
+            extra += tail
+        pool = SegmentedCompactObservationPool(pools,source,rows)
+        pool.prepare_feature_counts(presence)
+        return {"pool":pool,"presence":presence,"groups":groups,"limits":limits,
+                "movement":np.concatenate([part["movement"] for part in self.chunks]),
+                "faction":np.concatenate([part["faction"] for part in self.chunks])}
 
     def finish(self):
         """Copy compact blocks once; never allocate a full-width observation matrix."""

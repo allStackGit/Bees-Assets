@@ -4192,20 +4192,25 @@ def _take_prepared_poca_observations(policy, buffer, size, groupmate_counts):
     # finish() copies compressed blocks, not the full dense observation
     # matrix. Reserve for that bounded copy rather than demand room for
     # the much larger cache which this path is intended to avoid.
-    if (available is not None and prepared.nbytes >
-            max(0,available-512*1024**2)):
-        return None
-    try:
-        result = prepared.finish()
-    except (MemoryError,RuntimeError):
-        return None
+    result = None
+    if available is None or prepared.nbytes <= max(0,available-512*1024**2):
+        try:
+            result = prepared.finish()
+        except (MemoryError,RuntimeError):
+            pass
+    if result is None:
+        # A second complete compact allocation is optional. Keep the
+        # existing immutable chunks and gather only selected PPO rows.
+        result = prepared.finish_segmented()
+        print(f"[Bees PPO compact] using segmented storage rows={size}",flush=True)
     if result is None or not np.array_equal((result["groups"]>=0).sum(axis=1),groupmate_counts):
         return None
     try:
-        rebase_completed_observation_rows(
-            buffer, result["pool"], result.pop("row_maps"),
-            source_pools=(part["pool"] for part in prepared.chunks),
-        )
+        if "row_maps" in result:
+            rebase_completed_observation_rows(
+                buffer, result["pool"], result.pop("row_maps"),
+                source_pools=(part["pool"] for part in prepared.chunks),
+            )
     except MemoryError:
         # Partial rebasing is lossless. Keep the valid compact optimizer
         # cache instead of allocating a wide fallback under memory pressure.
