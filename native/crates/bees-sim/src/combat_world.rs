@@ -5292,36 +5292,42 @@ impl CombatWorld {
         self.add_obstacle(obstacle, body)
     }
 
-    /// Spawn live Unity-authored polygon paths without a prefab catalog entry.
-    /// Preserve every collider island, its exact source layer and obstacle kind.
-    pub fn spawn_live_polygon_obstacle(
+    /// Spawn any live Unity-authored static collider through the shared
+    /// physics body and obstacle registries. Geometry is validated once at
+    /// import and shared as an immutable ShipShape across native worlds.
+    pub fn spawn_live_static_geometry_obstacle(
         &mut self, entity_id: i64, pose: Pose, layer: u8,
-        kind: ObstacleKind, paths: Vec<Vec<Vec2>>,
+        kind: ObstacleKind, shape: ShipShape,
     ) -> Result<(), CombatWorldError> {
         if !matches!(kind, ObstacleKind::StaticObstacle | ObstacleKind::MapBorder) {
             return Err(CombatWorldError::InvalidObstacle);
         }
-        let shape = crate::polygon_obstacle_assets::live_polygon_shape(paths)
-            .map_err(|_| CombatWorldError::InvalidObstacle)?;
         let body = ObstacleBody::new(entity_id, pose, layer, shape, Vec2::ZERO, 0.0)?;
         let obstacle = CombatObstacle { entity_id, kind, vitals: None, size_class: 0 };
         self.add_obstacle(obstacle, body)
     }
 
-    /// Spawn a live Unity circle without requiring a prefab catalog entry.
+    /// Existing native-authored path adapter; all collider types converge on
+    /// the same validated live-shape registration path.
+    pub fn spawn_live_polygon_obstacle(
+        &mut self, entity_id: i64, pose: Pose, layer: u8,
+        kind: ObstacleKind, paths: Vec<Vec<Vec2>>,
+    ) -> Result<(), CombatWorldError> {
+        let shape = crate::polygon_obstacle_assets::live_polygon_shape(paths)
+            .map_err(|_| CombatWorldError::InvalidObstacle)?;
+        self.spawn_live_static_geometry_obstacle(entity_id, pose, layer, kind, shape)
+    }
+
     pub fn spawn_live_circle_obstacle(
         &mut self, entity_id: i64, pose: Pose, layer: u8,
         kind: ObstacleKind, offset: Vec2, radius: f32,
     ) -> Result<(), CombatWorldError> {
-        if !matches!(kind, ObstacleKind::StaticObstacle | ObstacleKind::MapBorder) ||
-            !offset.is_finite() || !radius.is_finite() || radius <= 0.0
-        {
+        if !offset.is_finite() || !radius.is_finite() || radius <= 0.0 {
             return Err(CombatWorldError::InvalidObstacle);
         }
-        let body = ObstacleBody::new(entity_id, pose, layer,
-            ShipShape::Circle { offset, radius }, Vec2::ZERO, 0.0)?;
-        let obstacle = CombatObstacle { entity_id, kind, vitals: None, size_class: 0 };
-        self.add_obstacle(obstacle, body)
+        self.spawn_live_static_geometry_obstacle(
+            entity_id, pose, layer, kind, ShipShape::Circle { offset, radius },
+        )
     }
 
     /// Obstacles use the same world-local geometry and collision matrix

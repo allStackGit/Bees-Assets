@@ -118,27 +118,18 @@ pub(crate) fn authored_obstacle_bodies(
                     body
                 }
                 NativeAuthoredEntity::StaticGeometryObstacle {
-                    entity_id, obstacle_kind, collision_layer, pose, live_paths, live_circle, ..
+                    entity_id, obstacle_kind, collision_layer, pose, live_shape, ..
                 } => {
                     if *obstacle_kind != ObstacleKind::StaticObstacle { continue; }
-                    let body = if let Some((offset, radius)) = live_circle {
-                        let pose = pose.ok_or("Native level live circle has no pose")?;
+                    if let Some(shape) = live_shape {
+                        let pose = pose.ok_or("Native level live static geometry has no pose")?;
                         ObstacleBody::new(*entity_id, pose, *collision_layer,
-                            bees_sim::collision::ShipShape::Circle { offset: *offset, radius: *radius },
-                            Vec2::ZERO, 0.0)
-                            .map_err(|_| "Native level circle obstacle has invalid geometry")?
-                    } else if let Some(paths) = live_paths {
-                        let shape = bees_sim::polygon_obstacle_assets::live_polygon_shape(paths.clone())
-                            .map_err(|_| "Native level polygon obstacle has invalid geometry")?;
-                        let pose = pose.ok_or("Native level live polygon has no pose")?;
-                        ObstacleBody::new(*entity_id, pose, *collision_layer,
-                            shape, Vec2::ZERO, 0.0)
-                            .map_err(|_| "Native level polygon obstacle has invalid geometry")?
+                            shape.clone(), Vec2::ZERO, 0.0)
+                            .map_err(|_| "Native level static geometry has invalid shape")?
                     } else {
                         polygons.prepare_spawn(*entity_id, *pose)
                             .map_err(|_| "Native level polygon obstacle has invalid geometry")?.1
-                    };
-                    body
+                    }
                 }
                 NativeAuthoredEntity::MapObject { body, .. } |
                 NativeAuthoredEntity::MiningAsteroid { body, .. } => body.clone(),
@@ -226,21 +217,15 @@ pub(crate) fn repair_titania1_fire_tank_links(
     }
     for entity in entities.iter() {
         let NativeAuthoredEntity::StaticGeometryObstacle {
-            entity_id, obstacle_kind, collision_layer, pose, live_paths, live_circle, ..
+            entity_id, obstacle_kind, collision_layer, pose, live_shape, ..
         } = entity else { continue; };
         if *obstacle_kind != ObstacleKind::MapBorder { continue; }
-        let pose = pose.ok_or("Native level map border polygon has no pose")?;
-        let shape = if let Some((offset, radius)) = live_circle {
-            bees_sim::collision::ShipShape::Circle { offset: *offset, radius: *radius }
-        } else {
-            let paths = live_paths.as_ref()
-                .ok_or("Native level map border lacks live polygon geometry")?;
-            bees_sim::polygon_obstacle_assets::live_polygon_shape(paths.clone())
-                .map_err(|_| "Native level border polygon has invalid geometry")?
-        };
+        let pose = pose.ok_or("Native level map border has no pose")?;
+        let shape = live_shape.as_ref()
+            .ok_or("Native level map border has no live collider shape")?.clone();
         let body = ObstacleBody::new(*entity_id, pose, *collision_layer,
             shape, Vec2::ZERO, 0.0)
-            .map_err(|_| "Native level border polygon has invalid geometry")?;
+            .map_err(|_| "Native level map border has invalid geometry")?;
         if body.active { candidates.push((body.id, body.pose.position)); }
     }
     for entity in entities.iter() {

@@ -3066,26 +3066,17 @@ impl NativePhysicalScene {
                     }
                 }
                 NativeAuthoredEntity::StaticGeometryObstacle {
-                    entity_id, collision_layer, pose, live_paths, live_circle, ..
+                    entity_id, collision_layer, pose, live_shape, ..
                 } => {
                     let catalog = assets.polygon_catalog();
-                    if let Some((offset, radius)) = live_circle {
-                        let position = pose.ok_or(invalid("Stage circle lacks its world transform"))?;
-                        let shape = ShipShape::Circle { offset: *offset, radius: *radius };
-                        bees_sim::physics::ObstacleBody::new(
-                            *entity_id, position, *collision_layer, shape,
-                            Vec2::ZERO, 0.0,
-                        ).map_err(|_| invalid("Stage circle collider is invalid"))?
-                    } else if let Some(paths) = live_paths {
+                    if let Some(shape) = live_shape {
                         let position = pose.ok_or(invalid(
-                            "Stage polygon lacks its world transform",
+                            "Stage static collider lacks its world transform",
                         ))?;
-                        let shape = bees_sim::polygon_obstacle_assets::live_polygon_shape(paths.clone())
-                            .map_err(|_| invalid("Stage polygon collider is invalid"))?;
                         bees_sim::physics::ObstacleBody::new(
-                            *entity_id, position, *collision_layer, shape,
+                            *entity_id, position, *collision_layer, shape.clone(),
                             Vec2::ZERO, 0.0,
-                        ).map_err(|_| invalid("Stage polygon collider is invalid"))?
+                        ).map_err(|_| invalid("Stage static collider is invalid"))?
                     } else {
                         catalog.prepare_spawn(*entity_id, *pose)
                             .map_err(|_| invalid("Stage polygon collider is invalid"))?.1
@@ -5249,6 +5240,10 @@ impl NativePhysicalScene {
             self.source_static_discovery_values
                 .insert(placement.entity_id,
                     placement.authored_health.unwrap_or(authored_health).max(1));
+            let live_shape = placement.resolved_paths(polygons)?
+                .map(|paths| bees_sim::polygon_obstacle_assets::live_polygon_shape(paths)
+                    .map_err(|_| invalid("native polygon collider vertices are invalid")))
+                .transpose()?;
             self.entities.push(NativeAuthoredEntity::StaticGeometryObstacle {
                 entity_id: placement.entity_id,
                 obstacle_kind: ObstacleKind::StaticObstacle,
@@ -5258,8 +5253,7 @@ impl NativePhysicalScene {
                     position: Vec2::new(placement.position[0], placement.position[1]),
                     rotation_degrees: placement.rotation_degrees,
                 }),
-                live_paths: placement.resolved_paths(polygons)?,
-                live_circle: None,
+                live_shape,
                 source_terrain_visual: placement.source_terrain_visual,
             });
         }
@@ -5273,8 +5267,7 @@ impl NativePhysicalScene {
                 obstacle_kind: ObstacleKind::StaticObstacle,
                 collision_layer: placement.layer,
                 pose: Some(pose),
-                live_paths: None,
-                live_circle: Some((Vec2::new(placement.local_offset[0], placement.local_offset[1]), placement.radius)),
+                live_shape: Some(placement.shape()),
                 kills_ships_on_contact: placement.kills_ships_on_contact,
                 source_terrain_visual: None,
             });
@@ -7279,8 +7272,10 @@ impl NativePhysicalScene {
                         obstacle_kind,
                         collision_layer: obstacle.layer,
                         pose: Some(pose),
-                        live_paths: Some(paths),
-                        live_circle: None,
+                        live_shape: Some(
+                            bees_sim::polygon_obstacle_assets::live_polygon_shape(paths)
+                                .map_err(|_| NativeSnapshotError::InvalidObstacle(obstacle.entity_id))?,
+                        ),
                         kills_ships_on_contact: obstacle.kills_ships_on_contact,
                         source_terrain_visual: None,
                     }
@@ -7307,8 +7302,10 @@ impl NativePhysicalScene {
                         obstacle_kind,
                         collision_layer: obstacle.layer,
                         pose: Some(pose),
-                        live_paths: None,
-                        live_circle: Some((obstacle.circle_offset.into_vec(), obstacle.circle_radius)),
+                        live_shape: Some(ShipShape::Circle {
+                            offset: obstacle.circle_offset.into_vec(),
+                            radius: obstacle.circle_radius,
+                        }),
                         kills_ships_on_contact: obstacle.kills_ships_on_contact,
                         source_terrain_visual: None,
                     }

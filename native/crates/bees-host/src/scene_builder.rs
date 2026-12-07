@@ -158,11 +158,9 @@ pub enum NativeAuthoredEntity {
         obstacle_kind: ObstacleKind,
         collision_layer: u8,
         pose: Option<Pose>,
-        /// Original source PolygonCollider2D paths in owning obstacle-local
-        /// coordinates. Paths stay separate to preserve disjoint islands.
-        live_paths: Option<Vec<Vec<Vec2>>>,
-        /// Exact circular collider for custom live Unity obstacles.
-        live_circle: Option<(Vec2, f32)>,
+        /// Exact source collider in owning-obstacle local coordinates.
+        /// Compound polygons retain separate islands; circles remain exact.
+        live_shape: Option<ShipShape>,
         kills_ships_on_contact: bool,
         source_terrain_visual: Option<u8>,
     },
@@ -762,23 +760,15 @@ impl NativeSceneAssets {
                         .map_err(NativeSceneBuildError::Combat)?;
                 }
                 NativeAuthoredEntity::StaticGeometryObstacle {
-                    entity_id, obstacle_kind, collision_layer, pose, live_paths,
-                    live_circle,
+                    entity_id, obstacle_kind, collision_layer, pose, live_shape,
                     kills_ships_on_contact, source_terrain_visual,
                 } => {
-                    if let Some((offset, radius)) = live_circle {
+                    if let Some(shape) = live_shape {
                         let pose = pose.ok_or(
                             NativeSceneBuildError::MissingLivePolygonPose(entity_id)
                         )?;
-                        combat.spawn_live_circle_obstacle(
-                            entity_id, pose, collision_layer, obstacle_kind, offset, radius,
-                        ).map_err(NativeSceneBuildError::Combat)?;
-                    } else if let Some(paths) = live_paths {
-                        let pose = pose.ok_or(
-                            NativeSceneBuildError::MissingLivePolygonPose(entity_id)
-                        )?;
-                        combat.spawn_live_polygon_obstacle(
-                            entity_id, pose, collision_layer, obstacle_kind, paths,
+                        combat.spawn_live_static_geometry_obstacle(
+                            entity_id, pose, collision_layer, obstacle_kind, shape,
                         ).map_err(NativeSceneBuildError::Combat)?;
                     } else {
                         combat.spawn_polygon_obstacle(
