@@ -2090,6 +2090,8 @@ impl RunNetwork {
 struct RecordedNetwork {
     scheduler: NativeSourceCommandScheduler,
     levels: usize,
+    level_ids: Vec<i64>,
+    setup_complete_levels: HashSet<i64>,
     next_level: usize,
     pending_setup_hash: Option<i64>,
     /// The live socket pins the reconnect target and requires every
@@ -2111,6 +2113,8 @@ impl RecordedNetwork {
             .map_err(|error| contextual("recorded HiveMind first setup", error))?);
         Ok(Self {
             scheduler, levels: identities.len(), next_level: 0,
+            level_ids: levels.iter().map(|level| level.level_id).collect(),
+            setup_complete_levels: HashSet::new(),
             pending_setup_hash, server_game_id: config.reconnect_game_id,
             issue_source_commands: config.issue_source_commands,
             source_timer_rendered,
@@ -2130,6 +2134,11 @@ impl RecordedNetwork {
                     return Err(invalid(
                         "recorded HiveMind setup did not match the original connection or shared server Game",
                     ));
+                }
+                let level_id = *self.level_ids.get(self.next_level)
+                    .ok_or_else(|| invalid("recorded HiveMind setup acknowledged an unknown Level"))?;
+                if !self.setup_complete_levels.insert(level_id) {
+                    return Err(invalid("recorded HiveMind Level setup was acknowledged more than once"));
                 }
                 self.server_game_id = Some(server_game_id);
                 self.next_level += 1;
@@ -2170,13 +2179,15 @@ impl RecordedNetwork {
                 }
             }
             NativeTraceNetworkEvent::SourceTimer { level_ids, .. } => {
-                if !self.issue_source_commands || !self.source_timer_rendered ||
-                    self.pending_setup_hash.is_some()
+                if !self.issue_source_commands || !self.source_timer_rendered
                 {
                     return Err(invalid("recorded rendered HiveMind timer is not owned by this session"));
                 }
                 let due: std::collections::HashSet<_> =
                     level_ids.into_iter().map(i64::from).collect();
+                if due.iter().any(|id| !self.setup_complete_levels.contains(id)) {
+                    return Err(invalid("recorded rendered HiveMind timer targeted a Level before setup"));
+                }
                 host.issue_due_source_targeting_when_ready(
                     true, usize::MAX, |id| due.contains(&id),
                 ).map_err(|error| contextual("recorded rendered HiveMind timer", error))?;
@@ -2188,11 +2199,10 @@ impl RecordedNetwork {
     fn issue_due(&mut self, host: &mut RolloutHost) -> io::Result<u64> {
         if !self.issue_source_commands { return Ok(u64::MAX); }
         if self.source_timer_rendered { return Ok(u64::MAX); }
-        let ready = self.pending_setup_hash.is_none();
-        self.scheduler.issue_due_with_readiness(host, ready, ready)?;
-        if ready {
-            self.scheduler.rounds_until_next_pulse(host, true)
-        } else { Ok(u64::MAX) }
+        self.scheduler.issue_due_with_level_readiness(host, true, |id|
+            self.setup_complete_levels.contains(&id))?;
+        self.scheduler.rounds_until_next_pulse_with_level_readiness(host, |id|
+            self.setup_complete_levels.contains(&id))
     }
 }
 
@@ -17093,11 +17103,12 @@ fn run_battle(
             std::thread::sleep(Duration::from_millis(1));
             continue 'battle;
         }
-        let partially_ready = network.as_ref().is_some_and(|session|
-            session.setup_complete_levels.len() < session.levels.len());
-        if partially_ready && network.as_ref()
-            .is_some_and(|session| session.setup_complete_levels.is_empty())
-        {
+        let setup_progress = network.as_ref().map(|session|
+            (session.setup_complete_levels.len(), session.levels.len()))
+            .or_else(|| replay_network.as_ref().map(|session|
+                (session.setup_complete_levels.len(), session.level_ids.len())));
+        let partially_ready = setup_progress.is_some_and(|(ready, total)| ready < total);
+        if partially_ready && setup_progress.is_some_and(|(ready, _)| ready == 0) {
             std::thread::sleep(Duration::from_millis(1));
             continue 'battle;
         }
@@ -17580,7 +17591,10 @@ fn run_battle(
                 else { window.get() })) as u32, "window")?;
         let selected_worlds = network.as_ref().filter(|_| partially_ready).map(|session|
             config.levels.iter().map(|level|
-                session.setup_complete_levels.contains(&level.level_id)).collect::<Vec<_>>());
+                session.setup_complete_levels.contains(&level.level_id)).collect::<Vec<_>>())
+            .or_else(|| replay_network.as_ref().filter(|_| partially_ready).map(|session|
+                config.levels.iter().map(|level|
+                    session.setup_complete_levels.contains(&level.level_id)).collect::<Vec<_>>()));
         #[cfg(feature = "client")]
         if client.as_ref().is_some_and(|_| view) {
             for index in 0..host.simulation().world_count() {
