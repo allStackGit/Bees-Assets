@@ -8,6 +8,12 @@ namespace Assets.Scripts.Levels.Commands
         private Vector2 _position, _topRight, _bottomLeft;
         private Vector2 _ten = Vector2.one * 10;
 
+        public void ExportBounds(out Vector2 topLeft, out Vector2 bottomRight)
+        {
+            topLeft = new Vector2(_bottomLeft.x, _topRight.y);
+            bottomRight = new Vector2(_topRight.x, _bottomLeft.y);
+        }
+
         public void Execute(ConfigData.ShootingStrategyTypes shootingStrategy, long commandOutcomeId, long shootingStrategyOutcomeId, Vector2 topLeft, Vector2 bottomRight)
         {
             base.Execute(shootingStrategy, commandOutcomeId, shootingStrategyOutcomeId, true);

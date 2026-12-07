@@ -525,6 +525,8 @@ internal static class NativePhysicalSceneExporter
     {
         public string kind;
         public Vector2 destination;
+        public Vector2 top_left;
+        public Vector2 bottom_right;
         public float range;
         public long target_squad_item_id;
         public long target_entity_id;
@@ -1883,6 +1885,21 @@ internal static class NativePhysicalSceneExporter
             command.CommandType == ConfigData.CommandTypes.Hold &&
             !command.HasEnemy)
             return new SourceScriptedCommand { kind = "hold" };
+
+        if (command is Patrol patrol &&
+            command.CommandType == ConfigData.CommandTypes.Patrol &&
+            !command.HasEnemy)
+        {
+            patrol.ExportBounds(out Vector2 topLeft, out Vector2 bottomRight);
+            topLeft = level.Map.Transform.InverseTransformPoint(topLeft);
+            bottomRight = level.Map.Transform.InverseTransformPoint(bottomRight);
+            if (!IsFinite(topLeft.x) || !IsFinite(topLeft.y) ||
+                !IsFinite(bottomRight.x) || !IsFinite(bottomRight.y))
+                throw new InvalidOperationException("Scripted Patrol has non-finite bounds.");
+            return new SourceScriptedCommand {
+                kind = "patrol", top_left = topLeft, bottom_right = bottomRight,
+            };
+        }
 
         if (command is ClosestFriendly &&
             command.CommandType == ConfigData.CommandTypes.ClosestFriendly &&
