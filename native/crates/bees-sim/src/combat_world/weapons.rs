@@ -731,10 +731,29 @@ impl CombatWorld {
         Ok(count)
     }
 
-    pub fn set_game_map_object_fire(&mut self, ship_id: i64, target_id: i64)
+    pub fn set_game_map_object_fire(
+        &mut self, ship_id: i64, target_id: i64, require_faction_visibility: bool,
+    )
         -> Result<usize, CombatWorldError>
     {
+        // The rendered picker offers only this faction's range-visible
+        // MapObjects, but remote input is not trusted to have used that
+        // picker. Enforce the same discovery boundary at the world owner.
+        self.validate_game_manual_fire(ship_id, None)?;
+        let side = self.ship(ship_id)
+            .ok_or(CombatWorldError::UnknownShip)?.side;
         if self.map_object_aim_point(target_id).is_none() {
+            return Err(CombatWorldError::UnknownObstacle);
+        }
+        let visible = if require_faction_visibility {
+            self.range_visible_map_objects_by_side.get(&side)
+                .is_some_and(|objects| objects.contains(&target_id))
+        } else {
+            self.range_visible_map_objects.contains(&target_id)
+        };
+        if !visible {
+            // Keep unknown and undiscovered IDs indistinguishable at this
+            // client-controlled boundary.
             return Err(CombatWorldError::UnknownObstacle);
         }
         let mounts = self.set_game_manual_fire(ship_id, None)?;

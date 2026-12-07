@@ -789,6 +789,7 @@ impl NativePlayerFirePlan {
         let current = Self::prepare(world, self.world_id, self.episode_revision,
             self.selected_ship, self.target)?;
         if current.authority != self.authority { return Err(NativePlayerInputError::StaleWorld); }
+        let require_faction_visibility = world.state.metadata.player_fog_of_war_enabled();
         let mut weapons = 0;
         for member in &self.authority.members {
             let state = &mut world.state;
@@ -801,7 +802,9 @@ impl NativePlayerFirePlan {
                     state.combat.stop_ship_game_movement(member.ship_id)?;
                 }
                 match target_map_object_id {
-                    Some(target) => state.combat.set_game_map_object_fire(member.ship_id, target),
+                    Some(target) => state.combat.set_game_map_object_fire(
+                        member.ship_id, target, require_faction_visibility,
+                    ),
                     None => state.combat.set_game_manual_fire(member.ship_id, self.target),
                 }
             })();
