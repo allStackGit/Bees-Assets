@@ -97,6 +97,108 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
         self._shared_memory_lock = threading.Lock()
         self._idle_shared_memory = None
         self._shutdown_ingestion = False
+        self._local_listener = None
+
+    def start(self):
+        name = os.environ.get("BEES_LOCAL_UPLOAD_SOCKET")
+        if name and self.threaded_mode and self._local_listener is None:
+            from multiprocessing.connection import Listener
+            self._local_listener = Listener("\0"+name, family="AF_UNIX",
+                                            authkey=self.auth_token.encode("utf-8"),
+                                            backlog=32)
+            threading.Thread(target=self._accept_local_uploads,
+                             name="bees-local-upload-listener",daemon=True).start()
+        super().start()
+
+    def session_payload(self):
+        return dict(super().session_payload(),
+                    local_shared_trajectory_upload=self._local_listener is not None)
+
+    def _accept_local_uploads(self):
+        from multiprocessing import AuthenticationError
+        listener = self._local_listener
+        while not self._closed:
+            try:
+                conn = listener.accept()
+            except AuthenticationError:
+                continue
+            except (EOFError,OSError):
+                return
+            threading.Thread(target=self._serve_local_uploads,args=(conn,),
+                             name="bees-local-upload",daemon=True).start()
+
+    def _serve_local_uploads(self, conn):
+        from multiprocessing.reduction import recv_handle
+        from bees_wan_transport import LocalTrajectoryFrame, decode_trajectory_frame
+        try:
+            while not self._closed:
+                request = conn.recv()
+                if (not isinstance(request,tuple) or len(request)!=3
+                        or type(request[1]) is not int or not 0<=request[1]<=100000000
+                        or type(request[2]) is not int
+                        or not 0<request[2]<=base.MAX_DECOMPRESSED_PAYLOAD_BYTES):
+                    raise ValueError("Invalid local trajectory request.")
+                session,steps,size = request
+                frame = LocalTrajectoryFrame.receive(recv_handle(conn),size)
+                admission = None
+                decoder = False
+                mapping = payload = None
+                try:
+                    if session!=self.session_id:
+                        outcome=("session-changed","Local trajectory session changed.")
+                    else:
+                        deadline=time.monotonic()+2.0
+                        while True:
+                            reason=self.wait_upload_admission(steps,max(0.,deadline-time.monotonic()))
+                            if reason is not None:
+                                break
+                            decoder=self._upload_decode_slots.acquire(blocking=False)
+                            if not decoder:
+                                self.observe_upload_decoder_wait()
+                                decoder=self._upload_decode_slots.acquire(timeout=max(0.,deadline-time.monotonic()))
+                            if not decoder:
+                                reason="broker_queue"
+                                break
+                            admission,reason=self.reserve_decode_admission(steps)
+                            if reason is None:
+                                break
+                            self._upload_decode_slots.release()
+                            decoder=False
+                            if time.monotonic()>=deadline:
+                                break
+                        if reason is not None:
+                            self.observe_upload_rejection(reason)
+                            outcome=("backpressure",reason)
+                        else:
+                            mapping=frame.map()
+                            payload=decode_trajectory_frame(mapping,preserve_compact=True,admission_only=True)
+                            if not isinstance(payload,dict) or payload.get("session_id")!=session:
+                                raise ValueError("Local trajectory session identity differs.")
+                            count=self.submit_trajectory_batch(payload,serialized_payload=frame,
+                                                               decode_admission=admission)
+                            outcome=("accepted",count)
+                except base.ActorClaimRequiredError as exc:
+                    outcome=("actor-claim-required",str(exc))
+                except base.StaleActorStateError as exc:
+                    outcome=("stale-actor-state",str(exc))
+                except queue.Full:
+                    outcome=("backpressure","Local trajectory queue is full.")
+                except (ValueError,RuntimeError) as exc:
+                    outcome=("invalid-request",str(exc))
+                finally:
+                    # The admitted queue retains the sealed FD, never the
+                    # decoded Python graph. Dropping the mapping here is
+                    # safe even when a temporary NumPy view owns its lifetime.
+                    payload=mapping=frame=None
+                    if admission is not None:
+                        self.release_decode_admission(admission)
+                    if decoder:
+                        self._upload_decode_slots.release()
+                conn.send(outcome)
+        except (EOFError,OSError,ValueError):
+            pass
+        finally:
+            conn.close()
 
     def begin_graceful_shutdown(self):
         """Stop admitting trajectories while keeping checkpoint/control RPC available."""
@@ -142,9 +244,12 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
         started = time.perf_counter()
         multiple = isinstance(batches, (list, tuple))
         records = batches if multiple else (batches,)
+        from bees_wan_transport import LocalTrajectoryFrame
         fragments = []
+        retained = []
         frames = []
         total_payload_bytes = 0
+        local_payload_bytes = 0
         for batch in records:
             serialized = batch.get("serialized_payload")
             if serialized is None:
@@ -158,11 +263,17 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
                     if key != "serialized_payload"
                 }
                 is_worker_payload = True
-            frames.append(
-                (is_worker_payload, metadata, total_payload_bytes, len(serialized))
-            )
-            fragments.append(serialized)
-            total_payload_bytes += len(serialized)
+            if isinstance(serialized,LocalTrajectoryFrame):
+                # Pass only a broker-owned descriptor to the learner.
+                # Keep the FD alive until the learner acknowledges its
+                # read-only mapping; do not copy local payloads again.
+                frames.append((True,metadata,serialized.reader_path(),len(serialized)))
+                retained.append(serialized)
+                local_payload_bytes += len(serialized)
+            else:
+                frames.append((is_worker_payload,metadata,total_payload_bytes,len(serialized)))
+                fragments.append(serialized)
+                total_payload_bytes += len(serialized)
 
         header = pickle.dumps((multiple, frames), protocol=pickle.HIGHEST_PROTOCOL)
         serialized_seconds = time.perf_counter() - started
@@ -194,7 +305,7 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
                 offset = next_offset
             token = secrets.token_hex(16)
             with self._shared_memory_lock:
-                self._shared_memory_transfers[token] = shared
+                self._shared_memory_transfers[token] = (shared,retained)
         except BaseException:
             shared.close()
             shared.unlink()
@@ -203,6 +314,7 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
             "token": token,
             "name": shared.name,
             "bytes": header_end + total_payload_bytes,
+            "local_payload_bytes": local_payload_bytes,
             "batches": len(records),
             "serialization_seconds": serialized_seconds,
         }
@@ -250,7 +362,7 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
 
     def release_shared_memory(self, token: str):
         with self._shared_memory_lock:
-            shared = self._shared_memory_transfers.pop(token)
+            shared,retained = self._shared_memory_transfers.pop(token)
             if (self._idle_shared_memory is None and not self._closed
                     and shared.size <= 64 * 1024**2):
                 self._idle_shared_memory = shared
@@ -264,8 +376,11 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
         try:
             super().close()
         finally:
+            if self._local_listener is not None:
+                self._local_listener.close()
+                self._local_listener = None
             with self._shared_memory_lock:
-                remaining = list(self._shared_memory_transfers.values())
+                remaining = [shared for shared,_ in self._shared_memory_transfers.values()]
                 self._shared_memory_transfers.clear()
                 if self._idle_shared_memory is not None:
                     remaining.append(self._idle_shared_memory)
@@ -495,11 +610,27 @@ class IsolatedElasticWanBroker:
             multiple, frames = pickle.loads(view[8:header_end])
             restored = []
             for is_worker_payload, metadata, offset, length in frames:
-                first = header_end + offset
-                last = first + length
-                if length <= 0 or offset < 0 or last > size:
-                    raise ValueError("WAN shared-memory trajectory frame is invalid")
-                fragment = view[first:last]
+                local_mapping = None
+                if isinstance(offset,str):
+                    # This path is generated by the trusted broker, never
+                    # supplied by the remote actor. Its retained memfd is
+                    # immutable and remains open through our acknowledgment.
+                    if not is_worker_payload or length<=0:
+                        raise ValueError("Invalid local trajectory frame.")
+                    fd=os.open(offset,os.O_RDONLY|os.O_CLOEXEC)
+                    try:
+                        if os.fstat(fd).st_size!=length:
+                            raise ValueError("Local trajectory frame changed size.")
+                        local_mapping=mmap.mmap(fd,length,access=mmap.ACCESS_READ)
+                    finally:
+                        os.close(fd)
+                    fragment=memoryview(local_mapping)
+                else:
+                    first = header_end + offset
+                    last = first + length
+                    if length <= 0 or offset < 0 or last > size:
+                        raise ValueError("WAN shared-memory trajectory frame is invalid")
+                    fragment = view[first:last]
                 try:
                     if is_worker_payload:
                         from bees_wan_transport import decode_trajectory_frame
@@ -509,6 +640,8 @@ class IsolatedElasticWanBroker:
                         decoded = pickle.loads(fragment)
                 finally:
                     fragment.release()
+                    if local_mapping is not None:
+                        local_mapping.close()
                 if is_worker_payload:
                     # The broker already validated this exact serialized upload,
                     # and only retained policy-current batches for handoff.
@@ -532,7 +665,7 @@ class IsolatedElasticWanBroker:
             metrics = self._drain_metrics
             metrics["calls"] += 1
             metrics["batches"] += int(descriptor["batches"])
-            metrics["bytes"] += int(descriptor["bytes"])
+            metrics["bytes"] += int(descriptor["bytes"])+int(descriptor.get("local_payload_bytes",0))
             metrics["rpc_seconds"] += rpc_elapsed
             metrics["serialize_seconds"] += float(descriptor["serialization_seconds"])
             metrics["decode_seconds"] += finished - decode_started
