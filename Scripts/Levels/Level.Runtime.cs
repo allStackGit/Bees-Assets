@@ -107,7 +107,9 @@ namespace Assets.Scripts.Levels
             }
         }
 
-        public void UpdateTimers()
+        public void UpdateTimers() => UpdateTimers(SimulationDeltaTime);
+
+        internal void UpdateTimers(float deltaTime)
         {
             if (Timers.Count == 0)
             {
@@ -124,7 +126,7 @@ namespace Assets.Scripts.Levels
             for (_updateIndex = 0; _updateIndex < _loopTimers.Count; _updateIndex++)
             {
                 ScaledTimer timer = _loopTimers[_updateIndex];
-                if (timer.Update() && !timer.IsRecurring && !timer.IsCanceled)
+                if (timer.Update(deltaTime) && !timer.IsRecurring && !timer.IsCanceled)
                 {
                     CancelTimer(timer);
                 }
