@@ -405,29 +405,33 @@ internal sealed class RlOneVsOneAgent : Agent
         for (int levelIndex = 0; levelIndex < levels.Count; levelIndex++)
         {
             Level level = levels[levelIndex];
-            if (level == null || level.State == null)
-            {
-                continue;
-            }
+            if (level != null && !level.HasOwnedSimulationClock)
+                ProvisionArenaAgents(stage, level, Time.frameCount);
+        }
+    }
 
-            var options = RlOneVsOneTrainingBootstrap.OptionsFor(level);
-            if (Time.frameCount % options.DecisionPeriod != 0)
-                continue;
-            int beeSide = ConfigData.Configuration.BeeSide;
-            int humanSide = ConfigData.Configuration.HumanSide;
-            int beeRequired = Mathf.Max(options.ShipsPerSide, CountPolicyControlledShips(level, beeSide));
-            int humanRequired = Mathf.Max(options.ShipsPerSide, CountPolicyControlledShips(level, humanSide));
-            EnsureAgentCount(stage, level, beeSide, 0, beeRequired);
-            EnsureAgentCount(stage, level, beeSide, 1, beeRequired);
-            EnsureAgentCount(stage, level, humanSide, 0, humanRequired);
-            EnsureAgentCount(stage, level, humanSide, 1, humanRequired);
-            if (RlOneVsOneTrainingBootstrap.UsesHistoricalControllerSlots)
+    private static void ProvisionArenaAgents(Stage stage, Level level, int tick)
+    {
+        if (level.State == null || ConfigData.Configuration == null)
+            return;
+
+        var options = RlOneVsOneTrainingBootstrap.OptionsFor(level);
+        if (tick % options.DecisionPeriod != 0)
+            return;
+        int beeSide = ConfigData.Configuration.BeeSide;
+        int humanSide = ConfigData.Configuration.HumanSide;
+        int beeRequired = Mathf.Max(options.ShipsPerSide, CountPolicyControlledShips(level, beeSide));
+        int humanRequired = Mathf.Max(options.ShipsPerSide, CountPolicyControlledShips(level, humanSide));
+        EnsureAgentCount(stage, level, beeSide, 0, beeRequired);
+        EnsureAgentCount(stage, level, beeSide, 1, beeRequired);
+        EnsureAgentCount(stage, level, humanSide, 0, humanRequired);
+        EnsureAgentCount(stage, level, humanSide, 1, humanRequired);
+        if (RlOneVsOneTrainingBootstrap.UsesHistoricalControllerSlots)
+        {
+            for (int team = 2; team <= 3; team++)
             {
-                for (int team = 2; team <= 3; team++)
-                {
-                    EnsureAgentCount(stage, level, beeSide, team, beeRequired);
-                    EnsureAgentCount(stage, level, humanSide, team, humanRequired);
-                }
+                EnsureAgentCount(stage, level, beeSide, team, beeRequired);
+                EnsureAgentCount(stage, level, humanSide, team, humanRequired);
             }
         }
     }
@@ -540,20 +544,44 @@ internal sealed class RlOneVsOneAgent : Agent
 
     private void FixedUpdate()
     {
+        if (_level != null && _level.HasOwnedSimulationClock)
+            return;
         using var profile = global::RlTrainingStageProfile.Measure(global::RlTrainingStageProfile.Stage.AgentFixedUpdate);
         ProvisionAgentsForSpawnedShips(_stage);
+        if (AdvanceDecisionCounter())
+            RequestDecision();
+    }
+
+    private bool AdvanceDecisionCounter()
+    {
         if (_stage == null || !_stage.IsTrainingNueralNetwork || IsEpisodeConcluding ||
             !IsCurrentController() || !TryBindShip())
-        {
-            return;
-        }
+            return false;
 
         _decisionCounter++;
-        if (_decisionCounter >= RlOneVsOneTrainingBootstrap.OptionsFor(_level).DecisionPeriod)
+        if (_decisionCounter < RlOneVsOneTrainingBootstrap.OptionsFor(_level).DecisionPeriod)
+            return false;
+        _decisionCounter = 0;
+        RefreshFullTeamReward();
+        return true;
+    }
+
+    // The asynchronous arena transport must publish only these decisions,
+    // not call RequestDecision (which enters the process-global Academy).
+    // Call exactly once per owned fixed-step boundary.
+    internal static void CollectOwnedArenaDecisions(Level level, List<RlOneVsOneAgent> decisions)
+    {
+        if (level == null || !level.HasOwnedSimulationClock)
+            throw new InvalidOperationException("Decision collection requires an owned arena.");
+        using var profile = global::RlTrainingStageProfile.Measure(global::RlTrainingStageProfile.Stage.AgentFixedUpdate);
+        decisions.Clear();
+        ProvisionArenaAgents(level.Stage, level, level.SimulationFixedUpdates);
+        for (int i = 0; i < Instances.Count; i++)
         {
-            _decisionCounter = 0;
-            RefreshFullTeamReward();
-            RequestDecision();
+            var agent = Instances[i];
+            if (agent != null && agent._level == level && agent.isActiveAndEnabled &&
+                agent.AdvanceDecisionCounter())
+                decisions.Add(agent);
         }
     }
 
