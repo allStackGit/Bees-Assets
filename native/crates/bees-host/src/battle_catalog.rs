@@ -818,8 +818,11 @@ impl CampaignProgress<'_> {
             career.battles_fought = history.complete.then_some(record.battles_fought);
             career.battles_won = history.complete.then_some(record.battles_won);
             career.minerals_mined = history.complete.then_some(record.minerals_mined);
-            career.combat = (history.complete && record.combat_history_complete)
-                .then_some(record.combat);
+            if history.complete && record.combat_history_complete {
+                let mut combat = record.combat;
+                combat.special_actions_recorded = record.special_history_complete;
+                career.combat = Some(combat);
+            }
             history.ships.insert(id, career);
         }
         // Renaming a fresh source hull can precede its first battle receipt.
