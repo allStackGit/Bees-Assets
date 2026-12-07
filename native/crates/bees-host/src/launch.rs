@@ -3345,8 +3345,12 @@ struct CampaignSquadOutcome {
 fn default_native_user_save_root(fallback: &Path) -> PathBuf {
     #[cfg(windows)]
     {
-        env::var_os("LOCALAPPDATA").or_else(|| env::var_os("USERPROFILE"))
-            .map(PathBuf::from).unwrap_or_else(|| fallback.to_path_buf())
+        env::var_os("LOCALAPPDATA").map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(|| env::var_os("USERPROFILE").map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .map(|profile| profile.join("AppData").join("Local")))
+            .unwrap_or_else(|| fallback.to_path_buf())
             .join("BeesNative")
     }
     #[cfg(not(windows))]
@@ -3354,7 +3358,8 @@ fn default_native_user_save_root(fallback: &Path) -> PathBuf {
         let xdg = env::var_os("XDG_DATA_HOME")
             .map(PathBuf::from).filter(|path| path.is_absolute());
         xdg.or_else(|| env::var_os("HOME")
-            .map(|home| PathBuf::from(home).join(".local").join("share")))
+            .map(PathBuf::from).filter(|path| path.is_absolute())
+            .map(|home| home.join(".local").join("share")))
             .unwrap_or_else(|| fallback.to_path_buf())
             .join("bees-native")
     }

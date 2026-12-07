@@ -105,7 +105,9 @@ fn default_folder() -> std::io::Result<PathBuf> {
     let editor_save = current.join("SaveData");
     if editor_save.is_dir() { return Ok(editor_save); }
     let home = env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-        .map(PathBuf::from).filter(|path| path.is_dir()).unwrap_or(current);
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute() && path.is_dir())
+        .unwrap_or(current);
     let exports = home.join("Documents").join("Bees Unity Exports");
     if exports.is_dir() { return Ok(exports); }
     let installed = if cfg!(windows) {
