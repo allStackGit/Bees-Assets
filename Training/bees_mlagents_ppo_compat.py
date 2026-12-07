@@ -4320,7 +4320,9 @@ def _prepare_poca_typed_cohort(policy,buffers,available):
         fallback_lookup = None
         for (index,rows,lookups),selected in zip(records,selections):
             n = buffers[index].num_experiences
-            selected = np.asarray(selected,dtype=np.int32)
+            # Wire row IDs may be views into a sealed upload frame. The
+            # retained packed view must own its narrow row indices too.
+            selected = np.array(selected,dtype=np.int32,copy=True)
             pool = SegmentedCompactObservationPool(
                 [backing],np.zeros(len(selected),dtype=np.int32),selected,
                 backing.offsets[selected+1]-backing.offsets[selected])

@@ -881,6 +881,7 @@ class SegmentedCompactObservationPool(CompactObservationPool):
     minibatch (or an explicitly admitted GPU replica) is gathered.
     """
     def __init__(self, pools, source, rows, counts):
+        pools = tuple(pools)
         # Flatten logical trajectory views into physical storage. One
         # immutable backing may occur in many trajectory and update maps.
         source = np.asarray(source,dtype=np.int32)
