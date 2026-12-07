@@ -464,6 +464,17 @@ impl NativeNavigationWorkerMeasurements {
     /// geometry, preserving Level.State.Squads order. Command activation
     /// and timer callbacks use this same authoritative view.
 pub trait NativeLevelCommandContext: NativePlayerAuthority {
+    /// Build the exact owned formation and live enemy view needed to
+    /// continue a source Aggressive command during scene import. Generic
+    /// training contexts reject this because they have no source setup
+    /// metadata to supply these values.
+    fn imported_aggressive_order(
+        &self, _world: &CombatWorld, _roster: &NativeSquadRoster,
+        _owner: SquadLifetime, _enemy: SquadLifetime,
+    ) -> Result<crate::commands::NativeAggressiveImportOrder, GameCommandError> {
+        Err(GameCommandError::MissingCombatSnapshot)
+    }
+
     /// Stage the live squad settings for Ship.MoveToTargetCoordinates,
     /// which applies them after writing this tick's physical velocity.
     fn prepare_player_match_speeds(

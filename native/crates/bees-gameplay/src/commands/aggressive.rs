@@ -25,6 +25,21 @@ use super::{
 const CLOSE_POLL_SECONDS: f32 = 0.25;
 const HOLD_RANGE_THRESHOLD: f32 = 45.0;
 
+/// Source state required to continue an active, non-HiveMind Aggressive
+/// command after a native scene handoff. The physical ship orders are
+/// already in CombatWorld; this owns only command progress and target locks.
+#[derive(Clone)]
+pub struct ImportedAggressiveState {
+    pub comfortably_in_range: bool,
+    pub consecutive_range_polls: u8,
+    pub has_taken_position: bool,
+    pub close_to_target: bool,
+    pub next_coroutine_member: Option<usize>,
+    pub target_original_queue: Vec<i64>,
+    pub target_pending_queue: Vec<i64>,
+    pub retained_targets: Vec<(i64, i64)>,
+}
+
 /// Data needed by the current Aggressive command callback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NativeAggressiveSnapshotPhase {
@@ -168,6 +183,38 @@ impl AggressiveRun {
             close_to_target: false,
             next_coroutine_member: None,
         }))
+    }
+
+    pub(crate) fn restore_imported(
+        world: &CombatWorld,
+        squad: NativeSquadOrder<'_>,
+        state: ImportedAggressiveState,
+    ) -> Result<Option<Self>, GameCommandError> {
+        if state.consecutive_range_polls > 2 ||
+            (state.comfortably_in_range && state.consecutive_range_polls != 0) ||
+            (state.has_taken_position && !state.comfortably_in_range) ||
+            state.retained_targets.iter().any(|(ship_id, _)|
+                !squad.members.iter().any(|member| member.ship_id == *ship_id)
+            ) ||
+            state.next_coroutine_member.is_some_and(|index|
+                index > squad.members.len()
+            )
+        {
+            return Err(GameCommandError::InvalidCombatSnapshot);
+        }
+        let Some(mut run) = Self::start(world, squad)? else {
+            return Ok(None);
+        };
+        run.approach = NativeTargetApproach::from_source_state(
+            state.target_original_queue, state.target_pending_queue,
+            state.retained_targets,
+        )?;
+        run.comfortably_in_range = state.comfortably_in_range;
+        run.consecutive_range_polls = state.consecutive_range_polls;
+        run.has_taken_position = state.has_taken_position;
+        run.close_to_target = state.close_to_target;
+        run.next_coroutine_member = state.next_coroutine_member;
+        Ok(Some(run))
     }
 
     pub(super) fn enemy_owner(&self) -> SquadLifetime {

@@ -196,6 +196,38 @@ impl NativeCommandTargetQueue {
         }
     }
 
+    /// Restore Unity's two independently advancing target queues and the
+    /// per-ship target locks captured at a scene handoff. These IDs remain
+    /// identities only; every later use still validates liveness in the
+    /// authoritative CombatWorld.
+    pub(crate) fn from_source_state(
+        original: Vec<i64>, pending: Vec<i64>, retained: Vec<(i64, i64)>,
+    ) -> Result<Self, GameCommandError> {
+        if original.iter().chain(&pending).any(|id| *id <= 0) ||
+            retained.iter().any(|(ship, target)| *ship <= 0 || *target <= 0)
+        {
+            return Err(GameCommandError::InvalidCombatSnapshot);
+        }
+        let mut original_seen = std::collections::HashSet::with_capacity(original.len());
+        let mut pending_seen = std::collections::HashSet::with_capacity(pending.len());
+        if original.iter().any(|id| !original_seen.insert(*id)) ||
+            pending.iter().any(|id| !pending_seen.insert(*id))
+        {
+            return Err(GameCommandError::InvalidCombatSnapshot);
+        }
+        let mut retained_by_ship = HashMap::with_capacity(retained.len());
+        for (ship, target) in retained {
+            if retained_by_ship.insert(ship, target).is_some() {
+                return Err(GameCommandError::InvalidCombatSnapshot);
+            }
+        }
+        Ok(Self {
+            original: original.into(),
+            pending: pending.into(),
+            retained_by_ship,
+        })
+    }
+
     pub fn clear(&mut self) {
         self.original.clear();
         self.pending.clear();
@@ -258,6 +290,17 @@ pub(super) struct NativeTargetApproach {
 }
 
 impl NativeTargetApproach {
+    pub(crate) fn from_source_state(
+        original: Vec<i64>, pending: Vec<i64>, retained: Vec<(i64, i64)>,
+    ) -> Result<Self, GameCommandError> {
+        Ok(Self {
+            target_queue: Some(NativeCommandTargetQueue::from_source_state(
+                original, pending, retained,
+            )?),
+            ranked_candidates: Vec::new(),
+        })
+    }
+
     pub(super) fn retained_targets(&self) -> impl Iterator<Item = (i64, i64)> + '_ {
         self.target_queue.iter().flat_map(|queue|
             queue.retained_by_ship.iter().map(|(&ship, &target)| (ship, target)))

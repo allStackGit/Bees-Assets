@@ -296,6 +296,7 @@ internal static class NativePhysicalSceneExporter
         public List<string> banned_strategies = new List<string>();
         public string shooting_strategy;
         public SourceActiveMoveCommand initial_move_command;
+        public SourceActiveAggressiveCommand initial_aggressive_command;
         public List<SourceScriptedCommand> initial_scripted_queue =
             new List<SourceScriptedCommand>();
     }
@@ -307,6 +308,27 @@ internal static class NativePhysicalSceneExporter
         public string kind;
         public bool scripted;
         public SourceTimerState command_poll, timeout;
+    }
+
+    [Serializable]
+    private sealed class SourceActiveAggressiveCommand
+    {
+        public long command_id, enemy_squad_item_id;
+        public SourceTimerState command_poll;
+        public bool comfortably_in_range, has_taken_position, close_to_target;
+        public int consecutive_range_polls;
+        public List<long> coroutine_member_ids = new List<long>();
+        public int coroutine_next_member = -1;
+        public List<long> target_original_queue = new List<long>();
+        public List<long> target_pending_queue = new List<long>();
+        public List<SourceRetainedCommandTarget> retained_targets =
+            new List<SourceRetainedCommandTarget>();
+    }
+
+    [Serializable]
+    private sealed class SourceRetainedCommandTarget
+    {
+        public long ship_id, target_ship_id;
     }
 
     [Serializable]
@@ -402,7 +424,7 @@ internal static class NativePhysicalSceneExporter
     [Serializable]
     private sealed class PhysicalScene
     {
-        public int schema_version = 42;
+        public int schema_version = 43;
         public SourceTargetingContext targeting_context;
         public int source_frame_count = Time.frameCount;
         // Stage.Pool.ItemCount is the source's shared next-identity
@@ -1049,51 +1071,119 @@ internal static class NativePhysicalSceneExporter
                     active.CommandType == ConfigData.CommandTypes.MoveToPoint;
                 bool isRandomMove = active is MoveToRandom &&
                     active.CommandType == ConfigData.CommandTypes.MoveToRandom;
+                bool isAggressive = active is Aggressive &&
+                    active.CommandType == ConfigData.CommandTypes.Aggressive;
                 bool isUncreditedRandomMove = isRandomMove && active.OutcomeId == 0;
                 bool canContinueScriptedQueue = active != null &&
-                    (isPointMove || isRandomMove) && !active.IsHiveMindCommand &&
+                    (isPointMove || isRandomMove || isAggressive) && !active.IsHiveMindCommand &&
                     squad.CommandQueue.Count > 0 && squad.CommandQueueEmptyAction == null;
                 bool hasQueueState = squad.HasCommandQueue ||
                     squad.CommandQueue.Count > 0 || squad.CommandQueueEmptyAction != null;
                 if (!squad.HasCommand || active == null || active.IsDead || active.IsFinalized ||
-                    (!isPointMove && !isRandomMove) || active.IsHiveMindCommand ||
+                    (!isPointMove && !isRandomMove && !isAggressive) || active.IsHiveMindCommand ||
                     active.ItemId <= 0 || active.OutcomeId != 0 ||
-                    (!isUncreditedRandomMove &&
+                    (!(isUncreditedRandomMove || isAggressive) &&
                         (active.HasStoredOutcomeRecord || active.HasShootingStrategy)) ||
-                    active.HasEnemy ||
+                    (isAggressive
+                        ? (!active.HasEnemy || active.EnemySquad == null || active.EnemySquad.IsDead ||
+                            active.EnemySquad.Level != level || active.EnemySquad.Side == squad.Side ||
+                            active.EnemySquad.ItemId <= 0)
+                        : active.HasEnemy) ||
                     (isPointMove && !canContinueScriptedQueue &&
                         (!squad.IsUserControlled || !squad.CanAcceptUserInput)) ||
                     (hasQueueState && !canContinueScriptedQueue) ||
                     active.CommandTimer == null || active.TimeoutTimer == null ||
-                    active.CommandTimer.Action == null || active.TimeoutTimer.Action == null ||
-                    active.CommandTimer.IsCanceled || active.TimeoutTimer.IsCanceled ||
+                    active.CommandTimer.Action == null || active.CommandTimer.IsCanceled ||
                     !IsFinite(active.CommandTimer.Length) || active.CommandTimer.Length <= 0f ||
                     !IsFinite(active.CommandTimer.Elapsed) || active.CommandTimer.Elapsed < 0f ||
                     !active.CommandTimer.IsRecurring ||
-                    !IsFinite(active.TimeoutTimer.Length) || active.TimeoutTimer.Length <= 0f ||
-                    !IsFinite(active.TimeoutTimer.Elapsed) || active.TimeoutTimer.Elapsed < 0f ||
-                    active.TimeoutTimer.IsRecurring)
+                    (!isAggressive && (active.TimeoutTimer.Action == null ||
+                        active.TimeoutTimer.IsCanceled ||
+                        !IsFinite(active.TimeoutTimer.Length) || active.TimeoutTimer.Length <= 0f ||
+                        !IsFinite(active.TimeoutTimer.Elapsed) || active.TimeoutTimer.Elapsed < 0f ||
+                        active.TimeoutTimer.IsRecurring)))
                     throw new InvalidOperationException(
-                        "Only an active MoveToPoint or MoveToRandom command with representable timers can be imported: " + squad.ItemId);
-                sourceSquad.initial_move_command = new SourceActiveMoveCommand {
-                    command_id = active.ItemId,
-                    kind = isPointMove ? "move-to-point" : "move-to-random",
-                    scripted = canContinueScriptedQueue || isRandomMove,
-                    command_poll = new SourceTimerState {
-                        length_seconds = active.CommandTimer.Length,
-                        elapsed_seconds = active.CommandTimer.Elapsed,
-                        recurring = active.CommandTimer.IsRecurring,
-                        canceled = active.CommandTimer.IsCanceled,
-                        start_immediate = active.CommandTimer.StartImmediate,
-                    },
-                    timeout = new SourceTimerState {
-                        length_seconds = active.TimeoutTimer.Length,
-                        elapsed_seconds = active.TimeoutTimer.Elapsed,
-                        recurring = active.TimeoutTimer.IsRecurring,
-                        canceled = active.TimeoutTimer.IsCanceled,
-                        start_immediate = active.TimeoutTimer.StartImmediate,
-                    },
-                };
+                        "Only active MoveToPoint, MoveToRandom, or Aggressive commands with representable state can be imported: " + squad.ItemId);
+                if (isAggressive)
+                {
+                    Aggressive aggressive = (Aggressive)active;
+                    List<long> currentMemberIds = members
+                        .Select(ship => ship == null ? 0 : ship.Id).ToList();
+                    List<long> coroutineMembers = aggressive.HasPendingMoveTowardsEnemies
+                        ? aggressive.MoveTowardsEnemiesShips.Select(ship => ship.Id).ToList()
+                        : new List<long>();
+                    int? coroutineCursor = aggressive.HasPendingMoveTowardsEnemies
+                        ? aggressive.MoveTowardsEnemiesNextShipIndex : (int?)null;
+                    if (aggressive.ConsecutiveTimesWithinRange < 0 ||
+                        aggressive.ConsecutiveTimesWithinRange > 2 ||
+                        (aggressive.IsComfortablyWithinRange &&
+                            aggressive.ConsecutiveTimesWithinRange != 0) ||
+                        (aggressive.HasTakenPosition && !aggressive.IsComfortablyWithinRange) ||
+                        (aggressive.HasPendingMoveTowardsEnemies &&
+                            (!coroutineCursor.HasValue || coroutineCursor < 0 ||
+                                coroutineCursor > coroutineMembers.Count ||
+                                !coroutineMembers.SequenceEqual(currentMemberIds))) ||
+                        (!aggressive.HasPendingMoveTowardsEnemies && coroutineMembers.Count != 0))
+                        throw new InvalidOperationException(
+                            "Aggressive command has an unrepresentable in-flight cursor: " + squad.ItemId);
+
+                    SourceActiveAggressiveCommand capture = new SourceActiveAggressiveCommand {
+                        command_id = active.ItemId,
+                        enemy_squad_item_id = active.EnemySquad.ItemId,
+                        command_poll = new SourceTimerState {
+                            length_seconds = active.CommandTimer.Length,
+                            elapsed_seconds = active.CommandTimer.Elapsed,
+                            recurring = active.CommandTimer.IsRecurring,
+                            canceled = active.CommandTimer.IsCanceled,
+                            start_immediate = active.CommandTimer.StartImmediate,
+                        },
+                        comfortably_in_range = aggressive.IsComfortablyWithinRange,
+                        consecutive_range_polls = aggressive.ConsecutiveTimesWithinRange,
+                        has_taken_position = aggressive.HasTakenPosition,
+                        close_to_target = active.IsCloseToTarget,
+                        coroutine_member_ids = coroutineMembers,
+                        coroutine_next_member = coroutineCursor ?? -1,
+                        target_original_queue = active.OriginalQueue
+                            .Select(target => target == null ? 0 : target.Id).ToList(),
+                        target_pending_queue = active.TargetingQueue
+                            .Select(target => target == null ? 0 : target.Id).ToList(),
+                    };
+                    foreach (Ship ship in members)
+                    {
+                        if (ship.TargetEnemyShipToFollow != null)
+                            capture.retained_targets.Add(new SourceRetainedCommandTarget {
+                                ship_id = ship.Id,
+                                target_ship_id = ship.TargetEnemyShipToFollow.Id,
+                            });
+                    }
+                    if (capture.target_original_queue.Any(id => id <= 0) ||
+                        capture.target_pending_queue.Any(id => id <= 0))
+                        throw new InvalidOperationException(
+                            "Aggressive command has an invalid target queue: " + squad.ItemId);
+                    sourceSquad.initial_aggressive_command = capture;
+                }
+                else
+                {
+                    sourceSquad.initial_move_command = new SourceActiveMoveCommand {
+                        command_id = active.ItemId,
+                        kind = isPointMove ? "move-to-point" : "move-to-random",
+                        scripted = canContinueScriptedQueue || isRandomMove,
+                        command_poll = new SourceTimerState {
+                            length_seconds = active.CommandTimer.Length,
+                            elapsed_seconds = active.CommandTimer.Elapsed,
+                            recurring = active.CommandTimer.IsRecurring,
+                            canceled = active.CommandTimer.IsCanceled,
+                            start_immediate = active.CommandTimer.StartImmediate,
+                        },
+                        timeout = new SourceTimerState {
+                            length_seconds = active.TimeoutTimer.Length,
+                            elapsed_seconds = active.TimeoutTimer.Elapsed,
+                            recurring = active.TimeoutTimer.IsRecurring,
+                            canceled = active.TimeoutTimer.IsCanceled,
+                            start_immediate = active.TimeoutTimer.StartImmediate,
+                        },
+                    };
+                }
                 if (canContinueScriptedQueue)
                     foreach (Command queued in squad.CommandQueue)
                         sourceSquad.initial_scripted_queue.Add(

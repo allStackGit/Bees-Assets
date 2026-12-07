@@ -1578,6 +1578,34 @@ impl NativeLevelRewardMetadata for NativePolicyOnlyMetadata {
 }
 
 impl NativeLevelCommandContext for NativePolicyOnlyMetadata {
+    fn imported_aggressive_order(
+        &self, world: &CombatWorld, roster: &NativeSquadRoster,
+        owner: SquadLifetime, enemy_owner: SquadLifetime,
+    ) -> Result<bees_gameplay::commands::NativeAggressiveImportOrder, GameCommandError> {
+        let own = roster.get(owner).ok_or(GameCommandError::InvalidSquad)?;
+        let enemy = self.live_enemy(world, roster, owner, enemy_owner)?;
+        let formation = self.player_formation_options();
+        let mut members = Vec::with_capacity(own.members.len());
+        let (order_owner, targeting, order_enemy, squad_center, formation) = {
+            let order = bees_gameplay::level_inputs::native_squad_order_from_catalog(
+                world, own, &self.ship_catalog, formation, Some(enemy), None,
+                |ship_id| self.player.ships.get(&ship_id).map(|source| source.offset),
+                |ship_id| self.player.ships.get(&ship_id).map(|source| source.clearance),
+                &mut members,
+            )?;
+            (order.owner, order.targeting, order.enemy, order.squad_center,
+                order.formation)
+        };
+        Ok(bees_gameplay::commands::NativeAggressiveImportOrder {
+            owner: order_owner,
+            targeting,
+            enemy: order_enemy.ok_or(GameCommandError::InvalidEnemy)?,
+            squad_center,
+            formation,
+            members,
+        })
+    }
+
     fn pursuit_weapon_range(&self, ship_id: i64) -> Option<f32> {
         self.authored_ships.get(&ship_id).map(|ship| ship.max_weapon_range)
     }

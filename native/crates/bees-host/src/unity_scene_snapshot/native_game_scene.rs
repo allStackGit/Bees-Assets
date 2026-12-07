@@ -1698,6 +1698,8 @@ impl NativePhysicalScene {
                         usize::from(squad.shooting_strategy_id - 1)
                     ],
                 },
+                initial_move_command: None,
+                initial_aggressive_command: None,
             });
         }
         if assigned.len() + template_ids.len() != ship_sides.len() ||

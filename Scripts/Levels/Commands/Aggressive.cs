@@ -13,6 +13,14 @@ namespace Assets.Scripts.Levels.Commands
         public int ConsecutiveTimesWithinRange = 0;
         private Coroutine _moveTowardsEnemiesCoroutine;
         private readonly List<Ship> _moveTowardsEnemiesShips = new List<Ship>();
+        private int _moveTowardsEnemiesNextShipIndex;
+
+        // Native scene handoff reads these at its existing fixed-step
+        // snapshot boundary. Expose the source coroutine cursor instead of
+        // restarting target selection after transfer.
+        public bool HasPendingMoveTowardsEnemies => _moveTowardsEnemiesCoroutine != null;
+        public int MoveTowardsEnemiesNextShipIndex => _moveTowardsEnemiesNextShipIndex;
+        public IReadOnlyList<Ship> MoveTowardsEnemiesShips => _moveTowardsEnemiesShips;
 
         public void Execute(ConfigData.ShootingStrategyTypes shootingStrategy, long commandOutcomeId, long shootingStrategyOutcomeId)
         {
@@ -51,6 +59,7 @@ namespace Assets.Scripts.Levels.Commands
             ConsecutiveTimesWithinRange = 0;
             HasTakenPosition = false;
             _moveTowardsEnemiesCoroutine = null;
+            _moveTowardsEnemiesNextShipIndex = 0;
         }
 
         private void BeginMoveTowardsEnemies()
@@ -64,6 +73,7 @@ namespace Assets.Scripts.Levels.Commands
         private IEnumerator MoveTowardsEnemiesAcrossFrames()
         {
             _moveTowardsEnemiesShips.Clear();
+            _moveTowardsEnemiesNextShipIndex = 0;
             foreach (Ship ship in GetSquad().GetShips())
             {
                 if (ship != null && !ship.IsDead)
@@ -78,6 +88,7 @@ namespace Assets.Scripts.Levels.Commands
                 {
                     _moveTowardsEnemiesShips.Clear();
                     _moveTowardsEnemiesCoroutine = null;
+                    _moveTowardsEnemiesNextShipIndex = 0;
                     yield break;
                 }
 
@@ -87,16 +98,19 @@ namespace Assets.Scripts.Levels.Commands
                 {
                     _moveTowardsEnemiesShips.Clear();
                     _moveTowardsEnemiesCoroutine = null;
+                    _moveTowardsEnemiesNextShipIndex = 0;
                     SetFinalize("No more enemy ships to target");
                     yield break;
                 }
 
                 ship.MoveToTrackedPoint(target.GetPosition());
+                _moveTowardsEnemiesNextShipIndex = i + 1;
                 yield return null;
             }
 
             _moveTowardsEnemiesShips.Clear();
             _moveTowardsEnemiesCoroutine = null;
+            _moveTowardsEnemiesNextShipIndex = 0;
         }
 
         private void Timer()
