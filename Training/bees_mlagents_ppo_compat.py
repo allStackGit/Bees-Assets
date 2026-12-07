@@ -10994,7 +10994,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         # lean upload schema even across older collectors/checkpoints.
         from mlagents.trainers.torch_entities.components.reward_providers.extrinsic_reward_provider import ExtrinsicRewardProvider
         providers = self.optimizer.reward_signals
-        if (self.policy.sequence_length==1
+        from mlagents.trainers.trainer.rl_trainer import RLTrainer
+        if (original_poca_append_update_buffer is RLTrainer._append_to_update_buffer
+                and self.policy.sequence_length==1
                 and self.trainer_settings.network_settings.memory is None
                 and len(providers)==1 and type(providers.get("extrinsic")) is ExtrinsicRewardProvider
                 and getattr(providers["extrinsic"].evaluate,"__func__",None) is ExtrinsicRewardProvider.evaluate
@@ -11008,6 +11010,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         part = getattr(trajectory_buffer,"_bees_prepared_observations",None)
         trajectory_buffer._bees_prepared_observations = None
         replacements = getattr(trajectory_buffer, "_bees_completed_observation_rows", None)
+        if replacements is not None:
+            replacements = {key:rows for key,rows in replacements.items()
+                            if key in trajectory_buffer}
         trajectory_buffer._bees_completed_observation_rows = None
         direct = _can_append_poca_rows_directly(self, trajectory_buffer)
         if (eligible and direct and replacements is not None and part is not None
@@ -11087,13 +11092,18 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             from bees_poca_device_exchange import secondary_row_count
             indices = np.arange(len(counts),dtype=np.int64)
             primary = torch.device("cuda",0)
-            full = _poca_dual_input_plan(_poca_dual_plan_source(source,indices,primary))
             rows = secondary_row_count(counts,share)
-            dual = None
+            full = dual = None
+            # The source and all row metadata are independent of placement.
+            # Prepare only the requested placement. If GPU admission later
+            # changes it, the forward path builds the necessary replacement
+            # from this same source rather than eagerly preparing both.
             if rows:
                 dual = tuple(_poca_dual_input_plan(_poca_dual_plan_source(source,ids,device))
                              for ids,device in ((indices[:-rows],primary),
                                                 (indices[-rows:],torch.device("cuda",1))))
+            else:
+                full = _poca_dual_input_plan(_poca_dual_plan_source(source,indices,primary))
             plans = {"full":full,"secondary_rows":rows,"dual":dual}
         return {"merged": merged, "counts": counts, "limits": limits,
                 "source": source, "forward_plans": plans,
