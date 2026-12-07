@@ -2470,10 +2470,8 @@ def _poca_group_obs_tensors_from_buffer(
 
 
 def _poca_staged_value_source(parts, counts, limits):
-    """Join already-packed trajectory chunks without a dense group matrix."""
+    """Join already-packed trajectory chunks without copying observation blocks."""
     import numpy as np
-    from mlagents.torch_utils import torch
-    from bees_poca_compact_observations import CompactObservationPool, BLOCK
 
     if not parts or limits is None:
         return None
@@ -2585,55 +2583,33 @@ def _poca_staged_value_source(parts, counts, limits):
         if not np.array_equal((groups >= 0).sum(axis=1), counts):
             return None
 
-        # Most focal and group selections are contiguous; rebase prefix
-        # offsets directly. Gather only the noncontiguous unique extras.
-        def contiguous(rows):
-            return int(rows[-1])-int(rows[0]) == len(rows)-1
-        offsets = np.empty(total_rows+1, dtype=np.int64)
-        offsets[0] = 0
-        row_cursor = 0
-        for part,rows in selections:
-            if not len(rows):
-                continue
-            source = part["pool"].offsets
-            end_row = row_cursor+len(rows)
-            destination = offsets[row_cursor+1:end_row+1]
-            if contiguous(rows):
-                lo,hi = int(rows[0]),int(rows[-1])+1
-                destination[:] = source[lo+1:hi+1]
-                destination += offsets[row_cursor]-source[lo]
-            else:
-                np.cumsum(source[rows+1]-source[rows],out=destination)
-                destination += offsets[row_cursor]
-            row_cursor = end_row
-        positions = np.empty(int(offsets[-1]), dtype=np.uint16)
-        values = np.empty((len(positions)+1, BLOCK), dtype=np.float32)
-        values[-1].fill(0)
-        presence = {name: np.empty((total_rows,limits.get(name,mask.shape[1])),
-                                   dtype=mask.dtype)
+        # Keep the exact deduplicated logical row map over existing blocks.
+        # The forward plan selects only the required rows into its final
+        # transfer buffer; a second complete host critic pool is redundant.
+        from bees_poca_compact_observations import SegmentedCompactObservationPool
+        owners = np.empty(total_rows,dtype=np.int32)
+        local_rows = np.empty(total_rows,dtype=np.int32)
+        block_counts = np.empty(total_rows,dtype=np.int64)
+        presence = {name:np.empty((total_rows,limits.get(name,mask.shape[1])),
+                                  dtype=mask.dtype)
                     for name,mask in parts[0]["presence"].items()}
-        cursor = row_cursor = 0
+        part_indices = {id(part):i for i,part in enumerate(parts)}
+        cursor = 0
         for part,rows in selections:
             if not len(rows):
                 continue
             pool = part["pool"]
-            end_row = row_cursor+len(rows)
-            end = int(offsets[end_row])
-            if contiguous(rows):
-                lo,hi = int(rows[0]),int(rows[-1])+1
-                row_selection = slice(lo,hi)
-                selected = slice(int(pool.offsets[lo]),int(pool.offsets[hi]))
-            else:
-                row_selection = rows
-                _,_,selected = pool._selection(rows)
-            positions[cursor:end] = pool.positions[selected]
-            values[cursor:end] = pool.values.detach().numpy()[selected]
+            end = cursor+len(rows)
+            owners[cursor:end] = part_indices[id(part)]
+            local_rows[cursor:end] = rows
+            block_counts[cursor:end] = pool.offsets[rows+1]-pool.offsets[rows]
+            row_selection = (slice(int(rows[0]),int(rows[-1])+1)
+                             if int(rows[-1])-int(rows[0])+1==len(rows) else rows)
             for name,dest in presence.items():
-                dest[row_cursor:end_row] = part["presence"][name][row_selection,:dest.shape[1]]
+                dest[cursor:end] = part["presence"][name][row_selection,:dest.shape[1]]
             cursor = end
-            row_cursor = end_row
-        pool = CompactObservationPool(BEES_OBSERVATION_SIZE, offsets, positions,
-                                      torch.from_numpy(values))
+        pool = SegmentedCompactObservationPool(
+            [part["pool"] for part in parts],owners,local_rows,block_counts)
         fields = tuple(_PocaPackedGroupPosition(
             np.ascontiguousarray(groups[:, i]), pool, presence)
             for i in range(maximum))
