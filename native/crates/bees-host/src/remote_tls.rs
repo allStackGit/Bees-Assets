@@ -28,6 +28,10 @@ fn private_file(path: &Path, private: bool) -> io::Result<Vec<u8>> {
         meta.len() == 0 || meta.len() > MAX_CREDENTIAL_BYTES {
         return Err(invalid("native TLS material must be a bounded regular file"));
     }
+    #[cfg(windows)]
+    if private {
+        bees_private_permissions::protect_private_file(path)?;
+    }
     #[cfg(unix)]
     if private {
         use std::os::unix::fs::PermissionsExt;
