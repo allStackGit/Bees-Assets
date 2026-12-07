@@ -18097,6 +18097,17 @@ fn run_battle(
             }))
         }).collect::<Vec<_>>()
     });
+    let movement_cast_workloads = summary.as_ref().map(|_| {
+        (0..count).filter_map(|index| {
+            let world = host.simulation().world(index)?;
+            Some(json!({
+                "world_id": world.id.0,
+                "episode_revision": world.episode_revision(),
+                "tick": world.tick(),
+                "measurements": world.state.combat.movement_cast_measurements(),
+            }))
+        }).collect::<Vec<_>>()
+    });
     // A trace must cover the physical state of EVERY Level at its final
     // execution boundary, even when the game quits between the sampled
     // 64-round checkpoints. No gameplay owner is modified here.
@@ -19003,6 +19014,7 @@ fn run_battle(
         "player_trace_stream": playback.as_ref().map(|trace| trace.measurements()),
         "final_physical_worlds": final_physical_worlds,
         "final_gameplay_worlds": final_gameplay_worlds,
+        "movement_cast_workloads": movement_cast_workloads,
     });
     if config.levels.iter().any(|level| level.native_layout.is_some()) {
         final_summary["native_layouts"] = json!(config.levels.iter().filter_map(|level|
