@@ -46,6 +46,10 @@ pub struct SquadFormationMember {
     pub clearance: i32,
     /// Whether `Ship.IsMobile` at order creation.
     pub mobile: bool,
+    /// Source Ship.CanOverrideBounds is per hull. Older serialized command
+    /// checkpoints predate this field and retain the ordinary bounded path.
+    #[serde(default)]
+    pub can_override_bounds: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -145,15 +149,15 @@ pub fn plan_squad_formation(
 
     let mut orders = Vec::with_capacity(mobile_count);
     for member in members.iter().filter(|member| member.mobile) {
-        let destination = options.force_bounds(
-            center + member.offset_from_center * compression,
+        let destination = force_member_bounds(
+            options, member, center + member.offset_from_center * compression,
         );
         orders.push((member.ship_id, GamePointOrder {
             destination,
             ship_clearance: member.clearance,
             map_bounds: options.map_bounds,
             has_obstacles: options.has_obstacles,
-            can_override_bounds: options.can_override_bounds,
+            can_override_bounds: options.can_override_bounds || member.can_override_bounds,
             newly_found_obstacle: false,
         }));
     }
@@ -170,8 +174,8 @@ fn formation_compression(
         let compression = 1.0 - step as f32 / FORMATION_COMPRESSION_STEPS as f32;
         let mut all_valid = true;
         for member in members.iter().filter(|member| member.mobile) {
-            let destination = options.force_bounds(
-                center + member.offset_from_center * compression,
+            let destination = force_member_bounds(
+                options, member, center + member.offset_from_center * compression,
             );
             let local = navigation.map_frame().world_to_level(destination);
             if !navigation.clearance()
@@ -183,6 +187,18 @@ fn formation_compression(
         if all_valid { return Some(compression); }
     }
     None
+}
+
+fn force_member_bounds(
+    options: SquadFormationOptions,
+    member: &SquadFormationMember,
+    destination: Vec2,
+) -> Vec2 {
+    if options.can_override_bounds || member.can_override_bounds {
+        destination
+    } else {
+        options.force_bounds(destination)
+    }
 }
 
 #[derive(Debug)]

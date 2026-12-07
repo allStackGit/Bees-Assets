@@ -1959,7 +1959,8 @@ impl NativeSquadCommandDirector {
                 if !destination.is_finite() {
                     return Err(GameCommandError::InvalidCombatSnapshot);
                 }
-                if squad.formation.can_override_bounds {
+                if squad.formation.can_override_bounds ||
+                    (squad.members.len() == 1 && squad.members[0].can_override_bounds) {
                     // The authored departure is an individual Ship.MoveToPoint,
                     // not Squad.Move's playable-map formation placement.
                     let [member] = squad.members else { return Err(GameCommandError::InvalidSquad) };

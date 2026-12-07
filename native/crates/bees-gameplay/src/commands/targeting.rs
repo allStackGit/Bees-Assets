@@ -419,7 +419,7 @@ impl NativeTargetApproach {
             ship_clearance: member.clearance,
             map_bounds: formation.map_bounds,
             has_obstacles: formation.has_obstacles,
-            can_override_bounds: formation.can_override_bounds,
+            can_override_bounds: formation.can_override_bounds || member.can_override_bounds,
             newly_found_obstacle: false,
         }))
     }

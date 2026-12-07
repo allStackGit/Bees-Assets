@@ -277,7 +277,7 @@ pub(super) fn send_bomber_to_selected_target(
         destination, ship_clearance: member.clearance,
         map_bounds: formation.map_bounds,
         has_obstacles: formation.has_obstacles,
-        can_override_bounds: formation.can_override_bounds,
+        can_override_bounds: formation.can_override_bounds || member.can_override_bounds,
         newly_found_obstacle: false,
     })?;
     Ok(Some(target_id))
@@ -308,7 +308,7 @@ fn return_game_striker(
         destination, ship_clearance: member.clearance,
         map_bounds: formation.map_bounds,
         has_obstacles: formation.has_obstacles,
-        can_override_bounds: formation.can_override_bounds,
+        can_override_bounds: formation.can_override_bounds || member.can_override_bounds,
         newly_found_obstacle: false,
     })?;
     Ok(false)

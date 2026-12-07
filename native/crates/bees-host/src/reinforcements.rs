@@ -1334,11 +1334,13 @@ impl NativePolicyOnlyMetadata {
                 if let Some(entry) = wave.entry {
                     let members = squad.members.iter().map(|&ship_id| {
                         let missing = || invalid(format!("Missing reinforcement formation for ship {ship_id}"));
+                        let body = world.ship_body(ship_id).ok_or_else(missing)?;
                         Ok(SquadFormationMember {
                             ship_id,
                             offset_from_center: self.stored_formation_offset(ship_id).ok_or_else(missing)?,
                             clearance: self.current_path_clearance(ship_id).ok_or_else(missing)?,
-                            mobile: world.ship_body(ship_id).ok_or_else(missing)?.motion.mobile,
+                            mobile: body.motion.mobile,
+                            can_override_bounds: body.can_override_bounds,
                         })
                     }).collect::<Result<Vec<_>, NativeLevelStepError>>()?;
                     if members.iter().any(|member| member.mobile) {
