@@ -213,6 +213,21 @@ impl UnityLibraryProgress {
         Ok(Some(kinds))
     }
 
+    fn campaign_unlocked_types(
+        names: &[String], catalog: &bees_sim::ship_assets::ShipAssetCatalog,
+    ) -> io::Result<Vec<u8>> {
+        let mut kinds = names.iter().map(|name| {
+            catalog.ships().iter().find(|ship| ship.name == *name ||
+                ship.name.chars().filter(|ch| !ch.is_ascii_whitespace()).eq(name.chars()))
+                .map(|ship| ship.ship_type)
+                .ok_or_else(|| super::invalid(format!(
+                    "unknown Unity campaign ship unlock {name:?}")))
+        }).collect::<io::Result<Vec<_>>>()?;
+        kinds.sort_unstable();
+        kinds.dedup();
+        Ok(kinds)
+    }
+
     pub fn for_career(output: &Path, identity: &str) -> Self {
         let output = super::career_saves::base_for_output(output);
         let Some(group) = output.parent().filter(|_|
@@ -230,8 +245,8 @@ impl UnityLibraryProgress {
             .map_err(|error| super::contextual("original ship catalog", error))?;
         let codex_known = Self::codex_types(input.visible_codex_bee_ship_types.iter()
             .chain(&input.visible_codex_human_ship_types), &catalog);
-        let campaign_unlocked_ships = Self::codex_types(
-            input.unlocked_campaign_ships.iter(), &catalog);
+        let campaign_unlocked_ships = Self::campaign_unlocked_types(
+            &input.unlocked_campaign_ships, &catalog)?;
         let freeplay_visible_ships = [
             Self::visible_freeplay_types(input.visible_bee_ship_types.as_deref(), &catalog)?,
             Self::visible_freeplay_types(input.visible_human_ship_types.as_deref(), &catalog)?,
