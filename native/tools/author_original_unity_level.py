@@ -403,6 +403,10 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
     and reinforcement plans remain in the explicit Level contract.
     """
     mission_id = scene.get("source_level_options_id")
+    if mission_id is None:
+        return {}
+    if type(mission_id) is not int:
+        raise ValueError("Original campaign LevelOptions ID must be an integer")
     campaign_maps = {
         0: 0, 1: 0, 2: 0, 3: 0, 4: 1, 5: 1,
         6: 1, 7: 2, 8: 2, 9: 3, 10: 3, 11: 3,
@@ -411,7 +415,8 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
     if expected_map is None:
         return {}
     targeting = scene.get("targeting_context")
-    if (scene.get("source_level_map_index") != expected_map or
+    source_map = scene.get("source_level_map_index")
+    if (type(source_map) is not int or source_map != expected_map or
             not isinstance(targeting, dict) or
             targeting.get("has_player") is not True or
             targeting.get("user_side") not in (1, 2)):
