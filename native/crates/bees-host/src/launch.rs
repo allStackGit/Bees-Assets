@@ -4673,10 +4673,8 @@ fn run_session_with_freeplay_access(
         NativeRoundArchive::GeneratedBattle |
         NativeRoundArchive::SavedFreeplay { .. })
     {
-        let save_root = output.as_deref().and_then(|path|
-            path.ancestors().find(|ancestor|
-                ancestor.file_name().is_some_and(|name| name == "battles"))
-                .and_then(Path::parent));
+        let save_root = numbered_library_battle(output.as_deref())
+            .and_then(|(game, _)| game.parent()?.parent());
         if let Some(save_root) = save_root {
             if let Ok(mut controls) =
                 bees_host::presentation::NativeControls::load_for_profile(Some(save_root))
