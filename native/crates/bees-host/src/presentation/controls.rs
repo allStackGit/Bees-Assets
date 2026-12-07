@@ -518,6 +518,8 @@ struct BattleViewPreferences {
     has_seen_build_interface: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     build_interface_intro_override: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    human_campaign_started_override: Option<bool>,
     /// Render pacing only; deterministic physics and PPO step cadence are
     /// independent of the user's presentation frame rate.
     render_fps: Option<u32>,
@@ -559,6 +561,8 @@ struct ImportedViewPreferences {
     has_seen_carrier_intro: bool,
     #[serde(default)]
     has_seen_build_interface: bool,
+    #[serde(default)]
+    has_started_human_campaign: Option<bool>,
 }
 
 impl ImportedViewPreferences {
@@ -873,6 +877,29 @@ impl NativeControls {
         self.camera.build_interface_intro_override.unwrap_or(
             self.camera.has_seen_build_interface || self.imported_view.has_seen_build_interface,
         )
+    }
+
+    pub(crate) fn has_started_human_campaign(&self) -> bool {
+        self.camera.human_campaign_started_override.unwrap_or_else(||
+            self.imported_view.has_started_human_campaign.unwrap_or(false))
+    }
+
+    pub(crate) fn mark_human_campaign_started(&mut self) {
+        if self.has_started_human_campaign() { return; }
+        self.set_human_campaign_started(Some(true));
+    }
+
+    pub(crate) fn reset_human_campaign_started(&mut self) {
+        self.set_human_campaign_started(Some(false));
+    }
+
+    fn set_human_campaign_started(&mut self, value: Option<bool>) {
+        let previous = self.camera.human_campaign_started_override;
+        self.camera.human_campaign_started_override = value;
+        if let Err(error) = self.save_view_preferences() {
+            self.camera.human_campaign_started_override = previous;
+            eprintln!("Could not save Human campaign start progress: {error}");
+        }
     }
 
     pub(crate) fn complete_build_interface_intro(&mut self) {

@@ -48,6 +48,8 @@ pub(super) struct UnityLibraryProgress {
     pub has_seen_build_interface: bool,
     #[serde(default)]
     pub has_played_before: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_started_human_campaign: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -95,6 +97,8 @@ struct SourceProfile {
     has_seen_build_interface: bool,
     #[serde(default)]
     has_played_before: bool,
+    #[serde(default, rename = "HasStartedHumanCampaign")]
+    has_started_human_campaign: bool,
     #[serde(default)]
     has_met_alejandra_and_emilia: Option<bool>,
 }
@@ -286,6 +290,7 @@ impl UnityLibraryProgress {
             has_seen_carrier_intro: input.has_seen_carrier_intro,
             has_seen_build_interface: input.has_seen_build_interface,
             has_played_before: input.has_played_before,
+            has_started_human_campaign: Some(input.has_started_human_campaign),
             queen_unlocked: input.visible_bee_ship_types.as_ref()
                 .is_some_and(|types| types.iter().any(|kind| kind == "Queen")) &&
                 input.visible_codex_bee_ship_types.iter().any(|kind| kind == "Queen"),
@@ -318,6 +323,9 @@ impl UnityLibraryProgress {
                 existing.has_seen_carrier_intro |= profile.has_seen_carrier_intro;
                 existing.has_seen_build_interface |= profile.has_seen_build_interface;
                 existing.has_played_before |= profile.has_played_before;
+                if existing.has_started_human_campaign.is_none() {
+                    existing.has_started_human_campaign = profile.has_started_human_campaign;
+                }
                 let mut expected = profile.clone();
                 expected.commander_name.clone_from(&existing.commander_name);
                 expected.campaign_tooltips = existing.campaign_tooltips;
@@ -327,6 +335,7 @@ impl UnityLibraryProgress {
                 expected.has_seen_carrier_intro = existing.has_seen_carrier_intro;
                 expected.has_seen_build_interface = existing.has_seen_build_interface;
                 expected.has_played_before = existing.has_played_before;
+                expected.has_started_human_campaign = existing.has_started_human_campaign;
                 if existing != expected {
                     return Err(io::Error::new(ErrorKind::AlreadyExists,
                         "this native library already has a different Unity progress baseline"));

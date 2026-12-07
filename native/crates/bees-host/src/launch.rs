@@ -11803,7 +11803,10 @@ fn restart_library_career(save_root: &Path, games: &[&NativeLibraryGame]) -> Res
     let generation = career_saves::restart(&base)?;
     if game.kind == "campaign" {
         match bees_host::presentation::NativeControls::load_for_profile(Some(save_root)) {
-            Ok(mut controls) => controls.reset_build_interface_intro(),
+            Ok(mut controls) => {
+                controls.reset_build_interface_intro();
+                controls.reset_human_campaign_started();
+            }
             Err(error) => eprintln!("Could not reset Shipyard introduction progress: {error}"),
         }
     }
@@ -13422,14 +13425,14 @@ fn run_campaign_game_menu(
     // Unity asks this only when entering the Human campaign. Attempts in a
     // Bee campaign or a quick battle must not suppress that first-entry prompt.
     const HUMAN_CAMPAIGN_SIDE: i32 = 2;
-    let has_human_campaign = catalog.battles.iter().any(|entry|
-        entry.mission.as_ref().is_some_and(|mission|
-            mission.player_side == HUMAN_CAMPAIGN_SIDE));
+    let is_human_campaign = catalog.unity_career_mode(HUMAN_CAMPAIGN_SIDE) ==
+        Some(battle_catalog::UnityCareerMode::Campaign);
     let has_attempted_human_campaign = catalog.battles.iter()
         .filter_map(|entry| entry.mission.as_ref())
         .filter(|mission| mission.player_side == HUMAN_CAMPAIGN_SIDE)
         .any(|mission| progress.attempted(&mission.id));
-    if !hosted && has_human_campaign && !has_attempted_human_campaign &&
+    if !hosted && is_human_campaign && !has_attempted_human_campaign &&
+        !controls.has_started_human_campaign() &&
         controls.has_played_before() && controls.show_campaign_tooltips() &&
         confirm_disable_campaign_tips()?
     {
@@ -13464,6 +13467,9 @@ fn run_campaign_game_menu(
             let mut resume_selected = 0;
             if select_library(&rows, &mut resume_selected, launch_failed)?.is_none() {
                 break;
+            }
+            if is_human_campaign {
+                controls.mark_human_campaign_started();
             }
             if hosted {
                 let mission = entry.mission.as_ref().ok_or_else(||
@@ -14102,6 +14108,9 @@ fn run_campaign_game_menu(
             }
         };
         let entry = &catalog.battles[index];
+        if is_human_campaign {
+            controls.mark_human_campaign_started();
+        }
         if let Some(mission) = &entry.mission {
             if !progress.attempted(&mission.id) &&
                 !seen_intermission.contains(&mission.id)
