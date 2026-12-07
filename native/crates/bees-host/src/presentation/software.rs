@@ -3570,14 +3570,25 @@ impl NativeSoftwareRenderer {
             view.roster.get(owner).is_none_or(|squad| squad.side != selected_side)) {
             return None;
         }
-        if !self.fog_visible_at(view, point) { return None; }
+        // Unity's PlayerVisibleMapObjects is fed by friendly weapon
+        // RangeCollider contacts, not by ship fog circles. Use the same
+        // authoritative contact set that paints selectable MapObjects so
+        // a large collider can be targeted as soon as any part enters range.
+        let visible_objects = if !self.fog_override_off &&
+            view.player_authority.player_fog_of_war_enabled()
+        {
+            view.player_authority.player_viewer_side()
+                .and_then(|side| view.combat.range_visible_map_objects_for_side(side))?
+        } else {
+            view.combat.range_visible_map_object_ids()
+        };
         let tolerance = tactical_hud::OBSTACLE_TARGET_TOLERANCE_PIXELS /
             self.camera.pixels_per_unit;
         let mut nearest = None;
         for (obstacle, body) in view.combat.render_obstacles() {
             if obstacle.kind != bees_sim::obstacle::ObstacleKind::MapObject ||
                 !body.active || !body.primary_overlaps_circle(point, tolerance) ||
-                !self.fog_visible_at(view, body.pose.position) {
+                !visible_objects.contains(&obstacle.entity_id) {
                 continue;
             }
             let Some(object) = view.combat.map_object(obstacle.entity_id)
