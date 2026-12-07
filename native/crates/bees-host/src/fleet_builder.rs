@@ -3130,6 +3130,16 @@ pub(super) fn archive(
             (if side == 0 { -75.0 } else { 75.0 }) + offset[0], offset[1],
         ]);
         ship["user_controlled"] = json!(controlled);
+        if archetype == 17 {
+            let spawn = ship["special"]["spawn"].as_object_mut()
+                .ok_or_else(|| invalid("native Queen support hull has no spawn state"))?;
+            spawn.insert("initial_until_next_wave_seconds".into(), json!(0.0));
+            spawn.insert("initial_start_immediate".into(), json!(true));
+            spawn.insert("initial_next_wave_sequence".into(), json!(0));
+            spawn.insert("initial_minions_spawned".into(), json!(0));
+            spawn.insert("initial_max_concurrent_waves".into(), json!(0));
+            spawn.insert("initial_active_waves".into(), json!([]));
+        }
         ship["fleet_ship_id"] = json!(ship_id);
         if side == 1 && archetype == 5 {
             carrier_parents.push((ship_id, squad_id, [75.0 + offset[0], offset[1]], controlled));
