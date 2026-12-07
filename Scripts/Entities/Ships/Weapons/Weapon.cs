@@ -198,7 +198,7 @@ namespace Assets.Scripts.Entities.Ships.Weapons
                 ? potentialTargetShip.Collider.ClosestPoint(origin)
                 : (Vector2)potentialTargetShip.Transform.position;
 
-            return Physics2D.Linecast(origin, targetPoint, ConfigData.ObstaclesLayerMask).collider == null;
+            return Level.ArenaPhysicsScene.Linecast(origin, targetPoint, ConfigData.ObstaclesLayerMask).collider == null;
         }
 
         private List<Ship> _queue;
