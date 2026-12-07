@@ -7560,10 +7560,11 @@ document.addEventListener('DOMContentLoaded', () => {
             .map(j=>j.continuation_of_job_id||j.after_job_id));
         const availableParents=(state.jobs||[]).filter(j=>
             ['tinybrains','courier','bees_native'].includes(project)&&j.project_id===project&&
-            (!successors.has(j.id)||(j.status==='finished'&&
-                Boolean(j.capacity_released_at)&&
-                j.checkpoint_ready_verified===true&&
-                /^[a-f0-9]{64}$/.test(String(j.checkpoint_model_sha256||''))))&&(
+            (!successors.has(j.id)||(Boolean(j.capacity_released_at)&&
+                /^[a-f0-9]{64}$/.test(String(j.checkpoint_model_sha256||''))&&
+                (j.status==='finished'&&j.checkpoint_ready_verified===true||
+                 j.project_id==='bees_native'&&j.status==='stopped'&&
+                    j.checkpoint_stop_verified===true)))&&(
                 j.assigned_machine_id&&j.dispatch_id&&(
                     (j.status==='finished'&&
                         (j.checkpoint_ready_verified===true||
@@ -7576,7 +7577,7 @@ document.addEventListener('DOMContentLoaded', () => {
         refreshSelectOptions(predecessorSelect, [
             new Option('New experiment (no predecessor)',''),
             ...availableParents.map(j=>new Option(
-                j.configuration_name+' · '+j.status+
+                (j.run_name||j.configuration_name)+' · '+j.status+
                 (j.checkpoint_ready_verified===true||
                     j.checkpoint_stop_verified===true?' · checkpoint verified':
                     j.status==='finished'&&j.checkpoint_proof_required!==true
@@ -7696,7 +7697,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 'New independent sequence (no predecessor)',''),
             ...sequenceParents.map(j=>new Option(
                 (checkpointPipeline?'':projectName(j.project_id)+' · ')+
-                    j.configuration_name+' · '+j.status+' · '+j.id.slice(-8),
+                    (j.run_name||j.configuration_name)+' · '+j.status+' · '+j.id.slice(-8),
                 j.id))]);
         if(sequenceParents.some(j=>j.id===formerPipelineParent))
             pipelinePredecessor.value=formerPipelineParent;
