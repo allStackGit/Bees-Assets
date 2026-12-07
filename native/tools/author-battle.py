@@ -367,6 +367,30 @@ def static_box(value: str) -> dict:
     }
 
 
+def static_circle(value: str) -> dict:
+    """Author an exact native circular static collider without Unity."""
+    parts = value.split(":")
+    if len(parts) not in (4, 7):
+        raise argparse.ArgumentTypeError(
+            "static circle requires X:Y:RADIUS:LAYER[:OFFSET_X:OFFSET_Y:DEGREES]"
+        )
+    try:
+        x, y, radius = map(float, parts[:3])
+        layer = int(parts[3])
+        ox, oy, rotation = (map(float, parts[4:]) if len(parts) == 7 else (0.0, 0.0, 0.0))
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("static circle values must be numeric") from error
+    if (not all(map(math.isfinite, (x, y, radius, ox, oy, rotation))) or
+            radius <= 0 or not 0 <= layer < 32):
+        raise argparse.ArgumentTypeError("static circle needs finite geometry, positive radius and layer 0..31")
+    return {"position": [x, y], "rotation_degrees": rotation,
+            "layer": layer, "local_offset": [ox, oy], "radius": radius}
+
+
+def lethal_static_circle(value: str) -> dict:
+    return {**static_circle(value), "kills_ships_on_contact": True}
+
+
 def mining_placement(value: str) -> tuple[int, float, float]:
     """Use an actual scene-authored mining asteroid as the physical source."""
     parts = value.split(":")
@@ -709,7 +733,10 @@ def author(args) -> tuple[dict, dict, dict]:
         raise ValueError("original scene contains duplicate MapObject identities")
     source_linked_statics = {
         row["entity_id"]: copy.deepcopy(row)
-        for row in scene.get("layout", {}).get("add_static_boxes", [])
+        for row in (
+            scene.get("layout", {}).get("add_static_boxes", []) +
+            scene.get("layout", {}).get("add_static_circles", [])
+        )
     }
     run = load_json(args.source_run)
     if (scene.get("native_game_schema") != 1 or
@@ -777,7 +804,7 @@ def author(args) -> tuple[dict, dict, dict]:
     run["fragment_spawn"]["map_bounds"] = copy.deepcopy(bounds)
     run["fragment_spawn"]["half_map_extents"] = extents
     if set(scene.get("layout", {})) - {
-        "add_static_boxes", "add_static_polygons", "add_map_borders",
+        "add_static_boxes", "add_static_polygons", "add_static_circles", "add_map_borders",
     }:
         raise ValueError("source layout contains squad-relative changes that cannot be safely cloned")
     if not math.isfinite(args.spacing) or args.spacing < 12:
@@ -1179,6 +1206,8 @@ def author(args) -> tuple[dict, dict, dict]:
          scene.get("layout", {}).get("add_static_boxes", [])] +
         [polygon["entity_id"] for polygon in
          scene.get("layout", {}).get("add_static_polygons", [])]
+        + [circle["entity_id"] for circle in
+           scene.get("layout", {}).get("add_static_circles", [])]
     )
     # IDs are partitioned by faction, not allocated sequentially across
     # opposing armies. Campaign missions can now vary either opponent
@@ -1627,7 +1656,7 @@ def author(args) -> tuple[dict, dict, dict]:
             *[resource["entity_id"] for key in ("mining_asteroids", "map_objects")
               for resource in scene.get(key, [])],
             *[obj["entity_id"] for key in (
-                "add_static_boxes", "add_static_polygons", "add_map_borders"
+                "add_static_boxes", "add_static_polygons", "add_static_circles", "add_map_borders"
             ) for obj in scene.get("layout", {}).get(key, [])],
         ]
         next_ore_id = max(used, default=0) + 1
@@ -1654,7 +1683,7 @@ def author(args) -> tuple[dict, dict, dict]:
             *[resource["entity_id"] for key in ("mining_asteroids", "map_objects")
               for resource in scene.get(key, [])],
             *[obj["entity_id"] for key in (
-                "add_static_boxes", "add_static_polygons", "add_map_borders"
+                "add_static_boxes", "add_static_polygons", "add_static_circles", "add_map_borders"
             ) for obj in scene.get("layout", {}).get(key, [])],
         ]
         # Two IDs per source Fire Tank: its actual MapObject and the
@@ -1703,7 +1732,8 @@ def author(args) -> tuple[dict, dict, dict]:
             statics.append(obstacle)
     all_static_boxes = args.static_boxes + args.lethal_static_boxes
     all_static_polygons = args.static_polygons + args.lethal_static_polygons
-    if all_static_boxes or all_static_polygons or args.map_borders:
+    all_static_circles = args.static_circles + args.lethal_static_circles
+    if all_static_boxes or all_static_polygons or all_static_circles or args.map_borders:
         assets = Path(__file__).resolve().parents[1] / "assets"
         prefab_rows = load_json(assets / "box-obstacle-colliders.json")["obstacles"]
         source_boxes = {asset["name"] for asset in prefab_rows
@@ -1730,23 +1760,28 @@ def author(args) -> tuple[dict, dict, dict]:
             *[resource["entity_id"] for key in ("mining_asteroids", "map_objects")
               for resource in scene.get(key, [])],
             *[obj["entity_id"] for key in (
-                "add_static_boxes", "add_static_polygons", "add_map_borders"
+                "add_static_boxes", "add_static_polygons", "add_static_circles", "add_map_borders"
             ) for obj in scene.get("layout", {}).get(key, [])],
         ]
         next_static_id = max(allocated_ids, default=0) + 1
-        requested_count = len(all_static_boxes) + len(all_static_polygons) + len(args.map_borders)
+        requested_count = (len(all_static_boxes) + len(all_static_polygons) +
+                           len(all_static_circles) + len(args.map_borders))
         if next_static_id + requested_count >= (1 << 63):
             raise ValueError("no source-compatible entity IDs remain for static obstacles")
         layout = scene.setdefault("layout", {})
         boxes = layout.setdefault("add_static_boxes", [])
         polygons = layout.setdefault("add_static_polygons", [])
+        circles = layout.setdefault("add_static_circles", [])
         for index, box in enumerate(all_static_boxes):
             boxes.append({**box, "entity_id": next_static_id + index})
         next_polygon_id = next_static_id + len(all_static_boxes)
         for index, polygon in enumerate(all_static_polygons):
             polygons.append({**polygon, "entity_id": next_polygon_id + index})
+        next_circle_id = next_polygon_id + len(all_static_polygons)
+        for index, circle in enumerate(all_static_circles):
+            circles.append({**circle, "entity_id": next_circle_id + index})
         custom_borders = layout.setdefault("add_map_borders", [])
-        next_border_id = next_polygon_id + len(all_static_polygons)
+        next_border_id = next_circle_id + len(all_static_circles)
         for index, border in enumerate(args.map_borders):
             custom_borders.append({**border, "entity_id": next_border_id + index})
     if args.arena_size is not None:
@@ -1759,7 +1794,7 @@ def author(args) -> tuple[dict, dict, dict]:
             *[ship["entity_id"] for ship in new_ships],
             *[resource["entity_id"] for key in ("mining_asteroids", "map_objects")
               for resource in scene.get(key, [])],
-            *[obj["entity_id"] for key in ("add_static_boxes", "add_static_polygons")
+            *[obj["entity_id"] for key in ("add_static_boxes", "add_static_polygons", "add_static_circles")
               for obj in scene.get("layout", {}).get(key, [])],
         ]
         next_id = max(original_ids, default=0) + 1
@@ -2538,6 +2573,8 @@ def author_policy_scene(scene: dict, run: dict, args) -> tuple[dict, dict]:
     for placement in layout.get("add_static_polygons", []):
         health = placement.get("authored_health")
         statics += max(1, polygons[0]["authored_health"] if health is None else health)
+    statics += sum(max(1, circle.get("authored_health", 1))
+                   for circle in layout.get("add_static_circles", []))
     scene["policy_episode"] = {
         "episode_number": 1,
         "bee_starting_tsv": fleet[1],
@@ -2803,6 +2840,14 @@ def battle_parser() -> argparse.ArgumentParser:
                         dest="lethal_static_polygons", default=[],
                         metavar="X:Y:SCALE_X:SCALE_Y[:DEGREES]",
                         help="place an authentic lethal concave source StaticObstacle")
+    parser.add_argument("--static-circle", action="append", type=static_circle,
+                        dest="static_circles", default=[],
+                        metavar="X:Y:RADIUS:LAYER[:OFFSET_X:OFFSET_Y:DEGREES]",
+                        help="author an exact circular static collider without Unity; repeatable")
+    parser.add_argument("--lethal-static-circle", action="append", type=lethal_static_circle,
+                        dest="lethal_static_circles", default=[],
+                        metavar="X:Y:RADIUS:LAYER[:OFFSET_X:OFFSET_Y:DEGREES]",
+                        help="author a lethal circular static collider; repeatable")
     parser.add_argument("--map-border", action="append", type=static_box,
                         dest="map_borders", default=[],
                         metavar="PREFAB:X:Y:SCALE_X:SCALE_Y[:DEGREES]",

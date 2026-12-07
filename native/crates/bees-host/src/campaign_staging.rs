@@ -117,7 +117,7 @@ pub(crate) fn authored_obstacle_bodies(
                     };
                     body
                 }
-                NativeAuthoredEntity::PolygonObstacle {
+                NativeAuthoredEntity::StaticGeometryObstacle {
                     entity_id, obstacle_kind, collision_layer, pose, live_paths, live_circle, ..
                 } => {
                     if *obstacle_kind != ObstacleKind::StaticObstacle { continue; }
@@ -174,7 +174,7 @@ pub(crate) fn repair_titania1_fire_tank_links(
             matches!(*obstacle_kind,
                 ObstacleKind::StaticObstacle | ObstacleKind::MapBorder)
                 .then_some(*entity_id),
-        NativeAuthoredEntity::PolygonObstacle { entity_id, obstacle_kind, .. }
+        NativeAuthoredEntity::StaticGeometryObstacle { entity_id, obstacle_kind, .. }
             if matches!(*obstacle_kind, ObstacleKind::StaticObstacle | ObstacleKind::MapBorder) =>
                 Some(*entity_id),
         NativeAuthoredEntity::FullCollisionAsteroid { entity_id, .. } => Some(*entity_id),
@@ -225,7 +225,7 @@ pub(crate) fn repair_titania1_fire_tank_links(
         if body.active { candidates.push((body.id, body.pose.position)); }
     }
     for entity in entities.iter() {
-        let NativeAuthoredEntity::PolygonObstacle {
+        let NativeAuthoredEntity::StaticGeometryObstacle {
             entity_id, obstacle_kind, collision_layer, pose, live_paths, live_circle, ..
         } = entity else { continue; };
         if *obstacle_kind != ObstacleKind::MapBorder { continue; }

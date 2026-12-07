@@ -153,7 +153,7 @@ pub enum NativeAuthoredEntity {
         /// and policy scenes through one CombatWorld damage implementation.
         kills_ships_on_contact: bool,
     },
-    PolygonObstacle {
+    StaticGeometryObstacle {
         entity_id: i64,
         obstacle_kind: ObstacleKind,
         collision_layer: u8,
@@ -210,7 +210,7 @@ impl NativeAuthoredEntity {
             Self::MapObject { object, .. } => object.entity_id,
             Self::MiningAsteroid { obstacle, .. } => obstacle.entity_id,
             Self::BoxObstacle { entity_id, .. } |
-            Self::PolygonObstacle { entity_id, .. } |
+            Self::StaticGeometryObstacle { entity_id, .. } |
             Self::FullCollisionAsteroid { entity_id, .. } => *entity_id,
         }
     }
@@ -761,7 +761,7 @@ impl NativeSceneAssets {
                     combat.add_obstacle(obstacle, body)
                         .map_err(NativeSceneBuildError::Combat)?;
                 }
-                NativeAuthoredEntity::PolygonObstacle {
+                NativeAuthoredEntity::StaticGeometryObstacle {
                     entity_id, obstacle_kind, collision_layer, pose, live_paths,
                     live_circle,
                     kills_ships_on_contact, source_terrain_visual,

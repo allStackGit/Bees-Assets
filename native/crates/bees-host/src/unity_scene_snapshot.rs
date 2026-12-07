@@ -1396,6 +1396,8 @@ pub struct NativeLevelLayout {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub add_static_polygons: Vec<NativePlacedStaticPolygon>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub add_static_circles: Vec<NativePlacedStaticCircle>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remove_map_object_ids: Vec<i64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub add_fire_tanks: Vec<NativePlacedFireTank>,
@@ -1439,6 +1441,33 @@ pub struct NativePlacedStaticBox {
     /// Serialized source health for discovery, independent of static physics.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authored_health: Option<i32>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativePlacedStaticCircle {
+    pub entity_id: i64,
+    pub position: [f32; 2],
+    pub rotation_degrees: f32,
+    pub layer: u8,
+    #[serde(default)]
+    pub local_offset: [f32; 2],
+    pub radius: f32,
+    #[serde(default)]
+    pub kills_ships_on_contact: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authored_health: Option<i32>,
+}
+
+impl NativePlacedStaticCircle {
+    fn pose(&self) -> Pose {
+        Pose { position: Vec2::new(self.position[0], self.position[1]),
+            rotation_degrees: self.rotation_degrees }
+    }
+    fn shape(&self) -> ShipShape {
+        ShipShape::Circle { offset: Vec2::new(self.local_offset[0], self.local_offset[1]),
+            radius: self.radius }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -3036,7 +3065,7 @@ impl NativePhysicalScene {
                             .map_err(|_| invalid("Stage box collider is invalid"))?.1
                     }
                 }
-                NativeAuthoredEntity::PolygonObstacle {
+                NativeAuthoredEntity::StaticGeometryObstacle {
                     entity_id, collision_layer, pose, live_paths, live_circle, ..
                 } => {
                     let catalog = assets.polygon_catalog();
@@ -4639,7 +4668,8 @@ impl NativePhysicalScene {
         if layout.remove_static_ids.is_empty() && layout.remove_map_border_ids.is_empty() &&
             layout.add_static_boxes.is_empty() &&
             layout.add_map_borders.is_empty() &&
-            layout.add_static_polygons.is_empty() && layout.translate_squads.is_empty() &&
+            layout.add_static_polygons.is_empty() && layout.add_static_circles.is_empty() &&
+            layout.translate_squads.is_empty() &&
             layout.remove_map_object_ids.is_empty() && layout.add_fire_tanks.is_empty() &&
             layout.clone_squads.is_empty() && layout.merge_squads.is_empty() &&
             layout.number_squads.is_empty() && layout.remove_squads.is_empty()
@@ -4679,7 +4709,7 @@ impl NativePhysicalScene {
             let is_static = match found {
                 Some(NativeAuthoredEntity::BoxObstacle { obstacle_kind, .. }) =>
                     *obstacle_kind == ObstacleKind::StaticObstacle,
-                Some(NativeAuthoredEntity::PolygonObstacle { obstacle_kind, .. }) =>
+                Some(NativeAuthoredEntity::StaticGeometryObstacle { obstacle_kind, .. }) =>
                     *obstacle_kind == ObstacleKind::StaticObstacle,
                 _ => false,
             };
@@ -4696,7 +4726,7 @@ impl NativePhysicalScene {
             let is_border = match found {
                 Some(NativeAuthoredEntity::BoxObstacle { obstacle_kind, .. }) =>
                     *obstacle_kind == ObstacleKind::MapBorder,
-                Some(NativeAuthoredEntity::PolygonObstacle { obstacle_kind, .. }) =>
+                Some(NativeAuthoredEntity::StaticGeometryObstacle { obstacle_kind, .. }) =>
                     *obstacle_kind == ObstacleKind::MapBorder,
                 _ => false,
             };
@@ -4817,12 +4847,29 @@ impl NativePhysicalScene {
             }
         }
 
+        for placement in &layout.add_static_circles {
+            if !valid_placement_id(placement.entity_id) || !new_ids.insert(placement.entity_id) ||
+                placement.layer >= 32 || !placement.radius.is_finite() || placement.radius <= 0.0 ||
+                placement.authored_health.is_some_and(|health| health < 0) ||
+                !placement.pose().position.is_finite() || !placement.pose().rotation_degrees.is_finite() ||
+                !Vec2::new(placement.local_offset[0], placement.local_offset[1]).is_finite()
+            {
+                return Err(invalid("native circle obstacle has invalid identity, layer, geometry or health"));
+            }
+            let body = ObstacleBody::new(placement.entity_id, placement.pose(), placement.layer,
+                placement.shape(), Vec2::ZERO, 0.0);
+            if body.is_err() {
+                return Err(invalid("native circle obstacle has invalid physical geometry"));
+            }
+        }
+
         let mut fire_tanks = Vec::with_capacity(layout.add_fire_tanks.len());
         if !layout.add_fire_tanks.is_empty() {
             let static_ids = self.source_static_discovery_values.keys()
                 .filter(|id| !removed.contains(*id)).copied()
                 .chain(layout.add_static_boxes.iter().map(|item| item.entity_id))
                 .chain(layout.add_static_polygons.iter().map(|item| item.entity_id))
+                .chain(layout.add_static_circles.iter().map(|item| item.entity_id))
                 .collect::<HashSet<_>>();
             for placement in &layout.add_fire_tanks {
                 if !valid_placement_id(placement.entity_id) || !new_ids.insert(placement.entity_id) ||
@@ -5202,7 +5249,7 @@ impl NativePhysicalScene {
             self.source_static_discovery_values
                 .insert(placement.entity_id,
                     placement.authored_health.unwrap_or(authored_health).max(1));
-            self.entities.push(NativeAuthoredEntity::PolygonObstacle {
+            self.entities.push(NativeAuthoredEntity::StaticGeometryObstacle {
                 entity_id: placement.entity_id,
                 obstacle_kind: ObstacleKind::StaticObstacle,
                 collision_layer: polygons.collision_layer(),
@@ -5216,9 +5263,25 @@ impl NativePhysicalScene {
                 source_terrain_visual: placement.source_terrain_visual,
             });
         }
+        for placement in &layout.add_static_circles {
+            let pose = placement.pose();
+            self.source_static_discovery_values.insert(
+                placement.entity_id, placement.authored_health.unwrap_or(1).max(1),
+            );
+            self.entities.push(NativeAuthoredEntity::StaticGeometryObstacle {
+                entity_id: placement.entity_id,
+                obstacle_kind: ObstacleKind::StaticObstacle,
+                collision_layer: placement.layer,
+                pose: Some(pose),
+                live_paths: None,
+                live_circle: Some((Vec2::new(placement.local_offset[0], placement.local_offset[1]), placement.radius)),
+                kills_ships_on_contact: placement.kills_ships_on_contact,
+                source_terrain_visual: None,
+            });
+        }
         self.entities.extend(fire_tanks);
         if !layout.remove_static_ids.is_empty() || !layout.add_static_boxes.is_empty() ||
-            !layout.add_static_polygons.is_empty()
+            !layout.add_static_polygons.is_empty() || !layout.add_static_circles.is_empty()
         {
             self.has_obstacles = !self.source_static_discovery_values.is_empty() ||
                 self.randomize_static_obstacles || self.activate_collision_asteroids;
@@ -7211,7 +7274,7 @@ impl NativePhysicalScene {
                             obstacle.entity_id,
                         ));
                     }
-                    NativeAuthoredEntity::PolygonObstacle {
+                    NativeAuthoredEntity::StaticGeometryObstacle {
                         entity_id: obstacle.entity_id,
                         obstacle_kind,
                         collision_layer: obstacle.layer,
@@ -7239,7 +7302,7 @@ impl NativePhysicalScene {
                             obstacle.entity_id, source_static_health,
                         );
                     }
-                    NativeAuthoredEntity::PolygonObstacle {
+                    NativeAuthoredEntity::StaticGeometryObstacle {
                         entity_id: obstacle.entity_id,
                         obstacle_kind,
                         collision_layer: obstacle.layer,
@@ -7697,7 +7760,7 @@ impl NativePhysicalScene {
         let static_obstacle_ids: HashSet<i64> = entities.iter()
             .filter_map(|entity| match entity {
                 NativeAuthoredEntity::BoxObstacle { entity_id, obstacle_kind, .. } |
-                NativeAuthoredEntity::PolygonObstacle { entity_id, obstacle_kind, .. }
+                NativeAuthoredEntity::StaticGeometryObstacle { entity_id, obstacle_kind, .. }
                     if matches!(*obstacle_kind,
                         ObstacleKind::StaticObstacle | ObstacleKind::MapBorder) =>
                     Some(*entity_id),
@@ -8210,7 +8273,7 @@ impl NativePhysicalScene {
             }).collect::<HashSet<_>>();
             let obstacle_ids = entities.iter().filter_map(|entity| match entity {
                 NativeAuthoredEntity::BoxObstacle { entity_id, .. } |
-                NativeAuthoredEntity::PolygonObstacle { entity_id, .. } => Some(*entity_id),
+                NativeAuthoredEntity::StaticGeometryObstacle { entity_id, .. } => Some(*entity_id),
                 NativeAuthoredEntity::MiningAsteroid { obstacle, .. } => Some(obstacle.entity_id),
                 NativeAuthoredEntity::FullCollisionAsteroid { entity_id, .. } => Some(*entity_id),
                 _ => None,
