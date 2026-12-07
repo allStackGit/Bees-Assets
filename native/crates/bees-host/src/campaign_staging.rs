@@ -144,37 +144,56 @@ pub(crate) fn authored_obstacle_bodies(
     Ok(obstacles)
 }
 
-/// Unity Titania I keeps a fully linked maze. If a prefab repeats a
-/// target or omits one, the original setup assigns every tank its nearest
-/// unused wall in source registration order.
+/// Unity Titania I keeps authored targets when they point to distinct live
+/// Obstacle components. If a prefab repeats a target or omits one, source
+/// setup assigns the nearest unused obstacle in registration order.
 pub(crate) fn repair_titania1_fire_tank_links(
     entities: &mut [NativeAuthoredEntity],
 ) -> Result<(), &'static str> {
     let boxes = BoxObstacleCatalog::embedded().map_err(|_| "Invalid source box assets")?;
-    let walls: HashSet<_> = entities.iter().filter_map(|entity| match entity {
+    let targets: HashSet<_> = entities.iter().filter_map(|entity| match entity {
         NativeAuthoredEntity::BoxObstacle { entity_id, prefab_name, .. } =>
-            boxes.by_name(prefab_name).filter(|asset| asset.kind == ObstacleKind::StaticObstacle)
+            boxes.by_name(prefab_name).filter(|asset| matches!(asset.kind,
+                ObstacleKind::StaticObstacle | ObstacleKind::MapBorder))
                 .map(|_| *entity_id),
-        NativeAuthoredEntity::PolygonObstacle { entity_id, .. } => Some(*entity_id),
+        NativeAuthoredEntity::PolygonObstacle { entity_id, .. } |
+        NativeAuthoredEntity::FullCollisionAsteroid { entity_id, .. } => Some(*entity_id),
+        NativeAuthoredEntity::MiningAsteroid { obstacle, .. } => Some(obstacle.entity_id),
         _ => None,
     }).collect();
     let tanks: Vec<_> = entities.iter().enumerate().filter_map(|(index, entity)| {
         let NativeAuthoredEntity::MapObject { object, body } = entity else { return None; };
         object.fire_tank.map(|config| (index, body.pose.position, config.target_obstacle_id))
     }).collect();
-    if tanks.is_empty() || walls.len() < tanks.len() {
-        return Err("Titania I needs a distinct source wall for every Fire Tank");
+    if tanks.is_empty() || targets.len() < tanks.len() {
+        return Err("Titania I needs a distinct source obstacle for every Fire Tank");
     }
 
     let mut assigned = HashSet::with_capacity(tanks.len());
     if tanks.iter().all(|&(_, _, target)|
-        target.is_some_and(|target| walls.contains(&target) && assigned.insert(target)))
+        target.is_some_and(|target| targets.contains(&target) && assigned.insert(target)))
     {
         return Ok(());
     }
 
-    let candidates = authored_obstacle_bodies(entities)?.into_iter()
-        .filter(|body| walls.contains(&body.id)).collect::<Vec<_>>();
+    let mut candidates = authored_obstacle_bodies(entities)?.into_iter()
+        .filter(|body| targets.contains(&body.id)).collect::<Vec<_>>();
+    // Navigation placement intentionally omits MapBorder. Fire Tank target
+    // repair follows the source Obstacle component list, which can include
+    // border boxes, so materialize those only for this authoring pass.
+    for entity in entities.iter() {
+        let NativeAuthoredEntity::BoxObstacle {
+            entity_id, prefab_name, pose, live_corners, ..
+        } = entity else { continue; };
+        let Some(asset) = boxes.by_name(prefab_name)
+            .filter(|asset| asset.kind == ObstacleKind::MapBorder) else { continue; };
+        let (_, body) = if let Some(corners) = live_corners {
+            asset.prepare_spawn_live_box(*entity_id,
+                pose.ok_or("Native level live border has no pose")?, *corners)
+        } else { asset.prepare_spawn(*entity_id, *pose) }
+            .map_err(|_| "Native level border obstacle has invalid geometry")?;
+        if body.active { candidates.push(body); }
+    }
     assigned.clear();
     let mut repaired = Vec::with_capacity(tanks.len());
     for (index, position, _) in tanks {
@@ -182,7 +201,7 @@ pub(crate) fn repair_titania1_fire_tank_links(
             .min_by(|left, right|
                 (left.pose.position - position).length_squared().total_cmp(
                     &(right.pose.position - position).length_squared()))
-            .ok_or("Titania I has too few active source walls")?;
+            .ok_or("Titania I has too few active source obstacles")?;
         assigned.insert(wall.id);
         repaired.push((index, wall.id));
     }

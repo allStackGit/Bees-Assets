@@ -111,9 +111,12 @@ impl CombatWorld {
         true
     }
 
-    /// The source CanisterBomb.TargetObstacle.BreakApart removes the linked
-    /// static obstacle from gameplay and marks navigation dirty. The particle
-    /// debris is emitted by the rendering client, not by the headless world.
+    /// The source CanisterBomb.TargetObstacle.BreakApart calls the base
+    /// Obstacle.Kill lifecycle on its linked component. The target can be any
+    /// physical obstacle, not only a static wall. Type-specific registries
+    /// are cleaned up without invoking subclass-only gameplay (for example,
+    /// MiningAsteroid.Kill's depletion reward or CollisionAsteroid breakup).
+    /// Particle debris stays cosmetic in the rendering client.
     /// Missing IDs are already-destroyed Unity objects and are ignored.
     fn break_fire_tank_obstacle(&mut self, tank_id: i64, linked_id: i64, origin: Vec2)
         -> Result<(), CombatWorldError>
@@ -124,35 +127,46 @@ impl CombatWorld {
         if !self.physics.obstacles()[index].active {
             return Ok(());
         }
-        if self.obstacles[index].kind != ObstacleKind::StaticObstacle {
+        let kind = self.obstacles[index].kind;
+        if !matches!(kind, ObstacleKind::StaticObstacle | ObstacleKind::MapBorder |
+            ObstacleKind::CollisionAsteroid | ObstacleKind::MiningAsteroid) {
             return Err(CombatWorldError::InvalidObstacle);
         }
         let body = &self.physics.obstacles()[index];
         let bounds = body.primary_bounds().unwrap_or(Aabb {
             min: body.pose.position, max: body.pose.position,
         });
-        self.physics.retire_obstacle(index);
-        // This wall was part of the authoritative pathfinder's static
-        // clearance. Removing it must invalidate both synchronous cached
-        // grids and interactive workers' immutable snapshots; the original
-        // add-only revision would leave paths blocked after a Fire Tank
-        // destroyed its wall.
-        self.static_navigation_revision = self.static_navigation_revision.wrapping_add(1);
-        self.navigation_geometry_epoch = self.navigation_geometry_epoch.wrapping_add(1);
-        self.obstacle_by_id.remove(&linked_id);
-        self.lethal_static_obstacle_ids.remove(&linked_id);
-        self.static_stay_counts.remove(&linked_id);
-        // A destroyed animated wall cannot keep all subsequent map
-        // searches in per-frame static rebuild mode indefinitely.
-        if self.moving_static_navigation_obstacles {
-            let still_moving = self.static_navigation_obstacles().any(|(_, body)|
-                body.linear_velocity.length_squared() > 0.0 ||
-                body.angular_velocity_degrees != 0.0,
-            );
-            self.moving_static_navigation_obstacles = still_moving;
+        if kind == ObstacleKind::CollisionAsteroid {
+            if !self.retire_collision_asteroid(index, false) {
+                return Ok(());
+            }
+        } else {
+            if let Some(vitals) = self.obstacles[index].vitals.as_mut() {
+                vitals.is_dead = true;
+            }
+            self.physics.retire_obstacle(index);
+            self.obstacle_by_id.remove(&linked_id);
+            self.discovery.retire(DiscoveryKind::Obstacle, linked_id);
+            if kind == ObstacleKind::MiningAsteroid {
+                if let Ok(at) = self.mining_obstacle_ids.binary_search(&linked_id) {
+                    self.mining_obstacle_ids.remove(at);
+                }
+            }
+            if kind == ObstacleKind::StaticObstacle {
+                self.static_navigation_revision = self.static_navigation_revision.wrapping_add(1);
+                self.lethal_static_obstacle_ids.remove(&linked_id);
+                self.static_stay_counts.remove(&linked_id);
+            }
+            self.navigation_geometry_epoch = self.navigation_geometry_epoch.wrapping_add(1);
+            if kind == ObstacleKind::StaticObstacle && self.moving_static_navigation_obstacles {
+                let still_moving = self.static_navigation_obstacles().any(|(_, body)|
+                    body.linear_velocity.length_squared() > 0.0 ||
+                    body.angular_velocity_degrees != 0.0,
+                );
+                self.moving_static_navigation_obstacles = still_moving;
+            }
+            self.free_obstacle_slots.push(index);
         }
-        self.discovery.retire(DiscoveryKind::Obstacle, linked_id);
-        self.free_obstacle_slots.push(index);
         self.events.push(CombatEvent::FireTankObstacleBrokenApart {
             object_id: tank_id,
             obstacle_id: linked_id,
@@ -250,7 +264,9 @@ impl CombatWorld {
             if let Some(linked_id) = config.target_obstacle_id {
                 if let Some(&index) = self.obstacle_by_id.get(&linked_id) {
                     if self.physics.obstacles()[index].active &&
-                        self.obstacles[index].kind != ObstacleKind::StaticObstacle {
+                        !matches!(self.obstacles[index].kind,
+                            ObstacleKind::StaticObstacle | ObstacleKind::MapBorder |
+                            ObstacleKind::CollisionAsteroid | ObstacleKind::MiningAsteroid) {
                         return Err(CombatWorldError::InvalidObstacle);
                     }
                 }
