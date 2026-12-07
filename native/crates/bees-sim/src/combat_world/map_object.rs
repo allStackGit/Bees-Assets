@@ -129,7 +129,7 @@ impl CombatWorld {
                 .and_then(|config| config.palette.piece_half_extents(piece.prototype.prefab_number))
                 .or_else(|| crate::asteroid_fragments::AsteroidFragmentPalette::embedded()
                     .ok()?.piece_half_extents(piece.prototype.prefab_number))
-                .unwrap_or(Vec2::ZERO);
+                .ok_or(CombatWorldError::InvalidFragmentationConfiguration)?;
             let radians = piece.pose.rotation_degrees.to_radians();
             let (sin, cos) = radians.sin_cos();
             let world_half = Vec2::new(
