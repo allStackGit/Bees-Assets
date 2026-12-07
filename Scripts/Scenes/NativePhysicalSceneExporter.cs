@@ -208,9 +208,10 @@ internal static class NativePhysicalSceneExporter
         public byte targeting_passes;
         public bool ready_to_fire, is_aligned_with_target;
         public bool is_firing_manually, is_rl_controlled;
+        public bool has_charge_state, charge_paused;
         public long target_ship_id, target_asteroid_id;
         public Vector2 target_point;
-        public float targeting_timer_elapsed;
+        public float targeting_timer_elapsed, charge_elapsed_seconds;
         public string fire_pattern;
     }
 
@@ -2250,6 +2251,20 @@ internal static class NativePhysicalSceneExporter
                 throw new InvalidOperationException(
                     "Cannot export invalid live turret targeting state: " + turret.Id);
             }
+            float chargeElapsed = 0f;
+            bool chargePaused = false;
+            bool hasChargeState = false;
+            if (turret is LaserBuilder laserBuilder &&
+                laserBuilder.LaserBuilderAnimation != null &&
+                laserBuilder.LaserBuilderAnimation.activeInHierarchy)
+            {
+                if (!laserBuilder.TryCopyNativeChargeState(out chargeElapsed, out chargePaused))
+                {
+                    throw new InvalidOperationException(
+                        "Cannot export an active charge animation without its playback phase: " + turret.Id);
+                }
+                hasChargeState = true;
+            }
             entries.Add(new SourceTurret {
                 range_collider = rangeShape,
                 aim_at_front_of_ship = turret.ShouldFireAtFrontOfShip,
@@ -2282,6 +2297,9 @@ internal static class NativePhysicalSceneExporter
                     turret.TargetAsteroid.HasEnteredMap ? turret.TargetAsteroid.Id : 0,
                 target_point = turret.TargetPoint,
                 targeting_timer_elapsed = targetingTimerElapsed,
+                has_charge_state = hasChargeState,
+                charge_elapsed_seconds = chargeElapsed,
+                charge_paused = chargePaused,
                 fire_pattern = pattern
             });
         }

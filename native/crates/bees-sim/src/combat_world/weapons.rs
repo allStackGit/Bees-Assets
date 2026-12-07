@@ -482,6 +482,27 @@ impl CombatWorld {
         Ok(())
     }
 
+    /// Restore an in-progress Unity charge animation at its event-relative
+    /// phase, including the flagship's paused wind-up while it turns.
+    pub fn restore_turret_charge_state(
+        &mut self, ship_id: i64, slot: usize, elapsed: f32, paused: bool,
+    ) -> Result<(), CombatWorldError> {
+        if !elapsed.is_finite() || elapsed < 0.0 {
+            return Err(CombatWorldError::InvalidPolicyTurret);
+        }
+        let mount = self.ship_weapons.get_mut(&ship_id)
+            .and_then(|weapons| weapons.turrets.get_mut(slot))
+            .and_then(Option::as_mut)
+            .ok_or(CombatWorldError::InvalidPolicyTurret)?;
+        if mount.spec.fire_pattern.fire_event_seconds().is_none() ||
+            (paused && mount.spec.fire_pattern != NativeFirePattern::FullShipTurret) {
+            return Err(CombatWorldError::InvalidPolicyTurret);
+        }
+        mount.charge_elapsed_seconds = Some(elapsed);
+        mount.game_charge_paused = paused;
+        Ok(())
+    }
+
     /// Whether this live ship owns an installed turret controller. This is
     /// read from the same mount registry that drives targeting and firing.
     pub fn ship_has_turrets(&self, ship_id: i64) -> bool {

@@ -119,6 +119,8 @@ pub struct NativeAuthoredTurret {
     pub target_asteroid_id: Option<i64>,
     pub target_point: Vec2,
     pub targeting_timer_elapsed: f32,
+    pub charge_elapsed_seconds: Option<f32>,
+    pub charge_paused: bool,
 }
 
 /// Genuine Level/agent binding. Physical mounts and cease-fire remain on
@@ -1023,6 +1025,11 @@ pub(crate) fn spawn_authored_ship(
         if let Some(target_id) = turret.target_asteroid_id {
             combat.restore_turret_target_asteroid(ship.entity_id, turret.slot, target_id)
                 .map_err(NativeSceneBuildError::Combat)?;
+        }
+        if let Some(elapsed) = turret.charge_elapsed_seconds {
+            combat.restore_turret_charge_state(
+                ship.entity_id, turret.slot, elapsed, turret.charge_paused,
+            ).map_err(NativeSceneBuildError::Combat)?;
         }
     }
     Ok((ship.special_weapon.is_some() || ship.special.is_some() ||

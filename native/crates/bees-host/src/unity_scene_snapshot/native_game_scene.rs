@@ -1247,6 +1247,8 @@ impl NativePhysicalScene {
                     target_asteroid_id: None,
                     target_point: Vec2::ZERO,
                     targeting_timer_elapsed: 0.0,
+                    charge_elapsed_seconds: None,
+                    charge_paused: false,
                 });
             }
             if let Some((slot, observed, offset, power)) = bomb_observation {

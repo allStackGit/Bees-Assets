@@ -1087,6 +1087,12 @@ struct UnityTurret {
     target_point: UnityVec2,
     #[serde(default)]
     targeting_timer_elapsed: f32,
+    #[serde(default)]
+    has_charge_state: bool,
+    #[serde(default)]
+    charge_elapsed_seconds: f32,
+    #[serde(default)]
+    charge_paused: bool,
 }
 
 #[derive(Deserialize)]
@@ -6569,6 +6575,13 @@ impl NativePhysicalScene {
                     !weapon.target_point.into_vec().is_finite() ||
                     !weapon.targeting_timer_elapsed.is_finite() ||
                     weapon.targeting_timer_elapsed < 0.0 ||
+                    !weapon.charge_elapsed_seconds.is_finite() ||
+                    weapon.charge_elapsed_seconds < 0.0 ||
+                    (weapon.has_charge_state &&
+                        (!matches!(weapon.fire_pattern.as_str(), "laser-builder" | "full-ship") ||
+                         (weapon.charge_paused && weapon.fire_pattern != "full-ship"))) ||
+                    (!weapon.has_charge_state &&
+                        (weapon.charge_elapsed_seconds != 0.0 || weapon.charge_paused)) ||
                     (weapon.rate_of_fire <= 0.0 &&
                         weapon.targeting_timer_elapsed != 0.0)
                 {
@@ -6613,6 +6626,9 @@ impl NativePhysicalScene {
                         .then_some(weapon.target_asteroid_id),
                     target_point: weapon.target_point.into_vec(),
                     targeting_timer_elapsed: weapon.targeting_timer_elapsed,
+                    charge_elapsed_seconds: weapon.has_charge_state
+                        .then_some(weapon.charge_elapsed_seconds),
+                    charge_paused: weapon.charge_paused,
                     spec: NativeTurretSpec {
                         weapon_type: weapon.weapon_type,
                         projectile_type: weapon.projectile_type,

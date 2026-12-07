@@ -21,6 +21,23 @@ namespace Assets.Scripts.Entities.Ships
         private bool _animatorResetPending;
         protected bool IsRlShotQueued => _rlShotQueued;
 
+        public bool TryCopyNativeChargeState(out float elapsed, out bool paused)
+        {
+            elapsed = 0f;
+            paused = false;
+            if (LaserBuilderAnimation == null || !LaserBuilderAnimation.activeInHierarchy ||
+                Animator == null || !Animator.isActiveAndEnabled)
+            {
+                return false;
+            }
+            AnimatorStateInfo state = Animator.GetCurrentAnimatorStateInfo(0);
+            elapsed = state.normalizedTime * state.length;
+            paused = Animator.speed == 0f;
+            return !float.IsNaN(state.length) && !float.IsInfinity(state.length) &&
+                state.length > 0f && !float.IsNaN(elapsed) &&
+                !float.IsInfinity(elapsed) && elapsed >= 0f;
+        }
+
         public override void Create(Ship ship, ConfigData.WeaponTypes type, ConfigData.WeaponSoundTypes weaponSound, int range, int power, float rateOfFire, float projectileValue, GameObject piece,
             ConfigData.ProjectileTypes projectileType, bool fireAtFrontOfShip, float rotationRate)
         {
