@@ -1584,6 +1584,18 @@ pub struct NativeSquadClone {
     /// Legacy layout clones retain their original zero-fleet-value behavior.
     #[serde(default)]
     pub count_as_fleet_value: bool,
+    /// Explicitly select the original or cloned Carrier for a cloned
+    /// Drone/Striker when automatic source-parent remapping is ambiguous.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub carrier_links: Vec<NativeCloneCarrierLink>,
+}
+
+/// A cloned child ship ID and its selected original or cloned Carrier ID.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeCloneCarrierLink {
+    pub child_ship_id: i64,
+    pub carrier_ship_id: i64,
 }
 
 /// Merge genuine non-special, non-policy game squad members into one
@@ -4810,6 +4822,7 @@ impl NativePhysicalScene {
                 .flat_map(|clone| clone.ship_ids.iter().copied()))
             .max().unwrap_or(0).checked_add(1).unwrap_or(i64::MAX);
         let mut clone_ids_by_source = HashMap::<i64, Vec<i64>>::new();
+        let mut clone_source_by_id = HashMap::<i64, i64>::new();
         for clone in &layout.clone_squads {
             let Some(template) = self.source_squads.iter().find(|squad|
                 squad.item_id == clone.source_squad_item_id
@@ -4817,7 +4830,49 @@ impl NativePhysicalScene {
             if template.members.len() == clone.ship_ids.len() {
                 for (&source_id, &clone_id) in template.members.iter().zip(&clone.ship_ids) {
                     clone_ids_by_source.entry(source_id).or_default().push(clone_id);
+                    clone_source_by_id.entry(clone_id).or_insert(source_id);
                 }
+            }
+        }
+        let source_carrier_id = |ship: &NativeAuthoredShip| {
+            ship.drone_carrier_id.or_else(|| match &ship.special {
+                Some(NativeAuthoredShipSpecial::Striker { carrier, .. }) => carrier.carrier_id,
+                _ => None,
+            })
+        };
+        let source_ship = |id| self.entities.iter().find_map(|entity| match entity {
+            NativeAuthoredEntity::Ship(ship) if ship.entity_id == id => Some(ship),
+            _ => None,
+        });
+        let mut carrier_overrides = HashMap::<i64, i64>::new();
+        for clone in &layout.clone_squads {
+            for link in &clone.carrier_links {
+                if link.child_ship_id <= 0 || link.carrier_ship_id <= 0 ||
+                    !clone.ship_ids.contains(&link.child_ship_id) ||
+                    carrier_overrides.contains_key(&link.child_ship_id)
+                {
+                    return Err(invalid(
+                        "native clone Carrier link must name one child in its squad and a positive Carrier ID",
+                    ));
+                }
+                let child_source_id = clone_source_by_id.get(&link.child_ship_id)
+                    .copied().ok_or(invalid(
+                        "native clone Carrier link references an invalid cloned child",
+                    ))?;
+                let child_source = source_ship(child_source_id)
+                    .ok_or(invalid("native clone Carrier link child template is missing"))?;
+                let parent_source_id = source_carrier_id(child_source)
+                    .ok_or(invalid("native clone Carrier link child has no source parent"))?;
+                let selected_parent_source_id = clone_source_by_id
+                    .get(&link.carrier_ship_id).copied().or_else(||
+                        source_ship(link.carrier_ship_id).map(|ship| ship.entity_id)
+                    );
+                if selected_parent_source_id != Some(parent_source_id) {
+                    return Err(invalid(
+                        "native clone Carrier link must preserve the child's exact source parent",
+                    ));
+                }
+                carrier_overrides.insert(link.child_ship_id, link.carrier_ship_id);
             }
         }
         let remap_clone_parent = |source_id| -> Result<i64, NativeSnapshotError> {
@@ -4901,13 +4956,20 @@ impl NativePhysicalScene {
                 new_ship.fleet_ship_id =
                     clone.count_as_fleet_value.then_some(new_id);
                 if let Some(parent_id) = new_ship.drone_carrier_id {
-                    new_ship.drone_carrier_id = Some(remap_clone_parent(parent_id)?);
+                    let parent_id = match carrier_overrides.get(&new_id) {
+                        Some(&parent) => parent,
+                        None => remap_clone_parent(parent_id)?,
+                    };
+                    new_ship.drone_carrier_id = Some(parent_id);
                 }
                 if let Some(NativeAuthoredShipSpecial::Striker { carrier, .. }) =
                     &mut new_ship.special
                 {
                     if let Some(parent_id) = carrier.carrier_id {
-                        carrier.carrier_id = Some(remap_clone_parent(parent_id)?);
+                        carrier.carrier_id = Some(match carrier_overrides.get(&new_id) {
+                            Some(&parent) => parent,
+                            None => remap_clone_parent(parent_id)?,
+                        });
                     }
                 }
                 match &mut new_ship.special {

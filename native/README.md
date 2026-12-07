@@ -2151,9 +2151,11 @@ IDs must exceed the imported highest Stage squad ID and stay below the
 run's `next_squad_item_id`. Clones are unnumbered in the original fleet's
 hotkey scheme. Cloned members must be stationary. Policy ships remain
 excluded. Drone and Striker clones retain their source Carrier or link to a
-uniquely cloned Carrier; ambiguous parent clones and removal of an unmapped
-parent are rejected. This is an actual initial placement, not a mid-battle
-copy.
+uniquely cloned Carrier. If a source Carrier has multiple clones, add a
+`carrier_links` entry to the child clone, mapping its new `child_ship_id` to
+the selected original or cloned `carrier_ship_id`; ambiguous links and
+removal of an unmapped parent are rejected. This is an actual initial
+placement, not a mid-battle copy.
 
 Validation is transactional at scene setup, and the same edits apply to
 every restarted episode and gameplay fingerprint. This feature applies only

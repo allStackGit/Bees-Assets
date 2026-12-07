@@ -3274,6 +3274,7 @@ pub(super) fn archive(
                         ship_ids: vec![new_ship],
                         by: [offset[0] - origin[0], offset[1] - origin[1]],
                         count_as_fleet_value: true,
+                        carrier_links: Vec::new(),
                     });
                     squad_ids[side].push(new_squad);
                     miner_squads.push(new_squad);
@@ -3437,6 +3438,7 @@ pub(super) fn archive(
                 // are not persistent SavedSquads in a player's campaign.
                 // Legacy ad-hoc scene clones still default to false.
                 count_as_fleet_value: true,
+                carrier_links: Vec::new(),
             });
             squad_ids[side].push(new_squad);
             if supporting { support_squads.push(new_squad); }
