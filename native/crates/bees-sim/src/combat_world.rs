@@ -2042,6 +2042,7 @@ impl CombatWorld {
             }
         }
         self.ship_target_front_offsets.remove(&victim_id);
+        self.ship_collision_profiles.remove(&victim_id);
         self.combat_activity.remove(&victim_id);
         let departed_policy = self.policy_ship_runtime.remove(&victim_id);
         if departed_policy.is_some() {
@@ -2442,6 +2443,10 @@ impl CombatWorld {
         }
         let live = |id| ship_by_id.get(&id).is_some_and(|&index|
             physics.ships()[index].active && !snapshot.ships[index].vitals.is_dead());
+        // Collision profiles are consumed only while the ship has an active
+        // asteroid-contact body. Repair older checkpoints that retained them
+        // after death, matching the normal retirement boundary below.
+        snapshot.movement.collision_profiles.retain(|&id, _| live(id));
         let source_scouts = self.authored_ship_recovery.as_ref()
             .map_or(&self.scout_beacon_specs, |source| &source.scout_beacons);
         if source_scouts.iter().any(|(&id, spec)|
