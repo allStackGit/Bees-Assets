@@ -663,8 +663,48 @@ class TypedObservationField:
         list.extend(field,self)
         return field
 
+    def _slice_rows(self,start,stop):
+        import numpy as np
+        offset = 0
+        for table,indices,lengths in self.parts:
+            count = len(indices) if lengths is None else len(lengths)
+            first,last = max(0,start-offset),min(count,stop-offset)
+            if last>first:
+                if lengths is None:
+                    yield from table.compact_rows(indices[first:last])
+                else:
+                    lo = int(lengths[:first].sum(dtype=np.int64))
+                    hi = lo+int(lengths[first:last].sum(dtype=np.int64))
+                    rows = table.compact_rows(indices[lo:hi])
+                    cursor = 0
+                    for n in lengths[first:last].tolist():
+                        yield rows[cursor:cursor+n]
+                        cursor += n
+            offset += count
+            if offset>=stop:
+                break
+
     def __getitem__(self,index):
-        return self.to_stock()[index]
+        from mlagents.trainers.buffer import AgentBufferField
+        import operator
+        if isinstance(index,slice):
+            start,stop,step = index.indices(len(self))
+            if step!=1:
+                return self.to_stock()[index]
+            return AgentBufferField(self._slice_rows(start,stop))
+        index = operator.index(index)
+        if index<0:
+            index += len(self)
+        if not 0<=index<len(self):
+            raise IndexError("observation field index out of range")
+        value = next(self._slice_rows(index,index+1))
+        return AgentBufferField(value) if isinstance(value,list) else value
+
+    def __array__(self,dtype=None,copy=None):
+        import numpy as np
+        # NumPy's sequence protocol would otherwise call __getitem__ for
+        # every row. Materialize the stock sequence exactly once.
+        return np.asarray(self.to_stock(),dtype=dtype)
 
     def to_ndarray(self):
         return self.to_stock().to_ndarray()
