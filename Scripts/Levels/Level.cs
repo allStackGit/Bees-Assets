@@ -45,8 +45,9 @@ namespace Assets.Scripts.Levels
         {
             if (double.IsNaN(initialTime) || double.IsInfinity(initialTime) ||
                 float.IsNaN(fixedDelta) || float.IsInfinity(fixedDelta) || fixedDelta <= 0f ||
-                _ownedSimulationTime.HasValue)
-                throw new InvalidOperationException("Invalid arena simulation clock ownership.");
+                _ownedSimulationTime.HasValue || !ArenaPhysicsScene.IsValid() ||
+                ArenaPhysicsScene.Equals(Physics2D.defaultPhysicsScene))
+                throw new InvalidOperationException("Arena clock ownership requires isolated physics.");
             _ownedSimulationTime = initialTime;
             _ownedSimulationDelta = fixedDelta;
         }
@@ -87,7 +88,8 @@ namespace Assets.Scripts.Levels
         // destination, so colliders join that arena's actual physics world.
         internal static void AttachArenaObject(Transform child, Transform parent, bool worldPositionStays = true)
         {
-            if (child.gameObject.scene != parent.gameObject.scene)
+            if (child.gameObject.scene != parent.gameObject.scene &&
+                !child.gameObject.scene.GetPhysicsScene2D().Equals(parent.gameObject.scene.GetPhysicsScene2D()))
             {
                 Vector3 localPosition = child.localPosition;
                 Quaternion localRotation = child.localRotation;
