@@ -368,8 +368,10 @@ class _TypedObservationTable:
         if type(index) is not int or not 0 <= index < len(self.occupancy):
             raise ValueError("Invalid typed observation row index.")
         # Preserve identity across field-level and bootstrap references.
-        rows = self.__dict__.setdefault("_rows", {})
-        row = rows.get(index)
+        rows = getattr(self, "_rows", None)
+        if rows is None:
+            rows = self._rows = [None] * len(self.occupancy)
+        row = rows[index]
         if row is None:
             start,end = map(int,self.offsets[index:index+2])
             row = CollectorObservation(self.width,memoryview(self.occupancy[index]),
@@ -458,18 +460,20 @@ def _typed_observation_reductions(payload, *, typed_fields=False):
     from mlagents.trainers.trajectory import ObsUtil, GroupObsUtil
 
     reductions = {}
-    for trajectory in payload.get("trajectories",()):
-        if not isinstance(trajectory,PreparedPocaTrajectory):
-            continue
-        by_width = {}
-        seen = set()
+    trajectories = [t for t in payload.get("trajectories",())
+                    if isinstance(t, PreparedPocaTrajectory)]
+    by_width = {}
+    seen = set()
 
-        def add(row):
-            if (type(row) is CollectorObservation and id(row) not in reductions
-                    and id(row) not in seen):
-                seen.add(id(row))
-                by_width.setdefault(row.width,[]).append(row)
+    def add(row):
+        if type(row) is CollectorObservation and id(row) not in seen:
+            seen.add(id(row))
+            by_width.setdefault(row.width,[]).append(row)
 
+    # A single table per ABI width across the upload. Group observations
+    # shared by multiple agents/trajectories retain their exact identity,
+    # and their complete fields can use the same compact reference vector.
+    for trajectory in trajectories:
         for key in (ObsUtil.get_name_at(0),ObsUtil.get_name_at_next(0)):
             if key in trajectory.buffer:
                 for row in trajectory.buffer[key]:
@@ -484,19 +488,22 @@ def _typed_observation_reductions(payload, *, typed_fields=False):
         for group in trajectory.next_group_obs:
             for row in group:
                 add(row)
-        for width,rows in by_width.items():
-            if len(rows)<2:
-                continue
-            occupancy = np.frombuffer(b"".join(row.occupancy for row in rows),dtype=np.uint8).reshape(len(rows),-1)
-            values = np.frombuffer(b"".join(row.values for row in rows),dtype=np.uint8)
-            offsets = np.empty(len(rows)+1,dtype=np.int64)
-            offsets[0] = 0
-            np.cumsum([len(row.values) for row in rows],dtype=np.int64,out=offsets[1:])
-            table = _TypedObservationTable(width,occupancy,values,offsets)
-            reductions.update((id(row),(_restore_typed_observation,(table,index)))
-                              for index,row in enumerate(rows))
+    for width,rows in by_width.items():
+        if len(rows)<2:
+            continue
+        occupancy = np.frombuffer(b"".join(row.occupancy for row in rows),dtype=np.uint8).reshape(len(rows),-1)
+        values = np.frombuffer(b"".join(row.values for row in rows),dtype=np.uint8)
+        offsets = np.empty(len(rows)+1,dtype=np.int64)
+        offsets[0] = 0
+        np.cumsum([len(row.values) for row in rows],dtype=np.int64,out=offsets[1:])
+        # Rows were packed by the collector. The receiving broker validates
+        # the serialized table once; no duplicate bitmap scan on the sender.
+        table = _restore_verified_observation_table(width,occupancy,values,offsets)
+        reductions.update((id(row),(_restore_typed_observation,(table,index)))
+                          for index,row in enumerate(rows))
 
-        if typed_fields:
+    if typed_fields:
+        for trajectory in trajectories:
             fixed = (ObsUtil.get_name_at(0), ObsUtil.get_name_at_next(0))
             ragged = (GroupObsUtil.get_name_at(0), GroupObsUtil.get_name_at_next(0))
             for key in fixed + ragged:
@@ -550,15 +557,32 @@ class LocalTrajectoryFrame:
         fd = os.memfd_create("bees-trajectory",os.MFD_CLOEXEC|os.MFD_ALLOW_SEALING)
         size = 0
         try:
-            for part in parts:
-                with memoryview(part).cast("B") as view:
-                    offset = 0
-                    while offset<len(view):
-                        written = os.write(fd,view[offset:])
-                        if written<=0:
-                            raise OSError("Incomplete local trajectory frame.")
-                        offset += written
-                    size += offset
+            # A sealed frame is intentionally single-owner and single-use.
+            # Scatter/gather writes avoid joining the payload or issuing a
+            # separate syscall for every typed observation/action buffer.
+            import itertools
+            try:
+                maximum = min(1024, max(1, int(os.sysconf("SC_IOV_MAX"))))
+            except (OSError, ValueError):
+                maximum = 16
+            source = iter(parts)
+            while True:
+                views = [memoryview(part).cast("B") for part in itertools.islice(source, maximum)]
+                if not views:
+                    break
+                views = [view for view in views if len(view)]
+                while views:
+                    written = os.writev(fd, views)
+                    if written <= 0:
+                        raise OSError("Incomplete local trajectory frame.")
+                    size += written
+                    consumed = 0
+                    while consumed < len(views) and written >= len(views[consumed]):
+                        written -= len(views[consumed])
+                        consumed += 1
+                    views = views[consumed:]
+                    if written:
+                        views[0] = views[0][written:]
             fcntl.fcntl(fd,fcntl.F_ADD_SEALS,fcntl.F_SEAL_SEAL|fcntl.F_SEAL_SHRINK|
                         fcntl.F_SEAL_GROW|fcntl.F_SEAL_WRITE)
             return cls(fd,size)
@@ -779,16 +803,18 @@ class CollectorObservation:
                 continue
             if sparse.all():
                 packed_masks = np.packbits(mask, axis=1, bitorder="little")
-                packed_values = bits[mask].tobytes()
+                packed_values = bits[mask]
             else:
                 packed_masks = np.packbits(mask[sparse], axis=1, bitorder="little")
-                packed_values = bits[sparse][mask[sparse]].tobytes()
+                # Select the actual sparse rows in one boolean pass rather
+                # than allocating a second dense matrix of selected rows.
+                packed_values = bits[mask & sparse[:,None]]
             offset = cursor = 0
             for index, count in enumerate(counts):
                 if sparse[index]:
-                    end = offset + int(count)*4
+                    end = offset + int(count)
                     result.append(cls(width, packed_masks[cursor].tobytes(),
-                                      packed_values[offset:end]))
+                                      packed_values[offset:end].tobytes()))
                     offset, cursor = end, cursor+1
                 else:
                     result.append(rows[index].copy())

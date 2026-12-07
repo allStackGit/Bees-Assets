@@ -275,6 +275,17 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
                 fragments.append(serialized)
                 total_payload_bytes += len(serialized)
 
+        if not fragments:
+            # All payloads are already immutable memfds. The manager reply
+            # can carry the small descriptors directly; a second shared
+            # segment, pickle envelope and mmap buy nothing in this case.
+            token = secrets.token_hex(16)
+            with self._shared_memory_lock:
+                self._shared_memory_transfers[token] = (None,retained)
+            return {"token":token, "inline_frames":(multiple,frames),
+                    "bytes":0, "local_payload_bytes":local_payload_bytes,
+                    "batches":len(records),
+                    "serialization_seconds":time.perf_counter()-started}
         header = pickle.dumps((multiple, frames), protocol=pickle.HIGHEST_PROTOCOL)
         serialized_seconds = time.perf_counter() - started
         header_end = 8 + len(header)
@@ -391,6 +402,8 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
     def release_shared_memory(self, token: str):
         with self._shared_memory_lock:
             shared,retained = self._shared_memory_transfers.pop(token)
+            if shared is None:
+                return
             if (self._idle_shared_memory is None and not self._closed
                     and shared.size <= 64 * 1024**2):
                 self._idle_shared_memory = shared
@@ -408,7 +421,8 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
                 self._local_listener.close()
                 self._local_listener = None
             with self._shared_memory_lock:
-                remaining = [shared for shared,_ in self._shared_memory_transfers.values()]
+                remaining = [shared for shared,_ in self._shared_memory_transfers.values()
+                             if shared is not None]
                 self._shared_memory_transfers.clear()
                 if self._idle_shared_memory is not None:
                     remaining.append(self._idle_shared_memory)
@@ -647,29 +661,34 @@ class IsolatedElasticWanBroker:
         completed = False
         frame_decode_seconds = mapping_seconds = 0.0
         try:
-            size = int(descriptor["bytes"])
-            if os.name == "posix" and os.path.isdir("/dev/shm"):
-                # Broker owns resource tracking and unlinks the segment. The
-                # learner opens a read-only view without claiming ownership.
-                fd = os.open(
-                    os.path.join("/dev/shm", descriptor["name"]), os.O_RDONLY
-                )
-                try:
-                    mapping = mmap.mmap(fd, size, access=mmap.ACCESS_READ)
-                finally:
-                    os.close(fd)
-                view = memoryview(mapping)
+            inline = descriptor.get("inline_frames")
+            if inline is not None:
+                multiple, frames = inline
+                size = header_end = 0
             else:
-                shared = SharedMemory(name=descriptor["name"], create=False)
-                view = shared.buf[:size]
-
-            if size < 8:
-                raise ValueError("WAN shared-memory frame is truncated")
-            header_length = int.from_bytes(view[:8], "big")
-            header_end = 8 + header_length
-            if header_length <= 0 or header_end > size:
-                raise ValueError("WAN shared-memory header is invalid")
-            multiple, frames = pickle.loads(view[8:header_end])
+                size = int(descriptor["bytes"])
+                if os.name == "posix" and os.path.isdir("/dev/shm"):
+                    # Broker owns resource tracking and unlinks the segment. The
+                    # learner opens a read-only view without claiming ownership.
+                    fd = os.open(
+                        os.path.join("/dev/shm", descriptor["name"]), os.O_RDONLY
+                    )
+                    try:
+                        mapping = mmap.mmap(fd, size, access=mmap.ACCESS_READ)
+                    finally:
+                        os.close(fd)
+                    view = memoryview(mapping)
+                else:
+                    shared = SharedMemory(name=descriptor["name"], create=False)
+                    view = shared.buf[:size]
+    
+                if size < 8:
+                    raise ValueError("WAN shared-memory frame is truncated")
+                header_length = int.from_bytes(view[:8], "big")
+                header_end = 8 + header_length
+                if header_length <= 0 or header_end > size:
+                    raise ValueError("WAN shared-memory header is invalid")
+                multiple, frames = pickle.loads(view[8:header_end])
             restored = []
             for is_worker_payload, metadata, offset, length in frames:
                 frame_started = time.perf_counter()
@@ -696,7 +715,7 @@ class IsolatedElasticWanBroker:
                 else:
                     first = header_end + offset
                     last = first + length
-                    if length <= 0 or offset < 0 or last > size:
+                    if view is None or length <= 0 or offset < 0 or last > size:
                         raise ValueError("WAN shared-memory trajectory frame is invalid")
                     fragment = view[first:last]
                 mapped = time.perf_counter()

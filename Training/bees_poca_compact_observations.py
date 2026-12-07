@@ -318,15 +318,18 @@ class CompactObservationPool:
             if isinstance(first,CollectorObservation):
                 bitmap = np.frombuffer(b"".join(row.occupancy for row in chunk),
                                        dtype=np.uint8).reshape(len(chunk),bitmap_bytes)
-                scalars = np.flatnonzero(np.unpackbits(bitmap,axis=1,count=width,bitorder="little"))
+                # Pad to the block stride logically. A scalar's flat index
+                # then directly identifies both its block and in-block
+                # offset, avoiding two wide row/column integer temporaries.
+                scalars = np.flatnonzero(np.unpackbits(
+                    bitmap,axis=1,count=blocks*BLOCK,bitorder="little"))
                 bits = np.frombuffer(b"".join(row.values for row in chunk),dtype=np.uint32)
                 if len(bits)!=len(scalars):
                     raise ValueError("Collector bitmap does not match its scalar values.")
                 nonzero = bits!=0
                 if not nonzero.all():
                     scalars,bits = scalars[nonzero],bits[nonzero]
-                row,column = np.divmod(scalars,width)
-                block_ids = row*blocks+column//BLOCK
+                block_ids = scalars//BLOCK
                 boundary = np.empty(len(block_ids),dtype=np.bool_)
                 if len(boundary):
                     boundary[0] = True
@@ -336,7 +339,7 @@ class CompactObservationPool:
                 end = count+len(unique)
                 packed = values[count:end].view(np.uint32)
                 packed.fill(0)
-                packed[inverse,column%BLOCK] = bits
+                packed[inverse,scalars%BLOCK] = bits
                 positions[count:end] = unique%blocks
                 counts = np.bincount(unique//blocks,minlength=len(chunk))
             elif isinstance(first,CompactObservationRow):
