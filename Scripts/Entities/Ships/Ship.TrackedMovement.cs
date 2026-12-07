@@ -53,12 +53,12 @@ namespace Assets.Scripts.Entities.Ships
 
             if (IsFollowingPath)
             {
-                if (endpointMovement < meaningfulMovement || Time.time < _nextTrackedTargetPathReplanTime)
+                if (endpointMovement < meaningfulMovement || Level.SimulationTime < _nextTrackedTargetPathReplanTime)
                 {
                     return;
                 }
 
-                _nextTrackedTargetPathReplanTime = Time.time + TrackedTargetPathReplanInterval;
+                _nextTrackedTargetPathReplanTime = Level.SimulationTime + TrackedTargetPathReplanInterval;
             }
             else if (HasTargetCoordinates && endpointMovement < meaningfulMovement)
             {
