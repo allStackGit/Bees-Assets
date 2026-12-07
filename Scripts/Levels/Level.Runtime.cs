@@ -133,7 +133,6 @@ namespace Assets.Scripts.Levels
         {
             if (!HasOwnedSimulationClock || _arenaRoutines.Count == 0)
                 return;
-            _arenaRoutineTick++;
             _readyArenaRoutines.Clear();
             foreach (ArenaRoutine routine in _arenaRoutines)
                 if (!routine.Canceled && routine.ReadyTick <= _arenaRoutineTick &&
@@ -156,6 +155,8 @@ namespace Assets.Scripts.Levels
 
         internal void AdvanceGameplayUpdate()
         {
+            if (HasOwnedSimulationClock)
+                _arenaRoutineTick++;
             using var profile = global::RlTrainingStageProfile.Measure(global::RlTrainingStageProfile.Stage.LevelUpdate);
             if (State.GameOver && !State.LevelEnded)
             {
