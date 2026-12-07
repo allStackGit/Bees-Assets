@@ -6404,8 +6404,10 @@ impl NativeSoftwareRenderer {
             let velocity = direction * speed;
             let spin = -config.max_spin + (config.max_spin - -config.max_spin) *
                 next_source_random_float(&mut random);
-            let lifetime = config.lifetime * (0.8 + (1.2 - 0.8) *
-                next_source_random_float(&mut random));
+            // ObstacleDebrisPiece.Setup clamps the randomized duration to
+            // 0.01 seconds before its first Update.
+            let lifetime = (config.lifetime * (0.8 + (1.2 - 0.8) *
+                next_source_random_float(&mut random))).max(0.01);
             let scale = config.min_scale + (config.max_scale - config.min_scale) *
                 next_source_random_float(&mut random);
             // Obstacle.BreakApart samples the piece rotation in Setup only
