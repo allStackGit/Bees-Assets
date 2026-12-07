@@ -339,6 +339,7 @@ def materialize(scene: dict, run: dict) -> tuple[dict, dict, int]:
             ship["entity_id"] = new_id
             ship["position"] = move_source_position(source_ship["position"], by, bounds)
             ship["mined_cargo"] = 0
+            clone_special = ship.get("special")
 
             # Match NativePhysicalScene::apply_native_layout: duplicate a
             # linked Drone/Striker only against its exact source Carrier.
@@ -354,11 +355,11 @@ def materialize(scene: dict, run: dict) -> tuple[dict, dict, int]:
                     selected_parent = source_parent_clones[0] if source_parent_clones else parent_id
                 if ship.get("drone_carrier_id") is not None:
                     ship["drone_carrier_id"] = selected_parent
-                if special_kind == "striker" and special.get("carrier_id") is not None:
-                    special["carrier_id"] = selected_parent
+                if special_kind == "striker" and clone_special.get("carrier_id") is not None:
+                    clone_special["carrier_id"] = selected_parent
 
             if special_kind == "queen":
-                spawn = special.get("spawn")
+                spawn = clone_special.get("spawn")
                 if not isinstance(spawn, dict):
                     raise ValueError("native Queen clone has no authored spawn template")
                 spawn.update({
@@ -369,6 +370,9 @@ def materialize(scene: dict, run: dict) -> tuple[dict, dict, int]:
                     "initial_max_concurrent_waves": 0,
                     "initial_active_waves": [],
                 })
+            elif special_kind == "scout":
+                clone_special["dropped"] = 0
+                clone_special["remaining_cooldown_seconds"] = 0.0
 
             weapon = ship.get("special_weapon")
             if weapon is not None:
