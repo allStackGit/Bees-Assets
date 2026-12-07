@@ -7,6 +7,7 @@ there is no second physics, weapon, AI or campaign serializer.
 """
 
 import argparse
+from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -21,6 +22,17 @@ from native_release_stock import (
     CARRIER_STOCK_KEYS, stock_collision_matrix, stock_configuration, stock_starting_settings,
 )
 from native_training_artifacts import atomic_json, file_sha256, sync_directory
+
+
+@dataclass(frozen=True)
+class MissionSourceArtifacts:
+    scene: Path
+    scene_sha256: str
+    physics_matrix_sha256: str | None = None
+    stage_palette_sha256: str | None = None
+    bundle_sha256: str | None = None
+    physics_matrix: Path | None = None
+    stage_palette: Path | None = None
 
 
 def load_manifest(path: Path) -> dict:
@@ -91,7 +103,7 @@ def load_manifest(path: Path) -> dict:
 def source_capture_path(
     base: Path, reference: dict, indexes: dict[Path, dict],
     index_digests: dict[Path, str],
-) -> tuple[Path, str, str, str, str, Path, Path]:
+) -> MissionSourceArtifacts:
     """Resolve one content-addressed Unity export through its batch index."""
     index_path = (base / reference["index"]).resolve(strict=True)
     index = indexes.get(index_path)
@@ -148,8 +160,15 @@ def source_capture_path(
             snapshot.get("source_level_map_index") != entry.get("source_level_map_index") or
             snapshot.get("source_level_options_name") != entry.get("source_level_options_name")):
         raise ValueError(f"physical capture index metadata disagrees for mission {source_id}")
-    return (source, digest, file_sha256(matrix), file_sha256(palette),
-            bundle_digest, matrix, palette)
+    return MissionSourceArtifacts(
+        scene=source,
+        scene_sha256=digest,
+        physics_matrix_sha256=file_sha256(matrix),
+        stage_palette_sha256=file_sha256(palette),
+        bundle_sha256=bundle_digest,
+        physics_matrix=matrix,
+        stage_palette=palette,
+    )
 
 
 def validate_original_campaign_sources(configuration: dict, sources: list[Path]) -> None:
@@ -280,13 +299,14 @@ def author_collection(source_manifest: Path, destination: Path,
     for mission in configuration["missions"]:
         if "source" in mission:
             source = absolute(mission["source"])
-            source_inputs.append((source, file_sha256(source), None, None, None, None, None))
+            source_inputs.append(MissionSourceArtifacts(source, file_sha256(source)))
         else:
             source_inputs.append(source_capture_path(
                 base, mission["source_capture"], capture_indexes,
                 capture_index_digests,
             ))
-    captured_matrix = next((row[5] for row in source_inputs if row[5] is not None), None)
+    captured_matrix = next((row.physics_matrix for row in source_inputs
+                            if row.physics_matrix is not None), None)
     if "physics_matrix" in configuration:
         collision_matrix = absolute(configuration["physics_matrix"])
     elif captured_matrix is not None:
@@ -296,21 +316,20 @@ def author_collection(source_manifest: Path, destination: Path,
     collision_matrix_sha = file_sha256(collision_matrix)
     stage_palette_sources = []
     for mission, source_input in zip(configuration["missions"], source_inputs):
-        captured_palette = source_input[6]
+        captured_palette = source_input.stage_palette
         path = absolute(mission["stage_palette"]) if "stage_palette" in mission else captured_palette
         if path is None:
             raise ValueError("Direct Unity scene source requires its authored Stage palette")
         stage_palette_sources.append((path, file_sha256(path)))
     for index, (mission, source_input) in enumerate(
             zip(configuration["missions"], source_inputs), start=1):
-        _, _, captured_matrix_sha, captured_palette_sha, _, _, _ = source_input
-        if captured_matrix_sha is None:
+        if source_input.physics_matrix_sha256 is None:
             continue
-        if captured_matrix_sha != collision_matrix_sha:
+        if source_input.physics_matrix_sha256 != collision_matrix_sha:
             raise ValueError(
                 f"original mission {index} Physics2D matrix differs from its selected capture bundle"
             )
-        if captured_palette_sha != stage_palette_sources[index - 1][1]:
+        if source_input.stage_palette_sha256 != stage_palette_sources[index - 1][1]:
             raise ValueError(
                 f"original mission {index} Stage palette differs from its selected capture bundle"
             )
@@ -333,9 +352,9 @@ def author_collection(source_manifest: Path, destination: Path,
         frozen_source_root = Path(directory) / "verified-sources"
         frozen_source_root.mkdir()
         sources = []
-        for index, (source, expected_sha256, _, _, _, _, _) in enumerate(source_inputs, start=1):
-            raw = source.read_bytes()
-            if hashlib.sha256(raw).hexdigest() != expected_sha256:
+        for index, source_input in enumerate(source_inputs, start=1):
+            raw = source_input.scene.read_bytes()
+            if hashlib.sha256(raw).hexdigest() != source_input.scene_sha256:
                 raise ValueError(f"original mission {index} changed before it could be frozen")
             frozen = frozen_source_root / f"mission-{index:03d}.json"
             frozen.write_bytes(raw)
@@ -368,7 +387,7 @@ def author_collection(source_manifest: Path, destination: Path,
                     if mission.get("hivemind_config") else None,
                 script,
                 deferred_hivemind=mission.get("deferred_hivemind", False),
-                source_identity_path=source_inputs[index - 1][0],
+                source_identity_path=source_inputs[index - 1].scene,
             )
             if file_sha256(collision_matrix) != collision_matrix_sha:
                 raise ValueError(
@@ -382,7 +401,7 @@ def author_collection(source_manifest: Path, destination: Path,
                 "scene_sha256": result["native_scene_sha256"],
                 "source_original_level": result["original_level"],
                 "source_original_stage": result["original_stage"],
-                "source_capture_bundle_sha256": source_inputs[index - 1][4],
+                "source_capture_bundle_sha256": source_inputs[index - 1].bundle_sha256,
                 "source_receipt": f"{run_name}/original-source-receipt.json",
                 "source_receipt_sha256": file_sha256(
                     stage / run_name / "original-source-receipt.json"
