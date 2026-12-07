@@ -461,6 +461,9 @@ pub struct NativeSoftwareRenderer {
     pub hovered_tactical_action: Option<super::HudAction>,
     debris_frame: Option<(WorldId, u64, u64)>,
     obstacle_debris: Vec<ObstacleDebris>,
+    /// Fire Tank smoke starts when the source CanisterBomb first becomes
+    /// damaged, not at the Level's absolute presentation time.
+    fire_tank_smoke_started: HashMap<i64, f32>,
     /// Optional source-identified death presentation, bounded independently
     /// of the underlying CombatWorld's entity and training lifetimes.
     death_owner: Option<(WorldId, u64)>,
@@ -1901,6 +1904,7 @@ impl NativeSoftwareRenderer {
             attack_on_sight_selection_all: false,
             hovered_tactical_action: None,
             debris_frame: None, obstacle_debris: Vec::new(),
+            fire_tank_smoke_started: HashMap::new(),
             death_owner: None,
             pending_visual_event_counts: NativeRenderCounts::default(),
             last_visual_event_batch: None,
@@ -6334,6 +6338,7 @@ impl NativeSoftwareRenderer {
         if self.debris_frame == Some(frame) { return false; }
         if self.debris_frame.is_some_and(|previous| (previous.0, previous.1) != (world, revision)) {
             self.obstacle_debris.clear();
+            self.fire_tank_smoke_started.clear();
         }
         self.debris_frame = Some(frame);
         true
@@ -6418,10 +6423,15 @@ impl NativeSoftwareRenderer {
         let angle = pose.rotation_degrees.to_radians();
         let drawn = self.draw_sprite(&body.sprites[variant * STAGES + stage], pose.position, angle,
             self.camera.pixels_per_unit / body.pixels_per_unit, 1.0);
-        if stage == 0 { return drawn; }
+        if stage == 0 {
+            self.fire_tank_smoke_started.remove(&entity_id);
+            return drawn;
+        }
 
         let smoke = SMOKE.get_or_init(|| SpriteAtlas::decode(include_bytes!("../../../../assets/fire-tank-smoke.rgba")));
-        let frame = (seconds * 5.0) as usize;
+        let started = *self.fire_tank_smoke_started.entry(entity_id).or_insert(seconds);
+        let elapsed = (seconds - started).max(0.0);
+        let frame = (elapsed * 5.0) as usize;
         // CanisterBomb.SmokePositions, in prefab-local coordinates.
         let offsets = [Vec2::new(2.25, -1.2), Vec2::new(-2.65, 1.4), Vec2::new(-5.1, -0.2)];
         for (plume, &offset) in offsets[..stage].iter().enumerate() {
