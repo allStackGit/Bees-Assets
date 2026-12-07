@@ -733,10 +733,7 @@ def author(args) -> tuple[dict, dict, dict]:
         raise ValueError("original scene contains duplicate MapObject identities")
     source_linked_statics = {
         row["entity_id"]: copy.deepcopy(row)
-        for row in (
-            scene.get("layout", {}).get("add_static_boxes", []) +
-            scene.get("layout", {}).get("add_static_circles", [])
-        )
+        for row in scene.get("layout", {}).get("add_static_boxes", [])
     }
     run = load_json(args.source_run)
     if (scene.get("native_game_schema") != 1 or
