@@ -5976,7 +5976,8 @@ impl NativeSoftwareRenderer {
                 view.player_authority.player_owns_squad(owner, ship.side))
             {
                 if let Some(career) = career {
-                    append_fleet_career(&mut lines, career, matches!(ship.ship_type, 4 | 9));
+                    append_fleet_career(&mut lines, career, ship.ship_type,
+                        matches!(ship.ship_type, 4 | 9));
                 } else {
                     lines.push("Permanent FleetShip career unavailable".to_owned());
                 }
@@ -6751,7 +6752,7 @@ impl NativeSoftwareRenderer {
 #[cfg(feature = "client")]
 pub(super) fn append_fleet_career(
     lines: &mut Vec<String>, career: &crate::fleet_inventory::NativeFleetCareerStats,
-    miner: bool,
+    ship_type: u8, miner: bool,
 ) {
     use crate::fleet_inventory::NativeFleetRankMetric as Metric;
     let rank = |metric| career.rank(metric).map_or_else(String::new, |rank| format!(" (#{rank})"));
@@ -6769,6 +6770,22 @@ pub(super) fn append_fleet_career(
         lines.push(format!("Career damage: {} dealt{} | {} received{} (TSV)",
             combat.enemy_tsv_damage_done, rank(Metric::DamageDone),
             combat.tsv_damage_received, rank(Metric::DamageReceived)));
+        let special = match ship_type {
+            0 => Some(("Career charges started", combat.barge_charges_started)),
+            10 => Some(("Career explosions", combat.fire_barge_explosions)),
+            17 => Some(("Career minions spawned", combat.queen_minions_spawned)),
+            18 => Some(("Career beacons deployed", combat.scout_beacons_deployed)),
+            19 => Some(("Career bombs dropped", combat.striker_bombs_dropped)),
+            22 => Some(("Career detonations", combat.yellow_jacket_detonations)),
+            _ => None,
+        };
+        if let Some((label, count)) = special {
+            lines.push(if combat.special_actions_recorded {
+                format!("{label}: {count}")
+            } else {
+                format!("{label}: unavailable (older history)")
+            });
+        }
     } else {
         lines.push("Career combat history incomplete".to_owned());
     }
