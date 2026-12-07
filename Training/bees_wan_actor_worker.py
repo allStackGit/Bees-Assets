@@ -1101,18 +1101,32 @@ def _prepare_structured_inference(policy, decisions, graph_cache=None, *, allow_
     # fluctuating readiness. Padding adds independent, discarded rows only.
     count = len(decisions)
     width = sum(policy.behavior_spec.action_spec.discrete_branches)
-    allowed = (np.ones((count,width),dtype=np.float32)
-               if decisions.action_mask is None else
-               np.asarray(1-np.concatenate(decisions.action_mask,axis=1),dtype=np.float32))
     use_graph = graph_cache is not None and graph_cache.enabled
     observations = None if compact_rows else decisions.obs
     bucket=count
     if use_graph and (compact_rows or len(observations)==1) and count<=512:
         bucket = 1 << (count-1).bit_length()
-        if bucket>count:
-            # Only the compact transfer plan needs inert feature rows.
-            # Avoid copying and zero-padding the full dense observation ABI.
-            allowed = np.pad(allowed,((0,bucket-count),(0,0)),constant_values=1)
+    # Write branch masks into the final float32 matrix without an
+    # intermediate concatenation, integer conversion, or np.pad.
+    if host_buffers is None:
+        allowed=np.empty((bucket,width),dtype=np.float32)
+    else:
+        storage=host_buffers.get("allowed")
+        if storage is None or len(storage)<bucket or storage.shape[1]!=width:
+            storage=np.empty((bucket,width),dtype=np.float32)
+            host_buffers["allowed"]=storage
+        allowed=storage[:bucket]
+    if decisions.action_mask is None:
+        allowed.fill(1)
+    else:
+        offset=0
+        for mask in decisions.action_mask:
+            end=offset+mask.shape[1]
+            np.subtract(1,mask,out=allowed[:count,offset:end],casting="unsafe")
+            offset=end
+        if offset!=width:
+            raise ValueError("Invalid inference action mask width.")
+        allowed[count:].fill(1)
     prepared = prepare_packed_inference(
         policy, observations, compact=True, graph_buckets=use_graph,
         action_mask=allowed if use_graph else None,
@@ -1123,7 +1137,8 @@ def _prepare_structured_inference(policy, decisions, graph_cache=None, *, allow_
 
 
 def _evaluate_structured_inference(policy, decisions, ids, graph_cache=None, *, defer=False,
-                                   allow_cpu=False, prepared=None, independent_output=False):
+                                   allow_cpu=False, prepared=None, independent_output=False,
+                                   raw_rows=False):
     """Keep the vendor action/statistics contract with one output transfer.
 
     This path is limited to the exact feed-forward Bees Torch actor. Other
@@ -1154,7 +1169,8 @@ def _evaluate_structured_inference(policy, decisions, ids, graph_cache=None, *, 
             output, host = replay
             return _finish_structured_inference(
                 policy, count, output, host, defer=defer,
-                independent_output=independent_output, graph_cache=graph_cache)
+                independent_output=independent_output, graph_cache=graph_cache,
+                raw_rows=raw_rows)
     with packed_gpu_inference(policy,None,compact=True,
                               graph_staging=graph_cache.stage if use_graph else None,
                               prepared=host_plan) as packed:
@@ -1184,25 +1200,32 @@ def _evaluate_structured_inference(policy, decisions, ids, graph_cache=None, *, 
             output,host = graph_cache.execute(policy,packed,masks,forward)
         return _finish_structured_inference(policy, count, output, host,
                                             defer=defer, independent_output=independent_output,
-                                            graph_cache=graph_cache)
+                                            graph_cache=graph_cache,raw_rows=raw_rows)
 
 
-def _finish_structured_inference(policy, count, output, host, *, defer, independent_output,
-                                 graph_cache=None):
-    from mlagents.torch_utils import torch
+def _decode_structured_action_rows(array,c,d):
     from mlagents.trainers.torch_entities.action_log_probs import LogProbsTuple
     from mlagents_envs.base_env import ActionTuple
 
+    action=ActionTuple(continuous=array[:,:c],discrete=array[:,2*c:2*c+d])
+    return {"action":action,
+            "env_action":ActionTuple(continuous=array[:,c:2*c],discrete=action.discrete),
+            "log_probs":LogProbsTuple(continuous=array[:,2*c+d:3*c+d],
+                                     discrete=array[:,3*c+d:3*c+2*d]),
+            "entropy":array[:,3*c+2*d]}
+
+
+def _finish_structured_inference(policy, count, output, host, *, defer, independent_output,
+                                 graph_cache=None,raw_rows=False):
+    from mlagents.torch_utils import torch
+
     spec = policy.behavior_spec.action_spec
     c,d = int(spec.continuous_size),int(spec.discrete_size)
-    offsets = np.cumsum((c,c,d,c,d))
     def decode(host_array):
-        raw,env,discrete,continuous_log,discrete_log,entropy=np.split(host_array[:count],offsets,axis=1)
-        action_tuple=ActionTuple(continuous=raw,discrete=discrete)
-        env_tuple=ActionTuple(continuous=env,discrete=action_tuple.discrete)
-        return {"action":action_tuple,"env_action":env_tuple,
-                "log_probs":LogProbsTuple(continuous=continuous_log,discrete=discrete_log),
-                "entropy":entropy[:,0]}
+        array=host_array[:count]
+        # The local scheduler can split contiguous rows before constructing
+        # vendor objects. No custom object crosses the existing IPC ABI.
+        return ("action-rows",c,d,array) if raw_rows else _decode_structured_action_rows(array,c,d)
     if defer or host is not None:
         slot = None
         if independent_output and graph_cache is not None:
@@ -1739,8 +1762,13 @@ def run_local_inference_owner(directory: Path) -> int:
             replies=[]
             for steps,_,result in group:
                 end=offset+len(steps)
-                replies.append((result,{name:_slice_local_inference(value,offset,end)
-                                        for name,value in output.items()}))
+                if isinstance(output,tuple) and output[0]=="action-rows":
+                    _,c,d,array=output
+                    value=_decode_structured_action_rows(array[offset:end],c,d)
+                else:
+                    value={name:_slice_local_inference(field,offset,end)
+                           for name,field in output.items()}
+                replies.append((result,value))
                 offset=end
             respond_completed(replies)
             add_stage(reply_split_cpu_seconds=time.thread_time()-stage_cpu)
@@ -1801,7 +1829,7 @@ def run_local_inference_owner(directory: Path) -> int:
                         with torch.cuda.stream(stream):
                             output=_evaluate_structured_inference(
                                 policy,combined,ids,graph_cache,defer=True,
-                                prepared=host_plan,independent_output=True)
+                                prepared=host_plan,independent_output=True,raw_rows=True)
                 add_stage(prepare_forward_cpu_seconds=time.thread_time()-stage_cpu)
                 submitted=time.perf_counter()
                 add_stage(device_launch_wall_seconds=submitted-lease_entered,
