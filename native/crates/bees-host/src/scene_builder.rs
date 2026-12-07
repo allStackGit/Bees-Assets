@@ -425,7 +425,7 @@ pub enum NativeSceneBuildError {
     Command(bees_gameplay::commands::GameCommandError),
     IncompleteSquadRoster,
     MissingLiveBoxPose(i64),
-    MissingLivePolygonPose(i64),
+    MissingLiveStaticGeometryPose(i64),
     Navigation(NavigationError),
     Perception(CombatPerceptionError),
     Vision(NativeLevelVisionError),
@@ -765,7 +765,7 @@ impl NativeSceneAssets {
                 } => {
                     if let Some(shape) = live_shape {
                         let pose = pose.ok_or(
-                            NativeSceneBuildError::MissingLivePolygonPose(entity_id)
+                            NativeSceneBuildError::MissingLiveStaticGeometryPose(entity_id)
                         )?;
                         combat.spawn_live_static_geometry_obstacle(
                             entity_id, pose, collision_layer, obstacle_kind, shape,
