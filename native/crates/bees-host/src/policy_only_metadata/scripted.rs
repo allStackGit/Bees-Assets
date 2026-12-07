@@ -141,7 +141,7 @@ impl NativeScriptedOrder {
         }
     }
 
-    fn valid(&self) -> bool {
+    pub(crate) fn valid(&self) -> bool {
         match *self {
             Self::MoveToPoint { destination } => destination.is_finite(),
             Self::MoveToRandom { range } => range.is_finite(),

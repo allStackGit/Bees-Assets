@@ -1182,6 +1182,8 @@ struct UnitySquad {
     shooting_strategy: String,
     #[serde(default, alias = "initial_player_move_to_point")]
     initial_move_command: Option<UnityInitialMoveCommand>,
+    #[serde(default)]
+    initial_scripted_queue: Vec<UnityScriptedCommand>,
 }
 
 #[derive(Deserialize)]
@@ -1191,6 +1193,19 @@ struct UnityInitialMoveCommand {
     kind: Option<String>,
     command_poll: bees_sim::timer::ScaledTimer,
     timeout: bees_sim::timer::ScaledTimer,
+    #[serde(default)]
+    scripted: bool,
+}
+
+#[derive(Deserialize)]
+struct UnityScriptedCommand {
+    kind: String,
+    #[serde(default)]
+    destination: UnityVec2,
+    #[serde(default)]
+    range: f32,
+    #[serde(default)]
+    target_squad_item_id: i64,
 }
 
 #[derive(Deserialize)]
@@ -1309,6 +1324,7 @@ pub enum NativeSnapshotError {
     InvalidEpisodeSource,
     InvalidGroupSource,
     InvalidHiveMindDiscovery,
+    InvalidScriptedQueue,
     InvalidNavigationSource,
     Navigation(NavigationError),
     Episode(NativeEpisodeRewardError),
@@ -7423,6 +7439,7 @@ impl NativePhysicalScene {
                 }).collect()
             } else { HashMap::new() };
         let mut source_squads = Vec::with_capacity(raw.squads.len());
+        let mut imported_scripted_queues = Vec::new();
         let mut squad_ids = HashSet::with_capacity(raw.squads.len());
         let mut registered_ships = HashSet::with_capacity(live_ships.len());
         let mut used_numbers = HashSet::with_capacity(raw.squads.len());
@@ -7433,6 +7450,49 @@ impl NativePhysicalScene {
             }
             if !squad_ids.insert(squad.item_id) {
                 return Err(NativeSnapshotError::DuplicateSquad(squad.item_id));
+            }
+            if !squad.initial_scripted_queue.is_empty() {
+                let active_is_scripted_move = squad.initial_move_command.as_ref()
+                    .is_some_and(|command| command.scripted &&
+                        matches!(command.kind.as_deref(),
+                            Some("move-to-point") | Some("move-to-random")));
+                if raw.schema_version < 42 || raw.has_policy_episode ||
+                    !active_is_scripted_move ||
+                    squad.initial_scripted_queue.len() > 256 {
+                    return Err(NativeSnapshotError::InvalidScriptedQueue);
+                }
+                let mut orders = Vec::with_capacity(squad.initial_scripted_queue.len());
+                for command in &squad.initial_scripted_queue {
+                    let order = match command.kind.as_str() {
+                        "move-to-point" if command.target_squad_item_id == 0 && command.range == 0.0 =>
+                            crate::policy_only_metadata::NativeScriptedOrder::MoveToPoint {
+                                destination: command.destination.into_vec(),
+                            },
+                        "move-to-random" if command.target_squad_item_id == 0 &&
+                            command.destination.x == 0.0 && command.destination.y == 0.0 =>
+                            crate::policy_only_metadata::NativeScriptedOrder::MoveToRandom {
+                                range: command.range,
+                            },
+                        "aggressive" if command.target_squad_item_id > 0 && command.range == 0.0 &&
+                            command.destination.x == 0.0 && command.destination.y == 0.0 =>
+                            crate::policy_only_metadata::NativeScriptedOrder::Aggressive {
+                                enemy_squad_item_id: command.target_squad_item_id,
+                            },
+                        _ => return Err(NativeSnapshotError::InvalidScriptedQueue),
+                    };
+                    if !order.valid() {
+                        return Err(NativeSnapshotError::InvalidScriptedQueue);
+                    }
+                    orders.push(order);
+                }
+                imported_scripted_queues.push(
+                    crate::policy_only_metadata::NativeScriptedQueuePlan {
+                        squad_item_id: squad.item_id,
+                        repeat: false,
+                        activation: crate::policy_only_metadata::NativeScriptedActivation::Immediate,
+                        orders,
+                    },
+                );
             }
             let saved_squad_id = match squad.saved_squad_id {
                 Some(0) => None,
@@ -7584,12 +7644,18 @@ impl NativePhysicalScene {
                         _ => return Err(NativeSnapshotError::InvalidSquad(squad.item_id)),
                     };
                     if command_kind == bees_hivemind::dispatch::LocalCommandKind::MoveToPoint &&
+                        !command.scripted &&
                         (!squad.user_controlled || !squad.can_accept_input) {
                         return Err(NativeSnapshotError::InvalidSquad(squad.item_id));
                     }
                     Some(crate::scene_builder::NativeAuthoredMoveCommand {
                         sequence: command.command_id as u64,
                         command_kind,
+                        shooting: bees_hivemind::protocol::StrategyIdentity {
+                            id: (shooting_index + 1) as u8,
+                            name: bees_hivemind::protocol::SHOOTING_STRATEGIES[shooting_index],
+                        },
+                        scripted: command.scripted,
                         command_poll: command.command_poll,
                         timeout: command.timeout,
                     })
@@ -7629,6 +7695,13 @@ impl NativePhysicalScene {
         if registered_ships.len() != live_ships.len() {
             return Err(NativeSnapshotError::InvalidSquad(0));
         }
+        let native_mission = if imported_scripted_queues.is_empty() {
+            None
+        } else {
+            let mut mission = NativeSceneMission::default();
+            mission.scripted_queues = imported_scripted_queues;
+            Some(mission)
+        };
         let ship_types: HashMap<i64, u8> = entities.iter().filter_map(|entity| match entity {
             NativeAuthoredEntity::Ship(ship) => Some((ship.entity_id, ship.ship_type)),
             _ => None,
@@ -7783,7 +7856,7 @@ impl NativePhysicalScene {
             }
         }
         Ok(Self {
-            native_mission: None,
+            native_mission,
             native_initial_full_asteroids: None,
             randomize_mining_asteroids: false,
             randomize_static_obstacles: false,

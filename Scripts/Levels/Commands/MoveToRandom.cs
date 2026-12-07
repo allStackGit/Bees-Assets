@@ -7,6 +7,8 @@ namespace Assets.Scripts.Levels.Commands
     {
         private int _range;
 
+        public int ExportRange() => _range;
+
         public void Setup(Squad squad, bool isHiveMindCommand, Squad enemy, string matchup, int range = 0)
         {
             base.Setup(squad, isHiveMindCommand, enemy, matchup);

@@ -296,6 +296,8 @@ internal static class NativePhysicalSceneExporter
         public List<string> banned_strategies = new List<string>();
         public string shooting_strategy;
         public SourceActiveMoveCommand initial_move_command;
+        public List<SourceScriptedCommand> initial_scripted_queue =
+            new List<SourceScriptedCommand>();
     }
 
     [Serializable]
@@ -303,7 +305,17 @@ internal static class NativePhysicalSceneExporter
     {
         public long command_id;
         public string kind;
+        public bool scripted;
         public SourceTimerState command_poll, timeout;
+    }
+
+    [Serializable]
+    private sealed class SourceScriptedCommand
+    {
+        public string kind;
+        public Vector2 destination;
+        public float range;
+        public long target_squad_item_id;
     }
 
     [Serializable]
@@ -1038,15 +1050,20 @@ internal static class NativePhysicalSceneExporter
                 bool isRandomMove = active is MoveToRandom &&
                     active.CommandType == ConfigData.CommandTypes.MoveToRandom;
                 bool isUncreditedRandomMove = isRandomMove && active.OutcomeId == 0;
+                bool canContinueScriptedQueue = active != null &&
+                    (isPointMove || isRandomMove) && !active.IsHiveMindCommand &&
+                    squad.CommandQueue.Count > 0 && squad.CommandQueueEmptyAction == null;
+                bool hasQueueState = squad.HasCommandQueue ||
+                    squad.CommandQueue.Count > 0 || squad.CommandQueueEmptyAction != null;
                 if (!squad.HasCommand || active == null || active.IsDead || active.IsFinalized ||
                     (!isPointMove && !isRandomMove) || active.IsHiveMindCommand ||
                     active.ItemId <= 0 || active.OutcomeId != 0 ||
                     (!isUncreditedRandomMove &&
                         (active.HasStoredOutcomeRecord || active.HasShootingStrategy)) ||
                     active.HasEnemy ||
-                    (isPointMove && (!squad.IsUserControlled || !squad.CanAcceptUserInput)) ||
-                    squad.HasCommandQueue || squad.CommandQueue.Count != 0 ||
-                    squad.CommandQueueEmptyAction != null ||
+                    (isPointMove && !canContinueScriptedQueue &&
+                        (!squad.IsUserControlled || !squad.CanAcceptUserInput)) ||
+                    (hasQueueState && !canContinueScriptedQueue) ||
                     active.CommandTimer == null || active.TimeoutTimer == null ||
                     active.CommandTimer.Action == null || active.TimeoutTimer.Action == null ||
                     active.CommandTimer.IsCanceled || active.TimeoutTimer.IsCanceled ||
@@ -1057,10 +1074,11 @@ internal static class NativePhysicalSceneExporter
                     !IsFinite(active.TimeoutTimer.Elapsed) || active.TimeoutTimer.Elapsed < 0f ||
                     active.TimeoutTimer.IsRecurring)
                     throw new InvalidOperationException(
-                        "Only an unqueued MoveToPoint or MoveToRandom command can be imported with its active timers: " + squad.ItemId);
+                        "Only an active MoveToPoint or MoveToRandom command with representable timers can be imported: " + squad.ItemId);
                 sourceSquad.initial_move_command = new SourceActiveMoveCommand {
                     command_id = active.ItemId,
                     kind = isPointMove ? "move-to-point" : "move-to-random",
+                    scripted = canContinueScriptedQueue || isRandomMove,
                     command_poll = new SourceTimerState {
                         length_seconds = active.CommandTimer.Length,
                         elapsed_seconds = active.CommandTimer.Elapsed,
@@ -1076,6 +1094,10 @@ internal static class NativePhysicalSceneExporter
                         start_immediate = active.TimeoutTimer.StartImmediate,
                     },
                 };
+                if (canContinueScriptedQueue)
+                    foreach (Command queued in squad.CommandQueue)
+                        sourceSquad.initial_scripted_queue.Add(
+                            CaptureScriptedCommand(level, squad, queued));
             }
             long motherSquadItemId = 0;
             foreach (Ship ship in members)
@@ -1400,6 +1422,59 @@ internal static class NativePhysicalSceneExporter
                 ? BitConverter.ToString(digest).Replace("-", "").ToLowerInvariant()
                 : "",
         };
+    }
+
+    private static SourceScriptedCommand CaptureScriptedCommand(
+        Level level, Squad squad, Command command)
+    {
+        if (command == null || command.IsDead || command.IsFinalized ||
+            command.IsHiveMindCommand || command.ItemId <= 0 ||
+            command.OutcomeId != 0 || command.HasStoredOutcomeRecord ||
+            command.HasShootingStrategy || !ReferenceEquals(command.GetSquad(), squad) ||
+            command.Level != level)
+            throw new InvalidOperationException(
+                "Unsupported prepared command in a running scripted queue.");
+
+        if (command is MoveToPoint point &&
+            command.CommandType == ConfigData.CommandTypes.MoveToPoint)
+        {
+            if (command.HasEnemy)
+                throw new InvalidOperationException(
+                    "Prepared MoveToPoint unexpectedly has an enemy target.");
+            Vector2 destination = level.Map.Transform.InverseTransformPoint(point.Destination);
+            if (!IsFinite(destination.x) || !IsFinite(destination.y))
+                throw new InvalidOperationException(
+                    "Scripted MoveToPoint has a non-finite destination.");
+            return new SourceScriptedCommand {
+                kind = "move-to-point", destination = destination,
+            };
+        }
+
+        if (command is MoveToRandom random &&
+            command.CommandType == ConfigData.CommandTypes.MoveToRandom)
+        {
+            if (command.HasEnemy)
+                throw new InvalidOperationException(
+                    "Prepared MoveToRandom unexpectedly has an enemy target.");
+            int range = random.ExportRange();
+            if (range <= 0)
+                throw new InvalidOperationException(
+                    "Prepared MoveToRandom has an invalid range.");
+            return new SourceScriptedCommand { kind = "move-to-random", range = range };
+        }
+
+        if (command is Aggressive &&
+            command.CommandType == ConfigData.CommandTypes.Aggressive &&
+            command.HasEnemy && command.EnemySquad != null &&
+            !command.EnemySquad.IsDead && command.EnemySquad.Level == level &&
+            command.EnemySquad.Side != squad.Side && command.EnemySquad.ItemId > 0)
+            return new SourceScriptedCommand {
+                kind = "aggressive",
+                target_squad_item_id = command.EnemySquad.ItemId,
+            };
+
+        throw new InvalidOperationException(
+            "Unsupported prepared command in a running scripted queue.");
     }
 
     private static string PhysicalExportDirectory()

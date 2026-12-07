@@ -899,6 +899,8 @@ impl NativeSquadCommandDirector {
         owner: SquadLifetime,
         sequence: u64,
         command_kind: LocalCommandKind,
+        shooting: StrategyIdentity,
+        scripted: bool,
         command_poll: ScaledTimer,
         timeout: ScaledTimer,
     ) -> Result<(), GameCommandError> {
@@ -923,7 +925,7 @@ impl NativeSquadCommandDirector {
         }
         let selection = NativeCommandSelection::local(
             NativeLocalCommandIdentity {
-                source: if command_kind == LocalCommandKind::MoveToRandom {
+                source: if scripted || command_kind == LocalCommandKind::MoveToRandom {
                     NativeLocalCommandSource::Scripted
                 } else {
                     NativeLocalCommandSource::Player
@@ -931,7 +933,7 @@ impl NativeSquadCommandDirector {
                 sequence,
             },
             command_kind,
-            StrategyIdentity { id: 1, name: bees_hivemind::protocol::SHOOTING_STRATEGIES[0] },
+            shooting,
         )?;
         self.active.insert(owner, ActiveNativeCommand {
             targeting: None,

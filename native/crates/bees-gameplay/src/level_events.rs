@@ -796,11 +796,14 @@ impl NativeLevelEventProcessor {
         owner: SquadLifetime,
         sequence: u64,
         command_kind: bees_hivemind::dispatch::LocalCommandKind,
+        shooting: bees_hivemind::protocol::StrategyIdentity,
+        scripted: bool,
         command_poll: bees_sim::timer::ScaledTimer,
         timeout: bees_sim::timer::ScaledTimer,
     ) -> Result<(), GameCommandError> {
         self.commands.restore_imported_move_command(
-            &self.roster, world, owner, sequence, command_kind, command_poll, timeout,
+            &self.roster, world, owner, sequence, command_kind, shooting, scripted,
+            command_poll, timeout,
         )?;
         let next_sequence = sequence.checked_add(1)
             .ok_or(GameCommandError::LocalCommandIdExhausted)?;

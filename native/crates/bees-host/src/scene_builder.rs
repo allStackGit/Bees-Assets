@@ -229,6 +229,8 @@ pub struct NativeAuthoredSquad {
 pub struct NativeAuthoredMoveCommand {
     pub sequence: u64,
     pub command_kind: bees_hivemind::dispatch::LocalCommandKind,
+    pub shooting: bees_hivemind::protocol::StrategyIdentity,
+    pub scripted: bool,
     pub command_poll: bees_sim::timer::ScaledTimer,
     pub timeout: bees_sim::timer::ScaledTimer,
 }
@@ -850,6 +852,7 @@ impl NativeSceneAssets {
         for (owner, command) in imported_move_commands {
             events.restore_imported_move_command(
                 &combat, owner, command.sequence, command.command_kind,
+                command.shooting, command.scripted,
                 command.command_poll, command.timeout,
             ).map_err(NativeSceneBuildError::Command)?;
         }
