@@ -144,8 +144,8 @@ impl PolygonObstacleCatalog {
     ) -> Result<Vec<Vec<Vec2>>, PolygonObstacleAssetError> {
         let [sx, sy] = scale;
         if !sx.is_finite() || !sy.is_finite() ||
-            !(1.0e-4..=4096.0).contains(&sx) ||
-            !(1.0e-4..=4096.0).contains(&sy) {
+            !(1.0e-4..=4096.0).contains(&sx.abs()) ||
+            !(1.0e-4..=4096.0).contains(&sy.abs()) {
             return Err(PolygonObstacleAssetError::InvalidAsset);
         }
         let shape = self.shapes.get(name.unwrap_or("Polygon Obstacle"))
