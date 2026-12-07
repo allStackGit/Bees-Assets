@@ -2507,6 +2507,23 @@ fn apply_native_arena(
     if size < 64 || size > 4000 || size % 4 != 0 {
         return Err(invalid("invalid source-sized native arena").into());
     }
+    // The imported Unity scene already contains the four live MapBorder
+    // colliders. Remove those exact authenticated entities before adding
+    // replacements for the selected native map size; otherwise their old
+    // 512-unit wall geometry remains active inside the resized arena.
+    let box_catalog = BoxObstacleCatalog::embedded()
+        .map_err(|_| invalid("native arena needs verified source border prefabs"))?;
+    let source_obstacles = scene["obstacles"].as_array()
+        .ok_or_else(|| invalid("native arena is missing its source obstacle list"))?;
+    let resized_border_ids = source_obstacles.iter().filter_map(|obstacle| {
+        if obstacle["kind"].as_str() != Some("box") { return None; }
+        let prefab = obstacle["prefab_name"].as_str()?;
+        let id = obstacle["entity_id"].as_i64()?;
+        box_catalog.by_name(prefab)
+            .is_some_and(|asset| asset.kind == bees_sim::obstacle::ObstacleKind::MapBorder)
+            .then_some(id)
+    }).collect::<Vec<_>>();
+    layout.remove_map_border_ids.extend(resized_border_ids);
     let half = size as f32 * 0.5;
     let [x, y] = middle;
     scene["bounds"] = json!({

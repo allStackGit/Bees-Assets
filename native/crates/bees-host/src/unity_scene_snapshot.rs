@@ -1366,6 +1366,11 @@ pub enum NativeSnapshotError {
 pub struct NativeLevelLayout {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remove_static_ids: Vec<i64>,
+    /// Retire source MapBorder colliders when a layout installs a resized
+    /// border set. These are not discoverable static obstacles and must be
+    /// selected by their verified prefab kind, never by ID alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove_map_border_ids: Vec<i64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub add_static_boxes: Vec<NativePlacedStaticBox>,
     /// Live source MapBorder colliders. These confine/kill or stop ships and
@@ -4593,7 +4598,8 @@ impl NativePhysicalScene {
     ) -> Result<(), NativeSnapshotError> {
         use bees_sim::obstacle::ObstacleKind;
         let invalid = NativeSnapshotError::InvalidNativeLayout;
-        if layout.remove_static_ids.is_empty() && layout.add_static_boxes.is_empty() &&
+        if layout.remove_static_ids.is_empty() && layout.remove_map_border_ids.is_empty() &&
+            layout.add_static_boxes.is_empty() &&
             layout.add_map_borders.is_empty() &&
             layout.add_static_polygons.is_empty() && layout.translate_squads.is_empty() &&
             layout.remove_map_object_ids.is_empty() && layout.add_fire_tanks.is_empty() &&
@@ -4641,6 +4647,22 @@ impl NativePhysicalScene {
             };
             if !is_static {
                 return Err(invalid("only present static obstacles may be removed"));
+            }
+        }
+
+        for &id in &layout.remove_map_border_ids {
+            if id <= 0 || !removed.insert(id) {
+                return Err(invalid("duplicate or invalid removed map-border identity"));
+            }
+            let found = self.entities.iter().find(|entity| entity.entity_id() == id);
+            let is_border = match found {
+                Some(NativeAuthoredEntity::BoxObstacle { prefab_name, .. }) =>
+                    boxes.by_name(prefab_name)
+                        .is_some_and(|asset| asset.kind == ObstacleKind::MapBorder),
+                _ => false,
+            };
+            if !is_border {
+                return Err(invalid("only present source map borders may be resized"));
             }
         }
 
