@@ -1055,7 +1055,7 @@ internal sealed class RlCombatPerception
                 return 0f;
             }
             float delay = Mathf.Max(0.0001f, ConfigData.MinimumDelayPerBeacon);
-            float elapsed = Mathf.Max(0f, Time.time - scout.TimeSinceLastBeaconDropped);
+            float elapsed = Mathf.Max(0f, (scout.Level != null ? scout.Level.SimulationTime : Time.time) - scout.TimeSinceLastBeaconDropped);
             return Mathf.Clamp01((delay - elapsed) / delay);
         }
         return 0f;
