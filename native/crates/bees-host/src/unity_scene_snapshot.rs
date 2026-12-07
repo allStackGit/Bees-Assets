@@ -7731,7 +7731,7 @@ impl NativePhysicalScene {
         let fleet = NativeFleetInventory::from_source(fleet_values)
             .map_err(NativeSnapshotError::Fleet)?;
         let mut initial_discovery = Vec::new();
-        if !raw.hivemind_discovery.is_empty() {
+        if raw.schema_version >= 41 || !raw.hivemind_discovery.is_empty() {
             if raw.hivemind_discovery.len() != 2 { return Err(NativeSnapshotError::InvalidHiveMindDiscovery); }
             let ship_ids = entities.iter().filter_map(|entity| match entity {
                 NativeAuthoredEntity::Ship(ship) => Some(ship.entity_id), _ => None,
