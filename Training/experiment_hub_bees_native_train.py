@@ -961,6 +961,7 @@ class EventProgress:
                     ("compact_requests","count"),("compact_agents","count"),
                     ("compact_observation_bytes","bytes"),("compact_observation_dense_bytes","bytes"),
                     ("host_plan_cpu_seconds","seconds"),("prepare_forward_cpu_seconds","seconds"),
+                    ("device_completion_wall_seconds","seconds"),("device_completion_count","count"),
                     ("dispatch_capacity_wait_wall_seconds","seconds"),("dispatch_capacity_wait_count","count"),
                     ("batch_assembly_wall_seconds","seconds"),("batch_assembly_count","count"),
                     ("device_submission_queue_wall_seconds","seconds"),("device_submission_queue_count","count"),
@@ -984,6 +985,7 @@ class EventProgress:
                     ("reply_send_wall_seconds","reply_messages","mean_reply_send_seconds","seconds"),
                     ("reply_queue_wait_wall_seconds","reply_messages","mean_reply_queue_wait_seconds","seconds"),
                     ("request_queue_wait_wall_seconds","async_request_samples","mean_request_queue_wait_seconds","seconds"),
+                    ("device_completion_wall_seconds","device_completion_count","mean_device_completion_seconds","seconds"),
                     ("dispatch_capacity_wait_wall_seconds","dispatch_capacity_wait_count","mean_dispatch_capacity_wait_seconds","seconds"),
                     ("batch_assembly_wall_seconds","batch_assembly_count","mean_batch_assembly_seconds","seconds"),
                     ("device_submission_queue_wall_seconds","device_submission_queue_count","mean_device_submission_queue_seconds","seconds"),
@@ -1735,24 +1737,20 @@ def main():
         command[flag_index:flag_index]=["--bees-torch-threads",str(learner_threads)]
     if learner_gpu_env:
         child_env.pop('CUDA_VISIBLE_DEVICES', None)
-        child_env.update(dual_learner_env or learner_gpu_env)
-    # The primary learner and inference owner each retain priority on
-    # their respective devices. Both can lend otherwise idle compute.
+        child_env.update(learner_gpu_env)
+    # Inference-limited actor pipelines use independent physical devices.
+    # Do not introduce a second inference owner or lend the inference
+    # device to PPO while optimizing the observation/action critical path.
     dual_enabled = bool(dual_learner_env and actor_pipeline)
-    overflow_enabled = bool(dual_enabled and job.get("auto_envs"))
+    overflow_enabled = False
     gpu_lock = root/"learner-gpu"
-    inference_gpu_lock = root/"inference-gpu"
     secondary_share_path = root/"secondary-learner-share"
+    for key in ("BEES_LEARNER_GPU_LOCK","BEES_SECONDARY_LEARNER_GPU_LOCK",
+                "BEES_SECONDARY_LEARNER_SHARE","BEES_PRIMARY_INFERENCE_GPU_LOCK"):
+        child_env.pop(key,None)
     if dual_enabled:
-        # Start with independent devices: inference on its own GPU and the
-        # optimizer on the other. This avoids cross-device model/gradient
-        # transfers and inference lease contention during population search.
-        # The measured GPU placement search can still enable sharing later.
         secondary_share_path.write_text("0\n",encoding="ascii")
-        child_env["BEES_SECONDARY_LEARNER_GPU_LOCK"]=str(inference_gpu_lock)
-        child_env["BEES_SECONDARY_LEARNER_SHARE"]=str(secondary_share_path)
-    if overflow_enabled:
-        child_env["BEES_LEARNER_GPU_LOCK"]=str(gpu_lock)
+        log("[Bees GPU allocation] dedicated inference and PPO devices; no borrowing",flush=True)
     capacity_lock = root/"capacity-trial.lock"
     if native_wan:
         child_env["BEES_CAPACITY_TRIAL_LOCK"]=str(capacity_lock)
@@ -1898,7 +1896,7 @@ def main():
     # Trial IDs encode (secondary optimizer share, overflow collector count).
     # Keep the old count-based state machine and use a single atomic route
     # decision for the pair. IDs are internal, not environment counts.
-    gpu_shares=(0,50,25,75) if dual_enabled else (0,)
+    gpu_shares=(0,50,25,75) if overflow_enabled else (0,)
     gpu_route_width=collectors+1
     def decode_gpu_route(index):
         share_index, overflow_count=divmod(index,gpu_route_width)
@@ -2018,8 +2016,6 @@ def main():
                             "BEES_SECONDARY_LEARNER_SHARE","BEES_PRIMARY_INFERENCE_GPU_LOCK"):
                     owner_env.pop(key,None)
                 owner_env.update(selector)
-                if dual_enabled and not borrow:
-                    owner_env["BEES_PRIMARY_INFERENCE_GPU_LOCK"]=str(inference_gpu_lock)
                 owner_env.update({"OMP_NUM_THREADS":"1","MKL_NUM_THREADS":"1",
                                   "OPENBLAS_NUM_THREADS":"1","BEES_HUB_EVAL_THREADS":"1",
                                   "BEES_LOCAL_INFERENCE_METRICS_PATH":str(root/metric_file)})
