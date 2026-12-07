@@ -4805,10 +4805,14 @@ node native/tools/import-unity-box-obstacle-colliders.mjs --check
 
 Omit `--check` to regenerate. Static/border boxes can be spawned by name
 through `BoxObstacleCatalog` and `CombatWorld.spawn_box_obstacle`, with an
-optional map-specific pose. The imported box dimensions reflect prefab
-scaling; **runtime map-dependent resizing is not yet integrated**. Other
-obstacle layouts and unrecognized prefab inheritance chains remain outside
-this catalog until their relevant gameplay colliders are traced.
+optional map-specific pose. Gameplay layouts can resize a verified box
+prefab with `local_scale` or supply exact collider `local_corners`; both
+paths preserve the source collider offset and feed identical geometry to
+physics and rendering. Resized playable bounds require replacing captured
+map borders with explicit scaled or corner-authored borders. This supports
+authored map resizing, but does not automatically scale obstacles when bounds
+change. Other obstacle layouts and unrecognized prefab inheritance chains
+remain outside this catalog until their relevant gameplay colliders are traced.
 
 ## Standalone polygon obstacle
 
