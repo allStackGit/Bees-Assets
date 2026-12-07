@@ -63,6 +63,8 @@ pub struct GameShipSteering {
     #[serde(default)]
     route_unavailable: bool,
     failed_path_retry_timer: Option<ScaledTimer>,
+    #[serde(default)]
+    rendered_failed_path_retry_due: bool,
     /// One-second tracked A* repath gate, using the same scaled fixed step.
     tracked_replan_wait_seconds: f32,
     /// Source Ship._maxSpeed, sampled only when steering writes velocity.
@@ -104,6 +106,7 @@ impl GameShipSteering {
             next_waypoints: VecDeque::new(), target_direction: None,
             deferred_direct_destination: None,
             path_failures: 0, route_unavailable: false, failed_path_retry_timer: None,
+            rendered_failed_path_retry_due: false,
             tracked_replan_wait_seconds: 0.0,
             velocity_speed: None, movement_flare_bank: None,
             _legacy_pursuit_speeds: serde::de::IgnoredAny,
@@ -161,6 +164,7 @@ impl GameShipSteering {
         self.target_direction = None;
         self.deferred_direct_destination = None;
         self.failed_path_retry_timer = None;
+        self.rendered_failed_path_retry_due = false;
         self.clear_path_failure_history();
         motion.target_coordinates = destination;
         motion.has_target_coordinates = true;
@@ -189,6 +193,7 @@ impl GameShipSteering {
         self.final_destination = None;
         self.deferred_direct_destination = None;
         self.failed_path_retry_timer = None;
+        self.rendered_failed_path_retry_due = false;
         self.clear_path_failure_history();
         self.remaining_egress_waypoints = 0;
         self.is_following_path = false;
@@ -250,6 +255,7 @@ impl GameShipSteering {
             self.deferred_direct_destination.is_some() ||
             self.is_following_path ||
             self.failed_path_retry_timer.is_some() ||
+            self.rendered_failed_path_retry_due ||
             !self.next_waypoints.is_empty()
     }
 
@@ -261,6 +267,7 @@ impl GameShipSteering {
         self.target_direction = None;
         self.deferred_direct_destination = None;
         self.failed_path_retry_timer = None;
+        self.rendered_failed_path_retry_due = false;
         self.final_destination = None;
         self.remaining_egress_waypoints = 0;
         self.is_following_path = false;
@@ -288,6 +295,7 @@ impl GameShipSteering {
         self.target_direction = None;
         self.deferred_direct_destination = None;
         self.failed_path_retry_timer = None;
+        self.rendered_failed_path_retry_due = false;
         self.clear_path_failure_history();
         self.skip_close_waypoints(motion.position);
         self.advance_waypoint(motion);
@@ -305,6 +313,7 @@ impl GameShipSteering {
         }
         self.path_failures = prior_failures + 1;
         self.failed_path_retry_timer = Some(ScaledTimer::new(2.0, false, false));
+        self.rendered_failed_path_retry_due = false;
         true
     }
 
@@ -318,11 +327,15 @@ impl GameShipSteering {
     pub(crate) fn clear_path_failure_history(&mut self) {
         self.path_failures = 0;
         self.route_unavailable = false;
+        self.rendered_failed_path_retry_due = false;
     }
 
     /// Returns true once on strict elapsed >2s; the Level re-runs
     /// MoveToPoint and its live box cast instead of blindly retrying A*.
     pub fn advance_failed_path_retry(&mut self, dt: f32) -> bool {
+        if std::mem::take(&mut self.rendered_failed_path_retry_due) {
+            return true;
+        }
         let Some(timer) = self.failed_path_retry_timer.as_mut() else {
             return false;
         };
@@ -332,8 +345,21 @@ impl GameShipSteering {
         true
     }
 
+    pub fn advance_rendered_failed_path_retry(&mut self, dt: f32) {
+        let due = self.failed_path_retry_timer.as_mut().and_then(|timer|
+            timer.begin_update(dt).map(|due| {
+                timer.finish_update(due);
+            })
+        ).is_some();
+        if due {
+            self.failed_path_retry_timer = None;
+            self.rendered_failed_path_retry_due = true;
+        }
+    }
+
     pub fn has_pending_path_retry(&self) -> bool {
-        self.failed_path_retry_timer.is_some()
+        self.failed_path_retry_timer.is_some() ||
+            self.rendered_failed_path_retry_due
     }
 
     fn skip_close_waypoints(&mut self, current_position: Vec2) {

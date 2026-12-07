@@ -1132,6 +1132,8 @@ struct CombatWorldMovementCheckpoint {
     #[serde(default)]
     asteroid_ship_contacts_consumed: HashSet<(i64, i64)>,
     asteroid_navigation_refresh: HashMap<i64, ScaledTimer>,
+    #[serde(default)]
+    pending_asteroid_navigation_refresh: HashSet<i64>,
     asteroid_border_states: HashMap<i64, AsteroidBorderState>,
     nearby_asteroid_pairs: HashSet<(i64, i64)>,
     static_navigation_revision: u64,
@@ -1498,6 +1500,7 @@ pub struct CombatWorld {
     /// the ship has nearby collision asteroids. One timer per ship avoids
     /// repeated route invalidation for multiple overlapping sensors.
     asteroid_navigation_refresh: HashMap<i64, ScaledTimer>,
+    pending_asteroid_navigation_refresh: HashSet<i64>,
     obstacle_by_id: HashMap<i64, usize>,
     /// Source of truth for static pathfinding geometry invalidation. Only
     /// actual StaticObstacle admission increments this revision. Animation
@@ -1726,6 +1729,7 @@ impl CombatWorld {
             asteroid_ship_contacts_consumed: HashSet::new(),
             newly_nearby_asteroid_ships: Vec::new(),
             asteroid_navigation_refresh: HashMap::new(),
+            pending_asteroid_navigation_refresh: HashSet::new(),
             obstacle_by_id: HashMap::new(),
             static_navigation_revision: 0,
             navigation_geometry_epoch: 0,
@@ -2065,6 +2069,7 @@ impl CombatWorld {
         self.pending_game_point_orders.remove(&victim_id);
         self.latest_game_point_orders.remove(&victim_id);
         self.asteroid_navigation_refresh.remove(&victim_id);
+        self.pending_asteroid_navigation_refresh.remove(&victim_id);
         self.nearby_asteroids_by_ship.remove(&victim_id);
         self.asteroid_ship_contacts_consumed.retain(|&(ship, _)| ship != victim_id);
         // Keep all cascading deaths inside the same real fixed tick and
@@ -2274,6 +2279,8 @@ impl CombatWorld {
                 nearby_asteroids_by_ship: self.nearby_asteroids_by_ship.clone(),
                 asteroid_ship_contacts_consumed: self.asteroid_ship_contacts_consumed.clone(),
                 asteroid_navigation_refresh: self.asteroid_navigation_refresh.clone(),
+                pending_asteroid_navigation_refresh:
+                    self.pending_asteroid_navigation_refresh.clone(),
                 asteroid_border_states: self.asteroid_border_states.clone(),
                 nearby_asteroid_pairs: self.nearby_asteroid_pairs.clone(),
                 static_navigation_revision: self.static_navigation_revision,
@@ -2805,6 +2812,9 @@ impl CombatWorld {
             movement.asteroid_navigation_refresh.iter().any(|(&id, timer)|
                 !registered_ship(id) || !timer.valid_recovery()
             ) ||
+            movement.pending_asteroid_navigation_refresh.iter().any(|id|
+                !movement.asteroid_navigation_refresh.contains_key(id)
+            ) ||
             movement.nearby_asteroids_by_ship.keys().any(|id| !registered_ship(*id)) ||
             movement.asteroid_ship_contacts_consumed.iter().any(|&(ship, asteroid)|
                 !registered_ship(ship) || !movement.nearby_asteroids_by_ship.get(&ship)
@@ -3124,6 +3134,8 @@ impl CombatWorld {
         self.nearby_asteroids_by_ship = movement.nearby_asteroids_by_ship;
         self.asteroid_ship_contacts_consumed = movement.asteroid_ship_contacts_consumed;
         self.asteroid_navigation_refresh = movement.asteroid_navigation_refresh;
+        self.pending_asteroid_navigation_refresh =
+            movement.pending_asteroid_navigation_refresh;
         self.asteroid_border_states = movement.asteroid_border_states;
         self.nearby_asteroid_pairs = movement.nearby_asteroid_pairs;
         self.static_navigation_revision = movement.static_navigation_revision;
@@ -4331,6 +4343,30 @@ impl CombatWorld {
         Ok(superseded)
     }
 
+    /// Unity's failed-path and nearby-asteroid retries run from Level
+    /// ScaledTimers. Advance them on rendered scaled time, then issue live
+    /// path requests at the next boundary shared with navigation and physics.
+    pub fn advance_rendered_game_movement_timers(&mut self, dt: f32) {
+        if !self.rendered_game_clock || !dt.is_finite() || dt < 0.0 { return; }
+        for steering in self.game_ship_steering.values_mut() {
+            steering.advance_rendered_failed_path_retry(dt);
+        }
+        let nearby = &self.nearby_asteroids_by_ship;
+        self.asteroid_navigation_refresh.retain(|ship_id, _|
+            nearby.contains_key(ship_id)
+        );
+        let timers = &self.asteroid_navigation_refresh;
+        self.pending_asteroid_navigation_refresh.retain(|ship_id|
+            nearby.contains_key(ship_id) && timers.contains_key(ship_id)
+        );
+        for (&ship_id, timer) in &mut self.asteroid_navigation_refresh {
+            if let Some(due) = timer.begin_update(dt) {
+                timer.finish_update(due);
+                self.pending_asteroid_navigation_refresh.insert(ship_id);
+            }
+        }
+    }
+
     fn remove_nearby_asteroid(&mut self, ship_id: i64, asteroid_id: i64) {
         if let std::collections::hash_map::Entry::Occupied(mut nearby) =
             self.nearby_asteroids_by_ship.entry(ship_id)
@@ -4393,10 +4429,16 @@ impl CombatWorld {
         let nearby = &self.nearby_asteroids_by_ship;
         self.asteroid_navigation_refresh.retain(|ship_id, _| nearby.contains_key(ship_id));
         let mut ready = Vec::new();
-        for (&ship_id, timer) in &mut self.asteroid_navigation_refresh {
-            if let Some(due) = timer.begin_update(dt) {
-                timer.finish_update(due);
-                ready.push(ship_id);
+        if self.rendered_game_clock {
+            self.pending_asteroid_navigation_refresh
+                .retain(|ship_id| nearby.contains_key(ship_id));
+            ready.extend(self.pending_asteroid_navigation_refresh.drain());
+        } else {
+            for (&ship_id, timer) in &mut self.asteroid_navigation_refresh {
+                if let Some(due) = timer.begin_update(dt) {
+                    timer.finish_update(due);
+                    ready.push(ship_id);
+                }
             }
         }
         ready.sort_unstable();
@@ -6570,6 +6612,7 @@ impl CombatWorld {
             }
             if !self.nearby_asteroids_by_ship.contains_key(&contact.ship_id) {
                 self.asteroid_navigation_refresh.remove(&contact.ship_id);
+                self.pending_asteroid_navigation_refresh.remove(&contact.ship_id);
             }
         }
         for index in 0..self.physics.proximity_ship_entries().len() {
@@ -6591,7 +6634,7 @@ impl CombatWorld {
                     (!motion.is_policy_controlled || motion.user_controlled) {
                     self.newly_nearby_asteroid_ships.push(contact.ship_id);
                     self.asteroid_navigation_refresh.entry(contact.ship_id)
-                        .or_insert_with(|| ScaledTimer::new(1.0, true, false));
+                        .or_insert_with(|| ScaledTimer::new(1.0, true, true));
                 }
             }
         }
@@ -6608,7 +6651,7 @@ impl CombatWorld {
                         (!motion.is_policy_controlled || motion.user_controlled) {
                         self.newly_nearby_asteroid_ships.push(ship_id);
                         self.asteroid_navigation_refresh.entry(ship_id)
-                            .or_insert_with(|| ScaledTimer::new(1.0, true, false));
+                            .or_insert_with(|| ScaledTimer::new(1.0, true, true));
                     }
                 }
                 continue;
@@ -7217,6 +7260,7 @@ impl CombatWorld {
                 }
                 if has_asteroid_path_refresh {
                     self.asteroid_navigation_refresh.remove(&ship.id);
+                    self.pending_asteroid_navigation_refresh.remove(&ship.id);
                 }
                 if has_navigation_paths {
                     if self.navigation_requests.is_pathfinding(ship.id) {
