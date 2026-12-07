@@ -2080,6 +2080,42 @@ impl KinematicPhysics {
         true
     }
 
+    /// Rebind the one shared spatial grid to primary obstacle hulls, or to
+    /// primary-plus-clearance bounds for source vision. Mutable obstacle
+    /// access invalidates the cached hulls independently of grid ownership.
+    fn ensure_obstacle_grid(&mut self, include_clearance: bool) -> bool {
+        let contents = if include_clearance {
+            GridContents::VisionObstacles
+        } else {
+            GridContents::Obstacles
+        };
+        if self.grid_contents == contents && !self.obstacle_hulls_dirty {
+            return false;
+        }
+        if self.obstacle_hulls_dirty {
+            for &index in &self.active_obstacle_indices {
+                let obstacle = &mut self.obstacles[index];
+                if obstacle.active { obstacle.update_hull(); }
+            }
+            self.obstacle_hulls_dirty = false;
+        }
+        self.grid.rebuild_with_indices(
+            self.obstacles.len(), self.active_obstacle_indices.iter().copied(),
+            |index| {
+                let obstacle = &self.obstacles[index];
+                if !obstacle.active { return None; }
+                if include_clearance { obstacle.vision_bounds() }
+                else { obstacle.collider.bounds }
+            },
+        );
+        self.counts.obstacle_grid_rebuilds += 1;
+        self.counts.inactive_obstacle_grid_slots_skipped +=
+            (self.obstacles.len() - self.active_obstacle_indices.len()) as u64;
+        self.counts.obstacle_grid_cells_indexed += self.grid.active_buckets as u64;
+        self.grid_contents = contents;
+        true
+    }
+
     /// Ship contacts use the real current ship grid, not the last
     /// obstacle query's grid. A tick with active obstacles leaves their
     /// grid after physics.step; an obstacle-free tick preserves the ship
@@ -2123,32 +2159,7 @@ impl KinematicPhysics {
     pub(crate) fn circle_obstacle_contact_candidates(
         &mut self, center: Vec2, radius: f32, output: &mut Vec<usize>,
     ) -> bool {
-        let rebuilt = self.grid_contents != GridContents::Obstacles ||
-            self.obstacle_hulls_dirty;
-        if rebuilt {
-            // Mutating an obstacle may move its pose as well as retire it.
-            // Update its authored primary/child hulls only when that
-            // mutable API was used, never for an unrelated ship mutation.
-            if self.obstacle_hulls_dirty {
-                for &index in &self.active_obstacle_indices {
-                    let obstacle = &mut self.obstacles[index];
-                    if obstacle.active { obstacle.update_hull(); }
-                }
-                self.obstacle_hulls_dirty = false;
-            }
-            self.grid.rebuild_with_indices(
-                self.obstacles.len(), self.active_obstacle_indices.iter().copied(),
-                |index| {
-                    let obstacle = &self.obstacles[index];
-                    if obstacle.active { obstacle.collider.bounds } else { None }
-                },
-            );
-            self.counts.obstacle_grid_rebuilds += 1;
-            self.counts.inactive_obstacle_grid_slots_skipped +=
-                (self.obstacles.len() - self.active_obstacle_indices.len()) as u64;
-            self.counts.obstacle_grid_cells_indexed += self.grid.active_buckets as u64;
-            self.grid_contents = GridContents::Obstacles;
-        }
+        let rebuilt = self.ensure_obstacle_grid(false);
         self.grid.candidates(Aabb {
             min: center - Vec2::new(radius, radius),
             max: center + Vec2::new(radius, radius),
@@ -2164,26 +2175,7 @@ impl KinematicPhysics {
     pub(crate) fn circle_obstacle_vision_candidates(
         &mut self, center: Vec2, radius: f32, output: &mut Vec<usize>,
     ) -> bool {
-        let rebuilt = self.grid_contents != GridContents::VisionObstacles ||
-            self.obstacle_hulls_dirty;
-        if rebuilt {
-            if self.obstacle_hulls_dirty {
-                for &index in &self.active_obstacle_indices {
-                    let obstacle = &mut self.obstacles[index];
-                    if obstacle.active { obstacle.update_hull(); }
-                }
-                self.obstacle_hulls_dirty = false;
-            }
-            self.grid.rebuild_with_indices(
-                self.obstacles.len(), self.active_obstacle_indices.iter().copied(),
-                |index| self.obstacles[index].vision_bounds(),
-            );
-            self.counts.obstacle_grid_rebuilds += 1;
-            self.counts.inactive_obstacle_grid_slots_skipped +=
-                (self.obstacles.len() - self.active_obstacle_indices.len()) as u64;
-            self.counts.obstacle_grid_cells_indexed += self.grid.active_buckets as u64;
-            self.grid_contents = GridContents::VisionObstacles;
-        }
+        let rebuilt = self.ensure_obstacle_grid(true);
         self.grid.candidates(Aabb {
             min: center - Vec2::new(radius, radius),
             max: center + Vec2::new(radius, radius),
@@ -2489,29 +2481,7 @@ impl KinematicPhysics {
         // owner or mutable collider hulls require it. Movement casts happen
         // outside the fixed physics integration phase, so this path also
         // handles obstacle edits made between steps.
-        let rebuilt_grid = self.grid_contents != GridContents::Obstacles ||
-            self.obstacle_hulls_dirty;
-        if rebuilt_grid {
-            if self.obstacle_hulls_dirty {
-                for &index in &self.active_obstacle_indices {
-                    let obstacle = &mut self.obstacles[index];
-                    if obstacle.active { obstacle.update_hull(); }
-                }
-                self.obstacle_hulls_dirty = false;
-            }
-            self.grid.rebuild_with_indices(
-                self.obstacles.len(), self.active_obstacle_indices.iter().copied(),
-                |index| {
-                    let obstacle = &self.obstacles[index];
-                    if obstacle.active { obstacle.collider.bounds } else { None }
-                },
-            );
-            self.counts.obstacle_grid_rebuilds += 1;
-            self.counts.inactive_obstacle_grid_slots_skipped +=
-                (self.obstacles.len() - self.active_obstacle_indices.len()) as u64;
-            self.counts.obstacle_grid_cells_indexed += self.grid.active_buckets as u64;
-            self.grid_contents = GridContents::Obstacles;
-        }
+        let rebuilt_grid = self.ensure_obstacle_grid(false);
         let grid = &mut self.grid;
         let candidates = &mut self.movement_obstacle_candidates;
         grid.candidates(sweep_bounds, candidates);
