@@ -263,6 +263,18 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
                     if key != "serialized_payload"
                 }
                 is_worker_payload = True
+            if (is_worker_payload and isinstance(serialized, bytes)
+                    and self._pool_memory is not None
+                    and self._pool_fd_capacity >= 8192
+                    and hasattr(os, "memfd_create")):
+                # Remote frames already passed admission. Write once to
+                # immutable local storage instead of copying into a reusable
+                # segment and copying all external arrays out again.
+                try:
+                    serialized = LocalTrajectoryFrame.create((serialized,))
+                except OSError:
+                    # Keep the existing copied transport on resource failure.
+                    pass
             if isinstance(serialized,LocalTrajectoryFrame):
                 # Pass only a broker-owned descriptor to the learner.
                 # Keep the FD alive until the learner acknowledges its

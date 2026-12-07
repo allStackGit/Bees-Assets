@@ -1057,10 +1057,10 @@ class PreparedObservationChunks:
         workers = min(4,cpus//4,len(direct_copies))
         if (workers>1 and values.nbytes>=64*1024**2
                 and available is not None and available>=256*1024**2):
-            from concurrent.futures import ThreadPoolExecutor
+            from bees_runtime_capacity import PocaExecutor
             # Interleave trajectory chunks to balance independent copies;
             # no worker writes the same row or packed-block range.
-            with ThreadPoolExecutor(max_workers=workers-1,thread_name_prefix="bees-ppo-copy") as executor:
+            with PocaExecutor() as executor:
                 pending = [executor.submit(copy_rows,direct_copies[i::workers])
                            for i in range(1,workers)]
                 copy_rows(direct_copies[::workers])

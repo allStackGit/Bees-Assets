@@ -429,8 +429,9 @@ def _admit_typed_observation_field(field_type, state, table, indices, lengths):
     return _AdmissionActionField(len(indices) if lengths is None else len(lengths))
 
 
-def _restore_observation_field(field_type, state, table, indices, lengths, *, compact):
-    _validate_observation_field(field_type, state, table, indices, lengths)
+def _restore_observation_field(field_type, state, table, indices, lengths, *, compact, verified=False):
+    if not verified:
+        _validate_observation_field(field_type, state, table, indices, lengths)
     field = field_type.__new__(field_type)
     field.__dict__.update(state)
     row = table.row if compact else table.dense_row
@@ -453,6 +454,11 @@ def _restore_typed_observation_field(field_type, state, table, indices, lengths)
 
 def _restore_typed_compact_observation_field(field_type, state, table, indices, lengths):
     return _restore_observation_field(field_type, state, table, indices, lengths, compact=True)
+
+
+def _restore_verified_compact_observation_field(field_type, state, table, indices, lengths):
+    return _restore_observation_field(field_type, state, table, indices, lengths,
+                                      compact=True, verified=True)
 
 
 def _typed_observation_reductions(payload, *, typed_fields=False):
@@ -678,7 +684,8 @@ def decode_trajectory_frame(data, *, own_buffers=False, preserve_compact=False,
             if verified_local and module == __name__ and name == "_TypedObservationTable":
                 return _restore_verified_observation_table
             if module == __name__ and name == "_restore_typed_observation_field":
-                return _restore_typed_compact_observation_field
+                return (_restore_verified_compact_observation_field if verified_local
+                        else _restore_typed_compact_observation_field)
             if module == __name__ and name == "_restore_collector_observation":
                 return _validated_collector_observation
             if module == __name__ and name == "_restore_typed_observation":

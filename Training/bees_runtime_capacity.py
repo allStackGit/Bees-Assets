@@ -9,10 +9,11 @@ from pathlib import Path
 MAX_NATIVE_REMOTE_ENVS = 512
 
 
-def cgroup_memory_sample(cg):
+def cgroup_memory_sample(cg, *, maximum=None):
     """Separate charged memory from conservatively reclaimable clean file cache."""
     current = int((cg / "memory.current").read_text())
-    maximum = (cg / "memory.max").read_text().strip()
+    if maximum is None:
+        maximum = (cg / "memory.max").read_text().strip()
     sample = {"current_bytes": current,
               "limit_bytes": None if maximum == "max" else int(maximum)}
     try:
@@ -73,10 +74,12 @@ def cpu_and_memory():
             except (OSError, ValueError, ZeroDivisionError):
                 pass
             try:
-                sample = cgroup_memory_sample(cg)
-                maximum = sample["limit_bytes"]
-                if maximum is not None:
-                    headroom = max(0, maximum - sample["working_set_bytes"])
+                maximum = (cg / "memory.max").read_text().strip()
+                # Unlimited ancestors cannot constrain this allocation.
+                # Do not parse their large memory.stat files on the hot path.
+                if maximum != "max":
+                    sample = cgroup_memory_sample(cg, maximum=maximum)
+                    headroom = max(0, sample["limit_bytes"] - sample["working_set_bytes"])
                     available = headroom if available is None else min(available, headroom)
             except (OSError, ValueError):
                 pass
@@ -224,3 +227,81 @@ def broker_supply_has_capacity(state):
             (pending, pending_limit, queued, queue_limit)) or not pending_limit or not queue_limit):
         return None
     return pending < 0.8*pending_limit and queued < 0.8*queue_limit
+
+
+
+# A learner process owns one reusable native CPU work pool. Independent
+# device submissions retain their own single-thread lanes, so preparation
+# cannot serialize the two GPU streams. Scope shutdown joins that scope's
+# work, not the underlying reusable threads.
+import threading as _threading
+_poca_executor_lock = _threading.Lock()
+_poca_executor_lanes = {}
+_poca_executor_thread = _threading.local()
+
+
+def _mark_poca_executor_lane(lane):
+    _poca_executor_thread.lane = lane
+
+
+class PocaExecutor:
+    """Bounded shared execution with explicit per-operation lifetime.
+
+    The caller still bounds in-flight work by its measured CPU/memory
+    width. Nested CPU work executes inline to avoid pool self-deadlock.
+    """
+    def __init__(self, lane="cpu"):
+        from concurrent.futures import ThreadPoolExecutor
+        self.lane = lane
+        self._pending = set()
+        self._lock = _threading.Lock()
+        self._closed = False
+        with _poca_executor_lock:
+            executor = _poca_executor_lanes.get(lane)
+            if executor is None:
+                workers = min(4, max(1, cpu_and_memory()[0]//4)) if lane == "cpu" else 1
+                executor = _poca_executor_lanes[lane] = ThreadPoolExecutor(
+                    max_workers=workers, thread_name_prefix="bees-poca-"+lane,
+                    initializer=_mark_poca_executor_lane, initargs=(lane,))
+            self._executor = executor
+
+    def _finished(self, future):
+        with self._lock:
+            self._pending.discard(future)
+
+    def submit(self, fn, *args, **kwargs):
+        if getattr(_poca_executor_thread, "lane", None) == self.lane:
+            from concurrent.futures import Future
+            with self._lock:
+                if self._closed:
+                    raise RuntimeError("PPO execution scope is closed.")
+            future = Future()
+            try:
+                future.set_result(fn(*args, **kwargs))
+            except BaseException as exc:
+                future.set_exception(exc)
+            return future
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("PPO execution scope is closed.")
+            future = self._executor.submit(fn, *args, **kwargs)
+            self._pending.add(future)
+        # Registration can invoke the callback immediately. Never hold
+        # the scope lock across it, and don't retain completed tensors.
+        future.add_done_callback(self._finished)
+        return future
+
+    def shutdown(self, wait=True):
+        from concurrent.futures import wait as join
+        with self._lock:
+            self._closed = True
+            pending = tuple(self._pending)
+        if wait and pending:
+            join(pending)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        self.shutdown()
+        return False

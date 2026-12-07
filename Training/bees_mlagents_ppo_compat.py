@@ -2713,8 +2713,8 @@ def _evaluate_poca_trajectory_batch(
                 next_prepared, next_packed = prepare_group_inputs(next_buffer, next_counts)
             elif (merged.num_experiences >= 512 and next_counts.sum() >= 32
                     and _poca_cpu_resources()[0] >= 8):
-                from concurrent.futures import ThreadPoolExecutor
-                with ThreadPoolExecutor(max_workers=1, thread_name_prefix="bees-poca-bootstrap") as executor:
+                from bees_runtime_capacity import PocaExecutor
+                with PocaExecutor() as executor:
                     future = executor.submit(prepare_group_inputs, next_buffer, next_counts)
                     current_prepared, current_packed = prepare_group_inputs(merged, current_counts, prepared_current_parts)
                     next_prepared, next_packed = future.result()
@@ -3407,9 +3407,9 @@ def _poca_bounded_observation_tensor(field, observation_shape):
         # Avoid oversubscribing small leases. Two disjoint native copy ranges
         # can release the GIL without multiplying temporary observation storage.
         if rows >= 2048 and _poca_cpu_resources()[0] >= 8:
-            from concurrent.futures import ThreadPoolExecutor
+            from bees_runtime_capacity import PocaExecutor
             split = rows // 2
-            with ThreadPoolExecutor(max_workers=1, thread_name_prefix="bees-poca-observations") as executor:
+            with PocaExecutor() as executor:
                 future = executor.submit(copy_range, split, rows)
                 copy_range(0, split)
                 future.result()
@@ -5729,8 +5729,8 @@ class _PocaDualPlanPrefetcher:
     """One-minibatch lookahead; only the update-owned primary may stage GPU work."""
 
     def __init__(self, optimizer=None):
-        from concurrent.futures import ThreadPoolExecutor
-        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bees-poca-plan")
+        from bees_runtime_capacity import PocaExecutor
+        self.executor = PocaExecutor()
         self.optimizer = optimizer
         self.stream = None
         self.pending = None
@@ -7860,8 +7860,8 @@ def _poca_try_dual_values(optimizer, buffer, observations_cpu, group_actions, co
             # borrowed GPU slot or attempting the single-device fallback.
             if (rows >= 128 and size-rows >= 128 and _poca_cpu_resources()[0] >= 4
                     and getattr(_POCA_UPDATE_CACHE_STATE, "dual_executor", None) is None):
-                from concurrent.futures import ThreadPoolExecutor
-                with ThreadPoolExecutor(max_workers=1, thread_name_prefix="bees-poca-value") as executor:
+                from bees_runtime_capacity import PocaExecutor
+                with PocaExecutor("secondary") as executor:
                     _, _, values, baselines = evaluate(executor)
             else:
                 _, _, values, baselines = evaluate()
@@ -8203,7 +8203,7 @@ class _PocaCpuMinibatchPreparer:
     """Prepare and pin CPU minibatches concurrently; CUDA stays on its default stream."""
 
     def __init__(self, cache):
-        from concurrent.futures import ThreadPoolExecutor
+        from bees_runtime_capacity import PocaExecutor
         from mlagents.torch_utils import default_device, torch
 
         self.cache = cache
@@ -8253,10 +8253,7 @@ class _PocaCpuMinibatchPreparer:
             and torch.cuda.is_available()
         )
         self.executor = (
-            ThreadPoolExecutor(
-                max_workers=self.workers,
-                thread_name_prefix="bees-poca-cpu-prepare",
-            )
+            PocaExecutor()
             if self.enabled
             else None
         )
@@ -8428,7 +8425,7 @@ class _PocaMinibatchPrefetcher:
     """Prepare the next cached minibatch on a worker thread and CUDA copy stream."""
 
     def __init__(self, cache):
-        from concurrent.futures import ThreadPoolExecutor
+        from bees_runtime_capacity import PocaExecutor
         from mlagents.torch_utils import default_device, torch
 
         self.cache = cache
@@ -8438,10 +8435,7 @@ class _PocaMinibatchPrefetcher:
             and self.device.type == "cuda"
             and torch.cuda.is_available()
         )
-        self.executor = ThreadPoolExecutor(
-            max_workers=1,
-            thread_name_prefix="bees-poca-prefetch",
-        ) if self.enabled else None
+        self.executor = PocaExecutor("prefetch") if self.enabled else None
         self.stream = torch.cuda.Stream() if self.enabled else None
 
     def submit(self, indices):
@@ -10681,7 +10675,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                         width = (4 if cpu_capacity >= 16 and available >=
                                  POCA_PACKED_GROUP_CACHE_MIN_RAM_RESERVE_BYTES + 3*1024**3 else 2)
                 if width > 1:
-                    from concurrent.futures import ThreadPoolExecutor
+                    from bees_runtime_capacity import PocaExecutor
                     # Parallelize native NumPy packing over independent
                     # trajectories, preserving FIFO and bounded temporary
                     # memory. Never concurrently prepare aliases of a buffer.
@@ -10690,8 +10684,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                         # Reuse the CPU-only workers across ingress cohorts
                         # and PPO updates. The existing width/memory limits
                         # still bound the number of submitted preparations.
-                        executor = trainer._bees_poca_stage_executor = ThreadPoolExecutor(
-                            max_workers=3, thread_name_prefix="bees-poca-trajectory")
+                        executor = trainer._bees_poca_stage_executor = PocaExecutor()
                     for start in range(0, len(trajectories), width):
                         wave = trajectories[start:start + width]
                         buffers = [materialize_poca_trajectory(trajectory) for trajectory in wave]
@@ -11636,8 +11629,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         loop_completed = False
         try:
             if _POCA_UPDATE_CACHE_STATE.dual_share:
-                from concurrent.futures import ThreadPoolExecutor
-                _POCA_UPDATE_CACHE_STATE.dual_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bees-poca-secondary")
+                from bees_runtime_capacity import PocaExecutor
+                _POCA_UPDATE_CACHE_STATE.dual_executor = PocaExecutor("secondary")
             if packed_lookahead or (tensor_cache is not None and dual_enabled):
                 _POCA_UPDATE_CACHE_STATE.dual_plan_prefetcher = _PocaDualPlanPrefetcher(self.optimizer)
             gradient_noise = _sample_poca_gradient_noise(
