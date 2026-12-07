@@ -639,7 +639,8 @@ def write_launchers(output: Path, binary_name: str,
     linux_save_root = (
         'data_home="${XDG_DATA_HOME:-}"\n'
         'case "$data_home" in /*) ;; *) '
-        'data_home="${HOME:?HOME must be set when XDG_DATA_HOME is not absolute}/.local/share" ;; esac\n'
+        'if [ -n "${HOME:-}" ]; then data_home="$HOME/.local/share"; '
+        'else data_home="$PWD"; fi ;; esac\n'
         'save="$data_home/bees-native"\n'
     )
     windows_start = (
