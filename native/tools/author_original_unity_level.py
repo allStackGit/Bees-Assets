@@ -452,11 +452,60 @@ def author(output: Path, source_path: Path, matrix_path: Path,
         return receipt
 
 
+def capture_from_index(index_path: Path, mission_id: int,
+                      expected_sha256: str | None = None) -> Path:
+    """Resolve one Unity source capture without trusting index paths or hashes."""
+    index_path = index_path.resolve(strict=True)
+    index = read(index_path)
+    if (index.get("schema_version") != 1 or
+            index.get("kind") != "bees_native_physical_capture_index" or
+            not isinstance(index.get("captures"), list)):
+        raise ValueError("Unity physical capture index has an unsupported schema")
+    candidates = [capture for capture in index["captures"]
+                  if isinstance(capture, dict) and
+                  type(capture.get("source_level_options_id")) is int and
+                  capture.get("source_level_options_id") == mission_id]
+    if expected_sha256 is not None:
+        if (len(expected_sha256) != 64 or
+                any(character not in "0123456789abcdef" for character in expected_sha256)):
+            raise ValueError("capture SHA-256 must be 64 lowercase hexadecimal characters")
+        candidates = [capture for capture in candidates
+                      if capture.get("sha256") == expected_sha256]
+    if len(candidates) != 1:
+        detail = "no matching capture" if not candidates else "multiple captures; select --capture-sha256"
+        raise ValueError(f"Unity mission {mission_id}: {detail} in {index_path}")
+    capture = candidates[0]
+    filename, digest = capture.get("file"), capture.get("sha256")
+    if (not isinstance(filename, str) or not filename or
+            filename in (".", "..") or "/" in filename or "\\" in filename or
+            not filename.endswith(".json") or
+            not isinstance(digest, str) or len(digest) != 64 or
+            any(character not in "0123456789abcdef" for character in digest)):
+        raise ValueError("Unity physical capture index contains an invalid file reference")
+    scene = index_path.parent / filename
+    if scene.is_symlink() or not scene.is_file():
+        raise ValueError(f"Unity physical capture is not a regular file: {scene}")
+    actual = hashlib.sha256()
+    with scene.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            actual.update(chunk)
+    if actual.hexdigest() != digest:
+        raise ValueError(f"Unity physical capture hash mismatch: {scene}")
+    return scene
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output_directory", type=Path)
-    parser.add_argument("--unity-scene", required=True, type=Path,
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--unity-scene", type=Path,
                         help="complete NativePhysicalSceneExporter source snapshot")
+    source.add_argument("--capture-index", type=Path,
+                        help="resolve a content-addressed capture from the Unity exporter index")
+    parser.add_argument("--capture-mission-id", type=int,
+                        help="source CampaignMissionCatalog ID to select from --capture-index")
+    parser.add_argument("--capture-sha256",
+                        help="select a specific variant when the index has multiple captures for a mission")
     parser.add_argument("--physics-matrix", required=True, type=Path,
                         help="authoritative Unity Physics2D matrix export")
     parser.add_argument("--stage-palette", required=True, type=Path,
@@ -482,8 +531,20 @@ def main() -> None:
                         help="preserve original Neptune/Uranus campaign prelude until "
                              "mission narrative releases its authenticated server commands")
     args = parser.parse_args()
+    if args.capture_index is not None:
+        if args.capture_mission_id is None:
+            parser.error("--capture-index requires --capture-mission-id")
+        if not 0 <= args.capture_mission_id < 12:
+            parser.error("--capture-mission-id must identify one of the 12 original campaign missions")
+        unity_scene = capture_from_index(
+            args.capture_index, args.capture_mission_id, args.capture_sha256
+        )
+    else:
+        if args.capture_mission_id is not None or args.capture_sha256 is not None:
+            parser.error("capture selection options require --capture-index")
+        unity_scene = args.unity_scene
     print(json.dumps(author(
-        args.output_directory, args.unity_scene, args.physics_matrix,
+        args.output_directory, unity_scene, args.physics_matrix,
         args.stage_palette, args.level_contract, args.seed, args.max_rounds,
         args.broadphase_cell_size, args.physics_workers,
         args.navigation_workers, args.hivemind_config, args.source_ai_tactics,
