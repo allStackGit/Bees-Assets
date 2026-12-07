@@ -111,7 +111,7 @@ namespace Assets.Scripts.Entities
                         _collidingBarge = (Barge)_collidingShip;
                         if (_collidingBarge.IsCharging)
                         {
-                            StartCoroutine(_collidingBarge.StopCharge());
+                            _collidingBarge.BeginStopCharge(coroutineOwner: this);
                             return;
                         }
                     }
