@@ -856,9 +856,10 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                 return
         pending = getattr(self,"_bees_inference_workers",set())
         retiring = getattr(self,"_bees_retiring_worker_id",None)
+        blocked = getattr(self,"_bees_upload_blocked_workers",lambda: ())()
         idle_workers = [worker for worker in self.env_workers
                         if not worker.waiting and worker.worker_id not in pending
-                        and worker.worker_id != retiring]
+                        and worker.worker_id != retiring and worker.worker_id not in blocked]
         if not idle_workers:
             return
 
@@ -1257,14 +1258,30 @@ def _install_fast_env_manager(stage_profiler=None):
                     # connection; retain the timed fallback for other queues.
                     if inference_pending:
                         client = self._bees_inference_client
-                        activity = client.wait_activity(self.step_queue,0.05)
+                        activity = client.wait_activity(self.step_queue,0.05,
+                            getattr(self,"_bees_upload_wake_reader",None))
                         if activity is False:
                             # Leave the wait timer before dispatching newly
                             # ready GPU actions or submitting another wave.
                             raise EmptyQueueException
                         first_step = self.step_queue.get(timeout=0.001)
                     else:
-                        first_step = self.step_queue.get()
+                        wake = getattr(self,"_bees_upload_wake_reader",None)
+                        if wake is not None:
+                            from multiprocessing.connection import wait
+                            readers = getattr(self.step_queue,"wait_readers",None)
+                            if readers is None:
+                                reader = getattr(self.step_queue,"_reader",None)
+                                readers = (reader,) if reader is not None else ()
+                            if wake.poll(0):
+                                raise EmptyQueueException
+                            if not getattr(self.step_queue,"has_buffered",False):
+                                ready = wait([*readers,wake],timeout=0.05)
+                                if wake in ready or not ready:
+                                    raise EmptyQueueException
+                            first_step = self.step_queue.get(timeout=0.001)
+                        else:
+                            first_step = self.step_queue.get()
             except EmptyQueueException:
                 first_step = None
             finally:
@@ -1308,7 +1325,8 @@ def _install_fast_env_manager(stage_profiler=None):
                         try:
                             if getattr(self,"_bees_inference_waves",None):
                                 activity = self._bees_inference_client.wait_activity(
-                                    self.step_queue,remaining)
+                                    self.step_queue,remaining,
+                                    getattr(self,"_bees_upload_wake_reader",None))
                                 if activity is False:
                                     break
                                 step = self.step_queue.get(timeout=max(0.0,gather_deadline-time.monotonic()))
