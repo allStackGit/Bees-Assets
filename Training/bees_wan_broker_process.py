@@ -701,8 +701,9 @@ class IsolatedElasticWanBroker:
                 if header_length <= 0 or header_end > size:
                     raise ValueError("WAN shared-memory header is invalid")
                 multiple, frames = pickle.loads(view[8:header_end])
-            restored = []
-            for is_worker_payload, metadata, offset, length in frames:
+            retain_local = self._compact_learner_rows and self._can_retain_local_mapping()
+            def decode_frame(frame):
+                is_worker_payload, metadata, offset, length = frame
                 frame_started = time.perf_counter()
                 local_mapping = None
                 verified_local = False
@@ -718,7 +719,7 @@ class IsolatedElasticWanBroker:
                             raise ValueError("Local trajectory frame changed size.")
                         # A private mapping of the sealed memfd provides
                         # writable NumPy storage without eager copies.
-                        verified_local = self._compact_learner_rows and self._can_retain_local_mapping()
+                        verified_local = retain_local
                         local_mapping=mmap.mmap(
                             fd,length,access=mmap.ACCESS_COPY if verified_local else mmap.ACCESS_READ)
                     finally:
@@ -731,7 +732,6 @@ class IsolatedElasticWanBroker:
                         raise ValueError("WAN shared-memory trajectory frame is invalid")
                     fragment = view[first:last]
                 mapped = time.perf_counter()
-                mapping_seconds += mapped-frame_started
                 try:
                     if is_worker_payload:
                         from bees_wan_transport import decode_trajectory_frame
@@ -742,7 +742,7 @@ class IsolatedElasticWanBroker:
                     else:
                         decoded = pickle.loads(fragment)
                 finally:
-                    frame_decode_seconds += time.perf_counter()-mapped
+                    decoded_seconds = time.perf_counter()-mapped
                     fragment.release()
                     if local_mapping is not None and not verified_local:
                         local_mapping.close()
@@ -753,9 +753,21 @@ class IsolatedElasticWanBroker:
                     # The broker already validated this exact serialized upload,
                     # and only retained policy-current batches for handoff.
                     metadata["trajectories"] = decoded["trajectories"]
-                    restored.append(metadata)
-                else:
-                    restored.append(decoded)
+                    decoded = metadata
+                return decoded, mapped-frame_started, decoded_seconds
+            # Decode independent admitted frames concurrently. Preserve
+            # descriptor order and keep the parent mapping/token alive until
+            # every task has finished, including on a decode failure.
+            if draining and self._compact_learner_rows and len(frames)>1:
+                from bees_runtime_capacity import PocaExecutor
+                with PocaExecutor("ingress") as executor:
+                    futures = [executor.submit(decode_frame, frame) for frame in frames]
+                    decoded_frames = [future.result() for future in futures]
+            else:
+                decoded_frames = [decode_frame(frame) for frame in frames]
+            restored = [item[0] for item in decoded_frames]
+            mapping_seconds = sum(item[1] for item in decoded_frames)
+            frame_decode_seconds = sum(item[2] for item in decoded_frames)
             result = tuple(restored) if multiple else restored[0]
             completed = True
         finally:

@@ -364,20 +364,46 @@ class _TypedObservationTable:
     def __reduce_ex__(self, protocol):
         return (type(self),(self.width,self.occupancy,self.values,self.offsets))
 
-    def row(self, index):
-        if type(index) is not int or not 0 <= index < len(self.occupancy):
-            raise ValueError("Invalid typed observation row index.")
-        # Preserve identity across field-level and bootstrap references.
+    def _row_storage(self):
         rows = getattr(self, "_rows", None)
         if rows is None:
             rows = self._rows = [None] * len(self.occupancy)
+            # One flat buffer view per table, rather than two NumPy slice
+            # objects and two new buffer exporters per distinct observation.
+            self._bitmap_view = memoryview(self.occupancy).cast("B")
+            self._values_view = memoryview(self.values)
+        return rows
+
+    def _make_row(self, index):
+        stride = (self.width+7)//8
+        start = index*stride
+        lo,hi = int(self.offsets[index]),int(self.offsets[index+1])
+        return CollectorObservation(self.width,self._bitmap_view[start:start+stride],
+                                    self._values_view[lo:hi])
+
+    def row(self, index):
+        if type(index) is not int or not 0 <= index < len(self.occupancy):
+            raise ValueError("Invalid typed observation row index.")
+        rows = self._row_storage()
         row = rows[index]
         if row is None:
-            start,end = map(int,self.offsets[index:index+2])
-            row = CollectorObservation(self.width,memoryview(self.occupancy[index]),
-                                       memoryview(self.values[start:end]))
-            rows[index] = row
+            row = rows[index] = self._make_row(index)
         return row
+
+    def compact_rows(self, indices):
+        # Field indices were already validated against this immutable table.
+        # Resolve repeated focal/group/next references by direct list lookup;
+        # only previously unseen rows need a Python observation object.
+        rows = self._row_storage()
+        make = self._make_row
+        result = []
+        append = result.append
+        for index in indices.tolist():
+            row = rows[index]
+            if row is None:
+                row = rows[index] = make(index)
+            append(row)
+        return result
 
     def dense_row(self, index):
         rows = self.__dict__.setdefault("_dense_rows", {})
@@ -434,9 +460,9 @@ def _restore_observation_field(field_type, state, table, indices, lengths, *, co
         _validate_observation_field(field_type, state, table, indices, lengths)
     field = field_type.__new__(field_type)
     field.__dict__.update(state)
-    row = table.row if compact else table.dense_row
-    # Replace per-row pickle reducers with one typed reference vector.
-    rows = [row(index) for index in indices.tolist()]
+    # Resolve the typed reference vector once, borrowing the wire storage.
+    rows = (table.compact_rows(indices) if compact else
+            [table.dense_row(index) for index in indices.tolist()])
     if lengths is None:
         list.extend(field, rows)
     else:

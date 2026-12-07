@@ -10698,10 +10698,10 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         if not staged:
             return
         cpus, available = _poca_cpu_resources()
-        lanes = min(4, max(1, cpus//4))
-        if (lanes < 3 or available is None or available < 1024**3
-                or len(getattr(trainer, "_bees_poca_preparation", ())) >= lanes-1):
-            # Leave an execution lane for optimizer input preparation.
+        from bees_runtime_capacity import poca_stage_workers
+        lanes = poca_stage_workers(cpus)
+        if (lanes < 2 or available is None or available < 1024**3
+                or len(getattr(trainer, "_bees_poca_preparation", ())) >= lanes):
             return
         buffers, parts = [], []
         count = 0
@@ -10733,7 +10733,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         from bees_runtime_capacity import PocaExecutor
         executor = getattr(trainer, "_bees_poca_stage_executor", None)
         if executor is None:
-            executor = trainer._bees_poca_stage_executor = PocaExecutor()
+            executor = trainer._bees_poca_stage_executor = PocaExecutor("stage")
         future = executor.submit(_prepare_poca_value_input, buffers, parts, limits)
         trainer._bees_poca_value_input = (tuple(id(buffer) for buffer in buffers), future)
 
@@ -10817,7 +10817,12 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                                        _poca_bookkeeping_boundary(trainer))
         staging_limit = int(trainer.hyperparameters.buffer_size) + POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES
         if trainer.threaded and update is None:
-            staging_limit = min(staging_limit, 4*POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES)
+            from bees_runtime_capacity import poca_stage_workers
+            cpus, _ = _poca_cpu_resources()
+            # Keep enough closed cohorts in flight to refill the CPU lanes
+            # while the trainer consumes the preceding ready cohort.
+            staging_limit = min(staging_limit,
+                                (poca_stage_workers(cpus)+1)*POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES)
         if staged_experiences+preparing >= staging_limit:
             return queried
 
@@ -10829,21 +10834,24 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         async_prepare = trainer.threaded and compact
         if async_prepare:
             cpus, available = _poca_cpu_resources()
-            # Bounded tasks on the existing shared CPU pool, leaving a lane
-            # for the active optimizer's own input plans. No extra threads.
-            lanes = min(4, max(1, cpus//4))
+            # Preparation and optimizer input plans use distinct worker
+            # pools. Do not serialize the next batch behind active PPO work.
+            from bees_runtime_capacity import poca_stage_workers
+            lanes = poca_stage_workers(cpus)
             lookahead = int(getattr(trainer, "_bees_poca_value_input", None) is not None)
-            width = max(1, lanes-1-lookahead)
-            if available is None or available < 1024**3:
+            width = max(1, lanes-lookahead)
+            if available is None:
                 width = 1
-            elif available < 2*1024**3:
-                width = min(width, 2)
+            else:
+                # Each task is a bounded compact cohort. Leave room for
+                # its conversion workspace without reducing the storage pool.
+                width = min(width,max(1,(available-512*1024**2)//(256*1024**2)))
             if len(pending) >= width:
                 return queried
             from bees_runtime_capacity import PocaExecutor
             executor = getattr(trainer, "_bees_poca_stage_executor", None)
             if executor is None:
-                executor = trainer._bees_poca_stage_executor = PocaExecutor()
+                executor = trainer._bees_poca_stage_executor = PocaExecutor("stage")
 
         for trajectory_queue in trainer.trajectory_queues:
             remaining = trajectory_queue.qsize()

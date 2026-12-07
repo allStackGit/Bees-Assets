@@ -244,6 +244,13 @@ def _mark_poca_executor_lane(lane):
     _poca_executor_thread.lane = lane
 
 
+def poca_stage_workers(cpus):
+    # Native NumPy preparation can run concurrently with the optimizer's
+    # input workers. Keep separate budgets so a queued preparation cohort
+    # cannot prevent the active optimizer from obtaining its input.
+    return min(8, max(1, int(cpus)//3))
+
+
 class PocaExecutor:
     """Bounded shared execution with explicit per-operation lifetime.
 
@@ -259,7 +266,15 @@ class PocaExecutor:
         with _poca_executor_lock:
             executor = _poca_executor_lanes.get(lane)
             if executor is None:
-                workers = min(4, max(1, cpu_and_memory()[0]//4)) if lane == "cpu" else 1
+                cpus = cpu_and_memory()[0]
+                if lane == "cpu":
+                    workers = min(4, max(1, cpus//4))
+                elif lane == "stage":
+                    workers = poca_stage_workers(cpus)
+                elif lane == "ingress":
+                    workers = min(4,max(1,cpus//4))
+                else:
+                    workers = 1
                 executor = _poca_executor_lanes[lane] = ThreadPoolExecutor(
                     max_workers=workers, thread_name_prefix="bees-poca-"+lane,
                     initializer=_mark_poca_executor_lane, initargs=(lane,))
