@@ -1323,8 +1323,19 @@ const MOVEMENT_CAST_HIT_CAPACITY: usize = 16;
 /// windows to measure how often dense obstacle casts reach Unity's hit cap.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MovementCastMeasurements {
+    #[serde(default)]
     pub casts: u64,
+    #[serde(default)]
+    pub obstacle_grid_rebuilds: u64,
+    #[serde(default)]
+    pub obstacle_grid_cells_indexed: u64,
+    #[serde(default)]
+    pub broadphase_candidates: u64,
+    #[serde(default)]
+    pub narrowphase_tests: u64,
+    #[serde(default)]
     pub raw_hits: u64,
+    #[serde(default)]
     pub buffers_full: u64,
 }
 
@@ -1706,6 +1717,8 @@ pub struct KinematicPhysics {
     proximity_obstacle_exits: Vec<ObstacleProximityContact>,
     counts: PhysicsStepCounts,
     movement_cast_measurements: MovementCastMeasurements,
+    /// Reused candidate storage for source-sized BoxCast queries.
+    movement_obstacle_candidates: Vec<usize>,
 }
 
 impl KinematicPhysics {
@@ -1965,6 +1978,7 @@ impl KinematicPhysics {
             proximity_obstacle_exits: Vec::new(),
             counts: PhysicsStepCounts::default(),
             movement_cast_measurements: MovementCastMeasurements::default(),
+            movement_obstacle_candidates: Vec::new(),
         })
     }
 
@@ -2424,6 +2438,7 @@ impl KinematicPhysics {
     /// Exact shape sweep of the same rotated sprite-sized rectangle that
     /// Ship.Geometry.GetObstacleInPath passes to Physics2D.BoxCastNonAlloc.
     /// A fixed 16-result buffer mirrors Unity's BoxCastNonAlloc capacity.
+    /// The shared obstacle grid narrows exact tests to swept-AABB candidates.
     /// Native captures the first 16 primary layer-19 collider hits in stable
     /// physics-slot order, then filters gameplay kind and IsDead and selects
     /// the nearest eligible result. Box2D's own result ordering is not
@@ -2470,15 +2485,50 @@ impl KinematicPhysics {
                 initial_bounds.max.y.max(initial_bounds.max.y + delta.y),
             ),
         };
+        // Rebind the one shared broadphase to obstacles only when its current
+        // owner or mutable collider hulls require it. Movement casts happen
+        // outside the fixed physics integration phase, so this path also
+        // handles obstacle edits made between steps.
+        let rebuilt_grid = self.grid_contents != GridContents::Obstacles ||
+            self.obstacle_hulls_dirty;
+        if rebuilt_grid {
+            if self.obstacle_hulls_dirty {
+                for &index in &self.active_obstacle_indices {
+                    let obstacle = &mut self.obstacles[index];
+                    if obstacle.active { obstacle.update_hull(); }
+                }
+                self.obstacle_hulls_dirty = false;
+            }
+            self.grid.rebuild_with_indices(
+                self.obstacles.len(), self.active_obstacle_indices.iter().copied(),
+                |index| {
+                    let obstacle = &self.obstacles[index];
+                    if obstacle.active { obstacle.collider.bounds } else { None }
+                },
+            );
+            self.counts.obstacle_grid_rebuilds += 1;
+            self.counts.inactive_obstacle_grid_slots_skipped +=
+                (self.obstacles.len() - self.active_obstacle_indices.len()) as u64;
+            self.counts.obstacle_grid_cells_indexed += self.grid.active_buckets as u64;
+            self.grid_contents = GridContents::Obstacles;
+        }
+        let grid = &mut self.grid;
+        let candidates = &mut self.movement_obstacle_candidates;
+        grid.candidates(sweep_bounds, candidates);
+        candidates.sort_unstable();
+        let candidate_count = candidates.len() as u64;
+
         let mut hits = [(usize::MAX, 0.0_f32); MOVEMENT_CAST_HIT_CAPACITY];
         let mut hit_count = 0;
-        for &index in &self.active_obstacle_indices {
+        let mut narrowphase_tests = 0_u64;
+        for &index in candidates.iter() {
             let obstacle = &self.obstacles[index];
             if !obstacle.active || obstacle.layer != 19 { continue; }
             let collider = &obstacle.collider;
             if !collider.bounds.is_some_and(|bounds| bounds.overlaps(sweep_bounds)) {
                 continue;
             }
+            narrowphase_tests += 1;
             let distance_to_hit = match &collider.shape {
                 ShipShape::Circle { radius, .. } => swept_box_circle_distance(
                     &corners, direction, distance, collider.circle_world, *radius,
@@ -2505,10 +2555,27 @@ impl KinematicPhysics {
                 }
             }
         }
-        self.movement_cast_measurements.casts += 1;
-        self.movement_cast_measurements.raw_hits += hit_count as u64;
+        self.movement_cast_measurements.casts =
+            self.movement_cast_measurements.casts.saturating_add(1);
+        if rebuilt_grid {
+            self.movement_cast_measurements.obstacle_grid_rebuilds = self
+                .movement_cast_measurements.obstacle_grid_rebuilds.saturating_add(1);
+            self.movement_cast_measurements.obstacle_grid_cells_indexed = self
+                .movement_cast_measurements.obstacle_grid_cells_indexed
+                .saturating_add(self.grid.active_buckets as u64);
+        }
+        self.movement_cast_measurements.broadphase_candidates = self
+            .movement_cast_measurements.broadphase_candidates
+            .saturating_add(candidate_count);
+        self.movement_cast_measurements.narrowphase_tests = self
+            .movement_cast_measurements.narrowphase_tests
+            .saturating_add(narrowphase_tests);
+        self.movement_cast_measurements.raw_hits = self
+            .movement_cast_measurements.raw_hits
+            .saturating_add(hit_count as u64);
         if hit_count == MOVEMENT_CAST_HIT_CAPACITY {
-            self.movement_cast_measurements.buffers_full += 1;
+            self.movement_cast_measurements.buffers_full = self
+                .movement_cast_measurements.buffers_full.saturating_add(1);
         }
         Ok(hits[..hit_count].iter().filter_map(|&(index, distance)| {
             let obstacle = &self.obstacles[index];
