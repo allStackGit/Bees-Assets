@@ -72,6 +72,8 @@ namespace Assets.Scripts.Entities.Projectiles
         }
         protected override void FixedUpdate()
         {
+            if (!ArenaFixedScriptsAllowed)
+                return;
             base.FixedUpdate();
             if (!IsDead)
             {
