@@ -1713,7 +1713,11 @@ def run_local_inference_owner(directory: Path) -> int:
 
     def launch_wave(prepared, assembly_started):
         refusals = 0
+        lease_started=time.perf_counter()
         with primary_lease.slot() as admitted:
+            lease_entered=time.perf_counter()
+            add_stage(device_lease_wait_wall_seconds=lease_entered-lease_started,
+                      device_lease_wait_count=1)
             if not admitted:
                 for _,group,_,_,_ in prepared:
                     refusals += len(group)
@@ -1758,16 +1762,24 @@ def run_local_inference_owner(directory: Path) -> int:
                 graph_cache.synchronize()
             if shared_primary or overflow:
                 publish_statistics(time.monotonic(),memory_changed=True)
+            release_started=time.perf_counter()
+            add_stage(device_launch_wall_seconds=release_started-lease_entered,
+                      device_launch_count=1)
+        add_stage(device_lease_release_wall_seconds=time.perf_counter()-release_started,
+                  device_lease_release_count=1)
         # A retained lease permits overlapping graph replays on all lanes.
         # Actual GPU ownership handoffs still fence every stream.
         graph_cache.finish_timings()
         # A slow cohort on one stream must not delay replies for a
         # different stream in the same submission wave.
+        completion_enqueued=time.perf_counter()
         completions = tuple(completion_lane.submit(
-            complete_wave,[item],0,assembly_started) for item in pending_outputs)
+            complete_wave,[item],0,assembly_started,completion_enqueued) for item in pending_outputs)
         return completions,(0,0,0,refusals,assembly_started,time.perf_counter())
 
-    def complete_wave(pending_outputs, refusals, assembly_started):
+    def complete_wave(pending_outputs, refusals, assembly_started, completion_enqueued):
+        add_stage(completion_queue_wait_wall_seconds=time.perf_counter()-completion_enqueued,
+                  completion_queue_wait_count=1)
         completed_batches = request_count = agent_count = 0
         for group,count,output in pending_outputs:
             try:
@@ -2272,7 +2284,7 @@ def run_local_inference_owner(directory: Path) -> int:
                     continue
                 queued_for_device=time.perf_counter()
                 add_stage(batch_assembly_wall_seconds=queued_for_device-assembly_started,
-                          batch_assembly_count=len(prepared))
+                          batch_assembly_count=1)
                 wave_futures.append((execution_lane.submit(
                     execute_wave, prepared, assembly_started,queued_for_device),assembly_started))
 
