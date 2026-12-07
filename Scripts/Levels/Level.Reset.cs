@@ -360,6 +360,7 @@ namespace Assets.Scripts.Levels
 
         private void ResetRuntimeState(HashSet<long> allHandledRequests)
         {
+            ClearArenaRoutines();
             Timers.Clear();
             _hasSetTimeoutTimer = false;
             State.ResetState();
