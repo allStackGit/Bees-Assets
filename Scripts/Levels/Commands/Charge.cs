@@ -167,7 +167,7 @@ namespace Assets.Scripts.Levels.Commands
                             }
                             ChargingShips.Add(barge);
                             IsCharging = true;
-                            StartCoroutine(barge.ChargeForward(barge.Charge.TargetShip));
+                            barge.BeginCharge(barge.Charge.TargetShip, this);
                         }
                     }
                     else if (!SendShipToTarget(barge))
