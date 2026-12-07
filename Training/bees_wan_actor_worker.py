@@ -1724,7 +1724,7 @@ def run_local_inference_owner(directory: Path) -> int:
                     for _,_,result in group:
                         respond(result,None)
                 return None, (0, 0, 0, refusals, 0.0, 0.0)
-            pending_outputs = []
+            completions = []
             failed_launch = False
             for key,group,combined,ids,host_plan in prepared:
                 try:
@@ -1745,7 +1745,13 @@ def run_local_inference_owner(directory: Path) -> int:
                             output = _evaluate_structured_inference(
                                 policy,combined,ids,prepared=host_plan)
                     add_stage(prepare_forward_cpu_seconds=time.thread_time()-stage_cpu)
-                    pending_outputs.append((group,len(combined),output))
+                    # D2H is already ordered on this cohort's stream.
+                    # Register its completion immediately: another role's
+                    # graph capture, launch, or GPU lease handoff must not
+                    # hold an action that is already available.
+                    completions.append(completion_lane.submit(
+                        complete_wave,[(group,len(combined),output)],0,
+                        assembly_started,time.perf_counter()))
                 except torch.cuda.OutOfMemoryError as exc:
                     failed_launch = True
                     if overflow:
@@ -1770,12 +1776,7 @@ def run_local_inference_owner(directory: Path) -> int:
         # A retained lease permits overlapping graph replays on all lanes.
         # Actual GPU ownership handoffs still fence every stream.
         graph_cache.finish_timings()
-        # A slow cohort on one stream must not delay replies for a
-        # different stream in the same submission wave.
-        completion_enqueued=time.perf_counter()
-        completions = tuple(completion_lane.submit(
-            complete_wave,[item],0,assembly_started,completion_enqueued) for item in pending_outputs)
-        return completions,(0,0,0,refusals,assembly_started,time.perf_counter())
+        return tuple(completions),(0,0,0,refusals,assembly_started,time.perf_counter())
 
     def complete_wave(pending_outputs, refusals, assembly_started, completion_enqueued):
         add_stage(completion_queue_wait_wall_seconds=time.perf_counter()-completion_enqueued,
