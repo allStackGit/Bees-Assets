@@ -288,6 +288,120 @@ internal sealed class RlOneVsOneMultiArenaBootstrap : MonoBehaviour
 }
 
 
+/// <summary>
+/// Main-thread exchange contract for independently stepped arenas. Publishing
+/// a boundary consumes its decision and terminal records exactly once, including
+/// a boundary with only terminal records. Backpressure must not consume them.
+/// The adapter owns ML-Agents reward, group, episode and action bookkeeping.
+/// A successful completion applies only the actions for the matching boundary;
+/// a false result must not apply partial actions or wait for another arena.
+/// </summary>
+internal interface IRlOwnedArenaExchange
+{
+    bool TryPublishBoundary(Level arena, ulong sequence,
+        IReadOnlyList<RlOneVsOneAgent> decisions, out bool awaitingActions);
+    bool TryApplyActions(Level arena, ulong sequence);
+}
+
+/// <summary>
+/// Cooperative scheduler: one outstanding decision boundary per arena, fair
+/// round-robin advancement, no waiting on transport or on unrelated arenas.
+/// Unity objects are accessed exclusively from the calling main thread.
+/// </summary>
+internal sealed class RlOwnedArenaScheduler
+{
+    private enum Phase { Discover, Publish, AwaitActions, Advance }
+
+    private sealed class Slot
+    {
+        internal readonly Level Arena;
+        internal readonly List<RlOneVsOneAgent> Decisions = new List<RlOneVsOneAgent>();
+        internal ulong Sequence = 1;
+        internal Phase CurrentPhase;
+        internal Slot(Level arena) { Arena = arena; }
+    }
+
+    private readonly Slot[] _slots;
+    private readonly IRlOwnedArenaExchange _exchange;
+    private int _cursor;
+    private bool _pumping;
+
+    internal RlOwnedArenaScheduler(IReadOnlyList<Level> arenas, IRlOwnedArenaExchange exchange)
+    {
+        if (arenas == null || arenas.Count == 0 || exchange == null)
+            throw new ArgumentException("Arena scheduler requires arenas and an exchange.");
+        _exchange = exchange;
+        _slots = new Slot[arenas.Count];
+        var worlds = new HashSet<PhysicsScene2D>();
+        for (int i = 0; i < arenas.Count; i++)
+        {
+            Level arena = arenas[i];
+            if (arena == null || arena.State == null || !arena.HasOwnedSimulationClock ||
+                !arena.ArenaPhysicsScene.IsValid() ||
+                arena.ArenaPhysicsScene.Equals(Physics2D.defaultPhysicsScene) ||
+                !worlds.Add(arena.ArenaPhysicsScene))
+                throw new InvalidOperationException("Every scheduled arena requires its own initialized physics world and clock.");
+            _slots[i] = new Slot(arena);
+        }
+    }
+
+    // Bounded useful work per call. A full sweep without a state transition
+    // means there is no runnable work; return to the host event loop.
+    internal int Pump(int maximumTicks)
+    {
+        if (maximumTicks <= 0 || _pumping)
+            throw new InvalidOperationException("Invalid or reentrant arena scheduler pump.");
+        _pumping = true;
+        try
+        {
+            int advanced = 0;
+            int stalled = 0;
+            while (advanced < maximumTicks && stalled < _slots.Length)
+            {
+                Slot slot = _slots[_cursor];
+                _cursor = (_cursor + 1) % _slots.Length;
+                bool progress = false;
+
+                if (slot.CurrentPhase == Phase.Discover)
+                {
+                    RlOneVsOneAgent.CollectOwnedArenaDecisions(slot.Arena, slot.Decisions);
+                    slot.CurrentPhase = Phase.Publish;
+                    progress = true;
+                }
+                if (slot.CurrentPhase == Phase.Publish &&
+                    _exchange.TryPublishBoundary(slot.Arena, slot.Sequence, slot.Decisions, out bool awaitingActions))
+                {
+                    if (slot.Decisions.Count != 0 && !awaitingActions)
+                        throw new InvalidOperationException("Exchange accepted decisions without an action obligation.");
+                    slot.CurrentPhase = awaitingActions ? Phase.AwaitActions : Phase.Advance;
+                    progress = true;
+                }
+                if (slot.CurrentPhase == Phase.AwaitActions &&
+                    _exchange.TryApplyActions(slot.Arena, slot.Sequence))
+                {
+                    slot.CurrentPhase = Phase.Advance;
+                    progress = true;
+                }
+                if (slot.CurrentPhase == Phase.Advance)
+                {
+                    slot.Arena.AdvanceOwnedArenaTick();
+                    slot.Decisions.Clear();
+                    slot.Sequence = checked(slot.Sequence + 1);
+                    slot.CurrentPhase = Phase.Discover;
+                    advanced++;
+                    progress = true;
+                }
+                stalled = progress ? 0 : stalled + 1;
+            }
+            return advanced;
+        }
+        finally
+        {
+            _pumping = false;
+        }
+    }
+}
+
 /// <summary>Bounded process-local stage accounting for native headless training.</summary>
 internal static class RlTrainingStageProfile
 {
