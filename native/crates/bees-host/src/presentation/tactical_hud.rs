@@ -331,22 +331,29 @@ fn draw_hud_button(pixels: &mut [u32], stride: usize, rect: HudRect, label: &str
     super::text::draw_at(pixels, stride, x, y, label, 1, [255, 228, 181]);
 }
 
-/// Keep the strip out of the lower-left minimap and lower-right special
-/// readiness panels. Hide rather than crowd the battlefield on small windows.
-/// Five columns / five rows scale to any sufficiently wide viewport.
+/// Keep the strip between the lower-left minimap and lower-right specialist
+/// status. Compact viewports use narrower buttons but retain every action.
 pub fn action_rect(width: usize, height: usize, index: usize) -> Option<HudRect> {
-    if width < 980 || height < 430 || index >= ACTIONS.len() {
+    if index >= ACTIONS.len() {
         return None;
     }
-    const COLS: usize = 5;
-    const BUTTON_W: usize = 78;
-    const BUTTON_H: usize = 25;
-    const GAP: usize = 5;
-    let panel_width = COLS * BUTTON_W + (COLS - 1) * GAP;
-    let left = (width - panel_width) / 2 + index % COLS * (BUTTON_W + GAP);
-    let top = height - 164 + index / COLS * (BUTTON_H + GAP);
+    let (columns, button_width, button_height, gap, top) = if width >= 980 && height >= 430 {
+        (5, 78, 25, 5, height - 164)
+    } else if width >= 760 && height >= 380 {
+        // Preserve access to every native command on compact laptop windows.
+        // Shift the 225-pixel strip slightly left so its right edge clears
+        // the lower-right specialist panel at the minimum supported width.
+        (4, 54, 22, 3, height - 164)
+    } else {
+        return None;
+    };
+    let panel_width = columns * button_width + (columns - 1) * gap;
+    let compact_offset = if columns == 4 { 8 } else { 0 };
+    let left = (width - panel_width) / 2 - compact_offset +
+        index % columns * (button_width + gap);
+    let top = top + index / columns * (button_height + gap);
     Some(HudRect {
-        left, top, right: left + BUTTON_W, bottom: top + BUTTON_H,
+        left, top, right: left + button_width, bottom: top + button_height,
     })
 }
 
