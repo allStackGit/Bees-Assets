@@ -291,6 +291,7 @@ pub struct NativeGameAudio {
     level_intro_active: bool,
     level_intro_voice: Option<Sink>,
     location: Option<NativeMusicLocation>,
+    menu_music_selected: bool,
     current_episode: Option<(WorldId, u64)>,
     last_tick: Option<u64>,
     // Last seen physical tick, not a second projectile identity allocator.
@@ -341,6 +342,7 @@ impl NativeGameAudio {
             handle, root, effects,
             voices: Vec::new(), music: Vec::new(), location: None,
             level_intro_active: false, level_intro_voice: None,
+            menu_music_selected: false,
             current_episode: None, last_tick: None,
             seen_projectiles: HashMap::new(),
             seen_warp_gates: HashMap::new(),
@@ -615,9 +617,14 @@ impl NativeGameAudio {
     /// while the battle or another screen owns the foreground soundtrack.
     pub fn play_menu_music(&mut self) {
         self.set_paused(false);
-        if self.measurements.music_tracks_started != 0 || self.measurements.music_tracks_missing != 0 {
+        if self.menu_music_selected {
             return;
         }
+        // Menu and Level soundtracks share one mixer owner. Retire the prior
+        // location explicitly; lifetime counters cannot identify the active
+        // sink after a screen transition.
+        self.select_location(None);
+        self.menu_music_selected = true;
         if let Some(root) = &self.root {
             let path = root.join("Moon Moon.mp3");
             self.add_music_loop(&path, Duration::ZERO);
@@ -625,11 +632,12 @@ impl NativeGameAudio {
     }
 
     pub fn select_location(&mut self, location: Option<NativeMusicLocation>) {
-        if self.location == location { return; }
+        if self.location == location && !self.menu_music_selected { return; }
         // A location transition removes the old Level's attached gate
         // sounds immediately; no menu frame can inherit an offscreen loop.
         self.reset_warp_gate_audio();
         self.location = location;
+        self.menu_music_selected = false;
         for sink in self.music.drain(..) { sink.stop(); }
         let (Some(root), Some(location)) = (self.root.clone(), location) else { return };
         match location {
