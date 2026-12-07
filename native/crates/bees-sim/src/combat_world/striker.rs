@@ -15,8 +15,8 @@ use super::carrier::CARRIER_SHIP_TYPE;
 /// radius; neither comes from a training heuristic or collider dimensions.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct GameStrikerCarrier {
-    /// Source CarrierShip.Carrier identity. When its Carrier dies and no
-    /// replacement exists, Unity leaves this pointing to the dead ship.
+    /// Source CarrierShip.Carrier identity. Unity clears this when its
+    /// Carrier dies and no replacement exists.
     pub carrier_id: Option<i64>,
     /// Spawn formation in imported scenes and existing checkpoints.
     /// Active gameplay orders use the current survivor formation.
@@ -50,8 +50,8 @@ pub(super) struct GameStrikerRuntime {
 /// BombingRun command in native policy control, just as in Unity's RL path.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub(super) struct PolicyStrikerRuntime {
-    /// Preserve the source CarrierShip.Carrier reference after death when
-    /// no replacement Carrier exists; callers check liveness separately.
+    /// Source CarrierShip.Carrier reference, cleared when its Carrier dies
+    /// and no replacement exists.
     pub(super) carrier_id: Option<i64>,
     pub(super) bomb_power: i32,
     pub(super) ready: bool,
