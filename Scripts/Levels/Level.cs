@@ -73,10 +73,16 @@ namespace Assets.Scripts.Levels
                 throw new InvalidOperationException("Arena physics must be isolated before setup.");
             Transform parent = transform.parent;
             // World-space targeting uses Level.GetPosition() as the map
-            // offset. Preserve that coordinate contract when detaching.
-            if (parent != null && (parent.position != Vector3.zero ||
-                parent.rotation != Quaternion.identity || parent.lossyScale != Vector3.one))
-                throw new InvalidOperationException("Arena root requires an identity stage transform.");
+            // offset. Only the XY coordinate contract matters for 2D
+            // physics: the authored Stage prefab has scale (1, 1, 0).
+            if (parent != null)
+            {
+                Vector3 scale = parent.lossyScale;
+                if (parent.position.x != 0f || parent.position.y != 0f ||
+                    parent.rotation != Quaternion.identity ||
+                    !Mathf.Approximately(scale.x, 1f) || !Mathf.Approximately(scale.y, 1f))
+                    throw new InvalidOperationException("Arena root requires an identity XY stage transform.");
+            }
             var isolated = SceneManager.CreateScene(
                 $"BeesArena-{GetEntityId()}", new CreateSceneParameters(LocalPhysicsMode.Physics2D));
             transform.SetParent(null, true);
