@@ -473,7 +473,8 @@ def indexed_artifact(directory: Path, filename: object, digest: object,
 
 
 def capture_from_index(index_path: Path, mission_id: int,
-                      expected_sha256: str | None = None) -> tuple[Path, Path, Path]:
+                      expected_sha256: str | None = None,
+                      expected_bundle_sha256: str | None = None) -> tuple[Path, Path, Path]:
     """Resolve a scene and its exact source physics assets from one index row."""
     index_path = index_path.resolve(strict=True)
     index = read(index_path)
@@ -491,8 +492,16 @@ def capture_from_index(index_path: Path, mission_id: int,
             raise ValueError("capture SHA-256 must be 64 lowercase hexadecimal characters")
         candidates = [capture for capture in candidates
                       if capture.get("sha256") == expected_sha256]
+    if expected_bundle_sha256 is not None:
+        if (len(expected_bundle_sha256) != 64 or
+                any(character not in "0123456789abcdef"
+                    for character in expected_bundle_sha256)):
+            raise ValueError("capture bundle SHA-256 must be 64 lowercase hexadecimal characters")
+        candidates = [capture for capture in candidates
+                      if capture.get("bundle_sha256") == expected_bundle_sha256]
     if len(candidates) != 1:
-        detail = "no matching capture" if not candidates else "multiple captures; select --capture-sha256"
+        detail = "no matching capture" if not candidates else (
+            "multiple bundles; select --capture-bundle-sha256")
         raise ValueError(f"Unity mission {mission_id}: {detail} in {index_path}")
     capture = candidates[0]
     scene = indexed_artifact(index_path.parent, capture.get("file"),
@@ -501,6 +510,13 @@ def capture_from_index(index_path: Path, mission_id: int,
                               capture.get("physics_matrix_sha256"), "Physics2D matrix")
     palette = indexed_artifact(index_path.parent, capture.get("stage_palette_file"),
                                capture.get("stage_palette_sha256"), "Stage asteroid palette")
+    expected_bundle = hashlib.sha256((
+        "bees-native-physical-bundle-v1\n" + capture["sha256"] + "\n" +
+        capture["physics_matrix_sha256"] + "\n" +
+        capture["stage_palette_sha256"] + "\n"
+    ).encode("utf-8")).hexdigest()
+    if capture.get("bundle_sha256") != expected_bundle:
+        raise ValueError(f"Unity physical capture bundle hash mismatch in {index_path}")
     if read(scene).get("source_level_options_id") != mission_id:
         raise ValueError(f"Unity physical scene does not belong to mission {mission_id}: {scene}")
     if read(palette).get("stage_name") != read(scene).get("stage_name"):
@@ -519,7 +535,9 @@ def main() -> None:
     parser.add_argument("--capture-mission-id", type=int,
                         help="source CampaignMissionCatalog ID to select from --capture-index")
     parser.add_argument("--capture-sha256",
-                        help="select a specific variant when the index has multiple captures for a mission")
+                        help="select a scene hash when the index has multiple captures for a mission")
+    parser.add_argument("--capture-bundle-sha256",
+                        help="select the exact scene, physics matrix, and Stage palette variant")
     parser.add_argument("--physics-matrix", type=Path,
                         help="authoritative Unity Physics2D matrix export")
     parser.add_argument("--stage-palette", type=Path,
@@ -548,15 +566,19 @@ def main() -> None:
     if args.capture_index is not None:
         if args.capture_mission_id is None:
             parser.error("--capture-index requires --capture-mission-id")
+        if args.capture_sha256 is not None and args.capture_bundle_sha256 is not None:
+            parser.error("choose either --capture-sha256 or --capture-bundle-sha256")
         if not 0 <= args.capture_mission_id < 12:
             parser.error("--capture-mission-id must identify one of the 12 original campaign missions")
         if args.physics_matrix is not None or args.stage_palette is not None:
             parser.error("--capture-index supplies its own verified physics matrix and asteroid palette")
         unity_scene, physics_matrix, stage_palette = capture_from_index(
-            args.capture_index, args.capture_mission_id, args.capture_sha256
+            args.capture_index, args.capture_mission_id, args.capture_sha256,
+            args.capture_bundle_sha256,
         )
     else:
-        if args.capture_mission_id is not None or args.capture_sha256 is not None:
+        if (args.capture_mission_id is not None or args.capture_sha256 is not None or
+                args.capture_bundle_sha256 is not None):
             parser.error("capture selection options require --capture-index")
         if args.physics_matrix is None or args.stage_palette is None:
             parser.error("--unity-scene requires --physics-matrix and --stage-palette")

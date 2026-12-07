@@ -119,6 +119,17 @@ public static class NativeEditorExportPaths
         return Reference(output);
     }
 
+    public static string CaptureBundleSha256(
+        string sceneSha256, string matrixSha256, string paletteSha256)
+    {
+        string identity = "bees-native-physical-bundle-v1\n" + sceneSha256 + "\n" +
+            matrixSha256 + "\n" + paletteSha256 + "\n";
+        byte[] digest;
+        using (var sha = SHA256.Create())
+            digest = sha.ComputeHash(new UTF8Encoding(false).GetBytes(identity));
+        return BitConverter.ToString(digest).Replace("-", "").ToLowerInvariant();
+    }
+
     private static NativeEditorArtifactReference Reference(string path)
     {
         byte[] digest;
@@ -671,6 +682,7 @@ internal static class NativePhysicalSceneExporter
         public string physics_matrix_sha256;
         public string stage_palette_file;
         public string stage_palette_sha256;
+        public string bundle_sha256;
     }
 
     [MenuItem("Bees/Native/Export Selected Level Physical Scene")]
@@ -706,6 +718,8 @@ internal static class NativePhysicalSceneExporter
             capture.physics_matrix_sha256 = matrix.sha256;
             capture.stage_palette_file = palette.file;
             capture.stage_palette_sha256 = palette.sha256;
+            capture.bundle_sha256 = NativeEditorExportPaths.CaptureBundleSha256(
+                capture.sha256, matrix.sha256, palette.sha256);
             captures.Add(capture);
         }
         WriteCaptureIndex(captures);
@@ -1730,6 +1744,10 @@ internal static class NativePhysicalSceneExporter
         }
         foreach (PhysicalCaptureReference capture in captures)
             MergeCapture(merged, positions, capture);
+        // Older index versions listed scene-only captures. They cannot be
+        // consumed as a physics-complete native Level, so keep only bundles
+        // created by the current all-active export path.
+        merged.RemoveAll(capture => string.IsNullOrEmpty(capture.bundle_sha256));
         merged.Sort((left, right) => {
             int order = left.source_level_options_id.CompareTo(right.source_level_options_id);
             if (order != 0) return order;
@@ -1756,20 +1774,38 @@ internal static class NativePhysicalSceneExporter
             throw new InvalidDataException(
                 "Native physical capture index contains an invalid file or digest.");
         }
+        bool hasMatrix = !string.IsNullOrEmpty(capture.physics_matrix_file) ||
+            !string.IsNullOrEmpty(capture.physics_matrix_sha256);
+        bool hasPalette = !string.IsNullOrEmpty(capture.stage_palette_file) ||
+            !string.IsNullOrEmpty(capture.stage_palette_sha256);
+        bool hasBundle = !string.IsNullOrEmpty(capture.bundle_sha256);
+        bool completeArtifactRefs =
+            !string.IsNullOrEmpty(capture.physics_matrix_file) &&
+            IsSha256(capture.physics_matrix_sha256) &&
+            !string.IsNullOrEmpty(capture.stage_palette_file) &&
+            IsSha256(capture.stage_palette_sha256);
+        if (((hasMatrix || hasPalette) && !completeArtifactRefs) ||
+            (hasBundle && (!completeArtifactRefs || !IsSha256(capture.bundle_sha256) ||
+                capture.bundle_sha256 != NativeEditorExportPaths.CaptureBundleSha256(
+                    capture.sha256, capture.physics_matrix_sha256,
+                    capture.stage_palette_sha256))))
+        {
+            throw new InvalidDataException(
+                "Native physical capture index contains an incomplete or inconsistent artifact bundle.");
+        }
         // Keep distinct content-addressed variants of the same mission so a
         // campaign manifest can select the intended physical snapshot by
         // hash. Re-exporting identical content refreshes its one index row.
         // Uncatalogued scenes (ID -1) remain separate entries.
-        string key = capture.source_level_options_id + ":" + capture.sha256 + ":" +
-            capture.physics_matrix_sha256 + ":" + capture.stage_palette_sha256;
-        if (capture.source_level_options_id >= 0 &&
-            !string.IsNullOrEmpty(capture.physics_matrix_sha256) &&
-            !string.IsNullOrEmpty(capture.stage_palette_sha256))
+        string key = capture.source_level_options_id + ":" +
+            (capture.bundle_sha256 ?? capture.sha256);
+        if (capture.source_level_options_id >= 0 && hasBundle)
         {
             int legacy = captures.FindIndex(previous =>
                 previous.source_level_options_id == capture.source_level_options_id &&
                 previous.sha256 == capture.sha256 &&
-                (string.IsNullOrEmpty(previous.physics_matrix_sha256) ||
+                (string.IsNullOrEmpty(previous.bundle_sha256) ||
+                 string.IsNullOrEmpty(previous.physics_matrix_sha256) ||
                  string.IsNullOrEmpty(previous.stage_palette_sha256)));
             if (legacy >= 0)
             {
