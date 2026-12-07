@@ -32,6 +32,7 @@ namespace Assets.Scripts.Levels
         // explicitly takes ownership of this arena's clock.
         private double? _ownedSimulationTime;
         private float _ownedSimulationDelta;
+        internal bool HasOwnedSimulationClock => _ownedSimulationTime.HasValue;
         internal float SimulationTime => _ownedSimulationTime.HasValue
             ? (float)_ownedSimulationTime.Value : Time.time;
         internal float SimulationDeltaTime => _ownedSimulationTime.HasValue
