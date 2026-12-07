@@ -1,4 +1,4 @@
-//! Optional Steam Web API authentication for native client HiveMind sessions.
+//! Optional Steam identity, play-history and Web API ticket support.
 //!
 //! The bundled Steamworks.NET package defines the interface version and
 //! callback layout. This adapter uses Steam's manual callback dispatcher so
@@ -11,7 +11,12 @@ use std::sync::{Mutex, OnceLock};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
-const INTERFACE_VERSION: &[u8] = b"SteamUser023\0\0";
+const INTERFACE_VERSION: &[u8] = b"SteamUser023\0";
+const CLIENT_INTERFACE_VERSION: &[u8] = b"SteamClient021\0";
+const USER_STATS_INTERFACE_VERSION: &[u8] = b"STEAMUSERSTATS_INTERFACE_VERSION013\0";
+const INTERFACE_VERSIONS: &[u8] =
+    b"SteamClient021\0SteamUser023\0STEAMUSERSTATS_INTERFACE_VERSION013\0\0";
+const PLAYTIME_STAT: &[u8] = b"total_playtime\0";
 const WEB_API_IDENTITY: &[u8] = b"bees-server\0";
 const GET_TICKET_CALLBACK: c_int = 168; // k_iSteamUserCallbacks + 68
 const MAX_TICKET_BYTES: usize = 2560;
@@ -43,8 +48,13 @@ type Init = unsafe extern "C" fn(*const c_char, *mut c_char) -> c_int;
 type Shutdown = unsafe extern "C" fn();
 type GetHandle = unsafe extern "C" fn() -> c_int;
 type FindUserInterface = unsafe extern "C" fn(c_int, *const c_char) -> *mut c_void;
+type CreateInterface = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+type GetUserStatsInterface = unsafe extern "C" fn(
+    *mut c_void, c_int, c_int, *const c_char,
+) -> *mut c_void;
 type GetSteamId = unsafe extern "C" fn(*mut c_void) -> u64;
 type IsLoggedOn = unsafe extern "C" fn(*mut c_void) -> bool;
+type GetStatInt32 = unsafe extern "C" fn(*mut c_void, *const c_char, *mut c_int) -> bool;
 type GetWebApiTicket = unsafe extern "C" fn(*mut c_void, *const c_char) -> u32;
 type CancelWebApiTicket = unsafe extern "C" fn(*mut c_void, u32);
 type DispatchInit = unsafe extern "C" fn();
@@ -58,6 +68,8 @@ struct SteamApi {
     pipe: c_int,
     owner: ThreadId,
     steam_user: *mut c_void,
+    steam_user_stats: *mut c_void,
+    get_stat_int32: Option<GetStatInt32>,
     user_id: u64,
     ticket_handle: u32,
     get_web_api_ticket: GetWebApiTicket,
@@ -78,6 +90,15 @@ impl SteamApi {
         let get_pipe: GetHandle = unsafe { library.symbol(b"SteamAPI_GetHSteamPipe\0")? };
         let find_user: FindUserInterface = unsafe {
             library.symbol(b"SteamInternal_FindOrCreateUserInterface\0")?
+        };
+        let create_interface: Option<CreateInterface> = unsafe {
+            library.symbol(b"SteamInternal_CreateInterface\0").ok()
+        };
+        let get_user_stats_interface: Option<GetUserStatsInterface> = unsafe {
+            library.symbol(b"SteamAPI_ISteamClient_GetISteamUserStats\0").ok()
+        };
+        let get_stat_int32: Option<GetStatInt32> = unsafe {
+            library.symbol(b"SteamAPI_ISteamUserStats_GetStatInt32\0").ok()
         };
         let get_steam_id: GetSteamId = unsafe {
             library.symbol(b"SteamAPI_ISteamUser_GetSteamID\0")?
@@ -105,9 +126,10 @@ impl SteamApi {
         };
 
         let mut error = [0_i8; INIT_ERROR_BYTES];
-        // The internal initializer consumes a double-NUL-terminated list of
-        // interface versions; only ISteamUser is used by this adapter.
-        if unsafe { init(INTERFACE_VERSION.as_ptr().cast(), error.as_mut_ptr()) } != 0 {
+        // Steam's internal initializer consumes a double-NUL-terminated
+        // interface list. User stats are optional at query time, but request
+        // their interface so Unity's existing play-history stat can be read.
+        if unsafe { init(INTERFACE_VERSIONS.as_ptr().cast(), error.as_mut_ptr()) } != 0 {
             let detail = unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy();
             return Err(io::Error::other(format!("Steam initialization failed: {detail}")));
         }
@@ -118,6 +140,20 @@ impl SteamApi {
             unsafe { shutdown() };
             return Err(io::Error::other("Steam user interface is unavailable"));
         }
+        let steam_user_stats = match (create_interface, get_user_stats_interface) {
+            (Some(create), Some(get_stats)) => {
+                let client = unsafe {
+                    create(CLIENT_INTERFACE_VERSION.as_ptr().cast())
+                };
+                if client.is_null() { std::ptr::null_mut() } else {
+                    unsafe {
+                        get_stats(client, user_handle, pipe,
+                            USER_STATS_INTERFACE_VERSION.as_ptr().cast())
+                    }
+                }
+            }
+            _ => std::ptr::null_mut(),
+        };
         unsafe { dispatch_init() };
         if !unsafe { logged_on(steam_user) } {
             unsafe { shutdown() };
@@ -131,10 +167,24 @@ impl SteamApi {
         }
         Ok(Self {
             _library: library, shutdown, pipe, owner: thread::current().id(),
-            steam_user, user_id, ticket_handle: 0, get_web_api_ticket: get_ticket,
+            steam_user, steam_user_stats, get_stat_int32, user_id,
+            ticket_handle: 0, get_web_api_ticket: get_ticket,
             cancel_web_api_ticket: cancel_ticket,
             dispatch_run_frame, dispatch_get_next, dispatch_free_last,
         })
+    }
+
+    fn has_played_before(&self) -> Option<bool> {
+        if thread::current().id() != self.owner { return None; }
+        let (Some(stats), Some(get_stat)) =
+            (!self.steam_user_stats.is_null()).then_some(self.steam_user_stats)
+                .zip(self.get_stat_int32)
+        else { return None; };
+        let mut total_playtime = 0;
+        let read = unsafe {
+            get_stat(stats, PLAYTIME_STAT.as_ptr().cast(), &mut total_playtime)
+        };
+        read.then_some(total_playtime > 0)
     }
 
     fn request_ticket(&mut self) -> io::Result<String> {
@@ -242,6 +292,24 @@ pub(crate) fn identity() -> Option<SteamIdentity> {
         }
     };
     Some(SteamIdentity { user_id: session.user_id, ticket_hex })
+}
+
+/// Read the same Steam statistic used by the original Unity startup flow.
+/// Missing Steam, an unavailable stats interface, or an unset stat leaves
+/// the local first-run decision unchanged.
+pub(crate) fn has_played_before() -> Option<bool> {
+    let api = STEAM_API.get_or_init(|| Mutex::new(None));
+    let mut api = api.lock().ok()?;
+    if api.is_none() {
+        match SteamApi::initialize() {
+            Ok(session) => *api = Some(session),
+            Err(error) => {
+                eprintln!("Steam play history unavailable; using local profile: {error}");
+                return None;
+            }
+        }
+    }
+    api.as_ref()?.has_played_before()
 }
 
 struct DynamicLibrary(*mut c_void);

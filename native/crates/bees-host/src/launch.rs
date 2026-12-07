@@ -13448,6 +13448,13 @@ fn run_campaign_game_menu(
         .filter(|mission| mission.player_side == HUMAN_CAMPAIGN_SIDE)
         .any(|mission| progress.attempted(&mission.id));
     if !hosted && is_human_campaign && !has_attempted_human_campaign &&
+        !controls.has_started_human_campaign() && controls.show_campaign_tooltips() &&
+        !controls.has_played_before() &&
+        steam_auth::has_played_before() == Some(true)
+    {
+        controls.mark_played_before();
+    }
+    if !hosted && is_human_campaign && !has_attempted_human_campaign &&
         !controls.has_started_human_campaign() &&
         controls.has_played_before() && controls.show_campaign_tooltips() &&
         confirm_disable_campaign_tips()?
