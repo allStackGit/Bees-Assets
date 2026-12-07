@@ -5607,6 +5607,12 @@ class ActorSession:
             process_started = time.perf_counter()
             try:
                 mapped_steps = _remap_completed_steps(self.manager, local_steps, self.worker_offset)
+                # Launch the independent forward pass while the rollout
+                # thread consumes previous actions and builds trajectories.
+                # The manager does not deliver these replies until the
+                # ordinary dispatch phase below, after experience admission.
+                if self._local_inference is not None:
+                    self.manager._queue_steps(submit_before_processing=True)
                 self.manager.process_steps(mapped_steps)
                 with self._throughput_lock:
                     self._completed_unity_steps_total += len(mapped_steps)
