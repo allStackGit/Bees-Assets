@@ -271,7 +271,9 @@ namespace Assets.Scripts.Levels
         private readonly List<ScaledTimer> _loopTimers = new List<ScaledTimer>();
         void Update()
         {
-            if (!HasOwnedSimulationClock)
+            // A newly instantiated level is not a runnable simulation
+            // until Level.Setup has constructed its GameState.
+            if (State != null && !HasOwnedSimulationClock)
                 AdvanceGameplayUpdate();
         }
 
