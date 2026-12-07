@@ -281,8 +281,12 @@ namespace Assets.Scripts.Entities.Ships
             _isInBounds = false;
         }
 
+        internal void AdvanceArenaFixedScripts() => FixedUpdate();
+
         protected void FixedUpdate()
         {
+            if (Level != null && Level.HasOwnedSimulationClock && !Level.IsAdvancingArenaFixedScripts)
+                return;
             using var profile = global::RlTrainingStageProfile.Measure(global::RlTrainingStageProfile.Stage.ShipFixedUpdate);
             if (Level.HasObstacles && PathfindingThreadComplete)
             {
