@@ -125,8 +125,16 @@ internal sealed class RlOneVsOneMultiArenaBootstrap : MonoBehaviour
             {
                 if (_exchange.PollReset())
                     _scheduler.ResetBoundaries();
-                _scheduler.Pump(Math.Max(1, _stage.Levels.Count * 2));
+                if (_exchange.Closed)
+                {
+                    _scheduler = null;
+                    enabled = false;
+                    return;
+                }
+                int advanced = _scheduler.Pump(Math.Max(1, _stage.Levels.Count * 2));
                 _exchange.Flush();
+                if (advanced == 0)
+                    _exchange.WaitForProgress();
             }
             catch (Exception exception)
             {
@@ -472,7 +480,8 @@ internal sealed class RlMlAgentsArenaExchange : IRlOwnedArenaExchange
 
     private readonly Dictionary<Level, Obligation> _obligations =
         new Dictionary<Level, Obligation>();
-    private readonly Func<bool> _poll, _begin;
+    private readonly Func<bool> _poll, _begin, _closed;
+    private readonly Action _wait;
     private readonly Func<ulong> _nextFrame, _completedFrame, _resetFrame;
     private readonly Action<Unity.MLAgents.Agent> _send, _apply, _discard;
     internal static Action<Unity.MLAgents.Agent> IncrementAgentStep;
@@ -503,6 +512,8 @@ internal sealed class RlMlAgentsArenaExchange : IRlOwnedArenaExchange
         object communicator = communicatorMethod.Invoke(academy, null);
         _poll = Bind<Func<bool>>(communicator, "BeesArenaPollExchange");
         _begin = Bind<Func<bool>>(communicator, "BeesArenaBeginExchange");
+        _closed = Bind<Func<bool>>(communicator, "get_BeesArenaClosed");
+        _wait = Bind<Action>(communicator, "BeesArenaWaitForProgress");
         _nextFrame = Bind<Func<ulong>>(communicator, "get_BeesArenaNextSequence");
         _completedFrame = Bind<Func<ulong>>(communicator, "get_BeesArenaCompletedSequence");
         _resetFrame = Bind<Func<ulong>>(communicator, "get_BeesArenaResetSequence");
@@ -529,7 +540,9 @@ internal sealed class RlMlAgentsArenaExchange : IRlOwnedArenaExchange
         return true;
     }
 
+    internal bool Closed => _closed();
     internal void Flush() => _begin();
+    internal void WaitForProgress() => _wait();
 
     public bool TryPublishBoundary(Level arena, ulong sequence,
         IReadOnlyList<RlOneVsOneAgent> decisions, out bool awaitingActions)
