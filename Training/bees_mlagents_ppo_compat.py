@@ -10979,9 +10979,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 "group_actions":group_actions}
 
     def _schedule_poca_value_input(trainer, step, boundary):
-        """Prepare only one closed FIFO critic cohort, never a whole PPO copy."""
-        if (not trainer.threaded or getattr(trainer, "_bees_poca_value_input", None) is not None
-                or not _can_stage_compact_observations(trainer)):
+        """Prepare up to two closed FIFO critic cohorts on spare CPU lanes."""
+        if not trainer.threaded or not _can_stage_compact_observations(trainer):
             return
         body = trainer.optimizer.critic.network_body
         if (next(trainer.optimizer.critic.parameters()).device.type != "cuda"
@@ -10989,65 +10988,97 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 or len(getattr(body.observation_encoder, "processors", ())) != 1):
             return
         staged = trainer._bees_poca_staged_trajectories
-        if not staged:
+        pending = getattr(trainer, "_bees_poca_value_input", None)
+        if pending is None:
+            from collections import deque
+            pending = trainer._bees_poca_value_input = deque()
+        if not staged or len(pending)>=2:
             return
+
+        # Existing plans are a prefix of the ready deque. Never schedule
+        # past a bookkeeping boundary or an unsupported trajectory.
+        remaining = iter(staged)
+        for expected, _ in pending:
+            for identity in expected:
+                record = next(remaining,None)
+                if record is None or id(record[1])!=identity:
+                    return
+                step += len(record[0].steps)
+
+        candidates = []
         buffers, parts = [], []
         count = 0
-        closed = False
-        for trajectory, buffer in staged:
+        def close():
+            nonlocal buffers,parts,count,step
+            if buffers:
+                candidates.append((buffers,parts))
+                step += count
+                buffers,parts,count = [],[],0
+
+        for trajectory,buffer in remaining:
             rows = len(trajectory.steps)
-            if not rows or (boundary is not None and step + count + rows >= boundary):
-                closed = bool(count)
+            if not rows or (boundary is not None and step+count+rows>=boundary):
+                close()
                 break
-            if count and count + rows > POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES:
-                closed = True
+            if count and count+rows>POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES:
+                close()
+                if len(pending)+len(candidates)>=2:
+                    break
+            part = getattr(buffer,"_bees_prepared_observations",None)
+            if (getattr(trajectory,"observed_team_tail",None) is None
+                    or part is None or part["rows"]!=rows):
                 break
-            # This fast path uses the observed full-team return contract.
-            # Other return modes can need additional bootstrap slot limits.
-            part = getattr(buffer, "_bees_prepared_observations", None)
-            if (getattr(trajectory, "observed_team_tail", None) is None
-                    or part is None or part["rows"] != rows):
-                return
             buffers.append(buffer)
             parts.append(part)
             count += rows
-            if count >= POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES:
-                closed = True
-                break
-        if not closed or not buffers:
+            if count>=POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES:
+                close()
+                if len(pending)+len(candidates)>=2:
+                    break
+        if not candidates:
             return
-        # Only probe host/cgroup resources once there is useful work to
-        # submit. The trainer can poll an incomplete FIFO cohort frequently.
+
         cpus,available = _poca_cpu_resources()
-        from bees_runtime_capacity import poca_stage_workers
+        from bees_runtime_capacity import poca_stage_workers,PocaExecutor
         lanes = poca_stage_workers(cpus)
-        if (lanes<2 or available is None or available<1024**3
-                or len(getattr(trainer,"_bees_poca_preparation",()))>=lanes):
+        preparing = len(getattr(trainer,"_bees_poca_preparation",()))
+        # Keep at least one lane for trajectory preparation and bound
+        # retained critic plans independently of the PPO buffer size.
+        capacity = min(2,lanes-1,max(0,lanes-preparing),
+                       available//1024**3 if available is not None else 0)
+        capacity -= len(pending)
+        if capacity<=0:
             return
-        limits = {key: max(part["limits"][key] for part in parts)
-                  for key in parts[0]["limits"]}
-        from bees_runtime_capacity import PocaExecutor
-        executor = getattr(trainer, "_bees_poca_stage_executor", None)
+        executor = getattr(trainer,"_bees_poca_stage_executor",None)
         if executor is None:
             executor = trainer._bees_poca_stage_executor = PocaExecutor("stage")
         from mlagents.trainers.torch_entities.components.reward_providers.extrinsic_reward_provider import ExtrinsicRewardProvider
         critic_only = all(type(provider) is ExtrinsicRewardProvider
                           and getattr(provider.evaluate,"__func__",None) is ExtrinsicRewardProvider.evaluate
                           for provider in trainer.optimizer.reward_signals.values())
-        future = executor.submit(_prepare_poca_value_input,buffers,parts,limits,critic_only)
-        trainer._bees_poca_value_input = (tuple(id(buffer) for buffer in buffers), future)
+        for buffers,parts in candidates[:capacity]:
+            limits = {key:max(part["limits"][key] for part in parts)
+                      for key in parts[0]["limits"]}
+            future = executor.submit(_prepare_poca_value_input,buffers,parts,limits,critic_only)
+            pending.append((tuple(id(buffer) for buffer in buffers),future))
 
     def _take_poca_value_input(trainer, buffers):
-        pending = getattr(trainer, "_bees_poca_value_input", None)
-        if pending is None:
+        pending = getattr(trainer,"_bees_poca_value_input",None)
+        if not pending:
             return None
-        trainer._bees_poca_value_input = None
-        expected, future = pending
-        if expected == tuple(id(buffer) for buffer in buffers):
-            return future.result()
-        # A control boundary or stale filtering changed the cohort. Join
-        # before any of its original parts can be mutated by bookkeeping.
-        if not future.cancel():
+        expected,future = pending[0]
+        if expected==tuple(id(buffer) for buffer in buffers):
+            pending.popleft()
+            # A queued job must not hold the owner behind unrelated CPU
+            # preparation. The existing inline path can take ownership.
+            return None if future.cancel() else future.result()
+        # A control boundary or stale filtering changed the cohort.
+        # Cancel queued plans first, then join running readers before
+        # bookkeeping can mutate their source parts.
+        futures = [future for _,future in pending]
+        pending.clear()
+        running = [future for future in futures if not future.cancel()]
+        for future in running:
             future.result()
         return None
 
@@ -11175,7 +11206,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             # pools. Do not serialize the next batch behind active PPO work.
             from bees_runtime_capacity import poca_stage_workers
             lanes = poca_stage_workers(cpus)
-            lookahead = int(getattr(trainer, "_bees_poca_value_input", None) is not None)
+            lookahead = len(getattr(trainer, "_bees_poca_value_input", None) or ())
             width = max(1, lanes-lookahead)
             if available is None:
                 width = 1
@@ -11482,6 +11513,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     time.sleep(0.0001)
                 return
 
+            if self.threaded:
+                _schedule_poca_value_input(self,self.get_step,_poca_bookkeeping_boundary(self))
             _drain_prepared_poca_trajectories(self)
             # Refill preparation promptly, including when a critic batch
             # completed while CPU tasks were outstanding.
