@@ -403,7 +403,7 @@ def source_campaign_level_contract(scene: dict) -> dict:
     in the explicit Level contract.
     """
     mission_id = scene.get("source_level_options_id")
-    supported_maps = {1: 0, 2: 0, 3: 0, 4: 1, 5: 1, 7: 2}
+    supported_maps = {1: 0, 2: 0, 3: 0, 4: 1, 5: 1, 7: 2, 11: 3}
     expected_map = supported_maps.get(mission_id)
     if expected_map is None:
         return {}
@@ -437,6 +437,25 @@ def source_campaign_level_contract(scene: dict) -> dict:
         scout_ids = sorted(scouts)
         dialogue["scout_id"] = scout_ids[0][1]
         kind = "pluto_reinforcements"
+    elif mission_id == 11:
+        # Uranus III adds exactly three real player Barges at mission start.
+        # Their IDs anchor the campaign's loss, charge, and survival cues;
+        # the native campaign ledger supplies current Cruiser ownership.
+        barges = sorted(ship["entity_id"] for ship in scene["ships"]
+            if ship.get("side") == player_side and ship.get("ship_type") == 0)
+        barge_squads = [squad for squad in scene["squads"]
+            if squad.get("side") == player_side and
+            set(squad.get("member_ids", [])) == set(barges)]
+        if (len(barges) != 3 or
+                any(not is_int(ship_id, 1, (1 << 63) - 1) for ship_id in barges) or
+                len(barge_squads) != 1):
+            raise ValueError("Original Uranus III requires its three Barges in the authored player squad")
+        dialogue["barges"] = barges
+        dialogue["has_cruiser"] = any(
+            ship.get("side") == player_side and ship.get("ship_type") == 6
+            for ship in scene["ships"]
+        )
+        kind = "uranus_new_threat"
     elif mission_id == 2:
         officer_bits = {18: 1, 12: 2, 13: 4, 7: 8}
         dialogue["speaker_mask"] = 0
