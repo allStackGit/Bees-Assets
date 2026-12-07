@@ -17586,8 +17586,8 @@ fn run_battle(
         let checkpoint_limit = if input_trace.is_some() { 64 - rounds % 64 } else { u64::MAX };
         let count = nonzero(remaining.min(source_pulse_limit).min(checkpoint_limit)
             .min(u64::from(if remote_single_step || remote.is_some() { 1 }
-                else if view || playback.is_some() { client_step_budget }
                 else if partially_ready { 1 }
+                else if view || playback.is_some() { client_step_budget }
                 else { window.get() })) as u32, "window")?;
         let selected_worlds = network.as_ref().filter(|_| partially_ready).map(|session|
             config.levels.iter().map(|level|
