@@ -31,6 +31,12 @@ pub struct AutomaticWeaponMeasurements {
     pub shots: u64,
     #[serde(default)]
     pub beam_target_restores: u64,
+    #[serde(default)]
+    pub asteroid_target_refreshes: u64,
+    #[serde(default)]
+    pub asteroid_candidates_examined: u64,
+    #[serde(default)]
+    pub asteroid_targets_selected: u64,
 }
 
 pub struct NativeAutomaticTurretStatus<'a> {
@@ -158,12 +164,22 @@ impl CombatWorld {
             .is_some_and(|vitals| !vitals.is_dead)).then_some(index)
     }
 
-    pub(super) fn refresh_automatic_asteroid_target(&self, ship_id: i64, mount: &mut MountedTurret) {
+    pub(super) fn refresh_automatic_asteroid_target(
+        &mut self, ship_id: i64, mount: &mut MountedTurret,
+    ) {
         if mount.automatic_state().target.is_none() &&
             !matches!(mount.spec.fire_pattern, NativeFirePattern::FullShipTurret)
         {
-            mount.automatic_state_mut().target_asteroid = self.nearby_asteroids_by_ship.get(&ship_id)
-                .and_then(|ids| ids.iter().copied().find(|&id| self.live_automatic_asteroid(id).is_some()));
+            let mut examined = 0u64;
+            let target = self.nearby_asteroids_by_ship.get(&ship_id)
+                .and_then(|ids| ids.iter().copied().find(|&id| {
+                    examined += 1;
+                    self.live_automatic_asteroid(id).is_some()
+                }));
+            self.automatic_weapon_measurements.asteroid_target_refreshes += 1;
+            self.automatic_weapon_measurements.asteroid_candidates_examined += examined;
+            self.automatic_weapon_measurements.asteroid_targets_selected += u64::from(target.is_some());
+            mount.automatic_state_mut().target_asteroid = target;
         }
     }
 
