@@ -2456,6 +2456,7 @@ def _poca_staged_value_source(parts, counts, limits):
                 pool = parts[part_index]["pool"]
                 for other_index,other_row,identity in matches:
                     if ((other_index == part_index and other_row == row)
+                            or fingerprints[other_index][other_row] is key
                             or PreparedObservationChunks._equal(
                                 parts[other_index]["pool"],other_row,pool,row)):
                         return identity

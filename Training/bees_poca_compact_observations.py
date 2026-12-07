@@ -988,6 +988,7 @@ class PreparedObservationChunks:
         self.chunks = []
         self.candidates = {}
         self.canonical = []
+        self.canonical_keys = []
         self.focal = []
         self.rows = 0
         self.nbytes = 0
@@ -1054,12 +1055,17 @@ class PreparedObservationChunks:
                 identity = None
                 for candidate in candidates:
                     prior_chunk, prior_row = self.canonical[candidate]
-                    if self._equal(self.chunks[prior_chunk]["pool"], prior_row, pool, row):
+                    # The exact same cached digest object is shared only
+                    # by the same immutable wire row. Equal digests from
+                    # distinct rows still require bitwise comparison.
+                    if (key is self.canonical_keys[candidate] or
+                            self._equal(self.chunks[prior_chunk]["pool"],prior_row,pool,row)):
                         identity = candidate
                         break
                 if identity is None:
                     identity = len(self.canonical)
                     self.canonical.append((index,row))
+                    self.canonical_keys.append(key)
                     self.focal.append(-1)
                     candidates.append(identity)
                 ids[row] = identity
@@ -1104,7 +1110,9 @@ class PreparedObservationChunks:
             chunk.pop("weapon_ids",None)
 
     def finish_segmented(self):
-        return self.segmented_from_parts(self.chunks)
+        # Use the same exact cross-trajectory interning and weapon metadata
+        # as the contiguous PPO cache, without copying its packed blocks.
+        return self.finish(segmented=True)
 
     @staticmethod
     def segmented_from_parts(parts, *, limits=None):
@@ -1149,8 +1157,8 @@ class PreparedObservationChunks:
                 "movement":np.concatenate([part["movement"] for part in parts]),
                 "faction":np.concatenate([part["faction"] for part in parts])}
 
-    def finish(self):
-        """Copy compact blocks once; never allocate a full-width observation matrix."""
+    def finish(self, *, segmented=False):
+        """Assemble the logical pool, optionally retaining existing block storage."""
         if not self.chunks:
             return None
         # All focal rows remain distinct PPO samples. Interned group rows
@@ -1196,9 +1204,13 @@ class PreparedObservationChunks:
                 np.cumsum(counts,out=offsets[row_cursor+1:end+1])
                 offsets[row_cursor+1:end+1] += offsets[row_cursor]
             row_cursor = end
-        positions = np.empty(int(offsets[-1]),dtype=np.uint16)
-        values = np.empty((len(positions)+1,BLOCK),dtype=np.float32)
-        values[-1].fill(0)
+        if segmented:
+            owners = np.empty(next_row,dtype=np.int32)
+            local_rows = np.empty(next_row,dtype=np.int32)
+        else:
+            positions = np.empty(int(offsets[-1]),dtype=np.uint16)
+            values = np.empty((len(positions)+1,BLOCK),dtype=np.float32)
+            values[-1].fill(0)
         limits = {name:max(part["limits"][name] for part in self.chunks)
                   for name in self.chunks[0]["limits"]}
         # Allocate exactly the final slot prefixes. Previously every chunk
@@ -1224,16 +1236,20 @@ class PreparedObservationChunks:
                 part = self.chunks[i]
                 pool = part["pool"]
                 row_end = row_cursor+len(rows)
-                cursor,end = int(offsets[row_cursor]),int(offsets[row_end])
-                if contiguous(rows):
-                    lo,hi = int(rows[0]),int(rows[-1])+1
-                    row_selection = slice(lo,hi)
-                    selected = slice(int(pool.offsets[lo]),int(pool.offsets[hi]))
+                row_selection = (slice(int(rows[0]),int(rows[-1])+1)
+                                 if contiguous(rows) else rows)
+                if segmented:
+                    owners[row_cursor:row_end] = i
+                    local_rows[row_cursor:row_end] = rows
                 else:
-                    row_selection = rows
-                    _,_,selected = pool._selection(rows)
-                positions[cursor:end] = pool.positions[selected]
-                values[cursor:end] = pool.values.numpy()[selected]
+                    cursor,end = int(offsets[row_cursor]),int(offsets[row_end])
+                    if isinstance(row_selection,slice):
+                        selected = slice(int(pool.offsets[row_selection.start]),
+                                         int(pool.offsets[row_selection.stop]))
+                    else:
+                        _,_,selected = pool._selection(rows)
+                    positions[cursor:end] = pool.positions[selected]
+                    values[cursor:end] = pool.values.numpy()[selected]
                 for name,dest in presence.items():
                     dest[row_cursor:row_end] = part["presence"][name][row_selection,:dest.shape[1]]
                 for name,dest in weapon_ids.items():
@@ -1247,7 +1263,7 @@ class PreparedObservationChunks:
         from bees_runtime_capacity import cpu_and_memory
         cpus,available = cpu_and_memory()
         workers = min(4,cpus//4,len(direct_copies))
-        if (workers>1 and values.nbytes>=64*1024**2
+        if (not segmented and workers>1 and values.nbytes>=64*1024**2
                 and available is not None and available>=256*1024**2):
             from bees_runtime_capacity import PocaExecutor
             # Interleave trajectory chunks to balance independent copies;
@@ -1261,7 +1277,10 @@ class PreparedObservationChunks:
         else:
             copy_rows(direct_copies)
         copy_rows(scattered_copies)
-        pool = CompactObservationPool(width,offsets,positions,torch.from_numpy(values))
+        pool = (SegmentedCompactObservationPool([part["pool"] for part in self.chunks],
+                                               owners,local_rows,np.diff(offsets))
+                if segmented else
+                CompactObservationPool(width,offsets,positions,torch.from_numpy(values)))
         pool.prepare_feature_counts(presence)
 
         if self.weapon_keys is not None:
@@ -1282,6 +1301,11 @@ class PreparedObservationChunks:
         # The frozen buffer still owns references into each original pool.
         # Preserve an exact row map so it can use the combined pool too,
         # including its stock fallback and next-observation fields.
+        result = {"pool":pool,"presence":presence,"groups":groups,"limits":limits,
+                  "movement":np.concatenate([part["movement"] for part in self.chunks]),
+                  "faction":np.concatenate([part["faction"] for part in self.chunks])}
+        if segmented:
+            return result
         row_maps = {}
         start = 0
         for part in self.chunks:
@@ -1293,10 +1317,8 @@ class PreparedObservationChunks:
                 mapping[:part["rows"]] = focal_rows
             row_maps[id(part["pool"])] = mapping
             start += part["rows"]
-        return {"pool":pool,"presence":presence,"groups":groups,"limits":limits,
-                "movement":np.concatenate([part["movement"] for part in self.chunks]),
-                "faction":np.concatenate([part["faction"] for part in self.chunks]),
-                "row_maps":row_maps}
+        result["row_maps"] = row_maps
+        return result
 
 
 def rebase_completed_observation_rows(buffer, pool, row_maps, *, source_pools=None):
