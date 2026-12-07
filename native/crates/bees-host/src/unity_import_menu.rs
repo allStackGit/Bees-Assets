@@ -241,11 +241,11 @@ pub(super) fn run(
                 }
                 2 => {
                     verify_export_files(expected_export.as_ref(), &[&controls])?;
-                    let skipped = bees_host::presentation::import_unity_controls_for_profile(
+                    let unavailable = bees_host::presentation::import_unity_controls_for_profile(
                         &controls, Some(save_root),
                     )?;
                     let mut details = vec!["Keyboard shortcuts imported.".into()];
-                    if skipped != 0 { details.push(format!("Used defaults for {skipped} unsupported shortcuts.")); }
+                    if unavailable != 0 { details.push(format!("{unavailable} shortcuts are marked Unsupported in Controls.")); }
                     details
                 }
                 3 => {

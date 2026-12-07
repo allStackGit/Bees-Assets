@@ -152,6 +152,7 @@ const CAMERA_ACTIONS: [&str; 4] = [
 struct UnityHotkeys {
     codes: BTreeMap<String, Vec<u16>>,
     chords: BTreeMap<String, UnityChord>,
+    unsupported: HashSet<String>,
     claimed: bool,
     window_was_inactive: bool,
 }
@@ -312,12 +313,22 @@ fn squad_action(number: u8) -> &'static str {
 impl UnityHotkeys {
     fn parse(codes: BTreeMap<String, Vec<u16>>) -> io::Result<Self> {
         let mut chords = BTreeMap::new();
+        let mut unsupported = HashSet::new();
         for (action, values) in &codes {
-            let keys = Self::decode(values).ok_or_else(|| io::Error::new(
-                io::ErrorKind::InvalidData, format!("unsupported Unity hotkey for {action}")))?;
+            if values.len() > 8 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData,
+                    format!("Unity hotkey is too large for {action}")));
+            }
+            let keys = Self::decode(values).unwrap_or_else(|| {
+                // Preserve source codes without letting an unrepresentable
+                // binding fall through to a native default. The settings
+                // panel exposes it as unsupported and the user can rebind it.
+                unsupported.insert(action.clone());
+                Vec::new()
+            });
             chords.insert(action.clone(), UnityChord { keys, ..UnityChord::default() });
         }
-        Ok(Self { codes, chords, ..Self::default() })
+        Ok(Self { codes, chords, unsupported, ..Self::default() })
     }
 
     fn decode(codes: &[u16]) -> Option<Vec<UnityInput>> {
@@ -463,6 +474,7 @@ impl UnityHotkeys {
         let name = unity_action(action);
         self.codes.remove(name);
         self.chords.remove(name);
+        self.unsupported.remove(name);
     }
 }
 
@@ -486,15 +498,19 @@ pub fn import_unity_controls_for_profile(path: &Path, profile_root: Option<&Path
     let source: Source = serde_json::from_slice(json).map_err(io::Error::other)?;
     let mut codes = UnityHotkeys::defaults();
     let mut seen = HashSet::new();
+    let mut unavailable = Vec::new();
     let mut skipped = Vec::new();
     for (action, keys) in source.hotkeys.into_iter().flatten() {
         if !seen.insert(action.clone()) {
             return Err(io::Error::new(io::ErrorKind::InvalidData,
                 format!("duplicate Unity hotkey for {action}")));
         }
-        if !codes.contains_key(&action) || UnityHotkeys::decode(&keys).is_none() {
+        if !codes.contains_key(&action) || keys.len() > 8 {
             skipped.push((action, keys));
             continue;
+        }
+        if UnityHotkeys::decode(&keys).is_none() {
+            unavailable.push((action.clone(), keys.clone()));
         }
         codes.insert(action, keys);
     }
@@ -506,10 +522,13 @@ pub fn import_unity_controls_for_profile(path: &Path, profile_root: Option<&Path
     controls.unity = UnityHotkeys::parse(codes)?;
     controls.save()?;
     println!("Imported Unity controls into {}", controls.path.display());
-    for (action, keys) in &skipped {
-        eprintln!("Kept default for unsupported Unity binding {action}: key codes {keys:?}");
+    for (action, keys) in &unavailable {
+        eprintln!("Preserved unavailable Unity binding {action}: key codes {keys:?}");
     }
-    Ok(skipped.len())
+    for (action, keys) in &skipped {
+        eprintln!("Ignored unsupported Unity action or oversized binding {action}: key codes {keys:?}");
+    }
+    Ok(unavailable.len())
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -1172,6 +1191,9 @@ impl NativeControls {
 
     fn display_key(&self, index: usize) -> String {
         let action = Self::name(index);
+        if self.unity.unsupported.contains(unity_action(action)) {
+            return "Unsupported".to_owned();
+        }
         if let Some(chord) = self.unity.binding(action) {
             if chord.is_empty() { return "Unbound".to_owned(); }
             return chord.iter().map(|key| match key {
