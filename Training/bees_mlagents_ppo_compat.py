@@ -10901,6 +10901,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     trajectory_buffer._bees_prepared_actions = None
                     trajectory_buffer._bees_finalized_targets = None
             return None
+        from bees_poca_compact_observations import restore_completed_observation_rows
+        restore_completed_observation_rows(trajectory_buffer)
+        restore_completed_observation_rows(trainer.update_buffer)
         restore_typed_buffer_fields(trajectory_buffer)
         restore_typed_buffer_fields(trainer.update_buffer)
         return original_poca_append_update_buffer(trainer, trajectory_buffer)
@@ -11129,7 +11132,47 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             progress = True
         return progress
 
-    def _prepare_poca_records(trajectories, policy, factorized, compact, mc_provider=None):
+    def _release_prepared_wire_observations(trajectory, buffer, replacements):
+        """Transfer exact observation ownership on the staging worker.
+
+        Only the exclusively owned stock prepared WAN trajectory is eligible.
+        Its original table can otherwise survive for the entire staged queue
+        through either the four observation fields or the bootstrap tail.
+        """
+        from mlagents.trainers.buffer import AgentBufferField
+        from bees_wan_transport import PreparedPocaTrajectory, _WireObservationRow
+
+        convert = trajectory.to_agentbuffer
+        owner = getattr(convert,"__self__",None)
+        if (type(owner) is not PreparedPocaTrajectory or owner.buffer is not buffer
+                or getattr(convert,"__func__",None) is not PreparedPocaTrajectory.to_agentbuffer
+                or not any(isinstance(buffer[key],TypedObservationField) for key in replacements)
+                or any(len(buffer[key])!=len(rows) for key,rows in replacements.items())):
+            return replacements
+
+        def detach(row):
+            if type(row) is _WireObservationRow:
+                # Preserve sparse bits, including NaNs and signed zeros,
+                # without keeping the complete sealed upload alive.
+                return CollectorObservation(row.width,bytes(row.occupancy),bytes(row.values))
+            return row
+
+        fields = {}
+        for key,rows in replacements.items():
+            field = AgentBufferField(rows)
+            field.padding_value = buffer[key].padding_value
+            fields[key] = field
+        next_obs = [detach(row) for row in owner.next_obs]
+        next_group_obs = [[detach(row) for row in group] for group in owner.next_group_obs]
+        # Commit only after constructing every replacement successfully.
+        buffer.update(fields)
+        owner.next_obs = next_obs
+        owner.next_group_obs = next_group_obs
+        buffer._bees_compact_buffer_rows = True
+        return fields
+
+    def _prepare_poca_records(trajectories, policy, factorized, compact, mc_provider=None,
+                              release_wire=False):
         # Read only the immutable observation/action ABI and the exclusively
         # owned trajectories. No model, stats, broker or trainer mutation.
         import numpy as np
@@ -11153,7 +11196,11 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     if part is not None:
                         from bees_poca_compact_observations import prepare_completed_observation_rows
                         try:
-                            buffer._bees_completed_observation_rows = prepare_completed_observation_rows(buffer, part)
+                            replacements = prepare_completed_observation_rows(buffer,part)
+                            if release_wire and getattr(trajectory,"observed_team_tail",None) is not None:
+                                replacements = _release_prepared_wire_observations(
+                                    trajectory,buffer,replacements)
+                            buffer._bees_completed_observation_rows = replacements
                         except (MemoryError, RuntimeError):
                             buffer._bees_completed_observation_rows = None
             # Undiscounted observed-team returns do not depend on the
@@ -11232,6 +11279,10 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         # Keep the stock/factorized fallback on the owner thread. The compact
         # feed-forward Bees path is independent of live parameters.
         async_prepare = trainer.threaded and compact
+        from mlagents.trainers.trainer.rl_trainer import RLTrainer
+        release_wire = (mc_provider is not None
+                        and original_poca_append_update_buffer is RLTrainer._append_to_update_buffer
+                        and trainer.trainer_settings.network_settings.memory is None)
         if async_prepare:
             cpus,available = resources if resources is not None else _poca_cpu_resources()
             # Preparation and optimizer input plans use distinct worker
@@ -11282,12 +11333,13 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 steps = sum(len(t.steps) for t in trajectories)
                 if async_prepare:
                     future = executor.submit(_prepare_poca_records, trajectories,
-                                             policy, factorized, compact, mc_provider)
+                                             policy, factorized, compact, mc_provider,release_wire)
                     pending.append((future, steps))
                     preparing += steps
                     trainer._bees_poca_preparing_experiences = preparing
                 else:
-                    records = _prepare_poca_records(trajectories, policy, factorized, compact, mc_provider)
+                    records = _prepare_poca_records(trajectories,policy,factorized,compact,
+                                                    mc_provider,release_wire)
                     staged.extend(records)
                     staged_experiences += steps
                     trainer._bees_poca_staged_experiences = staged_experiences
