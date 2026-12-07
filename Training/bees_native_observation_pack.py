@@ -83,6 +83,64 @@ void pack(const float *src, int64_t n, int64_t width, int64_t row_offset,
     }
 }
 
+/* Convert the already-validated scalar-sparse wire directly into the
+ * learner's lossless block layout. No dense mask, scalar index vector,
+ * repeat/cumsum scatter or temporary float matrix is required. Scan
+ * and fill use the same zero-bit rule (negative zero is not zero bits).
+ * Source float bytes may be unaligned inside a protocol-5 frame. */
+int scalar_blocks(const uint8_t *bitmap, const uint8_t *source,
+                  const int64_t *wire_offsets, int64_t wire_rows,
+                  int64_t source_bytes, int64_t width,
+                  const int64_t *ids, int64_t n,
+                  int64_t *counts, const int64_t *offsets,
+                  const int64_t *segments, int64_t nsegments,
+                  uint16_t *positions, uint32_t *values) {
+    const int64_t stride=(width+7)/8, blocks=(width+31)/32;
+    int64_t segment=0;
+    for (int64_t r=0; r<n; ++r) {
+        int64_t id=ids[r];
+        if (id<0 || id>=wire_rows) return 0;
+        const uint8_t *mask_row=bitmap+id*stride;
+        int64_t cursor=wire_offsets[id], stop=wire_offsets[id+1];
+        if (cursor<0 || stop<cursor || stop>source_bytes ||
+            (cursor&3) || (stop&3)) return 0;
+        while (segment<nsegments && r>=segments[segment]) ++segment;
+        int64_t count=0;
+        for (int64_t b=0; b<blocks; ++b) {
+            uint32_t mask=0;
+            int64_t bytes=stride-b*4;
+            if (bytes>4) bytes=4;
+            for (int64_t k=0; k<bytes; ++k)
+                mask|=(uint32_t)mask_row[b*4+k]<<(8*k);
+            if (!mask) continue;
+            uint32_t packed[32]={0}, any=0;
+            while (mask) {
+                unsigned slot=(unsigned)__builtin_ctz(mask);
+                if (cursor+4>stop || b*32+slot>=width) return 0;
+                uint32_t value;
+                memcpy(&value,source+cursor,4);
+                cursor+=4;
+                packed[slot]=value;
+                any|=value;
+                mask&=mask-1;
+            }
+            if (!any) continue;
+            if (positions) {
+                if (count>=counts[r]) return 0;
+                int64_t dest=offsets[r]+count;
+                positions[dest]=(uint16_t)b;
+                memcpy(values+(dest+segment)*32,packed,sizeof(packed));
+            }
+            ++count;
+        }
+        if (cursor!=stop) return 0;
+        if (positions) {
+            if (counts[r]!=count) return 0;
+        } else counts[r]=count;
+    }
+    return 1;
+}
+
 #include <math.h>
 
 /* Sources are part-major, then family-major. Descriptors hold source row
@@ -208,6 +266,9 @@ def _library():
         native.graph_fill.restype=None
         native.graph_fixed.argtypes=[_PTR,_PTR,_INT,_INT,_I64,_PTR,_PTR]
         native.graph_fixed.restype=None
+        native.scalar_blocks.argtypes=[_PTR,_PTR,_PTR,_I64,_I64,_I64,
+                                       _PTR,_I64,_PTR,_PTR,_PTR,_I64,_PTR,_PTR]
+        native.scalar_blocks.restype=_INT
         print("[Bees native packing] C observation packer enabled.",flush=True)
         return native
     except (OSError,subprocess.SubprocessError) as exc:
@@ -274,6 +335,49 @@ def pack_parts(parts, *, width, families, ranges, weapon_start, weapon_slots,
     if not np.array_equal(cursors,counts):
         raise RuntimeError("Native sparse packing count mismatch.")
     return n,fixed,weapons,faction,sparse
+
+
+def pack_scalar_blocks(table, rows, *, max_bytes, require_savings, segment_ends=None):
+    """Return (handled, arrays); an admitted row keeps its exact float bits."""
+    native=_library()
+    if native is None:
+        return False,None
+    width=int(table.width)
+    ids=np.require(rows,dtype=np.int64,requirements=["C","A"])
+    wire_offsets=np.require(table.offsets,dtype=np.int64,requirements=["C","A"])
+    bitmap=table.occupancy
+    source=table.values
+    segments=(np.require(segment_ends,dtype=np.int64,requirements=["C","A"])
+              if segment_ends is not None else np.empty(0,dtype=np.int64))
+    if (ids.ndim!=1 or not len(ids) or width<=0 or (width+31)//32>65535
+            or bitmap.dtype!=np.uint8 or bitmap.ndim!=2
+            or bitmap.shape[1]!=(width+7)//8 or not bitmap.flags.c_contiguous
+            or source.dtype!=np.uint8 or source.ndim!=1 or not source.flags.c_contiguous
+            or wire_offsets.shape!=(len(bitmap)+1,)):
+        return False,None
+    counts=np.empty(len(ids),dtype=np.int64)
+    common=(bitmap.ctypes.data,source.ctypes.data,wire_offsets.ctypes.data,
+            len(bitmap),source.nbytes,width,ids.ctypes.data,len(ids),counts.ctypes.data)
+    if not native.scalar_blocks(*common,None,segments.ctypes.data,len(segments),None,None):
+        raise ValueError("Malformed scalar observation blocks.")
+    offsets=np.empty(len(ids)+1,dtype=np.int64)
+    offsets[0]=0
+    np.cumsum(counts,out=offsets[1:])
+    blocks=int(offsets[-1])
+    sentinels=max(1,len(segments))
+    size=offsets.nbytes+blocks*130+sentinels*128
+    if size>max_bytes or (require_savings and size*4>len(ids)*width*4*3):
+        return True,None
+    positions=np.empty(blocks,dtype=np.uint16)
+    values=np.empty((blocks+sentinels,32),dtype=np.float32)
+    if not native.scalar_blocks(*common,offsets.ctypes.data,segments.ctypes.data,
+                                len(segments),positions.ctypes.data,values.ctypes.data):
+        raise ValueError("Scalar observation block count changed.")
+    if len(segments):
+        values[offsets[segments]+np.arange(len(segments))]=0
+    else:
+        values[-1].fill(0)
+    return True,(offsets,positions,values)
 
 
 def _graph_scratch(scratch,key,shape,dtype):

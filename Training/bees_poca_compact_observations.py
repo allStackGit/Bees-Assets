@@ -292,6 +292,29 @@ class CompactObservationPool:
             return None
         if table is not None and table.width != width:
             raise ValueError("Typed observation width differs from the training ABI.")
+        if table is not None:
+            # The wire table is already validated by admission. Native
+            # conversion writes directly into final packed blocks and
+            # releases the GIL; retain NumPy for unsupported platforms.
+            from bees_native_observation_pack import pack_scalar_blocks
+            handled, packed = pack_scalar_blocks(
+                table,rows,max_bytes=max_bytes,require_savings=require_savings,
+                segment_ends=segment_ends)
+            if handled:
+                if packed is None:
+                    return None
+                offsets,positions,values = packed
+                backing = torch.from_numpy(values)
+                if segment_ends is None:
+                    return cls(width,offsets,positions,backing)
+                result = []
+                first = 0
+                for segment,last in enumerate(segment_ends.tolist()):
+                    lo,hi = int(offsets[first]),int(offsets[last])
+                    result.append(cls(width,offsets[first:last+1]-lo,
+                                      positions[lo:hi],backing[lo+segment:hi+segment+1]))
+                    first = last
+                return (result,values) if return_backing else result
         bitmap_bytes = (width+7)//8
         block_bytes = BLOCK//8
         full,tail = divmod(width,BLOCK)
@@ -1107,7 +1130,7 @@ def prepare_completed_observation_rows(source, part, *, typed=False):
                 # exact order, and next-only rows are detached once. No
                 # Python row objects or group lists are needed on this path.
                 focal_indices = np.arange(count,dtype=np.int32)
-                lengths_group = (group_refs[2] if group_refs is not None else
+                lengths_group = (group_refs[2].copy() if part["groups"].shape[1] else
                                  np.zeros(count,dtype=np.int32))
                 group_indices = np.ascontiguousarray(
                     part["groups"][part["groups"]>=0],dtype=np.int32)
@@ -1143,7 +1166,7 @@ def prepare_completed_observation_rows(source, part, *, typed=False):
                 for key,grouped,field in next_fields:
                     if isinstance(field,TypedObservationField):
                         _,indices,lengths = field.references
-                        plans[key] = (remap(indices),lengths)
+                        plans[key] = (remap(indices),None if lengths is None else lengths.copy())
                     else:
                         plans[key] = (np.empty(0,dtype=np.int32),
                                       np.zeros(len(field),dtype=np.int32))
