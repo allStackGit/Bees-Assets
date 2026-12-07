@@ -23,6 +23,37 @@ use crate::geometry::Vec2;
 use crate::movement::ShipMotion;
 use crate::projectile::ProjectileMotion;
 
+/// Source SpriteRenderer geometry is presentation-only and deliberately
+/// separate from an obstacle's physical collider. Coordinates use the
+/// owning obstacle's local frame, as the Unity scene exporter records them.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct NativeObstacleVisual {
+    pub shape: ShipShape,
+    pub color: u32,
+    pub alpha: u8,
+}
+
+impl NativeObstacleVisual {
+    pub fn new(vertices: Vec<Vec2>, color: [f32; 4]) -> Option<Self> {
+        if vertices.len() < 3 || vertices.len() > 64 ||
+            vertices.iter().any(|point| !point.is_finite()) ||
+            color.iter().any(|value| !value.is_finite() || !(0.0..=1.0).contains(value))
+        {
+            return None;
+        }
+        let [red, green, blue, alpha] = color.map(|value| (value * 255.0).round() as u8);
+        Some(Self {
+            shape: ShipShape::Polygon(Arc::from(vertices.into_boxed_slice())),
+            color: (u32::from(red) << 16) | (u32::from(green) << 8) | u32::from(blue),
+            alpha,
+        })
+    }
+
+    pub fn valid(&self) -> bool {
+        self.shape.valid()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct TriggerEnter {
     pub projectile_id: i64,
@@ -1046,6 +1077,9 @@ pub struct ObstacleBody {
     /// Optional authored static-terrain artwork identity; never used by physics.
     #[serde(default)]
     pub source_terrain_visual: Option<u8>,
+    /// Live source renderer geometry, independent of the collision shape.
+    #[serde(default)]
+    pub source_visual: Option<NativeObstacleVisual>,
     pub pose: Pose,
     pub linear_velocity: Vec2,
     pub angular_velocity_degrees: f32,
@@ -1103,6 +1137,7 @@ impl ObstacleBody {
             source_asteroid_prefab_number: None,
             source_mining_prefab_number: None,
             source_terrain_visual: None,
+            source_visual: None,
             active: true, tracks_body_contacts: false,
             tracks_ship_contacts: false,
             collider: WorldCollider::new(shape)?,

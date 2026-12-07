@@ -29,7 +29,7 @@ use bees_sim::movement::ShipMotion;
 use bees_sim::navigation_movement::GameMovementProfile;
 use bees_sim::map_object::CombatMapObject;
 use bees_sim::projectile::ProjectileMotion;
-use bees_sim::physics::{ObstacleBody, ShipShape};
+use bees_sim::physics::{NativeObstacleVisual, ObstacleBody, ShipShape};
 use bees_sim::obstacle::{CombatObstacle, ObstacleKind};
 use bees_sim::simulation::{DotNetRandom, RandomStream, Simulation, World, WorldId};
 use crate::runtime::{NativeHostRuntime, HostInitError};
@@ -149,6 +149,8 @@ pub enum NativeAuthoredEntity {
         /// Exact Unity primary BoxCollider2D, for a live transformed scene.
         /// None is valid when explicitly spawning an unmodified prefab.
         live_corners: Option<[Vec2; 4]>,
+        /// Source SpriteRenderer quad and tint, independent of the collider.
+        source_visual: Option<NativeObstacleVisual>,
         /// Source StaticObstacle.KillsShipsOnContact, used by gameplay
         /// and policy scenes through one CombatWorld damage implementation.
         kills_ships_on_contact: bool,
@@ -161,6 +163,8 @@ pub enum NativeAuthoredEntity {
         /// Exact source collider in owning-obstacle local coordinates.
         /// Compound polygons retain separate islands; circles remain exact.
         live_shape: Option<ShipShape>,
+        /// Source SpriteRenderer quad and tint, independent of the collider.
+        source_visual: Option<NativeObstacleVisual>,
         kills_ships_on_contact: bool,
         source_terrain_visual: Option<u8>,
     },
@@ -704,7 +708,7 @@ impl NativeSceneAssets {
                 }
                 NativeAuthoredEntity::BoxObstacle {
                     entity_id, prefab_name, obstacle_kind, collision_layer,
-                    pose, live_corners,
+                    pose, live_corners, source_visual,
                     kills_ships_on_contact,
                 } => {
                     if let Some(corners) = live_corners {
@@ -718,6 +722,10 @@ impl NativeSceneAssets {
                         combat.spawn_box_obstacle(
                             self.box_catalog(), &prefab_name, entity_id, pose,
                         ).map_err(NativeSceneBuildError::Combat)?;
+                    }
+                    if let Some(visual) = source_visual {
+                        combat.set_static_obstacle_visual(entity_id, visual)
+                            .map_err(NativeSceneBuildError::Combat)?;
                     }
                     if kills_ships_on_contact {
                         combat.configure_lethal_static_obstacle(entity_id)
@@ -761,7 +769,7 @@ impl NativeSceneAssets {
                 }
                 NativeAuthoredEntity::StaticGeometryObstacle {
                     entity_id, obstacle_kind, collision_layer, pose, live_shape,
-                    kills_ships_on_contact, source_terrain_visual,
+                    source_visual, kills_ships_on_contact, source_terrain_visual,
                 } => {
                     if let Some(shape) = live_shape {
                         let pose = pose.ok_or(
@@ -774,6 +782,10 @@ impl NativeSceneAssets {
                         combat.spawn_polygon_obstacle(
                             self.polygon_catalog(), entity_id, pose,
                         ).map_err(NativeSceneBuildError::Combat)?;
+                    }
+                    if let Some(visual) = source_visual {
+                        combat.set_static_obstacle_visual(entity_id, visual)
+                            .map_err(NativeSceneBuildError::Combat)?;
                     }
                     if kills_ships_on_contact {
                         combat.configure_lethal_static_obstacle(entity_id)

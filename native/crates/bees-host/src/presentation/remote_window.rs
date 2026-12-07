@@ -3502,7 +3502,24 @@ fn draw(pixels: &mut [u32], state: Option<&Value>, camera: Option<NativeCamera>,
                         _ => None,
                     };
                     let rotation = visual.heading_for(obj, 2, fraction);
-                    let drawn = if let Some((color, alpha)) = source_tint {
+                    let source_visual = obj.get("source_visual").and_then(|source| {
+                        let hull = remote_collider_hull(
+                            &source["collider"], point, rotation,
+                        )?;
+                        let color = u32::try_from(source["color"].as_u64()?).ok()?;
+                        let alpha = u8::try_from(source["alpha"].as_u64()?).ok()?;
+                        Some((hull, color, alpha))
+                    });
+                    let has_source_visual = source_visual.is_some();
+                    let drawn = if let Some((hull, color, alpha)) = source_visual {
+                        if remote_hull_outside_view(hull.bounds(), camera) {
+                            Some(false)
+                        } else {
+                            hull.fill_source_obstacle(pixels, camera, color, alpha);
+                            hull.draw(pixels, camera, color);
+                            Some(true)
+                        }
+                    } else if let Some((color, alpha)) = source_tint {
                         remote_primary_hull(obj, point, rotation).map(|hull| {
                             if remote_hull_outside_view(hull.bounds(), camera) {
                                 return false;
@@ -3517,7 +3534,9 @@ fn draw(pixels: &mut [u32], state: Option<&Value>, camera: Option<NativeCamera>,
                     match drawn {
                         Some(true) => {
                             *obstacle_hull_draws += 1;
-                            if source_tint.is_some() { stats.terrain_sprite_draws += 1; }
+                            if source_tint.is_some() || has_source_visual {
+                                stats.terrain_sprite_draws += 1;
+                            }
                         }
                         Some(false) => {},
                         None => {

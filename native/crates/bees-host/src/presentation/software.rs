@@ -3937,9 +3937,9 @@ impl NativeSoftwareRenderer {
                 // Unity's source _Obstacle sprite is a white square tinted
                 // (180, 128, 128). These root SpriteRenderers are separate
                 // from the collider and are not included in asteroid art.
-                // Fill their actual collider outline so Maze, Three Paths,
-                // Forest blocks and The Wall retain the authored terrain
-                // color and solid appearance in both native clients.
+                // Use the separately imported SpriteRenderer quad when the
+                // live Unity scene supplied one; the collider remains the
+                // sole source for collision and navigation.
                 let source_tint = match obstacle.kind {
                     bees_sim::obstacle::ObstacleKind::StaticObstacle =>
                         Some((super::SOURCE_STATIC_OBSTACLE_TINT, 255)),
@@ -3951,14 +3951,20 @@ impl NativeSoftwareRenderer {
                     )),
                     _ => None,
                 };
-                let color = source_tint.map_or_else(
+                let source_visual = body.source_visual.as_ref();
+                let color = source_visual.map_or_else(|| source_tint.map_or_else(
                     || if visible { 0x9bd2ae } else { 0x758496 }, |(color, _)| color,
-                );
-                if let Some((_, alpha)) = source_tint {
+                ), |visual| visual.color);
+                if let Some(visual) = source_visual {
+                    self.fill_shape(&visual.shape, body.pose, visual.color, visual.alpha);
+                    counts.terrain_sprite_draws += 1;
+                } else if let Some((_, alpha)) = source_tint {
                     self.fill_shape(body.shape(), body.pose, color, alpha);
                     counts.terrain_sprite_draws += 1;
                 }
-                self.shape(body.shape(), body.pose, color);
+                if source_visual.is_none() {
+                    self.shape(body.shape(), body.pose, color);
+                }
             }
             if let Some(object) = object.filter(|_| visible) {
                 let color = if is_fire_tank { 0xe1a34b } else { 0x9bd2ae };

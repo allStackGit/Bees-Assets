@@ -374,6 +374,10 @@ internal static class NativePhysicalSceneExporter
         // physical prefab instance, not to the episode controller.
         public bool kills_ships_on_contact;
         public bool is_map_border;
+        // Static obstacle artwork is a SpriteRenderer quad, not its
+        // independent collision outline. Vertices use obstacle-local space.
+        public List<Vector2> visual_vertices = new List<Vector2>();
+        public Vector4 visual_color;
         public Vector2 position, velocity;
         public float rotation_degrees, angular_velocity_degrees;
         public List<Vector2> collider_vertices = new List<Vector2>();
@@ -1990,6 +1994,31 @@ internal static class NativePhysicalSceneExporter
                 !(obstacle is MapBorder) && staticObstacle.KillsShipsOnContact,
             is_map_border = obstacle.ObstacleType == ConfigData.ObstacleTypes.MapBorder
         };
+        if (obstacle.ObstacleType == ConfigData.ObstacleTypes.StaticObstacle ||
+            obstacle.ObstacleType == ConfigData.ObstacleTypes.MapBorder)
+        {
+            SpriteRenderer renderer = obstacle.GetComponent<SpriteRenderer>();
+            if (renderer != null && renderer.enabled && renderer.gameObject.activeInHierarchy &&
+                renderer.sprite != null)
+            {
+                Bounds bounds = renderer.sprite.bounds;
+                Vector2[] corners = {
+                    new Vector2(bounds.min.x, bounds.min.y),
+                    new Vector2(bounds.max.x, bounds.min.y),
+                    new Vector2(bounds.max.x, bounds.max.y),
+                    new Vector2(bounds.min.x, bounds.max.y),
+                };
+                Quaternion unrotate = Quaternion.Euler(0f, 0f, -entity.rotation_degrees);
+                foreach (Vector2 corner in corners)
+                {
+                    Vector2 world = renderer.transform.TransformPoint(corner);
+                    Vector2 mapLocal = map.InverseTransformPoint(world);
+                    entity.visual_vertices.Add(unrotate * (mapLocal - entity.position));
+                }
+                Color tint = renderer.color;
+                entity.visual_color = new Vector4(tint.r, tint.g, tint.b, tint.a);
+            }
+        }
         if (obstacle is MiningAsteroid)
         {
             // Source mining asteroids are authored PolygonCollider2D

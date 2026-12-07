@@ -3780,6 +3780,13 @@ fn current_state(
         if let Some(visual) = body.source_terrain_visual {
             projection["terrain_visual"] = json!(visual);
         }
+        if let Some(visual) = &body.source_visual {
+            projection["source_visual"] = json!({
+                "collider": wire_primary_hull(&visual.shape),
+                "color": visual.color,
+                "alpha": visual.alpha,
+            });
+        }
         if object.kind == ObstacleKind::CollisionAsteroid &&
             object.vitals.is_some_and(|vitals|
                 (vitals.health as f32 / vitals.effective_max_health as f32) < 0.5)

@@ -1263,6 +1263,10 @@ struct UnityObstacle {
     circle_offset: UnityVec2,
     #[serde(default)]
     circle_radius: f32,
+    #[serde(default)]
+    visual_vertices: Vec<UnityVec2>,
+    #[serde(default)]
+    visual_color: Option<UnityVec4>,
     layer: u8,
     #[serde(default)]
     kills_ships_on_contact: bool,
@@ -1288,6 +1292,24 @@ struct UnityObstacle {
     collision_plume_partner_id: i64,
     #[serde(default)]
     collision_plume_retired_partner_position: UnityVec2,
+}
+
+fn source_obstacle_visual(
+    obstacle: &UnityObstacle,
+) -> Result<Option<bees_sim::physics::NativeObstacleVisual>, NativeSnapshotError> {
+    if obstacle.visual_vertices.is_empty() {
+        return Ok(None);
+    }
+    if obstacle.visual_vertices.len() != 4 {
+        return Err(NativeSnapshotError::InvalidObstacle(obstacle.entity_id));
+    }
+    let color = obstacle.visual_color
+        .ok_or(NativeSnapshotError::InvalidObstacle(obstacle.entity_id))?;
+    let visual = bees_sim::physics::NativeObstacleVisual::new(
+        obstacle.visual_vertices.iter().map(|point| point.into_vec()).collect(),
+        [color.x, color.y, color.z, color.w],
+    ).ok_or(NativeSnapshotError::InvalidObstacle(obstacle.entity_id))?;
+    Ok(Some(visual))
 }
 
 #[derive(Deserialize)]
@@ -5232,6 +5254,7 @@ impl NativePhysicalScene {
                     rotation_degrees: placement.rotation_degrees,
                 }),
                 live_corners: placement.resolved_corners(asset)?,
+                source_visual: None,
             });
         }
         for placement in &layout.add_static_polygons {
@@ -5254,6 +5277,7 @@ impl NativePhysicalScene {
                     rotation_degrees: placement.rotation_degrees,
                 }),
                 live_shape,
+                source_visual: None,
                 source_terrain_visual: placement.source_terrain_visual,
             });
         }
@@ -5269,6 +5293,7 @@ impl NativePhysicalScene {
                 pose: Some(pose),
                 live_shape: Some(placement.shape()),
                 kills_ships_on_contact: placement.kills_ships_on_contact,
+                source_visual: None,
                 source_terrain_visual: None,
             });
         }
@@ -7200,6 +7225,7 @@ impl NativePhysicalScene {
             {
                 return Err(NativeSnapshotError::InvalidObstacle(obstacle.entity_id));
             }
+            let source_visual = source_obstacle_visual(&obstacle)?;
             let source_static_health = if obstacle.effective_max_health > 0 {
                 obstacle.effective_max_health
             } else {
@@ -7236,6 +7262,7 @@ impl NativePhysicalScene {
                         collision_layer: obstacle.layer,
                         pose: Some(pose),
                         live_corners: Some(corners),
+                        source_visual: source_visual.clone(),
                         kills_ships_on_contact: obstacle.kills_ships_on_contact,
                     }
                 },
@@ -7276,6 +7303,7 @@ impl NativePhysicalScene {
                             bees_sim::polygon_obstacle_assets::live_polygon_shape(paths)
                                 .map_err(|_| NativeSnapshotError::InvalidObstacle(obstacle.entity_id))?,
                         ),
+                        source_visual: source_visual.clone(),
                         kills_ships_on_contact: obstacle.kills_ships_on_contact,
                         source_terrain_visual: None,
                     }
@@ -7306,6 +7334,7 @@ impl NativePhysicalScene {
                             offset: obstacle.circle_offset.into_vec(),
                             radius: obstacle.circle_radius,
                         }),
+                        source_visual,
                         kills_ships_on_contact: obstacle.kills_ships_on_contact,
                         source_terrain_visual: None,
                     }

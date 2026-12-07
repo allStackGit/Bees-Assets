@@ -3353,6 +3353,23 @@ impl CombatWorld {
         Ok(())
     }
 
+    /// Keep the live source renderer independent from collision geometry.
+    /// Imported visuals are immutable once attached and are copied with the
+    /// obstacle owner's recovery checkpoint.
+    pub fn set_static_obstacle_visual(
+        &mut self, entity_id: i64, visual: crate::physics::NativeObstacleVisual,
+    ) -> Result<(), CombatWorldError> {
+        let &index = self.obstacle_by_id.get(&entity_id)
+            .ok_or(CombatWorldError::UnknownObstacle)?;
+        if !matches!(self.obstacles[index].kind,
+            ObstacleKind::StaticObstacle | ObstacleKind::MapBorder) || !visual.valid()
+        {
+            return Err(CombatWorldError::InvalidObstacle);
+        }
+        self.physics.obstacles_mut()[index].source_visual = Some(visual);
+        Ok(())
+    }
+
     pub fn obstacle(&self, entity_id: i64) -> Option<&CombatObstacle> {
         let &index = self.obstacle_by_id.get(&entity_id)?;
         self.obstacles.get(index)
