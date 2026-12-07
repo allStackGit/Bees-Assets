@@ -5807,6 +5807,7 @@ impl CombatWorld {
     /// Advance script-driven bombs. Their physics bodies have no collider
     /// or velocity; the bomb remains allocated through both callback stages.
     fn update_striker_bombs(&mut self, dt: f32) -> Result<(), CombatWorldError> {
+        let rendered_clock = self.rendered_game_clock;
         let mut slot = 0;
         while slot < self.physics.active_projectile_indices().len() {
             let index = self.physics.active_projectile_indices()[slot];
@@ -5824,15 +5825,20 @@ impl CombatWorld {
             if let Some(point) = attachment {
                 self.physics.projectiles_mut()[index].motion.position = point;
             }
-            let action = {
+            let (first_action, second_action) = {
                 let ImpactBehavior::StrikerBomb(fuse) =
                     &mut self.projectiles[index].behavior else {
                         slot += 1;
                         continue;
                     };
-                fuse.advance(dt, target_alive)
+                if rendered_clock {
+                    fuse.advance_rendered(target_alive)
+                } else {
+                    (Some(fuse.advance(dt, target_alive)), None)
+                }
             };
-            match action {
+            for action in [first_action, second_action].into_iter().flatten() {
+                match action {
                 BombAction::None => {}
                 BombAction::Detonated => {
                     self.events.push(CombatEvent::BombDetonated {
@@ -5882,6 +5888,7 @@ impl CombatWorld {
                     }
                     self.end_projectile(index);
                 }
+                }
             }
             // Removing a bomb shifts the next live slot into this position.
             // Do not skip that shot, or process a retired pool entry.
@@ -5890,6 +5897,19 @@ impl CombatWorld {
             }
         }
         Ok(())
+    }
+
+    /// StrikerBomb's two Level timers use rendered scaled time. Their state
+    /// is advanced now and replayed before the next physics integration, so
+    /// bomb creation, event dispatch and target mutation remain centralized.
+    pub fn advance_rendered_game_projectile_timers(&mut self, dt: f32) {
+        if !self.rendered_game_clock || !dt.is_finite() || dt < 0.0 { return; }
+        for &index in self.physics.active_projectile_indices() {
+            if let ImpactBehavior::StrikerBomb(fuse) =
+                &mut self.projectiles[index].behavior {
+                fuse.queue_rendered_delta(dt);
+            }
+        }
     }
 
     fn resolve_contact(&mut self, contact: TriggerEnter) -> Result<(), CombatWorldError> {

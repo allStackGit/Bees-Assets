@@ -38,6 +38,8 @@ pub struct StrikerBombFuse {
     local_attachment_rotation: Option<f32>,
     timer: ScaledTimer,
     stage: BombStage,
+    #[serde(default)]
+    pending_rendered_deltas: Vec<f32>,
 }
 
 impl StrikerBombFuse {
@@ -47,7 +49,9 @@ impl StrikerBombFuse {
         self.contacted_ship_id > 0 && self.shooter_fleet_ship_id != 0 &&
         self.local_attachment_offset.is_finite() &&
             self.local_attachment_rotation.is_none_or(|rotation| rotation.is_finite()) &&
-        self.timer.valid_recovery()
+            self.timer.valid_recovery() && self.pending_rendered_deltas.iter().all(|dt|
+                dt.is_finite() && *dt >= 0.0
+            )
     }
 
     pub fn new(contacted_ship_id: i64, shooter_fleet_ship_id: i64) -> Self {
@@ -58,6 +62,7 @@ impl StrikerBombFuse {
             local_attachment_rotation: None,
             timer: ScaledTimer::new(1.5, false, false),
             stage: BombStage::Fuse,
+            pending_rendered_deltas: Vec::new(),
         }
     }
 
@@ -86,6 +91,7 @@ impl StrikerBombFuse {
         self.timer.recurring = false;
         self.timer.canceled = false;
         self.timer.start_immediate = false;
+        self.pending_rendered_deltas.clear();
         self.local_attachment_offset = local_attachment_offset;
         self.local_attachment_rotation = Some(local_attachment_rotation);
         true
@@ -120,6 +126,33 @@ impl StrikerBombFuse {
 
     pub fn local_attachment_rotation(&self) -> Option<f32> {
         self.local_attachment_rotation
+    }
+
+    pub fn queue_rendered_delta(&mut self, dt: f32) {
+        if dt == 0.0 && self.pending_rendered_deltas.last() == Some(&0.0) { return; }
+        self.pending_rendered_deltas.push(dt);
+    }
+
+    pub fn advance_rendered(&mut self, target_alive: bool)
+        -> (Option<BombAction>, Option<BombAction>)
+    {
+        let mut deltas = std::mem::take(&mut self.pending_rendered_deltas);
+        let mut first = None;
+        let mut second = None;
+        if deltas.is_empty() {
+            let action = self.advance(0.0, target_alive);
+            if action != BombAction::None { first = Some(action); }
+        } else {
+            for dt in deltas.iter().copied() {
+                let action = self.advance(dt, target_alive);
+                if action == BombAction::None { continue; }
+                if first.is_none() { first = Some(action); }
+                else { second = Some(action); }
+            }
+        }
+        deltas.clear();
+        self.pending_rendered_deltas = deltas;
+        (first, second)
     }
 
     pub fn advance(&mut self, dt: f32, original_target_alive: bool) -> BombAction {

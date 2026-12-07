@@ -1587,6 +1587,7 @@ impl<M, A> NativeLevelState<M, A> {
             self.combat.advance_rendered_game_weapon_timers(delta_seconds);
             self.combat.advance_rendered_combat_activity(delta_seconds);
             self.combat.advance_rendered_game_striker_reloads(delta_seconds);
+            self.combat.advance_rendered_game_projectile_timers(delta_seconds);
             self.combat.advance_rendered_game_queen_timers(delta_seconds);
         }
         let accumulated = self.scheduled_frame_elapsed_seconds + delta_seconds;
