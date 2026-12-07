@@ -852,7 +852,60 @@ def author(args) -> tuple[dict, dict, dict]:
             )
         register_archetypes(supplemental)
 
-    requested = {1: args.bees, 2: args.humans}
+    requested = {1: list(args.bees), 2: list(args.humans)}
+    authored_positions = getattr(args, "authored_ship_positions", {})
+    carrier_offsets: dict[int, dict[int, list[list[float]]]] = {}
+    for side, units in requested.items():
+        carrier_count = next((count for kind, count in units if kind == 5), 0)
+        if not carrier_count:
+            continue
+        family = carrier_blueprints.get(side)
+        if family is None:
+            raise ValueError(
+                f"side {side} Carrier requires a complete source-authored Drone/Striker deck"
+            )
+        root, groups = family
+        offsets: dict[int, list[list[float]]] = {}
+        for _, children in groups:
+            for child in children:
+                kind = child["ship_type"]
+                offsets.setdefault(kind, []).append([
+                    child["position"][axis] - root["position"][axis]
+                    for axis in range(2)
+                ])
+        carrier_offsets[side] = offsets
+        explicit = dict(units)
+        for kind in (8, 19):
+            capacity = len(offsets.get(kind, ())) * carrier_count
+            count = explicit.get(kind, capacity)
+            if count > capacity:
+                raise ValueError(
+                    f"side {side} requests {count} type-{kind} Carrier children, "
+                    f"but its {carrier_count} authored decks hold {capacity}"
+                )
+            if kind not in explicit and capacity:
+                units.append((kind, capacity))
+        if sum(count for _, count in units) > 1024:
+            raise ValueError(f"side {side} Carrier decks exceed the 1024-ship battle limit")
+
+        # Original campaign exports author persistent FleetShips before the
+        # LevelConstructor creates free Carrier children. Reconstruct those
+        # child poses from the matching source deck when the export supplies
+        # only the persistent fleet positions.
+        if side in authored_positions:
+            grouped = authored_positions[side]
+            parents = grouped.get(5, [])
+            if len(parents) != carrier_count:
+                raise ValueError("authored Carrier positions do not match its requested fleet")
+            for kind in (8, 19):
+                count = dict(units).get(kind, 0)
+                if count and kind not in grouped:
+                    deck = offsets.get(kind, ())
+                    grouped[kind] = [
+                        [parents[index % carrier_count][axis] +
+                         deck[index // carrier_count][axis] for axis in range(2)]
+                        for index in range(count)
+                    ]
     requested_counts = {
         (side, kind): count for side, units in requested.items()
         for kind, count in units
@@ -952,7 +1005,6 @@ def author(args) -> tuple[dict, dict, dict]:
     # locations are valid. This internal caller-supplied placement contract
     # uses the SAME physical hull constructor and collision geometry.
     # No public flag can bypass the normal safe-placement UI/CLI checks.
-    authored_positions = getattr(args, "authored_ship_positions", {})
     if authored_positions:
         if (not isinstance(authored_positions, dict) or
                 any(type(side) is not int or side not in (1, 2)
@@ -1147,22 +1199,61 @@ def author(args) -> tuple[dict, dict, dict]:
             all_ids.extend(ids)
         if len(set(all_ids)) != len(all_ids):
             raise ValueError("duplicate authored physical ship identity")
-        if any(len(by_type_ids.get(kind, [])) < count
+        if any(kind not in (8, 19) and
+               len(by_type_ids.get(kind, [])) < count
                for kind, count in requested[side]):
             raise ValueError("authored physical IDs do not cover the requested fleet")
     new_ships = []
     new_squads = []
     by_side: dict[int, list[dict]] = {1: [], 2: []}
     for side, units in requested.items():
-        ship_id = ship_base + (side - 1) * side_span
+        lane_start = ship_base + (side - 1) * side_span
+        lane_end = lane_start + side_span
+        reserved_ids = {
+            ship_id
+            for by_type_ids in (authored_ids.get(side) or {}).values()
+            for ship_id in by_type_ids
+        }
+        assigned_ids = set()
+        next_generated_id = lane_start
+
+        def next_ship_identity():
+            nonlocal next_generated_id
+            while next_generated_id in reserved_ids or next_generated_id in assigned_ids:
+                next_generated_id += 1
+            if next_generated_id >= lane_end:
+                raise ValueError(f"side {side} exhausted its native physical ID lane")
+            identity = next_generated_id
+            next_generated_id += 1
+            assigned_ids.add(identity)
+            return identity
+
         weapon_id = weapon_base + (side - 1) * side_span
-        positions = ([point for kind, _ in
-                      sorted(units, key=lambda unit: unit[0] in (8, 19))
+        ordered_units = sorted(units, key=lambda unit: unit[0] in (8, 19))
+        positions = ([point for kind, _ in ordered_units
                       for point in authored_positions[side][kind]]
                      if side in authored_positions else placements(
                          scene["bounds"], scene["starting_positions"][side - 1],
                          side, sum(count for _, count in units), args.spacing,
                      ))
+        if side not in authored_positions and side in carrier_offsets:
+            by_type_positions = {}
+            cursor = 0
+            for kind, count in ordered_units:
+                by_type_positions[kind] = positions[cursor:cursor + count]
+                cursor += count
+            parents = by_type_positions.get(5, [])
+            for kind in (8, 19):
+                deck = carrier_offsets[side].get(kind, [])
+                count = len(by_type_positions.get(kind, []))
+                if count:
+                    by_type_positions[kind] = [
+                        [parents[index % len(parents)][axis] +
+                         deck[index // len(parents)][axis] for axis in range(2)]
+                        for index in range(count)
+                    ]
+            positions = [point for kind, _ in ordered_units
+                          for point in by_type_positions[kind]]
         pos_index = 0
         # Allocate ordinary persistent hulls first. Free child counts
         # can change independently without renumbering the career fleet,
@@ -1170,10 +1261,14 @@ def author(args) -> tuple[dict, dict, dict]:
         for kind, count in sorted(units, key=lambda unit: unit[0] in (8, 19)):
             for ordinal in range(count):
                 ship = copy.deepcopy(blueprints[(side, kind)])
-                ship["entity_id"] = (
-                    authored_ids[side][kind][ordinal]
-                    if side in authored_ids else ship_id
-                )
+                if side in authored_ids and kind not in (8, 19):
+                    entity_id = authored_ids[side][kind][ordinal]
+                    if entity_id in assigned_ids:
+                        raise ValueError("duplicate authored physical ship identity")
+                    assigned_ids.add(entity_id)
+                else:
+                    entity_id = next_ship_identity()
+                ship["entity_id"] = entity_id
                 ship["position"] = positions[pos_index]
                 ship["user_controlled"] = side in controlled
                 if ship.get("persistent_fleet"):
@@ -1186,7 +1281,6 @@ def author(args) -> tuple[dict, dict, dict]:
                 by_side[side].append(ship)
                 new_ships.append(ship)
                 pos_index += 1
-                ship_id += 1
 
     # Free CarrierShip instances share the parent's durable FleetShip,
     # but are individually authored physical entities. Distribute each
