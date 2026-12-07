@@ -2139,10 +2139,11 @@ cannot remove the last squad unless it also creates replacement squads.
 Mission triggers and reinforcement plans must reference squads that
 remain in the authored scene.
 
-Cloned squads instantiate exact ordinary hulls and standalone Barge,
-Fire Barge and Yellow Jacket specialists, including their authored weapons,
-targeting, visibility and formation templates, under *new* ship/squad IDs.
-Copied Bomb weapons receive fresh identities. Clones receive fresh
+Cloned squads instantiate exact ordinary hulls and self-contained Barge,
+Fire Barge, Yellow Jacket, Scout and Queen specialists, including their
+authored weapons, spawn prefabs, targeting, visibility and formation
+templates, under *new* ship/squad IDs. Copied Bomb weapons receive fresh
+identities, and Scout/Queen ability timers start fresh. Clones receive fresh
 nonpersistent fleet records; the originals remain in the game. The
 `ship_ids` array must match the number of source squad members, and all
 new ship IDs must exceed the imported world's highest entity ID. New squad

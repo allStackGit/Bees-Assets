@@ -4840,15 +4840,18 @@ impl NativePhysicalScene {
                     NativeAuthoredEntity::Ship(ship) if ship.entity_id == source_id => Some(ship),
                     _ => None,
                 }).ok_or(invalid("native clone template ship is missing"))?;
-                // Standalone Barge specialists have no parent or child
-                // ownership to remap. Their exact Bomb contact geometry and
-                // power are copied below with a fresh weapon identity.
-                // Strikers, Scouts, Queens, policy ships and Carrier children
-                // retain distinct live lifecycle ownership and stay excluded.
+                // These self-contained gameplay specialists own their
+                // ability lifecycle directly. Bomb specialists get fresh
+                // weapon identities below; Scout/Queen runtime resources are
+                // reset after copying their exact authored prefab contracts.
+                // Strikers, policy ships and Carrier children retain distinct
+                // controller or parent ownership and stay excluded.
                 let standalone_special = matches!(
                     (source.ship_type, source.special.as_ref()),
                     (0, Some(NativeAuthoredShipSpecial::Barge { .. })) |
                     (10, Some(NativeAuthoredShipSpecial::FireBarge { .. })) |
+                    (17, Some(NativeAuthoredShipSpecial::Queen { .. })) |
+                    (18, Some(NativeAuthoredShipSpecial::Scout { .. })) |
                     (22, Some(NativeAuthoredShipSpecial::YellowJacket { .. }))
                 );
                 let ordinary_ship = source.special.is_none() &&
@@ -4859,7 +4862,7 @@ impl NativePhysicalScene {
                     source.motion.is_moving || source.motion.has_target_coordinates ||
                     source.motion.body_velocity.length_squared() != 0.0
                 {
-                    return Err(invalid("native squad clones require stationary ordinary ships or standalone Barge specialists, not policy ships or carrier-linked children"));
+                    return Err(invalid("native squad clones require stationary ordinary ships or self-contained gameplay specialists, not policy ships or carrier-linked children"));
                 }
                 if clone.count_as_fleet_value && !self.fleet.get(source_id)
                     .is_some_and(|value| value.has_persistent_fleet_value)
@@ -4878,6 +4881,20 @@ impl NativePhysicalScene {
                 new_ship.motion.position = position;
                 new_ship.fleet_ship_id =
                     clone.count_as_fleet_value.then_some(new_id);
+                match &mut new_ship.special {
+                    Some(NativeAuthoredShipSpecial::Scout {
+                        dropped, remaining_cooldown_seconds, ..
+                    }) => {
+                        *dropped = 0;
+                        *remaining_cooldown_seconds = 0.0;
+                    }
+                    Some(NativeAuthoredShipSpecial::Queen { minions, initial }) => {
+                        *initial = bees_sim::combat_world::QueenSpawnInitialState::fresh(
+                            &minions.physical,
+                        );
+                    }
+                    _ => {}
+                }
                 if let Some(weapon) = &mut new_ship.special_weapon {
                     let weapon_id = next_clone_weapon_id;
                     if weapon_id <= 0 || weapon_id == i64::MAX ||
