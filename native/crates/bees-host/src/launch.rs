@@ -180,6 +180,10 @@ struct LevelConfig {
     episode_seeds: Option<Vec<u64>>,
     #[serde(default)]
     model_slots: HashMap<u8, u32>,
+    /// Optional source DecisionRequester periods for policy controllers,
+    /// selected by the model slot recorded in the live policy binding.
+    #[serde(default)]
+    decision_period_by_model_slot: BTreeMap<u32, u32>,
     /// Omit only for a game Level without MA-POCA group rewards.
     groups: Option<GroupConfig>,
     extraction: Option<ExtractionConfig>,
@@ -1257,7 +1261,10 @@ fn make_setup(
         entity_id_allocator: Arc::clone(&next_id),
         broadphase_cell_size: config.broadphase_cell_size,
         decision_period: period,
-        decision_period_by_model_slot: Default::default(),
+        decision_period_by_model_slot: level.decision_period_by_model_slot.iter()
+            .filter_map(|(&slot, &period)|
+                std::num::NonZeroU32::new(period).map(|period| (slot, period)))
+            .collect(),
         initial_full_asteroids: usize::from(level.initial_full_asteroids),
         collision_asteroid_timer: level.collision_asteroid_timer,
         groups,
@@ -14682,7 +14689,10 @@ fn run_battle(
         if level.level_id <= 0 || level.world_id == 0 ||
             !level_ids.insert(level.level_id) ||
             !world_ids.insert(level.world_id) ||
-            !level.model_slots.values().all(|slot| declared.contains(slot))
+            !level.model_slots.values().all(|slot| declared.contains(slot)) ||
+            level.decision_period_by_model_slot.iter().any(|(&slot, &period)|
+                !declared.contains(&slot) || period == 0
+            )
         {
             return Err(invalid("duplicate/invalid Level or missing real model slot").into());
         }

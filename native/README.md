@@ -2453,9 +2453,14 @@ The single JSON configuration file requires:
   Each target manifest must have verified artifacts and the same
   model slot IDs. Failed changes abort the unfinished run.
 - `levels`: a nonempty array of `{scene, world_id, level_id, seed,
-  model_slots, groups?}`. Each scene is an exported **initial** Level;
+  model_slots, decision_period_by_model_slot?, groups?}`. Each scene is an exported **initial** Level;
   both IDs must be unique and positive, and `model_slots` maps exact
   Unity policy-team IDs (`"0"`/`"1"`) to verified manifest slots.
+  `decision_period_by_model_slot` optionally maps verified model slot IDs to
+  positive fixed-step periods, overriding the run-wide `decision_period` for
+  every controller using that slot, including later admissions. For example,
+  `{ "3": 1, "7": 5 }` keeps slot 3 on every step and runs slot 7 every
+  fifth step. Omitted slots use `decision_period`.
   Current schema-23 exports record actual participating Unity Agent instance
   IDs, source ship bindings and episode number; the runner derives `groups`
   automatically. If supplied, `groups` must match that source record exactly.
