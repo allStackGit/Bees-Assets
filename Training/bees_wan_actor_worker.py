@@ -417,7 +417,7 @@ class LocalInferencePool:
         order. A refused borrower is reissued exactly once on the primary.
         """
         from multiprocessing.connection import wait
-        ready_results = []
+        delivered = False
         deadline = time.monotonic()+max(0.0,timeout)
         while self._async_waves:
             now = time.monotonic()
@@ -427,7 +427,7 @@ class LocalInferencePool:
                       if client is not None and self._owner_pending(client)}
             if not active:
                 raise RuntimeError("Outstanding inference wave has no owner.")
-            remaining = max(0.0,deadline-now) if not ready_results else 0.0
+            remaining = max(0.0,deadline-now) if not delivered else 0.0
             ready = wait(list(active),timeout=remaining)
             if not ready:
                 break
@@ -459,8 +459,11 @@ class LocalInferencePool:
                 del wave["owners"][index]
                 if not wave["owners"]:
                     del self._async_waves[wave_id]
-                ready_results.append((wave_id,index,output))
-        return ready_results
+                # Dispatch this completed cohort immediately, before
+                # consuming another socket frame. The caller owns manager
+                # state, so no additional worker or synchronization is needed.
+                delivered = True
+                yield wave_id,index,output
 
     def iter_results(self, requests):
         """Stream ready cohorts independently, preserving exact request indices."""
