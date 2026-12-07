@@ -146,6 +146,66 @@ namespace Assets.Scripts.Levels
             _arenaRoutines.RemoveAll(routine => routine.Canceled);
         }
 
+        // Snapshot identities before advancing anything: collision and
+        // weapon callbacks can return a pooled object and spawn a replacement
+        // during the same tick. Never tick the new lifecycle through a stale entry.
+        private readonly List<(Assets.Scripts.Entities.Ships.Ship Ship, long Id)> _arenaTickShips =
+            new List<(Assets.Scripts.Entities.Ships.Ship, long)>();
+        private readonly List<(Assets.Scripts.Entities.Projectiles.Projectile Projectile, long Id)> _arenaTickProjectiles =
+            new List<(Assets.Scripts.Entities.Projectiles.Projectile, long)>();
+        internal bool IsAdvancingArenaFixedScripts { get; private set; }
+
+        internal void AdvanceArenaFixedScripts()
+        {
+            if (!HasOwnedSimulationClock || IsAdvancingArenaFixedScripts || State == null)
+                throw new InvalidOperationException("Arena fixed-step ownership is invalid.");
+
+            IsAdvancingArenaFixedScripts = true;
+            try
+            {
+                _arenaTickShips.Clear();
+                _arenaTickProjectiles.Clear();
+                foreach (var ship in State.GetShips())
+                    if (ship != null && !ship.IsDead && ship.isActiveAndEnabled)
+                        _arenaTickShips.Add((ship, ship.Id));
+                foreach (var projectile in State.Projectiles)
+                    if (projectile != null && !projectile.IsDead && projectile.isActiveAndEnabled)
+                        _arenaTickProjectiles.Add((projectile, projectile.Id));
+
+                foreach (var entry in _arenaTickShips)
+                {
+                    var ship = entry.Ship;
+                    if (ship == null || ship.Level != this || ship.Id != entry.Id ||
+                        ship.IsDead || !ship.isActiveAndEnabled)
+                        continue;
+                    ship.AdvanceArenaFixedScripts();
+                }
+                foreach (var entry in _arenaTickShips)
+                {
+                    var ship = entry.Ship;
+                    if (ship == null || ship.Level != this || ship.Id != entry.Id ||
+                        ship.IsDead || !ship.isActiveAndEnabled)
+                        continue;
+                    foreach (var turret in ship.Turrets)
+                        if (turret != null && turret.isActiveAndEnabled)
+                            turret.AdvanceArenaFixedScripts();
+                }
+                foreach (var entry in _arenaTickProjectiles)
+                {
+                    var projectile = entry.Projectile;
+                    if (projectile != null && projectile.Level == this && projectile.Id == entry.Id &&
+                        !projectile.IsDead && projectile.isActiveAndEnabled)
+                        projectile.AdvanceArenaFixedScripts();
+                }
+            }
+            finally
+            {
+                IsAdvancingArenaFixedScripts = false;
+                _arenaTickShips.Clear();
+                _arenaTickProjectiles.Clear();
+            }
+        }
+
         private readonly List<ScaledTimer> _loopTimers = new List<ScaledTimer>();
         void Update()
         {
