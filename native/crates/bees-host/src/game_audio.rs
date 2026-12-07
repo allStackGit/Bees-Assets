@@ -177,10 +177,13 @@ impl Effect {
 struct SoundCue {
     effect: Effect,
     beam_id: Option<i64>,
+    beehive_final_blast: bool,
 }
 
 impl From<Effect> for SoundCue {
-    fn from(effect: Effect) -> Self { Self { effect, beam_id: None } }
+    fn from(effect: Effect) -> Self {
+        Self { effect, beam_id: None, beehive_final_blast: false }
+    }
 }
 
 struct EffectVoice {
@@ -209,8 +212,14 @@ fn queue_frame_effect(
         .min_by_key(|(_, queued)| queued.expect("full effect queue").effect.priority())
         .expect("bounded queue has eight slots").0;
     if effects[lowest].expect("full effect queue").effect.priority() < cue.effect.priority() {
+        let evicted = effects[lowest].expect("full effect queue");
+        if evicted.beehive_final_blast {
+            measurements.beehive_final_blast_sounds_dropped += 1;
+        }
         effects[lowest] = Some(cue);
         measurements.high_priority_frame_cues_preserved += 1;
+    } else if cue.beehive_final_blast {
+        measurements.beehive_final_blast_sounds_dropped += 1;
     }
     measurements.sound_effects_dropped += 1;
 }
@@ -405,8 +414,8 @@ impl NativeGameAudio {
                 continue;
             }
             queue_frame_effect(effects, effects_len,
-                SoundCue { effect: sound.effect, beam_id: None }, &mut self.measurements);
-            self.measurements.beehive_final_blast_sounds_played += 1;
+                SoundCue { effect: sound.effect, beam_id: None,
+                    beehive_final_blast: true }, &mut self.measurements);
         }
     }
 
@@ -792,12 +801,12 @@ impl NativeGameAudio {
         self.play_cue(effect.into());
     }
 
-    fn play_cue(&mut self, cue: SoundCue) {
+    fn play_cue(&mut self, cue: SoundCue) -> bool {
         let effect = cue.effect;
         if cue.beam_id.is_some_and(|id| self.voices.iter().any(|voice| voice.beam_id == Some(id))) {
-            return;
+            return false;
         }
-        let Some(handle) = self.handle.as_ref() else { return };
+        let Some(handle) = self.handle.as_ref() else { return false };
         // The original UIAudioController is independent of the Level's
         // paused combat soundtrack. Dialogue and menu clicks remain
         // audible while a briefing blocks physical gameplay ticks.
@@ -805,24 +814,24 @@ impl NativeGameAudio {
             !matches!(effect, Effect::Button | Effect::Intercom |
                 Effect::Save | Effect::DeleteSquad | Effect::Error))
         {
-            return;
+            return false;
         }
         // Check the clip before taking a channel away from a running sound.
         // A missing source MP3 must never silence an existing voice.
-        let Some(data) = self.effects.get(&effect) else { return };
+        let Some(data) = self.effects.get(&effect) else { return false };
         if self.voices.len() >= MAX_EFFECT_VOICES &&
             self.voices.iter().all(|voice| voice.priority >= effect.priority())
         {
             self.measurements.sound_effects_dropped += 1;
-            return;
+            return false;
         }
         let Ok(source) = Decoder::new(Cursor::new(Arc::clone(data))) else {
             self.measurements.sound_effects_dropped += 1;
-            return;
+            return false;
         };
         let Ok(sink) = Sink::try_new(handle) else {
             self.measurements.sound_effects_dropped += 1;
-            return;
+            return false;
         };
         if self.voices.len() >= MAX_EFFECT_VOICES {
             let lowest = self.voices.iter().enumerate()
@@ -839,6 +848,20 @@ impl NativeGameAudio {
         sink.append(source);
         self.voices.push(EffectVoice { sink, gain, priority: effect.priority(), beam_id: cue.beam_id });
         self.measurements.sound_effects_started += 1;
+        true
+    }
+
+    fn play_frame_cues(&mut self, effects: &[Option<SoundCue>]) {
+        for cue in effects.iter().flatten().copied() {
+            let started = self.play_cue(cue);
+            if cue.beehive_final_blast {
+                if started {
+                    self.measurements.beehive_final_blast_sounds_played += 1;
+                } else {
+                    self.measurements.beehive_final_blast_sounds_dropped += 1;
+                }
+            }
+        }
     }
 
     fn stop_ended_beams(&mut self, mut is_live: impl FnMut(i64) -> bool) {
@@ -1064,7 +1087,9 @@ impl NativeGameAudio {
                 continue;
             }
             queue_frame_effect(
-                &mut effects, &mut effects_len, SoundCue { effect, beam_id }, &mut self.measurements,
+                &mut effects, &mut effects_len,
+                SoundCue { effect, beam_id, beehive_final_blast: false },
+                &mut self.measurements,
             );
         }
         // The fallback still supports earlier hosts that only transmit
@@ -1087,14 +1112,14 @@ impl NativeGameAudio {
                 continue;
             }
             queue_frame_effect(
-                &mut effects, &mut effects_len, SoundCue { effect, beam_id }, &mut self.measurements,
+                &mut effects, &mut effects_len,
+                SoundCue { effect, beam_id, beehive_final_blast: false },
+                &mut self.measurements,
             );
         }
         self.seen_projectiles.retain(|&id, seen|
             *seen == tick || (active_beams.is_some() && beam_is_live(id)));
-        for cue in effects[..effects_len].iter().flatten().copied() {
-            self.play_cue(cue);
-        }
+        self.play_frame_cues(&effects[..effects_len]);
     }
 
     fn observe_remote_warp_gates(&mut self, state: &Value, visible: Aabb) {
@@ -1211,7 +1236,8 @@ impl NativeGameAudio {
                 continue;
             }
             queue_frame_effect(
-                &mut new_effects, &mut new_effects_len, SoundCue { effect, beam_id },
+                &mut new_effects, &mut new_effects_len,
+                SoundCue { effect, beam_id, beehive_final_blast: false },
                 &mut self.measurements,
             );
         }
@@ -1302,9 +1328,7 @@ impl NativeGameAudio {
                 &mut self.measurements,
             );
         }
-        for cue in new_effects[..new_effects_len].iter().flatten().copied() {
-            self.play_cue(cue);
-        }
+        self.play_frame_cues(&new_effects[..new_effects_len]);
     }
 
     fn observe_local_warp_gates(&mut self, combat: &CombatWorld, visible: Aabb) {
