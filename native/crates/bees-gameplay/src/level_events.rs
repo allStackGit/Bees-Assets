@@ -443,6 +443,9 @@ pub struct NativeLevelEventProcessor {
     /// Immutable death-time credit, retained while the dead ship's blast can
     /// still cause damage. Physical ownership and fleet credit stay in sim.
     fire_barge_killers: std::collections::HashMap<i64, FireBargeKiller>,
+    /// Reused to retire attribution as soon as each dead Barge's explosion
+    /// leaves the active projectile set.
+    active_fire_barge_explosions: std::collections::HashSet<i64>,
     credit: NativeCommandCreditLedger,
 }
 
@@ -552,6 +555,7 @@ impl NativeLevelEventProcessor {
         self.failed_commands_drained = staged.delivery.failed_commands_drained;
         self.last_finalized = staged.delivery.last_finalized;
         self.fire_barge_killers = staged.delivery.fire_barge_killers;
+        self.active_fire_barge_explosions.clear();
         // Reusable per-tick scratch never represents a pending ACK.
         self.changes.clear();
         self.finished.clear();
@@ -595,6 +599,7 @@ impl NativeLevelEventProcessor {
             timed_finished: Vec::new(),
             core_damage_owners: Vec::new(),
             fire_barge_killers: std::collections::HashMap::new(),
+            active_fire_barge_explosions: std::collections::HashSet::new(),
             credit: NativeCommandCreditLedger::new(),
         }
     }
@@ -632,6 +637,22 @@ impl NativeLevelEventProcessor {
                 });
             }
         }
+    }
+
+    fn retire_finished_fire_barge_attribution(&mut self, world: &CombatWorld) {
+        if self.fire_barge_killers.is_empty() {
+            return;
+        }
+        self.active_fire_barge_explosions.clear();
+        self.active_fire_barge_explosions.extend(
+            world.render_projectiles()
+                .filter(|(shot, _)| shot.owner.shooter_is_fire_barge)
+                .map(|(shot, _)| shot.owner.shooter_id),
+        );
+        let active_explosions = &self.active_fire_barge_explosions;
+        self.fire_barge_killers.retain(|ship_id, _|
+            active_explosions.contains(ship_id)
+        );
     }
 
     fn damage_command_owners(&self, event: &CombatEvent) -> Option<DamageCommandOwners> {
@@ -2114,6 +2135,7 @@ impl NativeLevelEventProcessor {
             &mut self.failed, &mut self.peak_pending_notifications,
             first_new, completed_tick,
         )?;
+        self.retire_finished_fire_barge_attribution(world);
         self.last_published_timed_tick = Some(completed_tick);
         Ok(())
     }
@@ -2363,6 +2385,7 @@ impl NativeLevelEventProcessor {
         )?;
         self.next_tick = self.next_tick.checked_add(1)
             .expect("monotonic native Level tick exhausted");
+        self.retire_finished_fire_barge_attribution(world);
         self.player_attack_markers.retain(|&(_, ship_id), tick| {
             completed_tick.saturating_sub(*tick) as f32 * dt_seconds < PLAYER_ATTACK_MARKER_SECONDS &&
                 world.ship_body(ship_id).is_some_and(|body| body.active)
