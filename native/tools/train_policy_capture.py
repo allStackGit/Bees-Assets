@@ -957,7 +957,7 @@ def _validate_dynamic_episode(
     )
 
 
-def _dynamic_trajectories(rollout, horizon, behavior_id):
+def _dynamic_trajectories(rollout, horizon, behavior_id, measurements=None):
     """Reconstruct real per-controller decision intervals for late agents.
 
     A Queen child or deployed reinforcement has its own fixed decision
@@ -1028,6 +1028,8 @@ def _dynamic_trajectories(rollout, horizon, behavior_id):
         # Cache only for this decision tick; older frames are never held
         # as a second cross-episode observation store.
         group_status_cache = {}
+        next_group_cache = {}
+        next_group_observation_cache = {}
         for agent, row in frame.items():
             if agent not in learning_agents:
                 continue
@@ -1091,34 +1093,69 @@ def _dynamic_trajectories(rollout, horizon, behavior_id):
                 if done else decision_rows[agent][slot + 1]["observations"]
             )
             next_group = []
-            ending_frame = boundaries.get(next_tick) if done else None
             # Most next actions are only one policy period away. Start from
             # the currently live cohort and add only real admissions in
             # (tick, next_tick], rather than scanning every historical child.
-            future = [
-                mate for mate in members if
-                next_tick == terminal_tick or closing[mate] > next_tick
-            ]
-            for _, mate, mate_team in entering[
-                bisect_right(entry_ticks, tick):bisect_right(entry_ticks, next_tick)
-            ]:
-                if mate_team == team and (
+            next_group_key = team, next_tick
+            future = next_group_cache.get(next_group_key)
+            if future is None:
+                future = [
+                    mate for mate in members if
                     next_tick == terminal_tick or closing[mate] > next_tick
-                ):
-                    future.append(mate)
-            future.sort()
+                ]
+                admitted = entering[
+                    bisect_right(entry_ticks, tick):bisect_right(entry_ticks, next_tick)
+                ]
+                for _, mate, mate_team in admitted:
+                    if mate_team == team and (
+                        next_tick == terminal_tick or closing[mate] > next_tick
+                    ):
+                        future.append(mate)
+                future.sort()
+                next_group_cache[next_group_key] = future
+                if measurements is not None:
+                    measurements["dynamic_next_group_cache_builds"] = (
+                        measurements.get("dynamic_next_group_cache_builds", 0) + 1
+                    )
+                    measurements["dynamic_next_group_members_scanned"] = (
+                        measurements.get("dynamic_next_group_members_scanned", 0) +
+                        len(members) + len(admitted)
+                    )
+            elif measurements is not None:
+                measurements["dynamic_next_group_cache_hits"] = (
+                    measurements.get("dynamic_next_group_cache_hits", 0) + 1
+                )
+            observation_key = team, next_tick, done
+            observations_by_mate = next_group_observation_cache.get(observation_key)
+            if observations_by_mate is None:
+                observations_by_mate = {}
+                for mate in future:
+                    if done:
+                        observation = boundaries[next_tick].get(mate)
+                    else:
+                        indices = decision_ticks[mate]
+                        found = bisect_right(indices, next_tick) - 1
+                        observation = (decision_rows[mate][found]
+                                       if found >= 0 else
+                                       boundaries.get(starts[mate], {}).get(mate))
+                    if observation is not None:
+                        observations_by_mate[mate] = observation
+                next_group_observation_cache[observation_key] = observations_by_mate
+                if measurements is not None:
+                    measurements["dynamic_next_group_observation_cache_builds"] = (
+                        measurements.get("dynamic_next_group_observation_cache_builds", 0) + 1
+                    )
+                    measurements["dynamic_next_group_observation_members_scanned"] = (
+                        measurements.get("dynamic_next_group_observation_members_scanned", 0) +
+                        len(future)
+                    )
+            elif measurements is not None:
+                measurements["dynamic_next_group_observation_cache_hits"] = (
+                    measurements.get("dynamic_next_group_observation_cache_hits", 0) + 1
+                )
             for mate in future:
-                if mate == agent:
-                    continue
-                if ending_frame is not None:
-                    observation = ending_frame.get(mate)
-                else:
-                    indices = decision_ticks[mate]
-                    found = bisect_right(indices, next_tick) - 1
-                    observation = (decision_rows[mate][found]
-                                   if found >= 0 else
-                                   boundaries.get(starts[mate], {}).get(mate))
-                if observation is not None:
+                observation = observations_by_mate.get(mate)
+                if mate != agent and observation is not None:
                     next_group.append([observation["observations"]])
             yield Trajectory(
                 steps, [next_obs], next_group,
@@ -1131,14 +1168,16 @@ def _dynamic_trajectories(rollout, horizon, behavior_id):
         frame.clear()
 
 
-def trajectories(rollouts, horizon, behavior_id):
+def trajectories(rollouts, horizon, behavior_id, measurements=None):
     from mlagents.trainers.trajectory import AgentExperience, AgentStatus, Trajectory
     from mlagents.trainers.torch_entities.action_log_probs import LogProbsTuple
     from mlagents_envs.base_env import ActionTuple
 
     for rollout in rollouts:
         if len(rollout) == 8:
-            yield from _dynamic_trajectories(rollout, horizon, behavior_id)
+            yield from _dynamic_trajectories(
+                rollout, horizon, behavior_id, measurements,
+            )
             continue
         key, teams, frames, closing, boundaries, rewards, learning_agents = rollout
         terminal_tick = max(boundaries)
@@ -1615,7 +1654,10 @@ def main():
                             raise ValueError(
                                 "native mission observation flag is neither zero nor one"
                             )
-            for trajectory in trajectories((rollout,), settings.time_horizon, behavior.behavior_id):
+            for trajectory in trajectories(
+                (rollout,), settings.time_horizon, behavior.behavior_id,
+                capture_stats,
+            ):
                 trainer._process_trajectory(trajectory)
                 terminal_steps += int(trajectory.done_reached)
             trajectory_ingest_wall_seconds += time.perf_counter() - ingest_started
@@ -2043,6 +2085,18 @@ def main():
             capture_stats.get("dynamic_policy_learner_decision_rows", 0),
         "dynamic_policy_peak_live_agents":
             capture_stats.get("dynamic_policy_peak_live_agents", 0),
+        "dynamic_next_group_cache_builds":
+            capture_stats.get("dynamic_next_group_cache_builds", 0),
+        "dynamic_next_group_cache_hits":
+            capture_stats.get("dynamic_next_group_cache_hits", 0),
+        "dynamic_next_group_members_scanned":
+            capture_stats.get("dynamic_next_group_members_scanned", 0),
+        "dynamic_next_group_observation_cache_builds":
+            capture_stats.get("dynamic_next_group_observation_cache_builds", 0),
+        "dynamic_next_group_observation_members_scanned":
+            capture_stats.get("dynamic_next_group_observation_members_scanned", 0),
+        "dynamic_next_group_observation_cache_hits":
+            capture_stats.get("dynamic_next_group_observation_cache_hits", 0),
         "reward_journal_events": capture_stats.get("reward_journal_events", 0),
         "reward_journal_payload_bytes": capture_stats.get("reward_journal_payload_bytes", 0),
         "training_outcomes": {
