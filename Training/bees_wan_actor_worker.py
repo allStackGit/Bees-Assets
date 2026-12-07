@@ -378,7 +378,7 @@ class LocalInferencePool:
                 client.submit("infer-async",wave_id,cohorts)
         return wave_id
 
-    def wait_activity(self, step_queue, timeout):
+    def wait_activity(self, step_queue, timeout, wake_reader=None):
         """Wait on Unity's multiprocessing queue and outstanding GPU sockets.
 
         No receiver thread touches manager state. Return False for an
@@ -395,14 +395,15 @@ class LocalInferencePool:
         active = [client.reply_ready for client in (self.primary,self.secondary)
                   if client is not None and self._owner_pending(client)]
         buffered = bool(getattr(step_queue,"has_buffered",False))
+        wakes = [wake_reader] if wake_reader is not None else []
         if buffered:
-            return not any(conn.poll(0) for conn in active)
-        if not readers and not active:
+            return not any(conn.poll(0) for conn in (*active,*wakes))
+        if not readers and not active and not wakes:
             return False
-        ready = wait([*readers,*active],timeout=max(0.0,timeout))
+        ready = wait([*readers,*active,*wakes],timeout=max(0.0,timeout))
         # An action reply immediately unblocks simulation. Do not let a
         # continuously readable Unity queue starve completed inference.
-        return any(conn in ready for conn in readers) and not any(conn in ready for conn in active)
+        return any(conn in ready for conn in readers) and not any(conn in ready for conn in (*active,*wakes))
 
     def has_ready_reply(self):
         return any(client.reply_ready.poll(0)
@@ -3918,6 +3919,13 @@ class ActorSession:
         self._requested_gather_index = 0
         self._actual_gather_index = 0
         self._upload_queue: queue.Queue = queue.Queue(maxsize=upload_queue_size)
+        # Deferred cohorts are bounded by the completed decisions of workers
+        # that have not been allowed to issue another STEP. The uploader,
+        # not the rollout thread, promotes them when queue space opens.
+        self._deferred_uploads = collections.deque()
+        from multiprocessing import Pipe
+        self._upload_wake_read, self._upload_wake_write = Pipe(duplex=False)
+        self._upload_wake_pending = False
         self._upload_stop = threading.Event()
         # Count queued AND in-flight requests. An empty queue alone does not
         # permit downscale registration while an old worker's upload is in flight.
@@ -4233,6 +4241,8 @@ class ActorSession:
         # interrupt an in-flight request from this shutdown thread.
         if all(not uploader.is_alive() for uploader in self._uploaders):
             self.client.close()
+            self._upload_wake_read.close()
+            self._upload_wake_write.close()
         if self._step_diagnostic_thread is not None:
             self._step_diagnostic_thread.join(timeout=2.0)
         self._rollout_profiler.maybe_report(force=True)
@@ -4465,6 +4475,8 @@ class ActorSession:
             print("[Bees WAN actor] Using lightweight spawned Unity communicators.", flush=True)
         else:
             self.manager = SubprocessEnvManager(factory, options, self.env_count)
+        self.manager._bees_upload_blocked_workers = self._blocked_upload_workers
+        self.manager._bees_upload_wake_reader = self._upload_wake_read
         if self._local_inference is not None:
             self.manager._bees_async_inference_allowed = lambda: (
                 self._allow_early_dispatch() and not self.stop.is_set()
@@ -5073,6 +5085,12 @@ class ActorSession:
             _drain_queue(self._upload_queue)
             return
         with upload_lock:
+            while self._deferred_uploads:
+                removed,_ = self._deferred_uploads.popleft()
+                self._record_discarded_trajectories('queue_flushed', removed.get('trajectories', ()))
+                self._upload_pending_workers.pop(id(removed), None)
+                self._upload_pending -= 1
+            self._signal_upload_space_locked()
             while True:
                 try:
                     removed = self._upload_queue.get_nowait()
@@ -5113,6 +5131,7 @@ class ActorSession:
                         first = self._upload_queue.get(timeout=0.5)
                     except queue.Empty:
                         continue
+                    self._promote_deferred_uploads()
 
                 candidate = additional = batch = None
                 batches = [first]
@@ -5130,6 +5149,7 @@ class ActorSession:
                 while len(batches) < MAX_COALESCED_UPLOAD_BATCHES:
                     try:
                         candidate = self._upload_queue.get_nowait()
+                        self._promote_deferred_uploads()
                     except queue.Empty:
                         remaining = coalesce_deadline - time.monotonic()
                         if (steps >= 512 or remaining <= 0 or self.stop.is_set()
@@ -5138,6 +5158,7 @@ class ActorSession:
                             break
                         try:
                             candidate = self._upload_queue.get(timeout=remaining)
+                            self._promote_deferred_uploads()
                         except queue.Empty:
                             break
                     additional = candidate["trajectories"]
@@ -5215,61 +5236,63 @@ class ActorSession:
             return
         raise RuntimeError(f"WAN actor background task failed: {type(error).__name__}: {error}") from error
 
-    def _enqueue_upload(self, payload: Mapping[str, Any]) -> bool:
-        # Register the outstanding upload BEFORE publishing to the queue, so
-        # concurrent consumers cannot falsely signal that all uploads drained.
-        upload_lock = getattr(self, "_upload_pending_lock", None)
-        if upload_lock is not None:
-            maximum_worker = -1
-            for trajectory in payload.get("trajectories", ()):
-                agent_id = getattr(trajectory, "agent_id", "")
-                prefix = agent_id.removeprefix("agent_").split("-", 1)[0] if isinstance(agent_id, str) else ""
-                if not isinstance(agent_id, str) or not agent_id.startswith("agent_") or not prefix.isdigit():
-                    raise RuntimeError("Cannot track an upload with an invalid global worker identity.")
-                maximum_worker = max(maximum_worker, int(prefix))
-            with upload_lock:
-                self._upload_pending += 1
-                self._upload_pending_workers[id(payload)] = maximum_worker
-                self._upload_idle.clear()
-        accepted = False
-        try:
-            while not self.stop.is_set():
-                put_started = time.perf_counter()
+    def _signal_upload_space_locked(self):
+        if not self._upload_wake_pending:
+            self._upload_wake_write.send_bytes(b"r")
+            self._upload_wake_pending = True
+
+    def _blocked_upload_workers(self):
+        with self._upload_pending_lock:
+            if self._upload_wake_pending:
+                self._upload_wake_read.recv_bytes()
+                self._upload_wake_pending = False
+            return {worker for _, workers in self._deferred_uploads for worker in workers}
+
+    def _promote_deferred_uploads(self):
+        with self._upload_pending_lock:
+            promoted = False
+            while self._deferred_uploads:
+                payload,_ = self._deferred_uploads[0]
                 try:
-                    self._upload_queue.put(payload, timeout=0.5)
-                    accepted = True
-                    if getattr(self, "_throughput_lock", None) is not None:
-                        step_count = _trajectory_step_count(payload.get("trajectories", ()))
-                        with self._throughput_lock:
-                            self._staged_steps_total += step_count
-                    return True
+                    self._upload_queue.put_nowait(payload)
                 except queue.Full:
-                    # Local queue is full: preserve every trajectory and report
-                    # progress while waiting for uploader capacity.
-                    self._report_runtime_progress()
-                    self._write_throughput_metrics()
-                    self._raise_thread_error()
-                    if (
-                        self._session_changed.is_set()
-                        or self._state_changed.is_set()
-                        or self._stale.is_set()
-                    ):
-                        return False
-                finally:
-                    profiler = getattr(self, "_rollout_profiler", None)
-                    if profiler is not None:
-                        profiler.observe(
-                            "upload_queue_wait", time.perf_counter() - put_started
-                        )
-                        profiler.maybe_report()
+                    break
+                self._deferred_uploads.popleft()
+                promoted = True
+            if promoted:
+                self._signal_upload_space_locked()
+
+    def _enqueue_upload(self, payload: Mapping[str, Any]) -> bool:
+        if self.stop.is_set():
             return False
-        finally:
-            if not accepted and upload_lock is not None:
-                with upload_lock:
-                    self._upload_pending -= 1
-                    self._upload_pending_workers.pop(id(payload), None)
-                    if self._upload_pending == 0:
-                        self._upload_idle.set()
+        workers = set()
+        maximum_worker = -1
+        for trajectory in payload.get("trajectories", ()):
+            agent_id = getattr(trajectory, "agent_id", "")
+            prefix = agent_id.removeprefix("agent_").split("-", 1)[0] if isinstance(agent_id, str) else ""
+            if not isinstance(agent_id, str) or not agent_id.startswith("agent_") or not prefix.isdigit():
+                raise RuntimeError("Cannot track an upload with an invalid global worker identity.")
+            worker = int(prefix)
+            maximum_worker = max(maximum_worker, worker)
+            workers.add(worker-self.worker_offset)
+        if not workers:
+            # A ghost-only cohort has no per-worker identity. Bound it by
+            # withholding new steps from the currently registered workers.
+            workers.update(w.worker_id for w in self.manager.env_workers)
+        with self._upload_pending_lock:
+            self._upload_pending += 1
+            self._upload_pending_workers[id(payload)] = maximum_worker
+            self._upload_idle.clear()
+            if self._deferred_uploads:
+                self._deferred_uploads.append((payload, workers))
+            else:
+                try:
+                    self._upload_queue.put_nowait(payload)
+                except queue.Full:
+                    self._deferred_uploads.append((payload, workers))
+        with self._throughput_lock:
+            self._staged_steps_total += _trajectory_step_count(payload.get("trajectories", ()))
+        return True
 
     def _prepare_upload_trajectories(self, trajectories: List[Any]) -> tuple[List[Any], int, Optional[int]]:
         # Legacy actors send both teams; elastic actors override this method
@@ -5396,13 +5419,13 @@ class ActorSession:
                     "trajectory_processing", time.perf_counter() - process_started
                 )
             self._report_runtime_progress()
-            # Issue next actions while the upload queue can still accept
-            # work. A pending resize must retain the original order: enqueue
-            # completed trajectories, then retire/register the worker range.
+            # Publish completed cohorts before dispatching the next STEP.
+            # This no longer waits for queue capacity: only workers owning
+            # deferred experience are withheld, while other workers advance.
+            self._queue_completed_trajectories()
             if self._allow_early_dispatch() and not (
                     self._state_changed.is_set() or self._stale.is_set() or self._session_changed.is_set()):
                 self.manager._queue_steps()
-            self._queue_completed_trajectories()
             self._rollout_profiler.maybe_report()
             self._reconcile_env_count()
 
