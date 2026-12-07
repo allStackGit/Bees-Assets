@@ -18,9 +18,10 @@ using UnityEngine;
 
 /// <summary>
 /// Export SOURCE-owned physical scene inputs from a live Unity Level.
-/// This is NOT a full episode checkpoint: learned visibility, unsupported
-/// projectile histories, campaign command queues, squad lifecycle tokens,
-/// trained-policy state, and reward progress are deliberately not synthesized here.
+/// This is NOT a full episode checkpoint: unsupported projectile histories,
+/// campaign command queues, squad lifecycle tokens, trained-policy state,
+/// and reward progress are deliberately not synthesized here. Faction-wide
+/// learned visibility is captured from the live GameState caches.
 /// A standalone player MoveToPoint command carries its two live timer phases.
 /// </summary>
 internal static class NativePhysicalSceneExporter
