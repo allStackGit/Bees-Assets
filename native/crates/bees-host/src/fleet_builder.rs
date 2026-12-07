@@ -2615,6 +2615,7 @@ fn rebase_generated_terrain_ids(
     for placement in &mut layout.add_map_borders { assign(&mut placement.entity_id)?; }
     for placement in &mut layout.add_static_polygons { assign(&mut placement.entity_id)?; }
     for placement in &mut layout.add_fire_tanks { assign(&mut placement.entity_id)?; }
+    drop(assign);
     for tank in &mut layout.add_fire_tanks {
         if let Some(&replacement) = remapped.get(&tank.linked_obstacle_id) {
             tank.linked_obstacle_id = replacement;
