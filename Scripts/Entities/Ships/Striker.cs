@@ -186,7 +186,7 @@ namespace Assets.Scripts.Entities.Ships
                 if (!Level.Stage.IsTraining)
                 {
                     _bomb = (StrikerBomb)Stage.Pool.GetProjectileFromPool(ConfigData.ProjectileTypes.StrikerBomb);
-                    _bomb.transform.parent = Level.Map.Transform;
+                    Assets.Scripts.Levels.Level.AttachArenaObject(_bomb.transform, Level.Map.Transform);
                     _bomb.Setup(Level, Bomb, this, ContactedShip, ContactedShip.GetRandomPointOnShip(GetPosition()), 0, 0, Bomb.Power, ContactedShip);
                     Bomb.TransferTargetReservation();
                 }
