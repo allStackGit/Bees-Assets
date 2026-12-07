@@ -206,6 +206,9 @@ fn unity_key(code: u16) -> Option<UnityInput> {
         256..=265 => UnityInput::Key(NUMPAD_KEYS[usize::from(code - 256)]),
         282..=296 => UnityInput::Key(FUNCTION[usize::from(code - 282)]),
         8 => UnityInput::Key(Key::Backspace), 9 => UnityInput::Key(Key::Tab),
+        // Unity's Clear key is the center key on the numeric keypad.
+        // minifb exposes that physical key as NumPad5.
+        12 => UnityInput::Key(Key::NumPad5),
         13 => UnityInput::Key(Key::Enter), 27 => UnityInput::Key(Key::Escape),
         19 => UnityInput::Key(Key::Pause),
         32 => UnityInput::Key(Key::Space), 39 => UnityInput::Key(Key::Apostrophe),
