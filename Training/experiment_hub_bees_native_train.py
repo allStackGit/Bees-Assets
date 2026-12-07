@@ -960,7 +960,8 @@ class EventProgress:
                     ("reply_wire_frames","count"),("merge_cpu_seconds","seconds"),
                     ("compact_requests","count"),("compact_agents","count"),
                     ("compact_observation_bytes","bytes"),("compact_observation_dense_bytes","bytes"),
-                    ("prepare_forward_cpu_seconds","seconds"),("output_wait_wall_seconds","seconds"),
+                    ("host_plan_cpu_seconds","seconds"),("prepare_forward_cpu_seconds","seconds"),
+                    ("output_wait_wall_seconds","seconds"),
                     ("output_wait_cpu_seconds","seconds"),("reply_split_cpu_seconds","seconds"),
                 ):
                     value=inference.get(source)
@@ -1076,10 +1077,17 @@ class EventProgress:
                     ("upload_inflight_requests","count"),
                     ("raw_upload_requests_total","count"),("compressed_upload_requests_total","count"),
                     ("upload_serialized_bytes_total","count"),("upload_wire_bytes_total","count"),
+                    ("local_shared_upload_requests_total","count"),("local_shared_upload_bytes_total","count"),
+                    ("upload_deferred_batches","count"),("upload_deferred_batches_total","count"),
+                    ("upload_blocked_workers","count"),
                 ):
                     value=collector.get(source)
                     if type(value) is int and 0<=value<=1e12:
                         metrics[f"collector_{index}_{source}"]={"value":value,"unit":unit}
+                blocked_seconds=collector.get("upload_blocked_worker_seconds_total")
+                if type(blocked_seconds) in (int,float) and 0<=blocked_seconds<=1e12:
+                    metrics[f"collector_{index}_upload_blocked_worker_seconds_total"]={
+                        "value":blocked_seconds,"unit":"seconds"}
                 for source,unit in (
                     ("window_seconds","seconds"),("inference_batches_count","count"),
                     ("inference_agents_total","count"),("inference_batch_max_agents","count"),
