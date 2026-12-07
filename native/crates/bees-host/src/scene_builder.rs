@@ -161,6 +161,8 @@ pub enum NativeAuthoredEntity {
         /// Original source PolygonCollider2D paths in owning obstacle-local
         /// coordinates. Paths stay separate to preserve disjoint islands.
         live_paths: Option<Vec<Vec<Vec2>>>,
+        /// Exact circular collider for custom live Unity obstacles.
+        live_circle: Option<(Vec2, f32)>,
         kills_ships_on_contact: bool,
         source_terrain_visual: Option<u8>,
     },
@@ -761,9 +763,17 @@ impl NativeSceneAssets {
                 }
                 NativeAuthoredEntity::PolygonObstacle {
                     entity_id, obstacle_kind, collision_layer, pose, live_paths,
+                    live_circle,
                     kills_ships_on_contact, source_terrain_visual,
                 } => {
-                    if let Some(paths) = live_paths {
+                    if let Some((offset, radius)) = live_circle {
+                        let pose = pose.ok_or(
+                            NativeSceneBuildError::MissingLivePolygonPose(entity_id)
+                        )?;
+                        combat.spawn_live_circle_obstacle(
+                            entity_id, pose, collision_layer, obstacle_kind, offset, radius,
+                        ).map_err(NativeSceneBuildError::Combat)?;
+                    } else if let Some(paths) = live_paths {
                         let pose = pose.ok_or(
                             NativeSceneBuildError::MissingLivePolygonPose(entity_id)
                         )?;

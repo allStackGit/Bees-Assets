@@ -78,7 +78,7 @@ mod saved_squad_formation;
 mod native_squad_merge;
 pub use saved_squad_formation::{NativeSavedSquadFormation, NativeSquadFormationKind};
 
-const SNAPSHOT_VERSION: u32 = 44;
+const SNAPSHOT_VERSION: u32 = 45;
 
 /// Uranus II scripts six physical MiningAsteroids and then moves each
 /// source-owned collider to a particular location before play. Use the
@@ -1257,6 +1257,12 @@ struct UnityObstacle {
     collider_vertices: Vec<UnityVec2>,
     #[serde(default)]
     collider_paths: Vec<UnityColliderPath>,
+    #[serde(default)]
+    collider_kind: Option<String>,
+    #[serde(default)]
+    circle_offset: UnityVec2,
+    #[serde(default)]
+    circle_radius: f32,
     layer: u8,
     #[serde(default)]
     kills_ships_on_contact: bool,
@@ -3031,10 +3037,17 @@ impl NativePhysicalScene {
                     }
                 }
                 NativeAuthoredEntity::PolygonObstacle {
-                    entity_id, collision_layer, pose, live_paths, ..
+                    entity_id, collision_layer, pose, live_paths, live_circle, ..
                 } => {
                     let catalog = assets.polygon_catalog();
-                    if let Some(paths) = live_paths {
+                    if let Some((offset, radius)) = live_circle {
+                        let position = pose.ok_or(invalid("Stage circle lacks its world transform"))?;
+                        let shape = ShipShape::Circle { offset: *offset, radius: *radius };
+                        bees_sim::physics::ObstacleBody::new(
+                            *entity_id, position, *collision_layer, shape,
+                            Vec2::ZERO, 0.0,
+                        ).map_err(|_| invalid("Stage circle collider is invalid"))?
+                    } else if let Some(paths) = live_paths {
                         let position = pose.ok_or(invalid(
                             "Stage polygon lacks its world transform",
                         ))?;
@@ -5199,6 +5212,7 @@ impl NativePhysicalScene {
                     rotation_degrees: placement.rotation_degrees,
                 }),
                 live_paths: placement.resolved_paths(polygons)?,
+                live_circle: None,
                 source_terrain_visual: placement.source_terrain_visual,
             });
         }
@@ -7203,6 +7217,35 @@ impl NativePhysicalScene {
                         collision_layer: obstacle.layer,
                         pose: Some(pose),
                         live_paths: Some(paths),
+                        live_circle: None,
+                        kills_ships_on_contact: obstacle.kills_ships_on_contact,
+                        source_terrain_visual: None,
+                    }
+                },
+                "circle" => {
+                    if obstacle.layer >= 32 || obstacle.collider_kind.as_deref() != Some("circle") ||
+                        !obstacle.circle_offset.into_vec().is_finite() ||
+                        !obstacle.circle_radius.is_finite() || obstacle.circle_radius <= 0.0
+                    {
+                        return Err(NativeSnapshotError::InvalidObstacle(obstacle.entity_id));
+                    }
+                    let obstacle_kind = if obstacle.is_map_border == Some(true) {
+                        ObstacleKind::MapBorder
+                    } else {
+                        ObstacleKind::StaticObstacle
+                    };
+                    if obstacle_kind == ObstacleKind::StaticObstacle {
+                        source_static_discovery_values.insert(
+                            obstacle.entity_id, source_static_health,
+                        );
+                    }
+                    NativeAuthoredEntity::PolygonObstacle {
+                        entity_id: obstacle.entity_id,
+                        obstacle_kind,
+                        collision_layer: obstacle.layer,
+                        pose: Some(pose),
+                        live_paths: None,
+                        live_circle: Some((obstacle.circle_offset.into_vec(), obstacle.circle_radius)),
                         kills_ships_on_contact: obstacle.kills_ships_on_contact,
                         source_terrain_visual: None,
                     }

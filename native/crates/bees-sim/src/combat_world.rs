@@ -5308,6 +5308,22 @@ impl CombatWorld {
         self.add_obstacle(obstacle, body)
     }
 
+    /// Spawn a live Unity circle without requiring a prefab catalog entry.
+    pub fn spawn_live_circle_obstacle(
+        &mut self, entity_id: i64, pose: Pose, layer: u8,
+        kind: ObstacleKind, offset: Vec2, radius: f32,
+    ) -> Result<(), CombatWorldError> {
+        if !matches!(kind, ObstacleKind::StaticObstacle | ObstacleKind::MapBorder) ||
+            !offset.is_finite() || !radius.is_finite() || radius <= 0.0
+        {
+            return Err(CombatWorldError::InvalidObstacle);
+        }
+        let body = ObstacleBody::new(entity_id, pose, layer,
+            ShipShape::Circle { offset, radius }, Vec2::ZERO, 0.0)?;
+        let obstacle = CombatObstacle { entity_id, kind, vitals: None, size_class: 0 };
+        self.add_obstacle(obstacle, body)
+    }
+
     /// Obstacles use the same world-local geometry and collision matrix
     /// as ships and projectiles. Callers MUST supply the actual obstacle
     /// collider: this path never substitutes a bounding-circle heuristic.

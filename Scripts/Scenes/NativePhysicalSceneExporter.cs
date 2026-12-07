@@ -378,6 +378,9 @@ internal static class NativePhysicalSceneExporter
         public float rotation_degrees, angular_velocity_degrees;
         public List<Vector2> collider_vertices = new List<Vector2>();
         public List<SourceColliderPath> collider_paths = new List<SourceColliderPath>();
+        public string collider_kind;
+        public Vector2 circle_offset;
+        public float circle_radius;
     }
 
     [Serializable]
@@ -558,7 +561,7 @@ internal static class NativePhysicalSceneExporter
     [Serializable]
     private sealed class PhysicalScene
     {
-        public int schema_version = 44;
+        public int schema_version = 45;
         public SourceTargetingContext targeting_context;
         public int source_frame_count = Time.frameCount;
         // Stage.Pool.ItemCount is the source's shared next-identity
@@ -2107,10 +2110,19 @@ internal static class NativePhysicalSceneExporter
                 ExportColliderVertices(map, box, entity.position,
                     entity.rotation_degrees, corners, entity.collider_vertices);
             }
+            else if (obstacle.Collider is CircleCollider2D circle)
+            {
+                SourceCollider shape = ExportColliderShape(
+                    map, circle, entity.position, entity.rotation_degrees);
+                entity.kind = "circle";
+                entity.collider_kind = shape.kind;
+                entity.circle_offset = shape.offset;
+                entity.circle_radius = shape.radius;
+            }
             else
             {
                 throw new InvalidOperationException(
-                    "Only primary BoxCollider2D or PolygonCollider2D shapes can be imported: " +
+                    "Only primary BoxCollider2D, PolygonCollider2D or CircleCollider2D shapes can be imported: " +
                     obstacle.name);
             }
         }
