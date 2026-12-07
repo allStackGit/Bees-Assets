@@ -158,6 +158,8 @@ public sealed class NativeEditorArtifactReference
 /// </summary>
 internal static class NativePhysicalSceneExporter
 {
+    private static readonly char[] INVALID_ARTIFACT_PATH_CHARS = { '/', '\\', ':' };
+
     [Serializable]
     private sealed class SourceShip
     {
@@ -1981,10 +1983,7 @@ internal static class NativePhysicalSceneExporter
         Dictionary<string, int> legacyPositions,
         PhysicalCaptureReference capture)
     {
-        if (capture == null || string.IsNullOrEmpty(capture.file) ||
-            Path.GetFileName(capture.file) != capture.file ||
-            capture.file.IndexOfAny(new[] { '/', '\\' }) >= 0 ||
-            !capture.file.EndsWith(".json", StringComparison.Ordinal) ||
+        if (capture == null || !IsArtifactFile(capture.file) ||
             !IsSha256(capture.sha256))
         {
             throw new InvalidDataException(
@@ -1996,9 +1995,9 @@ internal static class NativePhysicalSceneExporter
             !string.IsNullOrEmpty(capture.stage_palette_sha256);
         bool hasBundle = !string.IsNullOrEmpty(capture.bundle_sha256);
         bool completeArtifactRefs =
-            !string.IsNullOrEmpty(capture.physics_matrix_file) &&
+            IsArtifactFile(capture.physics_matrix_file) &&
             IsSha256(capture.physics_matrix_sha256) &&
-            !string.IsNullOrEmpty(capture.stage_palette_file) &&
+            IsArtifactFile(capture.stage_palette_file) &&
             IsSha256(capture.stage_palette_sha256);
         if (((hasMatrix || hasPalette) && !completeArtifactRefs) ||
             (hasBundle && (!completeArtifactRefs || !IsSha256(capture.bundle_sha256) ||
@@ -2053,6 +2052,14 @@ internal static class NativePhysicalSceneExporter
                 return false;
         }
         return true;
+    }
+
+    private static bool IsArtifactFile(string file)
+    {
+        return !string.IsNullOrEmpty(file) &&
+            Path.GetFileName(file) == file &&
+            file.IndexOfAny(INVALID_ARTIFACT_PATH_CHARS) < 0 &&
+            file.EndsWith(".json", StringComparison.Ordinal);
     }
 
     private static void WriteSnapshotAtomically(string path, byte[] bytes, bool replaceExisting)
