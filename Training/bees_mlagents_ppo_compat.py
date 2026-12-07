@@ -4243,7 +4243,7 @@ def _prepare_poca_observation_chunk(policy, buffer, *, recovery=False, memory_av
             if lookups is not None:
                 pool = CompactObservationPool.from_rows(
                     row_ids,BEES_OBSERVATION_SIZE,max_bytes=bound,table=table,
-                    require_savings=not recovery)
+                    require_savings=False)
                 if pool is not None:
                     return _prepare_poca_compact_chunk(
                         policy,pool,count,lookups,bound,table=table,row_ids=row_ids)
@@ -4262,8 +4262,11 @@ def _prepare_poca_observation_chunk(policy, buffer, *, recovery=False, memory_av
     if any(not isinstance(row,(np.ndarray,CompactObservationRow,CollectorObservation)) or row.dtype!=np.float32
            or row.shape!=(BEES_OBSERVATION_SIZE,) for row in rows):
         return None
+    # Supported Bees rows benefit from direct structured-feature gathering
+    # even when the block representation is not 25% smaller. A compression
+    # ratio is not a reason to reconstruct a full-width PPO cache.
     pool = CompactObservationPool.from_rows(rows,BEES_OBSERVATION_SIZE,max_bytes=bound,
-                                            require_savings=not recovery)
+                                            require_savings=False)
     if pool is None:
         return None
     return _prepare_poca_compact_chunk(policy,pool,count,lookups,bound)
@@ -10872,12 +10875,6 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         staged = trainer._bees_poca_staged_trajectories
         if not staged:
             return
-        cpus, available = _poca_cpu_resources()
-        from bees_runtime_capacity import poca_stage_workers
-        lanes = poca_stage_workers(cpus)
-        if (lanes < 2 or available is None or available < 1024**3
-                or len(getattr(trainer, "_bees_poca_preparation", ())) >= lanes):
-            return
         buffers, parts = [], []
         count = 0
         closed = False
@@ -10902,6 +10899,14 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 closed = True
                 break
         if not closed or not buffers:
+            return
+        # Only probe host/cgroup resources once there is useful work to
+        # submit. The trainer can poll an incomplete FIFO cohort frequently.
+        cpus,available = _poca_cpu_resources()
+        from bees_runtime_capacity import poca_stage_workers
+        lanes = poca_stage_workers(cpus)
+        if (lanes<2 or available is None or available<1024**3
+                or len(getattr(trainer,"_bees_poca_preparation",()))>=lanes):
             return
         limits = {key: max(part["limits"][key] for part in parts)
                   for key in parts[0]["limits"]}
@@ -11015,10 +11020,17 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         if update is not None:
             _schedule_poca_value_input(trainer, trainer.get_step,
                                        _poca_bookkeeping_boundary(trainer))
+        # Do not read cgroups, memory.stat and host memory on empty polls.
+        # The ready deque has already been retired above.
+        queue_snapshot = [(q,q.qsize()) for q in trainer.trajectory_queues]
+        if not any(size for _,size in queue_snapshot):
+            return queried
         staging_limit = int(trainer.hyperparameters.buffer_size) + POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES
+        resources = None
         if trainer.threaded and update is None:
             from bees_runtime_capacity import poca_stage_workers
-            cpus, _ = _poca_cpu_resources()
+            resources = _poca_cpu_resources()
+            cpus,_ = resources
             # Keep enough closed cohorts in flight to refill the CPU lanes
             # while the trainer consumes the preceding ready cohort.
             staging_limit = min(staging_limit,
@@ -11040,7 +11052,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         # feed-forward Bees path is independent of live parameters.
         async_prepare = trainer.threaded and compact
         if async_prepare:
-            cpus, available = _poca_cpu_resources()
+            cpus,available = resources if resources is not None else _poca_cpu_resources()
             # Preparation and optimizer input plans use distinct worker
             # pools. Do not serialize the next batch behind active PPO work.
             from bees_runtime_capacity import poca_stage_workers
@@ -11060,8 +11072,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             if executor is None:
                 executor = trainer._bees_poca_stage_executor = PocaExecutor("stage")
 
-        for trajectory_queue in trainer.trajectory_queues:
-            remaining = trajectory_queue.qsize()
+        for trajectory_queue,remaining in queue_snapshot:
             drain = getattr(trajectory_queue, "_bees_drain_trajectories", None)
             while remaining > 0 and staged_experiences+preparing < staging_limit:
                 if update is not None and update.done():
