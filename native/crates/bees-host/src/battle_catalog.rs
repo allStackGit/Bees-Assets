@@ -699,6 +699,7 @@ pub struct CareerMatchResults {
 pub struct CampaignProgress<'a> {
     missions: HashMap<&'a str, MissionProgress>,
     imported_codex: Vec<u8>,
+    imported_campaign_ships: Vec<u8>,
     fleet: HashMap<i64, FleetProgress>,
     squads: HashMap<i64, SquadProgress>,
     battles_without_fleet_data: u64,
@@ -1023,8 +1024,8 @@ impl CampaignProgress<'_> {
     pub fn is_ship_unlocked(
         &self, shop: &BuildableShip,
     ) -> bool {
-        shop.purchasable &&
-            shop.unlocked_after.iter().all(|mission| self.completed(mission))
+        shop.purchasable && (self.imported_campaign_ships.contains(&shop.ship_type) ||
+            shop.unlocked_after.iter().all(|mission| self.completed(mission)))
     }
 
     fn owns_living_factory(&self, side: i32) -> bool {
@@ -3127,6 +3128,7 @@ impl BattleCatalog {
         {
             let imported = super::UnityLibraryProgress::for_career(output, campaign);
             progress.imported_codex = imported.codex_known;
+            progress.imported_campaign_ships = imported.campaign_unlocked_ships.unwrap_or_default();
             progress.imported_scientists_met = imported.has_met_scientists == Some(true);
         }
         let record = |directory: &Path, progress: &mut CampaignProgress<'a>| -> io::Result<()> {

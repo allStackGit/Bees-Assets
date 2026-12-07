@@ -30,6 +30,8 @@ pub(super) struct UnityLibraryProgress {
     pub human_freeplay_unlocked: bool,
     #[serde(default)]
     pub codex_known: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub campaign_unlocked_ships: Option<Vec<u8>>,
     #[serde(default)]
     pub freeplay_visible_ships: [Option<Vec<u8>>; 2],
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -79,6 +81,8 @@ struct SourceProfile {
     visible_codex_bee_ship_types: Vec<String>,
     #[serde(default)]
     visible_codex_human_ship_types: Vec<String>,
+    #[serde(default, rename = "UnlockedCampaignShips")]
+    unlocked_campaign_ships: Vec<String>,
     #[serde(default)]
     player_name: Option<String>,
     #[serde(default, rename = "ShowToolTips")]
@@ -131,6 +135,10 @@ impl UnityLibraryProgress {
             profile.codex_known.iter().any(|&kind|
                 usize::from(kind) >= bees_sim::ship_assets::SHIP_TYPE_COUNT) ||
             profile.codex_known.windows(2).any(|types| types[0] >= types[1]) ||
+            profile.campaign_unlocked_ships.as_ref().is_some_and(|types|
+                types.iter().any(|&kind|
+                usize::from(kind) >= bees_sim::ship_assets::SHIP_TYPE_COUNT) ||
+                types.windows(2).any(|types| types[0] >= types[1])) ||
             profile.freeplay_visible_ships.iter().flatten().any(|types|
                 types.iter().any(|&kind| usize::from(kind) >= bees_sim::ship_assets::SHIP_TYPE_COUNT) ||
                 types.windows(2).any(|kinds| kinds[0] >= kinds[1]))
@@ -222,6 +230,8 @@ impl UnityLibraryProgress {
             .map_err(|error| super::contextual("original ship catalog", error))?;
         let codex_known = Self::codex_types(input.visible_codex_bee_ship_types.iter()
             .chain(&input.visible_codex_human_ship_types), &catalog);
+        let campaign_unlocked_ships = Self::codex_types(
+            input.unlocked_campaign_ships.iter(), &catalog);
         let freeplay_visible_ships = [
             Self::visible_freeplay_types(input.visible_bee_ship_types.as_deref(), &catalog)?,
             Self::visible_freeplay_types(input.visible_human_ship_types.as_deref(), &catalog)?,
@@ -235,6 +245,7 @@ impl UnityLibraryProgress {
             bee_freeplay_unlocked: input.is_bee_free_play_unlocked,
             human_freeplay_unlocked: input.is_human_free_play_unlocked,
             codex_known,
+            campaign_unlocked_ships: Some(campaign_unlocked_ships),
             freeplay_visible_ships,
             fish_tank_unlocked: input.is_fish_tank_unlocked,
             human_challenge_unlocked: input.is_human_challenge_unlocked,
@@ -262,6 +273,9 @@ impl UnityLibraryProgress {
                 {
                     if old.is_none() { old.clone_from(supplied); }
                 }
+                if existing.campaign_unlocked_ships.is_none() {
+                    existing.campaign_unlocked_ships = profile.campaign_unlocked_ships.clone();
+                }
                 // Presentation preferences belong to the imported profile.
                 // A reimport may refresh them without re-seeding the career.
                 if let Some(name) = &profile.commander_name {
@@ -279,6 +293,7 @@ impl UnityLibraryProgress {
                 expected.commander_name.clone_from(&existing.commander_name);
                 expected.campaign_tooltips = existing.campaign_tooltips;
                 expected.mouse_edge_scrolling = existing.mouse_edge_scrolling;
+                expected.campaign_unlocked_ships.clone_from(&existing.campaign_unlocked_ships);
                 expected.has_met_scientists = existing.has_met_scientists;
                 expected.has_seen_carrier_intro = existing.has_seen_carrier_intro;
                 expected.has_seen_build_interface = existing.has_seen_build_interface;
