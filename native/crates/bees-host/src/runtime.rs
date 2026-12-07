@@ -361,6 +361,18 @@ pub struct NativeHostRuntime<M, A, B, S> {
     sink: S,
     sampler: NativeStatusSampler,
     fleet_careers: Option<crate::fleet_inventory::NativeFleetStandings>,
+    source_targeting_scratch: SourceTargetingPulseScratch,
+}
+
+/// Reused at the source's quarter-second command pulse. A live host keeps
+/// the high-water capacity across pulses instead of allocating per World,
+/// request group, and return-home formation every timer beat.
+#[derive(Default)]
+struct SourceTargetingPulseScratch {
+    issue: Vec<(usize, SquadLifetime, u64)>,
+    home: Vec<(usize, SquadLifetime)>,
+    staged: Vec<(SquadLifetime, u64, bees_gameplay::squad_targeting::NativeTargetingRequestInputs)>,
+    home_members: Vec<bees_sim::squad_movement::SquadFormationMember>,
 }
 
 /// Hot policy changes are separate from PPO hyperparameter changes. A
@@ -434,6 +446,7 @@ where
             simulation, driver, model, connection, sink,
             sampler: NativeStatusSampler::new(baseline),
             fleet_careers: None,
+            source_targeting_scratch: SourceTargetingPulseScratch::default(),
         })
     }
 
@@ -1830,6 +1843,21 @@ where
         max_new_requests: usize,
         mut level_is_ready: impl FnMut(i64) -> bool,
     ) -> Result<NativeSourceCommandPulse, HostSourceCommandError> {
+        let mut scratch = std::mem::take(&mut self.source_targeting_scratch);
+        let result = self.issue_due_source_targeting_with_scratch(
+            ready, max_new_requests, &mut level_is_ready, &mut scratch,
+        );
+        self.source_targeting_scratch = scratch;
+        result
+    }
+
+    fn issue_due_source_targeting_with_scratch(
+        &mut self,
+        ready: bool,
+        max_new_requests: usize,
+        level_is_ready: &mut impl FnMut(i64) -> bool,
+        scratch: &mut SourceTargetingPulseScratch,
+    ) -> Result<NativeSourceCommandPulse, HostSourceCommandError> {
         let mut counts = NativeSourceCommandPulse::default();
         if !ready || max_new_requests == 0 {
             return Ok(counts);
@@ -1842,8 +1870,10 @@ where
         // Only lifetime and opponent ID cross preflight. The canonical Level
         // side pair and roster stay together while deriving faction bans.
         // Requests use their ORIGINAL connection allocator.
-        let mut issue = Vec::with_capacity(max_new_requests.min(64));
-        let mut home = Vec::new();
+        scratch.issue.clear();
+        scratch.home.clear();
+        let issue = &mut scratch.issue;
+        let home = &mut scratch.home;
         for index in 0..self.simulation.world_count() {
             let world = self.simulation.world_mut(index)
                 .expect("validated number of registered native worlds");
@@ -1915,9 +1945,9 @@ where
         }
         // Reuse one formation buffer across all home moves on this pulse.
         // A large battle should not allocate one Vec per squad requeue.
-        let mut home_members = Vec::new();
-        for (index, owner) in home {
-            if self.issue_source_return_home(index, owner, &mut home_members)? {
+        let home_members = &mut scratch.home_members;
+        for &(index, owner) in home.iter() {
+            if self.issue_source_return_home(index, owner, home_members)? {
                 counts.home_moves += 1;
             } else {
                 counts.home_unreachable += 1;
@@ -1926,7 +1956,8 @@ where
         // Complete source validation once per World and target-side type
         // mask. Process Worlds and squads in canonical request order;
         // only the existing connection allocates/persists hashes.
-        let mut staged = Vec::new();
+        scratch.staged.clear();
+        let staged = &mut scratch.staged;
         let mut cursor = 0;
         while cursor < issue.len() {
             let index = issue[cursor].0;
