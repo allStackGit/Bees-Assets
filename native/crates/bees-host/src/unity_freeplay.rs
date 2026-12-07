@@ -4677,14 +4677,16 @@ fn prepare_freeplay(
     if !mining { scene_json["mining_asteroids"] = json!([]); }
     let randomize_mining = mining && scene_json["mining_asteroids"].as_array().is_none_or(Vec::is_empty);
     scene_json["randomize_mining_asteroids"] = json!(randomize_mining);
-    // Keep the Unity Level.Reset default explicit in generated native scenes.
-    // A saved source range must not survive when this FreePlay selection has
-    // disabled random mining or selected fixed, authored resource positions.
-    scene_json["mining_asteroid_spawn_count_range"] = if randomize_mining {
-        json!([1, 5])
+    // Preserve a source-authored count range when random mining remains
+    // enabled; otherwise make Unity's Level.Reset default explicit. A range
+    // must not survive after selecting fixed, authored resource positions.
+    if randomize_mining {
+        if !scene_json["mining_asteroid_spawn_count_range"].is_array() {
+            scene_json["mining_asteroid_spawn_count_range"] = json!([1, 5]);
+        }
     } else {
-        Value::Null
-    };
+        scene_json["mining_asteroid_spawn_count_range"] = Value::Null;
+    }
     scene_json["activate_collision_asteroids"] = json!(asteroids);
     scene_json["full_collision_asteroids"] = json!([]);
     scene_json["initial_random_full_asteroids"] = json!(0);
