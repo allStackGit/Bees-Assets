@@ -449,7 +449,7 @@ pub struct NativePolicySourceLedgerCheckpoint {
     recycled_group_agent_ids: BTreeMap<i32, BTreeSet<u64>>,
     next_dynamic_group_agent_id: u64,
     #[serde(default)]
-    decision_period_by_model_slot: BTreeMap<u32, NonZeroU32>,
+    decision_period_by_model_slot: Option<BTreeMap<u32, NonZeroU32>>,
     player: NativePlayerSourceCheckpoint,
     /// Source Stage.ActivateHiveMind can change on an authored mission
     /// cue. Restore the live authority, not only the initial scene flag.
@@ -499,7 +499,6 @@ pub struct NativePolicySourceLedgerPrepared {
     retired_policy_pending: Vec<i64>,
     recycled_group_agent_ids: BTreeMap<i32, BTreeSet<u64>>,
     next_dynamic_group_agent_id: u64,
-    decision_period_by_model_slot: BTreeMap<u32, NonZeroU32>,
     player: NativeSourcePlayerInputs,
     hivemind_active: Option<bool>,
     hivemind_squads: HashMap<SquadLifetime, bees_gameplay::level_host::NativeHiveMindSquadSource>,
@@ -583,7 +582,7 @@ impl NativePolicyOnlyMetadata {
             retired_policy_pending: self.retired_policy_pending.clone(),
             recycled_group_agent_ids: self.recycled_group_agent_ids.clone(),
             next_dynamic_group_agent_id: self.next_dynamic_group_agent_id,
-            decision_period_by_model_slot: self.decision_period_by_model_slot.clone(),
+            decision_period_by_model_slot: Some(self.decision_period_by_model_slot.clone()),
             player: NativePlayerSourceCheckpoint::capture(&self.player, &self.hivemind_squads),
             hivemind_active: self.hivemind_active,
             pluto_finale_positions: self.pluto_finale_positions.clone(),
@@ -614,6 +613,13 @@ impl NativePolicyOnlyMetadata {
         use NativePolicySourceLedgerRestoreError as Error;
         if saved.schema_version != 4 {
             return Err(Error::InvalidVersion);
+        }
+        // The run setup is authoritative for this immutable routing policy.
+        // Older schema-4 checkpoints omit the field and keep using the
+        // current setup; checkpoints that do contain it must match exactly.
+        if saved.decision_period_by_model_slot.as_ref()
+            .is_some_and(|periods| periods != &self.decision_period_by_model_slot) {
+            return Err(Error::InvalidPolicyAgents);
         }
         if saved.exploration.len() != self.sides.len() ||
             saved.exploration.iter().any(|(&side, grid)|
@@ -760,7 +766,6 @@ impl NativePolicyOnlyMetadata {
             retired_policy_pending: saved.retired_policy_pending,
             recycled_group_agent_ids: saved.recycled_group_agent_ids,
             next_dynamic_group_agent_id: saved.next_dynamic_group_agent_id,
-            decision_period_by_model_slot: saved.decision_period_by_model_slot,
             player,
             hivemind_active,
             hivemind_squads,
@@ -794,7 +799,6 @@ impl NativePolicyOnlyMetadata {
         self.retired_policy_pending = staged.retired_policy_pending;
         self.recycled_group_agent_ids = staged.recycled_group_agent_ids;
         self.next_dynamic_group_agent_id = staged.next_dynamic_group_agent_id;
-        self.decision_period_by_model_slot = staged.decision_period_by_model_slot;
         self.player = staged.player;
         self.hivemind_active = staged.hivemind_active;
         self.hivemind_squads = staged.hivemind_squads;
