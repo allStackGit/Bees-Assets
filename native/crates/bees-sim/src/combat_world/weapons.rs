@@ -408,6 +408,34 @@ impl PendingTurretShot {
 }
 
 impl CombatWorld {
+    /// Restore Unity's recurring Turret.TargetingSequence phase and mutable
+    /// fire latch at a scene handoff, preserving the next shot opportunity.
+    pub fn restore_turret_targeting_state(
+        &mut self,
+        ship_id: i64,
+        slot: usize,
+        targeting_passes: u8,
+        ready_to_fire: bool,
+        is_aligned_with_target: bool,
+        target_world: Vec2,
+        timer_elapsed_seconds: f32,
+    ) -> Result<(), CombatWorldError> {
+        if targeting_passes > 3 || !target_world.is_finite() ||
+            !timer_elapsed_seconds.is_finite() || timer_elapsed_seconds < 0.0 {
+            return Err(CombatWorldError::InvalidPolicyTurret);
+        }
+        let mount = self.ship_weapons.get_mut(&ship_id)
+            .and_then(|weapons| weapons.turrets.get_mut(slot))
+            .and_then(Option::as_mut)
+            .ok_or(CombatWorldError::InvalidPolicyTurret)?;
+        mount.state.targeting_passes = targeting_passes;
+        mount.state.ready_to_fire = ready_to_fire;
+        mount.state.is_aligned_with_target = is_aligned_with_target;
+        mount.state.target_world = target_world;
+        mount.timer.elapsed_seconds = timer_elapsed_seconds;
+        Ok(())
+    }
+
     /// Whether this live ship owns an installed turret controller. This is
     /// read from the same mount registry that drives targeting and firing.
     pub fn ship_has_turrets(&self, ship_id: i64) -> bool {

@@ -1069,6 +1069,16 @@ struct UnityTurret {
     projectile_value: f32,
     projectile_speed: f64,
     fire_pattern: String,
+    #[serde(default)]
+    targeting_passes: u8,
+    #[serde(default)]
+    ready_to_fire: bool,
+    #[serde(default)]
+    is_aligned_with_target: bool,
+    #[serde(default)]
+    target_point: UnityVec2,
+    #[serde(default)]
+    targeting_timer_elapsed: f32,
 }
 
 #[derive(Deserialize)]
@@ -6526,7 +6536,13 @@ impl NativePhysicalScene {
                     !weapon.range.is_finite() ||
                     !weapon.rate_of_fire.is_finite() ||
                     !weapon.projectile_value.is_finite() ||
-                    !weapon.projectile_speed.is_finite()
+                    !weapon.projectile_speed.is_finite() ||
+                    weapon.targeting_passes > 3 ||
+                    !weapon.target_point.into_vec().is_finite() ||
+                    !weapon.targeting_timer_elapsed.is_finite() ||
+                    weapon.targeting_timer_elapsed < 0.0 ||
+                    (weapon.rate_of_fire <= 0.0 &&
+                        weapon.targeting_timer_elapsed != 0.0)
                 {
                     return Err(invalid(weapon.slot));
                 }
@@ -6558,6 +6574,11 @@ impl NativePhysicalScene {
                     aim_at_front_of_ship: weapon.aim_at_front_of_ship,
                     range_collider,
                     slot: weapon.slot,
+                    targeting_passes: weapon.targeting_passes,
+                    ready_to_fire: weapon.ready_to_fire,
+                    is_aligned_with_target: weapon.is_aligned_with_target,
+                    target_point: weapon.target_point.into_vec(),
+                    targeting_timer_elapsed: weapon.targeting_timer_elapsed,
                     spec: NativeTurretSpec {
                         weapon_type: weapon.weapon_type,
                         projectile_type: weapon.projectile_type,

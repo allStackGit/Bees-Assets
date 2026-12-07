@@ -205,6 +205,10 @@ internal static class NativePhysicalSceneExporter
         public float initial_rotation_degrees, rotation_rate, range;
         public float rate_of_fire, projectile_value;
         public double projectile_speed;
+        public byte targeting_passes;
+        public bool ready_to_fire, is_aligned_with_target;
+        public Vector2 target_point;
+        public float targeting_timer_elapsed;
         public string fire_pattern;
     }
 
@@ -2231,6 +2235,19 @@ internal static class NativePhysicalSceneExporter
                 throw new InvalidOperationException("Missing actual turret range collider on ship " + ship.Id);
             SourceCollider rangeShape = ExportColliderShape(
                 ship.Level.Map.Transform, range, turret.GetPosition(), turret.Rotation);
+            float targetingTimerElapsed = 0f;
+            if (turret.RateOfFire > 0 &&
+                !turret.TryCopyNativeTargetingTimer(out targetingTimerElapsed))
+            {
+                throw new InvalidOperationException(
+                    "Cannot export a live turret without its targeting timer: " + turret.Id);
+            }
+            if (turret.TargetingPasses < 0 || turret.TargetingPasses > 3 ||
+                !IsFinite(turret.TargetPoint.x) || !IsFinite(turret.TargetPoint.y))
+            {
+                throw new InvalidOperationException(
+                    "Cannot export invalid live turret targeting state: " + turret.Id);
+            }
             entries.Add(new SourceTurret {
                 range_collider = rangeShape,
                 aim_at_front_of_ship = turret.ShouldFireAtFrontOfShip,
@@ -2251,6 +2268,11 @@ internal static class NativePhysicalSceneExporter
                 rate_of_fire = turret.RateOfFire,
                 projectile_value = turret.ProjectileValue,
                 projectile_speed = projectile.Speed,
+                targeting_passes = (byte)turret.TargetingPasses,
+                ready_to_fire = turret.ReadyToFire,
+                is_aligned_with_target = turret.IsAlignedWithTargetPoint,
+                target_point = turret.TargetPoint,
+                targeting_timer_elapsed = targetingTimerElapsed,
                 fire_pattern = pattern
             });
         }

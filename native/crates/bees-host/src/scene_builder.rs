@@ -111,6 +111,11 @@ pub struct NativeAuthoredTurret {
     pub range_collider: Option<NativeTurretRangeSpec>,
     pub slot: usize,
     pub spec: NativeTurretSpec,
+    pub targeting_passes: u8,
+    pub ready_to_fire: bool,
+    pub is_aligned_with_target: bool,
+    pub target_point: Vec2,
+    pub targeting_timer_elapsed: f32,
 }
 
 /// Genuine Level/agent binding. Physical mounts and cease-fire remain on
@@ -999,6 +1004,11 @@ pub(crate) fn spawn_authored_ship(
             combat.configure_turret_range(ship.entity_id, turret.slot, range)
                 .map_err(NativeSceneBuildError::Combat)?;
         }
+        combat.restore_turret_targeting_state(
+            ship.entity_id, turret.slot, turret.targeting_passes,
+            turret.ready_to_fire, turret.is_aligned_with_target,
+            turret.target_point, turret.targeting_timer_elapsed,
+        ).map_err(NativeSceneBuildError::Combat)?;
     }
     Ok((ship.special_weapon.is_some() || ship.special.is_some() ||
         ship.drone_carrier_id.is_some() || rank_alias.is_some())

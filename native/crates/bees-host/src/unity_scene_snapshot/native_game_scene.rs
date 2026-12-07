@@ -1239,6 +1239,11 @@ impl NativePhysicalScene {
                 turrets.push(NativeAuthoredTurret {
                     slot, spec, range_collider,
                     aim_at_front_of_ship: turret.aim_at_front_of_ship,
+                    targeting_passes: 0,
+                    ready_to_fire: false,
+                    is_aligned_with_target: false,
+                    target_point: Vec2::ZERO,
+                    targeting_timer_elapsed: 0.0,
                 });
             }
             if let Some((slot, observed, offset, power)) = bomb_observation {

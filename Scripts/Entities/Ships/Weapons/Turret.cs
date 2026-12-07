@@ -26,6 +26,16 @@ namespace Assets.Scripts.Entities.Ships.Weapons
 
         private ScaledTimer _targetingSequenceTimer = new ScaledTimer();
 
+        public bool TryCopyNativeTargetingTimer(out float elapsed)
+        {
+            elapsed = _targetingSequenceTimer.Elapsed;
+            return RateOfFire > 0 && Level != null &&
+                Level.Timers.Contains(_targetingSequenceTimer) &&
+                !_targetingSequenceTimer.IsCanceled &&
+                Mathf.Abs(_targetingSequenceTimer.Length - TargetingRate) <= 0.0001f &&
+                !float.IsNaN(elapsed) && !float.IsInfinity(elapsed) && elapsed >= 0f;
+        }
+
         public virtual void Create(
             Ship ship,
             ConfigData.WeaponTypes type,
