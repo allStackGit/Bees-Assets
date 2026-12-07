@@ -1277,9 +1277,14 @@ internal static class NativePhysicalSceneExporter
                 level.CurrentLevelOptions.Id == 0 &&
                 squad.Side == ConfigData.Configuration.HumanSide &&
                 members.Count == 1 && members[0].ShipType == ConfigData.ShipTypes.Gunship &&
-                activeAggressive != null &&
+                squad.HasCommand && activeAggressive != null &&
                 activeAggressive.CommandType == ConfigData.CommandTypes.Aggressive &&
+                !activeAggressive.IsDead && !activeAggressive.IsFinalized &&
+                activeAggressive.Level == level && activeAggressive.OutcomeId == 0 &&
+                !activeAggressive.HasStoredOutcomeRecord &&
+                !activeAggressive.HasShootingStrategy &&
                 !activeAggressive.IsHiveMindCommand && aggressiveTarget != null &&
+                !aggressiveTarget.IsDead && aggressiveTarget.Level == level &&
                 aggressiveTarget.Side == ConfigData.Configuration.AISide &&
                 aggressiveTargetMembers != null && aggressiveTargetMembers.Count == 1 &&
                 aggressiveTargetMembers[0].ShipType == ConfigData.ShipTypes.Honeybee &&
