@@ -841,10 +841,12 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
             print("[Bees remote inference] Graph cache retired after GPU memory pressure.", flush=True)
             return _evaluate_structured_inference(policy, decisions, ids)
 
-    def batched_queue_steps(self) -> None:
+    def batched_queue_steps(self, *, submit_before_processing=False) -> None:
         profiler = batched_queue_steps._bees_stage_profiler
         allowed = getattr(self,"_bees_async_inference_allowed",None)
         async_enabled = callable(allowed) and allowed()
+        if submit_before_processing and not async_enabled:
+            return
         if not async_enabled:
             # At a control/resize boundary, do not issue any additional
             # actions from the old wave. Existing Unity steps drain normally.
@@ -884,6 +886,21 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
         for entries in behavior_entries.values():
             for worker,_ in entries:
                 remaining[worker.worker_id] += 1
+        if submit_before_processing:
+            # The completed transition must still be processed on the
+            # rollout thread before any new action is applied. Only submit
+            # immutable, feed-forward GPU requests in this early phase.
+            # Zero-action workers and mixed/direct cohorts use normal dispatch.
+            if not behavior_entries or not all(remaining.values()):
+                return
+            for name in behavior_entries:
+                policy=self.policies[name]
+                binding=getattr(policy,"_bees_shared_inference",None)
+                if (binding is None or policy.use_recurrent
+                        or not callable(getattr(binding[0],"request_many",None))
+                        or not isinstance(policy,TorchPolicy)
+                        and not getattr(policy,"bees_batch_inference_safe",False)):
+                    return
         sent = set()
         streaming = False
 
@@ -987,7 +1004,6 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
         # A ready remote Unity worker need not wait for unrelated policy
         # cohorts on the same actor. Dispatch completed actions immediately.
         streaming = bool(shared_clients) or os.environ.get("BEES_HUB_REMOTE_LEASE") == "1"
-        send_ready()
         # Local frozen opponents can run while the GPU owner processes
         # shared cohorts. Only the rollout thread dispatches actions; no
         # completion is applied until the local portion has been computed.
@@ -996,6 +1012,10 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
             client,cohorts = next(iter(shared_clients.items()))
             async_possible = (callable(getattr(client,"submit_async",None))
                               and len(cohorts)<=16)
+        if submit_before_processing and (not async_possible
+                or len(shared_batches)!=len(behavior_entries)):
+            return
+        send_ready()
         if async_possible:
             waves = getattr(self,"_bees_inference_waves",None)
             if waves is None:
@@ -1018,6 +1038,11 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                 profiler.observe("policy_inference_prepare",time.perf_counter()-started)
                 for _,_,steps,_ in cohorts:
                     profiler.observe_inference_batch(len(steps))
+            if submit_before_processing:
+                # No local cohort, no zero-action worker, and no reply
+                # processing here. The next normal poll applies actions
+                # after AgentProcessor has consumed the previous transition.
+                return
         elif shared_clients:
             # A genuinely unsupported shared cohort retains the synchronous
             # path. Drain older replies before using the same connection.
