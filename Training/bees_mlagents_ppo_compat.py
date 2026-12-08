@@ -2273,12 +2273,18 @@ def _poca_merge_group_action_chunks(chunks, key, size, dtype):
             not all(all(array.shape[1:]==shape and len(array)==part[0]
                         for array in group) for group,part in zip(groups,chunks))):
         return None
-    packed = np.zeros((maximum,size,*shape),dtype=dtype)
+    if len(groups)==1:
+        return tuple(np.ascontiguousarray(array,dtype=dtype) for array in groups[0])
+    # Every live entry is overwritten. Zero only missing group positions
+    # instead of clearing the entire padded allocation first.
+    packed = np.empty((maximum,size,*shape),dtype=dtype)
     start = 0
     for group,part in zip(groups,chunks):
         end = start+part[0]
         for position,array in enumerate(group):
             packed[position,start:end] = array
+        if len(group)<maximum:
+            packed[len(group):,start:end].fill(0)
         start = end
     return tuple(packed)
 
@@ -4716,7 +4722,16 @@ def _build_poca_update_tensor_cache(optimizer, buffer, *, normalized_advantages=
 
     def field_tensor(key, dtype):
         if chunks and all(key in part[1] for part in chunks):
-            return _poca_cpu_tensor(np.concatenate([part[1][key] for part in chunks]), dtype)
+            arrays = [part[1][key] for part in chunks]
+            numpy_dtype = {torch.float32:np.float32,torch.long:np.int64,
+                           torch.bool:np.bool_}[dtype]
+            if len(arrays)==1:
+                return _poca_cpu_tensor(arrays[0],dtype)
+            # Concatenate directly into the final dtype rather than
+            # allocating a wire-dtype batch and converting it afterwards.
+            merged = np.empty((size,*arrays[0].shape[1:]),dtype=numpy_dtype)
+            np.concatenate(arrays,axis=0,out=merged,casting="unsafe")
+            return torch.from_numpy(merged)
         # This cache only supports sequence_length=1 and consumes the whole
         # frozen field. Vendor get_batch() would copy the complete list
         # (including another AgentBufferField wrapper) without padding.
@@ -4740,22 +4755,27 @@ def _build_poca_update_tensor_cache(optimizer, buffer, *, normalized_advantages=
                       if normalized_advantages is None else
                       _poca_cpu_tensor(normalized_advantages,torch.float32))
 
-        old_log_prob_parts = []
-        if BufferKey.CONTINUOUS_LOG_PROBS in buffer:
-            old_log_prob_parts.append(
-                field_tensor(BufferKey.CONTINUOUS_LOG_PROBS, torch.float32)
-            )
-        if BufferKey.DISCRETE_LOG_PROBS in buffer:
-            old_log_prob_parts.append(
-                field_tensor(BufferKey.DISCRETE_LOG_PROBS, torch.float32)
-            )
-        if not old_log_prob_parts:
+        log_keys = [key for key in (BufferKey.CONTINUOUS_LOG_PROBS,
+                                     BufferKey.DISCRETE_LOG_PROBS) if key in buffer]
+        if not log_keys:
             return None
-        old_log_probs = (
-            old_log_prob_parts[0]
-            if len(old_log_prob_parts) == 1
-            else torch.cat(old_log_prob_parts, dim=1)
-        )
+        if (len(log_keys)==2 and chunks
+                and all(all(key in part[1] for key in log_keys) for part in chunks)
+                and all(part[1][key].ndim==2 for part in chunks for key in log_keys)):
+            widths = [chunks[0][1][key].shape[1] for key in log_keys]
+            joined = np.empty((size,sum(widths)),dtype=np.float32)
+            start = 0
+            for count,fields,_ in chunks:
+                end = start+count
+                offset = 0
+                for key,width in zip(log_keys,widths):
+                    joined[start:end,offset:offset+width] = fields[key]
+                    offset += width
+                start = end
+            old_log_probs = torch.from_numpy(joined)
+        else:
+            parts = [field_tensor(key,torch.float32) for key in log_keys]
+            old_log_probs = parts[0] if len(parts)==1 else torch.cat(parts,dim=1)
 
         def group_tensors(key, numpy_dtype, torch_dtype):
             if key not in buffer:

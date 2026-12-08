@@ -415,7 +415,7 @@ def _typed_action_reductions(payload):
     fixed = (BufferKey.CONTINUOUS_ACTION, BufferKey.DISCRETE_ACTION,
              BufferKey.NEXT_CONT_ACTION, BufferKey.NEXT_DISC_ACTION,
              BufferKey.CONTINUOUS_LOG_PROBS, BufferKey.DISCRETE_LOG_PROBS,
-             BufferKey.ACTION_MASK)
+             BufferKey.ACTION_MASK, BufferKey.MASKS)
     ragged = (BufferKey.GROUP_CONTINUOUS_ACTION, BufferKey.GROUP_DISCRETE_ACTION,
               BufferKey.GROUP_NEXT_CONT_ACTION, BufferKey.GROUP_NEXT_DISC_ACTION)
     for trajectory in payload.get("trajectories", ()):
@@ -430,13 +430,25 @@ def _typed_action_reductions(payload):
             if key in ragged and not all(type(row) is list for row in field):
                 continue
             rows = [item for row in field for item in row] if key in ragged else field
-            if not rows or type(rows[0]) is not np.ndarray:
+            if not rows:
                 continue
-            first = rows[0]
-            if (first.dtype.hasobject or not all(type(row) is np.ndarray and
-                    row.shape == first.shape and row.dtype == first.dtype for row in rows)):
-                continue
-            array = np.stack(rows)
+            if key == BufferKey.MASKS:
+                # Feed-forward loss masks are scalar and immutable.
+                array = np.asarray(rows,dtype=np.bool_)
+                if array.ndim!=1:
+                    continue
+            else:
+                if type(rows[0]) is not np.ndarray:
+                    continue
+                first = rows[0]
+                if (first.dtype.hasobject or not all(type(row) is np.ndarray and
+                        row.shape == first.shape and row.dtype == first.dtype for row in rows)):
+                    continue
+                dtype = (np.int64 if key in (BufferKey.DISCRETE_ACTION,BufferKey.NEXT_DISC_ACTION,
+                          BufferKey.GROUP_DISCRETE_ACTION,BufferKey.GROUP_NEXT_DISC_ACTION)
+                         else np.float32)
+                array = np.empty((len(rows),*first.shape),dtype=dtype)
+                array[:] = rows
             lengths = np.asarray([len(row) for row in field], dtype=np.int32) if key in ragged else None
             state = {name: value for name, value in vars(field).items()
                      if name not in ("_bees_typed_array", "_bees_typed_group")}

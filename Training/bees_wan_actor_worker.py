@@ -5385,15 +5385,24 @@ class ActorSession:
                 # at a time. Give its exact cohort a short, bounded window
                 # to amortize serialization, TCP and broker admission. Do
                 # not delay an already substantial request or shutdown.
-                coalesce_window = min(0.05,max(0.005,recent_upload_seconds*0.5))
+                # A local frame has a substantial fixed admission, mapping
+                # and decode cost even though no payload traverses TCP.
+                # Amortize that cost across completed battles. Keep the
+                # same hard step/trajectory bounds and state fences.
+                local_frames = self.client._local_shared_trajectory_upload
+                coalesce_window = (min(0.15,max(0.075,recent_upload_seconds))
+                                   if local_frames else
+                                   min(0.05,max(0.005,recent_upload_seconds*0.5)))
+                target_steps = 1024 if local_frames else 512
+                batch_limit = 64 if local_frames else MAX_COALESCED_UPLOAD_BATCHES
                 coalesce_deadline = time.monotonic() + coalesce_window
-                while len(batches) < MAX_COALESCED_UPLOAD_BATCHES:
+                while len(batches) < batch_limit:
                     try:
                         candidate = self._upload_queue.get_nowait()
                         self._promote_deferred_uploads()
                     except queue.Empty:
                         remaining = coalesce_deadline - time.monotonic()
-                        if (steps >= 512 or remaining <= 0 or self.stop.is_set()
+                        if (steps >= target_steps or remaining <= 0 or self.stop.is_set()
                                 or self._upload_stop.is_set() or self._state_changed.is_set()
                                 or self._stale.is_set() or self._session_changed.is_set()):
                             break
