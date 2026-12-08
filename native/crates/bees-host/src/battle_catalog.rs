@@ -700,6 +700,9 @@ pub struct CampaignProgress<'a> {
     missions: HashMap<&'a str, MissionProgress>,
     imported_codex: Vec<u8>,
     imported_unlocked_ships: Vec<u8>,
+    /// The original Titania II ending permanently reveals and unlocks the
+    /// Carrier on victory, even when a migrated account already owns one.
+    titania_carrier_unlocked: bool,
     fleet: HashMap<i64, FleetProgress>,
     squads: HashMap<i64, SquadProgress>,
     battles_without_fleet_data: u64,
@@ -1025,7 +1028,8 @@ impl CampaignProgress<'_> {
         &self, shop: &BuildableShip,
     ) -> bool {
         shop.purchasable && (self.imported_unlocked_ships.contains(&shop.ship_type) ||
-            shop.unlocked_after.iter().all(|mission| self.completed(mission)))
+            shop.unlocked_after.iter().all(|mission| self.completed(mission)) ||
+            (shop.ship_type == 5 && self.titania_carrier_unlocked))
     }
 
     fn owns_living_factory(&self, side: i32) -> bool {
@@ -3984,6 +3988,13 @@ impl BattleCatalog {
             self.apply_sequenced_edit(&mut progress, receipt.edit)?;
         }
         progress.unspent_minerals()?;
+        progress.titania_carrier_unlocked = self.battles.iter()
+            .filter_map(|battle| battle.mission.as_ref())
+            .any(|mission| {
+                mission.preparation == Some(
+                    bees_host::presentation::NativeCampaignPreparation::TitaniaBeenoculars,
+                ) && progress.latest_victory(&mission.id)
+            });
         Ok(progress)
     }
 
@@ -4052,13 +4063,23 @@ impl BattleCatalog {
     pub fn codex_known_types(&self, progress: &CampaignProgress<'_>) -> Option<Vec<u8>> {
         if self.codex_initial.is_empty() &&
             !self.battles.iter().filter_map(|battle| battle.mission.as_ref())
-                .any(|mission| !mission.codex_reveals.is_empty()) {
+                .any(|mission| !mission.codex_reveals.is_empty() ||
+                    mission.preparation == Some(
+                        bees_host::presentation::NativeCampaignPreparation::TitaniaBeenoculars,
+                    )) {
             return None;
         }
         let mut types = self.codex_initial.clone();
         types.extend_from_slice(&progress.imported_codex);
         for mission in self.battles.iter().filter_map(|battle| battle.mission.as_ref()) {
             let Some(result) = progress.missions.get(mission.id.as_str()) else { continue };
+            if mission.preparation == Some(
+                bees_host::presentation::NativeCampaignPreparation::TitaniaBeenoculars,
+            ) && result.ever_victorious {
+                // Titania2CampaignEndingWithCarrierUnlock always exposes the
+                // Carrier in the source Codex, including idempotent rewards.
+                types.push(5);
+            }
             for reveal in &mission.codex_reveals {
                 if reveal.on.grants_visibility(result) {
                     types.push(reveal.ship_type);
