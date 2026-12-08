@@ -476,6 +476,9 @@ internal static class NativePhysicalSceneExporter
         // Position in the original CurrentShips.GetSavedSquads() list. The
         // campaign Level code selects reinforcement squads by first match.
         public int saved_squad_order = -1;
+        // Source campaign waves may select previously battle-tested Bee
+        // SavedSquads independently of their composition.
+        public int saved_squad_battles_fought = -1;
         public int side;
         public int squad_number;
         public bool is_minion_squad;
@@ -792,7 +795,7 @@ internal static class NativePhysicalSceneExporter
     [Serializable]
     private sealed class PhysicalScene
     {
-        public int schema_version = 67;
+        public int schema_version = 68;
         public SourceTargetingContext targeting_context;
         public int source_frame_count = Time.frameCount;
         // Stage.Pool.ItemCount is the source's shared next-identity
@@ -1462,6 +1465,8 @@ internal static class NativePhysicalSceneExporter
                 item_id = squad.ItemId, side = squad.Side,
                 saved_squad_id = savedSquadId,
                 saved_squad_order = savedSquadOrder,
+                saved_squad_battles_fought = squad.SavedSquad != null
+                    ? squad.SavedSquad.Stats.BattlesFought : -1,
                 squad_number = squad.SquadNumber,
                 is_minion_squad = squad.IsMinionSquad,
                 user_controlled = squad.IsUserControlled,

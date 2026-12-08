@@ -25,9 +25,9 @@ from native_training_artifacts import atomic_json, file_sha256, sync_directory
 # Keep aligned with NativePhysicalScene::SNAPSHOT_VERSION. Version 35 added
 # the complete physical source identity/capability contract; later schema
 # versions remain compatible because the native importer validates each
-# added field according to its source version, including current schema 67.
+# added field according to its source version, including current schema 68.
 FULL_PHYSICAL_SOURCE_SCHEMA_MIN = 35
-FULL_PHYSICAL_SOURCE_SCHEMA_MAX = 67
+FULL_PHYSICAL_SOURCE_SCHEMA_MAX = 68
 
 
 def has_supported_full_physical_schema(scene: dict) -> bool:
@@ -267,11 +267,13 @@ def native_game_run(
     contract = dict(contract)
     source_mission = scene.get("source_level_options_id")
     if ("campaign_dialogue" not in contract or
-            (source_mission in (3, 8) and "survival" not in contract) or
-            (source_mission in (0, 1, 2) and not contract.get("reinforcements")) or
+            (source_mission == 3 and ("survival" not in contract or
+                                      not contract.get("reinforcements"))) or
+            (source_mission == 8 and "survival" not in contract) or
+            (source_mission in (0, 1, 2, 3) and not contract.get("reinforcements")) or
             (source_mission == 0 and not contract.get("scripted_queues"))):
         for field, value in source_campaign_level_contract(scene, contract).items():
-            if (source_mission in (0, 1, 2) and field in ("reinforcements", "scripted_queues")
+            if (source_mission in (0, 1, 2, 3) and field in ("reinforcements", "scripted_queues")
                     and not contract.get(field)):
                 contract[field] = value
             else:
@@ -568,7 +570,8 @@ def _source_saved_squad_selection(
     candidates.sort(key=lambda row: row[0])
     if len({row[0] for row in candidates}) != len(candidates):
         raise ValueError("Original campaign saved squad order is ambiguous")
-    ship_types = {"Honeybee": 14, "Hornet": 15, "Wasp": 21}
+    ship_types = {"Honeybee": 14, "Hornet": 15, "Leafcutter": 16,
+                  "Wasp": 21, "YellowJacket": 22}
     selected = []
     selected_ids = set()
     for name, requested, can_fewer, can_more in specs:
@@ -696,6 +699,93 @@ def _source_pluto_pushback_wave(scene: dict, player_side: int) -> list[dict]:
     selected = _source_saved_squad_selection(scene, 3 - player_side, specs)
     return [{"on_campaign_cue": "pluto_pushback_combat_ready",
              "squad_item_ids": selected, "spawn": spawn, "entry": home}]
+
+
+def _source_pluto_evacuation_waves(scene: dict, player_side: int) -> list[dict]:
+    """Translate Pluto IV's four source timers and SavedSquad selections."""
+    source_file = (Path(__file__).resolve().parents[2] /
+                   "Scripts/Levels/Level.Campaign.Pluto.cs")
+    source = source_file.read_text(encoding="utf-8")
+    start = source.find("public void Pluto4BluerPastures()")
+    end = source.find("\n        }\n    }", start)
+    if start < 0 or end < 0:
+        raise ValueError("Unity Pluto IV source method boundaries are unavailable")
+    method = source[start:end]
+    calls = []
+    cursor = 0
+    marker = "AddReinforcementSquads(new List<SavedSquad>()"
+    while (position := method.find(marker, cursor)) >= 0:
+        opening = method.find("{", position + len(marker))
+        depth = 0
+        closing = None
+        for offset in range(opening, len(method)):
+            depth += (method[offset] == "{") - (method[offset] == "}")
+            if depth == 0:
+                closing = offset
+                break
+        if closing is None:
+            raise ValueError("Unity Pluto IV source squad list is malformed")
+        specs = [(name, int(count), fewer == "true", more == "true")
+            for name, count, fewer, more in re.findall(
+                r"GetSquadByComposition\(this,\s*ConfigData\.ShipTypes\.(\w+),"
+                r"\s*(\d+)(?:,\s*(true|false))?(?:,\s*(true|false))?\)",
+                method[opening + 1:closing],
+            )]
+        calls.append(specs)
+        cursor = closing + 1
+    first_specs = [(name, int(count), fewer == "true", more == "true")
+        for name, count, fewer, more in re.findall(
+            r"GetSquadByComposition\(this,\s*ConfigData\.ShipTypes\.(\w+),"
+            r"\s*(\d+)(?:,\s*(true|false))?(?:,\s*(true|false))?\)",
+            method[method.find("firstSquads.AddRange("):method.find("AddReinforcementSquads(firstSquads,")],
+        )]
+    expected = [
+        [("Honeybee", 2, True, True), ("Wasp", 4, True, True)],
+        [("Honeybee", 2, True, True), ("Wasp", 4, True, False),
+         ("Hornet", 4, True, True)],
+        [("Honeybee", 2, True, True), ("Honeybee", 2, True, True),
+         ("Wasp", 4, True, True), ("Hornet", 4, True, True),
+         ("Hornet", 4, True, True), ("YellowJacket", 4, True, True)],
+        [("Honeybee", 2, True, True), ("YellowJacket", 4, True, True),
+         ("Leafcutter", 2, True, True), ("Leafcutter", 2, True, True)],
+    ]
+    timer_values = [int(value) for _, value in re.findall(
+        r"ScaledTimer\s+wave([234])\s*=\s*new ScaledTimer\(([0-9]+)f", method)]
+    if (first_specs != expected[0] or calls != expected[1:] or len(calls) != 3 or
+            timer_values != [60, 120, 210] or
+            method.count("StartingPositions[ConfigData.Configuration.AISide - 1] + new Vector2(0, 50)") != 2):
+        raise ValueError("Unity Pluto IV source wave composition or schedule changed")
+    homes = scene.get("starting_positions")
+    if not isinstance(homes, list) or len(homes) != 2:
+        raise ValueError("Original Pluto IV needs the source Bee starting position")
+    home = homes[2 - player_side]
+    if isinstance(home, dict):
+        home = [home.get("x"), home.get("y")]
+    if (not isinstance(home, list) or len(home) != 2 or
+            any(type(value) not in (int, float) or not math.isfinite(value)
+                for value in home)):
+        raise ValueError("Original Pluto IV needs a finite source Bee starting position")
+    enemy_side = 3 - player_side
+    veterans = [squad["item_id"] for squad in sorted(scene.get("squads", []),
+        key=lambda row: row.get("saved_squad_order", -1))
+        if squad.get("side") == enemy_side and
+        is_int(squad.get("saved_squad_id"), 1, (1 << 63) - 1) and
+        is_int(squad.get("saved_squad_battles_fought"), 1, (1 << 31) - 1) and
+        squad.get("member_ids")]
+    first_composition = _source_saved_squad_selection(
+        scene, enemy_side, first_specs, set(veterans),
+    )
+    waves = [{"after_seconds": 0.1,
+              "squad_item_ids": veterans + first_composition,
+              "spawn": [home[0], home[1] + 50], "entry": home}]
+    for index, (delay, spawn, entry) in enumerate((
+            (60, [-295, -195], [-185, -170]),
+            (120, [395, 245], [180, 200]),
+            (210, [home[0], home[1] + 50], home)), start=1):
+        selected = _source_saved_squad_selection(scene, enemy_side, expected[index])
+        waves.append({"after_seconds": delay, "squad_item_ids": selected,
+                      "spawn": spawn, "entry": entry})
+    return waves
 
 
 def source_campaign_level_contract(scene: dict, level_contract: dict | None = None) -> dict:
