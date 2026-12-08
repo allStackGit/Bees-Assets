@@ -1704,7 +1704,7 @@ def main() -> None:
         from native_continual_session import load_plan
         args.continual_plan = load_plan(args.continual_release_plan, checkpoint, None,
                                        standalone_round=True)
-        if (args.continual_plan["evaluation_device"] == "cuda:0" and
+        if (args.continual_plan["evaluation_device"].startswith("cuda:") and
                 not args.device.startswith("cuda")):
             parser.error("GPU release evaluation requires a GPU learner allocation")
         result["continual_release_plan"] = args.continual_plan
