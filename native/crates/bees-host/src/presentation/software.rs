@@ -3465,21 +3465,30 @@ impl NativeSoftwareRenderer {
         &self, view: &NativeRenderWorldView<'_>, point: Vec2,
     ) -> Option<(i64, bool)> {
         if !point.is_finite() || !self.fog_visible_at(view, point) { return None; }
-        view.combat.render_ships().filter_map(|(ship, body)| {
+        let mut direct_hit = None;
+        let mut nearby_friendly = None;
+        for (ship, body) in view.combat.render_ships() {
             let position = body.motion.position;
             let distance = (position - point).length_squared();
             let hit = body.input_hit(point, 0.0);
-            if hit.is_none() && (distance > tactical_hud::SQUAD_SELECTION_RADIUS_SQUARED ||
-                !view.roster.owning_squad(ship.entity_id)
-                    .is_some_and(|owner| view.is_local_player_squad(owner)))
-            {
-                return None;
+            if !self.pointer_ship_visible(view, ship.entity_id, position) {
+                continue;
             }
-            self.pointer_ship_visible(view, ship.entity_id, position)
-                .then_some((hit.is_none(), hit, distance, ship.entity_id))
-        }).min_by(|a, b| {
-            a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.total_cmp(&b.2)).then(a.3.cmp(&b.3))
-        }).map(|(nearby, _, _, id)| (id, !nearby))
+            if hit.is_some() {
+                // Unity's RaycastAll pass runs before the five-unit squad
+                // fallback; the last directly hit ship in source order wins.
+                direct_hit = Some(ship.entity_id);
+            } else if distance <= tactical_hud::SQUAD_SELECTION_RADIUS_SQUARED &&
+                view.roster.owning_squad(ship.entity_id)
+                    .is_some_and(|owner| view.is_local_player_squad(owner))
+            {
+                // CheckForSelectingSquad scans the user's ships and keeps
+                // the last squad whose center is within five world units.
+                nearby_friendly = Some(ship.entity_id);
+            }
+        }
+        direct_hit.map(|id| (id, true))
+            .or_else(|| nearby_friendly.map(|id| (id, false)))
     }
 
     fn pointer_ship_visible(&self, view: &NativeRenderWorldView<'_>, ship_id: i64, position: Vec2) -> bool {
