@@ -908,6 +908,43 @@ label.hub-toggle-row > input[type="checkbox"] {
     .hub-controls { gap: 8px; }
 }
 
+/* Curriculum is a compound editor, not a single environment grid cell.
+   Use the existing Design grid, toggle rows, and action bar rhythm. */
+.hub-design-grid > .hub-curriculum-editor { grid-column: 1 / -1; min-width: 0; }
+.hub-curriculum-body, .hub-curriculum-stages {
+    display: grid;
+    gap: 16px 20px;
+    min-width: 0;
+}
+.hub-curriculum-body { margin-top: 14px; }
+.hub-curriculum-body > .muted { margin: 0; }
+.hub-curriculum-body > label { max-width: 520px; }
+.hub-curriculum-fields > label:last-child { grid-column: 1 / -1; }
+.hub-curriculum-fields textarea {
+    min-height: 110px;
+    font-family: monospace;
+    font-size: 13px;
+    line-height: 1.5;
+}
+.hub-curriculum-replay { margin-top: 16px; }
+.hub-curriculum-replay-list {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 120px), 1fr));
+    gap: 6px 20px;
+    margin: 8px 0 4px;
+}
+.hub-curriculum-stages details { margin-top: 16px; }
+.hub-curriculum-stages details pre { max-width: 100%; margin-bottom: 0; }
+.hub-curriculum-actions { margin: 0; }
+.hub-curriculum-actions button {
+    min-height: var(--control-height);
+    height: auto;
+    max-width: 100%;
+    padding: 8px 10px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    line-height: 1.35;
+}
+
 /* The TinyBrains editor is generated at runtime, but uses the same form grid. */
 #hub-config-form > .formgrid > label:only-child {
     flex: 0 1 520px;

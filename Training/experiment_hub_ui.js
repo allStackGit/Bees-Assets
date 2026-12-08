@@ -5305,16 +5305,19 @@ document.addEventListener('DOMContentLoaded', () => {
     function renderBeesCurriculumEditor(parameters) {
         const panel=document.createElement('fieldset');
         panel.dataset.beesCurriculum='1';
+        panel.className='hub-curriculum-editor';
         const legend=document.createElement('legend');
         legend.textContent='Curriculum';
         panel.append(legend);
         const toggle=document.createElement('label');
+        toggle.className='hub-toggle-row';
         const enabled=document.createElement('input');
         enabled.type='checkbox';enabled.dataset.curriculumEnabled='1';
         enabled.checked=Boolean(parameters.curriculum);
         toggle.append(enabled,document.createTextNode(' Use a staged curriculum'));
         panel.append(toggle);
         const body=document.createElement('div');
+        body.className='hub-curriculum-body';
         body.hidden=!enabled.checked;
         const notice=document.createElement('p');
         notice.className='muted';
@@ -5328,6 +5331,7 @@ document.addEventListener('DOMContentLoaded', () => {
         replay.value=String(100*(parameters.curriculum?.replay_fraction??0.2));
         replayLabel.append(replay);body.append(replayLabel);
         const stages=document.createElement('div');
+        stages.className='hub-curriculum-stages';
         body.append(stages);
         function changed() {
             const max=$('hub-design-training').querySelector('[data-design-key="max_steps"]');
@@ -5342,10 +5346,13 @@ document.addEventListener('DOMContentLoaded', () => {
             row.dataset.curriculumStage='1';
             const title=document.createElement('legend');
             title.textContent='Stage '+index;row.append(title);
+            const fields=document.createElement('div');
+            fields.className='hub-design-grid hub-curriculum-fields';
+            row.append(fields);
             function field(labelText,element,attribute,value) {
                 const label=document.createElement('label');label.textContent=labelText;
                 element.dataset[attribute]='1';element.value=String(value);
-                label.append(element);row.append(label);
+                label.append(element);fields.append(label);
                 element.addEventListener('change',changed);
                 return element;
             }
@@ -5357,18 +5364,28 @@ document.addEventListener('DOMContentLoaded', () => {
             latest.placeholder='Inherit';
             field('Current/current battles (%) — blank inherits; base training ratio must be below 100% to enable history later',latest,
                 'stageLatestRatio',stage.self_play_latest_ratio===undefined?'':100*stage.self_play_latest_ratio);
-            const args=document.createElement('textarea');args.rows=3;
+            const args=document.createElement('textarea');
+            args.rows=Math.max(4,Math.min(12,(stage.environment_args||[]).length+1));
             field('Environment overrides (only changed Unity options, one per line)',args,
                 'stageOverrides',(stage.environment_args||[]).join('\n'));
             if(index>1) {
                 const replayTitle=document.createElement('div');
-                replayTitle.textContent='Earlier stages to sample';row.append(replayTitle);
+                replayTitle.textContent='Earlier stages to sample';
+                const replayGroup=document.createElement('div');
+                replayGroup.className='hub-curriculum-replay';
+                const replayList=document.createElement('div');
+                replayList.className='hub-toggle-list hub-curriculum-replay-list';
+                replayList.setAttribute('role','group');
+                replayList.setAttribute('aria-label','Earlier stages to sample for stage '+index);
+                replayGroup.append(replayTitle,replayList);
+                row.append(replayGroup);
                 for(let n=1;n<index;n++) {
                     const label=document.createElement('label'),check=document.createElement('input');
+                    label.className='hub-toggle-row';
                     check.type='checkbox';check.dataset.stageReplay='1';check.value=String(n);
                     check.checked=(stage.replay_stages||[]).includes(n);
                     label.append(check,document.createTextNode(' Stage '+n));
-                    row.append(label);check.addEventListener('change',changed);
+                    replayList.append(label);check.addEventListener('change',changed);
                 }
             }
             const details=document.createElement('details'),summary=document.createElement('summary');
@@ -5416,7 +5433,10 @@ document.addEventListener('DOMContentLoaded', () => {
         const remove=button('Remove last stage',()=>{
             if(stages.children.length>1){stages.lastElementChild.remove();changed();}
         });
-        body.append(add,remove,aimingPreset);panel.append(body);
+        const actions=document.createElement('div');
+        actions.className='hub-controls hub-curriculum-actions';
+        actions.append(add,remove,aimingPreset);
+        body.append(actions);panel.append(body);
         enabled.addEventListener('change',()=>{body.hidden=!enabled.checked;changed();});
         replay.addEventListener('change',changed);
         $('hub-design-environment').append(panel);
