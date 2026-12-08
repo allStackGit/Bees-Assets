@@ -56,7 +56,7 @@ def prepare_snapshot(root, work):
     snapshots = []
     base = file.parent / "checkpoint-evaluations"
     for pattern in ("completed/*/snapshot.json", "queued/*/snapshot.json",
-                    "pending/snapshot.json", "baseline/snapshot.json"):
+                    "pending/snapshot.json"):
         for identity_file in base.glob(pattern):
             try:
                 identity = json.loads(identity_file.read_text())
@@ -70,8 +70,11 @@ def prepare_snapshot(root, work):
     for step, identity_file, identity in sorted(snapshots, key=lambda item: item[0], reverse=True):
         try:
             shutil.copyfile(identity_file.parent / "model.onnx", destination)
+            digest_state = hashlib.sha256()
             with destination.open("rb") as model:
-                digest = hashlib.file_digest(model, "sha256").hexdigest()
+                for block in iter(lambda: model.read(1 << 20), b""):
+                    digest_state.update(block)
+            digest = digest_state.hexdigest()
             if digest == identity["model_sha256"]:
                 break
         except OSError:
@@ -117,6 +120,7 @@ def docker_command():
 
 def port_available():
     with socket.socket() as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         listener.bind(("127.0.0.1", 5004))
 
 
@@ -217,7 +221,7 @@ def drive(work):
         env.close()
 
 
-def rebuild(branch):
+def rebuild(branch, node):
     require_closed_editor()
     if not re.fullmatch(r"[A-Za-z0-9._/-]{1,128}", branch) or ".." in branch or branch.startswith("-"):
         raise RuntimeError("Invalid approved release branch.")
@@ -234,8 +238,8 @@ def rebuild(branch):
     command("git", "-C", assets, "fetch", "origin", branch)
     require_closed_editor()
     command("git", "-C", assets, "switch", "--detach", "FETCH_HEAD")
-    command("node", "Training/bees_build_workers.js", "--platform", "linux",
-            "--install-root", INSTALL_ROOT, "--activate", cwd=assets)
+    command(node, "Training/bees_build_workers.js", "--platform", "linux",
+            "--unity-editor", EDITOR, "--install-root", INSTALL_ROOT, "--activate", cwd=assets)
     print("Worker release selected. The Hub agent adopts it at a safe idle boundary.",
           "\nThe Hub's normal release publisher updates its own checkout and services;",
           "\nno training process or service was stopped by this operation.", flush=True)
@@ -246,11 +250,12 @@ def main():
     parser.add_argument("operation", choices=("observe", "rebuild", "driver"))
     parser.add_argument("--root", type=Path)
     parser.add_argument("--branch")
+    parser.add_argument("--node", default="node")
     args = parser.parse_args()
     if args.operation == "rebuild":
         if not args.branch:
             parser.error("rebuild requires the approved branch")
-        rebuild(args.branch)
+        rebuild(args.branch, args.node)
     elif args.root is None or not args.root.is_absolute():
         parser.error("observation requires an absolute root")
     elif args.operation == "observe":
