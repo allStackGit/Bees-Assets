@@ -90,6 +90,7 @@ class LocalInferencePool:
         self.routes = {}
         self.primary_only = set()
         self.secondary_keys = {}
+        self.secondary_bind = None
         self.retry_secondary = {}
         self.overflow_priority_lock = os.environ.get("BEES_LOCAL_INFERENCE_PRIORITY_LOCK")
         self.overflow_retry_at = 0.0
@@ -115,6 +116,7 @@ class LocalInferencePool:
     def _refresh_route(self):
         if self.secondary is None or self.control is None:
             return
+        self._poll_secondary_bind()
         now = time.monotonic()
         if now >= self.next_read:
             self.next_read = now + 0.25
@@ -126,7 +128,8 @@ class LocalInferencePool:
             if not self.route_slots:
                 self.route_credit = 0.0
                 self.overflow_fraction = 0.0
-                if self.secondary_keys and not self._owner_pending(self.secondary):
+                if (self.secondary_keys and self.secondary_bind is None
+                        and not self._owner_pending(self.secondary)):
                     for behavior in list(self.secondary_keys):
                         self.secondary.request("unregister", behavior)
                     self.secondary_keys.clear()
@@ -200,7 +203,8 @@ class LocalInferencePool:
 
     def _overflow_indices(self, requests, start, stop):
         self._refresh_route()
-        if (self.secondary is None or not self.overflow_fraction
+        if (self.secondary is None or self.secondary_bind is not None
+                or not self.overflow_fraction
                 or time.monotonic() < self.overflow_retry_at):
             return []
         # Route in bounded bursts instead of fragmenting every small wave
@@ -259,7 +263,7 @@ class LocalInferencePool:
             probe = not secondary_rows and self.route_credit >= rows
             if not probe and q >= p:
                 continue
-            if not self._secondary_ready(key):
+            if not self._secondary_ready(key,allow_bind=not selected):
                 continue
             selected.append(i)
             primary_rows -= rows
@@ -284,9 +288,7 @@ class LocalInferencePool:
                 self.retry_secondary.pop(key[1], None)
                 if result["kind"] == "frozen_onnx":
                     self.primary_only.add(key[1])
-                    if key[1] in self.secondary_keys:
-                        self.secondary.request("unregister", key[1])
-                        self.secondary_keys.pop(key[1], None)
+                    self._unregister_secondary(key[1])
                 else:
                     self.primary_only.discard(key[1])
             return result
@@ -299,9 +301,7 @@ class LocalInferencePool:
             self.retry_secondary.pop(key[1], None)
             if message[-1].get("kind") == "frozen_onnx":
                 self.primary_only.add(key[1])
-                if key[1] in self.secondary_keys:
-                    self.secondary.request("unregister", key[1])
-                    self.secondary_keys.pop(key[1], None)
+                self._unregister_secondary(key[1])
             else:
                 self.primary_only.discard(key[1])
             return result
@@ -309,15 +309,40 @@ class LocalInferencePool:
             behavior = message[1]
             self.routes.pop(behavior, None)
             self.primary_only.discard(behavior)
-            if behavior in self.secondary_keys:
-                self.secondary.request(*message)
-                self.secondary_keys.pop(behavior, None)
+            self._unregister_secondary(behavior)
             return self.primary.request(*message)
         if command == "infer":
             return self.request_many([message[1:]])[0]
         return self.primary.request(*message)
 
-    def _secondary_ready(self, key):
+    def _poll_secondary_bind(self, *, wait=False):
+        pending=self.secondary_bind
+        if pending is None or (not wait and not self.secondary.reply_ready.poll(0)):
+            return
+        key,bound=pending
+        attached=self.secondary.receive()
+        self.secondary_bind=None
+        ready=(attached["status"]=="ready" and attached["key"]==key
+               if bound else bool(attached))
+        if ready:
+            self.secondary_keys[key[1]]=key
+        else:
+            self.retry_secondary[key[1]]=time.monotonic()+0.25
+
+    def _unregister_secondary(self, behavior):
+        # Control boundaries may retire a just-submitted binding. Consume
+        # its reply first, without ever confusing it with an action reply.
+        if self.secondary_bind is not None:
+            if behavior not in self.secondary_keys and self.secondary_bind[0][1]!=behavior:
+                return
+            self._poll_secondary_bind(wait=True)
+        if behavior in self.secondary_keys:
+            self.secondary.request("unregister",behavior)
+            self.secondary_keys.pop(behavior,None)
+
+    def _secondary_ready(self, key, *, allow_bind):
+        if self.secondary_bind is not None:
+            return False
         behavior = key[1]
         if behavior in self.primary_only:
             return False
@@ -333,18 +358,14 @@ class LocalInferencePool:
         if now < self.retry_secondary.get(behavior, 0):
             return False
         if self.secondary_keys.get(behavior) != key:
-            # Control RPCs on this connection must not consume an outstanding
-            # asynchronous action reply. Until the borrower is idle, route
-            # an unbound snapshot to the dedicated owner instead.
-            if self._owner_pending(self.secondary):
-                return False
-            attached = self.secondary.request(*registration)
-            ready = (attached["status"] == "ready" and attached["key"] == key
-                     if bound else bool(attached))
-            if not ready:
-                self.retry_secondary[behavior] = now + 0.25
-                return False
-            self.secondary_keys[behavior] = key
+            # Do not stall the simulation on an optional snapshot load.
+            # Use the existing asynchronous receiver and keep this entire
+            # wave on the primary until the borrower's exact binding is
+            # acknowledged. Never mix control replies with action replies.
+            if allow_bind and not self._owner_pending(self.secondary):
+                self.secondary.submit(*registration)
+                self.secondary_bind=(key,bound)
+            return False
         return True
 
     def prepare_decisions(self, entries, policy):
