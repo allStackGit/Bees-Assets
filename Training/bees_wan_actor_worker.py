@@ -5039,11 +5039,10 @@ class ActorSession:
         self.manager._bees_upload_blocked_workers = self._blocked_upload_workers
         self.manager._bees_upload_blocked_snapshot = self._upload_blocked_snapshot
         self.manager._bees_upload_wake_reader = self._upload_wake_read
+        self.manager._bees_rollout_interrupted = self._rollout_interrupted
         if self._local_inference is not None:
             self.manager._bees_async_inference_allowed = lambda: (
-                self._allow_early_dispatch() and not self.stop.is_set()
-                and not self._state_changed.is_set() and not self._stale.is_set()
-                and not self._session_changed.is_set())
+                self._allow_early_dispatch() and not self._rollout_interrupted())
 
         self._report_startup_phase("waiting-initial-control")
         control = self._retry_broker_unavailable(
@@ -5806,6 +5805,11 @@ class ActorSession:
             # The thread owns its TCP connection; another thread must not close it.
             self.client._close_upload_connection()
 
+    def _rollout_interrupted(self):
+        return (self.stop.is_set() or self._state_changed.is_set()
+                or self._stale.is_set() or self._session_changed.is_set()
+                or not self._thread_error.empty())
+
     def _raise_thread_error(self) -> None:
         try:
             error = self._thread_error.get_nowait()
@@ -6032,6 +6036,10 @@ class ActorSession:
                 self._rollout_profiler.observe(
                     "unity_get_steps", time.perf_counter() - step_started
                 )
+            if not local_steps and self._rollout_interrupted():
+                # No simulation progressed. Return to the control/error
+                # owner rather than crediting a synthetic rollout step.
+                continue
             process_started = time.perf_counter()
             try:
                 mapped_steps = _remap_completed_steps(self.manager, local_steps, self.worker_offset)
