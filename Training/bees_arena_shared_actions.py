@@ -596,6 +596,32 @@ class ActionMappings:
         self.mappings.clear()
 
 
+def _loaded_hip_runtime():
+    """Bind the HIP runtime that owns PyTorch's device pointers and streams.
+
+    ROCm wheels can ship a versioned library in a private package directory
+    without installing an unversioned linker name on the system search path.
+    Never load another ROCm runtime merely to resolve the C API.
+    """
+    paths = set()
+    with open("/proc/self/maps", encoding="utf-8") as mappings:
+        for line in mappings:
+            fields = line.rstrip("\n").split(None, 5)
+            if len(fields) != 6 or not fields[5].startswith("/"):
+                continue
+            path = fields[5]
+            if re.fullmatch(r"libamdhip64(?:-[A-Za-z0-9_]+)?\.so(?:\.\d+)*",
+                            os.path.basename(path)):
+                paths.add(os.path.realpath(path))
+    if len(paths) != 1:
+        raise RuntimeError("Expected exactly one loaded HIP runtime; found "
+                           + (", ".join(sorted(paths)) or "none"))
+    path, = paths
+    # NOLOAD proves the selected object already belongs to this process.
+    # Inference has selected its PyTorch CUDA/HIP stream before this call.
+    return ctypes.CDLL(path, mode=os.RTLD_NOLOAD | os.RTLD_NOW)
+
+
 class _HipActionDMA:
     """Register the existing action pages once, not the observation slab.
 
@@ -611,7 +637,7 @@ class _HipActionDMA:
         self.rejected = set()
         self.pinned_bytes = 0
         try:
-            self.lib = ctypes.CDLL("libamdhip64.so")
+            self.lib = _loaded_hip_runtime()
             ptr, size, integer = ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int
             self.lib.hipHostRegister.argtypes = (ptr, size, ctypes.c_uint)
             self.lib.hipHostRegister.restype = integer
@@ -619,9 +645,18 @@ class _HipActionDMA:
             self.lib.hipHostUnregister.restype = integer
             self.lib.hipMemcpyAsync.argtypes = (ptr, ptr, size, integer, ptr)
             self.lib.hipMemcpyAsync.restype = integer
+            self.lib.hipGetErrorString.argtypes = (integer,)
+            self.lib.hipGetErrorString.restype = ctypes.c_char_p
             self.available = True
-        except (OSError, AttributeError):
-            print("[Bees local inference] HIP direct action DMA unavailable; using pinned staging.", flush=True)
+            print(f"[Bees local inference] HIP direct action DMA bound to {self.lib._name}.",
+                  flush=True)
+        except (OSError, AttributeError, RuntimeError) as exc:
+            print(f"[Bees local inference] HIP direct action DMA unavailable: {exc}; "
+                  "using pinned staging.", flush=True)
+
+    def error(self, status):
+        detail = self.lib.hipGetErrorString(status)
+        return f"{status}: {detail.decode('utf-8', errors='replace') if detail else 'unknown HIP error'}"
 
     def busy(self, memory):
         return bool(self.inflight.get(memory))
@@ -660,7 +695,8 @@ class _HipActionDMA:
         status = self.lib.hipHostRegister(base, size, 0)
         if status:
             self.rejected.add(memory.path.name)
-            print(f"[Bees local inference] Shared action registration failed ({status}); "
+            print(f"[Bees local inference] Shared action registration failed "
+                  f"({self.error(status)}); "
                   "using pinned staging for this player.", flush=True)
             return None
         self.registered[memory] = (base, size)
@@ -721,7 +757,7 @@ class _HipActionTransfer:
             if status:
                 # The owner must synchronize before releasing destinations
                 # after any partially submitted set of copies.
-                raise HipActionCopyError(f"HIP shared action copy failed ({status}).")
+                raise HipActionCopyError(f"HIP shared action copy failed ({self.owner.error(status)}).")
 
     def disable(self):
         self.owner.available = False
