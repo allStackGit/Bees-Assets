@@ -721,6 +721,8 @@ def write_launchers(output: Path, binary_name: str,
             'if not "%BEES_TOKEN:~1,1%"==":" if not "%BEES_TOKEN:~0,2%"=="\\\\" set "BEES_TOKEN=%BEES_CALLER_DIR%\\%BEES_TOKEN%"\n' +
             'if not exist "%BEES_TOKEN%" (echo A private player token file is required 1>&2 & popd & exit /b 2)\n' +
             'if not "%~3"=="1" if not "%~3"=="2" (echo SIDE must be 1 or 2 1>&2 & popd & exit /b 2)\n' +
+            'if not "%~4"=="" if not "%~4"=="--spectate" (echo Only --spectate may follow SIDE 1>&2 & popd & exit /b 2)\n' +
+            'if not "%~5"=="" (echo Too many join-bees arguments 1>&2 & popd & exit /b 2)\n' +
             'if "%~4"=="--spectate" (\n' +
             f'  ".\\{binary_name}" connect "%~1" --token-file "%BEES_TOKEN%" --side "%~3" --spectate\n' +
             ') else (\n' +
