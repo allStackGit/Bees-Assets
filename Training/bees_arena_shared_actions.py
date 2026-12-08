@@ -33,8 +33,13 @@ OBSERVATION_BASE = HEADER + MAX_ARENAS * SLOT_BYTES
 # Sparse file-backed allocation: only written pages consume tmpfs. The
 # per-arena limit also bounds payload memory for very large fleets.
 OBSERVATION_SLOT_BYTES = 4 * 1024 * 1024
-FILE_BYTES = OBSERVATION_BASE + MAX_ARENAS * OBSERVATION_SLOT_BYTES
-MAGIC = b"BAM4"
+CONTROL_BASE = OBSERVATION_BASE + MAX_ARENAS * OBSERVATION_SLOT_BYTES
+CONTROL_HEADER = 64
+REQUEST_BYTES = 8 * 1024 * 1024
+REPLY_BYTES = 256 * 1024
+CONTROL_SLOT_BYTES = CONTROL_HEADER + REQUEST_BYTES + REPLY_BYTES
+FILE_BYTES = CONTROL_BASE + MAX_ARENAS * CONTROL_SLOT_BYTES
+MAGIC = b"BAM5"
 OBSERVATION_REFERENCE = b"BSO1"
 OBSERVATION_WIDTH = 7743
 OBSERVATION_ROW_BYTES = OBSERVATION_WIDTH * 4
@@ -242,6 +247,101 @@ class ActionMemory:
         self.mapping.close()
         if self.owned:
             self.path.unlink(missing_ok=True)
+
+
+class MappedArenaServer:
+    """Local arena metadata mailbox over the already owned player mapping.
+
+    The FIFO contains only an arena index; it integrates with the existing
+    communicator's control-pipe wait. Responses and GPU completions wake
+    the same shared futex. The vendor gRPC server is used only for startup.
+    """
+    def __init__(self, path, arena_count):
+        path = Path(path)
+        self.arena_count = arena_count
+        self.memory = ActionMemory.open(path.parent,path.name)
+        self.path = Path(str(path)+".notify")
+        self.reader = None
+        self.epoch = 0
+        self.last = [0]*arena_count
+        self.pending = {}
+        try:
+            os.mkfifo(self.path,0o600)
+            self.reader = os.open(self.path,os.O_RDWR|os.O_NONBLOCK|os.O_CLOEXEC)
+        except BaseException:
+            self.close()
+            raise
+
+    def _control(self, arena):
+        if not 0 <= arena < self.arena_count:
+            raise ValueError("Invalid mapped control arena.")
+        return CONTROL_BASE + arena*CONTROL_SLOT_BYTES
+
+    def receive_ready(self):
+        from bees_arena_rpc import ArenaBoundary, ArenaProtocolError
+        from mlagents_envs.communicator_objects.unity_message_pb2 import UnityMessageProto
+        try:
+            notified = os.read(self.reader,MAX_ARENAS)
+        except BlockingIOError:
+            return
+        for arena in notified:
+            offset = self._control(arena)
+            epoch, sequence, size = struct.unpack_from("<QQI",self.memory.mapping,offset)
+            if (epoch != self.epoch or sequence <= self.last[arena]
+                    or arena in self.pending or not 0 < size <= REQUEST_BYTES):
+                raise ArenaProtocolError("Invalid mapped arena request boundary.")
+            request = UnityMessageProto()
+            start = offset+CONTROL_HEADER
+            request.ParseFromString(self.memory.mapping[start:start+size])
+            boundary = ArenaBoundary(arena,epoch,sequence)
+            self.pending[arena] = boundary
+            self.last[arena] = sequence
+            yield boundary,request
+
+    def reply_ready(self, replies):
+        from bees_arena_rpc import ArenaProtocolError
+        from mlagents_envs.communicator_objects.command_pb2 import STEP, RESET
+        prepared = []
+        seen = set()
+        for boundary,response in replies:
+            if boundary.arena in seen or self.pending.get(boundary.arena) != boundary:
+                raise ArenaProtocolError("Invalid mapped reply obligation.")
+            seen.add(boundary.arena)
+            input = response.unity_input.rl_input
+            if input.command not in (STEP,RESET) or input.agent_actions:
+                raise ArenaProtocolError("Mapped control must not contain numeric actions.")
+            data = (response.SerializeToString()
+                    if input.side_channel or response.header.message else b"")
+            if len(data) > REPLY_BYTES:
+                raise ArenaProtocolError("Mapped arena control exceeds its reserved extent.")
+            prepared.append((boundary,input.command,data))
+        for boundary,command,data in prepared:
+            offset = self._control(boundary.arena)
+            start = offset+CONTROL_HEADER+REQUEST_BYTES
+            if data:
+                self.memory.mapping[start:start+len(data)] = data
+            struct.pack_into("<Q",self.memory.mapping,offset+24,boundary.epoch)
+            struct.pack_into("<II",self.memory.mapping,offset+40,len(data),command)
+            address = ctypes.addressof(ctypes.c_char.from_buffer(self.memory.mapping,offset+32))
+            _release_store()(address,boundary.sequence,3)
+            del self.pending[boundary.arena]
+        if prepared:
+            self.memory.notify()
+
+    def reset(self,replies,epoch):
+        if (epoch != self.epoch+1 or len(replies)!=self.arena_count
+                or len(self.pending)!=self.arena_count):
+            raise RuntimeError("Mapped reset requires a fully parked player.")
+        self.reply_ready(replies)
+        self.epoch = epoch
+        self.last = [0]*self.arena_count
+
+    def close(self):
+        if self.reader is not None:
+            os.close(self.reader)
+            self.reader = None
+        self.path.unlink(missing_ok=True)
+        self.memory.close()
 
 
 class MappedLocalDecisions:

@@ -718,8 +718,13 @@ def communicator(conn, steps, factory_bytes, worker_id, engine_config,
                                                float(PROTOCOL_VERSION))
                 parameters.set_float_parameter("bees_arena_protocol_count", arena_count)
                 parameters.set_float_parameter("bees_arena_compact_observations", 1.0)
+                mapped_server = None
                 if action_path is not None:
                     parameters.set_float_parameter("bees_arena_shared_actions", 1.0)
+                    from bees_arena_shared_actions import MappedArenaServer, early_release_available
+                    if early_release_available():
+                        mapped_server = MappedArenaServer(action_path,arena_count)
+                        parameters.set_float_parameter("bees_arena_mapped_control",1.0)
                 message = UnityMessageProto()
                 message.header.status = 200
                 message.unity_input.CopyFrom(env._generate_reset_input())
@@ -730,8 +735,12 @@ def communicator(conn, steps, factory_bytes, worker_id, engine_config,
                 server.parent_conn.send(message)
                 env._is_first_message = False
                 conn.send((command, worker_id, generation))
-                _run_arena_frames(conn, steps, env, stats, frame, server,
-                                  worker_id, generation, timer_interval, parameters, analytics)
+                try:
+                    _run_arena_frames(conn, steps, env, stats, frame, mapped_server or server,
+                                      worker_id, generation, timer_interval, parameters, analytics)
+                finally:
+                    if mapped_server is not None:
+                        mapped_server.close()
                 break
             if arena_count and command in ("STEP", "RESET"):
                 raise RuntimeError("Tagged Unity communicator requires START_TAGGED.")

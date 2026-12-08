@@ -86,16 +86,19 @@ const RPC=`
             internal readonly UnityRLInitializationOutputProto Specs;
             internal readonly AsyncUnaryCall<UnityMessageProto> Call;
             internal readonly ulong Epoch, Boundary;
+            internal readonly int Arena;
+            internal UnityMessageProto MappedReply;
 
             internal BeesArenaFrame(Dictionary<string, List<int>> ids,
                 UnityRLInitializationOutputProto specs, AsyncUnaryCall<UnityMessageProto> call,
-                ulong epoch, ulong boundary)
+                ulong epoch, ulong boundary, int arena)
             {
                 Ids = ids;
                 Specs = specs;
                 Call = call;
                 Epoch = epoch;
                 Boundary = boundary;
+                Arena = arena;
             }
         }
 
@@ -142,7 +145,106 @@ const RPC=`
         private const int BeesActionSlotBytes = BeesReadyOffset + BeesActionCapacity * 8;
         private const long BeesObservationBase = BeesActionHeader + 16L * BeesActionSlotBytes;
         private const int BeesObservationSlotBytes = 4 * 1024 * 1024;
-        private const long BeesSharedFileBytes = BeesObservationBase + 16L * BeesObservationSlotBytes;
+        private const long BeesControlBase = BeesObservationBase + 16L * BeesObservationSlotBytes;
+        private const int BeesControlHeader = 64;
+        private const int BeesRequestBytes = 8 * 1024 * 1024;
+        private const int BeesReplyBytes = 256 * 1024;
+        private const int BeesControlSlotBytes = BeesControlHeader + BeesRequestBytes + BeesReplyBytes;
+        private const long BeesSharedFileBytes = BeesControlBase + 16L * BeesControlSlotBytes;
+        private bool m_BeesMappedControl;
+        private int m_BeesNotifyFd = -1;
+        private System.IO.MemoryMappedFiles.MemoryMappedViewStream[] m_BeesMappedRequests;
+        private byte[] m_BeesMappedReplyBytes;
+
+        [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "open", SetLastError = true)]
+        private static extern int BeesOpenNotify(string filename, int flags);
+        [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "write", SetLastError = true)]
+        private static extern IntPtr BeesWriteNotify(int fd, ref byte value, UIntPtr count);
+        [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "close")]
+        private static extern int BeesCloseNotify(int fd);
+
+        private long BeesControlOffset(int arena) => BeesControlBase + (long)arena * BeesControlSlotBytes;
+
+        private void BeesOpenMappedControl(int arenaCount)
+        {
+            string filename = Environment.GetEnvironmentVariable("BEES_ARENA_ACTION_MEMORY");
+            m_BeesNotifyFd = BeesOpenNotify(filename + ".notify", 1 | 2048 | 524288);
+            if (m_BeesNotifyFd < 0)
+                throw new InvalidOperationException("Cannot open mapped arena readiness pipe.");
+            m_BeesMappedRequests = new System.IO.MemoryMappedFiles.MemoryMappedViewStream[arenaCount];
+            for (int arena = 0; arena < arenaCount; arena++)
+                m_BeesMappedRequests[arena] = m_BeesActionMemory.CreateViewStream(
+                    BeesControlOffset(arena) + BeesControlHeader, BeesRequestBytes,
+                    System.IO.MemoryMappedFiles.MemoryMappedFileAccess.Write);
+            m_BeesMappedReplyBytes = new byte[BeesReplyBytes];
+            m_BeesMappedControl = true;
+        }
+
+        private void BeesPublishMappedRequest(int arena, ulong epoch, ulong boundary, UnityMessageProto request)
+        {
+            int size = request.CalculateSize();
+            if (size <= 0 || size > BeesRequestBytes)
+                throw new InvalidOperationException("Mapped arena metadata exceeds its reserved extent.");
+            var stream = m_BeesMappedRequests[arena];
+            stream.Position = 0;
+            request.WriteTo(stream);
+            if (stream.Position != size)
+                throw new InvalidOperationException("Incomplete mapped arena metadata.");
+            long offset = BeesControlOffset(arena);
+            m_BeesActionView.Write(offset + 32, 0UL);
+            m_BeesActionView.Write(offset, epoch);
+            m_BeesActionView.Write(offset + 8, boundary);
+            m_BeesActionView.Write(offset + 16, size);
+            System.Threading.Thread.MemoryBarrier();
+            byte value = (byte)arena;
+            if (BeesWriteNotify(m_BeesNotifyFd, ref value, new UIntPtr(1u)).ToInt64() != 1)
+                throw new InvalidOperationException("Cannot publish mapped arena readiness.");
+        }
+
+        private bool BeesTryReadMappedReply(BeesArenaFrame frame)
+        {
+            if (frame.MappedReply != null) return true;
+            long offset = BeesControlOffset(frame.Arena);
+            if (m_BeesActionView.ReadUInt64(offset + 32) != frame.Boundary)
+                return false;
+            System.Threading.Thread.MemoryBarrier();
+            if (m_BeesActionView.ReadUInt64(offset + 24) != frame.Epoch)
+                throw new InvalidOperationException("Mapped arena reply epoch mismatch.");
+            int size = m_BeesActionView.ReadInt32(offset + 40);
+            var command = (CommandProto)m_BeesActionView.ReadInt32(offset + 44);
+            if (size < 0 || size > BeesReplyBytes ||
+                (command != CommandProto.Step && command != CommandProto.Reset))
+                throw new InvalidOperationException("Invalid mapped arena reply.");
+            if (size == 0)
+            {
+                frame.MappedReply = new UnityMessageProto
+                {
+                    Header = new HeaderProto { Status = 200 },
+                    UnityInput = new UnityInputProto { RlInput = new UnityRLInputProto { Command = command } }
+                };
+            }
+            else
+            {
+                if (m_BeesActionView.ReadArray(offset + BeesControlHeader + BeesRequestBytes,
+                    m_BeesMappedReplyBytes, 0, size) != size)
+                    throw new InvalidOperationException("Incomplete mapped arena controls.");
+                frame.MappedReply = UnityMessageProto.Parser.ParseFrom(m_BeesMappedReplyBytes, 0, size);
+                if (frame.MappedReply.UnityInput?.RlInput?.Command != command)
+                    throw new InvalidOperationException("Mapped control command mismatch.");
+            }
+            return true;
+        }
+
+        private void BeesCloseMappedControl()
+        {
+            if (m_BeesNotifyFd >= 0)
+            {
+                BeesCloseNotify(m_BeesNotifyFd);
+                m_BeesNotifyFd = -1;
+            }
+            if (m_BeesMappedRequests != null)
+                foreach (var stream in m_BeesMappedRequests) stream?.Dispose();
+        }
 
         private void BeesOpenActionMemory(int arenaCount)
         {
@@ -153,7 +255,7 @@ const RPC=`
                 filename, System.IO.FileMode.Open, null, 0, System.IO.MemoryMappedFiles.MemoryMappedFileAccess.ReadWrite);
             m_BeesActionView = m_BeesActionMemory.CreateViewAccessor(0, BeesSharedFileBytes);
             if (m_BeesActionView.Capacity != BeesSharedFileBytes ||
-                m_BeesActionView.ReadUInt32(0) != 0x344D4142u ||
+                m_BeesActionView.ReadUInt32(0) != 0x354D4142u ||
                 m_BeesActionView.ReadInt32(4) != arenaCount ||
                 m_BeesActionView.ReadInt32(8) != BeesActionCapacity ||
                 m_BeesActionView.ReadInt32(12) != BeesActionWidth)
@@ -393,6 +495,19 @@ const RPC=`
                 // Read the wake counter before checking the readiness
                 // markers. FUTEX_WAIT returns immediately if it changed.
                 uint observed = m_BeesActionView == null ? 0 : m_BeesActionView.ReadUInt32(24);
+                if (m_BeesMappedControl)
+                {
+                    foreach (var entry in m_BeesTaggedFrames)
+                    {
+                        var frame = entry.Value;
+                        if (BeesTryReadMappedReply(frame) &&
+                            (frame.MappedReply.UnityInput.RlInput.Command != CommandProto.Step ||
+                             BeesSharedActionsReady(entry.Key,frame)))
+                            return;
+                    }
+                    BeesWaitSharedProgress(observed,false);
+                    return;
+                }
                 var pending = new List<System.Threading.Tasks.Task>();
                 bool waitingForMemory = false;
                 foreach (var entry in m_BeesTaggedFrames)
@@ -475,6 +590,12 @@ const RPC=`
                 "bees_arena_compact_observations", 0f) == 1f;
             if (Academy.Instance.EnvironmentParameters.GetWithDefault("bees_arena_shared_actions", 0f) == 1f)
                 BeesOpenActionMemory(arenaCount);
+            if (Academy.Instance.EnvironmentParameters.GetWithDefault("bees_arena_mapped_control", 0f) == 1f)
+            {
+                if (m_BeesActionView == null)
+                    throw new InvalidOperationException("Mapped control requires shared arena memory.");
+                BeesOpenMappedControl(arenaCount);
+            }
         }
 
         [UnityEngine.Scripting.Preserve]
@@ -531,23 +652,27 @@ const RPC=`
             // after admission, terminal stats may travel without decisions.
             if (m_NeedCommunicateThisStep)
                 output.PublishedObservations = true;
-            var culture = System.Globalization.CultureInfo.InvariantCulture;
-            var headers = new Metadata
+            Metadata headers = null;
+            if (!m_BeesMappedControl)
             {
-                { "bees-arena-protocol", "1" },
-                { "bees-arena-id", arena.ToString(culture) },
-                { "bees-arena-epoch", epoch.ToString(culture) },
-                { "bees-arena-boundary", boundary.ToString(culture) }
-            };
-            m_BeesTaggedFrames.Add(arena, BeesArenaDetachFrame(headers, epoch, boundary));
+                var culture = System.Globalization.CultureInfo.InvariantCulture;
+                headers = new Metadata
+                {
+                    { "bees-arena-protocol", "1" },
+                    { "bees-arena-id", arena.ToString(culture) },
+                    { "bees-arena-epoch", epoch.ToString(culture) },
+                    { "bees-arena-boundary", boundary.ToString(culture) }
+                };
+            }
+            m_BeesTaggedFrames.Add(arena, BeesArenaDetachFrame(headers, epoch, boundary,arena));
             return true;
         }
 
-        private BeesArenaFrame BeesArenaDetachFrame(Metadata headers, ulong epoch, ulong boundary)
+        private BeesArenaFrame BeesArenaDetachFrame(Metadata headers, ulong epoch, ulong boundary, int arena = -1)
         {
             var output = m_CurrentUnityRlOutput;
             var specs = GetTempUnityRlInitializationOutput();
-            if (headers == null)
+            if (arena < 0)
                 output.SideChannel = ByteString.CopyFrom(SideChannelManager.GetSideChannelMessage());
             else
             {
@@ -583,8 +708,13 @@ const RPC=`
             m_OrderedAgentsRequestingDecisions = new Dictionary<string, List<int>>();
             m_CurrentUnityRlOutput = next;
             m_NeedCommunicateThisStep = false;
-            var call = m_Client.ExchangeAsync(WrapMessage(message, 200), headers);
-            return new BeesArenaFrame(ids, specs, call, epoch, boundary);
+            var request = WrapMessage(message, 200);
+            AsyncUnaryCall<UnityMessageProto> call = null;
+            if (arena >= 0 && m_BeesMappedControl)
+                BeesPublishMappedRequest(arena,epoch,boundary,request);
+            else
+                call = m_Client.ExchangeAsync(request, headers);
+            return new BeesArenaFrame(ids, specs, call, epoch, boundary,arena);
         }
 
         [UnityEngine.Scripting.Preserve]
@@ -663,12 +793,22 @@ const RPC=`
                 !m_BeesTaggedFrames.TryGetValue(arena, out var frame) ||
                 frame.Epoch != epoch || frame.Boundary != boundary)
                 throw new InvalidOperationException("Missing matching tagged arena RPC.");
-            if (!frame.Call.ResponseAsync.IsCompleted)
-                return false;
-            if (frame.Call.ResponseAsync.Status == System.Threading.Tasks.TaskStatus.RanToCompletion &&
-                frame.Call.ResponseAsync.Result.UnityInput?.RlInput?.Command == CommandProto.Step &&
-                !BeesSharedActionsReady(arena, frame))
-                return false;
+            if (frame.Call == null)
+            {
+                if (!BeesTryReadMappedReply(frame) ||
+                    (frame.MappedReply.UnityInput.RlInput.Command == CommandProto.Step &&
+                     !BeesSharedActionsReady(arena,frame)))
+                    return false;
+            }
+            else
+            {
+                if (!frame.Call.ResponseAsync.IsCompleted)
+                    return false;
+                if (frame.Call.ResponseAsync.Status == System.Threading.Tasks.TaskStatus.RanToCompletion &&
+                    frame.Call.ResponseAsync.Result.UnityInput?.RlInput?.Command == CommandProto.Step &&
+                    !BeesSharedActionsReady(arena, frame))
+                    return false;
+            }
             m_BeesTaggedFrames.Remove(arena);
             var response = BeesArenaReadReply(frame);
             var input = response.UnityInput.RlInput;
@@ -743,8 +883,13 @@ const RPC=`
         private static UnityMessageProto BeesArenaReadReply(BeesArenaFrame frame)
         {
             UnityMessageProto response;
-            try { response = frame.Call.ResponseAsync.GetAwaiter().GetResult(); }
-            finally { frame.Call.Dispose(); }
+            if (frame.Call == null)
+                response = frame.MappedReply;
+            else
+            {
+                try { response = frame.Call.ResponseAsync.GetAwaiter().GetResult(); }
+                finally { frame.Call.Dispose(); }
+            }
             if (response.Header.Status != 200 || response.UnityInput?.RlInput == null)
                 throw new InvalidOperationException("Owned arena RPC returned no valid input.");
             return response;
@@ -823,7 +968,8 @@ function recoverOriginal(directory) {
     const legacy=dispose+'\n            if (m_BeesArenaCall != null)\n            {\n                m_BeesArenaCall.Dispose();\n                m_BeesArenaCall = null;\n                m_IsOpen = false;\n            }';
     const tagged=dispose+'\n            if (BeesArenaExchangePending)\n            {\n                m_BeesArenaFrame?.Call.Dispose();\n                m_BeesArenaFrame = null;\n                foreach (var frame in m_BeesTaggedFrames.Values) frame.Call.Dispose();\n                m_BeesTaggedFrames.Clear();\n                m_IsOpen = false;\n            }';
     const shared=tagged+'\n            m_BeesActionView?.Dispose();\n            m_BeesActionMemory?.Dispose();';
-    undo(rpc,original[rpc].includes(legacy)?legacy:original[rpc].includes(shared)?shared:tagged,dispose);
+    const mapped=shared.replace('frame.Call.Dispose();','frame.Call?.Dispose();').replace('m_BeesActionView?.Dispose();','BeesCloseMappedControl();\n            m_BeesActionView?.Dispose();');
+    undo(rpc,original[rpc].includes(legacy)?legacy:original[rpc].includes(mapped)?mapped:original[rpc].includes(shared)?shared:tagged,dispose);
     const compact='var obsProto = BeesArenaObservation(sensor);';
     if(original[rpc].includes(compact))
         undo(rpc,compact,'var obsProto = sensor.GetObservationProto(m_ObservationWriter);');
@@ -845,7 +991,7 @@ function patchOriginal(original) {
         'Runtime/Academy.cs':insert(original['Runtime/Academy.cs'],'        public void EnvironmentStep()\n',ACADEMY),
         'Runtime/Communicator/RpcCommunicator.cs':insert(rpc.replace(observationAnchor,'var obsProto = BeesArenaObservation(sensor);'),'        public void DecideBatch()\n',RPC)
             .replace('public void DecideBatch()\n        {','public void DecideBatch()\n        {\n            if (m_BeesArenaEnabled) return;')
-            .replace('public void Dispose()\n        {','public void Dispose()\n        {\n            if (BeesArenaExchangePending)\n            {\n                m_BeesArenaFrame?.Call.Dispose();\n                m_BeesArenaFrame = null;\n                foreach (var frame in m_BeesTaggedFrames.Values) frame.Call.Dispose();\n                m_BeesTaggedFrames.Clear();\n                m_IsOpen = false;\n            }\n            m_BeesActionView?.Dispose();\n            m_BeesActionMemory?.Dispose();'),
+            .replace('public void Dispose()\n        {','public void Dispose()\n        {\n            if (BeesArenaExchangePending)\n            {\n                m_BeesArenaFrame?.Call.Dispose();\n                m_BeesArenaFrame = null;\n                foreach (var frame in m_BeesTaggedFrames.Values) frame.Call?.Dispose();\n                m_BeesTaggedFrames.Clear();\n                m_IsOpen = false;\n            }\n            BeesCloseMappedControl();\n            m_BeesActionView?.Dispose();\n            m_BeesActionMemory?.Dispose();'),
     };
 }
 function prepare(project) {
