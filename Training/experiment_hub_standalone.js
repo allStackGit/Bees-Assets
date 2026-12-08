@@ -4,6 +4,7 @@
 // Native-only Experiment Hub coordinator. This entrypoint deliberately never
 // imports the Bees operator, Unity build, Bees queue, or training control plane.
 const fs=require('node:fs');
+const os=require('node:os');
 const crypto=require('node:crypto');
 const http=require('node:http');
 const path=require('node:path');
@@ -321,6 +322,53 @@ function independentEvaluatorActive() {
     return result.stdout.split(/\r?\n/).some(line=>
         /^\s*bees-experiment-hub-\S+-evaluator-\S+\.service\s/.test(line));
 }
+// Desktop actions are local Halifax operator tools, not native training jobs.
+function beesDesktopAvailable() {
+    const home=os.homedir();
+    return process.platform==='linux'&&
+        fs.existsSync('/usr/bin/konsole')&&fs.existsSync('/usr/bin/systemd-run')&&
+        fs.existsSync('/usr/bin/python3')&&
+        fs.existsSync(path.join(home,'ai/projects/bees-unity/Assets/.git'))&&
+        fs.existsSync(path.join(home,'ai/experiments/experiment-hub-native-halifax'))&&
+        fs.existsSync(path.join(__dirname,'experiment_hub_bees_desktop.py'));
+}
+function launchBeesDesktop(operation,body,releases) {
+    if(!body||body.confirm_action!==true||Object.keys(body).length!==1||
+        !['observe','rebuild'].includes(operation))
+        throw Error('Confirm the requested local desktop operation.');
+    if(!beesDesktopAvailable())
+        throw Error('Bees desktop operations require the configured Halifax Linux/Konsole installation.');
+    const graphical=spawnSync('/usr/bin/systemctl',['--user','show-environment'],{
+        encoding:'utf8',timeout:5000,maxBuffer:65536,
+    });
+    if(graphical.status!==0||!/(?:^|\n)(?:DISPLAY|WAYLAND_DISPLAY)=\S+/m.test(graphical.stdout||''))
+        throw Error('No graphical desktop environment is available in the user systemd session. Sign in to KDE first.');
+    const home=os.homedir();
+    const args=['/usr/bin/konsole','--nofork','--hold','-e','/usr/bin/python3',
+        path.join(__dirname,'experiment_hub_bees_desktop.py'),operation];
+    if(operation==='observe')args.push('--root',
+        path.join(home,'ai/experiments/experiment-hub-native-halifax'));
+    else {
+        const branch=releases?.sources?.worker?.branch;
+        if(typeof branch!=='string'||!/^[A-Za-z0-9._/-]{1,128}$/.test(branch)||
+            branch.includes('..')||branch.startsWith('-'))
+            throw Error('No approved worker release branch is configured.');
+        args.push('--branch',branch);
+    }
+    // One independent transient user service prevents overlapping desktop
+    // operations and keeps the terminal outside the coordinator lifecycle.
+    // The terminal can prompt for sudo without storing credentials in the Hub.
+    const result=spawnSync('/usr/bin/systemd-run',[
+        '--user','--collect','--unit=bees-experiment-hub-desktop',
+        '--service-type=exec','--quiet','--',...args,
+    ],{encoding:'utf8',timeout:10000,maxBuffer:8192});
+    if(result.error||result.status!==0)
+        throw Error('Could not launch desktop operation. Close any previous Bees operation terminal. '+
+            String(result.stderr||result.error?.message||'').trim().slice(0,500));
+    return {requested:true,operation,
+        message:'Opened a local operation terminal. Follow its output; close it when finished.'};
+}
+
 function createAdminServer(hub,{frontend,dataRoot,releases=null,runtime=null,
     beesBridge=new BeesBridge(null),localOperations={active:0,activating:false}}={}) {
     const exporter=new JobExporter(dataRoot,hub);
@@ -374,6 +422,7 @@ function createAdminServer(hub,{frontend,dataRoot,releases=null,runtime=null,
                     (candidate!==checkout||candidate!==activated);
                 return json(res,200,{
                     ...runtime,
+                    bees_desktop_actions:beesDesktopAvailable(),
                     checkout_commit:checkout||null,
                     activated_source_commit:activated||null,
                     latest_source_commit:candidate||null,
@@ -407,6 +456,8 @@ function createAdminServer(hub,{frontend,dataRoot,releases=null,runtime=null,
                     errors:releases?.failures||{},
                     machine_update_policies:hub.state.machine_update_policies||{},
                 });
+            if(req.method==='POST'&&['/api/hub/desktop/observe','/api/hub/desktop/rebuild'].includes(route))
+                return json(res,202,launchBeesDesktop(route.split('/').pop(),await readJson(req),releases));
             if(req.method==='GET'&&route==='/api/hub/local-services')
                 return json(res,200,await localServices.status(hub));
             if(req.method==='GET'&&route==='/api/hub/local-services/evaluator-maps')
