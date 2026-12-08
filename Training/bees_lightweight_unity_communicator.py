@@ -392,14 +392,19 @@ def _run_arena_frames(conn, steps, env, stats, frame, server, worker_id,
             command, payload = conn.recv()
             if command == "CLOSE":
                 return
-            if command == "ARENA_ACTION":
-                token, boundary, actions = payload
-                if token != generation or frame.pending.get(boundary.arena) != boundary:
-                    raise RuntimeError("Invalid arena action generation.")
-                response = codec.encode(boundary, actions)
-                attach_controls(response, boundary)
-                frame.retire(boundary)
-                server.reply(boundary, response)
+            if command in ("ARENA_ACTION", "ARENA_ACTIONS"):
+                items = (payload,) if command == "ARENA_ACTION" else payload
+                if not 1 <= len(items) <= server.arena_count:
+                    raise RuntimeError("Invalid ready arena action batch.")
+                replies = []
+                for token, boundary, actions in items:
+                    if token != generation or frame.pending.get(boundary.arena) != boundary:
+                        raise RuntimeError("Invalid arena action generation.")
+                    response = codec.encode(boundary, actions)
+                    attach_controls(response, boundary)
+                    frame.retire(boundary)
+                    replies.append((boundary, response))
+                server.reply_ready(replies)
             elif command == "RESET_TAGGED":
                 token, boundaries, epoch = payload
                 if (token != generation or len(boundaries) != server.arena_count
@@ -428,34 +433,39 @@ def _run_arena_frames(conn, steps, env, stats, frame, server, worker_id,
             else:
                 raise RuntimeError("Unsupported tagged arena control: " + command)
         if server.reader in ready:
+            packets = []
             try:
-                boundary, request = server.receive()
+                for boundary, request in server.receive_ready():
+                    delivered = control_sent.pop(boundary.arena, None)
+                    if delivered is not None:
+                        sequence, serial = delivered
+                        if boundary.sequence <= sequence:
+                            raise RuntimeError("Arena control acknowledgement did not advance.")
+                        while controls and controls[0][0] <= serial:
+                            controls.popleft()
+                    result, env_stats = frame.decode(codec, boundary, request)
+                    startup_arenas.add(boundary.arena)
+                    complete = len(startup_arenas) == server.arena_count
+                    for validate in validators:
+                        validate(env_stats, complete=complete)
+                    count += 1
+                    sampled = count % timer_interval == 0
+                    payload = (result, get_timer_root() if sampled else None, env_stats)
+                    encoded = frame.encode(boundary, payload)
+                    if encoded is None:
+                        packets.append(("ARENA_STEP", (generation, boundary, payload)))
+                    else:
+                        metadata, descriptors = encoded
+                        packets.append(("ARENA_STEP_SHARED", (generation, boundary, metadata, descriptors)))
+                    if sampled:
+                        reset_timers()
             except ArenaTransportClosed as exc:
                 raise UnityCommunicationException("Tagged Unity connection closed.") from exc
-            delivered = control_sent.pop(boundary.arena, None)
-            if delivered is not None:
-                sequence, serial = delivered
-                if boundary.sequence <= sequence:
-                    raise RuntimeError("Arena control acknowledgement did not advance.")
-                while controls and controls[0][0] <= serial:
-                    controls.popleft()
-            result, env_stats = frame.decode(codec, boundary, request)
-            startup_arenas.add(boundary.arena)
-            complete = len(startup_arenas) == server.arena_count
-            for validate in validators:
-                validate(env_stats, complete=complete)
-            count += 1
-            sampled = count % timer_interval == 0
-            payload = (result, get_timer_root() if sampled else None, env_stats)
-            encoded = frame.encode(boundary, payload)
-            if encoded is None:
-                steps.send(("ARENA_STEP", worker_id, (generation, boundary, payload)))
-            else:
-                metadata, descriptors = encoded
-                steps.send(("ARENA_STEP_SHARED", worker_id,
-                            (generation, boundary, metadata, descriptors)))
-            if sampled:
-                reset_timers()
+            if len(packets) == 1:
+                name, payload = packets[0]
+                steps.send((name, worker_id, payload))
+            elif packets:
+                steps.send(("ARENA_STEPS", worker_id, packets))
 
 
 def communicator(conn, steps, factory_bytes, worker_id, engine_config,
@@ -726,16 +736,23 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0):
                 name, sender, payload = response
                 if sender != worker_id:
                     raise UnityCommunicationException("Mismatched Unity response pipe identity.")
-                if name in ("ARENA_STEP", "ARENA_STEP_SHARED"):
+                if name in ("ARENA_STEP", "ARENA_STEP_SHARED", "ARENA_STEPS"):
                     if not arena_count:
                         raise UnityCommunicationException("Unexpected tagged Unity step.")
                     current = self.shared.get(worker_id)
                     if current is None:
                         raise UnityCommunicationException("Retired arena response pipe.")
-                    boundary, frame = decode_arena_step_packet(
-                        name, payload, current[1], generation, arena_count)
-                    return ArenaStepResponse(EnvironmentCommand.STEP, worker_id,
-                                             StepResponse(*frame), boundary, generation)
+                    packets = payload if name == "ARENA_STEPS" else ((name, payload),)
+                    if not 1 <= len(packets) <= arena_count:
+                        raise UnityCommunicationException("Invalid ready arena observation batch.")
+                    decoded = []
+                    for kind, packet in packets:
+                        boundary, frame = decode_arena_step_packet(
+                            kind, packet, current[1], generation, arena_count)
+                        decoded.append(ArenaStepResponse(EnvironmentCommand.STEP, worker_id,
+                                           StepResponse(*frame), boundary, generation))
+                    self.local.extend(decoded[1:])
+                    return decoded[0]
                 if name == "STEP_SHARED":
                     token, metadata, descriptors = payload
                     current = self.shared.get(worker_id)
@@ -815,18 +832,17 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0):
                 self.previous_all_action_info, payload.environment_stats, boundary)
             return self.previous_step
 
-        def send(self, cmd, payload=None):
-            if cmd != EnvironmentCommand.STEP:
-                raise RuntimeError("Arena controls require a player-level barrier.")
+        def action_packet(self, payload):
             if self.waiting or self.boundary is None:
                 raise UnityCommunicationException("No outstanding arena action boundary.")
             actions = {name: (tuple(info.agent_ids), info.env_action)
                        for name, info in payload.items() if len(info.agent_ids)}
-            try:
-                self.worker.conn.send(("ARENA_ACTION",
-                    (self.worker.generation, self.boundary, actions)))
-            except (BrokenPipeError, EOFError, OSError) as exc:
-                raise UnityCommunicationException("Unity arena action send failed.") from exc
+            return self.worker.generation, self.boundary, actions
+
+        def send(self, cmd, payload=None):
+            if cmd != EnvironmentCommand.STEP:
+                raise RuntimeError("Arena controls require a player-level barrier.")
+            self.worker.send_arena_actions((self.action_packet(payload),))
 
     class Worker(UnityEnvWorker):
         def __init__(self, process, worker_id, conn, analytics, generation):
@@ -835,6 +851,12 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0):
             self.generation = generation
             self.arena_slots = ([ArenaSlot(self, arena) for arena in range(arena_count)]
                                 if arena_count else None)
+
+        def send_arena_actions(self, packets):
+            try:
+                self.conn.send(("ARENA_ACTIONS", packets))
+            except (BrokenPipeError, EOFError, OSError) as exc:
+                raise UnityCommunicationException("Unity arena action send failed.") from exc
 
         def start_tagged(self):
             self.conn.send(("START_TAGGED", None))
