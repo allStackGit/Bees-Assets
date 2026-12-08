@@ -1869,12 +1869,18 @@ def run_local_inference_owner(directory: Path) -> int:
                 if isinstance(output,tuple) and output[0]=="action-rows":
                     _,c,d,array=output
                     rows=array[offset:end]
+                    shared = False
                     if getattr(steps, "_bees_shared_action_targets", ()):
                         if c != 11 or d != 11:
                             raise ValueError("Shared arena action ABI differs.")
-                        action_mappings.write(steps, rows[:,c:2*c], rows[:,2*c:2*c+d])
-                    value=(("action-rows",c,d,rows) if isinstance(result,AsyncReply)
-                           else _decode_structured_action_rows(rows,c,d))
+                        shared = action_mappings.write_packed(steps, rows)
+                    if shared:
+                        # The numerical policy result is already in the
+                        # arena's final mapping. Return completion only.
+                        value = ("shared-action-rows", c, d)
+                    else:
+                        value=(("action-rows",c,d,rows) if isinstance(result,AsyncReply)
+                               else _decode_structured_action_rows(rows,c,d))
                 else:
                     value={name:_slice_local_inference(field,offset,end)
                            for name,field in output.items()}

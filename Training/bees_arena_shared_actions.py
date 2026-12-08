@@ -22,14 +22,17 @@ CAPACITY = 4096
 WIDTH = 11
 HEADER = 64
 SLOT_HEADER = 32
-ROW_BYTES = WIDTH * 4
-SLOT_BYTES = SLOT_HEADER + 2 * CAPACITY * ROW_BYTES
+# The native policy's packed row is the authoritative action AND PPO
+# record. Unity reads only the clipped continuous and discrete columns.
+PACKED_WIDTH = 5 * WIDTH + 1
+ROW_BYTES = PACKED_WIDTH * 4
+SLOT_BYTES = SLOT_HEADER + CAPACITY * ROW_BYTES
 OBSERVATION_BASE = HEADER + MAX_ARENAS * SLOT_BYTES
 # Sparse file-backed allocation: only written pages consume tmpfs. The
 # per-arena limit also bounds payload memory for very large fleets.
 OBSERVATION_SLOT_BYTES = 4 * 1024 * 1024
 FILE_BYTES = OBSERVATION_BASE + MAX_ARENAS * OBSERVATION_SLOT_BYTES
-MAGIC = b"BAM2"
+MAGIC = b"BAM3"
 OBSERVATION_REFERENCE = b"BSO1"
 NAME = re.compile(r"arena-actions-[a-zA-Z0-9_]+")
 ENV = "BEES_ARENA_ACTION_MEMORY"
@@ -90,21 +93,33 @@ class ActionMemory:
         if not self._acknowledged:
             raise RuntimeError("Unity did not negotiate the shared action layout.")
 
-    def write(self, arena, first, continuous, discrete):
-        if (type(first) is not int or first < 0 or
-                not isinstance(continuous, np.ndarray) or not isinstance(discrete, np.ndarray)
-                or continuous.ndim != 2 or continuous.shape[1] != WIDTH
-                or discrete.shape != continuous.shape or first + len(continuous) > CAPACITY):
+    def _rows(self, arena, first, count):
+        if (type(first) is not int or type(count) is not int
+                or not 0 <= first <= first + count <= CAPACITY):
             raise ValueError("Invalid shared action row range.")
-        offset = _offset(arena) + SLOT_HEADER + first * ROW_BYTES
-        shape = continuous.shape
-        # Two typed destinations match Unity's ActionBuffers. No intermediate
-        # ActionTuple, pickled array, or protobuf action is required here.
-        np.copyto(np.ndarray(shape, dtype="<f4", buffer=self.mapping, offset=offset),
-                  continuous, casting="same_kind")
-        np.copyto(np.ndarray(shape, dtype="<i4", buffer=self.mapping,
-                             offset=offset + CAPACITY * ROW_BYTES),
-                  discrete, casting="unsafe")
+        return np.ndarray((count, PACKED_WIDTH), dtype="<f4", buffer=self.mapping,
+                          offset=_offset(arena) + SLOT_HEADER + first * ROW_BYTES)
+
+    def write(self, arena, first, continuous, discrete):
+        if (not isinstance(continuous, np.ndarray) or not isinstance(discrete, np.ndarray)
+                or continuous.ndim != 2 or continuous.shape[1] != WIDTH
+                or discrete.shape != continuous.shape):
+            raise ValueError("Invalid shared action shape.")
+        rows = self._rows(arena, first, len(continuous))
+        # CPU/ONNX decisions already have their training record on the
+        # collector. Publish only the columns that Unity consumes.
+        np.copyto(rows[:, WIDTH:2*WIDTH], continuous, casting="same_kind")
+        np.copyto(rows[:, 2*WIDTH:3*WIDTH], discrete, casting="same_kind")
+
+    def write_packed(self, arena, first, rows):
+        if not isinstance(rows, np.ndarray) or rows.ndim != 2 or rows.shape[1] != PACKED_WIDTH:
+            raise ValueError("Invalid packed inference record.")
+        np.copyto(self._rows(arena, first, len(rows)), rows, casting="same_kind")
+
+    def retain_packed(self, arena, first, count):
+        # PPO retains rows after Unity advances. This is the only ownership
+        # copy; no serialized inference array or reassembly is needed.
+        return self._rows(arena, first, count).copy()
 
     def commit(self, boundary, count):
         if type(count) is not int or not 0 <= count <= CAPACITY:
@@ -157,6 +172,20 @@ class ActionMappings:
             if not 0 <= start < end <= len(continuous):
                 raise ValueError("Invalid shared action source range.")
             self.get(name).write(arena, first, continuous[start:end], discrete[start:end])
+
+    def write_packed(self, steps, rows):
+        targets = getattr(steps, "_bees_shared_action_targets", ())
+        if not targets:
+            return False
+        cursor = 0
+        complete = True
+        for name, arena, first, start, end in targets:
+            if not 0 <= start < end <= len(rows) or start < cursor:
+                raise ValueError("Invalid shared packed inference range.")
+            complete &= start == cursor
+            self.get(name).write_packed(arena, first, rows[start:end])
+            cursor = end
+        return complete and cursor == len(rows)
 
     def close(self):
         for memory in self.mappings.values():

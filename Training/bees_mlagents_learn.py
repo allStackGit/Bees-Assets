@@ -1029,14 +1029,30 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
             policy = self.policies[name]
             shared_steps,global_agent_ids,ranges = shared_batches[name]
             frozen = not isinstance(policy,TorchPolicy)
-            if not frozen:
-                policy.save_memories(global_agent_ids,run_out.get("memory_out"))
-            policy.check_nan_action(run_out.get("action"))
+            mapped = isinstance(run_out, tuple) and run_out[0] == "shared-action-rows"
             direct = getattr(shared_steps, "_bees_shared_action_targets", ())
-            direct_ranges = {(target[3], target[4]) for target in direct}
+            direct_ranges = {(target[3], target[4]): target[:3] for target in direct}
+            if mapped:
+                _, c, d = run_out
+                if c != 11 or d != 11 or len(direct_ranges) != len(ranges):
+                    raise RuntimeError("Invalid shared packed inference completion.")
+                from bees_wan_actor_worker import _decode_structured_action_rows
+            else:
+                policy.check_nan_action(run_out.get("action"))
+            if not frozen:
+                policy.save_memories(global_agent_ids,None if mapped else run_out.get("memory_out"))
             with hierarchical_timer("BeesBatch.split"):
                 for worker,decisions,start,end in ranges:
-                    local_outputs = split_outputs(run_out,start,end)
+                    if mapped:
+                        filename, arena, first = direct_ranges[start,end]
+                        memory = worker.worker.action_memory
+                        if memory.path.name != filename or worker.arena != arena:
+                            raise RuntimeError("Shared inference completion changed arena ownership.")
+                        local_outputs = _decode_structured_action_rows(
+                            memory.retain_packed(arena, first, end-start), c, d)
+                        policy.check_nan_action(local_outputs["action"])
+                    else:
+                        local_outputs = split_outputs(run_out,start,end)
                     worker_actions[slot_key(worker)][name] = ActionInfo(
                         action=local_outputs.get("action",ActionTuple()),
                         env_action=local_outputs.get("env_action",ActionTuple()),

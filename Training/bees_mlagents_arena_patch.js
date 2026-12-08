@@ -130,14 +130,15 @@ const RPC=`
         private bool m_BeesCompactObservations;
         private System.IO.MemoryMappedFiles.MemoryMappedFile m_BeesActionMemory;
         private System.IO.MemoryMappedFiles.MemoryMappedViewAccessor m_BeesActionView;
-        private float[][] m_BeesSharedContinuous;
+        private float[][] m_BeesSharedRows;
         private int[][] m_BeesSharedDiscrete;
         private const int BeesActionCapacity = 4096;
         private const int BeesActionWidth = 11;
-        private const int BeesActionRowBytes = 44;
+        private const int BeesActionPackedWidth = 5 * BeesActionWidth + 1;
+        private const int BeesActionRowBytes = BeesActionPackedWidth * 4;
         private const int BeesActionHeader = 64;
         private const int BeesActionSlotHeader = 32;
-        private const int BeesActionSlotBytes = BeesActionSlotHeader + 2 * BeesActionCapacity * BeesActionRowBytes;
+        private const int BeesActionSlotBytes = BeesActionSlotHeader + BeesActionCapacity * BeesActionRowBytes;
         private const long BeesObservationBase = BeesActionHeader + 16L * BeesActionSlotBytes;
         private const int BeesObservationSlotBytes = 4 * 1024 * 1024;
         private const long BeesSharedFileBytes = BeesObservationBase + 16L * BeesObservationSlotBytes;
@@ -151,16 +152,16 @@ const RPC=`
                 filename, System.IO.FileMode.Open, null, 0, System.IO.MemoryMappedFiles.MemoryMappedFileAccess.ReadWrite);
             m_BeesActionView = m_BeesActionMemory.CreateViewAccessor(0, BeesSharedFileBytes);
             if (m_BeesActionView.Capacity != BeesSharedFileBytes ||
-                m_BeesActionView.ReadUInt32(0) != 0x324D4142u ||
+                m_BeesActionView.ReadUInt32(0) != 0x334D4142u ||
                 m_BeesActionView.ReadInt32(4) != arenaCount ||
                 m_BeesActionView.ReadInt32(8) != BeesActionCapacity ||
                 m_BeesActionView.ReadInt32(12) != BeesActionWidth)
                 throw new InvalidOperationException("Incompatible shared arena action layout.");
-            m_BeesSharedContinuous = new float[arenaCount][];
+            m_BeesSharedRows = new float[arenaCount][];
             m_BeesSharedDiscrete = new int[arenaCount][];
             for (int arena = 0; arena < arenaCount; arena++)
             {
-                m_BeesSharedContinuous[arena] = new float[BeesActionCapacity * BeesActionWidth];
+                m_BeesSharedRows[arena] = new float[BeesActionCapacity * BeesActionPackedWidth];
                 m_BeesSharedDiscrete[arena] = new int[BeesActionCapacity * BeesActionWidth];
             }
             m_BeesActionView.Write(16, 1);
@@ -174,13 +175,14 @@ const RPC=`
                 m_BeesActionView.ReadUInt64(offset + 8) != frame.Boundary ||
                 m_BeesActionView.ReadInt32(offset + 16) != count)
                 throw new InvalidOperationException("Shared arena action boundary mismatch.");
-            var continuous = m_BeesSharedContinuous[arena];
+            var packed = m_BeesSharedRows[arena];
             var discrete = m_BeesSharedDiscrete[arena];
-            int elements = count * BeesActionWidth;
-            if (m_BeesActionView.ReadArray(offset + BeesActionSlotHeader, continuous, 0, elements) != elements ||
-                m_BeesActionView.ReadArray(offset + BeesActionSlotHeader + BeesActionCapacity * BeesActionRowBytes,
-                    discrete, 0, elements) != elements)
+            int elements = count * BeesActionPackedWidth;
+            if (m_BeesActionView.ReadArray(offset + BeesActionSlotHeader, packed, 0, elements) != elements)
                 throw new InvalidOperationException("Incomplete shared arena action rows.");
+            for (int i = 0; i < count; i++)
+                for (int j = 0; j < BeesActionWidth; j++)
+                    discrete[i * BeesActionWidth + j] = (int)packed[i * BeesActionPackedWidth + 2 * BeesActionWidth + j];
             int row = 0;
             foreach (var entry in frame.Ids.OrderBy(pair => pair.Key, StringComparer.Ordinal))
             {
@@ -191,8 +193,9 @@ const RPC=`
                 {
                     if (!stored.ContainsKey(id))
                         throw new InvalidOperationException("Shared arena action identity expired.");
-                    int first = row++ * BeesActionWidth;
-                    stored[id] = new ActionBuffers(new ActionSegment<float>(continuous, first, BeesActionWidth),
+                    int first = row * BeesActionWidth;
+                    int clipped = row++ * BeesActionPackedWidth + BeesActionWidth;
+                    stored[id] = new ActionBuffers(new ActionSegment<float>(packed, clipped, BeesActionWidth),
                         new ActionSegment<int>(discrete, first, BeesActionWidth));
                 }
             }
