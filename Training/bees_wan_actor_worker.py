@@ -1154,7 +1154,7 @@ def _prepare_structured_inference(policy, decisions, graph_cache=None, *, allow_
         row=stop
     prepared = prepare_packed_inference(
         policy, observations, compact=True, graph_buckets=use_graph,
-        action_mask=allowed if use_graph else None,
+        action_mask=allowed,
         compact_observations=decisions.observations if compact_rows else None,
         padded_batch_size=bucket,
         allow_cpu=allow_cpu,host_buffers=host_buffers,
@@ -1209,11 +1209,8 @@ def _evaluate_structured_inference(policy, decisions, ids, graph_cache=None, *, 
                 decisions=decisions.materialize()
                 compact_rows=isinstance(decisions,CompactLocalDecisions)
             return policy.evaluate(decisions.dense() if compact_rows else decisions,ids)
-        if use_graph:
-            from bees_mlagents_structured_policy import _training_packed_entity_plan
-            masks = _training_packed_entity_plan(packed)["full"]["features"]["action_mask"]
-        else:
-            masks=torch.from_numpy(allowed).to(device=packed.device,non_blocking=True)
+        from bees_mlagents_structured_policy import _training_packed_entity_plan
+        masks = _training_packed_entity_plan(packed)["full"]["features"]["action_mask"]
         def forward(obs, allow):
             encoded,_=actor.network_body([obs],memories=None,sequence_length=1)
             fused_output = actor.action_model.inference_packed_output(encoded,allow)

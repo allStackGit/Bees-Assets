@@ -1041,23 +1041,43 @@ class SegmentedCompactObservationPool(CompactObservationPool):
             # synchronization per trajectory. Never allocate another
             # full-size host pool merely to establish GPU residency.
             slab_blocks = max(1,(32*1024**2)//(BLOCK*4))
-            first = 0
+            # Alternate two bounded pinned destinations. Gather the next
+            # slab while the preceding DMA is in flight; wait only before
+            # reusing its host storage and before returning a ready pool.
+            stream = torch.cuda.current_stream(target) if target.type=="cuda" else None
+            staging = [None,None]
+            pending = [None,None]
+            slot = first = 0
             while first<len(ids):
                 lo = int(offsets[first])
                 last = max(first+1,min(len(ids),int(np.searchsorted(
                     offsets,lo+slab_blocks,side="right"))-1))
                 hi = int(offsets[last])
                 if hi>lo:
-                    try:
-                        slab = torch.empty((hi-lo,BLOCK),dtype=torch.float32,
-                                           device="cpu",pin_memory=True)
-                    except RuntimeError:
-                        slab = torch.empty((hi-lo,BLOCK),dtype=torch.float32,device="cpu")
+                    if pending[slot] is not None:
+                        pending[slot].synchronize()
+                        pending[slot] = None
+                    storage = staging[slot]
+                    if storage is None or len(storage)<hi-lo:
+                        try:
+                            storage = torch.empty((hi-lo,BLOCK),dtype=torch.float32,
+                                                  device="cpu",pin_memory=stream is not None)
+                        except RuntimeError:
+                            storage = torch.empty((hi-lo,BLOCK),dtype=torch.float32,device="cpu")
+                        staging[slot] = storage
+                    slab = storage[:hi-lo]
                     gather(first,last,slab.numpy())
-                    # Blocking copy bounds the pinned allocation lifetime;
-                    # no stream can still use a slab after it is released.
-                    values[lo:hi].copy_(slab)
+                    asynchronous = stream is not None and slab.is_pinned()
+                    values[lo:hi].copy_(slab,non_blocking=asynchronous)
+                    if asynchronous:
+                        event = torch.cuda.Event(blocking=True)
+                        event.record(stream)
+                        pending[slot] = event
+                    slot = 1-slot
                 first = last
+            for event in pending:
+                if event is not None:
+                    event.synchronize()
         result = CompactObservationPool(self.width,offsets,positions,values)
         if keep_metadata:
             if self.weapon_index is not None:

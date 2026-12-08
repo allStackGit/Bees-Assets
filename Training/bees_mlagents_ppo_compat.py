@@ -4244,22 +4244,12 @@ def _poca_typed_observation_plan(buffer):
     maximum = int(group_lengths.max(initial=0))
     if not maximum:
         return table,focal_ids,np.empty((count,0),dtype=np.int32)
-    _,codes = np.unique(np.concatenate((focal_ids,group_ids)),return_inverse=True)
-    mapping = np.full(int(codes.max())+1,-1,dtype=np.int32)
-    np.maximum.at(mapping,codes[:count],np.arange(count,dtype=np.int32))
-    group_codes = codes[count:]
-    missing = np.flatnonzero(mapping[group_codes]<0)
-    row_ids = focal_ids
-    if len(missing):
-        _,first = np.unique(group_codes[missing],return_index=True)
-        extras = missing[np.sort(first)]
-        mapping[group_codes[extras]] = count+np.arange(len(extras),dtype=np.int32)
-        row_ids = np.concatenate((focal_ids,group_ids[extras]))
-    lookups = np.full((count,maximum),-1,dtype=np.int32)
-    starts = np.cumsum(group_lengths,dtype=np.int64)-group_lengths
-    owners = np.repeat(np.arange(count,dtype=np.int32),group_lengths)
-    slots = np.arange(len(group_ids))-np.repeat(starts,group_lengths)
-    lookups[owners,slots] = mapping[group_codes]
+    plan = getattr(groups,"group_plan",None)
+    if plan is not None and np.array_equal(plan[0][:count],focal_ids):
+        return table,plan[0],plan[1]
+    from bees_wan_transport import wire_group_observation_plan
+    row_ids,lookups = wire_group_observation_plan(
+        focal_ids,group_ids,group_lengths,len(table.offsets)-1)
     return table,row_ids,lookups
 
 
@@ -4354,7 +4344,7 @@ def _prepare_poca_typed_cohort(policy,buffers,available):
                     max_bytes=min(bound,32*1024**2),retain_keys=True,
                     compact_lookup=fallback_lookup)
             result[index] = {
-                "pool":pool,"rows":n,"groups":lookups,"limits":limits,
+                "pool":pool,"rows":n,"groups":np.array(lookups,dtype=np.int32,copy=True),"limits":limits,
                 "presence":masks,"weapons":part_weapons,
                 "movement":movement[selected[:n]],"faction":faction[selected[:n]],
                 "normalization_moments":(pool.focal_moments(n)
@@ -4472,24 +4462,13 @@ def _prepare_poca_observation_chunk(policy, buffer, *, recovery=False, memory_av
                     from itertools import chain
                     if group_typed or all(row is table._rows[i] for row,i in
                                          zip(chain.from_iterable(groups),group_ids.tolist())):
-                        # Preserve distinct focal samples and the stock
-                        # identity map's last-focal/first-extra ordering.
-                        _, codes = np.unique(np.concatenate((focal_ids,group_ids)),
-                                             return_inverse=True)
-                        mapping = np.full(int(codes.max())+1,-1,dtype=np.int32)
-                        np.maximum.at(mapping,codes[:count],np.arange(count,dtype=np.int32))
-                        group_codes = codes[count:]
-                        missing = np.flatnonzero(mapping[group_codes]<0)
-                        if len(missing):
-                            _, first = np.unique(group_codes[missing],return_index=True)
-                            extras = missing[np.sort(first)]
-                            mapping[group_codes[extras]] = count+np.arange(len(extras),dtype=np.int32)
-                            row_ids = np.concatenate((focal_ids,group_ids[extras]))
-                        lookups = np.full((count,maximum),-1,dtype=np.int32)
-                        starts = np.cumsum(group_lengths,dtype=np.int64)-group_lengths
-                        owners = np.repeat(np.arange(count,dtype=np.int32),group_lengths)
-                        slots = np.arange(len(group_ids))-np.repeat(starts,group_lengths)
-                        lookups[owners,slots] = mapping[group_codes]
+                        plan = getattr(groups,"group_plan",None) if group_typed else None
+                        if plan is not None and np.array_equal(plan[0][:count],focal_ids):
+                            row_ids,lookups = plan
+                        else:
+                            from bees_wan_transport import wire_group_observation_plan
+                            row_ids,lookups = wire_group_observation_plan(
+                                focal_ids,group_ids,group_lengths,len(table.offsets)-1)
             if lookups is not None:
                 pool = CompactObservationPool.from_rows(
                     row_ids,BEES_OBSERVATION_SIZE,max_bytes=bound,table=table,

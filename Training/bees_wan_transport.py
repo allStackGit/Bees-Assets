@@ -767,6 +767,65 @@ def _admit_typed_observation(table, index):
     return None
 
 
+def wire_group_observation_plan(focal_ids,group_ids,group_lengths,table_rows):
+    """Focal-first logical rows, with exact last-focal/first-extra identity."""
+    import numpy as np
+
+    count = len(focal_ids)
+    maximum = int(group_lengths.max(initial=0))
+    if not maximum:
+        return focal_ids,np.empty((count,0),dtype=np.int32)
+    # Wire IDs are already canonical. Use a direct map for ordinary
+    # uploads, and retain the bounded sparse-domain path for unusual ones.
+    if table_rows<=max(4096,4*(count+len(group_ids))):
+        focal_codes,group_codes = focal_ids,group_ids
+        domain = table_rows
+    else:
+        _,codes = np.unique(np.concatenate((focal_ids,group_ids)),return_inverse=True)
+        focal_codes,group_codes = codes[:count],codes[count:]
+        domain = int(codes.max())+1
+    mapping = np.full(domain,-1,dtype=np.int32)
+    np.maximum.at(mapping,focal_codes,np.arange(count,dtype=np.int32))
+    missing = np.flatnonzero(mapping[group_codes]<0)
+    row_ids = focal_ids
+    if len(missing):
+        _,first = np.unique(group_codes[missing],return_index=True)
+        extras = missing[np.sort(first)]
+        mapping[group_codes[extras]] = count+np.arange(len(extras),dtype=np.int32)
+        row_ids = np.concatenate((focal_ids,group_ids[extras]))
+    lookups = np.full((count,maximum),-1,dtype=np.int32)
+    starts = np.cumsum(group_lengths,dtype=np.int64)-group_lengths
+    owners = np.repeat(np.arange(count,dtype=np.int32),group_lengths)
+    slots = np.arange(len(group_ids))-np.repeat(starts,group_lengths)
+    lookups[owners,slots] = mapping[group_codes]
+    return row_ids,lookups
+
+
+def _validate_wire_group_plan(table,indices,lengths,plan):
+    import numpy as np
+
+    if lengths is None or type(plan) is not tuple or len(plan)!=2:
+        raise ValueError("Malformed wire group plan.")
+    rows,lookups = plan
+    count = len(lengths)
+    maximum = int(lengths.max(initial=0))
+    if (type(rows) is not np.ndarray or rows.dtype!=np.int32
+            or rows.ndim!=1 or not rows.flags.c_contiguous or len(rows)<count
+            or len(rows)>count+len(indices)
+            or (len(rows) and (rows.min()<0 or rows.max()>=table.row_count))
+            or type(lookups) is not np.ndarray or lookups.dtype!=np.int32
+            or lookups.shape!=(count,maximum) or not lookups.flags.c_contiguous
+            or rows.nbytes+lookups.nbytes>8*1024**2
+            or (lookups.size and (lookups.min() < -1 or lookups.max()>=len(rows)))):
+        raise ValueError("Invalid wire group plan layout.")
+    # Check that the plan preserves every original ordered group reference
+    # without sorting or rebuilding the focal/extra identity map.
+    valid = np.arange(maximum)[None,:]<lengths[:,None]
+    if (np.any(lookups[~valid]!=-1) or np.any(lookups[valid]<0)
+            or not np.array_equal(rows[lookups[valid]],indices)):
+        raise ValueError("Wire group plan changes observation identities.")
+
+
 def _validate_observation_field(field_type, state, table, indices, lengths):
     import numpy as np
     from mlagents.trainers.buffer import AgentBufferField
@@ -779,6 +838,8 @@ def _validate_observation_field(field_type, state, table, indices, lengths):
         raise ValueError("Malformed typed observation field.")
     if lengths is not None:
         _validate_typed_group_lengths(indices, lengths)
+    if "_bees_group_plan" in state:
+        _validate_wire_group_plan(table,indices,lengths,state["_bees_group_plan"])
 
 
 def _admit_typed_observation_field(field_type, state, table, indices, lengths):
@@ -790,7 +851,7 @@ def _restore_observation_field(field_type, state, table, indices, lengths, *, co
     if not verified:
         _validate_observation_field(field_type, state, table, indices, lengths)
     field = field_type.__new__(field_type)
-    field.__dict__.update(state)
+    field.__dict__.update({k:v for k,v in state.items() if k!="_bees_group_plan"})
     # Resolve the typed reference vector once, borrowing the wire storage.
     rows = (table.compact_rows(indices) if compact else
             [table.dense_row(index) for index in indices.tolist()])
@@ -825,10 +886,11 @@ class TypedObservationField:
     reconstructing the raw observations. Staging consumes a single
     trajectory's exact reference vectors directly.
     """
-    def __init__(self,table=None,indices=None,lengths=None,*,padding_value=0):
+    def __init__(self,table=None,indices=None,lengths=None,*,padding_value=0,group_plan=None):
         self.parts = [] if table is None else [(table,indices,lengths)]
         self.count = 0 if table is None else len(indices) if lengths is None else len(lengths)
         self.padding_value = padding_value
+        self.group_plan = group_plan
 
     def __len__(self):
         return self.count
@@ -845,6 +907,7 @@ class TypedObservationField:
     def reset_field(self):
         self.parts.clear()
         self.count = 0
+        self.group_plan = None
 
     def group_counts(self):
         import numpy as np
@@ -929,6 +992,7 @@ class TypedObservationField:
         if not isinstance(target,TypedObservationField) and not len(target):
             target = buffer[key] = TypedObservationField(padding_value=target.padding_value)
         if isinstance(target,TypedObservationField):
+            target.group_plan = self.group_plan if not target.count else None
             target.parts.extend(self.parts)
             target.count += len(self)
         else:
@@ -938,12 +1002,13 @@ class TypedObservationField:
 def _restore_owned_compact_observation_field(field_type,state,table,indices,lengths,*,verified=False):
     from mlagents.trainers.buffer import AgentBufferField
 
-    if field_type is not AgentBufferField or set(state)-{"padding_value"}:
+    if field_type is not AgentBufferField or set(state)-{"padding_value","_bees_group_plan"}:
         return _restore_observation_field(field_type,state,table,indices,lengths,
                                           compact=True,verified=verified)
     if not verified:
         _validate_observation_field(field_type,state,table,indices,lengths)
-    return TypedObservationField(table,indices,lengths,padding_value=state.get("padding_value",0))
+    return TypedObservationField(table,indices,lengths,padding_value=state.get("padding_value",0),
+                                 group_plan=state.get("_bees_group_plan"))
 
 
 def _restore_verified_compact_observation_field(field_type,state,table,indices,lengths):
@@ -1041,12 +1106,33 @@ def _typed_observation_reductions(payload, *, typed_fields=False, local_blocks=F
         tables[width] = table
         reductions.update((id(row),(_restore_typed_observation,(table,index)))
                           for index,row in enumerate(rows))
+    group_plans = {}
+    if local_blocks and native_metadata:
+        fields = {id(field):(width,indices,lengths)
+                  for field,width,indices,lengths in field_specs}
+        for trajectory in trajectories:
+            focal = trajectory.buffer.get(ObsUtil.get_name_at(0))
+            group = trajectory.buffer.get(GroupObsUtil.get_name_at(0))
+            f,g = fields.get(id(focal)),fields.get(id(group))
+            if f is None or g is None or f[0]!=g[0] or f[2] is not None or g[2] is None:
+                continue
+            table = tables.get(f[0])
+            if table is None or len(f[1])!=len(g[2]):
+                continue
+            maximum = int(g[2].max(initial=0))
+            if (len(f[1])*(maximum+1)+len(g[1]))*4>8*1024**2:
+                continue
+            group_plans[id(group)] = wire_group_observation_plan(f[1],g[1],g[2],table.row_count)
     for field,width,indices,lengths in field_specs:
         table = tables.get(width)
         if table is not None:
+            state = {k:v for k,v in vars(field).items()
+                     if k not in ("_bees_observation_refs","_bees_group_plan")}
+            plan = group_plans.get(id(field))
+            if plan is not None:
+                state["_bees_group_plan"] = plan
             reductions[id(field)] = (_restore_typed_observation_field,
-                (type(field), {k:v for k,v in vars(field).items()
-                               if k != "_bees_observation_refs"}, table,indices,lengths))
+                (type(field),state,table,indices,lengths))
     return reductions
 
 

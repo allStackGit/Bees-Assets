@@ -1707,7 +1707,9 @@ def prepare_packed_inference(policy, observations, *, compact=False, graph_bucke
             segments[i] = (name,destination,maximum)
             offset += len(array)
     elif not cpu_direct:
-        index_values = np.concatenate([a for _,a in arrays]+[a for _,a,_ in segments])
+        sources = [a for _,a in arrays]+[a for _,a,_ in segments]
+        index_storage = pinned("indices",sum(map(len,sources)),torch.int64)
+        np.concatenate(sources,out=index_storage.numpy())
     if compact:
         if compact_observations is not None:
             for name in ("fixed","self_weapons","faction"):
@@ -1751,7 +1753,16 @@ def prepare_packed_inference(policy, observations, *, compact=False, graph_bucke
                 features[name] = destination
                 offset += size
         elif not cpu_direct:
-            flat_values = np.concatenate([value.reshape(-1) for value in features.values()])
+            # Eager GPU inference uses the same final pinned destinations
+            # as graph replay, rather than staging a pageable concatenation.
+            feature_storage = pinned("features",sum(value.size for value in features.values()),
+                                     torch.float32)
+            flat_values = feature_storage.numpy()
+            offset = 0
+            for value in features.values():
+                end = offset+value.size
+                flat_values[offset:end].reshape(value.shape)[:] = value
+                offset = end
     # The immutable layout is a CPU-only property of the packed plan. Build
     # it on the dispatcher, not inside the GPU launch lane on every replay.
     layout = None
@@ -1764,9 +1775,8 @@ def prepare_packed_inference(policy, observations, *, compact=False, graph_bucke
             tuple((name,value.shape) for name,value in features.items()),
         )
     return (device, scope, arrays, segments, features, graph_buckets, cpu_direct,
-            None if cpu_direct else index_storage if graph_buckets else index_values,
-            (feature_storage if graph_buckets else flat_values)
-                if compact and not cpu_direct else None, layout)
+            None if cpu_direct else index_storage,
+            feature_storage if compact and not cpu_direct else None, layout)
 
 
 _UNPREPARED_INFERENCE = object()
@@ -1809,11 +1819,11 @@ def packed_gpu_inference(policy, observations, *, compact=False, graph_buckets=F
         # paths, offsets and launch dimensions. Never key by tensor values.
         indices,flat,graph_key = graph_staging(policy,layout,index_values,flat_values,device)
     else:
-        indices = (index_values if graph_buckets else torch.from_numpy(index_values)).to(
-            device=device,non_blocking=True)
+        indices = (index_values if isinstance(index_values,torch.Tensor)
+                   else torch.from_numpy(index_values)).to(device=device,non_blocking=True)
         if compact:
-            flat = (flat_values if graph_buckets else torch.from_numpy(flat_values)).to(
-                device=device,non_blocking=True)
+            flat = (flat_values if isinstance(flat_values,torch.Tensor)
+                    else torch.from_numpy(flat_values)).to(device=device,non_blocking=True)
     if not cpu_direct:
         offset = 0
         for name,array in arrays:
