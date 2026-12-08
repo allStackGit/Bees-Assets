@@ -13429,8 +13429,38 @@ fn run_menu(
     fish_tank_target: Option<FishTankLibraryTarget<'_>>,
     practice: Option<CampaignPracticeAccess<'_>>,
 ) -> Result<(), Box<dyn Error>> {
+    let catalog: battle_catalog::BattleCatalog = serde_json::from_slice(
+        &fs::read(catalog_path)?
+    )?;
+    if let Some(side) = catalog.battles.iter().find_map(|entry|
+        entry.mission.as_ref().map(|mission| mission.player_side)
+    ) {
+        let progress = catalog.load_progress(output_root)?;
+        let profile_root = career_saves::profile_root(output_root)
+            .map(Path::to_owned)
+            .unwrap_or_else(|| default_native_user_save_root(
+                catalog_path.parent().unwrap_or(output_root),
+            ));
+        if show_lost_campaign_if_needed(
+            &progress, side, &profile_root.join("audio-settings.json"),
+        )? {
+            return Ok(());
+        }
+    }
     run_campaign_game_menu(catalog_path, output_root, false, bee_queen_unlocked, fish_tank_target, practice)?;
     Ok(())
+}
+
+#[cfg(feature = "client")]
+fn show_lost_campaign_if_needed(
+    progress: &battle_catalog::CampaignProgress<'_>, side: i32, audio_settings: &Path,
+) -> Result<bool, Box<dyn Error>> {
+    if progress.has_living_fleet(side) != Some(false) { return Ok(false); }
+    let _ = bees_host::presentation::show_campaign_intermission(
+        &[bees_host::presentation::NativeCampaignIntermission::LostCampaign],
+        audio_settings,
+    )?;
+    Ok(true)
 }
 
 #[cfg(feature = "client")]
@@ -14261,15 +14291,13 @@ fn run_campaign_game_menu(
             controls.mark_human_campaign_started();
         }
         if let Some(mission) = &entry.mission {
-            if progress.has_living_fleet(mission.player_side) == Some(false) {
+            if show_lost_campaign_if_needed(
+                &progress, mission.player_side, &audio_preferences,
+            )? {
                 // Unity's LevelIntro routes a lost career back to the game
                 // library before loading another Level. Use the committed
                 // FleetShip ledger (including reserve hulls), never the
                 // current mission's deployed squad count.
-                let _ = show_campaign_intermission(
-                    &[NativeCampaignIntermission::LostCampaign],
-                    &audio_preferences,
-                )?;
                 return Ok(None);
             }
             if !progress.attempted(&mission.id) &&
