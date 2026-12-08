@@ -5002,9 +5002,11 @@ class ActorSession:
                 or (os.name in ("posix", "nt")
                     and os.environ.get("BEES_HUB_REMOTE_LEASE") == "1"
                     and self.session.get("external_trajectory_buffers") is True))
-        # Qualification only until the matched Unity/Python runtime has
-        # been exercised end to end. Do not silently fall back if requested.
-        tagged = os.environ.get("BEES_TAGGED_ARENA_TRANSPORT", "0")
+        # Native headless lightweight collectors use independent arena
+        # communication by default. Keep an explicit diagnostic override;
+        # unsupported communicator modes retain their existing path.
+        tagged = os.environ.get("BEES_TAGGED_ARENA_TRANSPORT",
+                                "1" if lightweight and not self.graphics else "0")
         if tagged not in ("0", "1"):
             raise ValueError("Invalid BEES_TAGGED_ARENA_TRANSPORT setting.")
         if tagged == "1" and (not lightweight or self.graphics):
