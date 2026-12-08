@@ -43,6 +43,13 @@ internal static class BeesCommandLineBuild
             agent.GetMethod("BeesArenaApplyDecision") == null ||
             academy.GetMethod("BeesArenaBeginManualStepping") == null)
             throw new InvalidOperationException("The pinned Bees ML-Agents arena adapter was not imported.");
+        var communicator = academy.GetMethod("BeesArenaCommunicator")?.ReturnType;
+        if (communicator == null ||
+            communicator.GetMethod("BeesArenaEnterScope") == null ||
+            communicator.GetMethod("BeesArenaLeaveScope") == null ||
+            communicator.GetMethod("BeesArenaBeginTaggedExchange") == null ||
+            communicator.GetMethod("BeesArenaTryCompleteTaggedExchange") == null)
+            throw new InvalidOperationException("The pinned Bees tagged arena transport was not imported.");
     }
 
     private static void BuildRl(
