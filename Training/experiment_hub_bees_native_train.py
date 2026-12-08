@@ -2109,15 +2109,16 @@ def main():
         # Treat the configured starting environment count as independent
         # arenas. Adaptive trials resize communicator/player processes; each
         # process owns several independent Unity Levels and their agent groups.
-        # Preserve fixed-topology jobs and avoid changing remote actor/eval
-        # recipes. An explicit trusted override can qualify other group sizes.
+        # Preserve exact fixed arena populations and avoid changing remote
+        # actor/eval recipes. An explicit trusted override can qualify other group sizes.
         requested=os.environ.get("BEES_LOCAL_ARENAS_PER_PROCESS")
         if requested is None:
             # Amortize each Unity player, communicator, GC pool and IPC
             # exchange across independent arenas. On larger shared-GPU
             # leases the player supports sixteen; the adaptive population
             # search still measures delivered experience and RAM headroom.
-            # Fixed topology and smaller leases retain their existing density.
+            # Fixed jobs group arenas only when the requested population
+            # already exceeds available simulation CPU parallelism.
             local_arenas_per_process=1
             if shared_gpu and job.get("auto_envs"):
                 initial_density=max(1,job["num_envs"]//collectors)
@@ -2126,6 +2127,17 @@ def main():
                     local_arenas_per_process=8
                     if cpu_budget>=max(32,8*collectors):
                         local_arenas_per_process=16
+            elif shared_gpu and os.environ.get("BEES_TAGGED_ARENA_TRANSPORT", "1") == "1":
+                # Fixed jobs specify the number of independent arenas,
+                # not the number of OS processes. Preserve that exact
+                # population and at least one player per allocated CPU
+                # where possible. Use the largest supported divisor that
+                # satisfies both constraints.
+                arenas = job["num_envs"]
+                minimum_players = min(arenas, max(collectors, cpu_budget))
+                local_arenas_per_process = next(
+                    density for density in range(16, 0, -1)
+                    if arenas % density == 0 and arenas // density >= minimum_players)
         else:
             local_arenas_per_process=int(requested)
         if not 1<=local_arenas_per_process<=16:
