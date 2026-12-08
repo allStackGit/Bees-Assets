@@ -692,10 +692,13 @@ def _prepare_block_observation_metadata(table):
             parts.append(_poca_compact_features(
                 lambda rows,columns:pool.cpu_gather(rows+first,columns,lookup),
                 [count],[count],raw=True))
-        presence = {name:np.concatenate([part[0][name] for part in parts])
-                    for name in parts[0][0]}
-        flags,movement,faction = (np.concatenate([part[index] for part in parts])
-                                 for index in (1,2,3))
+        if len(parts)==1:
+            presence,flags,movement,faction = parts[0]
+        else:
+            presence = {name:np.concatenate([part[0][name] for part in parts])
+                        for name in parts[0][0]}
+            flags,movement,faction = (np.concatenate([part[index] for part in parts])
+                                     for index in (1,2,3))
         weapons = WeaponSetIndex.build([(pool,None)],presence,max_bytes=32*1024**2,
                                        retain_keys=True,compact_lookup=lookup)
         weapon_data = None if weapons is None else (
@@ -715,15 +718,33 @@ def _local_block_observation_table(width,rows):
         native = [row if isinstance(row,CollectorBlockObservation)
                   else CollectorBlockObservation.pack(np.asarray(row,dtype=np.float32))
                   for row in rows]
-        parts = [row.block_arrays() for row in native]
+        # Keep consecutive rows from a collector's shared allocation
+        # together. Do not construct two ndarray views per observation
+        # when the original block arrays can be copied in larger runs.
+        runs = []
         offsets = np.empty(len(rows)+1,dtype=np.int64)
         offsets[0] = 0
-        np.cumsum([len(pos) for pos,_ in parts],dtype=np.int64,out=offsets[1:])
+        first = 0
+        while first<len(native):
+            row = native[first]
+            backing = row._backing
+            index = row._index
+            stop = first+1
+            while (stop<len(native) and native[stop]._backing is backing
+                   and native[stop]._index==index+stop-first):
+                stop += 1
+            boundaries = backing.offsets[index:index+stop-first+1]
+            lo,hi = int(boundaries[0]),int(boundaries[-1])
+            np.subtract(boundaries[1:],lo,out=offsets[first+1:stop+1])
+            offsets[first+1:stop+1] += offsets[first]
+            runs.append((backing,lo,hi,int(offsets[first]),int(offsets[stop])))
+            first = stop
         positions = np.empty(int(offsets[-1]),dtype=np.uint16)
         values = np.empty((len(positions)+1,32),dtype=np.float32)
         values[-1].fill(0)
-        np.concatenate([pos for pos,_ in parts],out=positions)
-        np.concatenate([val for _,val in parts],axis=0,out=values[:-1])
+        for backing,lo,hi,start,stop in runs:
+            positions[start:stop] = backing.positions[lo:hi]
+            values[start:stop] = backing.values[lo:hi]
         return _restore_verified_block_observation_table(width,offsets,positions,values)
 
     blocks = (width+31)//32
