@@ -40,7 +40,7 @@ REPLY_BYTES = 256 * 1024
 CONTROL_SLOT_BYTES = CONTROL_HEADER + REQUEST_BYTES + REPLY_BYTES
 GLOBAL_CONTROL_BASE = CONTROL_BASE + MAX_ARENAS * CONTROL_SLOT_BYTES
 FILE_BYTES = GLOBAL_CONTROL_BASE + CONTROL_HEADER + REPLY_BYTES
-MAGIC = b"BAM7"
+MAGIC = b"BAM8"
 OBSERVATION_REFERENCE = b"BSO1"
 OBSERVATION_WIDTH = 7743
 OBSERVATION_ROW_BYTES = OBSERVATION_WIDTH * 4
@@ -314,7 +314,7 @@ class MappedArenaRequest:
             cursor += size
         if (cursor != stop or len(set(self.names)) != names or
                 np.any(self.rows["behavior"] < 0) or np.any(self.rows["behavior"] >= names)
-                or np.any(self.rows["flags"] & ~np.uint32(7))
+                or np.any(self.rows["flags"] & ~np.uint32(15))
                 or np.any(self.rows["mask_count"] > 64)):
             raise ArenaProtocolError("Invalid mapped arena agent records.")
         self.side_channel = data[cursor:cursor+side_bytes]

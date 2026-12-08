@@ -1196,6 +1196,26 @@ internal sealed class RlCombatPerception
     // Known zero padding needs neither a per-scalar finite check nor
     // thousands of AddObservation calls. Preserve the public scalar path
     // if a different package implementation does not expose this layout.
+    // The embedded training adapter exposes these optional methods. Ordinary
+    // Unity projects keep the unmodified ML-Agents VectorSensor API.
+    private static T SparseMethod<T>(string name) where T : System.Delegate
+    {
+        var method = typeof(VectorSensor).GetMethod(name,
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public);
+        return method == null ? null : (T)System.Delegate.CreateDelegate(typeof(T), method);
+    }
+    private static readonly System.Action<VectorSensor> BeginSparse =
+        SparseMethod<System.Action<VectorSensor>>("BeesBeginSparseObservation");
+    private static readonly System.Func<VectorSensor,int,bool> SkipSparse =
+        SparseMethod<System.Func<VectorSensor,int,bool>>("BeesTrySkipZeros");
+    private static readonly System.Func<VectorSensor,float[],bool> RangeSparse =
+        SparseMethod<System.Func<VectorSensor,float[],bool>>("BeesTryAddRange");
+
+    internal static void BeginPolicyObservation(VectorSensor sensor)
+    {
+        BeginSparse?.Invoke(sensor);
+    }
+
     private static readonly System.Reflection.FieldInfo VectorObservationList =
         typeof(VectorSensor).GetField("m_Observations",
             System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
@@ -1226,6 +1246,7 @@ internal sealed class RlCombatPerception
 
     private static void AddObservationRange(VectorSensor sensor, float[] values, bool finite)
     {
+        if (finite && RangeSparse != null && RangeSparse(sensor, values)) return;
         List<float> observations = finite ? GetObservationList(sensor) : null;
         if (observations != null)
         {
@@ -1244,6 +1265,7 @@ internal sealed class RlCombatPerception
         {
             return;
         }
+        if (SkipSparse != null && SkipSparse(sensor, count)) return;
         List<float> observations = count <= ZeroObservationBuffer.Length
             ? GetObservationList(sensor) : null;
         if (observations != null)

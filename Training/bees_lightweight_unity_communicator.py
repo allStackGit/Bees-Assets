@@ -198,16 +198,18 @@ class _PackedArenaObservations:
         offsets[0] = 0
         for i, (kind, data) in enumerate(rows):
             if kind == "compact":
-                if len(data) < cls.HEADER or bytes(data[:4]) != b"BBO1":
+                magic = bytes(data[:4])
+                header = 36 if magic==b"BBO2" else cls.HEADER
+                if len(data) < header or magic not in (b"BBO1",b"BBO2"):
                     raise ValueError("Invalid compact arena observation.")
                 bitmap = np.unpackbits(np.frombuffer(data, dtype=np.uint8,
-                    offset=4, count=cls.HEADER-4), bitorder="little")
+                    offset=4, count=header-4), bitorder="little")
                 if bitmap[cls.BLOCKS:].any():
                     raise ValueError("Invalid compact observation block index.")
                 pos = np.flatnonzero(bitmap[:cls.BLOCKS]).astype(np.uint16)
-                if len(data) != cls.HEADER+len(pos)*128:
+                if len(data) != header+len(pos)*128:
                     raise ValueError("Invalid compact arena observation length.")
-                val = np.frombuffer(data, dtype="<f4", offset=cls.HEADER).reshape(-1,32)
+                val = np.frombuffer(data, dtype="<f4", offset=header).reshape(-1,32)
                 if len(pos) and pos[-1] == cls.BLOCKS-1 and val[-1,cls.WIDTH%32:].view(np.uint32).any():
                     raise ValueError("Nonzero compact observation padding.")
             elif kind == "dense":

@@ -223,9 +223,15 @@ def mapped_observation_reference(row):
     import struct
     from bees_arena_shared_actions import OBSERVATION_ROW_BYTES, OBSERVATION_SLOT_BYTES
     offset = int(row["reference"])
-    if offset % 4 or offset+OBSERVATION_ROW_BYTES > OBSERVATION_SLOT_BYTES:
+    size = OBSERVATION_ROW_BYTES
+    if int(row["flags"]) & 8:
+        count,offset = offset>>22,offset&((1<<22)-1)
+        size = 36+count*128
+        if size>=OBSERVATION_ROW_BYTES:
+            raise ArenaProtocolError("Invalid sparse mapped observation size.")
+    if offset % 4 or offset+size > OBSERVATION_SLOT_BYTES:
         raise ArenaProtocolError("Mapped observation outside its arena slot.")
-    return struct.pack("<4sII",b"BSO1",offset,OBSERVATION_ROW_BYTES)
+    return struct.pack("<4sII",b"BSO1",offset,size)
 
 def mapped_direct_steps(rows,spec):
     import numpy as np

@@ -8,7 +8,9 @@ const path=require('path');
 const crypto=require('crypto');
 const PACKAGE='com.unity.ml-agents';
 const VERSION='4.2.0';
+const VECTOR_PATH='Runtime/Sensors/VectorSensor.cs';
 const SOURCES={
+    [VECTOR_PATH]:'8b1ea625ba0190dbbf3a6ea23137c3ed1950340e62463c869535006354ce70e2',
     'Runtime/Agent.cs':'b26c141250e0f6cbee24920498c0da61feca200e5e4e5a2dbc6a50bd6bc02c6d',
     'Runtime/Academy.cs':'04a381e44a9e86255f55fcc3e895e8eb6ea2fc8c0af6ea81666661705ad64cc1',
     'Runtime/Communicator/RpcCommunicator.cs':'8d45c74c28167eaf6a647f6e1afcc2004e83a11d9a674cc9025a9b757ea947a2',
@@ -76,6 +78,119 @@ const ACADEMY=`
         }
 #endif
 `;
+const VECTOR=`
+        // Only the explicitly opted-in Bees 7743-float sensor uses this
+        // representation. Logical zero runs advance the cursor without
+        // writing data. Keep original float bits, including negative zero.
+        internal static bool BeesSparseEnabled;
+        private bool m_BeesSparse;
+        private int m_BeesCursor, m_BeesBlocks, m_BeesLastBlock;
+        private byte[] m_BeesBitmap;
+        private float[] m_BeesValues;
+
+        [UnityEngine.Scripting.Preserve]
+        public void BeesBeginSparseObservation()
+        {
+            if (!BeesSparseEnabled || GetType() != typeof(VectorSensor) ||
+                m_ObservationSpec.Shape[0] != 7743 || m_Observations.Count != 0)
+                return;
+            if (m_BeesBitmap == null)
+            {
+                m_BeesBitmap = new byte[36];
+                m_BeesValues = new float[8 * 32];
+                m_BeesBitmap[0] = 66; m_BeesBitmap[1] = 66;
+                m_BeesBitmap[2] = 79; m_BeesBitmap[3] = 50;
+            }
+            System.Array.Clear(m_BeesBitmap, 4, 32);
+            m_BeesSparse = true;
+            m_BeesCursor = m_BeesBlocks = 0;
+            m_BeesLastBlock = -1;
+        }
+
+        [UnityEngine.Scripting.Preserve]
+        public bool BeesTrySkipZeros(int count)
+        {
+            if (!m_BeesSparse) return false;
+            if (count < 0 || count > 7743 - m_BeesCursor)
+            {
+                BeesMaterialize();
+                return false;
+            }
+            m_BeesCursor += count;
+            return true;
+        }
+
+        [UnityEngine.Scripting.Preserve]
+        public bool BeesTryAddRange(float[] values)
+        {
+            if (!m_BeesSparse) return false;
+            if (values.Length > 7743 - m_BeesCursor)
+            {
+                BeesMaterialize();
+                return false;
+            }
+            foreach (float value in values) BeesAddSparse(value);
+            return true;
+        }
+
+        private void BeesAddSparse(float value)
+        {
+            int position = m_BeesCursor++;
+            if (System.BitConverter.SingleToInt32Bits(value) == 0) return;
+            int block = position >> 5;
+            if (block != m_BeesLastBlock)
+            {
+                m_BeesLastBlock = block;
+                m_BeesBitmap[4 + (block >> 3)] |= (byte)(1 << (block & 7));
+                int start = m_BeesBlocks++ * 32;
+                if (start == m_BeesValues.Length)
+                    System.Array.Resize(ref m_BeesValues, System.Math.Min(7744, m_BeesValues.Length * 2));
+                System.Array.Clear(m_BeesValues, start, 32);
+            }
+            m_BeesValues[(m_BeesBlocks - 1) * 32 + (position & 31)] = value;
+        }
+
+        internal bool BeesTryGetBlocks(out byte[] bitmap, out float[] values, out int count)
+        {
+            bitmap = m_BeesBitmap;
+            values = m_BeesValues;
+            count = m_BeesBlocks;
+            return m_BeesSparse && m_BeesCursor == 7743;
+        }
+
+        private void BeesMaterialize()
+        {
+            if (!m_BeesSparse) return;
+            m_BeesSparse = false;
+            m_Observations.Clear();
+            for (int i = 0; i < m_BeesCursor; i++) m_Observations.Add(0f);
+            int source = 0;
+            for (int block = 0; block < (m_BeesCursor + 31) / 32; block++)
+            {
+                if ((m_BeesBitmap[4 + (block >> 3)] & (1 << (block & 7))) == 0) continue;
+                int stop = System.Math.Min(m_BeesCursor, block * 32 + 32);
+                for (int i = block * 32; i < stop; i++)
+                    m_Observations[i] = m_BeesValues[source++];
+                source += 32 - (stop - block * 32);
+            }
+        }
+`;
+const VECTOR_EDITS=[
+    ['public int Write(ObservationWriter writer)\n        {',
+     'public int Write(ObservationWriter writer)\n        {\n            BeesMaterialize();'],
+    ['internal ReadOnlyCollection<float> GetObservations()\n        {',
+     'internal ReadOnlyCollection<float> GetObservations()\n        {\n            BeesMaterialize();'],
+    ['void Clear()\n        {','void Clear()\n        {\n            m_BeesSparse = false;'],
+    ['            m_Observations.Add(obs);',
+     '            if (m_BeesSparse)\n            {\n                if (m_BeesCursor < 7743) { BeesAddSparse(obs); return; }\n                BeesMaterialize();\n            }\n            m_Observations.Add(obs);'],
+];
+function patchVector(source) {
+    for(const [before,after] of VECTOR_EDITS) {
+        if(source.split(before).length!==2)throw Error('VectorSensor anchor changed: '+before);
+        source=source.replace(before,after);
+    }
+    return insert(source,'        void Clear()\n',VECTOR);
+}
 const RPC=`
         // Each RPC owns its detached observation frame and ordered action
         // identities until completion. Legacy Python retains one outstanding
@@ -190,6 +305,7 @@ const RPC=`
             }
             m_BeesMappedReplyBytes = new byte[BeesReplyBytes];
             m_BeesMappedControl = true;
+            VectorSensor.BeesSparseEnabled = true;
             m_BeesActionView.Write(20,1);
         }
 
@@ -225,19 +341,40 @@ const RPC=`
                 !(sensors[0] is VectorSensor vector) || vector.GetType() != typeof(VectorSensor))
                 return false;
             var spec = vector.GetObservationSpec();
-            var values = vector.GetObservations();
             int maskCount = info.discreteActionMasks == null ? 0 : info.discreteActionMasks.Length;
-            if (spec.Shape.Length != 1 || spec.Shape[0] != BeesObservationWidth ||
-                values.Count != BeesObservationWidth || maskCount > 64)
+            if (spec.Shape.Length != 1 || spec.Shape[0] != BeesObservationWidth || maskCount > 64)
                 return false;
-            int first = BeesWriteObservation(null, BeesObservationWidth * 4, values);
-            if (first < 0) return false;
+            uint reference;
+            uint encoding = 0;
+            if (vector.BeesTryGetBlocks(out var bitmap, out var blocks, out int count) &&
+                36 + count * 128 < BeesObservationWidth * 4)
+            {
+                var output = m_BeesArenaOutputs[m_BeesCaptureArena];
+                int first = (output.SharedObservationCursor + 3) & ~3;
+                int size = 36 + count * 128;
+                if (size > BeesObservationSlotBytes - first) return false;
+                long address = BeesObservationBase + (long)m_BeesCaptureArena * BeesObservationSlotBytes + first;
+                m_BeesActionView.WriteArray(address, bitmap, 0, 36);
+                if (count != 0)
+                    m_BeesActionView.WriteArray(address + 36, blocks, 0, count * 32);
+                output.SharedObservationCursor = first + size;
+                reference = (uint)first | ((uint)count << 22);
+                encoding = 8u;
+            }
+            else
+            {
+                var values = vector.GetObservations();
+                if (values.Count != BeesObservationWidth) return false;
+                int first = BeesWriteObservation(null, BeesObservationWidth * 4, values);
+                if (first < 0) return false;
+                reference = (uint)first;
+            }
             ulong mask = 0;
             for (int i = 0; i < maskCount; i++)
                 if (info.discreteActionMasks[i]) mask |= 1UL << i;
-            uint flags = (info.done ? 1u : 0u) | (info.maxStepReached ? 2u : 0u);
+            uint flags = encoding | (info.done ? 1u : 0u) | (info.maxStepReached ? 2u : 0u);
             BeesWriteMappedRow(behavior, info.episodeId, info.groupId, info.reward,
-                info.groupReward, flags, (uint)first, (uint)maskCount, mask);
+                info.groupReward, flags, reference, (uint)maskCount, mask);
             return true;
         }
 
@@ -377,7 +514,7 @@ const RPC=`
                 filename, System.IO.FileMode.Open, null, 0, System.IO.MemoryMappedFiles.MemoryMappedFileAccess.ReadWrite);
             m_BeesActionView = m_BeesActionMemory.CreateViewAccessor(0, BeesSharedFileBytes);
             if (m_BeesActionView.Capacity != BeesSharedFileBytes ||
-                m_BeesActionView.ReadUInt32(0) != 0x374D4142u ||
+                m_BeesActionView.ReadUInt32(0) != 0x384D4142u ||
                 m_BeesActionView.ReadInt32(4) != arenaCount ||
                 m_BeesActionView.ReadInt32(8) != BeesActionCapacity ||
                 m_BeesActionView.ReadInt32(12) != BeesActionWidth)
@@ -1091,6 +1228,10 @@ function recoverOriginal(directory) {
             throw Error('Cannot recover embedded ML-Agents source: '+name);
         original[name]=original[name].replace(added,prior);
     }
+    if(original[VECTOR_PATH].includes(VECTOR)) {
+        undo(VECTOR_PATH,VECTOR+'\n');
+        for(const [before,after] of VECTOR_EDITS)undo(VECTOR_PATH,after,before);
+    }
     undo(agent,AGENT+'\n');
     undo(academy,ACADEMY+'\n');
     const starts=[
@@ -1135,6 +1276,7 @@ function patchOriginal(original) {
     if(rpc.split(observationAnchor).length!==2)
         throw Error('ML-Agents sensor serialization anchor changed.');
     return {
+        [VECTOR_PATH]:patchVector(original[VECTOR_PATH]),
         'Runtime/Agent.cs':insert(original['Runtime/Agent.cs'],'        void SendInfo()\n',AGENT),
         'Runtime/Academy.cs':insert(original['Runtime/Academy.cs'],'        public void EnvironmentStep()\n',ACADEMY),
         'Runtime/Communicator/RpcCommunicator.cs':insert(rpc.replace(observationAnchor,'var obsProto = BeesArenaObservation(sensor);')
@@ -1156,17 +1298,22 @@ function prepare(project) {
         record=JSON.parse(fs.readFileSync(marker,'utf8'));
         if(record.version!==VERSION||!record.files)
             throw Error('Embedded Bees ML-Agents package ownership/version differs.');
-        for(const name of Object.keys(SOURCES))
-            if(sha(fs.readFileSync(path.join(destination,name)))!==record.files[name])
+        for(const name of Object.keys(SOURCES)) {
+            // Older owned embeddings left VectorSensor untouched.
+            const expected=record.files[name] || (name===VECTOR_PATH?SOURCES[name]:null);
+            if(sha(fs.readFileSync(path.join(destination,name)))!==expected)
                 throw Error('Embedded ML-Agents source changed: '+name);
+        }
         if(record.patch===patchIdentity)return destination;
     }
     let original, source;
     if(existing) {
         source=destination;
-        // Keep the original three source files in our ownership record
+        // Keep the original source files in our ownership record
         // so future updates are independent of Unity's transient cache.
-        original=record.original?verifyOriginal(record.original):recoverOriginal(destination);
+        original=record.original?verifyOriginal({...record.original,
+            [VECTOR_PATH]:record.original[VECTOR_PATH] ?? fs.readFileSync(path.join(destination,VECTOR_PATH),'utf8')
+        }):recoverOriginal(destination);
     } else {
         const cache=path.join(project,'Library','PackageCache');
         const candidates=(fs.existsSync(cache)?fs.readdirSync(cache):[])
@@ -1182,7 +1329,7 @@ function prepare(project) {
     let backup=null;
     try {
         // Preserve every unmodified embedded file when advancing our
-        // adapter. Only regenerate the three owned sources from the
+        // adapter. Only regenerate the owned sources from the
         // hash-pinned original package, never patch an already patched file.
         fs.cpSync(source,temp,{recursive:true});
         const files={};

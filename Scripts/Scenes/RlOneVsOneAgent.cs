@@ -642,6 +642,7 @@ internal sealed class RlOneVsOneAgent : Agent
     public override void CollectObservations(VectorSensor sensor)
     {
         using var profile = global::RlTrainingStageProfile.Measure(global::RlTrainingStageProfile.Stage.Observations);
+        RlCombatPerception.BeginPolicyObservation(sensor);
         if (_endingShipTrajectory || IsEpisodeConcluding || !IsCurrentController() || !TryBindShip())
         {
             AddInactivePolicyObservations(sensor);
