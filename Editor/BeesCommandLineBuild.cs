@@ -45,6 +45,7 @@ internal static class BeesCommandLineBuild
             throw new InvalidOperationException("The pinned Bees ML-Agents arena adapter was not imported.");
         var communicator = academy.GetMethod("BeesArenaCommunicator")?.ReturnType;
         if (communicator == null ||
+            communicator.GetMethod("BeesArenaConfigureTagged") == null ||
             communicator.GetMethod("BeesArenaEnterScope") == null ||
             communicator.GetMethod("BeesArenaLeaveScope") == null ||
             communicator.GetMethod("BeesArenaBeginTaggedExchange") == null ||
