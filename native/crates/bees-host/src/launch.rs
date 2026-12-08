@@ -9719,10 +9719,21 @@ fn choose_saved_freeplay_deployment(
         if scene.activate_mining.unwrap_or(false) { "Yes" } else { "No" },
     );
     if let Some(enemy_side) = commander.map(|side| 3 - side) {
+        let deferred_squad_ids = level.reinforcements.iter()
+            .flat_map(|wave| wave.squad_item_ids.iter().copied())
+            .collect::<HashSet<_>>();
+        let deferred_ship_ids = scene.source_squads.iter()
+            .filter(|squad| squad.side == enemy_side && deferred_squad_ids.contains(&squad.item_id))
+            .flat_map(|squad| squad.members.iter().copied())
+            .collect::<HashSet<_>>();
         let mut enemy_counts = BTreeMap::<String, usize>::new();
         for entity in &scene.entities {
             let bees_host::scene_builder::NativeAuthoredEntity::Ship(ship) = entity else { continue; };
-            if ship.side != enemy_side || ship.vitals.is_dead() { continue; }
+            if ship.side != enemy_side || ship.vitals.is_dead() ||
+                deferred_ship_ids.contains(&ship.entity_id)
+            {
+                continue;
+            }
             let name = assets.ship_catalog().by_type(ship.ship_type)
                 .map_or("Unknown", |hull| hull.name.as_str());
             *enemy_counts.entry(name.to_owned()).or_default() += 1;
