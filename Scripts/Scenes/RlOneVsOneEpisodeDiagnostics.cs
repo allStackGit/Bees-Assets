@@ -720,7 +720,7 @@ internal static class RlOneVsOneEpisodeDiagnostics
     {
         Level level = state.Level;
         state.StaticObstaclesEnabled = RlOneVsOneTrainingBootstrap.OptionsFor(level).StaticObstaclesEnabled;
-        state.CollisionAsteroidsEnabled = RlOneVsOneTrainingBootstrap.OptionsFor(level).CollisionAsteroidSpawnSeconds > 0f;
+        state.CollisionAsteroidsEnabled = level.ActivateCollisionAsteroids;
         state.MiningAsteroidsEnabled = RlOneVsOneTrainingBootstrap.OptionsFor(level).MiningAsteroidsEnabled;
 
         float staticArea = 0f;

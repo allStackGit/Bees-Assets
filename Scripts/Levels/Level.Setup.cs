@@ -142,8 +142,7 @@ namespace Assets.Scripts.Levels
                 global::RlOneVsOneArenaMapSizeState.ConfigureTrainingMap(this, Map);
 
                 bool useStaticObstacles = global::RlOneVsOneTrainingBootstrap.OptionsFor(this).StaticObstaclesEnabled;
-                bool useCollisionAsteroids =
-                    global::RlOneVsOneTrainingBootstrap.OptionsFor(this).CollisionAsteroidSpawnSeconds > 0f;
+                bool useCollisionAsteroids = ShouldSpawnRlCollisionAsteroids();
                 bool useMiningAsteroids = global::RlOneVsOneTrainingBootstrap.OptionsFor(this).MiningAsteroidsEnabled;
 
                 CurrentLevelOptions.Obstacles = useStaticObstacles ? "" : "No";

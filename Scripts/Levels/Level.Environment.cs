@@ -525,6 +525,19 @@ namespace Assets.Scripts.Levels
 
         private ScaledTimer _asteroidSpawnTimer = new ScaledTimer();
         private System.Random _rlAsteroidIntervalRandom;
+        private System.Random _rlAsteroidPresenceRandom;
+
+        // Sample once at battle setup, not once per spawn. A dedicated
+        // stream keeps presence independent of the number of previous spawns.
+        private bool ShouldSpawnRlCollisionAsteroids()
+        {
+            if (global::RlOneVsOneTrainingBootstrap.OptionsFor(this).CollisionAsteroidSpawnSeconds <= 0f)
+                return false;
+            if (_rlAsteroidPresenceRandom == null)
+                _rlAsteroidPresenceRandom = new System.Random(global::RlOneVsOneScenarioSeed.Create(
+                    this, global::RlOneVsOneScenarioSeed.AsteroidPresenceStreamSalt));
+            return _rlAsteroidPresenceRandom.Next(5) != 0;
+        }
 
         private float SampleRlAsteroidSpawnInterval(global::RlOneVsOneTrainingOptions options)
         {

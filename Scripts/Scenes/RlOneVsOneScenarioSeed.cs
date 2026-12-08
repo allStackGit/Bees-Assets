@@ -17,6 +17,7 @@ internal static class RlOneVsOneScenarioSeed
     internal const int IdentityStreamSalt = 0x4944454E; // "IDEN"
     internal const int EnvironmentStreamSalt = 0x454E5652; // "ENVR"
     internal const int AsteroidIntervalStreamSalt = 0x41535449; // "ASTI"
+    internal const int AsteroidPresenceStreamSalt = 0x41535450; // "ASTP"
 
     private static int? _rootSeed;
 
