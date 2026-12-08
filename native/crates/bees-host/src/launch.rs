@@ -9697,13 +9697,43 @@ fn choose_saved_freeplay_deployment(
         run: serde_json::from_slice(&bytes)?,
         assets: capture_saved_freeplay_assets(root, &run, saved)?,
     };
+    let assets = load_frozen_freeplay_stage(&run, &draft.assets)?;
+    let scene = parse_frozen_freeplay_scene(&draft, level, &assets)?;
+    let commander = level.freeplay_commander_side.or_else(|| authored_freeplay_side(&scene));
     if preferred_side.is_none() && unlocked_factions != [true; 2] {
-        let assets = load_frozen_freeplay_stage(&run, &draft.assets)?;
-        let scene = parse_frozen_freeplay_scene(&draft, level, &assets)?;
-        let commander = level.freeplay_commander_side.or_else(|| authored_freeplay_side(&scene));
         if commander.is_some_and(|side| !freeplay_faction_unlocked(unlocked_factions, side)) {
             return Err(invalid("the saved FreePlay level's faction is still locked").into());
         }
+    }
+    let map = scene.map_background.map_or("Unknown", |backdrop| match backdrop {
+        bees_host::unity_scene_snapshot::NativeMapBackdrop::Pluto => "Pluto",
+        bees_host::unity_scene_snapshot::NativeMapBackdrop::Neptune => "Neptune",
+        bees_host::unity_scene_snapshot::NativeMapBackdrop::Titania => "Titania",
+        bees_host::unity_scene_snapshot::NativeMapBackdrop::Uranus => "Uranus",
+    });
+    let mut details = format!(
+        "Map: {map}\nObstacles: {}\nAsteroids: {}\nFog of War: {}\nMining: {}",
+        if scene.has_obstacles { "Yes" } else { "No" },
+        if scene.activate_collision_asteroids { "Yes" } else { "No" },
+        if scene.activate_fog_of_war.unwrap_or(false) { "Yes" } else { "No" },
+        if scene.activate_mining.unwrap_or(false) { "Yes" } else { "No" },
+    );
+    if let Some(enemy_side) = commander.map(|side| 3 - side) {
+        let mut enemy_counts = BTreeMap::<String, usize>::new();
+        for entity in &scene.entities {
+            let bees_host::scene_builder::NativeAuthoredEntity::Ship(ship) = entity else { continue; };
+            if ship.side != enemy_side || ship.vitals.is_dead() { continue; }
+            let name = assets.ship_catalog().by_type(ship.ship_type)
+                .map_or("Unknown", |hull| hull.name.as_str());
+            *enemy_counts.entry(name.to_owned()).or_default() += 1;
+        }
+        details.push_str("\n\nEnemies:");
+        for (name, count) in enemy_counts {
+            details.push_str(&format!("\n\t- {name}: {count}"));
+        }
+    }
+    if !bees_host::presentation::show_level_details(&saved.name, &details)? {
+        return Ok(SavedFreeplaySelection::Cancelled);
     }
     if let Some(access) = access {
         if let Some(owned) = unity_freeplay::choose_owned_saved_deployment(&draft, &saved.name, access, preferred_side)? {
@@ -9716,8 +9746,6 @@ fn choose_saved_freeplay_deployment(
         if run.episodes_per_world != 1 {
             return Err(invalid("saved faction switching requires the original standalone battle").into());
         }
-        let assets = load_frozen_freeplay_stage(&run, &draft.assets)?;
-        let scene = parse_frozen_freeplay_scene(&draft, level, &assets)?;
         set_saved_freeplay_commander(&mut draft, &scene, &assets, side)?;
         return Ok(SavedFreeplaySelection::Variant(draft));
     }
@@ -14367,7 +14395,7 @@ fn run_campaign_game_menu(
                             details.push_str(&format!("\n\t- {name}: {count}"));
                         }
                     }
-                    if !bees_host::presentation::show_campaign_level_details(
+                    if !bees_host::presentation::show_level_details(
                         entry.title.trim(), &details,
                     )? {
                         continue;

@@ -752,13 +752,12 @@ pub fn show_campaign_intermission(
     Ok(false)
 }
 
-/// Show the source SquadMaker level details after a campaign mission is
-/// selected and before the player chooses its fleet deployment.
-pub fn show_campaign_level_details(
+/// Show a selected level's environment and enemy roster before fleet setup.
+pub fn show_level_details(
     mission: &str,
     details: &str,
 ) -> Result<bool, minifb::Error> {
-    let mut window = Window::new("Bees | Campaign level details",
+    let mut window = Window::new("Bees | Level details",
         WIDTH, HEIGHT, WindowOptions {
             resize: true, scale_mode: ScaleMode::AspectRatioStretch,
             ..WindowOptions::default()
@@ -796,7 +795,7 @@ pub fn show_campaign_level_details(
         text::draw_centered(&mut pixels, WIDTH, 420,
             "Enter / Space / Click: continue to fleet preparation", 1, MUTED);
         text::draw_centered(&mut pixels, WIDTH, 458,
-            "Esc: return to campaign", 1, MUTED);
+            "Esc: go back", 1, MUTED);
         window.update_with_buffer(&pixels, WIDTH, HEIGHT)?;
     }
     Ok(false)
