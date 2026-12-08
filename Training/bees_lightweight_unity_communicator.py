@@ -458,6 +458,7 @@ def communicator(conn, steps, factory_bytes, worker_id, engine_config,
                 server = env._communicator.server
                 parameters.set_float_parameter("bees_arena_protocol_version",
                                                float(PROTOCOL_VERSION))
+                parameters.set_float_parameter("bees_arena_protocol_count", arena_count)
                 message = UnityMessageProto()
                 message.header.status = 200
                 message.unity_input.CopyFrom(env._generate_reset_input())
