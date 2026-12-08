@@ -574,13 +574,67 @@ const RPC=`
             }
         }
 `;
-function patchSources(directory) {
-    const original={};
+function verifyOriginal(original) {
     for(const [name,expected] of Object.entries(SOURCES)) {
-        const bytes=fs.readFileSync(path.join(directory,name));
-        if(sha(bytes)!==expected)throw Error('Unsupported ML-Agents source: '+name);
-        original[name]=bytes.toString('utf8');
+        if(typeof original[name]!=='string'||sha(Buffer.from(original[name]))!==expected)
+            throw Error('Unsupported ML-Agents original source: '+name);
     }
+    return original;
+}
+
+function readOriginal(directory) {
+    const original={};
+    for(const name of Object.keys(SOURCES))
+        original[name]=fs.readFileSync(path.join(directory,name),'utf8');
+    return verifyOriginal(original);
+}
+
+// Migration of previously owned embedded packages whose project cache has
+// disappeared. Reverse only our known edits, then require the exact pinned
+// vendor bytes. Never accept a guessed or partially reconstructed source.
+function recoverOriginal(directory) {
+    const agent='Runtime/Agent.cs', academy='Runtime/Academy.cs';
+    const rpc='Runtime/Communicator/RpcCommunicator.cs';
+    const original={};
+    for(const name of Object.keys(SOURCES))
+        original[name]=fs.readFileSync(path.join(directory,name),'utf8');
+    function undo(name,added,prior='') {
+        if(original[name].split(added).length!==2)
+            throw Error('Cannot recover embedded ML-Agents source: '+name);
+        original[name]=original[name].replace(added,prior);
+    }
+    undo(agent,AGENT+'\n');
+    undo(academy,ACADEMY+'\n');
+    const starts=[
+        '\n        // Exactly one outstanding unary exchange for the existing Python\n',
+        '\n        // Each RPC owns its detached observation frame and ordered action\n',
+    ];
+    const start=starts.find(prefix=>original[rpc].includes(prefix));
+    const end='        public void DecideBatch()\n';
+    if(!start||original[rpc].split(start).length!==2||original[rpc].split(end).length!==2)
+        throw Error('Cannot recover embedded ML-Agents RPC adapter.');
+    const first=original[rpc].indexOf(start);
+    const last=original[rpc].indexOf(end,first);
+    if(last<0)throw Error('Invalid embedded ML-Agents RPC adapter boundaries.');
+    original[rpc]=original[rpc].slice(0,first)+original[rpc].slice(last);
+    undo(rpc,'public void DecideBatch()\n        {\n            if (m_BeesArenaEnabled) return;',
+        'public void DecideBatch()\n        {');
+    const dispose='public void Dispose()\n        {';
+    const legacy=dispose+'\n            if (m_BeesArenaCall != null)\n            {\n                m_BeesArenaCall.Dispose();\n                m_BeesArenaCall = null;\n                m_IsOpen = false;\n            }';
+    const tagged=dispose+'\n            if (BeesArenaExchangePending)\n            {\n                m_BeesArenaFrame?.Call.Dispose();\n                m_BeesArenaFrame = null;\n                foreach (var frame in m_BeesTaggedFrames.Values) frame.Call.Dispose();\n                m_BeesTaggedFrames.Clear();\n                m_IsOpen = false;\n            }';
+    undo(rpc,original[rpc].includes(legacy)?legacy:tagged,dispose);
+    const compact='var obsProto = BeesArenaObservation(sensor);';
+    if(original[rpc].includes(compact))
+        undo(rpc,compact,'var obsProto = sensor.GetObservationProto(m_ObservationWriter);');
+    return verifyOriginal(original);
+}
+
+function patchSources(directory) {
+    return patchOriginal(readOriginal(directory));
+}
+
+function patchOriginal(original) {
+    verifyOriginal(original);
     const rpc=original['Runtime/Communicator/RpcCommunicator.cs'];
     const observationAnchor='var obsProto = sensor.GetObservationProto(m_ObservationWriter);';
     if(rpc.split(observationAnchor).length!==2)
@@ -599,9 +653,10 @@ function prepare(project) {
     const marker=path.join(destination,'.bees-arena-patch.json');
     const patchIdentity=sha(fs.readFileSync(__filename));
     const existing=fs.existsSync(destination);
+    let record;
     if(existing) {
         if(!fs.existsSync(marker))throw Error('Refusing to replace an existing unowned embedded ML-Agents package.');
-        const record=JSON.parse(fs.readFileSync(marker,'utf8'));
+        record=JSON.parse(fs.readFileSync(marker,'utf8'));
         if(record.version!==VERSION||!record.files)
             throw Error('Embedded Bees ML-Agents package ownership/version differs.');
         for(const name of Object.keys(SOURCES))
@@ -609,25 +664,37 @@ function prepare(project) {
                 throw Error('Embedded ML-Agents source changed: '+name);
         if(record.patch===patchIdentity)return destination;
     }
-    const cache=path.join(project,'Library','PackageCache');
-    const candidates=fs.readdirSync(cache).filter(n=>n.startsWith(PACKAGE+'@')).map(n=>path.join(cache,n))
-        .filter(n=>JSON.parse(fs.readFileSync(path.join(n,'package.json'),'utf8')).version===VERSION);
-    if(candidates.length!==1)throw Error('Expected exactly one installed ML-Agents '+VERSION+' package.');
-    const patched=patchSources(candidates[0]);
+    let original, source;
+    if(existing) {
+        source=destination;
+        // Keep the original three source files in our ownership record
+        // so future updates are independent of Unity's transient cache.
+        original=record.original?verifyOriginal(record.original):recoverOriginal(destination);
+    } else {
+        const cache=path.join(project,'Library','PackageCache');
+        const candidates=(fs.existsSync(cache)?fs.readdirSync(cache):[])
+            .filter(n=>n.startsWith(PACKAGE+'@')).map(n=>path.join(cache,n))
+            .filter(n=>fs.existsSync(path.join(n,'package.json'))&&
+                JSON.parse(fs.readFileSync(path.join(n,'package.json'),'utf8')).version===VERSION);
+        if(candidates.length!==1)throw Error('Expected exactly one installed ML-Agents '+VERSION+' package for first embedding.');
+        source=candidates[0];
+        original=readOriginal(source);
+    }
+    const patched=patchOriginal(original);
     const temp=fs.mkdtempSync(path.join(packages,'.bees-mlagents-'));
     let backup=null;
     try {
         // Preserve every unmodified embedded file when advancing our
         // adapter. Only regenerate the three owned sources from the
         // hash-pinned original package, never patch an already patched file.
-        fs.cpSync(existing?destination:candidates[0],temp,{recursive:true});
+        fs.cpSync(source,temp,{recursive:true});
         const files={};
         for(const [name,source] of Object.entries(patched)) {
             fs.chmodSync(path.join(temp,name),0o644);
             fs.writeFileSync(path.join(temp,name),source);
             files[name]=sha(Buffer.from(source));
         }
-        fs.writeFileSync(path.join(temp,'.bees-arena-patch.json'),JSON.stringify({version:VERSION,patch:patchIdentity,files})+'\n');
+        fs.writeFileSync(path.join(temp,'.bees-arena-patch.json'),JSON.stringify({version:VERSION,patch:patchIdentity,files,original})+'\n');
         if(existing) {
             backup=fs.mkdtempSync(path.join(packages,'.bees-mlagents-previous-'));
             fs.renameSync(destination,path.join(backup,PACKAGE));
