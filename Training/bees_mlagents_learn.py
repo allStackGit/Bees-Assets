@@ -926,6 +926,30 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
             sent.update(slot_key(worker) for worker in ready)
             pending.difference_update(slot_key(worker) for worker in ready)
             with hierarchical_timer("BeesBatch.send"):
+                if slots is not None:
+                    # Group only the actions that became ready in this
+                    # callback. Each player receives its complete ready
+                    # subset immediately; unrelated pending cohorts never
+                    # delay these actions.
+                    by_player = {}
+                    for slot in ready:
+                        info = worker_actions[slot_key(slot)]
+                        slot.previous_all_action_info = info
+                        packets, members = by_player.setdefault(slot.worker, ([], []))
+                        packets.append(slot.action_packet(info))
+                        members.append(slot)
+                    for player, (packets, members) in by_player.items():
+                        try:
+                            player.send_arena_actions(packets)
+                            for slot in members:
+                                slot.waiting = True
+                                if slot_key(slot) in action_workers:
+                                    profiler.observe("action_prepare_dispatch_worker",
+                                                     time.perf_counter()-action_started)
+                        except UnityCommunicationException as exc:
+                            self.step_queue.put(EnvironmentResponse(
+                                EnvironmentCommand.ENV_EXITED, player.worker_id, exc))
+                    return
                 for worker in ready:
                     all_action_info = worker_actions[slot_key(worker)]
                     # This full object never leaves the trainer process and remains
