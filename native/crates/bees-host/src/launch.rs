@@ -12405,17 +12405,29 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                 })
             ).unwrap_or_default()
         } else { OriginalGameSources::default() };
+        let mut original_hull_catalog_complete = original_freeplay_finales.is_empty();
         if freeplay_unlocked {
             if let Some((stock, _, _)) = &stock_freeplay {
                 original_fighters.supply_missing_from(stock);
             }
-            match fleet_builder::supply_missing_campaign_hulls(&mut original_fighters) {
-                Ok(ship_types) if !ship_types.is_empty() => println!("{}", json!({
-                    "kind": "native_campaign_hulls_supplied",
-                    "ship_types": ship_types,
-                })),
-                Ok(_) => {},
-                Err(error) => eprintln!("Original campaign hull fallback unavailable: {error}"),
+            if !original_freeplay_finales.is_empty() {
+                match fleet_builder::complete_campaign_hull_roster(&mut original_fighters) {
+                    Ok((added, missing)) => {
+                        original_hull_catalog_complete = missing.is_empty();
+                        if !added.is_empty() {
+                            println!("{}", json!({
+                                "kind": "native_campaign_hulls_supplied",
+                                "ship_types": added,
+                            }));
+                        }
+                        if !missing.is_empty() {
+                            eprintln!("Original campaign FreePlay hulls still missing: {missing:?}");
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("Original campaign hull fallback unavailable: {error}");
+                    }
+                }
             }
         }
         // The same source traversal collected production hulls, fighter
@@ -12424,12 +12436,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
         // synthetic example override the canonical original assets.
         let original_factory = original_fighters.ships[1].iter()
             .find(|ship| ship["ship_type"] == 9).cloned();
-        let original_assets_ready = original_freeplay_finales.is_empty() ||
-            (original_fighters.ships[0].iter().any(|ship| ship["ship_type"] == 21) &&
-             original_fighters.ships[1].iter().any(|ship| ship["ship_type"] == 13));
-        // A completed source campaign with missing canonical original Wasp
-        // or Gunship cannot enter developer demo FreePlay by accident. Do
-        // not affect a standalone sandbox library with no source career.
+        let original_assets_ready = original_hull_catalog_complete;
         let playable_freeplay = freeplay_unlocked && original_assets_ready;
         let unlocked_games = library.games.iter().map(|game| -> io::Result<bool> {
             if let Some(gate) = game.unlock_after_playtime.as_ref() {

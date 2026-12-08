@@ -257,9 +257,10 @@ pub(super) fn original_campaign_hulls(
 /// Fill FreePlay classes absent from campaign encounters. Hull contracts come
 /// from the importer-checked Unity catalog; turn rates use the campaign's own
 /// configured source ships so a player's RotationMultiplier is preserved.
-pub(super) fn supply_missing_campaign_hulls(
+pub(super) fn complete_campaign_hull_roster(
     sources: &mut OriginalGameSources,
-) -> io::Result<Vec<u8>> {
+) -> io::Result<(Vec<u8>, Vec<u8>)> {
+    let catalog = original_campaign_hull_catalog()?;
     let mut rotation_multiplier = None;
     for hull in sources.ships.iter().flatten() {
         if hull["ship_type"] == 17 { continue; }
@@ -278,52 +279,67 @@ pub(super) fn supply_missing_campaign_hulls(
         }
         rotation_multiplier = Some(multiplier);
     }
-    let Some(rotation_multiplier) = rotation_multiplier else { return Ok(Vec::new()); };
-    let turning_radius = 360.0 / (rotation_multiplier * std::f64::consts::TAU);
-    if !turning_radius.is_finite() || turning_radius <= 0.0 {
-        return Err(invalid("original campaign has an invalid Unity turning radius"));
+    let mut added = Vec::new();
+    if let Some(rotation_multiplier) = rotation_multiplier {
+        let turning_radius = 360.0 / (rotation_multiplier * std::f64::consts::TAU);
+        if !turning_radius.is_finite() || turning_radius <= 0.0 {
+            return Err(invalid("original campaign has an invalid Unity turning radius"));
+        }
+        for (side, ship_type, source_hull) in &catalog {
+            if sources.ships[*side].iter().any(|ship|
+                ship["ship_type"].as_u64() == Some(u64::from(*ship_type))) {
+                continue;
+            }
+            let mut hull = (*source_hull).clone();
+            let speed = hull["base_speed"].as_f64()
+                .filter(|speed| speed.is_finite() && *speed >= 0.0)
+                .ok_or_else(|| invalid("Unity source hull has an invalid base speed"))?;
+            let rotation_speed = speed * rotation_multiplier;
+            if !rotation_speed.is_finite() {
+                return Err(invalid("Unity source hull has an invalid rotation speed"));
+            }
+            hull["rotation_speed_degrees_per_second"] = json!(rotation_speed);
+            hull["turning_radius"] = json!(turning_radius);
+            hull["persistent_fleet"] = json!(true);
+            hull["user_controlled"] = json!(true);
+            sources.ships[*side].push(hull.clone());
+            added.push(*ship_type);
+        }
     }
+    for classes in &mut sources.ships {
+        classes.sort_unstable_by_key(|ship| ship["ship_type"].as_u64().unwrap_or(255));
+    }
+    let missing = catalog.iter().filter_map(|(side, ship_type, _)|
+        (!sources.ships[*side].iter().any(|ship|
+            ship["ship_type"].as_u64() == Some(u64::from(*ship_type))))
+            .then_some(*ship_type)
+    ).collect();
+    Ok((added, missing))
+}
+
+fn original_campaign_hull_catalog() -> io::Result<Vec<(usize, u8, Value)>> {
     let catalog: Value = serde_json::from_str(include_str!(
         "../../../assets/unity-freeplay-hulls.json"
     )).map_err(io::Error::other)?;
     let hulls = catalog["ships"].as_array()
         .ok_or_else(|| invalid("Unity hull catalog has no source ships"))?;
-    let mut added = Vec::new();
-    for source in hulls {
-        let Some(ship_type) = source["ship_type"].as_u64()
+    let mut authored = Vec::new();
+    for hull in hulls {
+        let ship_type = hull["ship_type"].as_u64()
             .and_then(|kind| u8::try_from(kind).ok())
-        else { continue };
-        let Some(side) = source["side"].as_u64()
+            .ok_or_else(|| invalid("Unity hull catalog has an invalid ship type"))?;
+        let side = hull["side"].as_u64()
             .and_then(|side| side.checked_sub(1))
             .and_then(|side| usize::try_from(side).ok())
             .filter(|&side| side < 2)
-        else { continue };
-        if !(original_regular_class(side, ship_type) ||
-             original_special_class(side, ship_type)) ||
-            sources.ships[side].iter()
-                .any(|ship| ship["ship_type"].as_u64() == Some(u64::from(ship_type)))
+            .ok_or_else(|| invalid("Unity hull catalog has an invalid faction"))?;
+        if original_regular_class(side, ship_type) ||
+            original_special_class(side, ship_type)
         {
-            continue;
+            authored.push((side, ship_type, hull.clone()));
         }
-        let mut hull = source.clone();
-        let speed = hull["base_speed"].as_f64()
-            .filter(|speed| speed.is_finite() && *speed >= 0.0)
-            .ok_or_else(|| invalid("Unity source hull has an invalid base speed"))?;
-        let rotation_speed = speed * rotation_multiplier;
-        if !rotation_speed.is_finite() {
-            return Err(invalid("Unity source hull has an invalid rotation speed"));
-        }
-        hull["rotation_speed_degrees_per_second"] = json!(rotation_speed);
-        hull["turning_radius"] = json!(turning_radius);
-        hull["persistent_fleet"] = json!(true);
-        hull["user_controlled"] = json!(true);
-        sources.ships[side].push(hull);
-        added.push(ship_type);
     }
-    for classes in &mut sources.ships {
-        classes.sort_unstable_by_key(|ship| ship["ship_type"].as_u64().unwrap_or(255));
-    }
-    Ok(added)
+    Ok(authored)
 }
 
 /// A native example's Queen is a small synthetic training fixture (4000 HP,
