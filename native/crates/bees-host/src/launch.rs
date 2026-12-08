@@ -2552,9 +2552,11 @@ fn extract_unity_campaign_checkpoint(
             let catalog_path = path.canonicalize()?;
             let catalog: battle_catalog::BattleCatalog = serde_json::from_slice(&fs::read(&catalog_path)?)?;
             catalog.validate()?;
-            if catalog.unity_career_mode(2) != Some(expected_mode) {
+            let side = [2, 1].into_iter().find(|&side|
+                catalog.unity_career_mode(side) == Some(expected_mode));
+            let Some(side) = side else {
                 return Err(invalid("campaign checkpoint catalog does not match the requested original career mode").into());
-            }
+            };
             let campaign_id = catalog.campaign_id.as_deref()
                 .ok_or_else(|| invalid("original career catalog has no campaign identity"))?;
             let kind = if expected_mode == battle_catalog::UnityCareerMode::Challenge {
@@ -2569,7 +2571,7 @@ fn extract_unity_campaign_checkpoint(
                 ("campaign_fleet_data", "campaign_saved_squads_data")
             };
             run_import_unity_fleet_history(
-                &catalog_path, &career_output, 2,
+                &catalog_path, &career_output, side,
                 &output.join(fleet_name), &output.join(squads_name),
                 Some(&output.join("user_progress")), None, false,
             )?;
