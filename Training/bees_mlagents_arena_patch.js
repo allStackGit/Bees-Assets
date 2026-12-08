@@ -138,7 +138,8 @@ const RPC=`
         private const int BeesActionRowBytes = BeesActionPackedWidth * 4;
         private const int BeesActionHeader = 64;
         private const int BeesActionSlotHeader = 32;
-        private const int BeesActionSlotBytes = BeesActionSlotHeader + BeesActionCapacity * BeesActionRowBytes;
+        private const int BeesReadyOffset = BeesActionSlotHeader + BeesActionCapacity * BeesActionRowBytes;
+        private const int BeesActionSlotBytes = BeesReadyOffset + BeesActionCapacity * 8;
         private const long BeesObservationBase = BeesActionHeader + 16L * BeesActionSlotBytes;
         private const int BeesObservationSlotBytes = 4 * 1024 * 1024;
         private const long BeesSharedFileBytes = BeesObservationBase + 16L * BeesObservationSlotBytes;
@@ -152,7 +153,7 @@ const RPC=`
                 filename, System.IO.FileMode.Open, null, 0, System.IO.MemoryMappedFiles.MemoryMappedFileAccess.ReadWrite);
             m_BeesActionView = m_BeesActionMemory.CreateViewAccessor(0, BeesSharedFileBytes);
             if (m_BeesActionView.Capacity != BeesSharedFileBytes ||
-                m_BeesActionView.ReadUInt32(0) != 0x334D4142u ||
+                m_BeesActionView.ReadUInt32(0) != 0x344D4142u ||
                 m_BeesActionView.ReadInt32(4) != arenaCount ||
                 m_BeesActionView.ReadInt32(8) != BeesActionCapacity ||
                 m_BeesActionView.ReadInt32(12) != BeesActionWidth)
@@ -165,6 +166,30 @@ const RPC=`
                 m_BeesSharedDiscrete[arena] = new int[BeesActionCapacity * BeesActionWidth];
             }
             m_BeesActionView.Write(16, 1);
+        }
+
+        private bool BeesSharedActionsReady(int arena, BeesArenaFrame frame)
+        {
+            if (m_BeesActionView == null) return true;
+            long offset = BeesActionHeader + (long)arena * BeesActionSlotBytes;
+            // The STEP control reply orders the arm header before this read.
+            // A normal commit or RESET has no early readiness obligation.
+            if (m_BeesActionView.ReadUInt64(offset) != frame.Epoch ||
+                m_BeesActionView.ReadUInt64(offset + 8) != frame.Boundary ||
+                m_BeesActionView.ReadInt32(offset + 20) != 1)
+                return true;
+            int first = 0;
+            foreach (var entry in frame.Ids.OrderBy(pair => pair.Key, StringComparer.Ordinal))
+            {
+                if (entry.Value.Count == 0) continue;
+                if (m_BeesActionView.ReadUInt64(offset + BeesReadyOffset + first * 8L) != frame.Boundary)
+                    return false;
+                first += entry.Value.Count;
+            }
+            // Aligned release stores from the inference owner and this
+            // acquire fence order the packed record before simulation reads.
+            System.Threading.Thread.MemoryBarrier();
+            return true;
         }
 
         private void BeesApplySharedActions(int arena, BeesArenaFrame frame)
@@ -336,9 +361,14 @@ const RPC=`
             {
                 // The caller found no runnable arena. Wake for whichever
                 // exchange completes first, not a designated arena.
-                System.Threading.Tasks.Task.WhenAny(
-                    m_BeesTaggedFrames.Values.Select(frame => frame.Call.ResponseAsync))
-                    .GetAwaiter().GetResult();
+                var pending = m_BeesTaggedFrames.Values
+                    .Where(frame => !frame.Call.ResponseAsync.IsCompleted)
+                    .Select(frame => (System.Threading.Tasks.Task)frame.Call.ResponseAsync).ToList();
+                // An already authorized exchange may now wait solely on
+                // shared memory. Do not block on another arena's RPC.
+                if (pending.Count != m_BeesTaggedFrames.Count)
+                    pending.Add(System.Threading.Tasks.Task.Delay(1));
+                System.Threading.Tasks.Task.WhenAny(pending).GetAwaiter().GetResult();
             }
             else if (m_BeesResetArenas.Count == 0 ||
                 m_BeesResetArenas.Count != m_BeesTaggedArenaCount)
@@ -590,6 +620,10 @@ const RPC=`
                 frame.Epoch != epoch || frame.Boundary != boundary)
                 throw new InvalidOperationException("Missing matching tagged arena RPC.");
             if (!frame.Call.ResponseAsync.IsCompleted)
+                return false;
+            if (frame.Call.ResponseAsync.Status == System.Threading.Tasks.TaskStatus.RanToCompletion &&
+                frame.Call.ResponseAsync.Result.UnityInput?.RlInput?.Command == CommandProto.Step &&
+                !BeesSharedActionsReady(arena, frame))
                 return false;
             m_BeesTaggedFrames.Remove(arena);
             var response = BeesArenaReadReply(frame);

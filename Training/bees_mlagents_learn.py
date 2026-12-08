@@ -791,10 +791,13 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                     or index in wave["received"]):
                 raise RuntimeError("Invalid collector inference wave response.")
             wave["received"].add(index)
-            if dispatch:
+            # Authorized early waves cannot be discarded at a policy
+            # boundary: Unity may already have executed those actions.
+            committed = dispatch or wave.get("early", False)
+            if committed:
                 wave["finish"](wave["cohorts"][index][0],output)
             if len(wave["received"])==len(wave["cohorts"]):
-                if dispatch:
+                if committed:
                     # A mixed wave may complete its GPU cohorts before
                     # the rollout thread finishes the local policies.
                     # Only a fully ready worker may receive STEP.
@@ -968,6 +971,12 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                     for slot in ready:
                         info = worker_actions[slot_key(slot)]
                         slot.previous_all_action_info = info
+                        if slot.early_pending:
+                            # Authorization was sent before inference.
+                            # Retaining the PPO record is the last collector
+                            # obligation; never dispatch a second STEP.
+                            slot.early_pending = False
+                            continue
                         packets, members = by_player.setdefault(slot.worker, ([], []))
                         packets.append(slot.action_packet(info))
                         members.append(slot)
@@ -1134,6 +1143,36 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                     poll_inference(self) if self._bees_async_inference_allowed() else None)
             if client is not self._bees_inference_client:
                 raise RuntimeError("Collector inference owner changed without a session boundary.")
+            # Fully mapped waves may authorize Unity before the forward
+            # pass completes. Keep the old path for mixed/local policies
+            # and terminal-only frames; those still need collector actions.
+            from bees_arena_shared_actions import early_release_available
+            early = (slots is not None and not sent and all(remaining.values())
+                     and len(shared_batches)==len(behavior_entries)
+                     and early_release_available()
+                     and all(getattr(slot.worker, "action_memory", None) is not None
+                             and set(name for name,pair in slot.previous_step.current_all_step_result.items()
+                                     if len(pair[0])) ==
+                                 set(name for name,entries in behavior_entries.items()
+                                     if any(worker is slot for worker,_ in entries))
+                             for slot in idle_workers)
+                     and all(sum(target[4]-target[3] for target in getattr(
+                                 steps,"_bees_shared_action_targets",()))==len(steps)
+                             for _,_,steps,_ in cohorts))
+            grants = {}
+            if early:
+                boundaries = {(slot.worker.action_memory.path.name,slot.arena):slot.boundary
+                              for slot in idle_workers}
+                for slot in idle_workers:
+                    grants.setdefault(slot.worker, []).append((slot,slot.arm_actions()))
+                for _,_,steps,_ in cohorts:
+                    steps._bees_early_action_targets = tuple(
+                        (*target,boundaries[target[:2]].epoch,boundaries[target[:2]].sequence)
+                        for target in steps._bees_shared_action_targets)
+            else:
+                for _,_,steps,_ in cohorts:
+                    if hasattr(steps, "_bees_early_action_targets"):
+                        del steps._bees_early_action_targets
             requests = [(key,steps,ids) for _,key,steps,ids in cohorts]
             started = time.perf_counter()
             wave_id = client.submit_async(requests)
@@ -1141,7 +1180,18 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
             pending.update(workers)
             waves[wave_id] = {"cohorts":cohorts,"received":set(),"finish":finish_shared,
                               "send":send_ready,"workers":workers,"sent":sent,"started":started,
-                              "local_complete":len(shared_batches)==len(behavior_entries)}
+                              "local_complete":len(shared_batches)==len(behavior_entries),
+                              "early":early}
+            if early:
+                for player,members in grants.items():
+                    for slot,_ in members:
+                        slot.early_pending = True
+                        slot.waiting = True
+                    try:
+                        player.send_arena_actions([packet for _,packet in members])
+                    except UnityCommunicationException as exc:
+                        self.step_queue.put(EnvironmentResponse(
+                            EnvironmentCommand.ENV_EXITED,player.worker_id,exc))
             if profiler is not None:
                 profiler.observe("policy_inference_prepare",time.perf_counter()-started)
                 for _,_,steps,_ in cohorts:
@@ -1408,6 +1458,14 @@ def _install_fast_env_manager(stage_profiler=None):
             if response_slot is not None:
                 slot = response_slot(step)
                 key = slot._bees_schedule_key
+                # The simulator can finish its next tick before the
+                # completion socket has been consumed. Retire the old
+                # action record before accepting that next observation.
+                while getattr(slot,"early_pending",False):
+                    if not getattr(self,"_bees_inference_waves",None):
+                        raise RuntimeError("Early arena action lost its inference record.")
+                    allowed = getattr(self,"_bees_async_inference_allowed",None)
+                    poll_inference(self,wait=True,dispatch=bool(allowed and allowed()))
                 if key in step_workers:
                     raise RuntimeError("Duplicate arena response in a collector batch.")
                 # _postprocess_steps validates and releases this slot.

@@ -1003,11 +1003,12 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0):
             self.previous_step = EnvironmentStep.empty(self.worker_id)
             self.previous_all_action_info = {}
             self.direct_behaviors = set()
+            self.early_pending = False
 
         def accept(self, response):
             boundary = response.boundary
             previous = self.boundary
-            if (not self.waiting or response.generation != self.worker.generation
+            if (not self.waiting or self.early_pending or response.generation != self.worker.generation
                     or boundary.arena != self.arena or boundary.epoch != self.epoch
                     or (previous is not None and boundary.sequence <= previous.sequence)):
                 raise UnityCommunicationException("Unexpected arena observation boundary.")
@@ -1038,6 +1039,13 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0):
                     return memory.path.name, self.arena, first
                 first += len(rows)
             raise UnityCommunicationException("Shared action behavior is absent.")
+
+        def arm_actions(self):
+            if self.waiting or self.boundary is None or self.early_pending:
+                raise UnityCommunicationException("Cannot authorize an unparked arena.")
+            count = sum(len(pair[0]) for pair in self.previous_step.current_all_step_result.values())
+            self.worker.action_memory.arm(self.boundary, count)
+            return self.worker.generation, self.boundary, count
 
         def action_packet(self, payload):
             if self.waiting or self.boundary is None:

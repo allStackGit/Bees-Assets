@@ -1943,6 +1943,10 @@ def run_local_inference_owner(directory: Path) -> int:
                     if getattr(steps, "_bees_shared_action_targets", ()):
                         action = value["env_action"]
                         action_mappings.write(steps, action.continuous, action.discrete)
+                # All numeric rows are visible before publishing the
+                # per-behavior release marker. The collector's completion
+                # socket is now only needed for training ownership.
+                action_mappings.publish_early(steps)
                 replies.append((result,value))
                 offset=end
             respond_completed(replies)

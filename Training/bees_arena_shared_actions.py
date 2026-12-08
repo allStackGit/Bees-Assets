@@ -27,16 +27,42 @@ SLOT_HEADER = 32
 # record. Unity reads only the clipped continuous and discrete columns.
 PACKED_WIDTH = 5 * WIDTH + 1
 ROW_BYTES = PACKED_WIDTH * 4
-SLOT_BYTES = SLOT_HEADER + CAPACITY * ROW_BYTES
+READY_OFFSET = SLOT_HEADER + CAPACITY * ROW_BYTES
+SLOT_BYTES = READY_OFFSET + CAPACITY * 8
 OBSERVATION_BASE = HEADER + MAX_ARENAS * SLOT_BYTES
 # Sparse file-backed allocation: only written pages consume tmpfs. The
 # per-arena limit also bounds payload memory for very large fleets.
 OBSERVATION_SLOT_BYTES = 4 * 1024 * 1024
 FILE_BYTES = OBSERVATION_BASE + MAX_ARENAS * OBSERVATION_SLOT_BYTES
-MAGIC = b"BAM3"
+MAGIC = b"BAM4"
 OBSERVATION_REFERENCE = b"BSO1"
 NAME = re.compile(r"arena-actions-[a-zA-Z0-9_]+")
 ENV = "BEES_ARENA_ACTION_MEMORY"
+
+
+_atomic_store = None
+
+def _release_store():
+    global _atomic_store
+    if _atomic_store is None:
+        lib = ctypes.CDLL("libatomic.so.1")
+        store = getattr(lib, "__atomic_store_8")
+        store.argtypes = (ctypes.c_void_p, ctypes.c_uint64, ctypes.c_int)
+        store.restype = None
+        _atomic_store = store
+    return _atomic_store
+
+
+def early_release_available():
+    # Unity's aligned 64-bit mapped reads are atomic on this target.
+    import platform
+    if platform.machine().lower() not in ("x86_64", "amd64"):
+        return False
+    try:
+        _release_store()
+        return True
+    except (OSError, AttributeError):
+        return False
 
 
 def _offset(arena):
@@ -128,8 +154,31 @@ class ActionMemory:
         # All writes finish before the collector commits and sends the
         # existing scalar control acknowledgement. The reader only accesses
         # these rows after that reply; no concurrent overwrite is allowed.
-        struct.pack_into("<QQI", self.mapping, _offset(boundary.arena),
-                         boundary.epoch, boundary.sequence, count)
+        struct.pack_into("<QQII", self.mapping, _offset(boundary.arena),
+                         boundary.epoch, boundary.sequence, count, 0)
+
+    def arm(self, boundary, count):
+        if type(count) is not int or not 0 < count <= CAPACITY:
+            raise ValueError("Invalid early action count.")
+        offset = _offset(boundary.arena)
+        # One writer per behavior, one aligned release marker per range.
+        # Clear markers before issuing requests, while Unity is parked.
+        self.mapping[offset+READY_OFFSET:offset+READY_OFFSET+count*8] = bytes(count*8)
+        struct.pack_into("<QQII", self.mapping, offset,
+                         boundary.epoch, boundary.sequence, count, 1)
+
+    def publish(self, arena, first, count, epoch, sequence):
+        offset = _offset(arena)
+        e, s, rows, armed = struct.unpack_from("<QQII", self.mapping, offset)
+        if (not armed or (e, s) != (epoch, sequence)
+                or not 0 <= first < first+count <= rows):
+            raise RuntimeError("Early action publication lost boundary ownership.")
+        # The simulator must never advance on invalid numerical actions.
+        if not np.isfinite(self._rows(arena, first, count)[:, :3*WIDTH]).all():
+            raise RuntimeError("Nonfinite shared arena actions.")
+        address = ctypes.addressof(ctypes.c_char.from_buffer(
+            self.mapping, offset+READY_OFFSET+first*8))
+        _release_store()(address, sequence, 3)  # __ATOMIC_RELEASE
 
     def observation(self, arena, reference):
         if (not isinstance(reference, bytes) or len(reference) != 12
@@ -223,6 +272,11 @@ class ActionMappings:
             self.get(name).write_packed(arena, first, rows[start:end])
             cursor = end
         return complete and cursor == len(rows)
+
+    def publish_early(self, steps):
+        targets = getattr(steps, "_bees_early_action_targets", ())
+        for name, arena, first, start, end, epoch, sequence in targets:
+            self.get(name).publish(arena, first, end-start, epoch, sequence)
 
     def close(self):
         if self.dma is not None:
