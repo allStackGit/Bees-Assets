@@ -3882,29 +3882,35 @@ def _profile_environment_factory(factory):
         if not directory:
             return env
         path=Path(directory)/f"communicator-{os.getpid()}.json"
-        counters={name+"_"+suffix:0 for name in ("step","get_steps")
+        counters={name+"_"+suffix:0 for name in (
+                      "step","get_steps","arena_wait","arena_decode","arena_action_encode","arena_ipc_send")
                   for suffix in ("wall_seconds","cpu_seconds","calls")}
         next_write=time.monotonic()+15
+        def observe(name,wall,cpu):
+            nonlocal next_write
+            counters[name+"_wall_seconds"]+=time.perf_counter()-wall
+            counters[name+"_cpu_seconds"]+=time.process_time()-cpu
+            counters[name+"_calls"]+=1
+            now=time.monotonic()
+            if now>=next_write:
+                next_write=now+15
+                try:
+                    atomic_write_text(path,json.dumps({"pid":os.getpid(),
+                        "unix_seconds":time.time(),"values":counters})+"\n",
+                        encoding="utf-8")
+                except OSError:
+                    pass
         def instrument(name,original):
             def call(*args,**kwargs):
-                nonlocal next_write
                 wall,cpu=time.perf_counter(),time.process_time()
                 try:
                     return original(*args,**kwargs)
                 finally:
-                    counters[name+"_wall_seconds"]+=time.perf_counter()-wall
-                    counters[name+"_cpu_seconds"]+=time.process_time()-cpu
-                    counters[name+"_calls"]+=1
-                    now=time.monotonic()
-                    if now>=next_write:
-                        next_write=now+15
-                        try:
-                            atomic_write_text(path,json.dumps({"pid":os.getpid(),
-                                "unix_seconds":time.time(),"values":counters})+"\n",
-                                encoding="utf-8")
-                        except OSError:
-                            pass
+                    observe(name,wall,cpu)
             return call
+        # Tagged frames bypass env.step/get_steps; report their real
+        # independent wait/decode/encode costs under distinct names.
+        env._bees_profile_communicator=instrument
         env.step=instrument("step",env.step)
         env.get_steps=instrument("get_steps",env.get_steps)
         return env
