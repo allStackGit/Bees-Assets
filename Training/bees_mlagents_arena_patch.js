@@ -207,7 +207,7 @@ const RPC=`
 
         // A descriptor replaces the numeric protobuf payload. The mapped
         // bytes are written once and stay owned by this arena until STEP.
-        private ByteString BeesStoreObservation(byte[] compact, int size, List<float> dense = null)
+        private ByteString BeesStoreObservation(byte[] compact, int size, IList<float> dense = null)
         {
             if (m_BeesActionView == null || m_BeesTaggedFrames.ContainsKey(m_BeesCaptureArena))
                 return null;
@@ -221,7 +221,7 @@ const RPC=`
             else
             {
                 if (m_BeesDenseObservation == null) m_BeesDenseObservation = new float[BeesObservationWidth];
-                dense.CopyTo(m_BeesDenseObservation);
+                dense.CopyTo(m_BeesDenseObservation, 0);
                 m_BeesActionView.WriteArray(address, m_BeesDenseObservation, 0, BeesObservationWidth);
             }
             output.SharedObservationCursor = first + size;
