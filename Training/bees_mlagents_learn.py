@@ -1273,6 +1273,11 @@ def _install_fast_env_manager(stage_profiler=None):
         self._queue_steps()
         worker_steps = []
         step_workers = set()
+        slot_provider = getattr(self, "_bees_scheduling_slots", None)
+        response_slot = getattr(self, "_bees_response_slot", None)
+
+        def scheduling_workers():
+            return self.env_workers if slot_provider is None else slot_provider()
 
         def accept_response(step) -> bool:
             """Return True when a worker failure caused a manager restart."""
@@ -1283,6 +1288,10 @@ def _install_fast_env_manager(stage_profiler=None):
                 # by the elastic actor, never normal manager restart logic.
                 return False
             if step.cmd == EnvironmentCommand.ENV_EXITED:
+                if response_slot is not None:
+                    # The legacy restart drains by player ID and cannot
+                    # recover multiple outstanding arena boundaries.
+                    raise step.payload
                 finish = getattr(self,"_bees_finish_inference",None)
                 if finish is not None:
                     finish()
@@ -1294,7 +1303,15 @@ def _install_fast_env_manager(stage_profiler=None):
                 step_workers.clear()
                 self._queue_steps()
                 return True
-            if step.worker_id not in step_workers:
+            if response_slot is not None:
+                slot = response_slot(step)
+                key = slot._bees_schedule_key
+                if key in step_workers:
+                    raise RuntimeError("Duplicate arena response in a collector batch.")
+                # _postprocess_steps validates and releases this slot.
+                worker_steps.append(step)
+                step_workers.add(key)
+            elif step.worker_id not in step_workers:
                 self.env_workers[step.worker_id].waiting = False
                 worker_steps.append(step)
                 step_workers.add(step.worker_id)
@@ -1303,7 +1320,7 @@ def _install_fast_env_manager(stage_profiler=None):
         while not worker_steps:
             wait_started = time.perf_counter() if profiler is not None else 0.0
             inference_pending = bool(getattr(self,"_bees_inference_waves",None))
-            inference_only = inference_pending and not any(worker.waiting for worker in self.env_workers)
+            inference_only = inference_pending and not any(worker.waiting for worker in scheduling_workers())
             # Sample mutually exclusive worker states at the start of each
             # collector wait. Upload wakeups terminate the interval early;
             # these weighted estimates are not exact per-worker lifetimes.
@@ -1313,13 +1330,13 @@ def _install_fast_env_manager(stage_profiler=None):
                 blocked = blocked_snapshot() if blocked_snapshot is not None else ()
                 pending = getattr(self, "_bees_inference_workers", ())
                 retiring = getattr(self, "_bees_retiring_worker_id", None)
-                for worker in self.env_workers:
+                for worker in scheduling_workers():
                     if worker.worker_id == retiring:
                         continue
                     active_workers += 1
                     if worker.waiting:
                         continue
-                    if worker.worker_id in pending:
+                    if getattr(worker, "_bees_schedule_key", worker.worker_id) in pending:
                         pending_workers += 1
                     elif worker.worker_id in blocked:
                         blocked_ready += 1
@@ -1402,7 +1419,7 @@ def _install_fast_env_manager(stage_profiler=None):
                         step = self.step_queue.get_nowait()
                     except EmptyQueueException:
                         remaining=gather_deadline-time.monotonic() if gather_deadline else 0
-                        if remaining<=0 or not any(worker.waiting for worker in self.env_workers):
+                        if remaining<=0 or not any(worker.waiting for worker in scheduling_workers()):
                             break
                         try:
                             if getattr(self,"_bees_inference_waves",None):
