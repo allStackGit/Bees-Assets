@@ -180,21 +180,41 @@ def _curriculum_without_metric_logging(plan):
     ]) for stage in plan["stages"]])
 
 
-def _curriculum_extends(previous, current):
+def _curriculum_extends(previous, current, checkpoint_step):
+    if type(checkpoint_step) is not int or checkpoint_step < 0:
+        return False
     if previous is None or current is None:
         return previous is None and current is None
     old = _curriculum_without_metric_logging(previous)
     new = _curriculum_without_metric_logging(current)
     stages = old["stages"]
-    if (not stages or len(new["stages"]) < len(stages)
-            or new["total_steps"] < old["total_steps"]):
+    if not stages or new["total_steps"] <= checkpoint_step:
         return False
-    if stages[:-1] != new["stages"][:len(stages)-1]:
-        return False
-    last, candidate = stages[-1], new["stages"][len(stages)-1]
-    return (candidate["steps"] >= last["steps"]
-            and candidate["end_step"] >= last["end_step"]
-            and last == dict(candidate, steps=last["steps"], end_step=last["end_step"]))
+
+    def comparable(stage):
+        return {key: sorted(value) if key == "environment_args" else value
+                for key, value in stage.items() if key != "name"}
+
+    # Match the Hub's checkpoint-prefix rule, including final-stage
+    # extensions after a checkpoint overshoots the old training budget.
+    for i, stage in enumerate(stages):
+        if stage["start_step"] >= checkpoint_step:
+            break
+        if i >= len(new["stages"]):
+            return False
+        candidate = new["stages"][i]
+        active = stage["end_step"] > checkpoint_step
+        final = i == len(stages) - 1
+        if active or final:
+            minimum = checkpoint_step if active else stage["end_step"]
+            if candidate["end_step"] < minimum or (
+                final and candidate["end_step"] < checkpoint_step
+            ):
+                return False
+            candidate = dict(candidate, steps=stage["steps"], end_step=stage["end_step"])
+        if comparable(stage) != comparable(candidate):
+            return False
+    return True
 
 
 def inspect_job(filename: Path, *, evaluation_only=False) -> dict:
@@ -507,8 +527,14 @@ def stage_parent_checkpoint(root: Path, job: dict) -> bool:
             return (config["behavior_name"], *(config[key] for key in keys), signature)
         if policy_abi(previous_root) != policy_abi(current_root):
             raise ValueError("Bees checkpoint upgrade requires an identical frozen policy ABI.")
-    if not _curriculum_extends(previous.get("curriculum"), job.get("curriculum")):
-        raise ValueError("Bees checkpoint continuation may extend the curriculum but cannot rewrite existing stages.")
+    checkpoint_step = receipt.get("steps_completed")
+    if type(checkpoint_step) is not int or not 0 <= checkpoint_step < job["max_steps"]:
+        raise ValueError("Continuation maximum steps must exceed its verified parent checkpoint.")
+    if not _curriculum_extends(previous.get("curriculum"), job.get("curriculum"), checkpoint_step):
+        raise ValueError(
+            f"Bees checkpoint continuation cannot rewrite curriculum stages already experienced "
+            f"at step {checkpoint_step}. Future stages may be changed."
+        )
     if previous.get("hyperparameters", {}) != job["hyperparameters"]:
         raise ValueError("Parent Bees PPO hyperparameters changed across exact checkpoint continuation.")
     source = parent / "results" / lineage
