@@ -7515,6 +7515,23 @@ document.addEventListener('DOMContentLoaded', () => {
             const actions=cell(tr,'');
             $('hub-config-rows').append(tr);
             actions.append(button('Edit draft',()=>editSavedConfiguration(c)));
+            actions.append(button('Export design',()=>{
+                const content=JSON.stringify(c,null,2)+'\n';
+                const url=URL.createObjectURL(new Blob([content],{
+                    type:'application/json;charset=utf-8',
+                }));
+                const link=document.createElement('a');
+                const slug=String(c.name||'design').normalize('NFKD')
+                    .toLowerCase().replace(/[^a-z0-9]+/g,'-')
+                    .replace(/^-+|-+$/g,'').slice(0,80)||'design';
+                link.href=url;
+                link.download=c.project_id+'-'+slug+'-r'+c.revision+'-design.json';
+                document.body.append(link);
+                try{link.click();}finally{
+                    link.remove();
+                    setTimeout(()=>URL.revokeObjectURL(url),1000);
+                }
+            }));
             actions.append(button('Duplicate',()=>{
                 if(!resetEditor())return;
                 $('hub-config-name').value=(c.name+' copy').slice(0,100);
