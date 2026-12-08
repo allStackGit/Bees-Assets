@@ -1546,6 +1546,46 @@ function approvedTinyBrainsProfiles(machines) {
     reloadButton.style.marginLeft='0.5rem';
     reloadButton.addEventListener('click',()=>window.location.reload());
     status.insertAdjacentElement('afterend',reloadButton);
+    const desktopControls=document.createElement('div');
+    desktopControls.className='hub-controls';
+    desktopControls.hidden=true;
+    const desktopMessage=document.createElement('small');
+    desktopMessage.setAttribute('role','status');
+    const desktopButtons=[];
+    function desktopButton(label,operation,description,confirmation=null) {
+        const button=document.createElement('button');
+        button.type='button';
+        button.textContent=label;
+        button.title=description;
+        button.addEventListener('click',async()=>{
+            if(confirmation&&!window.confirm(confirmation))return;
+            desktopButtons.forEach(item=>item.disabled=true);
+            desktopMessage.textContent='Opening local terminal…';
+            try {
+                const response=await fetch('/api/hub/desktop/'+operation,{
+                    method:'POST',headers:{'Content-Type':'application/json'},
+                    body:JSON.stringify({confirm_action:true}),
+                });
+                const data=await response.json();
+                if(!response.ok||data.requested!==true)
+                    throw Error(data.error||'Desktop operation was not accepted.');
+                desktopMessage.textContent=data.message;
+            }catch(error){
+                desktopMessage.textContent=String(error.message||error);
+            }finally{
+                desktopButtons.forEach(item=>item.disabled=false);
+            }
+        });
+        desktopButtons.push(button);
+        desktopControls.append(button);
+    }
+    desktopButton('Observe','observe',
+        'Watch the latest verified Bees checkpoint play itself in Unity at the current curriculum stage. CPU inference; no training experience is submitted.');
+    desktopButton('Pull and rebuild','rebuild',
+        'Fetch the approved Bees source, build and install a Linux Unity worker release. The Hub adopts releases at its safe idle boundary.',
+        'Pull and rebuild the Halifax Unity worker? Close the Bees Unity Editor first. Training will not be stopped; the new worker release will be selected for safe idle adoption.');
+    desktopControls.append(desktopMessage);
+    reloadButton.insertAdjacentElement('afterend',desktopControls);
     async function checkVersion() {
         try {
             const response=await fetch('/api/hub/software/version',{cache:'no-store'});
@@ -1555,6 +1595,7 @@ function approvedTinyBrainsProfiles(machines) {
             if(!data||typeof data!=='object'||
                 typeof data.generation!=='string'||!data.generation)
                 throw Error('Invalid version response');
+            desktopControls.hidden=data.bees_desktop_actions!==true;
             if(data.generation!==generation||
                 (data.source_commit||null)!==commit||
                 (data.frontend_revision||null)!==frontendRevision) {
