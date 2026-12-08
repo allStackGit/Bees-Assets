@@ -199,6 +199,13 @@ pub struct NativeInAndOutInitialState {
     pub retained_targets: Vec<(i64, i64)>,
 }
 
+#[derive(Clone)]
+pub struct NativeRetreatInitialState {
+    pub already_safe: bool,
+    pub command_poll: Option<ScaledTimer>,
+    pub delay_finalize: Option<ScaledTimer>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NativeScoutingContext {
     pub max_sight: f32,
@@ -1820,6 +1827,70 @@ impl NativeSquadCommandDirector {
             circle: None,
             swipe: None,
             in_and_out: Some(run),
+            aggressive: None,
+            bombing: None,
+            charge: None,
+            mining: None,
+            heal: None,
+            scouting: None,
+            full_retreat: None,
+            member_ids: squad.members.clone(),
+            movement_route_unavailable: false,
+        });
+        self.measurements.activated += 1;
+        self.measurements.peak_active = self.measurements.peak_active.max(self.active.len());
+        Ok(())
+    }
+
+    pub(crate) fn restore_imported_retreat_command(
+        &mut self,
+        roster: &NativeSquadRoster,
+        world: &CombatWorld,
+        order: NativeSquadOrder<'_>,
+        sequence: u64,
+        shooting: StrategyIdentity,
+        state: NativeRetreatInitialState,
+    ) -> Result<(), GameCommandError> {
+        let squad = roster.get(order.owner).ok_or(GameCommandError::InvalidSquad)?;
+        let timer_state_valid = if state.already_safe {
+            state.command_poll.is_none() && state.delay_finalize.is_some_and(|timer|
+                timer.valid_recovery() && !timer.canceled && !timer.recurring &&
+                (timer.length_seconds - 3.0).abs() <= 0.001
+            )
+        } else {
+            state.delay_finalize.is_none() && state.command_poll.is_some_and(|timer|
+                timer.valid_recovery() && !timer.canceled && timer.recurring &&
+                (timer.length_seconds - COMMAND_FREQUENCY_SECONDS).abs() <= 0.001
+            )
+        };
+        if self.active.contains_key(&order.owner) || sequence == u64::MAX ||
+            squad.members.is_empty() || order.members.len() != squad.members.len() ||
+            !order.members.iter().zip(&squad.members).all(|(member, &id)| member.ship_id == id) ||
+            !timer_state_valid {
+            return Err(GameCommandError::InvalidCombatSnapshot);
+        }
+        let enemy = order.enemy.filter(|enemy| enemy.is_alive)
+            .ok_or(GameCommandError::InvalidEnemy)?;
+        for member in order.members {
+            world.validate_ship_game_order(member.ship_id)?;
+        }
+        let selection = NativeCommandSelection::local(
+            NativeLocalCommandIdentity { source: NativeLocalCommandSource::Scripted, sequence },
+            LocalCommandKind::Retreat, shooting,
+        )?;
+        self.active.insert(order.owner, ActiveNativeCommand {
+            targeting: None,
+            selected_enemy: Some(enemy.owner),
+            preferred_weapon_enemy: None,
+            bombard_map_object: None,
+            selection,
+            timeout: state.delay_finalize,
+            command_poll: state.command_poll,
+            patrol: None,
+            following: None,
+            circle: None,
+            swipe: None,
+            in_and_out: None,
             aggressive: None,
             bombing: None,
             charge: None,

@@ -10,6 +10,9 @@ namespace Assets.Scripts.Levels.Commands
         private Vector2 _retreatPoint, _enemyPosition, _position;
         private float _distance, _idealDistance, _angle;
         private ScaledTimer _delayedSetFinalizeTimer = new ScaledTimer();
+        public bool NativeAlreadySafe => _delayedSetFinalizeTimer.Action != null &&
+            !_delayedSetFinalizeTimer.IsCanceled;
+        public ScaledTimer NativeDelayFinalizeTimer => _delayedSetFinalizeTimer;
 
         public void Execute(ConfigData.ShootingStrategyTypes shootingStrategy, long commandOutcomeId, long shootingStrategyOutcomeId)
         {
