@@ -16,11 +16,8 @@
       "EnemyReinforcementsOption": 0,
       "EnemyReinforcementDelay": 0,
       "EnemyReinforcements": [],
-      "EnemySquads": [
-
-      ],
-      "EnemyExistingSquads": [
-      ],
+      "EnemySquads": [],
+      "EnemyExistingSquads": [],
       "EnemyReport": "",
       "UserStartingPosition": {
         "x": 0,
@@ -47,12 +44,8 @@
       "EnemyReinforcementsOption": 0,
       "EnemyReinforcementDelay": 0,
       "EnemyReinforcements": [],
-      "EnemySquads": [
-
-      ],
-      "EnemyExistingSquads": [
-
-      ],
+      "EnemySquads": [],
+      "EnemyExistingSquads": [],
       "EnemyReport": "",
       "UserStartingPosition": {
         "x": 5,
@@ -66,6 +59,34 @@
     {
       "Id": 2,
       "Side": 1,
+      "Name": "Pushback",
+      "MapIndex": 0,
+      "Obstacles": "Pushback",
+      "ObstacleList": [],
+      "AsteroidOption": 0,
+      "FogOfWar": 0,
+      "Mining": 0,
+      "HasPreLevelIntro": true,
+      "HasSquadActionBox": true,
+      "SupplyCapacity": 324,
+      "EnemyReinforcementsOption": 0,
+      "EnemyReinforcementDelay": 0,
+      "EnemyReinforcements": [],
+      "EnemySquads": [],
+      "EnemyExistingSquads": [],
+      "EnemyReport": "We've spotted a large gathering of several Bees near Pluto. It's not nearly their full fleet so we have a chance to elimnate them if we act quickly.",
+      "UserStartingPosition": {
+        "x": 5,
+        "y": -200
+      },
+      "AIStartingPosition": {
+        "x": 0,
+        "y": 230
+      }
+    },
+    {
+      "Id": 3,
+      "Side": 1,
       "Name": "Bluer Pastures",
       "MapIndex": 0,
       "Obstacles": "Bluer Pastures",
@@ -75,16 +96,12 @@
       "Mining": 0,
       "HasPreLevelIntro": true,
       "HasSquadActionBox": true,
-      "SupplyCapacity": 250,
+      "SupplyCapacity": 324,
       "EnemyReinforcementsOption": 0,
       "EnemyReinforcementDelay": 0,
       "EnemyReinforcements": [],
-      "EnemySquads": [
-
-      ],
-      "EnemyExistingSquads": [
-
-      ],
+      "EnemySquads": [],
+      "EnemyExistingSquads": [],
       "EnemyReport": "We expect large numbers of the Hornets, Honeybees, and Wasps we've seen already but we aren't certain on the exact fleet size. There are also several unidentified ships we haven't seen yet.",
       "UserStartingPosition": {
         "x": 35,
@@ -96,7 +113,7 @@
       }
     },
     {
-      "Id": 3,
+      "Id": 4,
       "Side": 1,
       "Name": "Seize the Means",
       "MapIndex": 1,
@@ -111,13 +128,9 @@
       "EnemyReinforcementsOption": 0,
       "EnemyReinforcementDelay": 0,
       "EnemyReinforcements": [],
-      "EnemySquads": [
-
-      ],
-      "EnemyExistingSquads": [
-
-      ],
-      "EnemyReport": "The scouts have reported movement but that's all we know.",
+      "EnemySquads": [],
+      "EnemyExistingSquads": [],
+      "EnemyReport": "The Scouts have reported movement but that's all we know.",
       "UserStartingPosition": {
         "x": -400,
         "y": 0
@@ -128,7 +141,7 @@
       }
     },
     {
-      "Id": 4,
+      "Id": 5,
       "Side": 1,
       "Name": "Of Production!",
       "MapIndex": 1,
@@ -143,13 +156,9 @@
       "EnemyReinforcementsOption": 0,
       "EnemyReinforcementDelay": 0,
       "EnemyReinforcements": [],
-      "EnemySquads": [
-
-      ],
-      "EnemyExistingSquads": [
-
-      ],
-      "EnemyReport": "We don't think there are any Bees in our immedate vicinity but there are Bees all around Neptune so we could be attacked at any time. There are lots of rich asteroids around so we'll want to bring in the Factory ships.",
+      "EnemySquads": [],
+      "EnemyExistingSquads": [],
+      "EnemyReport": "We don't think there are any Bees in our immedate vicinity but there are Bees all around Neptune so we could be attacked at any time. There are lots of rich asteroids around so we'll want to bring in the Factories.",
       "UserStartingPosition": {
         "x": -200,
         "y": 0
@@ -160,7 +169,7 @@
       }
     },
     {
-      "Id": 5,
+      "Id": 6,
       "Side": 1,
       "Name": "Pressing Forward",
       "MapIndex": 1,
@@ -175,13 +184,9 @@
       "EnemyReinforcementsOption": 0,
       "EnemyReinforcementDelay": 0,
       "EnemyReinforcements": [],
-      "EnemySquads": [
-
-      ],
-      "EnemyExistingSquads": [
-
-      ],
-      "EnemyReport": "We've found a weak spot with a smaller number of bees. We need to punch a hole in the blockade that we can get through.",
+      "EnemySquads": [],
+      "EnemyExistingSquads": [],
+      "EnemyReport": "We've found a weak spot with a smaller number of Bees. We need to punch a hole in the blockade that we can get through.",
       "UserStartingPosition": {
         "x": -200,
         "y": 0
@@ -192,10 +197,66 @@
       }
     },
     {
-      "Id": 6,
+      "Id": 7,
+      "Side": 1,
+      "Name": "Minesweeper",
+      "MapIndex": 2,
+      "Obstacles": "Minesweeper",
+      "ObstacleList": [],
+      "AsteroidOption": 0,
+      "FogOfWar": 1,
+      "Mining": 0,
+      "HasPreLevelIntro": true,
+      "HasSquadActionBox": true,
+      "SupplyCapacity": 300,
+      "EnemyReinforcementsOption": 0,
+      "EnemyReinforcementDelay": 0,
+      "EnemyReinforcements": [],
+      "EnemySquads": [],
+      "EnemyExistingSquads": [],
+      "EnemyReport": "We know there are bee patrols, but we can't say for certain what types of ships we're up against",
+      "UserStartingPosition": {
+        "x": 175,
+        "y": -225
+      },
+      "AIStartingPosition": {
+        "x": 0,
+        "y": 0
+      }
+    },
+    {
+      "Id": 8,
+      "Side": 1,
+      "Name": "Bee-noculars",
+      "MapIndex": 2,
+      "Obstacles": "Bee-noculars",
+      "ObstacleList": [],
+      "AsteroidOption": 0,
+      "FogOfWar": 0,
+      "Mining": 0,
+      "HasPreLevelIntro": true,
+      "HasSquadActionBox": true,
+      "SupplyCapacity": 500,
+      "EnemyReinforcementsOption": 0,
+      "EnemyReinforcementDelay": 0,
+      "EnemyReinforcements": [],
+      "EnemySquads": [],
+      "EnemyExistingSquads": [],
+      "EnemyReport": "We know there's a scattering of Bees, including some ships we don't recognize, but otherwise we're flying dark.",
+      "UserStartingPosition": {
+        "x": 450,
+        "y": 450
+      },
+      "AIStartingPosition": {
+        "x": 480,
+        "y": 0
+      }
+    },
+    {
+      "Id": 9,
       "Side": 1,
       "Name": "On the Offensive",
-      "MapIndex": 2,
+      "MapIndex": 3,
       "Obstacles": "On the Offensive",
       "ObstacleList": [],
       "AsteroidOption": 0,
@@ -207,13 +268,9 @@
       "EnemyReinforcementsOption": 0,
       "EnemyReinforcementDelay": 0,
       "EnemyReinforcements": [],
-      "EnemySquads": [
-
-      ],
-      "EnemyExistingSquads": [
-
-      ],
-      "EnemyReport": "We know there's a scattering of bees, including some ships we don't recognize, but otherwise we're flying dark.",
+      "EnemySquads": [],
+      "EnemyExistingSquads": [],
+      "EnemyReport": "We know there's a scattering of Bees, including some ships we don't recognize, but otherwise we're flying dark.",
       "UserStartingPosition": {
         "x": 450,
         "y": 450
@@ -224,10 +281,10 @@
       }
     },
     {
-      "Id": 7,
+      "Id": 10,
       "Side": 1,
       "Name": "On the Defensive",
-      "MapIndex": 2,
+      "MapIndex": 3,
       "Obstacles": "On the Defensive",
       "ObstacleList": [],
       "AsteroidOption": 0,
@@ -239,13 +296,9 @@
       "EnemyReinforcementsOption": 0,
       "EnemyReinforcementDelay": 0,
       "EnemyReinforcements": [],
-      "EnemySquads": [
-
-      ],
-      "EnemyExistingSquads": [
-
-      ],
-      "EnemyReport": "There aren't any bees around right now but we know there are many close by and they may close in on us.",
+      "EnemySquads": [],
+      "EnemyExistingSquads": [],
+      "EnemyReport": "There aren't any Bees around right now but we know there are many close by and they may close in on us.",
       "UserStartingPosition": {
         "x": -200,
         "y": -200
@@ -256,10 +309,10 @@
       }
     },
     {
-      "Id": 8,
+      "Id": 11,
       "Side": 1,
       "Name": "A New Threat",
-      "MapIndex": 2,
+      "MapIndex": 3,
       "Obstacles": "No",
       "ObstacleList": [],
       "AsteroidOption": 0,
@@ -271,12 +324,8 @@
       "EnemyReinforcementsOption": 0,
       "EnemyReinforcementDelay": 0,
       "EnemyReinforcements": [],
-      "EnemySquads": [
-
-      ],
-      "EnemyExistingSquads": [
-
-      ],
+      "EnemySquads": [],
+      "EnemyExistingSquads": [],
       "EnemyReport": "We've spotted some Bees further out moving very slowly. That's all we know",
       "UserStartingPosition": {
         "x": -200,
