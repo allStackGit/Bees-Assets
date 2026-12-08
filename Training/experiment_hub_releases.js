@@ -33,6 +33,7 @@ const COORDINATOR_ONLY=new Set([
     'experiment_hub_standalone.js','experiment_hub_core.js',
     'experiment_hub_admin.js','experiment_hub_releases.js',
     'experiment_hub_local_services.js','experiment_hub_job_export.js',
+    'experiment_hub_curriculum_opponents.js',
     'experiment_hub_history.js','experiment_hub_evaluation_history.js',
     'experiment_hub_observations.js','experiment_hub_throughput.js',
     'experiment_hub_local_evaluators.js',

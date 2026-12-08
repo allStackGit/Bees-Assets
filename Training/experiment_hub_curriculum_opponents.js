@@ -86,11 +86,12 @@ function curriculumOpponentControl(hub,dataRoot,body,write=false) {
         return row;
     });
     const known=new Set(entries.map(r=>r.model_sha256));
+    const available=entries.filter(row=>row.completed_stage<active.stage&&row.step<=active.step);
     validate(controls,limits,known);
     if(write) {
         if(body.revision!==revision)throw Object.assign(Error('Pool controls changed. Refresh before saving.'),{status:409});
         validate(body.controls,limits,known);
-        if(limits.evaluation&&!selection(entries,body.controls.evaluation).length)
+        if(limits.evaluation&&!selection(available,body.controls.evaluation).length)
             throw Error('Retain at least one evaluation opponent.');
         const temporary=path.join(archive,'.control-'+crypto.randomUUID());
         const data=Buffer.from(JSON.stringify(body.controls)+'\n');
@@ -101,6 +102,6 @@ function curriculumOpponentControl(hub,dataRoot,body,write=false) {
         controls=body.controls;revision=hash(data);
     }
     return {job_id:job.id,stage:active.stage,step:active.step,revision,controls,entries,
-        retained:Object.fromEntries(POOLS.map(name=>[name,selection(entries,controls[name])]))};
+        retained:Object.fromEntries(POOLS.map(name=>[name,selection(name==='evaluation'?available:entries,controls[name])]))};
 }
 module.exports={curriculumOpponentControl,selection};

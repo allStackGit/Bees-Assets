@@ -2243,7 +2243,7 @@ def main():
                         "BEES_LOCAL_INFERENCE_PRIORITY_LOCK":str(gpu_lock),
                         "BEES_LOCAL_INFERENCE_COLLECTOR_INDEX":str(index),
                         "BEES_LOCAL_INFERENCE_COLLECTOR_COUNT":str(collectors)})
-            for key in (ROOT_ENV,JOB_ENV,"BEES_HUB_CHECKPOINT_EVALUATION","BEES_LEARNER_GPU_LOCK",
+            for key in (ROOT_ENV,JOB_ENV,CURRICULUM_OPPONENT_ENV,"BEES_HUB_CHECKPOINT_EVALUATION","BEES_LEARNER_GPU_LOCK",
                         "BEES_SECONDARY_LEARNER_GPU_LOCK","BEES_SECONDARY_LEARNER_SHARE",
                         "BEES_HUB_WAN_STATUS_PATH","BEES_HUB_WAN_JOB_ID"):
                 actor_env.pop(key,None)

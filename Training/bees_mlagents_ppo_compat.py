@@ -11765,10 +11765,11 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             trainer._bees_poca_update_deadline = None
         updated = future.result()
         trainer._bees_poca_update_future = None
+        boundary_changed = False
         if updated:
             boundary = getattr(trainer, "_bees_curriculum_completed_update", None)
             if boundary is not None:
-                boundary(trainer)
+                boundary_changed = bool(boundary(trainer))
             for policy_queue in trainer.policy_queues:
                 policy_queue.put(
                     trainer.get_policy(policy_queue.behavior_id)
@@ -11779,7 +11780,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             f"preparing_experiences={getattr(trainer, '_bees_poca_preparing_experiences', 0)}",
             flush=True,
         )
-        return True
+        return boundary_changed
 
     def _start_poca_async_update(trainer):
         from mlagents.trainers.buffer import AgentBuffer
@@ -11879,7 +11880,10 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
 
         if self.threaded:
             _ensure_poca_pipeline_state(self)
-            _finish_poca_async_update(self)
+            if _finish_poca_async_update(self):
+                # Publish the frozen boundary policy and new curriculum before
+                # another optimizer can mutate the just-exported weights.
+                return
         else:
             if getattr(self, "_bees_poca_staged_trajectories", None) is None:
                 from collections import deque
@@ -11893,7 +11897,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             if self.threaded:
                 # Staging can finish after the optimizer; publish completion
                 # and resume value evaluation on this advance, not the next.
-                _finish_poca_async_update(self)
+                if _finish_poca_async_update(self):
+                    return
 
             # The optimizer owns the policy/critic while it updates a frozen buffer.
             # Keep doing CPU-only trajectory materialization, but do not mutate

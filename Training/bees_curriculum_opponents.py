@@ -223,6 +223,7 @@ class CurriculumOpponentPool:
         self.stage = stage
         atomic_json(self.root / "active-stage.json", {"stage": stage, "step": step})
         self.pending_stage = (stage, step)
+        return True
 
 
 def evaluation_enabled(job):
