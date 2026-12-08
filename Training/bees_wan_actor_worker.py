@@ -4997,15 +4997,25 @@ class ActorSession:
             curriculum = curriculum_from_options(options)
             factory = _hybrid_environment_factory(factory, hybrid_ratio, bool(curriculum and any(
                 "self_play" in stage for stage in curriculum["stages"])))
-        if ((os.name == "posix" and self._local_inference is not None
+        lightweight = ((os.name == "posix" and self._local_inference is not None
                 and os.environ.get("BEES_LOCAL_TRAJECTORY_UPLOAD") == "1")
                 or (os.name in ("posix", "nt")
                     and os.environ.get("BEES_HUB_REMOTE_LEASE") == "1"
-                    and self.session.get("external_trajectory_buffers") is True)):
+                    and self.session.get("external_trajectory_buffers") is True))
+        # Qualification only until the matched Unity/Python runtime has
+        # been exercised end to end. Do not silently fall back if requested.
+        tagged = os.environ.get("BEES_TAGGED_ARENA_TRANSPORT", "0")
+        if tagged not in ("0", "1"):
+            raise ValueError("Invalid BEES_TAGGED_ARENA_TRANSPORT setting.")
+        if tagged == "1" and (not lightweight or self.graphics):
+            raise RuntimeError("Tagged arena transport requires a headless lightweight communicator.")
+        if lightweight:
             from bees_lightweight_unity_communicator import create_manager
             self.manager = create_manager(factory, options, self.env_count,
-                                          WORKER_TIMER_SAMPLE_STEPS)
-            print("[Bees WAN actor] Using lightweight spawned Unity communicators.", flush=True)
+                                          WORKER_TIMER_SAMPLE_STEPS,
+                                          arena_count=self.arenas_per_process if tagged == "1" else 0)
+            print("[Bees WAN actor] Using " + ("tagged arena" if tagged == "1" else "lightweight")
+                  + " spawned Unity communicators.", flush=True)
         else:
             self.manager = SubprocessEnvManager(factory, options, self.env_count)
         self.manager._bees_upload_blocked_workers = self._blocked_upload_workers
