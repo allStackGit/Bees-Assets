@@ -620,12 +620,25 @@ pub fn show_campaign_intermission(
     intermissions: &[super::campaign_dialogue::NativeCampaignIntermission],
     audio_settings: &Path,
 ) -> Result<bool, minifb::Error> {
+    show_campaign_intermission_with_report(intermissions, None, audio_settings)
+}
+
+/// Present the source LevelOptions scout report in the same premission
+/// transmission as its authored campaign dialogue.
+pub fn show_campaign_intermission_with_report(
+    intermissions: &[super::campaign_dialogue::NativeCampaignIntermission],
+    report: Option<(&str, &str)>,
+    audio_settings: &Path,
+) -> Result<bool, minifb::Error> {
     // A travel intermission owns presentation only: no physical World,
     // mission receipt, or fleet changes are created until battle launch.
-    let lines = intermissions.iter().copied().flat_map(|intermission|
+    let mut lines = intermissions.iter().copied().flat_map(|intermission|
         intermission.lines().map(move |(speaker, message)|
             (intermission.title(), speaker, message))
     ).collect::<Vec<_>>();
+    if let Some((title, message)) = report.filter(|(_, message)| !message.trim().is_empty()) {
+        lines.push((title, "Scout Report", message));
+    }
     if lines.is_empty() { return Ok(true); }
     let mut window = Window::new("Bees | Campaign intermission",
         WIDTH, HEIGHT, WindowOptions {

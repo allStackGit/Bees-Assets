@@ -26,7 +26,9 @@ from carrier_family import (
     carrier_parent_id, source_carrier_groups, squad_members, has_policy,
     stationary_fleet_source,
 )
-from native_campaign_catalog import load_original_campaign_catalog
+from native_campaign_catalog import (
+    load_original_campaign_catalog, load_original_campaign_levels,
+)
 
 
 # Source CampaignMissionCatalog.cs is the original persisted level index.
@@ -84,6 +86,10 @@ def bind_original_campaign(args):
             "--original-campaign cannot omit, reorder or rename an original mission story"
         )
     args.mission_story = expected_stories
+    # Preserve the original per-LevelOptions scout report in the native
+    # campaign catalog. These are campaign presentation data, independent
+    # of the physical scene snapshot and battle simulation.
+    args.original_campaign_levels = load_original_campaign_levels()
 
 
 def read(path: Path) -> dict:
@@ -2067,6 +2073,10 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
             "record_fleet_stats": True, "persist_fleet_losses": True,
             "bank_player_minerals": story is None or story in mining_stories,
         }
+        if args.original_campaign:
+            report = args.original_campaign_levels[index - 1]["EnemyReport"]
+            if report:
+                mission["enemy_report"] = report
         codex = dict(story_codex.get(story, []))
         for kind, condition in explicit_codex.get(index, []):
             if kind in codex and codex[kind] != condition:
