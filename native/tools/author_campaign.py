@@ -1049,6 +1049,11 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
             )
         scene["map_background"] = source_map
         level = run["levels"][0]
+        # The campaign catalog owns story identity. Rebuild its dialogue
+        # contract from the validated source mission below, rather than
+        # rejecting the equivalent fields already derived by the Unity
+        # physical-level importer.
+        level["campaign_dialogue"] = None
         if story == "pluto_anomaly":
             # Source Pluto I begins with the real first player Scout
             # searching for the first Bee Honeybee. A generic AI proxy,
@@ -1317,7 +1322,6 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                     not 0 < fixed_dt < float("inf") or
                     max_rounds * fixed_dt < duration or
                     not titania_beenoculars_waves_match_source(scene, level) or
-                    level.get("campaign_dialogue") is not None or
                     any(level.get(name) is not None for name in
                         ("demolition", "escort", "extraction", "groups", "target_ship"))):
                 raise ValueError(
