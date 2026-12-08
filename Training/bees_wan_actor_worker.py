@@ -2022,20 +2022,131 @@ def run_local_inference_owner(directory: Path) -> int:
                 candidates.append(key)
             representatives[key] = representative
 
+    # A rolling bounded staging window, independent of the arrival wave.
+    # The queue holds at most one newly gathered wave plus the existing
+    # preparation and execution slots. Control messages retain FIFO order
+    # and cannot mutate policy storage while an older plan is unsubmitted.
+    work=collections.deque()
+    preparing={}
+    ready=collections.deque()
+
+    def dispatch_once():
+        while retire_wave():
+            pass
+        for future,(key,group,slot) in tuple(preparing.items()):
+            if not future.done():
+                continue
+            del preparing[future]
+            try:
+                ready.append((key,group,slot,future.result()))
+            except Exception as exc:
+                for _,_,result in group:
+                    respond(result,error=exc)
+        # Launch any ready plan instead of waiting for the oldest
+        # preparation or a slow policy in the same dispatch wave.
+        capture_waiting=False
+        while ready and len(active)<len(graph_cache.streams):
+            # Static inputs and outputs belong to the graph until
+            # D2H completes. Distinct layouts may use any free
+            # stream even if originally captured on the same one.
+            busy_graphs={item[7] for item in active.values()
+                         if item[7] is not None}
+            index=None
+            for i,(candidate,_,_,plan) in enumerate(ready):
+                graph_key=graph_cache.prepared_key(policies[candidate],plan[2])
+                if graph_key not in busy_graphs:
+                    index=i
+                    break
+            if index is None:
+                break
+            key,group,slot,prepared=ready[index]
+            combined,ids,host_plan,assembly_started,prepared_at=prepared
+            if graph_cache.capture_due(policies[key],host_plan):
+                # Stop admitting new preparation briefly and let
+                # outstanding host plans and GPU events retire.
+                # Capture can then occur safely even under sustained
+                # demand, rather than falling back to eager forever.
+                if preparing:
+                    capture_waiting=True
+                    break
+                while retire_wave(wait=True):
+                    pass
+            del ready[index]
+            graph_cache.capture_permitted=not active and not preparing
+            launch_cohort(key,group,combined,ids,host_plan,assembly_started,prepared_at,slot)
+            while retire_wave():
+                pass
+        used_slots={item[6] for item in active.values()}
+        used_slots.update(item[2] for item in preparing.values())
+        used_slots.update(item[2] for item in ready)
+        while (work and not capture_waiting
+               and len(preparing)+len(ready)<preparation_width):
+            slot=next((i for i in range(len(input_slots)) if i not in used_slots),None)
+            if slot is None:
+                break
+            key,group=work.popleft()
+            if not active and not preparing and not ready and not work:
+                # A single ready cohort on an idle device has
+                # nothing to overlap. Avoid executor round trips.
+                try:
+                    ready.append((key,group,slot,prepare_cohort(key,group,slot)))
+                except Exception as exc:
+                    for _,_,result in group:
+                        respond(result,error=exc)
+            else:
+                future=prepare_executor.submit(prepare_cohort,key,group,slot)
+                preparing[future]=(key,group,slot)
+            used_slots.add(slot)
+        return capture_waiting
+
+    def wait_dispatch(capture_waiting):
+        if preparing and not active and (not ready or capture_waiting):
+            from concurrent.futures import wait, FIRST_COMPLETED
+            wait(preparing,return_when=FIRST_COMPLETED)
+        elif not retire_wave() and (active or not ready):
+            time.sleep(0.00005)
+
     try:
         while True:
             while retire_wave():
                 pass
-            if deferred_collection and not active:
-                collect_unused()
-                identities_dirty = True
+            capture_waiting=dispatch_once() if (work or preparing or ready) else False
+            staged=bool(work or preparing or ready)
+            if not staged:
+                if grouped_keys:
+                    used = {key for mapping in references.values() for key in mapping.values()}
+                    retire = not grouped_keys.issubset(used)
+                    grouped_keys.clear()
+                    if retire:
+                        while retire_wave(wait=True):
+                            pass
+                        close_primary_lease()
+                        collect_unused()
+                        identities_dirty = True
+                        streams_need_weight_fence = True
+                if deferred_collection and not active:
+                    collect_unused()
+                    identities_dirty = True
+
+            # Prepare the next compatible cohort while the previous GPU
+            # work is still executing. Never wait for all execution lanes
+            # to free before beginning host preparation.
+            if staged and (capture_waiting or work
+                           or len(preparing)+len(ready)>=preparation_width
+                           or carried_item is not None):
+                wait_dispatch(capture_waiting)
+                continue
             try:
                 if carried_item is None:
-                    first = take_pending(timeout=0.0001 if active else
+                    first = take_pending(timeout=0.0 if staged else
+                                         0.0001 if active else
                                          0.002 if primary_lease.guard is not None else 5)
                 else:
                     first,carried_item = carried_item,None
             except queue.Empty:
+                if staged:
+                    wait_dispatch(capture_waiting)
+                    continue
                 while retire_wave():
                     pass
                 if not active and primary_lease.guard is not None:
@@ -2046,6 +2157,9 @@ def run_local_inference_owner(directory: Path) -> int:
                         identities_dirty = True
                     graph_cache.finish_timings()
                     publish_statistics(time.monotonic())
+                continue
+            if staged and first[1][0]!="infer":
+                carried_item=first
                 continue
             # A policy bind, retirement or snapshot replacement cannot
             # change model storage until all earlier actions are delivered.
@@ -2092,16 +2206,6 @@ def run_local_inference_owner(directory: Path) -> int:
             elif command=="infer" and identities_dirty:
                 refresh_batch_identities()
                 identities_dirty = False
-            # Wait for execution capacity BEFORE choosing batch membership.
-            # Requests arriving while all credits are occupied then join
-            # the next batch, instead of waiting behind a fragmented wave.
-            # Retain the first message and the existing control FIFO order.
-            if first[1][0]=="infer" and len(active)>=len(graph_cache.streams):
-                capacity_started=time.perf_counter()
-                while len(active)>=len(graph_cache.streams):
-                    retire_wave(wait=True)
-                add_stage(dispatch_capacity_wait_wall_seconds=time.perf_counter()-capacity_started,
-                          dispatch_capacity_wait_count=1)
             items = [first]
             first_key = first[1][1] if first[1][0]=="infer" else None
             first_identity = batch_identities.get(first_key, first_key)
@@ -2441,104 +2545,10 @@ def run_local_inference_owner(directory: Path) -> int:
                 if current:
                     parts.append((key,current))
                 chunks.append(collections.deque(parts))
-            work=collections.deque()
             while chunks:
                 for parts in chunks:
                     work.append(parts.popleft())
                 chunks=[parts for parts in chunks if parts]
-            preparing={}
-            ready=collections.deque()
-            while work or preparing or ready:
-                while retire_wave():
-                    pass
-                for future,(key,group,slot) in tuple(preparing.items()):
-                    if not future.done():
-                        continue
-                    del preparing[future]
-                    try:
-                        ready.append((key,group,slot,future.result()))
-                    except Exception as exc:
-                        for _,_,result in group:
-                            respond(result,error=exc)
-                # Launch any ready plan instead of waiting for the oldest
-                # preparation or a slow policy in the same dispatch wave.
-                capture_waiting=False
-                while ready and len(active)<len(graph_cache.streams):
-                    # Static inputs and outputs belong to the graph until
-                    # D2H completes. Distinct layouts may use any free
-                    # stream even if originally captured on the same one.
-                    busy_graphs={item[7] for item in active.values()
-                                 if item[7] is not None}
-                    index=None
-                    for i,(candidate,_,_,plan) in enumerate(ready):
-                        graph_key=graph_cache.prepared_key(policies[candidate],plan[2])
-                        if graph_key not in busy_graphs:
-                            index=i
-                            break
-                    if index is None:
-                        break
-                    key,group,slot,prepared=ready[index]
-                    combined,ids,host_plan,assembly_started,prepared_at=prepared
-                    if graph_cache.capture_due(policies[key],host_plan):
-                        # Stop admitting new preparation briefly and let
-                        # outstanding host plans and GPU events retire.
-                        # Capture can then occur safely even under sustained
-                        # demand, rather than falling back to eager forever.
-                        if preparing:
-                            capture_waiting=True
-                            break
-                        while retire_wave(wait=True):
-                            pass
-                    del ready[index]
-                    graph_cache.capture_permitted=not active and not preparing
-                    launch_cohort(key,group,combined,ids,host_plan,assembly_started,prepared_at,slot)
-                    while retire_wave():
-                        pass
-                used_slots={item[6] for item in active.values()}
-                used_slots.update(item[2] for item in preparing.values())
-                used_slots.update(item[2] for item in ready)
-                while (work and not capture_waiting
-                       and len(preparing)+len(ready)<preparation_width):
-                    slot=next((i for i in range(len(input_slots)) if i not in used_slots),None)
-                    if slot is None:
-                        break
-                    key,group=work.popleft()
-                    if not active and not preparing and not ready and not work:
-                        # A single ready cohort on an idle device has
-                        # nothing to overlap. Avoid executor round trips.
-                        try:
-                            ready.append((key,group,slot,prepare_cohort(key,group,slot)))
-                        except Exception as exc:
-                            for _,_,result in group:
-                                respond(result,error=exc)
-                    else:
-                        future=prepare_executor.submit(prepare_cohort,key,group,slot)
-                        preparing[future]=(key,group,slot)
-                    used_slots.add(slot)
-                if preparing or ready or work:
-                    # On an idle device the only possible progress is
-                    # host preparation. Wait for its first completion
-                    # rather than repeatedly polling an empty GPU.
-                    if preparing and not active and (not ready or capture_waiting):
-                        from concurrent.futures import wait, FIRST_COMPLETED
-                        wait(preparing,return_when=FIRST_COMPLETED)
-                    elif not retire_wave():
-                        # A ready plan and an idle device can immediately
-                        # launch on the next pass, including inline plans.
-                        if active or not ready:
-                            time.sleep(0.00005)
-
-            if grouped_keys:
-                used = {key for mapping in references.values() for key in mapping.values()}
-                retire = not grouped_keys.issubset(used)
-                grouped_keys.clear()
-                if retire:
-                    while retire_wave(wait=True):
-                        pass
-                    close_primary_lease()
-                    collect_unused()
-                    identities_dirty = True
-                    streams_need_weight_fence = True
             now = time.monotonic()
             publish_statistics(now,memory_changed=shared_primary or overflow)
             if now - window_start >= 30:
