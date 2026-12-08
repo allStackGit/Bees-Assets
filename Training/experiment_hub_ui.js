@@ -5244,7 +5244,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function readBeesCurriculumControls(parameters) {
-        const panel=$('hub-design-environment').querySelector('[data-bees-curriculum]');
+        const panel=$('hub-design-curriculum').querySelector('[data-bees-curriculum]');
         if(!panel)return;
         const enabled=panel.querySelector('[data-curriculum-enabled]').checked;
         if(!enabled) {
@@ -5365,7 +5365,7 @@ document.addEventListener('DOMContentLoaded', () => {
             field('Current/current battles (%) — blank inherits; base training ratio must be below 100% to enable history later',latest,
                 'stageLatestRatio',stage.self_play_latest_ratio===undefined?'':100*stage.self_play_latest_ratio);
             const args=document.createElement('textarea');
-            args.rows=Math.max(4,Math.min(12,(stage.environment_args||[]).length+1));
+            args.rows=Math.max(8,Math.min(20,(stage.environment_args||[]).length+2));
             field('Environment overrides (only changed Unity options, one per line)',args,
                 'stageOverrides',(stage.environment_args||[]).join('\n'));
             if(index>1) {
@@ -5439,7 +5439,8 @@ document.addEventListener('DOMContentLoaded', () => {
         body.append(actions);panel.append(body);
         enabled.addEventListener('change',()=>{body.hidden=!enabled.checked;changed();});
         replay.addEventListener('change',changed);
-        $('hub-design-environment').append(panel);
+        $('hub-design-curriculum').append(panel);
+        $('hub-design-curriculum').hidden=false;
         const max=$('hub-design-training').querySelector('[data-design-key="max_steps"]');
         if(max)max.disabled=enabled.checked;
         if(enabled.checked) {
@@ -5697,6 +5698,8 @@ document.addEventListener('DOMContentLoaded', () => {
         editor.hidden=!chosen;
         $('hub-design-training').replaceChildren();
         $('hub-design-environment').replaceChildren();
+        $('hub-design-curriculum').replaceChildren();
+        $('hub-design-curriculum').hidden=true;
         $('hub-design-run').replaceChildren();
         if(!chosen)return;
         const {entry,machine}=chosen;

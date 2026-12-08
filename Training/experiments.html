@@ -910,18 +910,41 @@ label.hub-toggle-row > input[type="checkbox"] {
 
 /* Curriculum is a compound editor, not a single environment grid cell.
    Use the existing Design grid, toggle rows, and action bar rhythm. */
-.hub-design-grid > .hub-curriculum-editor { grid-column: 1 / -1; min-width: 0; }
+/* The separate editor row spans the entire Design form, independently
+   of the auto-fit environment parameter grid. */
+#hub-design-editor { grid-template-columns: minmax(0, 1fr); }
+#hub-design-curriculum, .hub-curriculum-editor {
+    min-width: 0;
+    width: 100%;
+    max-width: none;
+}
 .hub-curriculum-body, .hub-curriculum-stages {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: 16px 20px;
     min-width: 0;
+}
+.hub-curriculum-stages {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 720px), 1fr));
+    align-items: start;
+}
+.hub-curriculum-stages > fieldset { min-width: 0; }
+.hub-curriculum-fields {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.hub-curriculum-fields > label:nth-child(n+3) { grid-column: 1 / -1; }
+@media (max-width: 650px) {
+    .hub-curriculum-fields { grid-template-columns: minmax(0, 1fr); }
 }
 .hub-curriculum-body { margin-top: 14px; }
 .hub-curriculum-body > .muted { margin: 0; }
 .hub-curriculum-body > label { max-width: 520px; }
 .hub-curriculum-fields > label:last-child { grid-column: 1 / -1; }
 .hub-curriculum-fields textarea {
-    min-height: 110px;
+    display: block;
+    width: 100%;
+    max-width: 100%;
+    min-height: 200px;
     font-family: monospace;
     font-size: 13px;
     line-height: 1.5;
@@ -1024,6 +1047,7 @@ label.hub-toggle-row > input[type="checkbox"] {
           <legend>Training environment parameters</legend>
           <div class="hub-design-grid" id="hub-design-environment"></div>
         </fieldset>
+        <div id="hub-design-curriculum" hidden></div>
         <div class="hub-controls"><button type="button" id="hub-design-reset">Reset parameters to project defaults</button></div>
       </div>
       <details id="hub-config-advanced">
