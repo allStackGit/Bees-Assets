@@ -30,6 +30,7 @@ from native_campaign_catalog import (
 # silently lag behind the schema it will hand to NativePhysicalScene.
 FULL_PHYSICAL_SOURCE_SCHEMA_MIN = 35
 SOURCE_CAMPAIGN_OPTIONS_SCHEMA_MIN = 72
+SOURCE_DERIVED_REINFORCEMENT_MISSIONS = (0, 1, 2, 3, 5, 7, 10, 11)
 _native_snapshot_source = (
     Path(__file__).resolve().parents[1] /
     "crates/bees-host/src/unity_scene_snapshot.rs"
@@ -285,11 +286,14 @@ def native_game_run(
             (source_mission == 3 and ("survival" not in contract or
                                       not contract.get("reinforcements"))) or
             (source_mission == 8 and "survival" not in contract) or
-            (source_mission in (0, 1, 2, 3, 5, 7, 10) and not contract.get("reinforcements")) or
+            (source_mission in SOURCE_DERIVED_REINFORCEMENT_MISSIONS and
+             not contract.get("reinforcements")) or
             (source_mission == 0 and not contract.get("scripted_queues"))):
         for field, value in source_campaign_level_contract(scene, contract).items():
-            if (source_mission in (0, 1, 2, 3, 5, 7, 10) and field in ("reinforcements", "scripted_queues")
-                    and not contract.get(field)):
+            if (source_mission in SOURCE_DERIVED_REINFORCEMENT_MISSIONS and
+                    field == "reinforcements" and not contract.get(field)) or (
+                    source_mission in (0, 1, 2, 3) and field == "scripted_queues" and
+                    not contract.get(field)):
                 contract[field] = value
             else:
                 contract.setdefault(field, value)
