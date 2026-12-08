@@ -700,6 +700,7 @@ pub struct CampaignProgress<'a> {
     missions: HashMap<&'a str, MissionProgress>,
     imported_codex: Vec<u8>,
     imported_unlocked_ships: Vec<u8>,
+    imported_visible_ships: Vec<u8>,
     /// The original Titania II ending permanently reveals and unlocks the
     /// Carrier on victory, even when a migrated account already owns one.
     titania_carrier_unlocked: bool,
@@ -1037,6 +1038,7 @@ impl CampaignProgress<'_> {
     /// sources used by the fleet editor, including migrated and reserve ships.
     pub fn has_ship_class(&self, side: i32, ship_type: u8) -> bool {
         self.imported_unlocked_ships.contains(&ship_type) ||
+            self.imported_visible_ships.contains(&ship_type) ||
             (ship_type == 5 && self.titania_carrier_unlocked) ||
             self.purchases_for_side(side).iter().any(|ship|
                 ship.ship_type == ship_type) ||
@@ -3152,6 +3154,14 @@ impl BattleCatalog {
         {
             let imported = super::UnityLibraryProgress::for_career(output, campaign)?;
             progress.imported_codex = imported.codex_known;
+            let visible_index = self.battles.iter()
+                .filter_map(|entry| entry.mission.as_ref())
+                .map(|mission| mission.player_side)
+                .find(|side| matches!(*side, 1 | 2))
+                .map(|side| (side - 1) as usize);
+            progress.imported_visible_ships = visible_index
+                .and_then(|index| imported.freeplay_visible_ships[index].clone())
+                .unwrap_or_default();
             // Unity's Challenge squad editor uses faction-visible ships;
             // only Campaign uses the separate UnlockedCampaignShips set.
             progress.imported_unlocked_ships = if matches!(campaign,
