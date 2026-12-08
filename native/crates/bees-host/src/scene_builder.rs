@@ -233,6 +233,7 @@ pub struct NativeAuthoredSquad {
     pub queen_wave_sequence: Option<u64>,
     pub initial_move_command: Option<NativeAuthoredMoveCommand>,
     pub initial_aggressive_command: Option<NativeAuthoredAggressiveCommand>,
+    pub initial_charge_command: Option<NativeAuthoredChargeCommand>,
 }
 
 #[derive(Clone, Copy)]
@@ -252,6 +253,15 @@ pub struct NativeAuthoredAggressiveCommand {
     pub shooting: bees_hivemind::protocol::StrategyIdentity,
     pub command_poll: bees_sim::timer::ScaledTimer,
     pub state: bees_gameplay::commands::ImportedAggressiveState,
+}
+
+#[derive(Clone)]
+pub struct NativeAuthoredChargeCommand {
+    pub sequence: u64,
+    pub enemy: SquadLifetime,
+    pub shooting: bees_hivemind::protocol::StrategyIdentity,
+    pub command_poll: bees_sim::timer::ScaledTimer,
+    pub timeout: bees_sim::timer::ScaledTimer,
 }
 
 impl NativeAuthoredSquad {
@@ -822,9 +832,9 @@ impl NativeSceneAssets {
         for (id, side) in reserved {
             combat.reserve_future_ship_id(id, side).map_err(NativeSceneBuildError::Combat)?;
         }
-        let initial_manual_barge_charges = attachments.iter().filter_map(|ship|
+        let initial_barge_charges = attachments.iter().filter_map(|ship|
             ship.special.as_ref().and_then(|special|
-                special.initial_manual_barge_charge().map(|initial|
+                special.initial_barge_charge().map(|initial|
                     (ship.id, initial)))
         ).collect::<Vec<_>>();
         install_ship_attachments(&mut combat, attachments)?;
@@ -852,12 +862,14 @@ impl NativeSceneAssets {
                 }
             }
         }
-        // A source charging Barge keeps its movement lock while its imported
-        // heading is restored. Apply the physical phase after installing that
-        // exact direction so the charge remains the sole owner from tick one.
-        for (ship_id, initial) in initial_manual_barge_charges {
-            combat.restore_manual_game_barge_charge(ship_id, initial)
-                .map_err(NativeSceneBuildError::Combat)?;
+        // Source charges retain their one physical timer owner after the
+        // imported heading and Bomb lease have both been installed.
+        for (ship_id, initial) in initial_barge_charges {
+            if initial.command_owned {
+                combat.restore_command_game_barge_charge(ship_id, initial)
+            } else {
+                combat.restore_manual_game_barge_charge(ship_id, initial)
+            }.map_err(NativeSceneBuildError::Combat)?;
         }
         if let Some(allocator) = entity_id_allocator {
             combat.share_entity_id_allocator(allocator)
@@ -901,16 +913,21 @@ impl NativeSceneAssets {
         squads.sort_unstable_by_key(|squad| squad.owner.squad_id);
         let mut imported_move_commands = Vec::new();
         let mut imported_aggressive_commands = Vec::new();
+        let mut imported_charge_commands = Vec::new();
         for squad in squads {
             let owner = squad.owner;
             let initial_command = squad.initial_move_command;
-            let initial_aggressive = squad.initial_aggressive_command;
+            let initial_aggressive = squad.initial_aggressive_command.clone();
+            let initial_charge = squad.initial_charge_command.clone();
             squad.register(&combat, events.roster_mut()).map_err(NativeSceneBuildError::Squad)?;
             if let Some(command) = initial_command {
                 imported_move_commands.push((owner, command));
             }
             if let Some(command) = initial_aggressive {
                 imported_aggressive_commands.push((owner, command));
+            }
+            if let Some(command) = initial_charge {
+                imported_charge_commands.push((owner, command));
             }
         }
         if !events.roster().covers_live_roster(&combat) {
@@ -944,6 +961,29 @@ impl NativeSceneAssets {
             events.restore_imported_aggressive_command(
                 &combat, order, command.sequence, command.shooting,
                 command.command_poll, command.state,
+            ).map_err(NativeSceneBuildError::Command)?;
+        }
+        for (owner, command) in imported_charge_commands {
+            let setup = authored.metadata.imported_aggressive_order(
+                &combat, events.roster(), owner, command.enemy,
+            ).map_err(NativeSceneBuildError::Command)?;
+            if setup.owner != owner || setup.enemy.owner != command.enemy {
+                return Err(NativeSceneBuildError::Command(
+                    bees_gameplay::commands::GameCommandError::InvalidCombatSnapshot,
+                ));
+            }
+            let order = bees_gameplay::commands::NativeSquadOrder {
+                targeting: setup.targeting,
+                owner: setup.owner,
+                members: &setup.members,
+                squad_center: setup.squad_center,
+                formation: setup.formation,
+                enemy: Some(setup.enemy),
+                scouting: None,
+            };
+            events.restore_imported_charge_command(
+                &combat, order, command.sequence, command.shooting,
+                command.command_poll, command.timeout,
             ).map_err(NativeSceneBuildError::Command)?;
         }
         let mut state = NativeLevelState::with_decision_period(

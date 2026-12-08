@@ -270,6 +270,8 @@ internal static class NativePhysicalSceneExporter
         public float initial_charge_elapsed_seconds;
         public List<long> initial_charge_hit_ship_ids = new List<long>();
         public bool initial_charge_queued;
+        public bool initial_charge_command_owned;
+        public bool initial_charge_completed;
         public long carrier_id;
         public Vector2 last_carrier_position;
         public Vector2 offset_from_center;
@@ -492,6 +494,7 @@ internal static class NativePhysicalSceneExporter
         public string shooting_strategy;
         public SourceActiveMoveCommand initial_move_command;
         public SourceActiveAggressiveCommand initial_aggressive_command;
+        public SourceActiveChargeCommand initial_charge_command;
         public bool initial_scripted_queue_repeat;
         public List<SourceScriptedCommand> initial_scripted_queue =
             new List<SourceScriptedCommand>();
@@ -519,6 +522,13 @@ internal static class NativePhysicalSceneExporter
         public List<long> target_pending_queue = new List<long>();
         public List<SourceRetainedCommandTarget> retained_targets =
             new List<SourceRetainedCommandTarget>();
+    }
+
+    [Serializable]
+    private sealed class SourceActiveChargeCommand
+    {
+        public long command_id, enemy_squad_item_id;
+        public SourceTimerState command_poll, timeout;
     }
 
     [Serializable]
@@ -622,7 +632,7 @@ internal static class NativePhysicalSceneExporter
     [Serializable]
     private sealed class PhysicalScene
     {
-        public int schema_version = 51;
+        public int schema_version = 52;
         public SourceTargetingContext targeting_context;
         public int source_frame_count = Time.frameCount;
         // Stage.Pool.ItemCount is the source's shared next-identity
@@ -1386,6 +1396,8 @@ internal static class NativePhysicalSceneExporter
                     active.CommandType == ConfigData.CommandTypes.MoveToRandom;
                 bool isAggressive = active is Aggressive &&
                     active.CommandType == ConfigData.CommandTypes.Aggressive;
+                bool isCharge = active is Charge &&
+                    active.CommandType == ConfigData.CommandTypes.Charge;
                 bool isUncreditedRandomMove = isRandomMove && active.OutcomeId == 0;
                 MoveToPoint honeybeeOpeningMove = active as MoveToPoint;
                 Vector2 honeybeeOpeningDestination = honeybeeOpeningMove != null
@@ -1408,11 +1420,11 @@ internal static class NativePhysicalSceneExporter
                 bool hasQueueState = squad.HasCommandQueue ||
                     squad.CommandQueue.Count > 0 || squad.CommandQueueEmptyAction != null;
                 if (!squad.HasCommand || active == null || active.IsDead || active.IsFinalized ||
-                    (!isPointMove && !isRandomMove && !isAggressive) || active.IsHiveMindCommand ||
+                    (!isPointMove && !isRandomMove && !isAggressive && !isCharge) || active.IsHiveMindCommand ||
                     active.ItemId <= 0 || active.OutcomeId != 0 ||
-                    (!(isUncreditedRandomMove || isAggressive) &&
+                    (!(isUncreditedRandomMove || isAggressive || isCharge) &&
                         (active.HasStoredOutcomeRecord || active.HasShootingStrategy)) ||
-                    (isAggressive
+                    (isAggressive || isCharge
                         ? (!active.HasEnemy || active.EnemySquad == null || active.EnemySquad.IsDead ||
                             active.EnemySquad.Level != level || active.EnemySquad.Side == squad.Side ||
                             active.EnemySquad.ItemId <= 0)
@@ -1431,7 +1443,7 @@ internal static class NativePhysicalSceneExporter
                         !IsFinite(active.TimeoutTimer.Elapsed) || active.TimeoutTimer.Elapsed < 0f ||
                         active.TimeoutTimer.IsRecurring)))
                     throw new InvalidOperationException(
-                        "Only active MoveToPoint, MoveToRandom, or Aggressive commands with representable state can be imported: " + squad.ItemId);
+                        "Only active MoveToPoint, MoveToRandom, Aggressive, or Charge commands with representable state can be imported: " + squad.ItemId);
                 if (isAggressive)
                 {
                     Aggressive aggressive = (Aggressive)active;
@@ -1489,6 +1501,31 @@ internal static class NativePhysicalSceneExporter
                         throw new InvalidOperationException(
                             "Aggressive command has an invalid target queue: " + squad.ItemId);
                     sourceSquad.initial_aggressive_command = capture;
+                }
+                else if (isCharge)
+                {
+                    if (members.Count == 0 || members.Any(member =>
+                        member == null || member.ShipType != ConfigData.ShipTypes.Barge))
+                        throw new InvalidOperationException(
+                            "Charge command contains a non-Barge member: " + squad.ItemId);
+                    sourceSquad.initial_charge_command = new SourceActiveChargeCommand {
+                        command_id = active.ItemId,
+                        enemy_squad_item_id = active.EnemySquad.ItemId,
+                        command_poll = new SourceTimerState {
+                            length_seconds = active.CommandTimer.Length,
+                            elapsed_seconds = active.CommandTimer.Elapsed,
+                            recurring = active.CommandTimer.IsRecurring,
+                            canceled = active.CommandTimer.IsCanceled,
+                            start_immediate = active.CommandTimer.StartImmediate,
+                        },
+                        timeout = new SourceTimerState {
+                            length_seconds = active.TimeoutTimer.Length,
+                            elapsed_seconds = active.TimeoutTimer.Elapsed,
+                            recurring = active.TimeoutTimer.IsRecurring,
+                            canceled = active.TimeoutTimer.IsCanceled,
+                            start_immediate = active.TimeoutTimer.StartImmediate,
+                        },
+                    };
                 }
                 else
                 {
@@ -2623,6 +2660,10 @@ internal static class NativePhysicalSceneExporter
         }
         else if (ship is Barge barge)
         {
+            Command activeCommand = ship.Squad != null && ship.Squad.HasCommand
+                ? ship.Squad.GetCommand() : null;
+            bool commandOwnedCharge = activeCommand is Charge &&
+                !activeCommand.IsHiveMindCommand && activeCommand.OutcomeId == 0;
             if (!barge.TryCopyNativeManualChargeState(
                     out int chargePhase, out float chargeElapsed, out bool queuedCharge) ||
                 (chargePhase == 0 && (barge.IsCharging || barge.HasStartedCharging)) ||
@@ -2631,14 +2672,20 @@ internal static class NativePhysicalSceneExporter
                 (chargePhase == 2 && !ship.HasTargetDirection) ||
                 (chargePhase == 3 && (barge.IsCharging || !barge.HasStartedCharging)) ||
                 (chargePhase != 0 && ship.IsRlPolicyControlled) ||
-                (chargePhase != 0 && (ship.Squad.HasCommand || ship.Squad.HasCommandQueue ||
+                (commandOwnedCharge && ship.IsRlPolicyControlled) ||
+                (chargePhase != 0 && ((ship.Squad.HasCommand && !commandOwnedCharge) ||
+                    ship.Squad.HasCommandQueue ||
+                    ship.Squad.CommandQueue.Count > 0 || ship.Squad.CommandQueueEmptyAction != null)) ||
+                (commandOwnedCharge && (ship.Squad.HasCommandQueue ||
                     ship.Squad.CommandQueue.Count > 0 || ship.Squad.CommandQueueEmptyAction != null)))
                 throw new InvalidOperationException("Cannot export an unsupported Barge charge owner/state: " + ship.Id);
             result.kind = "barge";
             result.can_override_bounds = barge.CanOverrideBounds;
-            result.initial_charge_phase = chargePhase;
+            result.initial_charge_phase = commandOwnedCharge && barge.HasCompletedRun ? 4 : chargePhase;
             result.initial_charge_elapsed_seconds = chargeElapsed;
             result.initial_charge_queued = queuedCharge;
+            result.initial_charge_command_owned = commandOwnedCharge;
+            result.initial_charge_completed = commandOwnedCharge && barge.HasCompletedRun;
             if (chargePhase == 2 &&
                 !barge.TryCopyNativeChargeHitShipIds(result.initial_charge_hit_ship_ids))
                 throw new InvalidOperationException("Cannot export Barge charge contact history: " + ship.Id);

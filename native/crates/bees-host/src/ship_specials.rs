@@ -41,7 +41,7 @@ pub enum NativeAuthoredShipSpecial {
 }
 
 impl NativeAuthoredShipSpecial {
-    pub(crate) fn initial_manual_barge_charge(&self)
+    pub(crate) fn initial_barge_charge(&self)
         -> Option<GameBargeChargeInitialState>
     {
         match self {

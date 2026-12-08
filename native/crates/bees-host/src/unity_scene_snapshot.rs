@@ -860,6 +860,10 @@ struct UnityShipSpecial {
     initial_charge_phase: Option<u8>,
     initial_charge_elapsed_seconds: Option<f32>,
     #[serde(default)]
+    initial_charge_command_owned: Option<bool>,
+    #[serde(default)]
+    initial_charge_completed: Option<bool>,
+    #[serde(default)]
     initial_charge_hit_ship_ids: Vec<i64>,
     initial_charge_queued: Option<bool>,
     carrier_id: i64,
@@ -906,9 +910,18 @@ impl UnityShipSpecial {
         let invalid = || NativeSnapshotError::InvalidShip(id);
         if self.power < 0 { return Err(invalid()); }
         let initial_manual_charge = if schema >= 49 {
-            let phase = self.initial_charge_phase.ok_or_else(invalid)?;
+            let captured_phase = self.initial_charge_phase.ok_or_else(invalid)?;
             let elapsed_seconds = self.initial_charge_elapsed_seconds.ok_or_else(invalid)?;
-            if !elapsed_seconds.is_finite() || elapsed_seconds < 0.0 || phase > 3 ||
+            let command_owned = if schema >= 52 {
+                self.initial_charge_command_owned.ok_or_else(invalid)?
+            } else { false };
+            let completed = if schema >= 52 {
+                self.initial_charge_completed.ok_or_else(invalid)?
+            } else { false };
+            if completed != (captured_phase == 4) { return Err(invalid()); }
+            let phase = captured_phase;
+            if !elapsed_seconds.is_finite() || elapsed_seconds < 0.0 || phase > 4 ||
+                (phase == 4 && !command_owned) ||
                 (phase == 0 && elapsed_seconds != 0.0) {
                 return Err(invalid());
             }
@@ -920,12 +933,13 @@ impl UnityShipSpecial {
             } else { false };
             if (phase != 2 && !hit_ship_ids.is_empty()) ||
                 (phase == 0 && queued_charge) ||
+                (phase == 4 && (queued_charge || !hit_ship_ids.is_empty())) ||
                 hit_ship_ids.iter().any(|&id| id <= 0) ||
                 hit_ship_ids.windows(2).any(|pair| pair[0] >= pair[1]) {
                 return Err(invalid());
             }
             (phase != 0).then_some(bees_sim::combat_world::GameBargeChargeInitialState {
-                phase, elapsed_seconds, queued_charge, hit_ship_ids,
+                phase, elapsed_seconds, command_owned, queued_charge, hit_ship_ids,
             })
         } else { None };
         let special = match (self.kind.as_str(), ship_type) {
@@ -1233,6 +1247,8 @@ struct UnitySquad {
     #[serde(default)]
     initial_aggressive_command: Option<UnityInitialAggressiveCommand>,
     #[serde(default)]
+    initial_charge_command: Option<UnityInitialChargeCommand>,
+    #[serde(default)]
     initial_scripted_queue_repeat: bool,
     #[serde(default)]
     initial_scripted_queue: Vec<UnityScriptedCommand>,
@@ -1263,6 +1279,14 @@ struct UnityInitialAggressiveCommand {
     target_original_queue: Vec<i64>,
     target_pending_queue: Vec<i64>,
     retained_targets: Vec<UnityRetainedCommandTarget>,
+}
+
+#[derive(Deserialize)]
+struct UnityInitialChargeCommand {
+    command_id: i64,
+    enemy_squad_item_id: i64,
+    command_poll: bees_sim::timer::ScaledTimer,
+    timeout: bees_sim::timer::ScaledTimer,
 }
 
 #[derive(Deserialize)]
@@ -2242,6 +2266,7 @@ pub struct NativeSourceSquad {
     pub shooting: bees_hivemind::protocol::StrategyIdentity,
     pub initial_move_command: Option<crate::scene_builder::NativeAuthoredMoveCommand>,
     pub initial_aggressive_command: Option<NativeSourceAggressiveCommand>,
+    pub initial_charge_command: Option<NativeSourceChargeCommand>,
 }
 
 #[derive(Clone)]
@@ -2251,6 +2276,15 @@ pub struct NativeSourceAggressiveCommand {
     pub shooting: bees_hivemind::protocol::StrategyIdentity,
     pub command_poll: bees_sim::timer::ScaledTimer,
     pub state: bees_gameplay::commands::ImportedAggressiveState,
+}
+
+#[derive(Clone)]
+pub struct NativeSourceChargeCommand {
+    pub sequence: u64,
+    pub enemy_squad_item_id: i64,
+    pub shooting: bees_hivemind::protocol::StrategyIdentity,
+    pub command_poll: bees_sim::timer::ScaledTimer,
+    pub timeout: bees_sim::timer::ScaledTimer,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6568,6 +6602,18 @@ impl NativePhysicalScene {
                         state: command.state.clone(),
                     }
                 ),
+                initial_charge_command: source.initial_charge_command.as_ref().map(|command|
+                    crate::scene_builder::NativeAuthoredChargeCommand {
+                        sequence: command.sequence,
+                        enemy: SquadLifetime {
+                            level_id, squad_id: command.enemy_squad_item_id,
+                            lifecycle_id: command.enemy_squad_item_id as u64,
+                        },
+                        shooting: command.shooting,
+                        command_poll: command.command_poll,
+                        timeout: command.timeout,
+                    }
+                ),
             }
         ).collect())
     }
@@ -8122,6 +8168,10 @@ impl NativePhysicalScene {
                     Some((ship.entity_id, (ship.ship_type, parent)))
                 }).collect()
             } else { HashMap::new() };
+        let ship_types: HashMap<i64, u8> = entities.iter().filter_map(|entity| match entity {
+            NativeAuthoredEntity::Ship(ship) => Some((ship.entity_id, ship.ship_type)),
+            _ => None,
+        }).collect();
         let mut source_squads = Vec::with_capacity(raw.squads.len());
         let mut imported_scripted_queues = Vec::new();
         let mut squad_ids = HashSet::with_capacity(raw.squads.len());
@@ -8532,6 +8582,30 @@ impl NativePhysicalScene {
                 None => None,
                 _ => return Err(NativeSnapshotError::InvalidSquad(squad.item_id)),
             };
+            let initial_charge_command = match squad.initial_charge_command {
+                Some(command) if raw.schema_version >= 52 &&
+                    command.command_id > 0 && command.enemy_squad_item_id > 0 &&
+                    command.command_poll.valid_recovery() &&
+                    !command.command_poll.canceled && command.command_poll.recurring &&
+                    command.timeout.valid_recovery() && !command.timeout.canceled &&
+                    !command.timeout.recurring && initial_move_command.is_none() &&
+                    initial_aggressive_command.is_none() &&
+                    !squad.member_ids.is_empty() &&
+                    squad.is_hivemind_controlled != Some(true) &&
+                    squad.member_ids.iter().all(|id| ship_types.get(id) == Some(&0)) =>
+                    Some(NativeSourceChargeCommand {
+                        sequence: command.command_id as u64,
+                        enemy_squad_item_id: command.enemy_squad_item_id,
+                        shooting: bees_hivemind::protocol::StrategyIdentity {
+                            id: (shooting_index + 1) as u8,
+                            name: bees_hivemind::protocol::SHOOTING_STRATEGIES[shooting_index],
+                        },
+                        command_poll: command.command_poll,
+                        timeout: command.timeout,
+                    }),
+                None => None,
+                _ => return Err(NativeSnapshotError::InvalidSquad(squad.item_id)),
+            };
             source_squads.push(NativeSourceSquad {
                 saved_squad_id,
                 custom_color_rgb,
@@ -8560,6 +8634,7 @@ impl NativePhysicalScene {
                 },
                 initial_move_command,
                 initial_aggressive_command,
+                initial_charge_command,
             });
         }
         for squad in &source_squads {
@@ -8570,6 +8645,28 @@ impl NativePhysicalScene {
                 if enemy.side == squad.side || enemy.members.is_empty() {
                     return Err(NativeSnapshotError::InvalidSquad(squad.item_id));
                 }
+            }
+            if let Some(command) = squad.initial_charge_command.as_ref() {
+                let enemy = source_squads.iter().find(|candidate|
+                    candidate.item_id == command.enemy_squad_item_id
+                ).ok_or(NativeSnapshotError::InvalidSquad(squad.item_id))?;
+                if enemy.side == squad.side || enemy.members.is_empty() {
+                    return Err(NativeSnapshotError::InvalidSquad(squad.item_id));
+                }
+            }
+        }
+        for entity in &entities {
+            let NativeAuthoredEntity::Ship(ship) = entity else { continue };
+            let command_owned_charge = matches!(ship.special.as_ref(),
+                Some(NativeAuthoredShipSpecial::Barge {
+                    initial_manual_charge: Some(state), ..
+                }) if state.command_owned
+            );
+            if command_owned_charge && !source_squads.iter().any(|squad|
+                squad.members.contains(&ship.entity_id) &&
+                    squad.initial_charge_command.is_some()
+            ) {
+                return Err(NativeSnapshotError::InvalidShip(ship.entity_id));
             }
         }
         if registered_ships.len() != live_ships.len() {
@@ -8582,10 +8679,6 @@ impl NativePhysicalScene {
             mission.scripted_queues = imported_scripted_queues;
             Some(mission)
         };
-        let ship_types: HashMap<i64, u8> = entities.iter().filter_map(|entity| match entity {
-            NativeAuthoredEntity::Ship(ship) => Some((ship.entity_id, ship.ship_type)),
-            _ => None,
-        }).collect();
         let squads_by_item_id: HashMap<_, _> = source_squads.iter()
             .map(|squad| (squad.item_id, squad)).collect();
         let queen_sequences: HashMap<i64, u64> = entities.iter().filter_map(|entity| match entity {

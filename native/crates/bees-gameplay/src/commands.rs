@@ -1040,6 +1040,66 @@ impl NativeSquadCommandDirector {
         Ok(())
     }
 
+    pub(crate) fn restore_imported_charge_command(
+        &mut self,
+        roster: &NativeSquadRoster,
+        world: &CombatWorld,
+        order: NativeSquadOrder<'_>,
+        sequence: u64,
+        shooting: StrategyIdentity,
+        command_poll: ScaledTimer,
+        timeout: ScaledTimer,
+    ) -> Result<(), GameCommandError> {
+        let squad = roster.get(order.owner).ok_or(GameCommandError::InvalidSquad)?;
+        if self.active.contains_key(&order.owner) || sequence == u64::MAX ||
+            squad.members.is_empty() || order.members.len() != squad.members.len() ||
+            !order.members.iter().zip(&squad.members).all(|(member, &id)|
+                member.ship_id == id
+            ) || !command_poll.valid_recovery() || command_poll.canceled ||
+            !command_poll.recurring || !timeout.valid_recovery() || timeout.canceled ||
+            timeout.recurring
+        {
+            return Err(GameCommandError::InvalidCombatSnapshot);
+        }
+        let enemy = order.enemy.filter(|enemy| enemy.is_alive)
+            .ok_or(GameCommandError::InvalidEnemy)?;
+        let charge = NativeChargeRun::restore_imported(world, order)?;
+        let selection = NativeCommandSelection::local(
+            NativeLocalCommandIdentity {
+                source: NativeLocalCommandSource::Scripted,
+                sequence,
+            },
+            LocalCommandKind::Charge,
+            shooting,
+        )?;
+        self.active.insert(order.owner, ActiveNativeCommand {
+            targeting: None,
+            selected_enemy: Some(enemy.owner),
+            preferred_weapon_enemy: Some(enemy.owner),
+            bombard_map_object: None,
+            selection,
+            timeout: Some(timeout),
+            command_poll: Some(command_poll),
+            patrol: None,
+            following: None,
+            circle: None,
+            swipe: None,
+            in_and_out: None,
+            aggressive: None,
+            bombing: None,
+            charge: Some(charge),
+            mining: None,
+            heal: None,
+            scouting: None,
+            full_retreat: None,
+            member_ids: squad.members.clone(),
+            movement_route_unavailable: false,
+        });
+        self.measurements.activated += 1;
+        self.measurements.peak_active = self.measurements.peak_active.max(self.active.len());
+        Ok(())
+    }
+
     /// Capture all active source command controllers at a fixed-step
     /// boundary. The world retains physical orders/leases; the director
     /// alone owns command issue state and exact callback timers.

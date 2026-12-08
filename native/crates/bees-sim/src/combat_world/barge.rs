@@ -60,6 +60,8 @@ pub struct GameBargeChargeInitialState {
     pub phase: u8,
     pub elapsed_seconds: f32,
     #[serde(default)]
+    pub command_owned: bool,
+    #[serde(default)]
     pub queued_charge: bool,
     #[serde(default)]
     pub hit_ship_ids: Vec<i64>,
@@ -147,7 +149,7 @@ impl CombatWorld {
     pub fn restore_manual_game_barge_charge(
         &mut self, ship_id: i64, initial: GameBargeChargeInitialState,
     ) -> Result<(), CombatWorldError> {
-        if !(1..=3).contains(&initial.phase) ||
+        if initial.command_owned || !(1..=3).contains(&initial.phase) ||
             !initial.elapsed_seconds.is_finite() || initial.elapsed_seconds < 0.0 ||
             (initial.phase == 0 && initial.queued_charge) ||
             (initial.phase != 2 && !initial.hit_ship_ids.is_empty()) {
@@ -194,6 +196,68 @@ impl CombatWorld {
             initial.hit_ship_ids.into_iter().map(|target_id| (ship_id, target_id))
         );
         self.physics.ships_mut()[index].motion.cannot_change_movement_orders = true;
+        Ok(())
+    }
+
+    /// Restore an active scripted Charge command's per-Barge physical
+    /// phase after the Bomb target lease and source motion are installed.
+    pub fn restore_command_game_barge_charge(
+        &mut self, ship_id: i64, initial: GameBargeChargeInitialState,
+    ) -> Result<(), CombatWorldError> {
+        if !initial.command_owned || !(1..=4).contains(&initial.phase) ||
+            !initial.elapsed_seconds.is_finite() || initial.elapsed_seconds < 0.0 ||
+            initial.phase == 4 && (initial.elapsed_seconds != 0.0 ||
+                initial.queued_charge || !initial.hit_ship_ids.is_empty()) ||
+            (initial.phase != 2 && !initial.hit_ship_ids.is_empty()) {
+            return Err(CombatWorldError::InvalidPolicyBarge);
+        }
+        let &index = self.ship_by_id.get(&ship_id)
+            .ok_or(CombatWorldError::UnknownShip)?;
+        let Some(&(power, can_override_bounds)) = self.game_barge_player_config.get(&ship_id)
+            else { return Err(CombatWorldError::InvalidPolicyBarge) };
+        if self.ships[index].ship_type != 0 || self.ships[index].vitals.is_dead() ||
+            !self.physics.ships()[index].active ||
+            self.policy_ship_runtime.contains_key(&ship_id) ||
+            self.game_barge_charges.contains_key(&ship_id) ||
+            self.physics.ships()[index].motion.is_policy_controlled {
+            return Err(CombatWorldError::InvalidPolicyBarge);
+        }
+        // A dying source target can clear Bomb.TargetShip while the Barge's
+        // coroutine still owns its wind-up. In that case ChargeForward
+        // completes the wind-up along the already-authored heading.
+        let target_id = self.game_bomb_current_target(ship_id);
+        let side = self.ships[index].side;
+        let mut unique_hits = HashSet::with_capacity(initial.hit_ship_ids.len());
+        for &target_id in &initial.hit_ship_ids {
+            let Some(&target_index) = self.ship_by_id.get(&target_id) else {
+                return Err(CombatWorldError::InvalidPolicyBarge);
+            };
+            if target_id <= 0 || target_id == ship_id || !unique_hits.insert(target_id) ||
+                self.ships[target_index].side == side ||
+                self.ships[target_index].vitals.is_dead() ||
+                !self.physics.ships()[target_index].active {
+                return Err(CombatWorldError::InvalidPolicyBarge);
+            }
+        }
+        let map_bounds = self.level_geometry.as_ref()
+            .ok_or(CombatWorldError::InvalidGameMovementOrder)?.map_bounds;
+        self.game_barge_charges.insert(ship_id, GameBargeCharge {
+            phase: initial.phase,
+            elapsed: initial.elapsed_seconds,
+            target_id,
+            map_bounds,
+            can_override_bounds,
+            power,
+            command_outcome_id: None,
+            waiting_for_new_charge: initial.queued_charge,
+            pending_rendered_transitions: 0,
+        });
+        self.barge_charge_hits.extend(
+            initial.hit_ship_ids.into_iter().map(|target_id| (ship_id, target_id))
+        );
+        if initial.phase != 4 {
+            self.physics.ships_mut()[index].motion.cannot_change_movement_orders = true;
+        }
         Ok(())
     }
 

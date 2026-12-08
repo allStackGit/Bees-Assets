@@ -82,6 +82,30 @@ impl NativeChargeRun {
         }))
     }
 
+    pub(super) fn restore_imported(
+        world: &CombatWorld,
+        order: NativeSquadOrder<'_>,
+    ) -> Result<Self, GameCommandError> {
+        let enemy = order.enemy.filter(|enemy| enemy.is_alive)
+            .ok_or(GameCommandError::InvalidEnemy)?;
+        if !order.formation.valid() || order.members.is_empty() ||
+            order.members.iter().any(|member|
+                !world.ship(member.ship_id).is_some_and(|ship|
+                    ship.ship_type == 0 && !ship.vitals.is_dead()) ||
+                world.special_weapon_spec(member.ship_id).is_none()
+            ) {
+            return Err(GameCommandError::InvalidCombatSnapshot);
+        }
+        let mut target = NativeAttackTarget::new(enemy.owner);
+        target.validate(order.owner, enemy.owner)?;
+        Ok(Self {
+            target,
+            members: order.members.to_vec(),
+            formation: order.formation,
+            ranked: Vec::new(),
+        })
+    }
+
     pub fn enemy_owner(&self) -> SquadLifetime {
         self.target.owner()
     }
