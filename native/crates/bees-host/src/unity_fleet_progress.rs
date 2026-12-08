@@ -187,8 +187,11 @@ impl CareerOpening {
                     resume_outcomes,
                 }
             },
-            None => return Err(invalid("Unity career profile needs the original human campaign or Challenge catalog")),
+            None => return Err(invalid("Unity career profile needs a supported original career catalog")),
         };
+        if value.next_level > catalog.battles.len() {
+            return Err(invalid("Unity career level exceeds the authored catalog length"));
+        }
         Ok(value)
     }
 }
