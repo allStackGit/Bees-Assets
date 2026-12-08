@@ -9,6 +9,8 @@ namespace Assets.Scripts.Levels.Commands
     {
         public Vector2 ReturnPoint;
         public bool HasReachedReturnPoint, HasReachedEnemySquad;
+        public bool NativeHasReachedEnemy => HasReachedEnemySquad;
+        public Vector2 NativeReturnPoint => ReturnPoint;
         private Vector2 _position, _enemyPosition;
         private float _distance;
 

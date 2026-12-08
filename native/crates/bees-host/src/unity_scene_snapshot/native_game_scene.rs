@@ -1777,6 +1777,7 @@ impl NativePhysicalScene {
                 initial_heal_command: None,
                 initial_full_retreat_command: None,
                 initial_swipe_command: None,
+                initial_in_and_out_command: None,
             });
         }
         if assigned.len() + template_ids.len() != ship_sides.len() ||

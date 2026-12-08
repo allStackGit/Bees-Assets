@@ -507,6 +507,7 @@ internal static class NativePhysicalSceneExporter
         public SourceActiveHealCommand initial_heal_command;
         public SourceActiveFullRetreatCommand initial_full_retreat_command;
         public SourceActiveSwipeCommand initial_swipe_command;
+        public SourceActiveInAndOutCommand initial_in_and_out_command;
         public bool initial_scripted_queue_repeat;
         public List<SourceScriptedCommand> initial_scripted_queue =
             new List<SourceScriptedCommand>();
@@ -650,6 +651,18 @@ internal static class NativePhysicalSceneExporter
     }
 
     [Serializable]
+    private sealed class SourceActiveInAndOutCommand
+    {
+        public long command_id, enemy_squad_item_id;
+        public SourceTimerState command_poll;
+        public List<long> target_original_queue = new List<long>();
+        public List<long> target_pending_queue = new List<long>();
+        public List<SourceRetainedCommandTarget> retained_targets = new List<SourceRetainedCommandTarget>();
+        public float return_x, return_y;
+        public bool reached_enemy;
+    }
+
+    [Serializable]
     private sealed class SourceStrikerBombingState
     {
         public long ship_id;
@@ -757,7 +770,7 @@ internal static class NativePhysicalSceneExporter
     [Serializable]
     private sealed class PhysicalScene
     {
-        public int schema_version = 62;
+        public int schema_version = 63;
         public SourceTargetingContext targeting_context;
         public int source_frame_count = Time.frameCount;
         // Stage.Pool.ItemCount is the source's shared next-identity
@@ -1546,6 +1559,8 @@ internal static class NativePhysicalSceneExporter
                 bool isSwipe = active is SwipeSquad &&
                     (active.CommandType == ConfigData.CommandTypes.RightSwipe ||
                      active.CommandType == ConfigData.CommandTypes.LeftSwipe);
+                bool isInAndOut = active is InAndOut &&
+                    active.CommandType == ConfigData.CommandTypes.InAndOut;
                 bool isUncreditedRandomMove = isRandomMove && active.OutcomeId == 0;
                 MoveToPoint honeybeeOpeningMove = active as MoveToPoint;
                 Vector2 honeybeeOpeningDestination = honeybeeOpeningMove != null
@@ -1568,11 +1583,11 @@ internal static class NativePhysicalSceneExporter
                 bool hasQueueState = squad.HasCommandQueue ||
                     squad.CommandQueue.Count > 0 || squad.CommandQueueEmptyAction != null;
                 if (!squad.HasCommand || active == null || active.IsDead || active.IsFinalized ||
-                    (!isPointMove && !isRandomMove && !isAggressive && !isCircle && !isClosestFriendly && !isGuard && !isCharge && !isBombingRun && !isMining && !isPatrol && !isHold && !isScouting && !isHeal && !isFullRetreat && !isSwipe) || active.IsHiveMindCommand ||
+                    (!isPointMove && !isRandomMove && !isAggressive && !isCircle && !isClosestFriendly && !isGuard && !isCharge && !isBombingRun && !isMining && !isPatrol && !isHold && !isScouting && !isHeal && !isFullRetreat && !isSwipe && !isInAndOut) || active.IsHiveMindCommand ||
                     active.ItemId <= 0 || active.OutcomeId != 0 ||
-                    (!(isUncreditedRandomMove || isAggressive || isCircle || isClosestFriendly || isGuard || isCharge || isBombingRun || isMining || isPatrol || isHold || isScouting || isHeal || isFullRetreat || isSwipe) &&
+                    (!(isUncreditedRandomMove || isAggressive || isCircle || isClosestFriendly || isGuard || isCharge || isBombingRun || isMining || isPatrol || isHold || isScouting || isHeal || isFullRetreat || isSwipe || isInAndOut) &&
                         (active.HasStoredOutcomeRecord || active.HasShootingStrategy)) ||
-                    (isAggressive || isCircle || isCharge || isBombingRun
+                    (isAggressive || isCircle || isCharge || isBombingRun || isSwipe || isInAndOut
                         ? (!active.HasEnemy || active.EnemySquad == null || active.EnemySquad.IsDead ||
                             active.EnemySquad.Level != level || active.EnemySquad.Side == squad.Side ||
                             active.EnemySquad.ItemId <= 0)
@@ -1580,19 +1595,19 @@ internal static class NativePhysicalSceneExporter
                     (isPointMove && !canContinueScriptedQueue &&
                         (!squad.IsUserControlled || !squad.CanAcceptUserInput)) ||
                     (hasQueueState && !canContinueScriptedQueue) ||
-                    (active.CommandTimer == null && !isHold) || (active.TimeoutTimer == null && !isSwipe) ||
+                    (active.CommandTimer == null && !isHold) || (active.TimeoutTimer == null && !isSwipe && !isInAndOut) ||
                     (!(isHold || isScouting) && (active.CommandTimer == null || active.CommandTimer.Action == null ||
                     (active.CommandTimer.IsCanceled && !isMining) ||
                     !IsFinite(active.CommandTimer.Length) || active.CommandTimer.Length <= 0f ||
                     !IsFinite(active.CommandTimer.Elapsed) || active.CommandTimer.Elapsed < 0f ||
                     !active.CommandTimer.IsRecurring)) ||
-                    (!isAggressive && !isCircle && !isGuard && !isBombingRun && !isMining && !isPatrol && !isScouting && !isHeal && !isSwipe && (active.TimeoutTimer.Action == null ||
+                    (!isAggressive && !isCircle && !isGuard && !isBombingRun && !isMining && !isPatrol && !isScouting && !isHeal && !isSwipe && !isInAndOut && (active.TimeoutTimer.Action == null ||
                         active.TimeoutTimer.IsCanceled ||
                         !IsFinite(active.TimeoutTimer.Length) || active.TimeoutTimer.Length <= 0f ||
                         !IsFinite(active.TimeoutTimer.Elapsed) || active.TimeoutTimer.Elapsed < 0f ||
                         active.TimeoutTimer.IsRecurring)))
                     throw new InvalidOperationException(
-                        "Only active MoveToPoint, MoveToRandom, Aggressive, CircleSquad, ClosestFriendly, Guard, Charge, BombingRun, Mining, Patrol, Hold, Scouting, Heal, FullRetreat, or SwipeSquad commands with representable state can be imported: " + squad.ItemId);
+                        "Only active MoveToPoint, MoveToRandom, Aggressive, CircleSquad, ClosestFriendly, Guard, Charge, BombingRun, Mining, Patrol, Hold, Scouting, Heal, FullRetreat, SwipeSquad, or InAndOut commands with representable state can be imported: " + squad.ItemId);
                 if (isAggressive)
                 {
                     Aggressive aggressive = (Aggressive)active;
@@ -2110,6 +2125,47 @@ internal static class NativePhysicalSceneExporter
                         sourceSquad.initial_swipe_command.target_pending_queue.Any(id => id <= 0))
                         throw new InvalidOperationException(
                             "SwipeSquad has an invalid target queue: " + squad.ItemId);
+                }
+                else if (isInAndOut)
+                {
+                    InAndOut inAndOut = (InAndOut)active;
+                    Vector2 returnPoint = inAndOut.NativeReturnPoint;
+                    if (active.EnemySquad == null || active.EnemySquad.IsDead ||
+                        active.EnemySquad.Level != level || active.EnemySquad.Side == squad.Side ||
+                        active.EnemySquad.ItemId <= 0 || !IsFinite(returnPoint.x) || !IsFinite(returnPoint.y))
+                        throw new InvalidOperationException(
+                            "InAndOut has no representable live enemy or return point: " + squad.ItemId);
+                    sourceSquad.initial_in_and_out_command = new SourceActiveInAndOutCommand {
+                        command_id = active.ItemId,
+                        enemy_squad_item_id = active.EnemySquad.ItemId,
+                        command_poll = new SourceTimerState {
+                            length_seconds = active.CommandTimer.Length,
+                            elapsed_seconds = active.CommandTimer.Elapsed,
+                            recurring = active.CommandTimer.IsRecurring,
+                            canceled = active.CommandTimer.IsCanceled,
+                            start_immediate = active.CommandTimer.StartImmediate,
+                        },
+                        target_original_queue = active.OriginalQueue
+                            .Select(target => target == null ? 0 : target.Id).ToList(),
+                        target_pending_queue = active.TargetingQueue
+                            .Select(target => target == null ? 0 : target.Id).ToList(),
+                        return_x = returnPoint.x,
+                        return_y = returnPoint.y,
+                        reached_enemy = inAndOut.NativeHasReachedEnemy,
+                    };
+                    foreach (Ship member in members)
+                    {
+                        if (member.TargetEnemyShipToFollow != null)
+                            sourceSquad.initial_in_and_out_command.retained_targets.Add(
+                                new SourceRetainedCommandTarget {
+                                    ship_id = member.Id,
+                                    target_ship_id = member.TargetEnemyShipToFollow.Id,
+                                });
+                    }
+                    if (sourceSquad.initial_in_and_out_command.target_original_queue.Any(id => id <= 0) ||
+                        sourceSquad.initial_in_and_out_command.target_pending_queue.Any(id => id <= 0))
+                        throw new InvalidOperationException(
+                            "InAndOut has an invalid target queue: " + squad.ItemId);
                 }
                 else
                 {

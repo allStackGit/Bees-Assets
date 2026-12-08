@@ -78,7 +78,7 @@ mod saved_squad_formation;
 mod native_squad_merge;
 pub use saved_squad_formation::{NativeSavedSquadFormation, NativeSquadFormationKind};
 
-const SNAPSHOT_VERSION: u32 = 62;
+const SNAPSHOT_VERSION: u32 = 63;
 
 /// Uranus II scripts six physical MiningAsteroids and then moves each
 /// source-owned collider to a particular location before play. Use the
@@ -1284,6 +1284,8 @@ struct UnitySquad {
     #[serde(default)]
     initial_swipe_command: Option<UnityInitialSwipeCommand>,
     #[serde(default)]
+    initial_in_and_out_command: Option<UnityInitialInAndOutCommand>,
+    #[serde(default)]
     initial_scripted_queue_repeat: bool,
     #[serde(default)]
     initial_scripted_queue: Vec<UnityScriptedCommand>,
@@ -1441,6 +1443,19 @@ struct UnityInitialSwipeCommand {
     retained_targets: Vec<UnityRetainedCommandTarget>,
     destination_x: f32,
     destination_y: f32,
+    reached_enemy: bool,
+}
+
+#[derive(Deserialize)]
+struct UnityInitialInAndOutCommand {
+    command_id: i64,
+    enemy_squad_item_id: i64,
+    command_poll: bees_sim::timer::ScaledTimer,
+    target_original_queue: Vec<i64>,
+    target_pending_queue: Vec<i64>,
+    retained_targets: Vec<UnityRetainedCommandTarget>,
+    return_x: f32,
+    return_y: f32,
     reached_enemy: bool,
 }
 
@@ -2439,6 +2454,7 @@ pub struct NativeSourceSquad {
     pub initial_heal_command: Option<NativeSourceHealCommand>,
     pub initial_full_retreat_command: Option<NativeSourceFullRetreatCommand>,
     pub initial_swipe_command: Option<NativeSourceSwipeCommand>,
+    pub initial_in_and_out_command: Option<NativeSourceInAndOutCommand>,
 }
 
 #[derive(Clone)]
@@ -2549,6 +2565,15 @@ pub struct NativeSourceSwipeCommand {
     pub shooting: bees_hivemind::protocol::StrategyIdentity,
     pub command_poll: bees_sim::timer::ScaledTimer,
     pub state: bees_gameplay::commands::NativeSwipeInitialState,
+}
+
+#[derive(Clone)]
+pub struct NativeSourceInAndOutCommand {
+    pub sequence: u64,
+    pub enemy_squad_item_id: i64,
+    pub shooting: bees_hivemind::protocol::StrategyIdentity,
+    pub command_poll: bees_sim::timer::ScaledTimer,
+    pub state: bees_gameplay::commands::NativeInAndOutInitialState,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6986,6 +7011,18 @@ impl NativePhysicalScene {
                         state: command.state.clone(),
                     }
                 ),
+                initial_in_and_out_command: source.initial_in_and_out_command.as_ref().map(|command|
+                    crate::scene_builder::NativeAuthoredInAndOutCommand {
+                        sequence: command.sequence,
+                        enemy: SquadLifetime {
+                            level_id, squad_id: command.enemy_squad_item_id,
+                            lifecycle_id: command.enemy_squad_item_id as u64,
+                        },
+                        shooting: command.shooting,
+                        command_poll: command.command_poll,
+                        state: command.state.clone(),
+                    }
+                ),
             }
         ).collect())
     }
@@ -9448,6 +9485,50 @@ impl NativePhysicalScene {
                 None => None,
                 _ => return Err(NativeSnapshotError::InvalidSquad(squad.item_id)),
             };
+            let initial_in_and_out_command = match squad.initial_in_and_out_command {
+                Some(command) if raw.schema_version >= 63 && command.command_id > 0 &&
+                    command.enemy_squad_item_id > 0 && command.command_poll.valid_recovery() &&
+                    !command.command_poll.canceled && command.command_poll.recurring &&
+                    (command.command_poll.length_seconds - 3.0).abs() <= 0.001 &&
+                    command.target_original_queue.len() <= 256 &&
+                    command.target_pending_queue.len() <= 256 &&
+                    command.retained_targets.len() <= 256 &&
+                    command.target_original_queue.iter().chain(&command.target_pending_queue)
+                        .all(|id| *id > 0) &&
+                    command.retained_targets.iter().all(|entry|
+                        entry.ship_id > 0 && entry.target_ship_id > 0
+                    ) && command.return_x.is_finite() && command.return_y.is_finite() &&
+                    !squad.member_ids.is_empty() &&
+                    initial_move_command.is_none() && initial_aggressive_command.is_none() &&
+                    initial_circle_command.is_none() && initial_friendly_command.is_none() &&
+                    initial_charge_command.is_none() && initial_bombing_command.is_none() &&
+                    initial_mining_command.is_none() && initial_patrol_command.is_none() &&
+                    initial_hold_command.is_none() && initial_scouting_command.is_none() &&
+                    initial_heal_command.is_none() && initial_full_retreat_command.is_none() &&
+                    initial_swipe_command.is_none() => {
+                    Some(NativeSourceInAndOutCommand {
+                        sequence: command.command_id as u64,
+                        enemy_squad_item_id: command.enemy_squad_item_id,
+                        shooting: bees_hivemind::protocol::StrategyIdentity {
+                            id: (shooting_index + 1) as u8,
+                            name: bees_hivemind::protocol::SHOOTING_STRATEGIES[shooting_index],
+                        },
+                        command_poll: command.command_poll,
+                        state: bees_gameplay::commands::NativeInAndOutInitialState {
+                            reached_enemy: command.reached_enemy,
+                            return_point: bees_sim::geometry::Vec2::new(
+                                command.return_x, command.return_y,
+                            ),
+                            target_original_queue: command.target_original_queue,
+                            target_pending_queue: command.target_pending_queue,
+                            retained_targets: command.retained_targets.into_iter()
+                                .map(|entry| (entry.ship_id, entry.target_ship_id)).collect(),
+                        },
+                    })
+                },
+                None => None,
+                _ => return Err(NativeSnapshotError::InvalidSquad(squad.item_id)),
+            };
             if initial_circle_command.is_some() &&
                 (initial_charge_command.is_some() || initial_bombing_command.is_some() ||
                     initial_mining_command.is_some()) {
@@ -9497,6 +9578,7 @@ impl NativePhysicalScene {
                 initial_heal_command,
                 initial_full_retreat_command,
                 initial_swipe_command,
+                initial_in_and_out_command,
             });
         }
         for squad in &source_squads {
@@ -9530,6 +9612,22 @@ impl NativePhysicalScene {
                         !squad.members.contains(ship) ||
                         !retained_ships.insert(*ship)
                     ) {
+                    return Err(NativeSnapshotError::InvalidSquad(squad.item_id));
+                }
+            }
+            if let Some(command) = squad.initial_in_and_out_command.as_ref() {
+                let enemy = source_squads.iter().find(|candidate|
+                    candidate.item_id == command.enemy_squad_item_id
+                ).ok_or(NativeSnapshotError::InvalidSquad(squad.item_id))?;
+                if enemy.side == squad.side || enemy.members.is_empty() {
+                    return Err(NativeSnapshotError::InvalidSquad(squad.item_id));
+                }
+                let mut retained_ships = HashSet::with_capacity(
+                    command.state.retained_targets.len(),
+                );
+                if command.state.retained_targets.iter().any(|(ship, _)|
+                    !squad.members.contains(ship) || !retained_ships.insert(*ship)
+                ) {
                     return Err(NativeSnapshotError::InvalidSquad(squad.item_id));
                 }
             }

@@ -32,6 +32,33 @@ pub(super) struct InAndOutRun {
 }
 
 impl InAndOutRun {
+    pub(super) fn restore_imported(
+        world: &CombatWorld,
+        squad: NativeSquadOrder<'_>,
+        state: super::NativeInAndOutInitialState,
+    ) -> Result<Self, GameCommandError> {
+        if !state.return_point.is_finite() || !squad.formation.valid() {
+            return Err(GameCommandError::InvalidCombatSnapshot);
+        }
+        let enemy = squad.enemy.filter(|enemy| enemy.is_alive)
+            .ok_or(GameCommandError::InvalidEnemy)?;
+        for member in squad.members {
+            world.validate_ship_game_order(member.ship_id)?;
+        }
+        Ok(Self {
+            target: NativeAttackTarget::new(enemy.owner),
+            members: squad.members.to_vec(),
+            formation: squad.formation,
+            return_point: state.return_point,
+            reached_enemy: state.reached_enemy,
+            return_order_rejected: false,
+            approach: NativeTargetApproach::from_source_state(
+                state.target_original_queue, state.target_pending_queue,
+                state.retained_targets,
+            )?,
+        })
+    }
+
     pub(super) fn valid_recovery(&self) -> bool {
         self.formation.valid() && self.return_point.is_finite()
     }
