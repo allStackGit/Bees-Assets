@@ -170,8 +170,11 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
                             self.observe_upload_rejection(reason)
                             outcome=("backpressure",reason)
                         else:
-                            mapping=frame.map()
-                            payload=decode_trajectory_frame(mapping,preserve_compact=True,admission_only=True)
+                            direct = getattr(self,"retain_decoded_trajectories",False)
+                            mapping=frame.map(private=direct)
+                            payload=decode_trajectory_frame(
+                                mapping,preserve_compact=True,admission_only=not direct,
+                                borrow_local=direct)
                             if not isinstance(payload,dict) or payload.get("session_id")!=session:
                                 raise ValueError("Local trajectory session identity differs.")
                             count=self.submit_trajectory_batch(payload,serialized_payload=frame,
@@ -381,7 +384,8 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
                 available = self._condition.wait_for(
                     ready, timeout=max(0.0,wait_seconds))
                 if not available or self._closed:
-                    return {"empty":True,"batches":0,"bytes":0}
+                    return () if getattr(self,"retain_decoded_trajectories",False) else {
+                        "empty":True,"batches":0,"bytes":0}
         elif wait_seconds > 0:
             # Wait for data without holding the broker's policy/control lock.
             # Release the queue mutex before the fair drain takes that lock.
@@ -418,6 +422,8 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
         waited = time.perf_counter()
         batches = self.drain_current_batches(maximum)
         selected = time.perf_counter()
+        if getattr(self,"retain_decoded_trajectories",False):
+            return batches
         descriptor = self._export_to_shared_memory(batches)
         descriptor.update(
             release_seconds=released-release_started,
@@ -567,6 +573,15 @@ _BrokerManager.register(
 )
 
 
+class _DirectExperienceWanBroker(_SharedMemoryWanBroker):
+    """Single admission/learner ownership domain for compact full-team PPO.
+
+    Upload handlers still run concurrently under the existing decoder
+    admission limit; the trainer never receives another serialized frame.
+    """
+    retain_decoded_trajectories = True
+
+
 class IsolatedElasticWanBroker:
     """Learner-side handle. Method calls act on the broker process's single state owner."""
 
@@ -598,8 +613,28 @@ class IsolatedElasticWanBroker:
         self._worker_diagnostics = bool(options.worker_diagnostics)
         self._drain_ack = threading.local()
         self._drain_metrics = self._new_drain_metrics(time.perf_counter())
-        # spawn is mandatory: Windows requires it, and fork after CUDA
-        # initialization can poison the learner's GPU runtime.
+        # The full-team compact pool can share its typed arrays directly
+        # with PPO. Keep the isolated implementation for other contracts
+        # and systems without the Linux local shared-memory transport.
+        self._manager = None
+        if (self._compact_learner_rows and int(local_envs)==0
+                and sys.platform.startswith("linux")
+                and os.environ.get("BEES_LOCAL_UPLOAD_SOCKET")
+                and self._retain_local_mappings):
+            direct = _DirectExperienceWanBroker(
+                options,run_options,auth_token,int(local_envs),
+                threaded_mode=threaded_mode,max_policy_lag=self.max_policy_lag)
+            if direct._pool_memory is not None:
+                self._broker = direct
+                direct.start()
+                threading.Thread(target=_quiesce_when_learner_stops,args=(direct,),
+                                 name="bees-wan-ingest-shutdown",daemon=True).start()
+                log_category("wan-other",
+                    f"[Bees WAN] direct compact experience admission learner_pid={os.getpid()}.",
+                    flush=True)
+                return
+            direct.close()
+        # spawn is mandatory for the remaining isolated contracts.
         manager = _BrokerManager(
             address=None,
             authkey=secrets.token_bytes(32),
@@ -860,13 +895,18 @@ class IsolatedElasticWanBroker:
         return result
 
     def drain_current_batches(self, maximum: int, wait_seconds: float = 0.0) -> Any:
+        if self._manager is None:
+            return self._broker.drain_to_shared_memory(maximum,wait_seconds)
         return self._transfer("drain_to_shared_memory", maximum, wait_seconds)
 
     def next_consumable_batch(self, timeout_seconds: float) -> Any:
+        if self._manager is None:
+            return self._broker.next_consumable_batch(timeout_seconds)
         return self._transfer("next_to_shared_memory", timeout_seconds)
 
     def close(self) -> None:
         try:
             self._broker.close()
         finally:
-            self._manager.shutdown()
+            if self._manager is not None:
+                self._manager.shutdown()

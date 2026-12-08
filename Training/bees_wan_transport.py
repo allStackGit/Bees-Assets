@@ -408,6 +408,12 @@ def _restore_verified_typed_action_field(field_type,state,array,lengths):
     return _restore_learner_typed_action_field(field_type,state,array,lengths,verified=True)
 
 
+def _restore_borrowed_typed_action_field(field_type,state,array,lengths):
+    # Small action slices must not retain a large observation allocation.
+    _admit_typed_action_field(field_type,state,array,lengths)
+    return _restore_learner_typed_action_field(field_type,state,array,lengths,verified=True)
+
+
 def _typed_action_reductions(payload):
     import numpy as np
     from mlagents.trainers.buffer import BufferKey
@@ -1228,9 +1234,10 @@ class LocalTrajectoryFrame:
             os.close(fd)
             raise
 
-    def map(self):
+    def map(self, *, private=False):
         import mmap
-        return mmap.mmap(self.fd,self.size,access=mmap.ACCESS_READ)
+        return mmap.mmap(self.fd,self.size,
+                         access=mmap.ACCESS_COPY if private else mmap.ACCESS_READ)
 
     def reader_path(self):
         import os
@@ -1293,7 +1300,7 @@ def encode_trajectory_frame(payload, *, typed_actions=False, typed_observations=
 
 
 def decode_trajectory_frame(data, *, own_buffers=False, preserve_compact=False,
-                            admission_only=False, verified_local=False):
+                            admission_only=False, verified_local=False, borrow_local=False):
     # Admission needs trajectory metadata and terminal rewards, not a dense
     # observation matrix. Only use this resolver for brokers that forward the
     # original serialized frame to the learner.
@@ -1302,8 +1309,12 @@ def decode_trajectory_frame(data, *, own_buffers=False, preserve_compact=False,
     if admission_only and (own_buffers or not preserve_compact):
         raise ValueError("Admission-only trajectory decoding cannot own learner buffers.")
 
-    if verified_local and (admission_only or own_buffers or not preserve_compact or memoryview(data).readonly):
-        raise ValueError("Verified local decoding requires a private writable mapping of a sealed frame.")
+    if (verified_local or borrow_local) and (
+            admission_only or own_buffers or not preserve_compact or memoryview(data).readonly):
+        raise ValueError("Local decoding requires an owned writable buffer.")
+    # Borrowed admission storage has not been validated yet. Keep all
+    # constructor/reference checks; only the subsequent learner handoff
+    # of an already admitted immutable frame may bypass them.
 
     class AdmissionUnpickler(pickle.Unpickler):
         def find_class(self, module, name):
@@ -1317,6 +1328,8 @@ def decode_trajectory_frame(data, *, own_buffers=False, preserve_compact=False,
             if module == __name__ and name == "_restore_typed_action_field":
                 if verified_local:
                     return _restore_verified_typed_action_field
+                if borrow_local:
+                    return _restore_borrowed_typed_action_field
                 if own_buffers:
                     return _restore_learner_typed_action_field
             if verified_local and module == __name__:
@@ -1326,7 +1339,7 @@ def decode_trajectory_frame(data, *, own_buffers=False, preserve_compact=False,
                     return _restore_verified_block_observation_table
             if module == __name__ and name == "_restore_typed_observation_field":
                 return (_restore_verified_compact_observation_field if verified_local
-                        else _restore_owned_compact_observation_field if own_buffers
+                        else _restore_owned_compact_observation_field if own_buffers or borrow_local
                         else _restore_typed_compact_observation_field)
             if module == __name__ and name == "_restore_collector_observation":
                 return _validated_collector_observation
@@ -1373,7 +1386,7 @@ def decode_trajectory_frame(data, *, own_buffers=False, preserve_compact=False,
             # Only the learner mutates its own data or retains it after IPC
             # release. Admission is read-only and retains the original frame.
             yield (bytearray(chunk) if own_buffers else
-                   chunk if verified_local else chunk.toreadonly())
+                   chunk if verified_local or borrow_local else chunk.toreadonly())
             offset += size
 
     external = buffers()

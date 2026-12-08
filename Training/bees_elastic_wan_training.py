@@ -491,7 +491,8 @@ class _ExperienceFrameQueue(queue.Queue):
     def _account(self, item, sign):
         self.bytes += sign * int(item.get("estimated_bytes", 1024))
         self.steps += sign * int(item.get("step_count", 0))
-        self.local_frames += sign * int(hasattr(item.get("serialized_payload"), "fd"))
+        self.local_frames += sign * int(item.get("_local_mapping",False)
+                                        or hasattr(item.get("serialized_payload"), "fd"))
 
     def _put(self, item):
         super()._put(item)
@@ -1688,7 +1689,14 @@ class ElasticWanBroker(base.WanActorBroker):
             # The wire pickle includes every real groupmate, action and
             # trajectory field, unlike the focal-observation estimate.
             item["estimated_bytes"] = max(estimated_bytes,len(serialized_payload))
-            item["serialized_payload"] = serialized_payload
+            if getattr(self,"retain_decoded_trajectories",False):
+                # Admission and PPO ingress share an address space. The
+                # actual canonical arrays, not their serialized stream,
+                # are authoritative from this point onward.
+                item["trajectories"] = trajectories
+                item["_local_mapping"] = hasattr(serialized_payload,"fd")
+            else:
+                item["serialized_payload"] = serialized_payload
         else:
             item["trajectories"] = trajectories
         queue_started = time.perf_counter() if timings is not None else 0.0
