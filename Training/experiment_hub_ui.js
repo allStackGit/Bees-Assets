@@ -1709,6 +1709,13 @@ document.addEventListener('DOMContentLoaded', () => {
             /^[a-z][a-z0-9_-]{0,47}$/.test(key)&&Array.isArray(metrics)&&
             metrics.every(metric=>
                 typeof metric==='string'&&/^metric:[a-z0-9_]{1,100}$/.test(metric))));
+    // Persist only explicitly hidden runs. New runs remain visible, and
+    // a run's visibility follows its stable job ID rather than chart order.
+    const comparisonChartRunVisibility=new Map(
+        (Array.isArray(savedView.compareHiddenChartRuns)?savedView.compareHiddenChartRuns:[])
+            .filter(key=>typeof key==='string'&&
+                /^[a-z][a-z0-9_-]{0,47}\|metric:[a-z0-9_]{1,100}\|[0-9a-f-]{36}$/.test(key))
+            .map(key=>[key,false]));
     const jobMetricChoicesByProject=new Map();
     if(Array.isArray(savedView.beesTrainMetrics)&&savedView.beesTrainMetrics.every(key=>typeof key==='string'&&/^[a-z][a-z0-9_]{0,99}$/.test(key)))
         jobMetricChoicesByProject.set('bees_native',new Set(savedView.beesTrainMetrics));
@@ -1719,6 +1726,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 designEditor:editing||draftId?{project,id:editing?.id||draftId}:
                     restoreDesign,
                 compareMetrics:Object.fromEntries(comparisonMetricOverrides),
+                compareHiddenChartRuns:[...comparisonChartRunVisibility.keys()],
                 beesTrainMetrics:jobMetricChoicesByProject.has('bees_native')
                     ?[...jobMetricChoicesByProject.get('bees_native')]:undefined,
             }));
@@ -2438,7 +2446,6 @@ document.addEventListener('DOMContentLoaded', () => {
     const comparisonChartAverages=new Map();
     const comparisonChartRolling=new Map();
     const comparisonChartRollingSizes=new Map();
-    const comparisonChartRunVisibility=new Map();
     const comparisonChartGlobalSettings=new Map();
     const globalChartMean=$('hub-compare-all-mean');
     const globalChartRolling=$('hub-compare-all-rolling');
@@ -4176,8 +4183,10 @@ document.addEventListener('DOMContentLoaded', () => {
                 (showAverage&&mean!==null?' · mean '+formatted(mean):'')+
                 (showRolling?' · '+(weighted?'sample-weighted ':'')+'rolling up to '+rollingSamples+' intervals':'')));
             checkbox.addEventListener('change',()=>{
-                comparisonChartRunVisibility.set(
-                    project+'|'+key+'|'+run.job.id,checkbox.checked);
+                const visibilityKey=project+'|'+key+'|'+run.job.id;
+                if(checkbox.checked)comparisonChartRunVisibility.delete(visibilityKey);
+                else comparisonChartRunVisibility.set(visibilityKey,false);
+                saveView();
                 delete tooltip.dataset.pinned;
                 delete tooltip.dataset.pinnedFraction;
                 tooltip.classList.remove('hub-plot-tooltip-pinned');
