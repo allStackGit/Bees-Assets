@@ -4081,12 +4081,17 @@ def _compact_observation_manager_type(base):
             # AgentProcessor visits each row twice, for group and focal
             # state. Share exactly the same packed observations in both.
             key = (type(step), int(step.agent_id))
-            obs = self._compact_step_rows.get(key)
-            if obs is None:
+            cached = self._compact_step_rows.get(key)
+            if isinstance(cached, type(step)):
+                return cached
+            if cached is None:
                 pack = self._observation_packer().pack
-                obs = [pack(row) for row in step.obs]
-                self._compact_step_rows[key] = obs
-            return step._replace(obs=obs)
+                cached = [pack(row) for row in step.obs]
+            # The group and focal passes consume the same immutable
+            # step, after the full-team reward delta has been applied.
+            compact = step._replace(obs=cached)
+            self._compact_step_rows[key] = compact
+            return compact
 
         def _add_group_status_and_obs(self, step, worker_id):
             return super()._add_group_status_and_obs(self._compact_step(step), worker_id)
@@ -4097,10 +4102,15 @@ def _compact_observation_manager_type(base):
         def add_experiences(self, decision_steps, terminal_steps, worker_id, previous_action):
             try:
                 if self._compact_observations:
-                    pack_rows = self._observation_packer().pack_rows
+                    packer = self._observation_packer()
+                    pack_rows = packer.pack_rows
+                    # Independent arenas commonly have two or three
+                    # ships per behavior. The block packer can share
+                    # backing storage even for these small frames.
+                    minimum = 2 if packer is CollectorBlockObservation else 4
                     for step_type, steps in ((DecisionStep, decision_steps),
                                              (TerminalStep, terminal_steps)):
-                        if len(steps) < 4:
+                        if len(steps) < minimum:
                             continue
                         columns = [pack_rows(matrix) for matrix in steps.obs]
                         self._compact_step_rows.update(
