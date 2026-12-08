@@ -268,10 +268,10 @@ def native_game_run(
     source_mission = scene.get("source_level_options_id")
     if ("campaign_dialogue" not in contract or
             (source_mission == 8 and "survival" not in contract) or
-            (source_mission in (0, 1) and not contract.get("reinforcements")) or
+            (source_mission in (0, 1, 2) and not contract.get("reinforcements")) or
             (source_mission == 0 and not contract.get("scripted_queues"))):
         for field, value in source_campaign_level_contract(scene, contract).items():
-            if (source_mission in (0, 1) and field in ("reinforcements", "scripted_queues")
+            if (source_mission in (0, 1, 2) and field in ("reinforcements", "scripted_queues")
                     and not contract.get(field)):
                 contract[field] = value
             else:
@@ -293,7 +293,7 @@ def native_game_run(
             raise ValueError("Authored source AI queue has an unknown, repeated or empty squad owner")
         scripted.add(row["squad_item_id"])
     mission_id = scene.get("source_level_options_id")
-    if (mission_id == 1 and scene.get("activate_hivemind") is False and
+    if (mission_id in (1, 2) and scene.get("activate_hivemind") is False and
             hivemind is not None):
         deferred_hivemind = True
     if deferred_hivemind:
@@ -301,7 +301,7 @@ def native_game_run(
         # first HiveMind command until their original narrative/event
         # release. The catalog's ID/map are source-authored, not inferred
         # from the Level name or a synthetic mission template.
-        deferred_original_missions = {1: 0, 4: 1, 9: 3, 10: 3, 11: 3}
+        deferred_original_missions = {1: 0, 2: 0, 4: 1, 9: 3, 10: 3, 11: 3}
         mission_id = scene.get("source_level_options_id")
         if (scene.get("activate_hivemind") is not False or
                 hivemind is None or
@@ -650,6 +650,54 @@ def _source_pluto_reinforcements_wave(scene: dict, player_side: int) -> list[dic
     }]
 
 
+def _source_pluto_pushback_wave(scene: dict, player_side: int) -> list[dict]:
+    """Translate Pluto III's dialogue released Bee squads from Unity source."""
+    source_file = (Path(__file__).resolve().parents[2] /
+                   "Scripts/Levels/Level.Campaign.Pluto.cs")
+    source = source_file.read_text(encoding="utf-8")
+    start = source.find("public void Pluto3Pushback()")
+    end = source.find("public void Pluto4BluerPastures()", start)
+    if start < 0 or end < 0:
+        raise ValueError("Unity Pluto III source method boundaries are unavailable")
+    method = source[start:end]
+    block_match = re.search(
+        r"AddReinforcementSquads\(new List<SavedSquad>\(\)\s*\{(.*?)\}\s*,\s*"
+        r"CurrentLevelOptions\.AIStartingPosition\s*-\s*new Vector2\((-?\d+),\s*(-?\d+)\),\s*"
+        r"CurrentLevelOptions\.AIStartingPosition\)", method, re.S,
+    )
+    if not block_match:
+        raise ValueError("Unity Pluto III source reinforcement call changed")
+    specs = [(name, int(count), fewer == "true", more == "true")
+        for name, count, fewer, more in re.findall(
+            r"GetSquadByComposition\(this,\s*ConfigData\.ShipTypes\.(\w+),"
+            r"\s*(\d+)(?:,\s*(true|false))?(?:,\s*(true|false))?\)",
+            block_match.group(1),
+        )]
+    expected = [("Honeybee", 2, True, True), ("Hornet", 4, True, True),
+                ("Hornet", 6, True, True), ("Wasp", 4, True, True),
+                ("Wasp", 4, True, True)]
+    # In C# this call supplies two bools after every count; retain Unity's
+    # actual GetSquadByComposition selection policy in the native author.
+    approach = (int(block_match.group(2)), int(block_match.group(3)))
+    if (specs != expected or approach != (-100, 0) or
+            "Stage.CutsceneManager.HitDialogueBreak" not in method):
+        raise ValueError("Unity Pluto III reinforcement composition or trigger changed")
+    homes = scene.get("starting_positions")
+    if not isinstance(homes, list) or len(homes) != 2:
+        raise ValueError("Original Pluto III needs the source Bee starting position")
+    home = homes[2 - player_side]
+    if isinstance(home, dict):
+        home = [home.get("x"), home.get("y")]
+    if (not isinstance(home, list) or len(home) != 2 or
+            any(type(value) not in (int, float) or not math.isfinite(value)
+                for value in home)):
+        raise ValueError("Original Pluto III needs a finite source Bee starting position")
+    spawn = [home[0] - approach[0], home[1] - approach[1]]
+    selected = _source_saved_squad_selection(scene, 3 - player_side, specs)
+    return [{"on_campaign_cue": "pluto_pushback_combat_ready",
+             "squad_item_ids": selected, "spawn": spawn, "entry": home}]
+
+
 def source_campaign_level_contract(scene: dict, level_contract: dict | None = None) -> dict:
     """Derive campaign fields fully identified by source Level data.
 
@@ -743,6 +791,9 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
                 scene, player_side,
             )
         kind = "pluto_reinforcements"
+    elif mission_id == 2:
+        dialogue["reinforcements"] = _source_pluto_pushback_wave(scene, player_side)
+        kind = "pluto_pushback"
     elif mission_id == 9:
         # The Uranus I source script keeps one named Bumblebee in its third
         # reinforcement group and binds encounter cues to that physical hull.
