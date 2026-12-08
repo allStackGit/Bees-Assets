@@ -404,7 +404,10 @@ def _run_arena_frames(conn, steps, env, stats, frame, server, worker_id,
                     attach_controls(response, boundary)
                     frame.retire(boundary)
                     replies.append((boundary, response))
-                server.reply_ready(replies)
+                try:
+                    server.reply_ready(replies)
+                except ArenaTransportClosed as exc:
+                    raise UnityCommunicationException("Tagged Unity connection closed.") from exc
             elif command == "RESET_TAGGED":
                 token, boundaries, epoch = payload
                 if (token != generation or len(boundaries) != server.arena_count
@@ -415,7 +418,10 @@ def _run_arena_frames(conn, steps, env, stats, frame, server, worker_id,
                 for boundary, response in replies:
                     attach_controls(response, boundary)
                     frame.retire(boundary)
-                server.reset(replies, epoch)
+                try:
+                    server.reset(replies, epoch)
+                except ArenaTransportClosed as exc:
+                    raise UnityCommunicationException("Tagged Unity connection closed.") from exc
                 # Every new-epoch frame proves the whole reset and control
                 # suffix were applied, regardless of the restarted sequence.
                 controls.clear()
@@ -968,7 +974,8 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0):
             return [slot for worker in self.env_workers for slot in worker.arena_slots]
 
         def _accept_candidate_response(self, response):
-            if response.worker_id in getattr(self, "_bees_resize_candidate_ids", ()):
+            if (response.worker_id == getattr(self, "_bees_resize_candidate_id", None)
+                    or response.worker_id in getattr(self, "_bees_resize_candidate_ids", ())):
                 self._candidate_responses.setdefault(response.worker_id, deque()).append(response)
 
         def candidate_steps(self, candidate):
@@ -1030,6 +1037,8 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0):
                     continue
                 if response.cmd == EnvironmentCommand.ENV_EXITED:
                     raise response.payload
+                if response.cmd == EnvironmentCommand.CLOSED:
+                    raise UnityCommunicationException("Unity player closed during the policy boundary.")
                 slot = self._arena_response_slot(response)
                 if slot._bees_schedule_key not in pending:
                     raise UnityCommunicationException("Unexpected arena response at policy boundary.")
