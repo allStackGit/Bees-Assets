@@ -361,6 +361,16 @@ def _run_arena_frames(conn, steps, env, stats, frame, server, worker_id,
         getattr(env, "_bees_verify_hybrid", None)) if callback is not None)
     startup_arenas = set()
     count = 0
+    instrument = getattr(env, "_bees_profile_communicator", None)
+    wait_ready = wait
+    decode_frame = frame.decode
+    encode_action = codec.encode
+    send_packet = steps.send
+    if instrument is not None:
+        wait_ready = instrument("arena_wait", wait_ready)
+        decode_frame = instrument("arena_decode", decode_frame)
+        encode_action = instrument("arena_action_encode", encode_action)
+        send_packet = instrument("arena_ipc_send", send_packet)
     # Ordered, unacknowledged side-channel publications. Each reply carries
     # the outstanding suffix. Unity consumes each serial once, even when
     # newer replies overtake older ones, without re-seeding samplers.
@@ -380,7 +390,7 @@ def _run_arena_frames(conn, steps, env, stats, frame, server, worker_id,
             response.unity_input.rl_input.side_channel = b"".join(data for _, data in controls)
             control_sent[boundary.arena] = (boundary.sequence, controls[-1][0])
     while True:
-        ready = wait((conn, server.reader), timeout=1.0)
+        ready = wait_ready((conn, server.reader), timeout=1.0)
         if not ready:
             # Unlike env.step(), an arena communicator may legitimately
             # remain idle while the collector holds all action obligations.
@@ -400,7 +410,7 @@ def _run_arena_frames(conn, steps, env, stats, frame, server, worker_id,
                 for token, boundary, actions in items:
                     if token != generation or frame.pending.get(boundary.arena) != boundary:
                         raise RuntimeError("Invalid arena action generation.")
-                    response = codec.encode(boundary, actions)
+                    response = encode_action(boundary, actions)
                     attach_controls(response, boundary)
                     frame.retire(boundary)
                     replies.append((boundary, response))
@@ -449,7 +459,7 @@ def _run_arena_frames(conn, steps, env, stats, frame, server, worker_id,
                             raise RuntimeError("Arena control acknowledgement did not advance.")
                         while controls and controls[0][0] <= serial:
                             controls.popleft()
-                    result, env_stats = frame.decode(codec, boundary, request)
+                    result, env_stats = decode_frame(codec, boundary, request)
                     startup_arenas.add(boundary.arena)
                     complete = len(startup_arenas) == server.arena_count
                     for validate in validators:
@@ -469,9 +479,9 @@ def _run_arena_frames(conn, steps, env, stats, frame, server, worker_id,
                 raise UnityCommunicationException("Tagged Unity connection closed.") from exc
             if len(packets) == 1:
                 name, payload = packets[0]
-                steps.send((name, worker_id, payload))
+                send_packet((name, worker_id, payload))
             elif packets:
-                steps.send(("ARENA_STEPS", worker_id, packets))
+                send_packet(("ARENA_STEPS", worker_id, packets))
 
 
 def communicator(conn, steps, factory_bytes, worker_id, engine_config,
