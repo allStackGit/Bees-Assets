@@ -2009,7 +2009,8 @@ impl BattleCatalog {
         // while the player still owns a living Factory, just like Campaign.
         // Its missions have no NeptuneSeizeMeans preparation marker, so keep
         // the canonical source campaign identity in this shared gate.
-        let source_shipyard = self.campaign_id.as_deref() == Some("original-human-challenge") ||
+        let source_shipyard = matches!(self.campaign_id.as_deref(),
+            Some("original-human-challenge" | "original-bee-challenge")) ||
             self.battles.iter().filter_map(|entry| entry.mission.as_ref())
             .any(|mission| mission.player_side == side && matches!(mission.preparation,
                 Some(bees_host::presentation::NativeCampaignPreparation::NeptuneSeizeMeans)));
@@ -2953,12 +2954,17 @@ impl BattleCatalog {
     /// one BattlesWon on its side's victory, and its exact settled mineral
     /// tally from that battle's Level-owned FleetShip inventory.
     pub(super) fn unity_career_mode(&self, side: i32) -> Option<UnityCareerMode> {
-        if side != 2 || self.battles.iter().any(|entry|
+        if !matches!(side, 1 | 2) || self.battles.iter().any(|entry|
             entry.mission.as_ref().is_none_or(|mission| mission.player_side != side))
         {
             return None;
         }
-        if self.campaign_id.as_deref() == Some("original-human-challenge") {
+        let original_challenge = match side {
+            1 => "original-bee-challenge",
+            2 => "original-human-challenge",
+            _ => unreachable!("side validated above"),
+        };
+        if self.campaign_id.as_deref() == Some(original_challenge) {
             return Some(UnityCareerMode::Challenge);
         }
         if self.battles.iter().filter_map(|entry| entry.mission.as_ref()).any(|mission|
@@ -2981,7 +2987,7 @@ impl BattleCatalog {
         let Some(opening) = opening else { return Ok(()); };
         let Some(outcomes) = &opening.resume_outcomes else { return Ok(()); };
         let mode = self.unity_career_mode(side)
-            .ok_or_else(|| invalid("Unity resume requires the original human career"))?;
+            .ok_or_else(|| invalid("Unity resume requires a supported original career"))?;
         const ORIGINAL_STORY: [Option<Story>; 12] = [
             None, Some(Story::PlutoReinforcements), Some(Story::PlutoPushback),
             Some(Story::PlutoBluerPastures), Some(Story::NeptuneSeizeMeans),
@@ -3122,7 +3128,7 @@ impl BattleCatalog {
             }
             progress.seed_unity_fleet(&baseline);
         }
-        if campaign == "original-human-challenge" ||
+        if matches!(campaign, "original-human-challenge" | "original-bee-challenge") ||
             self.battles.iter().filter_map(|entry| entry.mission.as_ref())
                 .any(|mission| mission.preparation.is_some())
         {
@@ -3130,8 +3136,11 @@ impl BattleCatalog {
             progress.imported_codex = imported.codex_known;
             // Unity's Challenge squad editor uses faction-visible ships;
             // only Campaign uses the separate UnlockedCampaignShips set.
-            progress.imported_unlocked_ships = if campaign == "original-human-challenge" {
-                imported.freeplay_visible_ships[1].clone().unwrap_or_default()
+            progress.imported_unlocked_ships = if matches!(campaign,
+                "original-human-challenge" | "original-bee-challenge")
+            {
+                let index = if campaign == "original-human-challenge" { 1 } else { 0 };
+                imported.freeplay_visible_ships[index].clone().unwrap_or_default()
             } else {
                 imported.campaign_unlocked_ships.unwrap_or_default()
             };

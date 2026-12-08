@@ -13290,7 +13290,8 @@ fn show_original_challenge_completion(
     progress: &battle_catalog::CampaignProgress<'_>,
     audio_preferences: &Path,
 ) -> Result<bool, Box<dyn Error>> {
-    if catalog.campaign_id.as_deref() != Some("original-human-challenge") ||
+    if !matches!(catalog.campaign_id.as_deref(),
+        Some("original-human-challenge" | "original-bee-challenge")) ||
         previously_completed || !progress.completed("challenge-09")
     {
         return Ok(false);
@@ -14316,8 +14317,11 @@ fn imported_mode_milestone(mission: &battle_catalog::Mission, profile: &UnityLib
 
 #[cfg(feature = "client")]
 fn imported_challenge_unlocked(game: &NativeLibraryGame, profile: &UnityLibraryProgress) -> bool {
-    game.id == "original-human-challenge" && game.kind == "challenge" &&
-        profile.human_challenge_unlocked
+    game.kind == "challenge" && match game.id.as_str() {
+        "original-human-challenge" => profile.human_challenge_unlocked,
+        "original-bee-challenge" => profile.bee_challenge_unlocked,
+        _ => false,
+    }
 }
 
 #[cfg(feature = "client")]
