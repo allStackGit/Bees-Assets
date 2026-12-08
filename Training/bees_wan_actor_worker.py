@@ -928,24 +928,33 @@ class _InferenceGraphCache:
         self.stream = self.streams[self.lane]
         return self.stream
 
+    def prepared_layout(self, prepared):
+        if not self.enabled or prepared is None or not prepared[0]:
+            return None
+        plan=prepared[2]
+        if plan is None:
+            return None
+        return plan.layout if hasattr(plan,"layout") else plan[-1]
+
+    def cached_lanes(self, policy, prepared):
+        layout=self.prepared_layout(prepared)
+        if layout is None:
+            return set()
+        return {i for i in range(len(self.streams))
+                if (id(policy),layout,i) in self.entries}
+
     def capture_due(self, policy, prepared):
         """A repeatedly used layout must not require an accidentally idle GPU."""
-        if (not self.enabled or prepared is None or not prepared[0]
-                or time.monotonic()<self.next_capture_at
-                or len(self.entries)>=self.max_entries
-                or self.torch.cuda.memory_reserved()>self.max_reserved):
-            return False
-        host_plan=prepared[2]
-        if host_plan is None:
-            return False
-        layout=host_plan.layout if hasattr(host_plan,"layout") else host_plan[-1]
-        if layout is None:
+        layout=self.prepared_layout(prepared)
+        if layout is None or time.monotonic()<self.next_capture_at:
             return False
         keys=[(id(policy),layout,i) for i in range(len(self.streams))]
-        # Do not interrupt active work just to replicate an existing graph
-        # on another lane. Only missing, demonstrably hot layouts qualify.
+        # Only missing, demonstrably hot layouts qualify. Do not query the
+        # allocator on the common graph hit or cold-layout path.
         return (not any(key in self.entries for key in keys)
-                and any(self.candidates.get(key,0)>=7 for key in keys))
+                and any(self.candidates.get(key,0)>=7 for key in keys)
+                and len(self.entries)<self.max_entries
+                and self.torch.cuda.memory_reserved()<=self.max_reserved)
 
     def synchronize(self):
         for stream in self.streams:
@@ -2446,7 +2455,20 @@ def run_local_inference_owner(directory: Path) -> int:
                 # preparation or a slow policy in the same dispatch wave.
                 capture_waiting=False
                 while ready and len(active)<len(graph_cache.streams):
-                    key,group,slot,prepared=ready[0]
+                    available=set(range(len(graph_cache.streams)))-active.keys()
+                    # A busy captured lane is not a graph miss. Prefer
+                    # another runnable cohort; otherwise retire its short
+                    # outstanding replay instead of executing eager kernels
+                    # on an empty lane and saturating the CPU submitter.
+                    index=None
+                    for i,(candidate,_,_,plan) in enumerate(ready):
+                        cached=graph_cache.cached_lanes(policies[candidate],plan[2])
+                        if not cached or cached.intersection(available):
+                            index=i
+                            break
+                    if index is None:
+                        break
+                    key,group,slot,prepared=ready[index]
                     combined,ids,host_plan,assembly_started,prepared_at=prepared
                     if graph_cache.capture_due(policies[key],host_plan):
                         # Stop admitting new preparation briefly and let
@@ -2458,7 +2480,7 @@ def run_local_inference_owner(directory: Path) -> int:
                             break
                         while retire_wave(wait=True):
                             pass
-                    ready.popleft()
+                    del ready[index]
                     graph_cache.capture_permitted=not active and not preparing
                     launch_cohort(key,group,combined,ids,host_plan,assembly_started,prepared_at,slot)
                     while retire_wave():
