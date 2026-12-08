@@ -103,7 +103,7 @@ function jobPath(artifacts,context) {
 function normalize(parameters,context,approved) {
     const allowed=new Set([
         'max_steps','envs','device','seed','hyperparameters','environment_args','curriculum',
-        'worker_sha256','trainer_sha256','runtime_version','evaluation_profile','evaluation_matches','evaluation_seed','evaluation_definition','historical_opponents','curriculum_training_opponents','batch_inference','checkpoint_interval',
+        'worker_sha256','trainer_sha256','runtime_version','evaluation_profile','evaluation_matches','evaluation_seed','evaluation_definition','historical_opponents','curriculum_training_opponents','curriculum_evaluation_opponents','batch_inference','checkpoint_interval',
         'wan_actors','wan_key_fingerprint','worker_payload_sha256',
         'wan_release_sha256','local_collectors','inference_device','max_policy_lag','auto_envs','wan_actor_slots','wan_actor_capacity',
     ]);
@@ -189,6 +189,9 @@ function normalize(parameters,context,approved) {
         !Number.isSafeInteger(evaluationSeed)||evaluationSeed<0||evaluationSeed>2147483647)
         throw Error('Bees evaluation profile must be off, scripted-maps-v1 or scripted-coverage-v2, with 1–100 matches per scenario.');
     const evaluationDefinition=validateDefinition(parameters);
+    const curriculumEvaluationOpponents=parameters.curriculum_evaluation_opponents??0;
+    if(curriculumEvaluationOpponents&&(!approved.curriculum_opponents||!localCollectors))
+        throw Error('Activate a current isolated learner for automatic curriculum evaluations.');
     const historicalOpponents=validateHistoricalOpponents(parameters);
     const curriculumTrainingOpponents=parameters.curriculum_training_opponents??0;
     if(!Number.isSafeInteger(curriculumTrainingOpponents)||curriculumTrainingOpponents<0||curriculumTrainingOpponents>64||
@@ -200,7 +203,7 @@ function normalize(parameters,context,approved) {
     if(evaluationDefinition&&!approved.design_evaluation)throw Error('Rebuild the Unity worker to enable saved Design evaluations.');
     if(evaluationDefinition?.faction_balanced&&!approved.faction_evaluation)throw Error('Activate a faction-balanced evaluation-capable worker release.');
     return {maxSteps,envs,seed,device,profile,matches,evaluationSeed,evaluationDefinition,batching,wanActors,wanActorSlots,wanActorCapacity,interval,
-        localCollectors,inferenceDevice,maxPolicyLag,autoEnvs,historicalOpponents,curriculumTrainingOpponents,
+        localCollectors,inferenceDevice,maxPolicyLag,autoEnvs,historicalOpponents,curriculumTrainingOpponents,curriculumEvaluationOpponents,
         environmentArgs:envArgs.slice(),curriculum,hyperparameters:{...overrides}};
 }
 
@@ -433,6 +436,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
     const curriculumSampling=localCollectorPipeline&&fs.readFileSync(runner,'utf8').includes('CURRICULUM_EXPERIENCE_SAMPLING = True');
     const curriculumOpponents=curriculumSampling&&fs.existsSync(path.join(pinned.root,'bees_curriculum_opponents.py'))&&
         fs.readFileSync(runner,'utf8').includes('"curriculum_training_opponents"');
+    const curriculumEvaluation=curriculumOpponents&&fs.readFileSync(runner,'utf8').includes('"curriculum_evaluation_opponents"');
     const curriculumTransport=path.join(pinned.root,'bees_wan_transport.py');
     const compressedCurriculum=curriculumSampling&&fs.existsSync(curriculumTransport)&&
         fs.readFileSync(curriculumTransport,'utf8').includes('CURRICULUM_GZIP_PREFIX = "gzip:"');
@@ -618,13 +622,27 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
             (job.evaluation_seed??job.seed)!==
                 (context.frozen_parameters?.evaluation_seed??context.frozen_parameters?.seed)||
             job.evaluation_matches!==(context.frozen_parameters?.evaluation_matches??8)||
+            (job.curriculum_evaluation_opponents??0)!==(context.frozen_parameters?.curriculum_evaluation_opponents??0)||
+            job.curriculum_evaluation_opponents&&JSON.stringify(job.curriculum)!==JSON.stringify(
+                resolveCurriculum(context.frozen_parameters.environment_args??[],context.frozen_parameters.curriculum))||
             (job.evaluation_profile==='design-v1'&&JSON.stringify(validateDefinition(job))!==
                 JSON.stringify(validateDefinition(context.frozen_parameters))))
             throw Error('Bees evaluation suite differs from its frozen job.');
-        const definition=JSON.stringify({
+        const definition=canonicalEvaluation(job,suite);
+        return {root,job,suite,definition,
+            suiteHash:crypto.createHash('sha256').update(definition,'utf8').digest('hex')};
+    }
+
+    function canonicalEvaluation(job,suite) {
+        return JSON.stringify({
             suite_id:suite,profile:job.evaluation_profile,
             matches_per_case:job.evaluation_matches,seed:job.evaluation_seed??job.seed,
-            ...(job.evaluation_profile==='design-v1'?canonicalConditions(validateDefinition(job)):{}),
+            ...(job.evaluation_profile==='design-v1'?canonicalConditions(job.curriculum_evaluation_context
+                ?job.evaluation_definition:validateDefinition(job)):{}),
+            ...(job.curriculum_evaluation_context?{
+                curriculum_stage:job.curriculum_evaluation_context.stage,
+                opponent_stages:job.curriculum_evaluation_context.opponents.map(o=>o.completed_stage),
+            }:{}),
             ...(job.evaluation_opponent_environments?{opponent_environment_sha256:Object.fromEntries(
                 Object.entries(job.evaluation_opponent_environments).map(([sha,args])=>[
                     sha,crypto.createHash('sha256').update(JSON.stringify(args)).digest('hex')]))}:{}),
@@ -637,8 +655,45 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
             opponent_script_sha256:job.opponent_script_sha256,
             runtime_sha256:job.runtime_version,
         });
-        return {root,job,suite,definition,
-            suiteHash:crypto.createHash('sha256').update(definition,'utf8').digest('hex')};
+    }
+
+    function curriculumEvaluationJob(root,job,chosen) {
+        if(!job.curriculum_evaluation_opponents)return job;
+        const read=(file,limit)=>{
+            if(fs.realpathSync(file)!==file||!fs.statSync(file).isFile()||fs.statSync(file).size>limit)
+                throw Error('Invalid immutable curriculum evaluation context file.');
+            return JSON.parse(fs.readFileSync(file,'utf8'));
+        };
+        const identity=read(path.join(chosen.dir,'snapshot.json'),4096);
+        const file=path.join(chosen.dir,'evaluation-context.json');
+        const data=read(file,65536);
+        if(identity.schema_version!==1||identity.model_sha256!==chosen.sha||identity.step!==chosen.step||
+            identity.evaluation_context_sha256!==fileHash(file)||
+            data.schema_version!==1||!Number.isSafeInteger(data.stage)||data.stage<1||
+            data.stage>job.curriculum.stages.length||
+            job.curriculum.stages[data.stage-1].start_step>chosen.step||
+            JSON.stringify(data.environment_args)!==JSON.stringify(job.curriculum.stages[data.stage-1].environment_args
+                .filter(arg=>!arg.toLowerCase().startsWith('--rl-scenario-seed')))||
+            !Array.isArray(data.opponents)||data.opponents.length<1||data.opponents.length>64)
+            throw Error('Curriculum evaluation snapshot differs from its frozen stage or identity.');
+        const seen=new Set();
+        for(const o of data.opponents) {
+            if(!o||Object.keys(o).sort().join(',')!=='completed_stage,model_sha256,step'||
+                !Number.isSafeInteger(o.completed_stage)||o.completed_stage<0||o.completed_stage>=data.stage||
+                !Number.isSafeInteger(o.step)||o.step<0||o.step>chosen.step||
+                !SHA.test(String(o.model_sha256||''))||seen.has(o.model_sha256))
+                throw Error('Invalid curriculum evaluation opponent.');
+            seen.add(o.model_sha256);
+            const dir=path.join(root,'curriculum-opponents','stage-'+String(o.completed_stage).padStart(3,'0'));
+            const stored=read(path.join(dir,'identity.json'),4096);
+            const model=path.join(dir,'model.onnx');
+            if(stored.completed_stage!==o.completed_stage||stored.step!==o.step||
+                stored.model_sha256!==o.model_sha256||fs.realpathSync(model)!==model||
+                !fs.statSync(model).isFile()||fileHash(model)!==o.model_sha256)
+                throw Error('Curriculum evaluation opponent bytes or boundary identity changed.');
+        }
+        return {...job,curriculum_evaluation_context:data,
+            evaluation_definition:{environment_args:data.environment_args,opponents:data.opponents,faction_balanced:true}};
     }
     // Keep all frozen job and player paths identical on both sides of the
     // container boundary. The host interpreter only prepares/validates source
@@ -673,6 +728,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
             ...(historicalCheckpointPool?{historical_checkpoint_pool:true}:{}),
             ...(factionEvaluation?{faction_balanced_evaluation:true}:{}),
             ...(curriculumSampling?{curriculum_experience_sampling:true}:{}),
+            ...(curriculumEvaluation?{curriculum_opponent_pools:true}:{}),
             ...(key?{wan_key_fingerprint:key.fingerprint,
                 wan_release_sha256:approved.wan_release_sha256}:{}),
             fields:[...DESIGN_FIELDS,...hyperFields,...(curriculumOpponents?[
@@ -732,7 +788,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
             return {checkpoint_sha256:snapshot.model_sha256,steps_completed:snapshot.step};
         },
         readEvaluation(context) {
-            const {root,job,suite,definition,suiteHash}=evaluationJob(context);
+            let {root,job,suite,definition,suiteHash}=evaluationJob(context);
             const complete=path.join(root,'checkpoint-evaluations','completed');
             const snapshots=()=>{
                 if(!fs.existsSync(complete))return [];
@@ -779,6 +835,11 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                 ?receipt.model:path.join(chosen.dir,'model.onnx');
             if(fs.realpathSync(model)!==model||fileHash(model)!==chosen.sha)
                 throw Error('Bees evaluation model bytes differ from the selected checkpoint.');
+            if(job.curriculum_evaluation_opponents) {
+                job=curriculumEvaluationJob(root,job,chosen);
+                definition=canonicalEvaluation(job,suite);
+                suiteHash=crypto.createHash('sha256').update(definition,'utf8').digest('hex');
+            }
             const cases=casesFor(job);
             const balanced=job.evaluation_definition?.faction_balanced===true;
             const multiplier=balanced?2:1;
@@ -810,7 +871,8 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                     const expectedMatches=multiplier*(partitioned?
                         Math.floor(job.evaluation_matches/groupCount)+(shard<job.evaluation_matches%groupCount?1:0):
                         job.evaluation_matches);
-                    const expectedSeed=((job.evaluation_seed??job.seed)+131071+index*65537+
+                    const seedIndex=job.curriculum_evaluation_context?.opponents[index].completed_stage??index;
+                    const expectedSeed=((job.evaluation_seed??job.seed)+131071+seedIndex*65537+
                         (partitioned?shard*104729:0))%2147483648;
                     if(group?.case!==label||group.opponent!==opponent||
                         group.matches!==expectedMatches||used.has(group.report_file)||
@@ -917,7 +979,14 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                 evaluated_at:fs.statSync(summary).mtime.toISOString(),
                 ...(Number.isSafeInteger(data.steps_completed)?
                     {steps_completed:data.steps_completed}:{}),
-                metrics:{...Object.fromEntries([...shipTotals].flatMap(([name,row])=>[
+                metrics:{...(job.curriculum_evaluation_context?{
+                    curriculum_evaluation_stage:{value:job.curriculum_evaluation_context.stage,unit:'count'},
+                    curriculum_evaluation_opponents:{value:cases.length,unit:'count'},
+                    ...Object.fromEntries(job.curriculum_evaluation_context.opponents.map((o,i)=>[
+                        'opponent_stage_'+o.completed_stage+'_win_rate',
+                        {value:data.cases[i].wins/data.cases[i].matches,unit:'ratio'},
+                    ])),
+                }:{}),...Object.fromEntries([...shipTotals].flatMap(([name,row])=>[
                     [name+'_matches',{value:row.matches,unit:'count'}],
                     [name+'_wins',{value:row.wins,unit:'count'}],
                     [name+'_shots',{value:row.shots,unit:'count'}],
@@ -1033,6 +1102,8 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
             const monitor=context.evaluation_monitor,stop=context.evaluation_stop;
             const policy=monitor||stop;
             let schedule=null;
+            if(frozen.curriculumEvaluationOpponents&&(!monitor||stop||monitor.suite_sha256||monitor.regression_alert?.stop_on_regression))
+                throw Error('Automatic curriculum evaluation needs checkpoint monitoring, not a fixed suite fingerprint or evaluation Stop.');
             if(policy) {
                 const suite=BEES_FINAL_SUITES[frozen.profile];
                 if(!suite||[monitor,stop].filter(Boolean).some(rule=>
@@ -1085,6 +1156,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                 hyperparameters:frozen.hyperparameters,
                 ...(frozen.historicalOpponents.length?{historical_opponents:frozen.historicalOpponents}:{}),
                 ...(frozen.curriculumTrainingOpponents?{curriculum_training_opponents:frozen.curriculumTrainingOpponents}:{}),
+                ...(frozen.curriculumEvaluationOpponents?{curriculum_evaluation_opponents:frozen.curriculumEvaluationOpponents}:{}),
                 environment_args:frozen.environmentArgs,
                 metric_logging_mask:metricLoggingMask,
                 ...(frozen.curriculum?{curriculum:frozen.curriculum}:{}),

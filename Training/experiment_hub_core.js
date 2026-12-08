@@ -60,6 +60,7 @@ function supportsJobRuntime(machine,job) {
             beesTrainerSettings.supports(pinned,job.frozen_parameters?.hyperparameters||{})&&
             (!job.frozen_parameters?.curriculum||pinned?.curriculum_experience_sampling===true)&&
             (!job.frozen_parameters?.curriculum_training_opponents||pinned?.fields?.some(f=>f.key==='curriculum_training_opponents'))&&
+            (!job.frozen_parameters?.curriculum_evaluation_opponents||pinned?.curriculum_opponent_pools===true)&&
             (!job.frozen_parameters?.evaluation_definition?.faction_balanced||pinned?.faction_balanced_evaluation===true)&&
             (!(job.frozen_parameters?.local_collectors>0)&&job.frozen_parameters?.inference_device!=='cpu'||
                 pinned?.fields?.some(field=>field.key==='local_collectors'))&&
@@ -616,7 +617,7 @@ function measuredBeesInference(parameters,resources,history,machineId=null) {
     // Never infer inference speed from GPU utilization percentages.
     const fields=['worker_payload_sha256','runtime_version','trainer_sha256',
         'hyperparameters','environment_args','seed','max_steps','checkpoint_interval',
-        'evaluation_profile','evaluation_definition','evaluation_matches','evaluation_seed','historical_opponents','curriculum_training_opponents',
+        'evaluation_profile','evaluation_definition','evaluation_matches','evaluation_seed','historical_opponents','curriculum_training_opponents','curriculum_evaluation_opponents',
         'local_collectors','envs','auto_envs','max_policy_lag','wan_actors','batch_inference'];
     const byHost=new Map();
     for(const job of history) {
@@ -678,7 +679,7 @@ function validateBeesNativeDefinition(projectId,parameters,resources=null) {
     if(projectId!=='bees_native')return;
     const keys=new Set(['max_steps','envs','seed','device','hyperparameters',
         'environment_args','curriculum','worker_sha256','trainer_sha256','runtime_version',
-        'evaluation_profile','evaluation_matches','evaluation_seed','evaluation_definition','historical_opponents','curriculum_training_opponents','batch_inference','checkpoint_interval',
+        'evaluation_profile','evaluation_matches','evaluation_seed','evaluation_definition','historical_opponents','curriculum_training_opponents','curriculum_evaluation_opponents','batch_inference','checkpoint_interval',
         'wan_actors','wan_key_fingerprint','worker_payload_sha256',
         'wan_release_sha256','local_collectors','inference_device','max_policy_lag','auto_envs','wan_actor_slots','wan_actor_capacity']);
     if(!object(parameters)||Object.keys(parameters).some(key=>!keys.has(key))||
@@ -744,6 +745,8 @@ function validateBeesNativeDefinition(projectId,parameters,resources=null) {
             throw Error('Bees curriculum requires isolated collectors (automatic or explicit).');
     }
     validateBeesEvaluation(parameters);
+    if(parameters.curriculum_evaluation_opponents&&!local)
+        throw Error('Automatic curriculum evaluation requires isolated collectors.');
     const autoTraining=parameters.curriculum_training_opponents??0;
     if(!Number.isSafeInteger(autoTraining)||autoTraining<0||autoTraining>64||
         autoTraining&&(!parameters.curriculum||!local||parameters.historical_opponents?.length||
@@ -773,7 +776,9 @@ function validateBeesFinalEvaluation(projectId,parameters,configuration) {
         return;
     }
     const suite=BEES_EVALUATION_SUITES[parameters.evaluation_profile]||null;
-    const cases=parameters.evaluation_profile==='scripted-maps-v1'?4:
+    if(parameters.curriculum_evaluation_opponents&&(!monitor||stop||monitor.suite_sha256||monitor.regression_alert?.stop_on_regression))
+        throw Error('Changing curriculum opponent suites support monitoring only, without a fixed suite fingerprint or evaluation Stop.');
+    const cases=parameters.curriculum_evaluation_opponents?1:parameters.evaluation_profile==='scripted-maps-v1'?4:
         parameters.evaluation_profile==='scripted-coverage-v2'?48:
         parameters.evaluation_profile==='design-v1'?parameters.evaluation_definition.opponents.length:0;
     for(const rule of [monitor,stop].filter(Boolean)) {
@@ -1099,6 +1104,9 @@ function verifiedTinyBrainsTerminal(job) {
             job.checkpoint_stop_verified===true)&&
         SHA256.test(String(job.checkpoint_model_sha256||''));
 }
+function automaticCurriculumEvaluation(job) {
+    return job?.project_id==='bees_native'&&Boolean(job.frozen_parameters?.curriculum_evaluation_opponents);
+}
 function missingFinalEvaluationRules(job,allowOwnedBeesTerminal=false) {
     if(job.evaluation_monitor?.include_final===false&&!job.evaluation_stop)return [];
     // A regression Stop is not a successful training sequence and cannot
@@ -1122,7 +1130,7 @@ function missingFinalEvaluationRules(job,allowOwnedBeesTerminal=false) {
             const evidence=evaluationEvidence(receipt,rule,job.dispatch_id);
             return evidence.checkpoint_sha256!==job.checkpoint_model_sha256||
                 !evidence.suite_sha256||evidence.trials<rule.min_trials||
-                (job.evaluation_suite_definitions?.[rule.suite_id]&&
+                (!automaticCurriculumEvaluation(job)&&job.evaluation_suite_definitions?.[rule.suite_id]&&
                     evidence.suite_sha256!==job.evaluation_suite_definitions[rule.suite_id]);
         }catch {
             return true;
@@ -1233,7 +1241,7 @@ function retainFinalEvaluations(job,report,allowOwnedBeesTerminal=false) {
             const receipt=evaluationEvidence(matching[0],rule,job.dispatch_id);
             if(receipt.checkpoint_sha256!==job.checkpoint_model_sha256||!receipt.suite_sha256||
                 receipt.trials<rule.min_trials||
-                (definitions[rule.suite_id]&&definitions[rule.suite_id]!==receipt.suite_sha256)||
+                (!automaticCurriculumEvaluation(job)&&definitions[rule.suite_id]&&definitions[rule.suite_id]!==receipt.suite_sha256)||
                 conflictingEvaluationReceipt(job,receipt))continue;
             definitions[rule.suite_id]=receipt.suite_sha256;
             receipts.push(receipt);
@@ -1248,6 +1256,8 @@ function retainFinalEvaluations(job,report,allowOwnedBeesTerminal=false) {
 // archived observational history. Preserve stopping thresholds when matching
 // candidate policies, even when monitoring supplied the evaluation suites.
 function candidateEvaluationPolicy(job) {
+    if(automaticCurriculumEvaluation(job))
+        throw Error('Automatic curriculum evaluations change opponents and environments; use a separate fixed suite for candidate ranking.');
     const monitor=monitoringPolicy(job.evaluation_monitor);
     const stop=evaluationPolicy(job.evaluation_stop);
     compatibleMonitoringStop(monitor,stop);
@@ -3745,7 +3755,7 @@ class ExperimentHub {
             const rule=evaluationRules(policy)
                 .find(candidate=>candidate.suite_id===suiteId);
             const frozenSuite=rule.suite_sha256||
-                job.evaluation_suite_definitions?.[rule.suite_id];
+                (!automaticCurriculumEvaluation(job)?job.evaluation_suite_definitions?.[rule.suite_id]:null);
             const requiredSet=requiredEvaluationSuiteSets(job)
                 .find(set=>set.includes(suiteId));
             return {job_id:job.id,dispatch_id:job.dispatch_id,
@@ -5958,7 +5968,7 @@ class ExperimentHub {
                         if(!evaluation.suite_sha256)
                             throw Error('Single-suite evaluations require suite SHA-256 fingerprints.');
                         const prior=job.evaluation_suite_definitions?.[evaluation.suite_id];
-                        if(prior&&prior!==evaluation.suite_sha256)
+                        if(!automaticCurriculumEvaluation(job)&&prior&&prior!==evaluation.suite_sha256)
                             throw Error('Evaluation suite '+evaluation.suite_id+
                                 ' changed definition during training; use a new experiment.');
                         if(evaluation.suite_sha256)
@@ -5989,7 +5999,7 @@ class ExperimentHub {
                     evaluationFailures.push(evaluationFailure(value,{
                         project_id:job.project_id,job_id:job.id,
                         dispatch_id:job.dispatch_id,suite_id:rule.suite_id,
-                        suite_sha256:job.evaluation_suite_definitions?.[rule.suite_id]||
+                        suite_sha256:(!automaticCurriculumEvaluation(job)?job.evaluation_suite_definitions?.[rule.suite_id]:null)||
                             rule.suite_sha256||undefined,
                     }));
                 }
@@ -6936,7 +6946,7 @@ class ExperimentHub {
                     const receipt=evaluationEvidence(report.bees_checkpoint_evaluation,rule,job.dispatch_id);
                     const pinned=job.evaluation_suite_definitions?.[rule.suite_id];
                     if(!receipt.suite_sha256||!receipt.runtime_sha256||
-                        (pinned&&pinned!==receipt.suite_sha256)||
+                        (!automaticCurriculumEvaluation(job)&&pinned&&pinned!==receipt.suite_sha256)||
                         conflictingEvaluationReceipt(job,receipt))
                         throw Error('Conflicting or unpinned Bees intermediate checkpoint receipt.');
                     this.evaluationHistory.record(job,receipt);

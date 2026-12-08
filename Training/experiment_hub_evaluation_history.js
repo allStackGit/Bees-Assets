@@ -455,8 +455,8 @@ class EvaluationHistory {
             const checked=evaluationFailure(failure,{
                 project_id:job.project_id,job_id:id,
                 dispatch_id:job.dispatch_id,suite_id:rule.suite_id,
-                suite_sha256:job.evaluation_suite_definitions?.[rule.suite_id]||
-                    rule.suite_sha256||undefined,
+                suite_sha256:(job.project_id==='bees_native'&&job.frozen_parameters?.curriculum_evaluation_opponents
+                    ?null:job.evaluation_suite_definitions?.[rule.suite_id])||rule.suite_sha256||undefined,
             });
             const data=this.load(id,job.project_id);
             const key=JSON.stringify([checked.dispatch_id,checked.suite_id,

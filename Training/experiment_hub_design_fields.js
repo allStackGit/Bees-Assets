@@ -311,6 +311,8 @@ function validateCatalog(raw,installed=[],approved={}) {
             throw Error('Invalid Bees historical checkpoint pool capability.');
         if(entry.curriculum_experience_sampling!==undefined&&typeof entry.curriculum_experience_sampling!=='boolean')
             throw Error('Invalid Bees curriculum sampling capability.');
+        if(entry.curriculum_opponent_pools!==undefined&&typeof entry.curriculum_opponent_pools!=='boolean')
+            throw Error('Invalid Bees curriculum opponent pools capability.');
         if(entry.faction_balanced_evaluation!==undefined&&typeof entry.faction_balanced_evaluation!=='boolean')
             throw Error('Invalid Bees faction-balanced evaluation capability.');
         const compatibleRuntimes=entry.compatible_opponent_runtimes;
@@ -323,6 +325,7 @@ function validateCatalog(raw,installed=[],approved={}) {
             ...(compatibleRuntimes?{compatible_opponent_runtimes:compatibleRuntimes.slice()}:{}),
             ...(entry.faction_balanced_evaluation===true?{faction_balanced_evaluation:true}:{}),
             ...(entry.curriculum_experience_sampling===true?{curriculum_experience_sampling:true}:{}),
+            ...(entry.curriculum_opponent_pools===true?{curriculum_opponent_pools:true}:{}),
             ...(entry.historical_checkpoint_pool===true?{historical_checkpoint_pool:true}:{}),
             ...(entry.docker_gpu_start===true?{docker_gpu_start:true}:{}),
             native_job_protocol:entry.native_job_protocol??0,

@@ -196,6 +196,8 @@ def install_checkpoint_publisher():
     if not raw:
         return None
     config = json.loads(raw)
+    from bees_curriculum_opponents import ENV as CURRICULUM_ENV, freeze_evaluation_context
+    automatic = json.loads(os.environ[CURRICULUM_ENV]) if os.environ.get(CURRICULUM_ENV) else None
     root = Path(config["root"])
     schedule = config["schedule"]
     validate_schedule(schedule, config["profile"], config["matches"], config.get("case_count"))
@@ -232,9 +234,12 @@ def install_checkpoint_publisher():
             sha = digest(model)
             if not initial and (root / "completed" / sha).exists():
                 return
+            identity = {"schema_version": 1, "step": step, "model_sha256": sha}
+            if automatic and automatic["limits"]["evaluation"]:
+                identity["evaluation_context_sha256"] = freeze_evaluation_context(
+                    Path(automatic["root"]), automatic["curriculum"], automatic["limits"], step, temporary)
             (temporary / "snapshot.json").write_text(
-                json.dumps({"schema_version": 1, "step": step, "model_sha256": sha},
-                           sort_keys=True) + "\n", encoding="utf-8")
+                json.dumps(identity, sort_keys=True) + "\n", encoding="utf-8")
             if initial:
                 # Retain the starting model even if the benchmark fails or
                 # the job is stopped. Never overwrite an existing baseline.
@@ -385,6 +390,8 @@ def evaluate_pending(job_file, workers=1):
         or SHA.fullmatch(sha) is None or digest(model) != sha
         or type(step) is not int or step < 0):
         raise ValueError("Invalid immutable checkpoint evaluation identity.")
+    from bees_curriculum_opponents import effective_evaluation_job
+    job = effective_evaluation_job(job, pending, step, sha)
     os.environ["BEES_HUB_EVAL_THREADS"] = str(schedule["cpu_threads"])
     lock = None
     player = None

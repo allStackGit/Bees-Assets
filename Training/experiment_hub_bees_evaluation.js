@@ -29,6 +29,17 @@ function validateHistoricalOpponents(parameters) {
 }
 function validateDefinition(parameters) {
     const value=parameters.evaluation_definition;
+    const auto=parameters.curriculum_evaluation_opponents??0;
+    if(!Number.isSafeInteger(auto)||auto<0||auto>64)
+        throw Error('Automatic curriculum evaluation limit must be 0–64.');
+    if(auto) {
+        if(parameters.evaluation_profile!=='design-v1'||!parameters.curriculum||
+            !value||Object.keys(value).sort().join(',')!=='environment_args,faction_balanced,opponents'||
+            !Array.isArray(value.environment_args)||value.environment_args.length||
+            !Array.isArray(value.opponents)||value.opponents.length||value.faction_balanced!==true)
+            throw Error('Automatic curriculum evaluation requires a curriculum and no manual evaluation environment or opponents.');
+        return {environment_args:[],opponents:[],faction_balanced:true};
+    }
     if(parameters.evaluation_profile!=='design-v1') {
         if(value!==undefined)throw Error('Custom Bees evaluation definition requires the saved Design evaluation profile.');
         return null;

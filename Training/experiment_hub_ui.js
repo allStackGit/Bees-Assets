@@ -5731,7 +5731,10 @@ document.addEventListener('DOMContentLoaded', () => {
         if(project==='bees_native') {
             readBeesCurriculumControls(parameters);
             if(parameters.curriculum_training_opponents>0)delete parameters.historical_opponents;
-            if(parameters.evaluation_profile!=='design-v1')delete parameters.evaluation_definition;
+            if(parameters.evaluation_profile!=='design-v1'){
+                delete parameters.evaluation_definition;
+                delete parameters.curriculum_evaluation_opponents;
+            }
             const effective=Object.fromEntries(choice.entry.fields.filter(f=>
                 f.key.startsWith('hyperparameters.')).map(f=>[
                     f.key.slice('hyperparameters.'.length),
@@ -7570,7 +7573,21 @@ document.addEventListener('DOMContentLoaded', () => {
             const seed=numeric('hub-bees-suite-seed',42,0,2147483647);
             const frequency=numeric('hub-bees-suite-frequency',5,1,1000000);
             const reuse=select('hub-bees-suite-reuse');
+            const mode=select('hub-bees-suite-mode');
+            mode.append(new Option('Manual frozen opponents','manual'),new Option('Automatic curriculum checkpoints','automatic'));
+            const limit=numeric('hub-bees-suite-limit',20,1,64);
             field('Attach to saved Design',target);
+            field('Evaluation opponent mode',mode);
+            field('Automatic opponent limit',limit);
+            const updateMode=()=>{
+                const automatic=mode.value==='automatic';
+                limit.disabled=!automatic;
+                environment.disabled=automatic;
+                roster.disabled=automatic;
+                reuse.disabled=automatic;
+            };
+            mode.addEventListener('change',updateMode);
+            updateMode();
             field('Use environment from saved Design',environment);
             field('Reuse a saved evaluation (optional)',reuse);
             field('Frozen or scripted opponents (select one or more)',roster);
@@ -7596,7 +7613,15 @@ document.addEventListener('DOMContentLoaded', () => {
                 }catch(error){message.textContent=String(error.message||error);}
             };
             editor.beesRefresh=refresh;
-            target.addEventListener('change',refresh);
+            const loadMode=()=>{
+                const config=state.configurations.find(c=>c.id===target.value);
+                const automatic=config?.parameters?.curriculum_evaluation_opponents||0;
+                mode.value=automatic?'automatic':'manual';
+                limit.value=String(automatic||20);
+                updateMode();
+            };
+            editor.beesLoadMode=loadMode;
+            target.addEventListener('change',()=>{loadMode();void refresh();});
             editor.append(button('Refresh available checkpoints',refresh));
             editor.append(button('Save evaluation on selected Design',async()=>{
                 try {
@@ -7604,27 +7629,36 @@ document.addEventListener('DOMContentLoaded', () => {
                     const config=latest.find(c=>c.id===target.value);
                     const source=latest.find(c=>c.id===environment.value);
                     const previous=latest.find(c=>c.id===reuse.value&&c.parameters?.evaluation_profile==='design-v1');
-                    if(!config||(!source&&!previous))throw Error('Select a target and source Design.');
+                    const automatic=mode.value==='automatic';
+                    if(!config||(!automatic&&!source&&!previous))throw Error('Select a target and source Design.');
+                    const maxOpponents=Number(limit.value);
+                    if(automatic&&(!config.parameters.curriculum||!Number.isSafeInteger(maxOpponents)||
+                        maxOpponents<1||maxOpponents>64||
+                        !state.machines.some(m=>m.design_catalog?.bees_native?.curriculum_opponent_pools===true&&
+                            m.design_catalog.bees_native.runtime_version===config.parameters.runtime_version)))
+                        throw Error('Automatic evaluation requires a curriculum, a current worker release, and a limit from 1 to 64.');
                     if(!advertisedEvaluationSuites().has('bees_design_v1'))throw Error('Activate a current Bees worker release first.');
-                    const definition={...(previous?previous.parameters.evaluation_definition:{
+                    const definition=automatic?{environment_args:[],opponents:[],faction_balanced:true}:{...(previous?previous.parameters.evaluation_definition:{
                         environment_args:[...(source.parameters.environment_args||[])].filter(a=>!a.startsWith('--rl-scenario-seed')),
                         opponents:[...roster.selectedOptions].map(o=>o.value.startsWith('scripted:')?o.value.slice(9):JSON.parse(o.value)),
                     }),faction_balanced:true};
-                    const n=previous?previous.parameters.evaluation_matches:Number(matches.value);
-                    const evaluationSeed=previous?previous.parameters.evaluation_seed:Number(seed.value);
+                    const n=!automatic&&previous?previous.parameters.evaluation_matches:Number(matches.value);
+                    const evaluationSeed=!automatic&&previous?previous.parameters.evaluation_seed:Number(seed.value);
                     const every=Number(frequency.value);
-                    if(!definition?.opponents?.length||definition.opponents.length>8||!Number.isSafeInteger(n)||n<1||n>100||
+                    if((!automatic&&(!definition?.opponents?.length||definition.opponents.length>8))||!Number.isSafeInteger(n)||n<1||n>100||
                         !Number.isSafeInteger(evaluationSeed)||evaluationSeed<0||evaluationSeed>2147483647||
                         !Number.isSafeInteger(every)||every<1||every>1000000)
                         throw Error('Select 1–8 opponents and valid match, seed and cadence values.');
                     const parameters={...config.parameters,evaluation_profile:'design-v1',
                         evaluation_definition:definition,evaluation_matches:n,evaluation_seed:evaluationSeed};
+                    if(automatic)parameters.curriculum_evaluation_opponents=maxOpponents;
+                    else delete parameters.curriculum_evaluation_opponents;
                     const saved=await action('hub/configurations',{id:config.id,revision:config.revision,
                         project_id:'bees_native',name:config.name,parameters,evaluation_stop:null,
-                        evaluation_monitor:{suite_id:'bees_design_v1',min_trials:2*n*definition.opponents.length,
+                        evaluation_monitor:{suite_id:'bees_design_v1',min_trials:2*n*(automatic?1:definition.opponents.length),
                             every_n_checkpoints:every,include_baseline:true,include_final:true,
                             preferred_metrics:['bee_win_rate','human_win_rate','bee_win_count','human_win_count','bee_loss_count','human_loss_count','bee_draw_count','human_draw_count','bee_timeout_count','human_timeout_count']}});
-                    message.textContent='Saved revision '+saved.revision+' with balanced Bee/Human checkpoint evaluations, including baseline and final.';
+                    message.textContent='Saved revision '+saved.revision+(automatic?' with automatic curriculum evaluation opponents.':' with balanced Bee/Human checkpoint evaluations, including baseline and final.');
                     await reload();
                 }catch(error){message.textContent=String(error.message||error);}
             }),message);
@@ -7638,7 +7672,7 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         const reuse=$('hub-bees-suite-reuse'),prior=reuse.value;
         refreshSelectOptions(reuse,[new Option('Create new definition',''),...configs.filter(c=>
-            c.parameters?.evaluation_profile==='design-v1').map(c=>new Option(c.name+' · revision '+c.revision,c.id))]);
+            c.parameters?.evaluation_profile==='design-v1'&&!c.parameters.curriculum_evaluation_opponents).map(c=>new Option(c.name+' · revision '+c.revision,c.id))]);
         if([...reuse.options].some(o=>o.value===prior))reuse.value=prior;
         const parameters=configs.find(c=>c.id===$('hub-bees-suite-target').value)?.parameters;
         const capabilities=state.machines.map(machine=>[machine.id,machine.status,

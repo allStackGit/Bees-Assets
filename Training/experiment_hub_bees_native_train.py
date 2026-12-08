@@ -238,7 +238,7 @@ def inspect_job(filename: Path, *, evaluation_only=False) -> dict:
     }
     wan_keys = {"wan_actors", "wan_broker_port", "wan_key_file",
                 "wan_key_fingerprint", "wan_release_sha256"}
-    optional_keys = {"checkpoint_interval", "evaluation_schedule", "evaluation_seed", "evaluation_definition", "evaluation_opponent_environments", "evaluation_outcomes_only", "historical_opponents", "curriculum", "curriculum_training_opponents",
+    optional_keys = {"checkpoint_interval", "evaluation_schedule", "evaluation_seed", "evaluation_definition", "evaluation_opponent_environments", "evaluation_outcomes_only", "historical_opponents", "curriculum", "curriculum_training_opponents", "curriculum_evaluation_opponents",
                      "game_payload_sha256", "game_identity_version", "local_collectors",
                      "inference_device", "max_policy_lag", "cpu_quota", "auto_envs", "wan_actor_slots", "wan_actor_capacity", "metric_logging_mask"}
     actual_keys = set(job) - optional_keys if isinstance(job, dict) else set()
@@ -390,6 +390,13 @@ def inspect_job(filename: Path, *, evaluation_only=False) -> dict:
         raise ValueError("Unsupported frozen post-training evaluation profile.")
     if type(job.get("evaluation_outcomes_only", False)) is not bool:
         raise ValueError("Invalid Bees evaluation outcome reporting preference.")
+    from bees_curriculum_opponents import evaluation_enabled, limits as validate_opponent_limits
+    auto_evaluation = validate_opponent_limits(job)["evaluation"]
+    if auto_evaluation and (not job.get("curriculum") or not job.get("local_collectors") or
+            job["evaluation_profile"] != "design-v1" or not job.get("evaluation_schedule") or
+            job["evaluation_schedule"].get("external") or job["evaluation_schedule"].get("stop_on_regression") or
+            job["evaluation_schedule"].get("stop_min_trials") is not None):
+        raise ValueError("Automatic curriculum evaluation requires isolated scheduled monitoring without a fixed-suite stop.")
     if job["evaluation_profile"] == "design-v1":
         definition = job.get("evaluation_definition")
         if (not isinstance(definition, dict) or
@@ -399,7 +406,10 @@ def inspect_job(filename: Path, *, evaluation_only=False) -> dict:
             raise ValueError("Invalid frozen Bees evaluation definition.")
         if (not isinstance(definition["environment_args"], list) or
             not all(isinstance(arg, str) and arg.startswith("--rl-") for arg in definition["environment_args"]) or
-            not isinstance(definition["opponents"], list) or not 1 <= len(definition["opponents"]) <= 8):
+            not isinstance(definition["opponents"], list) or
+            (auto_evaluation and (definition["opponents"] or definition["environment_args"] or
+                                  definition.get("faction_balanced") is not True)) or
+            (not auto_evaluation and not 1 <= len(definition["opponents"]) <= 8)):
             raise ValueError("Invalid frozen Bees evaluation environment or opponents.")
         for opponent in definition["opponents"]:
             if isinstance(opponent, str) and opponent in ("stationary", "strafe", "pursuit"):
@@ -454,7 +464,7 @@ def inspect_job(filename: Path, *, evaluation_only=False) -> dict:
     if job.get("evaluation_schedule") is not None:
         from bees_hub_checkpoint_evaluation import validate_schedule
         validate_schedule(job["evaluation_schedule"], job["evaluation_profile"],
-                          evaluation_match_count(job), len(evaluation_cases(job)))
+                          evaluation_match_count(job), 1 if auto_evaluation else len(evaluation_cases(job)))
     verify_pinned_runtime(job)
     pci = job["expected_gpu_pci"]
     if job["device"] == "cuda":
@@ -1327,12 +1337,14 @@ def publish_policy_candidate(root: Path, job: dict) -> Path:
         ):
             raise ValueError("Evaluated Bees candidate requires its completed evaluation receipt.")
         summary = json.loads(evaluation_source.read_text(encoding="utf-8"))
+        from bees_curriculum_opponents import effective_evaluation_job
+        evaluated_job = effective_evaluation_job(job, evaluation_source.parent, receipt["steps_completed"], digest)
         if not isinstance(summary, dict) or (
             summary.get("schema_version") != 1 or
             summary.get("job_id") != job["job_id"] or
             summary.get("profile") != job["evaluation_profile"] or
             summary.get("model_sha256") != digest or
-            summary.get("case_count") != len(evaluation_cases(job))
+            summary.get("case_count") != len(evaluation_cases(evaluated_job))
         ):
             raise ValueError("Bees candidate evaluation is not for this model and suite.")
         evaluation = {
@@ -1465,6 +1477,8 @@ def evaluation_match_count(job: dict) -> int:
 def benchmark_partition(job: dict, index: int, shard=None):
     matches = job["evaluation_matches"]
     multiplier = evaluation_match_count(job) // matches
+    if job.get("curriculum_evaluation_context"):
+        index = job["curriculum_evaluation_context"]["opponents"][index]["completed_stage"]
     seed = (job.get("evaluation_seed", job["seed"]) + 131071 + index * 65537) % (2**31)
     if shard is None:
         return matches * multiplier, seed
@@ -1523,6 +1537,11 @@ def benchmark_build_id(job: dict) -> str:
 def evaluation_opponent(job: dict, opponent: str) -> str:
     if opponent.startswith("frozen:"):
         sha = opponent[7:]
+        if job.get("curriculum_evaluation_context"):
+            row = next(row for row in job["curriculum_evaluation_context"]["opponents"]
+                       if row["model_sha256"] == sha)
+            return str(require_file(Path(job["output_root"]) / "curriculum-opponents" /
+                                    f"stage-{row['completed_stage']:03d}" / "model.onnx", sha))
         return str(require_file(Path(job["output_root"]) / "evaluation-opponents" / (sha + ".onnx"), sha))
     return "scripted:" + opponent
 
@@ -1898,7 +1917,7 @@ def main():
         child_env[ENV] = json.dumps({
             "root": str(checkpoint_root), "schedule": schedule,
             "profile": job["evaluation_profile"], "matches": evaluation_match_count(job),
-            "case_count": len(evaluation_cases(job)),
+            "case_count": 1 if job.get("curriculum_evaluation_opponents") else len(evaluation_cases(job)),
         })
     evaluation_child = None
     pending = checkpoint_root / "pending"
@@ -3524,13 +3543,18 @@ def main():
                     # Identical model bytes reuse the identical benchmark; never
                     # introduce a contradictory second receipt for the same suite.
                     shutil.copytree(cached, evaluation_root,
-                                    ignore=shutil.ignore_patterns("model.onnx", "snapshot.json"))
+                                    ignore=shutil.ignore_patterns("model.onnx") if job.get("curriculum_evaluation_opponents")
+                                    else shutil.ignore_patterns("model.onnx", "snapshot.json"))
                     log("[Bees Hub evaluation] Reusing exact final checkpoint evaluation.",
                           flush=True)
                 else:
                     evaluation_root.mkdir(mode=0o700)
+                    from bees_curriculum_opponents import evaluation_snapshot_identity, effective_evaluation_job
+                    if job.get("curriculum_evaluation_opponents"):
+                        evaluation_snapshot_identity(job, evaluation_root, model["steps_completed"], model["sha256"])
+                    evaluated_job = effective_evaluation_job(job, evaluation_root, model["steps_completed"], model["sha256"])
                     observed=[]
-                    cases=evaluation_cases(job)
+                    cases=evaluation_cases(evaluated_job)
                     progress.evaluation_started_at=time.monotonic()
                     progress.values["evaluation_cases_total"]={
                         "value":len(cases),"unit":"count",
@@ -3547,7 +3571,7 @@ def main():
                             observe_stop_marker()
                         if stopped: return 0
                         label,_,_,opponent=case
-                        recipe=benchmark_recipe(evaluation_root,job,case,index)
+                        recipe=benchmark_recipe(evaluation_root,evaluated_job,case,index)
                         for source,digest in (
                             ("evaluator_script","evaluator_sha256"),
                             ("evaluator_core","evaluator_core_sha256"),
@@ -3560,7 +3584,7 @@ def main():
                             "--benchmark",str(recipe),
                             "--candidate",model["model"],
                             "--candidate-sha256",model["sha256"],
-                            "--opponent",evaluation_opponent(job,opponent),
+                            "--opponent",evaluation_opponent(evaluated_job,opponent),
                             "--env",str(live_binary),
                             "--build-id",benchmark_build_id(job),
                             "--run-id",job["job_id"],
@@ -3592,7 +3616,7 @@ def main():
                         if reported.parent!=evaluation_root or not reported.name.endswith(".json"):
                             raise RuntimeError("Benchmark evaluator returned an unexpected output path.")
                         observed.append(collect_benchmark(
-                            evaluation_root, reported, job, label, opponent, model["sha256"]
+                            evaluation_root, reported, evaluated_job, label, opponent, model["sha256"]
                         ))
                         progress.values["evaluation_cases_completed"]={
                             "value":len(observed),"unit":"count",

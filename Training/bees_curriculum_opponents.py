@@ -152,6 +152,10 @@ def initialize(root, job, initial_step):
                     control[name] = {**old, "limit": limit}
     validate_control(control, desired)
     atomic_json(archive / "control.json", control)
+    from bees_wan_transport import curriculum_stage_at
+    atomic_json(archive / "active-stage.json", {
+        "stage": curriculum_stage_at(job["curriculum"], initial_step), "step": initial_step,
+    })
     return archive
 
 
@@ -216,4 +220,83 @@ class CurriculumOpponentPool:
         # crosses several tiny stages, do not invent intermediate policies.
         self._capture(trainer, self.stage, step)
         self.stage = stage
+        atomic_json(self.root / "active-stage.json", {"stage": stage, "step": step})
         self.pending_stage = (stage, step)
+
+
+def evaluation_enabled(job):
+    return bool(job.get("curriculum_evaluation_opponents", 0))
+
+
+def freeze_evaluation_context(root, plan, expected_limits, step, directory):
+    """Snapshot the actual pool and stage at queue time, never evaluation time."""
+    current = read_json(root / "active-stage.json", 4096)
+    stage = current["stage"]
+    if (type(stage) is not int or not 1 <= stage <= len(plan["stages"]) or
+            type(current["step"]) is not int or not 0 <= current["step"] <= step):
+        raise ValueError("Invalid active curriculum stage for evaluation.")
+    controls = validate_control(read_json(root / "control.json"), expected_limits)
+    available = [row for row in entries(root) if row["completed_stage"] < stage and row["step"] <= step]
+    opponents = selected(available, controls["evaluation"])
+    if not opponents:
+        raise ValueError("Automatic evaluation pool has no retained opponents.")
+    context = {
+        "schema_version": 1, "stage": stage,
+        "environment_args": [arg for arg in plan["stages"][stage - 1]["environment_args"]
+                             if not arg.lower().startswith("--rl-scenario-seed")],
+        "opponents": [{key: row[key] for key in ("completed_stage", "step", "model_sha256")}
+                      for row in opponents],
+    }
+    file = directory / "evaluation-context.json"
+    atomic_json(file, context)
+    return digest(file)
+
+
+def effective_evaluation_job(job, directory, step, model_sha):
+    if not evaluation_enabled(job):
+        return job
+    identity = read_json(directory / "snapshot.json", 4096)
+    file = regular(directory / "evaluation-context.json", 65536)
+    if (identity.get("schema_version") != 1 or identity.get("step") != step or
+            identity.get("model_sha256") != model_sha or
+            identity.get("evaluation_context_sha256") != digest(file)):
+        raise ValueError("Immutable curriculum evaluation context changed.")
+    context = read_json(file)
+    stage = context.get("stage")
+    plan = job["curriculum"]
+    if (context.get("schema_version") != 1 or type(stage) is not int or
+            not 1 <= stage <= len(plan["stages"]) or plan["stages"][stage - 1]["start_step"] > step or
+            context.get("environment_args") != [arg for arg in plan["stages"][stage - 1]["environment_args"]
+                                               if not arg.lower().startswith("--rl-scenario-seed")]):
+        raise ValueError("Curriculum evaluation stage differs from its frozen environment.")
+    rows = context.get("opponents")
+    if not isinstance(rows, list) or not 1 <= len(rows) <= MAX_POOL:
+        raise ValueError("Invalid immutable curriculum evaluation pool.")
+    archive = Path(job["output_root"]) / "curriculum-opponents"
+    known = {row["completed_stage"]: row for row in entries(archive)}
+    seen = set()
+    for row in rows:
+        if (not isinstance(row, dict) or set(row) != {"completed_stage", "step", "model_sha256"} or
+                type(row["completed_stage"]) is not int or not 0 <= row["completed_stage"] < stage or
+                type(row["step"]) is not int or not 0 <= row["step"] <= step or
+                row["model_sha256"] in seen):
+            raise ValueError("Invalid curriculum evaluation opponent identity.")
+        stored = known.get(row["completed_stage"])
+        if stored is None or any(stored[key] != row[key] for key in row):
+            raise ValueError("Curriculum evaluation opponent is not an archived boundary model.")
+        if digest(Path(stored["path"])) != row["model_sha256"]:
+            raise ValueError("Curriculum evaluation opponent bytes changed.")
+        seen.add(row["model_sha256"])
+    return {**job, "evaluation_definition": {
+        "environment_args": context["environment_args"], "opponents": rows, "faction_balanced": True,
+    }, "curriculum_evaluation_context": context}
+
+
+def evaluation_snapshot_identity(job, directory, step, model_sha):
+    identity = {"schema_version": 1, "step": step, "model_sha256": model_sha}
+    if evaluation_enabled(job):
+        identity["evaluation_context_sha256"] = freeze_evaluation_context(
+            Path(job["output_root"]) / "curriculum-opponents", job["curriculum"],
+            limits(job), step, directory)
+    atomic_json(directory / "snapshot.json", identity)
+    return identity
