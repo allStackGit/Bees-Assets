@@ -8,6 +8,7 @@ instead of recreating runtime contents during every start.
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import os
@@ -50,6 +51,18 @@ REQUIRED_RUNTIME_FILES = (
     "bees_poca_device_exchange.py",
     "bees_poca_compact_observations.py",
     "bees_poca_fused_losses.py",
+    "bees_remote_requirements.txt",
+    "rl_1v1_config.yaml",
+    "continual_learning_config.json",
+)
+# These entry points/configuration files are the original runtime contract.
+# Additional modules are required by the release that introduced them, not
+# retroactively by every future Hub verifier.
+BASE_RUNTIME_FILES = (
+    "bees_process_safety.py",
+    "bees_training_worker_agent.py",
+    "bees_continual_elastic_wan_service.py",
+    "bees_managed_remote_worker.py",
     "bees_remote_requirements.txt",
     "rl_1v1_config.yaml",
     "continual_learning_config.json",
@@ -211,6 +224,36 @@ def _validate_member_name(name: str) -> None:
         raise ValueError(f"runtime archive contains unsafe member path: {name!r}")
 
 
+def _release_required_files(bundle: zipfile.ZipFile, declared_names: set[str]) -> set[str]:
+    """Read the frozen packager's own requirements without executing its code."""
+    required = set(BASE_RUNTIME_FILES)
+    tool = "bees_release_runtime.py"
+    if tool not in declared_names:
+        # An archive without its source packager cannot establish an older
+        # contract. Retain the current strict requirement in that case.
+        return set(REQUIRED_RUNTIME_FILES)
+    try:
+        source = ast.parse(bundle.read(tool), filename=tool)
+        declarations = [
+            node.value for node in source.body
+            if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "REQUIRED_RUNTIME_FILES"
+                    for target in node.targets)
+        ]
+        if len(declarations) != 1:
+            raise ValueError("expected one required-file declaration")
+        names = ast.literal_eval(declarations[0])
+        if (not isinstance(names, (tuple, list)) or not names
+                or any(not isinstance(name, str) for name in names)):
+            raise ValueError("invalid required-file declaration")
+        for name in names:
+            _validate_member_name(name)
+        required.update(names)
+    except (SyntaxError, TypeError, ValueError) as exc:
+        raise ValueError("training runtime has an invalid frozen required-file contract") from exc
+    return required
+
+
 def verify_runtime(
     archive: Path,
     *,
@@ -306,7 +349,7 @@ def verify_runtime(
                     f"training runtime build mismatch: expected {expected_build_id} got {build_id}"
                 )
 
-            for required in REQUIRED_RUNTIME_FILES:
+            for required in sorted(_release_required_files(bundle, declared_names)):
                 if required not in declared_names:
                     raise ValueError(f"training runtime is missing required file: {required}")
     except zipfile.BadZipFile as exc:
