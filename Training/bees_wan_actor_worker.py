@@ -2529,7 +2529,7 @@ def run_local_inference_owner(directory: Path) -> int:
                     # On an idle device the only possible progress is
                     # host preparation. Wait for its first completion
                     # rather than repeatedly polling an empty GPU.
-                    if preparing and not active and not ready:
+                    if preparing and not active and (not ready or capture_waiting):
                         from concurrent.futures import wait, FIRST_COMPLETED
                         wait(preparing,return_when=FIRST_COMPLETED)
                     elif not retire_wave():
