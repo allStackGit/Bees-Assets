@@ -9730,34 +9730,44 @@ fn choose_saved_freeplay_deployment(
         if scene.activate_mining.unwrap_or(false) { "Yes" } else { "No" },
     );
     if let Some(enemy_side) = commander.map(|side| 3 - side) {
-        let deferred_squad_ids = level.reinforcements.iter()
-            .flat_map(|wave| wave.squad_item_ids.iter().copied())
-            .collect::<HashSet<_>>();
-        let deferred_ship_ids = scene.source_squads.iter()
-            .filter(|squad| squad.side == enemy_side && deferred_squad_ids.contains(&squad.item_id))
-            .flat_map(|squad| squad.members.iter().copied())
-            .collect::<HashSet<_>>();
+        let mut reinforcement_counts = Vec::<(String, BTreeMap<String, usize>)>::new();
+        let mut deferred_ship_wave = HashMap::new();
+        for wave in &level.reinforcements {
+            let squad_ids = wave.squad_item_ids.iter().copied().collect::<HashSet<_>>();
+            if squad_ids.is_empty() { continue; }
+            let arrival = wave.after_seconds.map_or_else(|| "On event".to_owned(), |seconds|
+                format!("After {seconds:.0}s"));
+            let wave_index = reinforcement_counts.len();
+            for squad in scene.source_squads.iter().filter(|squad|
+                squad.side == enemy_side && squad_ids.contains(&squad.item_id)
+            ) {
+                for &ship_id in &squad.members {
+                    deferred_ship_wave.entry(ship_id).or_insert(wave_index);
+                }
+            }
+            reinforcement_counts.push((arrival, BTreeMap::new()));
+        }
         let mut enemy_counts = BTreeMap::<String, usize>::new();
-        let mut reinforcement_counts = BTreeMap::<String, usize>::new();
         for entity in &scene.entities {
             let bees_host::scene_builder::NativeAuthoredEntity::Ship(ship) = entity else { continue; };
             if ship.side != enemy_side || ship.vitals.is_dead() { continue; }
             let name = assets.ship_catalog().by_type(ship.ship_type)
                 .map_or("Unknown", |hull| hull.name.as_str());
-            let counts = if deferred_ship_ids.contains(&ship.entity_id) {
-                &mut reinforcement_counts
+            if let Some(&wave_index) = deferred_ship_wave.get(&ship.entity_id) {
+                *reinforcement_counts[wave_index].1.entry(name.to_owned()).or_default() += 1;
             } else {
-                &mut enemy_counts
-            };
-            *counts.entry(name.to_owned()).or_default() += 1;
+                *enemy_counts.entry(name.to_owned()).or_default() += 1;
+            }
         }
         details.push_str("\n\nEnemies:");
         for (name, count) in enemy_counts {
             details.push_str(&format!("\n\t- {name}: {count}"));
         }
-        if !reinforcement_counts.is_empty() {
-            details.push_str("\n\nEnemy reinforcements:");
-            for (name, count) in reinforcement_counts {
+        for (arrival, counts) in reinforcement_counts {
+            if !counts.is_empty() {
+                details.push_str(&format!("\n\nEnemy reinforcements ({arrival}):"));
+            }
+            for (name, count) in counts {
                 details.push_str(&format!("\n\t- {name}: {count}"));
             }
         }
