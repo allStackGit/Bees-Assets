@@ -3658,8 +3658,20 @@ impl NativeSoftwareRenderer {
                 (false, _) => return Some(Action::Attack {
                     target: view.roster.owning_squad(ship.entity_id)?,
                 }),
-                (true, WARP_GATE_TYPE) => return Some(Action::FullRetreat { warp_gate_id: ship.entity_id }),
-                (true, BEEHIVE_TYPE) => return Some(Action::Heal { beehive_ids: vec![ship.entity_id] }),
+                (true, WARP_GATE_TYPE) if
+                    view.player_authority.player_human_side() == Some(side) =>
+                    return Some(Action::FullRetreat { warp_gate_id: ship.entity_id }),
+                (true, BEEHIVE_TYPE) if
+                    view.player_authority.player_human_side()
+                        .is_some_and(|human_side| human_side != side) => {
+                    let owner = view.roster.owning_squad(ship.entity_id)?;
+                    let beehive_ids = view.roster.get(owner)?.members.iter()
+                        .copied()
+                        .filter(|&id| view.combat.ship(id).is_some_and(|member|
+                            member.ship_type == BEEHIVE_TYPE && !member.vitals.is_dead()))
+                        .collect();
+                    return Some(Action::Heal { beehive_ids });
+                }
                 _ => {}
             }
         } else if let Some((_, id)) = nearby_enemy {
