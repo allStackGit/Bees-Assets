@@ -37,7 +37,12 @@ pub enum NativeReinforcementActivation {
 #[serde(deny_unknown_fields)]
 pub struct NativeReinforcementPlan {
     pub activation: NativeReinforcementActivation,
+    #[serde(default)]
     pub squad_item_ids: Vec<i64>,
+    /// Persistent source SavedSquad identities selected from the complete
+    /// player/campaign roster, including squads not yet present in the Level.
+    #[serde(default)]
+    pub saved_squad_ids: Vec<i64>,
     /// Source AddReinforcementSquads startingPosition. When supplied, the
     /// authored formation is placed here before its entry move.
     pub spawn: Option<Vec2>,

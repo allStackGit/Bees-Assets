@@ -78,7 +78,7 @@ mod saved_squad_formation;
 mod native_squad_merge;
 pub use saved_squad_formation::{NativeSavedSquadFormation, NativeSquadFormationKind};
 
-const SNAPSHOT_VERSION: u32 = 70;
+const SNAPSHOT_VERSION: u32 = 71;
 
 /// Uranus II scripts six physical MiningAsteroids and then moves each
 /// source-owned collider to a particular location before play. Use the
@@ -643,6 +643,18 @@ struct UnitySavedSquadRoster {
     side: i32,
     saved_squad_order: i32,
     battles_fought: i32,
+    #[serde(default)]
+    shooting_strategy: Option<String>,
+    #[serde(default)]
+    cease_fire: Option<bool>,
+    #[serde(default)]
+    should_chase: Option<bool>,
+    #[serde(default)]
+    is_matching_speed: Option<bool>,
+    #[serde(default)]
+    has_custom_color: Option<bool>,
+    #[serde(default)]
+    custom_color: Option<UnityColor>,
     is_loaded_into_level: bool,
     ships: Vec<UnitySavedSquadShip>,
 }
@@ -652,6 +664,8 @@ struct UnitySavedSquadShip {
     fleet_ship_id: i64,
     ship_type: u8,
     is_dead: bool,
+    health: i32,
+    max_health: i32,
     offset: UnityVec2,
 }
 
@@ -2490,6 +2504,7 @@ pub struct NativeSourceSquad {
     /// Explicit source Squad.ShouldChase. Old schemas did not export it,
     /// so their behavior stays disabled rather than being fabricated.
     pub should_chase: bool,
+    pub is_matching_speed: bool,
     /// Unity Squad.CurrentSpeed is meaningful only while IsMatchingSpeed.
     /// Preserve the exact active setting rather than deriving it from
     /// the fastest surviving ship or the collision asset.
@@ -2521,6 +2536,10 @@ pub struct NativeSavedSquadRoster {
     pub side: i32,
     pub order: usize,
     pub battles_fought: u32,
+    pub shooting: bees_hivemind::protocol::StrategyIdentity,
+    pub cease_fire: bool,
+    pub should_chase: bool,
+    pub custom_color_rgb: Option<[u8; 3]>,
     pub is_loaded_into_level: bool,
     pub ships: Vec<NativeSavedSquadRosterShip>,
 }
@@ -2530,6 +2549,8 @@ pub struct NativeSavedSquadRosterShip {
     pub fleet_ship_id: i64,
     pub ship_type: u8,
     pub is_dead: bool,
+    pub health: i32,
+    pub max_health: i32,
     pub offset: Vec2,
 }
 
@@ -4206,6 +4227,313 @@ impl NativePhysicalScene {
                 entry.ship.vitals.health() == entry.ship.vitals.max_health() &&
                 entry.ship.vitals.mined_cargo() == 0
             ).map(|entry| entry.ship.clone()))
+    }
+
+    /// Materialize only persistent reserves explicitly selected by source
+    /// campaign plans. The canonical live hull supplies its complete native
+    /// physics/weapon contract; the saved roster supplies FleetShip identity,
+    /// health and formation. Reinforcement staging removes these hulls from
+    /// the initial World and admits them through the normal wave scheduler.
+    fn materialize_saved_squad_reinforcements(
+        &mut self,
+        plans: &mut [crate::reinforcements::NativeReinforcementPlan],
+    ) -> Result<(), NativeSnapshotError> {
+        if plans.iter().all(|plan| plan.saved_squad_ids.is_empty()) {
+            return Ok(());
+        }
+        let invalid = NativeSnapshotError::InvalidNativeLayout;
+        if self.schema_version < 70 {
+            for plan in plans {
+                for saved_id in std::mem::take(&mut plan.saved_squad_ids) {
+                    let squad = self.source_squads.iter().find(|squad|
+                        squad.saved_squad_id == Some(saved_id) &&
+                            squad.saved_squad_is_loaded_into_level != Some(true) &&
+                            !squad.members.is_empty()
+                    ).ok_or(invalid("legacy reinforcement SavedSquad is absent from the live source scene"))?;
+                    plan.squad_item_ids.push(squad.item_id);
+                }
+            }
+            return Ok(());
+        }
+        let mut next_id = self.source_pool_item_count
+            .ok_or(NativeSnapshotError::InvalidSourcePoolFrontier)?;
+        let source_high_water = self.entities.iter().filter_map(|entity| match entity {
+            NativeAuthoredEntity::Ship(ship) => Some(ship.entity_id.max(
+                ship.special_weapon.map_or(0, |weapon| weapon.weapon_id),
+            )),
+            _ => None,
+        }).chain(self.fleet_templates.iter().map(|entry|
+            entry.ship.entity_id.max(entry.ship.special_weapon
+                .map_or(0, |weapon| weapon.weapon_id)),
+        )).max().unwrap_or(0);
+        next_id = next_id.max(source_high_water.checked_add(1)
+            .ok_or(NativeSnapshotError::InvalidSourcePoolFrontier)?);
+        let mut selected = HashSet::new();
+        for plan in plans {
+            for saved_id in std::mem::take(&mut plan.saved_squad_ids) {
+                if saved_id <= 0 || !selected.insert(saved_id) {
+                    return Err(invalid("reinforcement SavedSquad IDs must be positive and unique"));
+                }
+                let roster = self.saved_squad_roster.iter()
+                    .find(|squad| squad.saved_squad_id == saved_id)
+                    .cloned()
+                    .ok_or(invalid("reinforcement SavedSquad is absent from the source roster"))?;
+                if roster.is_loaded_into_level {
+                    return Err(invalid("reinforcement SavedSquad is already loaded into the Level"));
+                }
+                if let Some(existing) = self.source_squads.iter().find(|squad|
+                    squad.saved_squad_id == Some(saved_id)
+                ) {
+                    if existing.saved_squad_is_loaded_into_level == Some(false) &&
+                        !existing.members.is_empty()
+                    {
+                        plan.squad_item_ids.push(existing.item_id);
+                        continue;
+                    }
+                    return Err(invalid("unloaded reinforcement SavedSquad has an invalid live source record"));
+                }
+                let live_members = roster.ships.iter()
+                    .filter(|ship| !ship.is_dead)
+                    .copied()
+                    .collect::<Vec<_>>();
+                if live_members.is_empty() { continue; }
+                let carrier_members = live_members.iter()
+                    .filter(|ship| ship.ship_type == 5).collect::<Vec<_>>();
+                if carrier_members.len() > 1 || live_members.iter()
+                    .any(|ship| matches!(ship.ship_type, 8 | 19))
+                {
+                    return Err(invalid("Saved reinforcement has an ambiguous Carrier family"));
+                }
+                let owner_template = self.source_squads.iter()
+                    .find(|squad| squad.side == roster.side && !squad.is_minion_squad &&
+                        squad.mother_squad_item_id.is_none() && squad.is_carrier_squad != Some(true))
+                    .cloned()
+                    .ok_or(invalid("reserve reinforcement needs a source squad authority template"))?;
+                let mut ships = Vec::with_capacity(live_members.len());
+                let mut carrier_groups = Vec::new();
+                let mut carrier_source_position = None;
+                let mut carrier_saved_offset = None;
+                let mut carrier_source_offset = None;
+                for member in live_members {
+                    let template = self.campaign_source_ship_template(
+                        roster.side, member.ship_type,
+                    ).ok_or(invalid("reserve reinforcement lacks its source hull type"))?;
+                    if member.ship_type == 5 {
+                        carrier_source_position = Some(template.motion.position);
+                        carrier_saved_offset = Some(member.offset);
+                        carrier_source_offset = self.source_formation.get(&template.entity_id)
+                            .map(|formation| formation.offset)
+                            .or_else(|| self.fleet_templates.iter()
+                                .find(|entry| entry.ship.entity_id == template.entity_id)
+                                .map(|entry| entry.formation.offset));
+                        carrier_groups = self.campaign_carrier_groups(
+                            template.entity_id, roster.side,
+                        ).ok_or(invalid("Carrier reserve lacks its source child squads"))?;
+                    }
+                    let perception = self.authored_ship_perceptions
+                        .get(&template.entity_id).copied()
+                        .or_else(|| self.fleet_templates.iter()
+                            .find(|entry| entry.ship.entity_id == template.entity_id)
+                            .map(|entry| entry.perception))
+                        .ok_or(invalid("reserve hull lacks source perception"))?;
+                    let vision = self.source_vision.get(&template.entity_id).copied()
+                        .or_else(|| self.fleet_templates.iter()
+                            .find(|entry| entry.ship.entity_id == template.entity_id)
+                            .map(|entry| entry.vision))
+                        .ok_or(invalid("reserve hull lacks source vision"))?;
+                    let mut formation = self.source_formation.get(&template.entity_id).copied()
+                        .or_else(|| self.fleet_templates.iter()
+                            .find(|entry| entry.ship.entity_id == template.entity_id)
+                            .map(|entry| entry.formation))
+                        .ok_or(invalid("reserve hull lacks source formation"))?;
+                    formation.offset = member.offset;
+                    let entity_id = next_id;
+                    next_id = next_id.checked_add(1)
+                        .filter(|&id| id < i64::MAX)
+                        .ok_or(invalid("reserve reinforcement source identities exhausted"))?;
+                    let mut ship = template;
+                    ship.entity_id = entity_id;
+                    ship.side = roster.side;
+                    ship.fleet_ship_id = Some(member.fleet_ship_id);
+                    ship.motion.position = Vec2::ZERO;
+                    ship.motion.current_speed = ship.motion.base_speed;
+                    ship.motion.user_controlled = owner_template.player_permissions.user_controlled;
+                    ship.vitals = ShipVitals::new(
+                        member.health, member.max_health, ship.vitals.max_tsv(), 0,
+                    ).map_err(NativeSnapshotError::Combat)?;
+                    ship.initial_move_order = None;
+                    ship.policy = None;
+                    ship.drone_carrier_id = None;
+                    ship.cease_fire = owner_template.cease_fire.unwrap_or(false);
+                    if let Some(weapon) = &mut ship.special_weapon {
+                        weapon.weapon_id = next_id;
+                        next_id = next_id.checked_add(1)
+                            .filter(|&id| id < i64::MAX)
+                            .ok_or(invalid("reserve weapon identities exhausted"))?;
+                    }
+                    if let Some(rank) = &mut ship.weapon_rank_source {
+                        rank.stats.ship_id = entity_id;
+                        rank.stats.last_killed = 0;
+                        rank.stats.fleet_damage_done = 0;
+                        rank.fleet_owner_ship_id = entity_id;
+                    }
+                    self.fleet.register_spawned_ship(NativeFleetShipValue {
+                        ship_id: entity_id,
+                        has_persistent_fleet_value: true,
+                        minerals_mined_this_level: 0,
+                    }).map_err(NativeSnapshotError::Fleet)?;
+                    self.authored_ship_perceptions.insert(entity_id, perception);
+                    self.source_vision.insert(entity_id, vision);
+                    self.source_formation.insert(entity_id, formation);
+                    self.entities.push(NativeAuthoredEntity::Ship(ship.clone()));
+                    ships.push(ship);
+                }
+                let item_id = next_id;
+                next_id = next_id.checked_add(1)
+                    .filter(|&id| id < i64::MAX)
+                    .ok_or(invalid("reinforcement squad identities exhausted"))?;
+                let mut owner = owner_template;
+                owner.saved_squad_id = Some(saved_id);
+                owner.saved_squad_is_loaded_into_level = Some(false);
+                owner.item_id = item_id;
+                owner.side = roster.side;
+                owner.members = ships.iter().map(|ship| ship.entity_id).collect();
+                owner.shooting = roster.shooting;
+                owner.should_chase = roster.should_chase;
+                owner.cease_fire = Some(roster.cease_fire);
+                owner.custom_color_rgb = roster.custom_color_rgb;
+                owner.matching_speed = if roster.is_matching_speed {
+                    ships.iter().map(|ship| ship.motion.base_speed)
+                        .reduce(f32::min)
+                } else { None };
+                owner.is_minion_squad = false;
+                owner.is_carrier_squad = Some(false);
+                owner.mother_squad_item_id = None;
+                owner.queen_id = None;
+                owner.queen_wave_sequence = None;
+                owner.hotkey_number = None;
+                owner.initial_move_command = None;
+                owner.initial_aggressive_command = None;
+                owner.initial_circle_command = None;
+                owner.initial_friendly_command = None;
+                owner.initial_charge_command = None;
+                owner.initial_bombing_command = None;
+                owner.initial_mining_command = None;
+                owner.initial_patrol_command = None;
+                owner.initial_hold_command = None;
+                owner.initial_scouting_command = None;
+                owner.initial_heal_command = None;
+                owner.initial_full_retreat_command = None;
+                owner.initial_swipe_command = None;
+                owner.initial_in_and_out_command = None;
+                owner.initial_retreat_command = None;
+                plan.squad_item_ids.push(item_id);
+                let owner_index = self.source_squads.len();
+                self.source_squads.push(owner);
+                for (source_child_squad, children) in carrier_groups {
+                    let child_item_id = next_id;
+                    next_id = next_id.checked_add(1)
+                        .filter(|&id| id < i64::MAX)
+                        .ok_or(invalid("Carrier reinforcement squad identities exhausted"))?;
+                    let parent_ship = ships.first().filter(|ship| ship.ship_type == 5)
+                        .ok_or(invalid("Carrier reinforcement parent is absent"))?;
+                    let mut child_owner = source_child_squad;
+                    child_owner.saved_squad_id = None;
+                    child_owner.saved_squad_is_loaded_into_level = None;
+                    child_owner.item_id = child_item_id;
+                    child_owner.side = roster.side;
+                    child_owner.members.clear();
+                    child_owner.is_minion_squad = false;
+                    child_owner.is_carrier_squad = Some(true);
+                    child_owner.mother_squad_item_id = None;
+                    child_owner.queen_id = None;
+                    child_owner.queen_wave_sequence = None;
+                    let parent_permissions = self.source_squads[owner_index].player_permissions;
+                    let parent_hivemind = self.source_squads[owner_index].hivemind.clone()
+                        .map(|mut source| { source.immobile = false; source });
+                    child_owner.player_permissions = parent_permissions;
+                    child_owner.hivemind = parent_hivemind;
+                    child_owner.shooting = self.source_squads[owner_index].shooting;
+                    child_owner.should_chase = self.source_squads[owner_index].should_chase;
+                    child_owner.cease_fire = self.source_squads[owner_index].cease_fire;
+                    child_owner.custom_color_rgb = self.source_squads[owner_index].custom_color_rgb;
+                    child_owner.matching_speed = if roster.is_matching_speed {
+                        children.iter().map(|ship| ship.motion.base_speed)
+                            .reduce(f32::min)
+                    } else { None };
+                    let child_owner_index = self.source_squads.len();
+                    self.source_squads.push(child_owner);
+                    for child_template in children {
+                        let source_id = child_template.entity_id;
+                        let mut child = child_template;
+                        child.entity_id = next_id;
+                        next_id = next_id.checked_add(1)
+                            .filter(|&id| id < i64::MAX)
+                            .ok_or(invalid("Carrier reinforcement ship identities exhausted"))?;
+                        child.side = roster.side;
+                        child.fleet_ship_id = Some(parent_ship.fleet_ship_id
+                            .ok_or(invalid("Carrier reinforcement lacks FleetShip identity"))?);
+                        child.motion.position = parent_ship.motion.position +
+                            (child.motion.position - carrier_source_position
+                                .ok_or(invalid("Carrier source position is absent"))?);
+                        child.motion.user_controlled = parent_permissions.user_controlled;
+                        match child.ship_type {
+                            8 => child.drone_carrier_id = Some(parent_ship.entity_id),
+                            19 => match &mut child.special {
+                                Some(NativeAuthoredShipSpecial::Striker { carrier, .. }) =>
+                                    carrier.carrier_id = Some(parent_ship.entity_id),
+                                _ => return Err(invalid("Carrier Striker lacks its source contract")),
+                            },
+                            _ => return Err(invalid("Carrier child has an invalid source type")),
+                        }
+                        if let Some(weapon) = &mut child.special_weapon {
+                            weapon.weapon_id = next_id;
+                            next_id = next_id.checked_add(1)
+                                .filter(|&id| id < i64::MAX)
+                                .ok_or(invalid("Carrier reinforcement weapon identities exhausted"))?;
+                        }
+                        if let Some(rank) = &mut child.weapon_rank_source {
+                            rank.stats.ship_id = child.entity_id;
+                            rank.stats.last_killed = 0;
+                            rank.stats.fleet_damage_done = 0;
+                            rank.fleet_owner_ship_id = parent_ship.entity_id;
+                        }
+                        let perception = self.authored_ship_perceptions.get(&source_id).copied()
+                            .or_else(|| self.fleet_templates.iter()
+                                .find(|entry| entry.ship.entity_id == source_id)
+                                .map(|entry| entry.perception))
+                            .ok_or(invalid("Carrier reinforcement child lacks source perception"))?;
+                        let vision = self.source_vision.get(&source_id).copied()
+                            .or_else(|| self.fleet_templates.iter()
+                                .find(|entry| entry.ship.entity_id == source_id)
+                                .map(|entry| entry.vision))
+                            .ok_or(invalid("Carrier reinforcement child lacks source vision"))?;
+                        let mut formation = self.source_formation.get(&source_id).copied()
+                            .or_else(|| self.fleet_templates.iter()
+                                .find(|entry| entry.ship.entity_id == source_id)
+                                .map(|entry| entry.formation))
+                            .ok_or(invalid("Carrier reinforcement child lacks source formation"))?;
+                        formation.offset += carrier_saved_offset
+                            .ok_or(invalid("Carrier saved formation is absent"))? -
+                            carrier_source_offset
+                                .ok_or(invalid("Carrier source formation is absent"))?;
+                        self.fleet.register_spawned_ship(NativeFleetShipValue {
+                            ship_id: child.entity_id,
+                            has_persistent_fleet_value: false,
+                            minerals_mined_this_level: 0,
+                        }).map_err(NativeSnapshotError::Fleet)?;
+                        self.authored_ship_perceptions.insert(child.entity_id, perception);
+                        self.source_vision.insert(child.entity_id, vision);
+                        self.source_formation.insert(child.entity_id, formation);
+                        self.source_squads[child_owner_index].members.push(child.entity_id);
+                        self.entities.push(NativeAuthoredEntity::Ship(child));
+                    }
+                    plan.squad_item_ids.push(child_item_id);
+                }
+            }
+        }
+        self.source_pool_item_count = Some(next_id);
+        Ok(())
     }
 
     /// An unassigned campaign reward is only a persistent fleet identity.
@@ -6547,6 +6875,14 @@ impl NativePhysicalScene {
         self.bind_exported_policy_ships()
             .map_err(NativePolicyOnlyLevelError::Snapshot)?;
         let dt = self.fixed_dt_seconds;
+        let mut reinforcements = setup.reinforcements;
+        self.materialize_saved_squad_reinforcements(&mut reinforcements)
+            .map_err(NativePolicyOnlyLevelError::Snapshot)?;
+        if let Some(frontier) = self.source_pool_item_count {
+            setup.entity_id_allocator.fetch_max(
+                frontier, std::sync::atomic::Ordering::Relaxed,
+            );
+        }
         // Campaign roster restoration retains vacant SavedSquad identities
         // but excludes them from the physical Level. Keep the source-side
         // identity just for validating authored mission references.
@@ -6673,7 +7009,7 @@ impl NativePhysicalScene {
             &authored_fire_tanks, dt, authored.campaign_dialogue,
         ).map_err(NativePolicyOnlyLevelError::InvalidScriptedCommands)?;
         authored.stage_reinforcements(
-            setup.reinforcements, dt, &vacant_squads, &loaded_squads,
+            reinforcements, dt, &vacant_squads, &loaded_squads,
         )
             .map_err(NativePolicyOnlyLevelError::InvalidReinforcements)?;
         if let Some(story) = authored.campaign_dialogue {
@@ -7290,10 +7626,45 @@ impl NativePhysicalScene {
             {
                 return Err(NativeSnapshotError::InvalidSavedSquadRoster);
             }
+            let shooting_index = squad.shooting_strategy.as_deref()
+                .and_then(|name| bees_hivemind::protocol::SHOOTING_STRATEGIES
+                    .iter().position(|&candidate| candidate == name));
+            let (shooting, cease_fire, should_chase, is_matching_speed, custom_color_rgb) =
+                if raw.schema_version >= 71 {
+                    let index = shooting_index
+                        .ok_or(NativeSnapshotError::InvalidSavedSquadRoster)?;
+                    let cease_fire = squad.cease_fire
+                        .ok_or(NativeSnapshotError::InvalidSavedSquadRoster)?;
+                    let should_chase = squad.should_chase
+                        .ok_or(NativeSnapshotError::InvalidSavedSquadRoster)?;
+                    let is_matching_speed = squad.is_matching_speed
+                        .ok_or(NativeSnapshotError::InvalidSavedSquadRoster)?;
+                    let has_color = squad.has_custom_color
+                        .ok_or(NativeSnapshotError::InvalidSavedSquadRoster)?;
+                    let color = match (has_color, squad.custom_color) {
+                        (true, Some(color)) if color.valid() => Some(color.rgb8()),
+                        (false, _) => None,
+                        _ => return Err(NativeSnapshotError::InvalidSavedSquadRoster),
+                    };
+                    (bees_hivemind::protocol::StrategyIdentity {
+                        id: (index + 1) as u8,
+                        name: bees_hivemind::protocol::SHOOTING_STRATEGIES[index],
+                    }, cease_fire, should_chase, is_matching_speed, color)
+                } else {
+                    let index = shooting_index.unwrap_or(0);
+                    (bees_hivemind::protocol::StrategyIdentity {
+                        id: (index + 1) as u8,
+                        name: bees_hivemind::protocol::SHOOTING_STRATEGIES[index],
+                    }, squad.cease_fire.unwrap_or(false),
+                    squad.should_chase.unwrap_or(false),
+                    squad.is_matching_speed.unwrap_or(false), None)
+                };
             let mut ships = Vec::with_capacity(squad.ships.len());
             for ship in squad.ships {
                 let offset = ship.offset.into_vec();
-                if ship.fleet_ship_id == 0 || !offset.is_finite() ||
+                if ship.fleet_ship_id == 0 || ship.max_health <= 0 ||
+                    ship.health < 0 || ship.health > ship.max_health ||
+                    !offset.is_finite() ||
                     offset.x.abs() > 4096.0 || offset.y.abs() > 4096.0 ||
                     !fleet_ship_ids.insert(ship.fleet_ship_id)
                 {
@@ -7303,6 +7674,8 @@ impl NativePhysicalScene {
                     fleet_ship_id: ship.fleet_ship_id,
                     ship_type: ship.ship_type,
                     is_dead: ship.is_dead,
+                    health: ship.health,
+                    max_health: ship.max_health,
                     offset,
                 });
             }
@@ -7311,6 +7684,11 @@ impl NativePhysicalScene {
                 side: squad.side,
                 order: squad.saved_squad_order as usize,
                 battles_fought: squad.battles_fought as u32,
+                shooting,
+                cease_fire,
+                should_chase,
+                is_matching_speed,
+                custom_color_rgb,
                 is_loaded_into_level: squad.is_loaded_into_level,
                 ships,
             });

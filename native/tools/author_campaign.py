@@ -112,33 +112,62 @@ def neptune_seize_mining_fields_match_source(scene: dict) -> bool:
                 for point in expected))
 
 
-def source_wave_types(wave, squads, ships, bee_side):
-    """Actual physical SavedSquad type sequence, preserving mixed veterans.
-
-    Missing source selections are allowed; an empty wave still fires its
-    authored story timer. Actual arrivals must belong to genuine source
-    squads and contain no duplicate physical ship IDs.
-    """
-    squad_ids = wave.get("squad_item_ids")
-    if not isinstance(squad_ids, list):
+def selected_wave_ids(wave):
+    if not isinstance(wave, dict) or (
+            "squad_item_ids" in wave and "saved_squad_ids" in wave):
         return None
-    fleet = []
+    field = "saved_squad_ids" if "saved_squad_ids" in wave else "squad_item_ids"
+    selected = wave.get(field)
+    return selected if isinstance(selected, list) else None
+
+
+def source_wave_types(wave, squads, ships, bee_side, roster=None):
+    """SavedSquad type sequence, preserving mixed veteran compositions.
+
+    Campaign selectors may name a persistent SavedSquad absent from the
+    captured live Level. The schema 70 roster supplies its real members.
+    """
+    groups = source_wave_groups(wave, squads, ships, bee_side, roster)
+    if groups is None:
+        return None
+    return [types[0] if len(set(types)) == 1 else None for types in groups]
+
+
+def source_wave_groups(wave, squads, ships, bee_side, roster=None):
+    """Return each selected squad's real member type sequence."""
+    selected_ids = selected_wave_ids(wave)
+    if selected_ids is None:
+        return None
+    saved_ids = "saved_squad_ids" in wave
+    groups = []
     seen = set()
-    for squad_id in squad_ids:
-        squad = squads.get(squad_id)
-        if squad is None or squad.get("side") != bee_side:
+    for squad_id in selected_ids:
+        if not saved_ids:
+            squad = squads.get(squad_id)
+            if squad is None or squad.get("side") != bee_side:
+                return None
+            members = squad_members(squad)
+            selected = [ships.get(ship_id) for ship_id in members]
+            if not members or any(ship_id in seen for ship_id in members) or any(
+                    ship is None or ship.get("side") != bee_side for ship in selected):
+                return None
+            seen.update(members)
+            groups.append([ship["ship_type"] for ship in selected])
+            continue
+        squad = roster.get(squad_id) if isinstance(roster, dict) else None
+        if (squad is None or squad.get("side") != bee_side or
+                squad.get("is_loaded_into_level") is not False):
             return None
-        members = squad_members(squad)
-        if not members or any(ship_id in seen for ship_id in members):
+        members = [ship for ship in squad.get("ships", [])
+                   if isinstance(ship, dict) and ship.get("is_dead") is False]
+        member_ids = [ship.get("fleet_ship_id") for ship in members]
+        if (not members or any(not isinstance(member_id, int) or member_id == 0
+                               for member_id in member_ids) or
+                any(member_id in seen for member_id in member_ids)):
             return None
-        seen.update(members)
-        selected = [ships.get(ship_id) for ship_id in members]
-        if any(ship is None or ship.get("side") != bee_side
-               for ship in selected):
-            return None
-        types = {ship["ship_type"] for ship in selected}
-        fleet.append(next(iter(types)) if len(types) == 1 else None)
-    return fleet
+        seen.update(member_ids)
+        groups.append([ship["ship_type"] for ship in members])
+    return groups
 
 
 def source_types_in_order(actual, required) -> bool:
@@ -218,7 +247,7 @@ def titania_beenoculars_waves_match_source(scene: dict, level: dict) -> bool:
     reserved_squads = set()
     for wave in waves:
         if not isinstance(wave, dict) or (
-                set(wave) - {"after_seconds", "squad_item_ids", "spawn", "entry"}):
+                set(wave) - {"after_seconds", "squad_item_ids", "saved_squad_ids", "spawn", "entry"}):
             return False
         delay = wave.get("after_seconds")
         if type(delay) not in (float, int) or not 0 < delay < float("inf"):
@@ -236,13 +265,19 @@ def titania_beenoculars_waves_match_source(scene: dict, level: dict) -> bool:
         if not titania_beenoculars_lane_matches_source(
                 wave, scene.get("bounds")):
             return False
-        group = wave.get("squad_item_ids")
+        group = selected_wave_ids(wave)
+        selector = "saved_squad_ids" if "saved_squad_ids" in wave else "squad_item_ids"
         if not isinstance(group, list) or any(
-                type(squad_id) is not int or squad_id in reserved_squads
+                type(squad_id) is not int or (selector, squad_id) in reserved_squads
                 for squad_id in group):
             return False
-        reserved_squads.update(group)
-        types = source_wave_types(wave, squads, ships, scene.get("bee_side"))
+        reserved_squads.update((selector, squad_id) for squad_id in group)
+        types = source_wave_types(
+            wave, squads, ships, scene.get("bee_side"),
+            {squad.get("saved_squad_id"): squad
+             for squad in scene.get("saved_squad_roster", [])
+             if isinstance(squad, dict)},
+        )
         if types is None:
             return False
         by_second.setdefault(second, []).extend(types)
@@ -252,10 +287,13 @@ def titania_beenoculars_waves_match_source(scene: dict, level: dict) -> bool:
     opening_ids = [squad["item_id"] for squad in scene.get("squads", [])
                    if isinstance(squad, dict) and
                    squad.get("side") == scene.get("bee_side") and
-                   squad.get("item_id") not in reserved_squads and
+                   ("squad_item_ids", squad.get("item_id")) not in reserved_squads and
                    squad_members(squad)]
     opening_types = source_wave_types(
-        {"squad_item_ids": opening_ids}, squads, ships, scene.get("bee_side")
+        {"squad_item_ids": opening_ids}, squads, ships, scene.get("bee_side"),
+        {squad.get("saved_squad_id"): squad
+         for squad in scene.get("saved_squad_roster", [])
+         if isinstance(squad, dict)},
     )
     return (opening_types is not None and
             len(opening_types) == len(set(opening_types)) and
@@ -296,7 +334,7 @@ def neptune_production_waves_match_source(scene: dict, level: dict) -> bool:
     by_second = {}
     for wave in waves:
         if (not isinstance(wave, dict) or
-                set(wave) - {"after_seconds", "squad_item_ids", "spawn", "entry"} or
+                set(wave) - {"after_seconds", "squad_item_ids", "saved_squad_ids", "spawn", "entry"} or
                 type(wave.get("after_seconds")) not in (int, float) or
                 not 0 < wave["after_seconds"] < float("inf") or
                 not same_point(wave.get("spawn"), spawn) or
@@ -305,7 +343,12 @@ def neptune_production_waves_match_source(scene: dict, level: dict) -> bool:
         second = round(wave["after_seconds"])
         if abs(wave["after_seconds"] - second) > 0.0001:
             return False
-        types = source_wave_types(wave, source_squads, source_ships, ai_side)
+        types = source_wave_types(
+            wave, source_squads, source_ships, ai_side,
+            {squad.get("saved_squad_id"): squad
+             for squad in scene.get("saved_squad_roster", [])
+             if isinstance(squad, dict)},
+        )
         if types is None:
             return False
         by_second.setdefault(second, []).extend(types)
@@ -1090,7 +1133,10 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                 wave for wave in waves if isinstance(wave, dict)
                 and wave.get("on_campaign_cue") == "pluto_scout_report_complete"
                 and source_wave_types(
-                    wave, source_squads, source_ships, args.player_side
+                    wave, source_squads, source_ships, args.player_side,
+                    {squad.get("saved_squad_id"): squad
+                     for squad in scene.get("saved_squad_roster", [])
+                     if isinstance(squad, dict)},
                 ) == [13]
             ]
             gunship_squad_id = (gunship_waves[0]["squad_item_ids"][0]
@@ -1135,10 +1181,15 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
             if isinstance(home, dict):
                 home = [home.get("x"), home.get("y")]
             bee_wave_authored = (len(bee_waves) == 1 and
-                isinstance(bee_waves[0].get("squad_item_ids"), list) and
-                1 <= len(bee_waves[0]["squad_item_ids"]) <= 9 and
+                isinstance(selected_wave_ids(bee_waves[0]), list) and
+                1 <= len(selected_wave_ids(bee_waves[0])) <= 9 and
                 source_types_in_order(
-                    source_wave_types(bee_waves[0], source_squads, source_ships, bee_side),
+                    source_wave_types(
+                        bee_waves[0], source_squads, source_ships, bee_side,
+                        {squad.get("saved_squad_id"): squad
+                         for squad in scene.get("saved_squad_roster", [])
+                         if isinstance(squad, dict)},
+                    ),
                     original_formation) and
                 isinstance(home, list) and len(home) == 2 and
                 all(type(value) in (int, float) for value in home) and
@@ -1247,24 +1298,25 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
             ai_side = 3 - args.player_side
             honeybees_and_hornets = (
                 len(combat) == 1 and
-                isinstance(combat[0].get("squad_item_ids"), list) and
-                1 <= len(combat[0]["squad_item_ids"]) <= 3 and
-                all(squad_id in source_squads and
-                    source_squads[squad_id].get("side") == ai_side and
-                    all(ship_id in source_ships for ship_id in
-                        squad_members(source_squads[squad_id]))
-                    for squad_id in combat[0]["squad_item_ids"]) and
+                isinstance(selected_wave_ids(combat[0]), list) and
+                1 <= len(selected_wave_ids(combat[0])) <= 3 and
                 source_types_in_order(
-                    source_wave_types(combat[0], source_squads, source_ships, ai_side),
+                    source_wave_types(
+                        combat[0], source_squads, source_ships, ai_side,
+                        {squad.get("saved_squad_id"): squad
+                         for squad in scene.get("saved_squad_roster", [])
+                         if isinstance(squad, dict)},
+                    ),
                     [14, 15, 15],
                 ) and all(
                     (group == [14]) or
                     (1 <= len(group) <= 3 and set(group) == {15})
-                    for group in [
-                        sorted(source_ships[ship_id]["ship_type"] for ship_id in
-                               squad_members(source_squads[squad_id]))
-                        for squad_id in combat[0]["squad_item_ids"]
-                    ]
+                    for group in source_wave_groups(
+                        combat[0], source_squads, source_ships, ai_side,
+                        {squad.get("saved_squad_id"): squad
+                         for squad in scene.get("saved_squad_roster", [])
+                         if isinstance(squad, dict)},
+                    )
                 )
             )
             homes = scene.get("starting_positions")
@@ -1390,7 +1442,11 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                 same_point(wave.get("spawn"), [325, -225]) and
                 same_point(wave.get("entry"), [200, -225]) and
                 source_types_in_order(source_wave_types(
-                    wave, source_squads, source_ships, 3 - args.player_side),
+                    wave, source_squads, source_ships, 3 - args.player_side,
+                    {squad.get("saved_squad_id"): squad
+                     for squad in scene.get("saved_squad_roster", [])
+                     if isinstance(squad, dict)},
+                ),
                     [15, 21, 16])
             )
             if (scene.get("native_game_schema") != 1 or
@@ -1651,7 +1707,11 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                 same_point(waves[0].get("spawn"),
                            [ai_home[0] + 100, ai_home[1]]) and
                 source_types_in_order(source_wave_types(
-                    waves[0], source_squads, ships, side),
+                    waves[0], source_squads, ships, side,
+                    {squad.get("saved_squad_id"): squad
+                     for squad in scene.get("saved_squad_roster", [])
+                     if isinstance(squad, dict)},
+                ),
                     [14, 21, 15, 22, 22])
             )
             if (scene.get("human_side") != args.player_side or
@@ -1769,7 +1829,11 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                     lane = ("upper" if same_route(wave, upper_spawn, upper_entry)
                             else "lower")
                     actual = source_wave_types(
-                        wave, source_squads, source_ships, scene.get("bee_side"))
+                        wave, source_squads, source_ships, scene.get("bee_side"),
+                        {squad.get("saved_squad_id"): squad
+                         for squad in scene.get("saved_squad_roster", [])
+                         if isinstance(squad, dict)},
+                    )
                     required = formations.get((when, lane))
                     if required is None or actual is None:
                         valid_waves = False

@@ -494,9 +494,10 @@ def _source_pluto_anomaly_reinforcements(
 
     ships = {ship.get("entity_id"): ship for ship in scene.get("ships", [])
         if is_int(ship.get("entity_id"), 1, (1 << 63) - 1)}
-    initial_bee_squads = {squad.get("item_id") for squad in scene.get("squads", [])
+    initial_bee_squads = {squad.get("saved_squad_id") for squad in scene.get("squads", [])
         if squad.get("side") == 3 - actors["player_side"] and
-        actors["Honeybee"] in squad.get("member_ids", [])}
+        actors["Honeybee"] in squad.get("member_ids", []) and
+        is_int(squad.get("saved_squad_id"), 1, (1 << 63) - 1)}
     if len(initial_bee_squads) != 1:
         raise ValueError("Original Pluto I needs one owning squad for its initial Honeybee")
     selected = (_source_saved_squad_selection(
@@ -521,7 +522,7 @@ def _source_pluto_anomaly_reinforcements(
         },
         {
             "on_campaign_cue": "pluto_gunship_briefing_complete",
-            "squad_item_ids": selected,
+            "saved_squad_ids": selected,
             "spawn": [bee_home[0], bee_home[1] + 50],
             "entry": bee_home,
         },
@@ -548,30 +549,50 @@ def _source_pluto_anomaly_reinforcements(
 
 def _source_saved_squad_selection(
     scene: dict, side: int, specs: list[tuple[str, int, bool, bool]],
-    excluded_item_ids: set[int] | None = None,
+    excluded_saved_squad_ids: set[int] | None = None,
 ) -> list[int]:
-    """Mirror Unity GetSquadByComposition over captured saved-squad order."""
+    """Mirror Unity GetSquadByComposition over the complete source save roster."""
     if (scene.get("schema_version", 0) >= 69 and
             any(type(squad.get("saved_squad_is_loaded_into_level")) is not bool
                 for squad in scene.get("squads", []))):
         raise ValueError("Unity source schema 69 must export SavedSquad loaded state")
-    ships = {ship.get("entity_id"): ship for ship in scene.get("ships", [])
-        if is_int(ship.get("entity_id"), 1, (1 << 63) - 1)}
+    roster = scene.get("saved_squad_roster")
+    if scene.get("schema_version", 0) >= 70 and not isinstance(roster, list):
+        raise ValueError("Unity source schema 70 must export the complete SavedSquad roster")
     candidates = []
-    for squad in scene.get("squads", []):
-        order = squad.get("saved_squad_order")
-        saved_id = squad.get("saved_squad_id")
-        members = [ships.get(ship_id) for ship_id in squad.get("member_ids", [])]
-        alive = [ship for ship in members if ship is not None and ship.get("health", 0) > 0]
-        types = {ship.get("ship_type") for ship in alive}
-        if (squad.get("side") != side or
-                squad.get("saved_squad_is_loaded_into_level") is True or
-                squad.get("item_id") in (excluded_item_ids or set()) or
-                not is_int(saved_id, 1, (1 << 63) - 1) or
-                not is_int(order, 0, (1 << 31) - 1) or
-                not alive or len(types) != 1):
-            continue
-        candidates.append((order, squad, next(iter(types)), len(alive)))
+    excluded = excluded_saved_squad_ids or set()
+    if isinstance(roster, list):
+        for squad in roster:
+            order = squad.get("saved_squad_order")
+            saved_id = squad.get("saved_squad_id")
+            alive = [ship for ship in squad.get("ships", [])
+                     if isinstance(ship, dict) and ship.get("is_dead") is False]
+            types = {ship.get("ship_type") for ship in alive}
+            if (squad.get("side") != side or
+                    squad.get("is_loaded_into_level") is not False or
+                    saved_id in excluded or
+                    not is_int(saved_id, 1, (1 << 63) - 1) or
+                    not is_int(order, 0, (1 << 31) - 1) or
+                    not alive or len(types) != 1):
+                continue
+            candidates.append((order, saved_id, next(iter(types)), len(alive)))
+    else:
+        ships = {ship.get("entity_id"): ship for ship in scene.get("ships", [])
+            if is_int(ship.get("entity_id"), 1, (1 << 63) - 1)}
+        for squad in scene.get("squads", []):
+            order = squad.get("saved_squad_order")
+            saved_id = squad.get("saved_squad_id")
+            members = [ships.get(ship_id) for ship_id in squad.get("member_ids", [])]
+            alive = [ship for ship in members if ship is not None and ship.get("health", 0) > 0]
+            types = {ship.get("ship_type") for ship in alive}
+            if (squad.get("side") != side or
+                    squad.get("saved_squad_is_loaded_into_level") is True or
+                    saved_id in excluded or
+                    not is_int(saved_id, 1, (1 << 63) - 1) or
+                    not is_int(order, 0, (1 << 31) - 1) or
+                    not alive or len(types) != 1):
+                continue
+            candidates.append((order, saved_id, next(iter(types)), len(alive)))
     candidates.sort(key=lambda row: row[0])
     if len({row[0] for row in candidates}) != len(candidates):
         raise ValueError("Original campaign saved squad order is ambiguous")
@@ -582,7 +603,7 @@ def _source_saved_squad_selection(
     for name, requested, can_fewer, can_more in specs:
         ship_type = ship_types.get(name)
         matches = [row for row in candidates
-            if row[1]["item_id"] not in selected_ids and row[2] == ship_type]
+            if row[1] not in selected_ids and row[2] == ship_type]
         chosen = next((row for row in matches if row[3] == requested), None)
         if chosen is None and can_fewer:
             chosen = next((row for row in matches if row[3] <= requested), None)
@@ -590,9 +611,35 @@ def _source_saved_squad_selection(
             chosen = next((row for row in matches if row[3] >= requested), None)
         if chosen is None:
             continue
-        selected.append(chosen[1]["item_id"])
-        selected_ids.add(chosen[1]["item_id"])
+        selected.append(chosen[1])
+        selected_ids.add(chosen[1])
     return selected
+
+
+def _source_saved_squad_veterans(
+    scene: dict, side: int, excluded: set[int] | None = None,
+) -> list[int]:
+    """Return source-order battle-tested reserves from the full save roster."""
+    excluded = excluded or set()
+    roster = scene.get("saved_squad_roster")
+    if isinstance(roster, list):
+        return [squad["saved_squad_id"] for squad in sorted(
+            roster, key=lambda row: row.get("saved_squad_order", -1),
+        ) if squad.get("side") == side and
+            squad.get("saved_squad_id") not in excluded and
+            squad.get("is_loaded_into_level") is False and
+            is_int(squad.get("saved_squad_id"), 1, (1 << 63) - 1) and
+            is_int(squad.get("battles_fought"), 1, (1 << 31) - 1) and
+            any(isinstance(ship, dict) and ship.get("is_dead") is False
+                for ship in squad.get("ships", []))]
+    return [squad["saved_squad_id"] for squad in sorted(
+        scene.get("squads", []), key=lambda row: row.get("saved_squad_order", -1),
+    ) if squad.get("side") == side and
+        squad.get("saved_squad_id") not in excluded and
+        squad.get("saved_squad_is_loaded_into_level") is not True and
+        is_int(squad.get("saved_squad_id"), 1, (1 << 63) - 1) and
+        is_int(squad.get("saved_squad_battles_fought"), 1, (1 << 31) - 1) and
+        squad.get("member_ids")]
 
 
 def _source_pluto_reinforcements_wave(scene: dict, player_side: int) -> list[dict]:
@@ -652,7 +699,7 @@ def _source_pluto_reinforcements_wave(scene: dict, player_side: int) -> list[dic
     selected = _source_saved_squad_selection(scene, 3 - player_side, blocks[1])
     return [{
         "on_campaign_cue": "pluto_reinforcements_combat_ready",
-        "squad_item_ids": selected,
+        "saved_squad_ids": selected,
         "spawn": [0, 316],
         "entry": home,
     }]
@@ -703,7 +750,7 @@ def _source_pluto_pushback_wave(scene: dict, player_side: int) -> list[dict]:
     spawn = [home[0] - approach[0], home[1] - approach[1]]
     selected = _source_saved_squad_selection(scene, 3 - player_side, specs)
     return [{"on_campaign_cue": "pluto_pushback_combat_ready",
-             "squad_item_ids": selected, "spawn": spawn, "entry": home}]
+             "saved_squad_ids": selected, "spawn": spawn, "entry": home}]
 
 
 def _source_pluto_evacuation_waves(scene: dict, player_side: int) -> list[dict]:
@@ -771,25 +818,19 @@ def _source_pluto_evacuation_waves(scene: dict, player_side: int) -> list[dict]:
                 for value in home)):
         raise ValueError("Original Pluto IV needs a finite source Bee starting position")
     enemy_side = 3 - player_side
-    veterans = [squad["item_id"] for squad in sorted(scene.get("squads", []),
-        key=lambda row: row.get("saved_squad_order", -1))
-        if squad.get("side") == enemy_side and
-        squad.get("saved_squad_is_loaded_into_level") is not True and
-        is_int(squad.get("saved_squad_id"), 1, (1 << 63) - 1) and
-        is_int(squad.get("saved_squad_battles_fought"), 1, (1 << 31) - 1) and
-        squad.get("member_ids")]
+    veterans = _source_saved_squad_veterans(scene, enemy_side)
     first_composition = _source_saved_squad_selection(
         scene, enemy_side, first_specs, set(veterans),
     )
     waves = [{"after_seconds": 0.1,
-              "squad_item_ids": veterans + first_composition,
+              "saved_squad_ids": veterans + first_composition,
               "spawn": [home[0], home[1] + 50], "entry": home}]
     for index, (delay, spawn, entry) in enumerate((
             (60, [-295, -195], [-185, -170]),
             (120, [395, 245], [180, 200]),
             (210, [home[0], home[1] + 50], home)), start=1):
         selected = _source_saved_squad_selection(scene, enemy_side, expected[index])
-        waves.append({"after_seconds": delay, "squad_item_ids": selected,
+        waves.append({"after_seconds": delay, "saved_squad_ids": selected,
                       "spawn": spawn, "entry": entry})
     return waves
 
@@ -880,21 +921,14 @@ def _source_neptune_production_waves(scene: dict, player_side: int) -> list[dict
             scene, enemy_side, specs, selected_ids,
         )
         selected_ids.update(selected)
-        waves.append({"after_seconds": delay, "squad_item_ids": selected,
+        waves.append({"after_seconds": delay, "saved_squad_ids": selected,
                       "spawn": [home[0] + 100, home[1]], "entry": home})
-    veterans = [squad["item_id"] for squad in sorted(scene.get("squads", []),
-        key=lambda row: row.get("saved_squad_order", -1))
-        if squad.get("side") == enemy_side and
-        squad["item_id"] not in selected_ids and
-        squad.get("saved_squad_is_loaded_into_level") is not True and
-        is_int(squad.get("saved_squad_id"), 1, (1 << 63) - 1) and
-        is_int(squad.get("saved_squad_battles_fought"), 1, (1 << 31) - 1) and
-        squad.get("member_ids")]
+    veterans = _source_saved_squad_veterans(scene, enemy_side, selected_ids)
     selected = _source_saved_squad_selection(
         scene, enemy_side, expected[3], selected_ids | set(veterans),
     )
     waves.append({"after_seconds": 480,
-                  "squad_item_ids": veterans + selected,
+                  "saved_squad_ids": veterans + selected,
                   "spawn": [home[0] + 100, home[1]], "entry": home})
     return waves
 
@@ -1000,21 +1034,14 @@ def _source_uranus_defensive_waves(scene: dict, player_side: int) -> list[dict]:
         for index, entry, spawn in deployments:
             veterans = []
             if delay == 540 and index == 5:
-                veterans = [squad["item_id"] for squad in sorted(scene.get("squads", []),
-                    key=lambda row: row.get("saved_squad_order", -1))
-                    if squad.get("side") == enemy_side and
-                    squad["item_id"] not in used and
-                    squad.get("saved_squad_is_loaded_into_level") is not True and
-                    is_int(squad.get("saved_squad_id"), 1, (1 << 63) - 1) and
-                    is_int(squad.get("saved_squad_battles_fought"), 1, (1 << 31) - 1) and
-                    squad.get("member_ids")]
+                veterans = _source_saved_squad_veterans(scene, enemy_side, used)
             selected = _source_saved_squad_selection(
                 scene, enemy_side, expected[index], used | set(veterans),
             )
             used.update(veterans)
             used.update(selected)
             waves.append({"after_seconds": delay,
-                          "squad_item_ids": veterans + selected,
+                          "saved_squad_ids": veterans + selected,
                           "spawn": spawn, "entry": entry})
     return waves
 
@@ -1076,7 +1103,7 @@ def _source_uranus_new_threat_wave(scene: dict, player_side: int) -> list[dict]:
                 for value in home)):
         raise ValueError("Original Uranus III needs a finite source Bee starting position")
     selected = _source_saved_squad_selection(scene, 3 - player_side, specs)
-    return [{"after_seconds": 60, "squad_item_ids": selected,
+    return [{"after_seconds": 60, "saved_squad_ids": selected,
              "spawn": [home[0] + 100, home[1]], "entry": home}]
 
 
@@ -1109,7 +1136,7 @@ def _source_titania_minesweeper_wave(scene: dict, player_side: int) -> list[dict
     if specs != expected:
         raise ValueError("Unity Titania I source reinforcement composition changed")
     selected = _source_saved_squad_selection(scene, 3 - player_side, specs)
-    return [{"after_seconds": 90, "squad_item_ids": selected,
+    return [{"after_seconds": 90, "saved_squad_ids": selected,
              "spawn": [325, -225], "entry": [200, -225]}]
 
 

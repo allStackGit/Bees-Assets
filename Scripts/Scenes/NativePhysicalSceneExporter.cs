@@ -530,6 +530,9 @@ internal static class NativePhysicalSceneExporter
     {
         public long saved_squad_id;
         public int side, saved_squad_order, battles_fought;
+        public string name, shooting_strategy;
+        public bool cease_fire, should_chase, is_matching_speed, has_custom_color;
+        public Color custom_color;
         public bool is_loaded_into_level;
         public List<SourceSavedSquadShip> ships = new List<SourceSavedSquadShip>();
     }
@@ -538,7 +541,7 @@ internal static class NativePhysicalSceneExporter
     private sealed class SourceSavedSquadShip
     {
         public long fleet_ship_id;
-        public int ship_type;
+        public int ship_type, health, max_health;
         public bool is_dead;
         public Vector2 offset;
     }
@@ -826,6 +829,14 @@ internal static class NativePhysicalSceneExporter
                 side = squad.Side,
                 saved_squad_order = order,
                 battles_fought = squad.Stats != null ? squad.Stats.BattlesFought : 0,
+                name = squad.Name,
+                shooting_strategy = Utilities.ConvertShootingStrategyTypeToName[
+                    squad.ChosenShootingStrategy],
+                cease_fire = squad.CeaseFire,
+                should_chase = squad.IsSetToChase,
+                is_matching_speed = squad.IsMatchingSpeed,
+                has_custom_color = squad.HasCustomColor,
+                custom_color = squad.Color,
                 is_loaded_into_level = squad.IsLoadedIntoLevel,
             };
             foreach (SquadShip member in squad.GetSquadShips())
@@ -839,6 +850,8 @@ internal static class NativePhysicalSceneExporter
                     fleet_ship_id = member.FleetId,
                     ship_type = (int)member.ShipType,
                     is_dead = ship.IsDead,
+                    health = ship.Health,
+                    max_health = ship.MaxHealth,
                     offset = member.Offset,
                 });
             }
@@ -850,7 +863,7 @@ internal static class NativePhysicalSceneExporter
     [Serializable]
     private sealed class PhysicalScene
     {
-        public int schema_version = 70;
+        public int schema_version = 71;
         public SourceTargetingContext targeting_context;
         public int source_frame_count = Time.frameCount;
         // Stage.Pool.ItemCount is the source's shared next-identity
