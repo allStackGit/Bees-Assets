@@ -1378,7 +1378,6 @@ def run_local_inference_owner(directory: Path) -> int:
     def add_stage(**values):
         with stage_lock:
             stage_totals.update(values)
-    recent_forward_seconds = 0.004
     metrics_path = os.environ.get("BEES_LOCAL_INFERENCE_METRICS_PATH")
     metrics_job = os.environ.get("BEES_HUB_WAN_JOB_ID")
     last_metric_at = 0.0
@@ -1755,7 +1754,7 @@ def run_local_inference_owner(directory: Path) -> int:
     def account(completed,count,rows,refused,started,finished):
         nonlocal batches, requests, agents, inference_seconds
         nonlocal total_batches, total_requests, total_agents, total_refusals
-        nonlocal total_inference_seconds, recent_forward_seconds
+        nonlocal total_inference_seconds
         batches += completed
         requests += count
         agents += rows
@@ -1777,7 +1776,6 @@ def run_local_inference_owner(directory: Path) -> int:
             service_intervals[:] = sorted(merged)
             inference_seconds += max(0.,elapsed)
             total_inference_seconds += max(0.,elapsed)
-            recent_forward_seconds = 0.9*recent_forward_seconds+0.1*max(0.,finished-started)
         oldest = min((item[3] for item in active.values()),default=time.perf_counter())
         service_intervals[:] = [(max(a,oldest),b) for a,b in service_intervals if b>oldest]
 

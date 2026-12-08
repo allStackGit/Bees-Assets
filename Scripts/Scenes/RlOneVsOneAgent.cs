@@ -81,6 +81,8 @@ internal sealed class RlOneVsOneAgent : Agent
     private const int HealingPerSuccessfulAction = 50;
 
     private static readonly List<RlOneVsOneAgent> Instances = new List<RlOneVsOneAgent>();
+    private static readonly Dictionary<Level, List<RlOneVsOneAgent>> ArenaInstances =
+        new Dictionary<Level, List<RlOneVsOneAgent>>();
     private static readonly Dictionary<Ship, RlOneVsOneAgent> ShipControllers =
         new Dictionary<Ship, RlOneVsOneAgent>();
     private static readonly Dictionary<Ship, Vector4> ShipCommunications = new Dictionary<Ship, Vector4>();
@@ -102,6 +104,8 @@ internal sealed class RlOneVsOneAgent : Agent
 
     private Stage _stage;
     private Level _level;
+    private bool _instanceRegistered;
+    private Level _indexedArena;
     private Ship _ship;
     private int _side;
     private int _teamId;
@@ -405,6 +409,7 @@ internal sealed class RlOneVsOneAgent : Agent
         agent._level = level;
         agent._side = side;
         agent._teamId = teamId;
+        agent.IndexArenaInstance();
         IncrementAgentCount(level, side, teamId);
     }
 
@@ -495,10 +500,27 @@ internal sealed class RlOneVsOneAgent : Agent
         _agentGroup?.RegisterAgent(this);
     }
 
+    private void IndexArenaInstance()
+    {
+        // AddComponent may initialize the Agent before CreateAgent assigns
+        // its arena. Both paths call this method; register exactly once.
+        if (!_instanceRegistered || _level == null || !ReferenceEquals(_indexedArena, null))
+            return;
+        if (!ArenaInstances.TryGetValue(_level, out var agents))
+        {
+            agents = new List<RlOneVsOneAgent>();
+            ArenaInstances.Add(_level, agents);
+        }
+        agents.Add(this);
+        _indexedArena = _level;
+    }
+
     public override void Initialize()
     {
         ResetWeaponAimDirections();
         Instances.Add(this);
+        _instanceRegistered = true;
+        IndexArenaInstance();
         if (FullTeamReturns)
         {
             // One ledger per actual group, including periods with no living policy ship.
@@ -517,6 +539,18 @@ internal sealed class RlOneVsOneAgent : Agent
     protected override void OnDisable()
     {
         Instances.Remove(this);
+        _instanceRegistered = false;
+        // Unity's destroyed-object null comparison must not suppress removal.
+        if (!ReferenceEquals(_indexedArena, null))
+        {
+            if (ArenaInstances.TryGetValue(_indexedArena, out var agents))
+            {
+                agents.Remove(this);
+                if (agents.Count == 0)
+                    ArenaInstances.Remove(_indexedArena);
+            }
+            _indexedArena = null;
+        }
         RlOneVsOneEpisodeCoordinator.TsvRewardOccurred -= HandleTsvRewardOccurred;
         RlOneVsOneEpisodeCoordinator.EconomicRewardOccurred -= HandleEconomicRewardOccurred;
         RlOneVsOneEpisodeCoordinator.EpisodeEnded -= HandleEpisodeEnded;
@@ -592,9 +626,11 @@ internal sealed class RlOneVsOneAgent : Agent
         using var profile = global::RlTrainingStageProfile.Measure(global::RlTrainingStageProfile.Stage.AgentFixedUpdate);
         decisions.Clear();
         ProvisionArenaAgents(level.Stage, level, level.SimulationFixedUpdates);
-        for (int i = 0; i < Instances.Count; i++)
+        if (!ArenaInstances.TryGetValue(level, out var agents))
+            return;
+        for (int i = 0; i < agents.Count; i++)
         {
-            var agent = Instances[i];
+            var agent = agents[i];
             if (agent == null || agent._level != level || !agent.isActiveAndEnabled)
                 continue;
             RlMlAgentsArenaExchange.IncrementAgentStep(agent);

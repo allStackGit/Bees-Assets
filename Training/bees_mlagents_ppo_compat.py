@@ -12061,6 +12061,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             if (chunks and sum(part[0] for part in chunks)==buffer_length
                     and all(BufferKey.MASKS in part[1] for part in chunks)):
                 loss_masks = np.concatenate([part[1][BufferKey.MASKS] for part in chunks])
+            del chunks
             normalized_advantages = _normalize_poca_advantages(
                 self.policy, update_buffer, write_back=False,
                 groupmate_counts=counts,loss_masks=loss_masks)
