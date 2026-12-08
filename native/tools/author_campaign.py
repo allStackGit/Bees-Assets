@@ -101,6 +101,17 @@ def same_point(actual, expected) -> bool:
                 for a, b in zip(actual, expected)))
 
 
+def neptune_seize_mining_fields_match_source(scene: dict) -> bool:
+    """Match Neptune I's five code-positioned ore fields exactly."""
+    fields = scene.get("mining_asteroids")
+    expected = ([80, 300], [-320, -245], [-270, 390],
+                [-20, -175], [155, -120])
+    return (isinstance(fields, list) and len(fields) == len(expected) and
+            all(sum(same_point(field.get("position"), point)
+                    for field in fields if isinstance(field, dict)) == 1
+                for point in expected))
+
+
 def source_wave_types(wave, squads, ships, bee_side):
     """Actual physical SavedSquad type sequence, preserving mixed veterans.
 
@@ -1461,7 +1472,7 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
             if (scene.get("human_side") != args.player_side or
                     scene.get("activate_hivemind") is not False or
                     scene.get("activate_mining") is not True or
-                    len(scene.get("mining_asteroids") or []) != 5 or
+                    not neptune_seize_mining_fields_match_source(scene) or
                     not isinstance(run.get("hivemind"), dict) or
                     run["hivemind"].get("issue_source_commands") is not True or
                     level.get("campaign_dialogue") is not None or

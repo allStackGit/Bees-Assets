@@ -6152,9 +6152,23 @@ impl NativePhysicalScene {
                     // The source rescue protects five actual mining
                     // asteroid fields. They belong to the common physics
                     // and economic system used by training and live play.
-                    self.entities.iter().filter(|entity| matches!(
-                        entity, NativeAuthoredEntity::MiningAsteroid { .. }
-                    )).count() != 5 ||
+                    !{
+                        let expected = [
+                            Vec2::new(80.0, 300.0),
+                            Vec2::new(-320.0, -245.0),
+                            Vec2::new(-270.0, 390.0),
+                            Vec2::new(-20.0, -175.0),
+                            Vec2::new(155.0, -120.0),
+                        ];
+                        let actual = self.entities.iter().filter_map(|entity| match entity {
+                            NativeAuthoredEntity::MiningAsteroid { body, .. } =>
+                                Some(body.pose.position),
+                            _ => None,
+                        }).collect::<Vec<_>>();
+                        actual.len() == expected.len() && expected.iter().all(|point|
+                            actual.iter().filter(|candidate|
+                                candidate.unity_equal(*point)).count() == 1)
+                    } ||
                     setup.groups.is_some() || setup.survival.is_some() ||
                     setup.demolition.is_some() || setup.escort.is_some() ||
                     setup.extraction.is_some() =>
