@@ -3515,7 +3515,7 @@ impl NativeSoftwareRenderer {
                 bottom_right: Vec2::new(start.x.max(point.x), start.y.min(point.y)),
             });
         }
-        if !self.fog_visible_at(view, point) { return None; }
+        if mode != Mode::Mining && !self.fog_visible_at(view, point) { return None; }
         if mode == Mode::Mining {
             let radius = tactical_hud::OBSTACLE_TARGET_TOLERANCE_PIXELS / self.camera.pixels_per_unit;
             return Some(Action::Mining { asteroid_id:
@@ -3568,8 +3568,10 @@ impl NativeSoftwareRenderer {
             let exact = body.primary_overlaps_circle(point, 0.0);
             if !exact && (radius <= 0.0 || !body.primary_overlaps_circle(point, radius)) { return None; }
             let position = view.combat.mining_asteroid_position(obstacle.entity_id)?;
-            self.fog_visible_at(view, position)
-                .then_some((!exact, (position - point).length_squared(), obstacle.entity_id))
+            // MiningAsteroid colliders remain active beneath the source fog
+            // overlay, and Unity's right-click Physics2D raycast can select
+            // them there. Fog still gates ship selection at each ship hull.
+            Some((!exact, (position - point).length_squared(), obstacle.entity_id))
         }).min_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)))
             .map(|(_, _, id)| id)
     }
@@ -3624,7 +3626,7 @@ impl NativeSoftwareRenderer {
         use bees_gameplay::player_inputs::NativePlayerSupportAction as Action;
         use bees_sim::combat_world::{BEEHIVE_TYPE, WARP_GATE_TYPE};
 
-        if !point.is_finite() || !self.fog_visible_at(view, point) { return None; }
+        if !point.is_finite() { return None; }
         let side = view.roster.get(*self.selection.squads().first()?)?.side;
         let mut direct = None;
         let mut nearby_enemy = None;
