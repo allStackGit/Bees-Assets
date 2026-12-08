@@ -213,6 +213,7 @@ class ArenaFrameCodec:
         self._expected = {}
 
     def decode(self, boundary, request):
+        from mlagents_envs.base_env import DecisionSteps, TerminalSteps
         from mlagents_envs.rpc_utils import behavior_spec_from_proto, steps_from_proto
 
         if (not 0 <= boundary.arena < self.arena_count
@@ -236,11 +237,15 @@ class ArenaFrameCodec:
         result = {}
         expected = {}
         for name, agents in infos.items():
-            if not agents.value:
-                continue
-            if name not in specs:
+            if agents.value and name not in specs:
                 raise ArenaProtocolError("Unregistered arena behavior: " + name)
-            decision, terminal = steps_from_proto(agents.value, specs[name])
+        # Match UnityEnvironment._update_state: even an absent behavior
+        # must see the frame's stats (including terminal team returns).
+        for name, spec in specs.items():
+            if name in infos and infos[name].value:
+                decision, terminal = steps_from_proto(infos[name].value, spec)
+            else:
+                decision, terminal = DecisionSteps.empty(spec), TerminalSteps.empty(spec)
             result[name] = (decision, terminal)
             if len(decision):
                 ids = tuple(map(int, decision.agent_id))
@@ -478,7 +483,18 @@ class ArenaRpcServer:
         self._on_loop(enable)
 
     def reply(self, boundary, response):
-        self._on_loop(self.router.reply, boundary, response)
+        # The communicator already validated the codec and slab ownership.
+        # Do not block it on another future while the server resumes Unity.
+        def complete():
+            try:
+                self.router.reply(boundary, response)
+            except ArenaProtocolError:
+                # Fail the player generation, not just one ambiguous frame.
+                self.router.close()
+
+        if not self._thread.is_alive():
+            raise ArenaTransportClosed("Arena RPC server stopped.")
+        self._loop.call_soon_threadsafe(complete)
 
     def stop(self, grace=0):
         if self._thread.is_alive():
