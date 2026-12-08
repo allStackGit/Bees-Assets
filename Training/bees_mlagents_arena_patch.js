@@ -126,6 +126,74 @@ const RPC=`
         private readonly HashSet<int> m_BeesResetArenas = new HashSet<int>();
         private UnityMessageProto m_BeesResetReply;
         private int m_BeesTaggedArenaCount;
+        private bool m_BeesCompactObservations;
+        private const int BeesObservationWidth = 7743;
+        private const int BeesObservationBlocks = (BeesObservationWidth + 31) / 32;
+        private const int BeesObservationHeader = 4 + (BeesObservationBlocks + 7) / 8;
+        private byte[] m_BeesObservationBytes;
+        private int[] m_BeesObservationBits;
+
+        // Same 32-float block convention used by the learner's retained
+        // observation table. The private tagged protocol keeps the vendor
+        // observation spec intact and negotiates this encoding explicitly.
+        // No protobuf float array is constructed for a sparse vector.
+        private ObservationProto BeesArenaObservation(ISensor sensor)
+        {
+            if (!m_BeesCompactObservations || m_BeesCaptureArena < 0 ||
+                !(sensor is VectorSensor vector) || sensor.GetType() != typeof(VectorSensor))
+                return sensor.GetObservationProto(m_ObservationWriter);
+            var spec = sensor.GetObservationSpec();
+            if (spec.Shape.Length != 1 || spec.Shape[0] != BeesObservationWidth)
+                return sensor.GetObservationProto(m_ObservationWriter);
+            var values = vector.GetObservations();
+            if (values.Count != BeesObservationWidth)
+                return sensor.GetObservationProto(m_ObservationWriter);
+            if (m_BeesObservationBytes == null)
+            {
+                m_BeesObservationBytes = new byte[BeesObservationHeader + BeesObservationBlocks * 128];
+                m_BeesObservationBits = new int[32];
+            }
+            var bytes = m_BeesObservationBytes;
+            var bits = m_BeesObservationBits;
+            Array.Clear(bytes, 0, BeesObservationHeader);
+            bytes[0] = 66; bytes[1] = 66; bytes[2] = 79; bytes[3] = 49; // BBO1
+            int cursor = BeesObservationHeader;
+            for (int block = 0; block < BeesObservationBlocks; block++)
+            {
+                int first = block * 32;
+                int count = Math.Min(32, BeesObservationWidth - first);
+                int occupied = 0;
+                for (int i = 0; i < count; i++)
+                {
+                    int value = BitConverter.SingleToInt32Bits(values[first + i]);
+                    bits[i] = value;
+                    occupied |= value;
+                }
+                if (occupied == 0) continue;
+                if (cursor + 128 >= BeesObservationWidth * 4)
+                    return sensor.GetObservationProto(m_ObservationWriter);
+                bytes[4 + block / 8] |= (byte)(1 << (block % 8));
+                for (int i = 0; i < 32; i++)
+                {
+                    uint value = i < count ? unchecked((uint)bits[i]) : 0;
+                    bytes[cursor++] = (byte)value;
+                    bytes[cursor++] = (byte)(value >> 8);
+                    bytes[cursor++] = (byte)(value >> 16);
+                    bytes[cursor++] = (byte)(value >> 24);
+                }
+            }
+            var result = new ObservationProto
+            {
+                CompressedData = ByteString.CopyFrom(bytes, 0, cursor),
+                CompressionType = CompressionTypeProto.None,
+                Name = sensor.GetName(),
+                ObservationType = (ObservationTypeProto)spec.ObservationType
+            };
+            result.Shape.Add(BeesObservationWidth);
+            for (int i = 0; i < spec.DimensionProperties.Length; i++)
+                result.DimensionProperties.Add((int)spec.DimensionProperties[i]);
+            return result;
+        }
         private bool m_BeesArenaEnabled;
 
         internal void BeesArenaEnable() { m_BeesArenaEnabled = true; }
@@ -213,6 +281,8 @@ const RPC=`
             if (arenaCount < 1 || arenaCount > 16 || m_BeesTaggedArenaCount != 0)
                 throw new InvalidOperationException("Invalid tagged arena population.");
             m_BeesTaggedArenaCount = arenaCount;
+            m_BeesCompactObservations = Academy.Instance.EnvironmentParameters.GetWithDefault(
+                "bees_arena_compact_observations", 0f) == 1f;
         }
 
         [UnityEngine.Scripting.Preserve]
@@ -511,10 +581,14 @@ function patchSources(directory) {
         if(sha(bytes)!==expected)throw Error('Unsupported ML-Agents source: '+name);
         original[name]=bytes.toString('utf8');
     }
+    const rpc=original['Runtime/Communicator/RpcCommunicator.cs'];
+    const observationAnchor='var obsProto = sensor.GetObservationProto(m_ObservationWriter);';
+    if(rpc.split(observationAnchor).length!==2)
+        throw Error('ML-Agents sensor serialization anchor changed.');
     return {
         'Runtime/Agent.cs':insert(original['Runtime/Agent.cs'],'        void SendInfo()\n',AGENT),
         'Runtime/Academy.cs':insert(original['Runtime/Academy.cs'],'        public void EnvironmentStep()\n',ACADEMY),
-        'Runtime/Communicator/RpcCommunicator.cs':insert(original['Runtime/Communicator/RpcCommunicator.cs'],'        public void DecideBatch()\n',RPC)
+        'Runtime/Communicator/RpcCommunicator.cs':insert(rpc.replace(observationAnchor,'var obsProto = BeesArenaObservation(sensor);'),'        public void DecideBatch()\n',RPC)
             .replace('public void DecideBatch()\n        {','public void DecideBatch()\n        {\n            if (m_BeesArenaEnabled) return;')
             .replace('public void Dispose()\n        {','public void Dispose()\n        {\n            if (BeesArenaExchangePending)\n            {\n                m_BeesArenaFrame?.Call.Dispose();\n                m_BeesArenaFrame = null;\n                foreach (var frame in m_BeesTaggedFrames.Values) frame.Call.Dispose();\n                m_BeesTaggedFrames.Clear();\n                m_IsOpen = false;\n            }'),
     };
