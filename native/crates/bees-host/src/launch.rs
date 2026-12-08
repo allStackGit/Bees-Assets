@@ -4819,6 +4819,7 @@ fn run_session_with_freeplay_access(
             let fleets = available.iter().collect::<Vec<_>>();
             let selection = choose_saved_freeplay_deployment(
                 &config_path, &level, &fleets, freeplay, unlocked_factions, restart.preferred_player_side,
+                None,
             )?;
             let (source, output) = match selection {
                 SavedFreeplaySelection::Cancelled => break,
@@ -9680,7 +9681,7 @@ fn freeplay_faction_unlocked(unlocked: [bool; 2], side: i32) -> bool {
 fn choose_saved_freeplay_deployment(
     source: &Path, saved: &SavedFreeplayLevel, fleets: &[&recorded_library::RecordedBattle],
     access: Option<&FreeplayRosterAccess<'_>>, unlocked_factions: [bool; 2],
-    preferred_side: Option<i32>,
+    preferred_side: Option<i32>, visible_ship_types: Option<&[Option<Vec<u8>>; 2]>,
 ) -> Result<SavedFreeplaySelection, Box<dyn Error>> {
     if preferred_side.is_some_and(|side| !freeplay_faction_unlocked(unlocked_factions, side)) {
         return Err(invalid("the requested FreePlay faction is still locked").into());
@@ -9730,6 +9731,11 @@ fn choose_saved_freeplay_deployment(
         if scene.activate_mining.unwrap_or(false) { "Yes" } else { "No" },
     );
     if let Some(enemy_side) = commander.map(|side| 3 - side) {
+        let visible = visible_ship_types
+            .and_then(|by_side| by_side.get((enemy_side - 1) as usize))
+            .and_then(Option::as_deref);
+        let visible_set = visible.map(|types|
+            types.iter().copied().collect::<HashSet<_>>());
         let mut reinforcement_counts = Vec::<(String, BTreeMap<String, usize>)>::new();
         let mut deferred_ship_wave = HashMap::new();
         for wave in &level.reinforcements {
@@ -9748,9 +9754,19 @@ fn choose_saved_freeplay_deployment(
             reinforcement_counts.push((arrival, BTreeMap::new()));
         }
         let mut enemy_counts = BTreeMap::<String, usize>::new();
+        if let Some(types) = visible {
+            for &ship_type in types {
+                if let Some(hull) = assets.ship_catalog().by_type(ship_type) {
+                    enemy_counts.entry(hull.name.clone()).or_default();
+                }
+            }
+        }
         for entity in &scene.entities {
             let bees_host::scene_builder::NativeAuthoredEntity::Ship(ship) = entity else { continue; };
             if ship.side != enemy_side || ship.vitals.is_dead() { continue; }
+            if visible_set.as_ref().is_some_and(|types| !types.contains(&ship.ship_type)) {
+                continue;
+            }
             let name = assets.ship_catalog().by_type(ship.ship_type)
                 .map_or("Unknown", |hull| hull.name.as_str());
             if let Some(&wave_index) = deferred_ship_wave.get(&ship.entity_id) {
@@ -12977,7 +12993,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                 if let Some((level, source)) = named {
                     return match choose_saved_freeplay_deployment(
                         &source, level, &saved_fleet_sources, freeplay_access.as_ref(),
-                        random_freeplay_factions, None,
+                        random_freeplay_factions, None, Some(&freeplay_visible_ships),
                     )? {
                         SavedFreeplaySelection::Cancelled => Ok(()),
                         SavedFreeplaySelection::Original => run_library_quick_battle_with_freeplay(
@@ -13036,7 +13052,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                     };
                     let (source, output) = match choose_saved_freeplay_deployment(
                         source, &saved, &saved_fleet_sources, freeplay_access.as_ref(),
-                        random_freeplay_factions, None,
+                        random_freeplay_factions, None, Some(&freeplay_visible_ships),
                     )? {
                         SavedFreeplaySelection::Cancelled => return Ok(()),
                         SavedFreeplaySelection::Original => (source.clone(), stage_generated_library_round(
