@@ -137,6 +137,9 @@ internal static class RlOneVsOneTrainingBootstrap
     // settings are read from the owning Level, including mid-battle spawns.
     internal static RlOneVsOneTrainingOptions CurrentOptions => RuntimeOptions;
     internal static RlOneVsOneTrainingOptions OptionsFor(Level level) =>
+        RlOneVsOnePerArenaMatchups.PreparedOptionsFor(level) ?? ScenarioOptionsFor(level);
+
+    internal static RlOneVsOneTrainingOptions ScenarioOptionsFor(Level level) =>
         _curriculumOptions != null && level != null && ArenaCurricula.TryGetValue(level, out var state)
             ? _curriculumOptions[state.Scenario - 1] : RuntimeOptions;
 
@@ -277,6 +280,7 @@ internal static class RlOneVsOneTrainingBootstrap
     // a new map, fleet, timeout or any ship observations are initialized.
     internal static bool PrepareCurriculumEpisode(Level level)
     {
+        RlOneVsOnePerArenaMatchups.ClearPreparedOptions(level);
         if (_curriculum == null)
         {
             return false;

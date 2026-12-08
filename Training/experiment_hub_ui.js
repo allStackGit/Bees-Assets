@@ -5234,7 +5234,8 @@ document.addEventListener('DOMContentLoaded', () => {
         const flag=beesFlag(field);
         const find=name=>args.find(arg=>arg.split('=')[0].toLowerCase()===name);
         const existing=find(flag)||
-            (['--rl-map-size-min','--rl-map-size-max'].includes(flag)?find('--rl-map-size'):null);
+            (['--rl-map-size-min','--rl-map-size-max'].includes(flag)?find('--rl-map-size'):
+            ['--rl-ships-per-side-min','--rl-ships-per-side-max'].includes(flag)?find('--rl-ships-per-side'):null);
         if(!existing)return field.default;
         const index=existing.indexOf('=');
         const raw=index<0?'true':existing.slice(index+1);
@@ -5292,6 +5293,12 @@ document.addEventListener('DOMContentLoaded', () => {
             }
             if(changes.has('--rl-map-size-min')||changes.has('--rl-map-size-max'))
                 inherited.delete('--rl-map-size');
+            if(changes.has('--rl-ships-per-side')) {
+                inherited.delete('--rl-ships-per-side-min');
+                inherited.delete('--rl-ships-per-side-max');
+            }
+            if(changes.has('--rl-ships-per-side-min')||changes.has('--rl-ships-per-side-max'))
+                inherited.delete('--rl-ships-per-side');
             for(const [key,arg] of changes)inherited.set(key,arg);
             const end=start+stage.steps;
             rows[i].querySelector('[data-stage-preview]').textContent=
@@ -5556,13 +5563,15 @@ document.addEventListener('DOMContentLoaded', () => {
         if(project==='bees_native'&&beesEnv.size) {
             const previous=parameters.environment_args||[];
             const fixed='--rl-map-size',lo='--rl-map-size-min',hi='--rl-map-size-max';
+            const shipFixed='--rl-ships-per-side',shipLo='--rl-ships-per-side-min',shipHi='--rl-ships-per-side-max';
+            const hasShipRange=beesEnv.has(shipLo)&&beesEnv.has(shipHi);
             const existing=new Set(previous.map(arg=>arg.split('=')[0].toLowerCase()));
             const args=previous.filter(arg=>{
                 const flag=arg.split('=')[0].toLowerCase();
-                return !beesEnv.has(flag)&&flag!==fixed;
+                return !beesEnv.has(flag)&&flag!==fixed&&(!hasShipRange||flag!==shipFixed);
             });
             for(const [flag,{value,field}] of beesEnv) {
-                if(flag===lo||flag===hi)continue;
+                if(flag===lo||flag===hi||hasShipRange&&(flag===shipLo||flag===shipHi))continue;
                 if(value!==field.default||existing.has(flag))args.push(flag+'='+String(value));
             }
             const min=beesEnv.get(lo)?.value,max=beesEnv.get(hi)?.value;
@@ -5571,6 +5580,13 @@ document.addEventListener('DOMContentLoaded', () => {
                 if(min!==max)args.push(lo+'='+min,hi+'='+max);
                 else if(min!==30||existing.has(fixed)||existing.has(lo)||existing.has(hi))
                     args.push(fixed+'='+min);
+            }
+            if(hasShipRange) {
+                const min=beesEnv.get(shipLo).value,max=beesEnv.get(shipHi).value;
+                if(min>max)throw Error('Minimum ships per side cannot exceed maximum.');
+                if(min!==max)args.push(shipLo+'='+min,shipHi+'='+max);
+                else if(min!==1||existing.has(shipFixed)||existing.has(shipLo)||existing.has(shipHi))
+                    args.push(shipFixed+'='+min);
             }
             for(const input of $('hub-design-editor').querySelectorAll('[data-bees-roster]')) {
                 const flag=input.dataset.beesRoster;

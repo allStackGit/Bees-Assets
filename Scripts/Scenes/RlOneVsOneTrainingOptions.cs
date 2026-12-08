@@ -39,6 +39,8 @@ internal sealed class RlOneVsOneTrainingOptions
     internal const string EpisodeTimeoutFlag = "--rl-episode-timeout";
     internal const string ScenarioSeedFlag = "--rl-scenario-seed";
     internal const string ShipsPerSideFlag = "--rl-ships-per-side";
+    internal const string ShipsPerSideMinimumFlag = "--rl-ships-per-side-min";
+    internal const string ShipsPerSideMaximumFlag = "--rl-ships-per-side-max";
     internal const string DecisionPeriodFlag = "--rl-decision-period";
     internal const string DisableMovementFlag = "--rl-disable-movement";
     internal const string DisableAgentMovementFlag = "--rl-disable-agent-movement";
@@ -124,7 +126,26 @@ internal sealed class RlOneVsOneTrainingOptions
     // Zero preserves unconstrained random placement. Positive values are exact duel center distances.
     internal float InitialEngagementDistance { get; private set; }
     internal int EpisodeTimeoutSeconds { get; private set; }
+    private bool _shipsPerSideSpecified;
+    private int? _shipsPerSideMinimum;
+    private int? _shipsPerSideMaximum;
     internal int ShipsPerSide { get; private set; }
+    internal int ShipsPerSideMinimum => _shipsPerSideMinimum ?? ShipsPerSide;
+    internal int ShipsPerSideMaximum => _shipsPerSideMaximum ?? ShipsPerSide;
+    internal bool HasVariableShipCount => ShipsPerSideMinimum != ShipsPerSideMaximum;
+
+    // The validated stage definition is immutable. Only the scalar count
+    // differs in its battle-local view; roster lists are never mutated.
+    internal RlOneVsOneTrainingOptions ForShipCount(int count)
+    {
+        if (count < ShipsPerSideMinimum || count > ShipsPerSideMaximum)
+            throw new ArgumentOutOfRangeException(nameof(count));
+        var resolved = (RlOneVsOneTrainingOptions)MemberwiseClone();
+        resolved.ShipsPerSide = count;
+        resolved._shipsPerSideMinimum = null;
+        resolved._shipsPerSideMaximum = null;
+        return resolved;
+    }
     internal int DecisionPeriod { get; private set; }
     internal int? ScenarioSeed { get; private set; }
     internal bool MovementDisabled { get; private set; }
@@ -255,6 +276,15 @@ internal sealed class RlOneVsOneTrainingOptions
             else if (TryReadOption(argument, ShipsPerSideFlag, args, ref i, out value))
             {
                 options.ShipsPerSide = ParseInt(value, ShipsPerSideFlag);
+                options._shipsPerSideSpecified = true;
+            }
+            else if (TryReadOption(argument, ShipsPerSideMinimumFlag, args, ref i, out value))
+            {
+                options._shipsPerSideMinimum = ParseInt(value, ShipsPerSideMinimumFlag);
+            }
+            else if (TryReadOption(argument, ShipsPerSideMaximumFlag, args, ref i, out value))
+            {
+                options._shipsPerSideMaximum = ParseInt(value, ShipsPerSideMaximumFlag);
             }
             else if (TryReadOption(argument, DecisionPeriodFlag, args, ref i, out value))
             {
@@ -382,7 +412,7 @@ internal sealed class RlOneVsOneTrainingOptions
             : "off";
         return $"health_ratio={FormatFloat(HealthRatio)} {mapDescription} " +
                $"initial_engagement_distance={FormatFloat(InitialEngagementDistance)} " +
-               $"episode_timeout={EpisodeTimeoutSeconds}s ships_per_side={ShipsPerSide} " +
+               $"episode_timeout={EpisodeTimeoutSeconds}s ships_per_side={(HasVariableShipCount ? $"{ShipsPerSideMinimum}..{ShipsPerSideMaximum}" : ShipsPerSide.ToString())} " +
                $"decision_period={DecisionPeriod} movement={(MovementDisabledForTeam(0) && MovementDisabledForTeam(1) ? "disabled" : MovementDisabledForTeam(0) || MovementDisabledForTeam(1) ? "mixed" : "enabled")} " +
                $"agent_movement={(MovementDisabledForTeam(0) ? "disabled" : "enabled")} " +
                $"opponent_movement={(MovementDisabledForTeam(1) ? "disabled" : "enabled")} " +
@@ -439,6 +469,16 @@ internal sealed class RlOneVsOneTrainingOptions
         }
 
         ValidateMapSizeOptions();
+        if (_shipsPerSideMinimum.HasValue != _shipsPerSideMaximum.HasValue ||
+            (_shipsPerSideSpecified && _shipsPerSideMinimum.HasValue))
+            throw new ArgumentException("Set both ship-count bounds, or one fixed ships-per-side value.");
+        if (_shipsPerSideMinimum.HasValue)
+        {
+            if (ShipsPerSideMinimum < 1 || ShipsPerSideMaximum > 64 ||
+                ShipsPerSideMinimum > ShipsPerSideMaximum)
+                throw new ArgumentException("Ship-count bounds must be ordered integers between 1 and 64.");
+            ShipsPerSide = ShipsPerSideMinimum;
+        }
         if (float.IsNaN(InitialEngagementDistance) || float.IsInfinity(InitialEngagementDistance) ||
             InitialEngagementDistance < 0f)
         {
@@ -455,27 +495,30 @@ internal sealed class RlOneVsOneTrainingOptions
                 beeRadius = Math.Max(beeRadius, RlOneVsOneArenaMapSizeState.GetRotationSafeShipRadius(type));
             foreach (var type in _humanShipTypes)
                 humanRadius = Math.Max(humanRadius, RlOneVsOneArenaMapSizeState.GetRotationSafeShipRadius(type));
-            if (ShipsPerSide == 1)
+            for (int count = ShipsPerSideMinimum; count <= ShipsPerSideMaximum; count++)
             {
-                // Preserve the original duel acceptance and spawn semantics.
-                if (InitialEngagementDistance <= beeRadius + humanRadius ||
-                    InitialEngagementDistance >= MapSizeMinimum - 2f * Math.Max(beeRadius, humanRadius))
+                if (count == 1)
                 {
-                    throw new ArgumentException($"{InitialEngagementDistanceFlag} must allow rotation-safe ship clearance on the smallest configured map.");
+                    // Preserve the original duel acceptance and spawn semantics.
+                    if (InitialEngagementDistance <= beeRadius + humanRadius ||
+                        InitialEngagementDistance >= MapSizeMinimum - 2f * Math.Max(beeRadius, humanRadius))
+                    {
+                        throw new ArgumentException($"{InitialEngagementDistanceFlag} must allow rotation-safe ship clearance on the smallest configured map.");
+                    }
                 }
-            }
-            else
-            {
-                var bee = RlOneVsOneArenaMapSizeState.GetFixedFleetFormationEnvelope(ShipsPerSide, beeRadius);
-                var human = RlOneVsOneArenaMapSizeState.GetFixedFleetFormationEnvelope(ShipsPerSide, humanRadius);
-                // A cardinal-axis layout must fit even at the minimum map
-                // size with the largest allowed hulls, without shrinking the
-                // requested centre distance or changing the sampled map.
-                if (InitialEngagementDistance <= bee.y + human.y ||
-                    InitialEngagementDistance + bee.y + human.y + 0.02f >= MapSizeMinimum ||
-                    2f * Math.Max(bee.x, human.x) + 0.02f >= MapSizeMinimum)
+                else
                 {
-                    throw new ArgumentException($"{InitialEngagementDistanceFlag} must leave room for both rotation-safe fleet formations on the smallest configured map. Increase the map size, adjust the distance or reduce the fleet size.");
+                    var bee = RlOneVsOneArenaMapSizeState.GetFixedFleetFormationEnvelope(count, beeRadius);
+                    var human = RlOneVsOneArenaMapSizeState.GetFixedFleetFormationEnvelope(count, humanRadius);
+                    // A cardinal-axis layout must fit even at the minimum map
+                    // size with the largest allowed hulls, without shrinking the
+                    // requested centre distance or changing the sampled map.
+                    if (InitialEngagementDistance <= bee.y + human.y ||
+                        InitialEngagementDistance + bee.y + human.y + 0.02f >= MapSizeMinimum ||
+                        2f * Math.Max(bee.x, human.x) + 0.02f >= MapSizeMinimum)
+                    {
+                        throw new ArgumentException($"{InitialEngagementDistanceFlag} must leave room for both rotation-safe fleet formations on the smallest configured map. Increase the map size, adjust the distance or reduce the fleet size.");
+                    }
                 }
             }
         }
@@ -574,10 +617,12 @@ internal sealed class RlOneVsOneTrainingOptions
 
     private void ValidateComposition(List<ConfigData.ShipTypes> shipTypes, string flag)
     {
-        if (shipTypes.Count != 1 && shipTypes.Count != ShipsPerSide)
+        if (shipTypes.Count != 1 && (HasVariableShipCount || shipTypes.Count != ShipsPerSide))
         {
             throw new ArgumentException(
-                $"{flag} must contain either one type (repeated for every ship) or exactly {ShipsPerSide} comma-separated types.");
+                HasVariableShipCount
+                    ? $"{flag} requires one repeated type with variable ship counts; use sampled mode for mixed fleets."
+                    : $"{flag} must contain either one type (repeated for every ship) or exactly {ShipsPerSide} comma-separated types.");
         }
     }
 

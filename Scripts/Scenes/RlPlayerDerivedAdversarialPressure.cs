@@ -51,6 +51,8 @@ internal static class RlPlayerDerivedAdversarialPressure
         {
             return Array.Empty<RlPlayerDerivedAdversarialScenario>();
         }
+        if (options.HasVariableShipCount)
+            throw new ArgumentException($"{CommandLineFlag} requires a fixed ship count.");
         if (options.MatchupMode != RlOneVsOneMatchupMode.Sampled)
         {
             throw new ArgumentException(

@@ -14,7 +14,8 @@ const fields=Object.freeze([
     field('map_size_min','Minimum map size','number',30,10,4096),
     field('map_size_max','Maximum map size','number',30,10,4096),
     field('initial_engagement_distance','Initial fleet-centre engagement distance (0 = random)','number',0,0,4096),
-    field('ships_per_side','Ships per side','integer',1,1,64),
+    field('ships_per_side_min','Minimum ships per side','integer',1,1,64),
+    field('ships_per_side_max','Maximum ships per side','integer',1,1,64),
     field('episode_timeout','Episode timeout (seconds)','integer',120,1,86400),
     field('decision_period','Physics steps per decision','integer',5,1,1000),
     {...field('matchup_mode','Matchup selection','enum','fixed'),options:['fixed','sampled']},
@@ -70,10 +71,10 @@ function validateEnvironmentArgs(args=[]) {
         }else if(f?.type==='enum') {
             value=raw?.toLowerCase();
             if(!f.options.includes(value))throw Error('Invalid matchup mode.');
-        }else if(f||flag==='--rl-map-size'||flag==='--rl-scenario-seed') {
-            const min=f?.min??(flag==='--rl-map-size'?10:0);
-            const max=f?.max??(flag==='--rl-map-size'?4096:2147483647);
-            const integer=f?.type==='integer'||flag==='--rl-scenario-seed';
+        }else if(f||flag==='--rl-map-size'||flag==='--rl-scenario-seed'||flag==='--rl-ships-per-side') {
+            const min=f?.min??(flag==='--rl-map-size'?10:flag==='--rl-ships-per-side'?1:0);
+            const max=f?.max??(flag==='--rl-map-size'?4096:flag==='--rl-ships-per-side'?64:2147483647);
+            const integer=f?.type==='integer'||flag==='--rl-scenario-seed'||flag==='--rl-ships-per-side';
             value=Number(raw);
             if(raw===null||!numeric.test(raw)||!Number.isFinite(value)||value<min||value>max||
                 integer&&!Number.isSafeInteger(value))throw Error('Invalid numeric value for '+flag);
@@ -90,13 +91,18 @@ function validateEnvironmentArgs(args=[]) {
         lo>hi||values.has('--rl-map-size')))
         throw Error('Set both map range endpoints in ascending order, or one fixed map size.');
     const mode=values.get('--rl-matchup-mode')??'fixed';
-    const ships=values.get('--rl-ships-per-side')??1;
+    const shipMin=values.get('--rl-ships-per-side-min'),shipMax=values.get('--rl-ships-per-side-max');
+    if((shipMin===undefined)!==(shipMax===undefined)||shipMin!==undefined&&(
+        shipMin>shipMax||values.has('--rl-ships-per-side')))
+        throw Error('Set both ship count bounds in ascending order, or one fixed ship count.');
+    const ships=shipMin??values.get('--rl-ships-per-side')??1;
+    const variableShips=shipMin!==undefined&&shipMin!==shipMax;
     const distance=values.get('--rl-initial-engagement-distance')??0;
     if(distance>0&&distance>=(lo??values.get('--rl-map-size')??30))
         throw Error('Initial engagement distance must be smaller than the minimum map size, with space for both fleets.');
     for(const key of Object.keys(rosterNames)) {
         const roster=values.get(key);
-        if(roster&&(mode==='fixed'&&roster.length!==1&&roster.length!==ships||
+        if(roster&&(mode==='fixed'&&roster.length!==1&&(variableShips||roster.length!==ships)||
             mode==='sampled'&&new Set(roster).size!==roster.length))
             throw Error('Fixed rosters require one repeated type or one type per ship; sampled pools must be unique.');
     }
@@ -122,6 +128,11 @@ function mergeEnvironmentArgs(base,overrides) {
         throw Error('A curriculum stage cannot set both a fixed map size and a map range.');
     if(changes.has(fixed)) {flags.delete(lo);flags.delete(hi);}
     if(changes.has(lo)||changes.has(hi))flags.delete(fixed);
+    const shipFixed='--rl-ships-per-side',shipLo='--rl-ships-per-side-min',shipHi='--rl-ships-per-side-max';
+    if(changes.has(shipFixed)&&(changes.has(shipLo)||changes.has(shipHi)))
+        throw Error('A curriculum stage cannot set both a fixed ship count and a ship count range.');
+    if(changes.has(shipFixed)){flags.delete(shipLo);flags.delete(shipHi);}
+    if(changes.has(shipLo)||changes.has(shipHi))flags.delete(shipFixed);
     for(const [key,arg] of changes)flags.set(key,arg);
     return validateEnvironmentArgs([...flags.values()]);
 }

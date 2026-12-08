@@ -19,6 +19,21 @@ internal static class RlOneVsOnePerArenaMatchups
         new Dictionary<(Level, int), RlOneVsOneAdversarialMatchupSelector>();
     private static readonly HashSet<Level> PlayerDerivedPressureLevels = new HashSet<Level>();
     private static readonly HashSet<Level> PreparedEpisodes = new HashSet<Level>();
+    private static readonly Dictionary<Level, RlOneVsOneTrainingOptions> PreparedOptions =
+        new Dictionary<Level, RlOneVsOneTrainingOptions>();
+    private static readonly Dictionary<Level, System.Random> ShipCountRandoms =
+        new Dictionary<Level, System.Random>();
+    private static readonly Dictionary<(Level, int, int), RlOneVsOneAdversarialMatchupSelector> VariableCountSelectors =
+        new Dictionary<(Level, int, int), RlOneVsOneAdversarialMatchupSelector>();
+
+    internal static RlOneVsOneTrainingOptions PreparedOptionsFor(Level level) =>
+        level != null && PreparedOptions.TryGetValue(level, out var options) ? options : null;
+
+    internal static void ClearPreparedOptions(Level level)
+    {
+        if (level != null)
+            PreparedOptions.Remove(level);
+    }
 
     static RlOneVsOnePerArenaMatchups()
     {
@@ -32,6 +47,9 @@ internal static class RlOneVsOnePerArenaMatchups
         CurriculumSelectors.Clear();
         PlayerDerivedPressureLevels.Clear();
         PreparedEpisodes.Clear();
+        PreparedOptions.Clear();
+        ShipCountRandoms.Clear();
+        VariableCountSelectors.Clear();
     }
 
     /// <summary>
@@ -50,6 +68,23 @@ internal static class RlOneVsOnePerArenaMatchups
             return;
         }
 
+        var scenarioOptions = RlOneVsOneTrainingBootstrap.ScenarioOptionsFor(level);
+        if (scenarioOptions.HasVariableShipCount)
+        {
+            if (!ShipCountRandoms.TryGetValue(level, out var random))
+            {
+                random = new System.Random(RlOneVsOneScenarioSeed.Create(level,
+                    RlOneVsOneScenarioSeed.ShipCountStreamSalt));
+                ShipCountRandoms.Add(level, random);
+            }
+            int count = random.Next(scenarioOptions.ShipsPerSideMinimum,
+                scenarioOptions.ShipsPerSideMaximum + 1);
+            PreparedOptions[level] = scenarioOptions.ForShipCount(count);
+        }
+        else
+        {
+            PreparedOptions.Remove(level);
+        }
         RlOneVsOneAdversarialMatchupSelector selector = GetSelector(level);
         selector.PrepareEpisode();
         PreparedEpisodes.Add(level);
@@ -80,6 +115,29 @@ internal static class RlOneVsOnePerArenaMatchups
         if (level == null)
         {
             throw new ArgumentNullException(nameof(level));
+        }
+
+        var scenarioOptions = RlOneVsOneTrainingBootstrap.ScenarioOptionsFor(level);
+        if (scenarioOptions.HasVariableShipCount)
+        {
+            if (!PreparedOptions.TryGetValue(level, out var options))
+                throw new InvalidOperationException("Variable fleet size must be sampled before preparing the matchup.");
+            int scenario = RlOneVsOneTrainingBootstrap.CurriculumScenarioFor(level);
+            var key = (level, scenario, options.ShipsPerSide);
+            if (!VariableCountSelectors.TryGetValue(key, out var variableSelector))
+            {
+                var scenarios = RlOneVsOneTrainingBootstrap.HasCurriculum
+                    ? Array.Empty<RlPlayerDerivedAdversarialScenario>()
+                    : RlPlayerDerivedAdversarialPressure.Parse(Environment.GetCommandLineArgs(), scenarioOptions);
+                int root = RlOneVsOneScenarioSeed.Create(level, RlOneVsOneScenarioSeed.MatchupStreamSalt);
+                int seed = RlOneVsOneScenarioSeed.Derive(
+                    RlOneVsOneScenarioSeed.Derive(root, scenario, RlOneVsOneScenarioSeed.MatchupStreamSalt),
+                    options.ShipsPerSide, RlOneVsOneScenarioSeed.ShipCountStreamSalt);
+                variableSelector = new RlOneVsOneAdversarialMatchupSelector(options, seed, scenarios);
+                VariableCountSelectors.Add(key, variableSelector);
+            }
+            Selectors[level] = variableSelector;
+            return variableSelector;
         }
 
         if (RlOneVsOneTrainingBootstrap.HasCurriculum)
@@ -155,6 +213,9 @@ internal static class RlOneVsOnePerArenaMatchups
         CurriculumSelectors.Clear();
         PlayerDerivedPressureLevels.Clear();
         PreparedEpisodes.Clear();
+        PreparedOptions.Clear();
+        ShipCountRandoms.Clear();
+        VariableCountSelectors.Clear();
         RlPlayerDerivedPressureTelemetry.ResetForTests();
         RlPlayerDerivedActionReplay.ResetForTests();
         RlOneVsOneScenarioSeed.ResetForTests();

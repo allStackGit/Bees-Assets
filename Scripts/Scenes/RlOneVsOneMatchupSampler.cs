@@ -485,10 +485,17 @@ internal sealed class RlOneVsOneEpisodeMatchupSelector
             unchecked(seed * 31 + HumanCompositionSeedOffset));
         _currentBeeComposition = new ConfigData.ShipTypes[_options.ShipsPerSide];
         _currentHumanComposition = new ConfigData.ShipTypes[_options.ShipsPerSide];
-        _validBeeCompositions = BuildValidCompositionList(_beeCompositionSampler);
-        _validHumanCompositions = BuildValidCompositionList(_humanCompositionSampler);
-        _validMatchupKeys = BuildValidMatchupKeys(_validBeeCompositions, _validHumanCompositions);
-        _baselineMatchupWeight = (double)_validBeeCompositions.Count * _validHumanCompositions.Count;
+        _baselineMatchupWeight = (double)_beeCompositionSampler.ValidCombinationCount *
+            _humanCompositionSampler.ValidCombinationCount;
+        // Exhaustive Cartesian tables and scans are not viable for large fleets.
+        // For large spaces use bounded-cost rejection sampling of the same
+        // baseline + hierarchical priority weights instead.
+        if ((double)_beeCompositionSampler.CombinationCount * _humanCompositionSampler.CombinationCount <= 10000d)
+        {
+            _validBeeCompositions = BuildValidCompositionList(_beeCompositionSampler);
+            _validHumanCompositions = BuildValidCompositionList(_humanCompositionSampler);
+            _validMatchupKeys = BuildValidMatchupKeys(_validBeeCompositions, _validHumanCompositions);
+        }
     }
 
     internal void PrepareEpisode()
@@ -683,7 +690,24 @@ internal sealed class RlOneVsOneEpisodeMatchupSelector
         {
             return TryPrepareExactPrioritizedMatchup();
         }
-        return TryPrepareHierarchicalPrioritizedMatchup();
+        if (_validMatchupKeys != null)
+            return TryPrepareHierarchicalPrioritizedMatchup();
+
+        // A uniform baseline draw accepted in proportion to 1 + extra weight
+        // has the same target distribution as the exhaustive weighted table.
+        // Extra weight is at most 2 * scale, so the default needs at most
+        // three draws on average. Keep the baseline draw allocation bounded.
+        double ceiling = 1d + 2d * _priorityWeightScale;
+        while (true)
+        {
+            PrepareBaselineMatchup();
+            var bee = new CompositionPriorityEntry(GetCurrentCanonicalComposition(true));
+            var human = new CompositionPriorityEntry(GetCurrentCanonicalComposition(false));
+            double weight = 1d + GetHierarchicalPriorityExtraWeight(
+                bee, human, bee.Key + "|" + human.Key) * _priorityWeightScale;
+            if (_priorityRandom.NextDouble() * ceiling < weight)
+                return true;
+        }
     }
 
     private bool TryPrepareExactPrioritizedMatchup()
