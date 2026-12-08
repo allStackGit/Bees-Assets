@@ -3864,15 +3864,21 @@ def _profile_environment_factory(factory):
             stats=next(channel for channel in side_channels if isinstance(channel,StatsSideChannel))
             original_reset=env.reset
             verified=False
-            def reset():
+            def verify_population(records, *, complete=False):
                 nonlocal verified
-                original_reset()
-                if not verified:
-                    marker=stats.stats.pop("Bees/Runtime/ArenasPerProcess",())
-                    if len(marker)!=1 or float(marker[0][0])!=int(requested):
+                marker=records.pop("Bees/Runtime/ArenasPerProcess", ())
+                if marker:
+                    if verified or len(marker)!=1 or float(marker[0][0])!=int(requested):
                         raise RuntimeError("Unity player did not verify requested arena population.")
                     verified=True
+                if complete and not verified:
+                    raise RuntimeError("Unity player did not announce its arena population.")
+
+            def reset():
+                original_reset()
+                verify_population(stats.stats, complete=True)
             env.reset=reset
+            env._bees_verify_population=verify_population
         if not directory:
             return env
         path=Path(directory)/f"communicator-{os.getpid()}.json"
@@ -3915,7 +3921,7 @@ def _hybrid_environment_factory(factory, ratio, curriculum_self_play=False):
         env = factory(worker_id, side_channels)
         original_reset, original_step = env.reset, env.step
         expected = hybrid_self_play_behaviors(ratio)
-        verified = False
+        verified = set()
         known = set()
         signature = None
 
@@ -3933,20 +3939,25 @@ def _hybrid_environment_factory(factory, ratio, curriculum_self_play=False):
                     raise RuntimeError("A newly discovered Unity role changed the policy ABI.")
             known.update(names)
 
+        def verify_hybrid(records, *, complete=False):
+            required = {"Bees/HybridSelfPlay/RoleABI": ratio}
+            if curriculum_self_play:
+                required["Bees/HybridSelfPlay/CurriculumABI"] = 1.0
+            for name, value in required.items():
+                marker = records.pop(name, ())
+                if marker:
+                    if (name in verified or len(marker) != 1
+                            or not math.isclose(float(marker[0][0]), value, rel_tol=0, abs_tol=1e-6)):
+                        raise RuntimeError("Unity player did not confirm hybrid ABI: " + name)
+                    verified.add(name)
+            if complete and verified != set(required):
+                raise RuntimeError("Unity player lacks required hybrid ABI markers; rebuild the training player.")
+            if env.behavior_specs or complete:
+                validate_specs()
+
         def reset():
-            nonlocal verified
             original_reset()
-            if not verified:
-                marker = stats.stats.pop("Bees/HybridSelfPlay/RoleABI", ())
-                if (len(marker) != 1
-                        or not math.isclose(float(marker[0][0]), ratio, rel_tol=0, abs_tol=1e-6)):
-                    raise RuntimeError("Unity player did not confirm hybrid role ABI; rebuild the training player.")
-                if curriculum_self_play:
-                    marker = stats.stats.pop("Bees/HybridSelfPlay/CurriculumABI", ())
-                    if len(marker) != 1 or float(marker[0][0]) != 1.0:
-                        raise RuntimeError("Unity player lacks curriculum self-play overrides; rebuild the training player.")
-                verified = True
-            validate_specs()
+            verify_hybrid(stats.stats, complete=True)
 
         def step():
             original_step()
@@ -3954,6 +3965,7 @@ def _hybrid_environment_factory(factory, ratio, curriculum_self_play=False):
 
         env.reset = reset
         env.step = step
+        env._bees_verify_hybrid = verify_hybrid
         return env
 
     return create
