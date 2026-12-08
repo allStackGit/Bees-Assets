@@ -37,6 +37,10 @@ pub enum NativeReinforcementActivation {
 #[serde(deny_unknown_fields)]
 pub struct NativeReinforcementPlan {
     pub activation: NativeReinforcementActivation,
+    /// Source timer interval for an empty recurring campaign wave.
+    /// Physical waves use distinct saved squads and cannot be replayed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat_after_seconds: Option<f32>,
     #[serde(default)]
     pub squad_item_ids: Vec<i64>,
     /// Persistent source SavedSquad identities selected from the complete
@@ -61,6 +65,8 @@ enum ReinforcementDue {
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReinforcementWaveIdentity {
     due: ReinforcementDue,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repeat_every_ticks: Option<u64>,
     entry: Option<Vec2>,
     squads: Vec<(SquadLifetime, i32, Vec<i64>)>,
     ships: Vec<(i64, u8, i32)>,
@@ -71,6 +77,7 @@ pub(crate) struct ReinforcementWaveIdentity {
 #[derive(Clone)]
 pub(crate) struct ReinforcementWave {
     due: ReinforcementDue,
+    repeat_every_ticks: Option<u64>,
     entry: Option<Vec2>,
     /// Derived from the authored mission on every construction and restore.
     repair_titania_entry: bool,
@@ -178,6 +185,7 @@ impl ReinforcementWave {
     pub(crate) fn identity(&self) -> ReinforcementWaveIdentity {
         ReinforcementWaveIdentity {
             due: self.due,
+            repeat_every_ticks: self.repeat_every_ticks,
             entry: self.entry,
             squads: self.squads.iter().map(|squad|
                 (squad.owner, squad.side, squad.members.clone())
@@ -742,6 +750,24 @@ impl<A> NativeAuthoredLevel<NativePolicyOnlyMetadata, A> {
         // construction order. Timed waves remain sorted relative to other
         // timed waves; cue-triggered waves may interleave them.
         for mut plan in plans {
+            let repeat_every_ticks = match plan.repeat_after_seconds {
+                Some(seconds) => {
+                    if !matches!(self.campaign_dialogue,
+                            Some(CampaignDialogueSpec::NeptuneProduction { .. })) ||
+                        !plan.squad_item_ids.is_empty() ||
+                        !matches!(plan.activation,
+                            NativeReinforcementActivation::AfterSeconds(_)) ||
+                        !seconds.is_finite() || seconds <= 0.0 {
+                        return Err("Only empty Neptune II campaign waves may repeat");
+                    }
+                    let ticks = (f64::from(seconds) / f64::from(dt)).floor() + 1.0;
+                    if !ticks.is_finite() || ticks < 1.0 || ticks >= u64::MAX as f64 {
+                        return Err("Repeating campaign wave interval is outside the Level clock");
+                    }
+                    Some(ticks as u64)
+                }
+                None => None,
+            };
             let due = match plan.activation {
                 NativeReinforcementActivation::AfterSeconds(seconds) => {
                     let tick = (f64::from(seconds) / f64::from(dt)).floor() + 1.0;
@@ -904,7 +930,7 @@ impl<A> NativeAuthoredLevel<NativePolicyOnlyMetadata, A> {
             // physical point order; use Unity's epsilon-aware equality.
             let entry = plan.entry.filter(|point| !point.unity_equal(Vec2::ZERO));
             waves.push(ReinforcementWave {
-                due, entry,
+                due, repeat_every_ticks, entry,
                 repair_titania_entry: matches!(self.campaign_dialogue,
                     Some(CampaignDialogueSpec::TitaniaBeenoculars { .. })) &&
                     self.metadata.player_formation_options().has_obstacles,
@@ -1312,6 +1338,7 @@ impl NativePolicyOnlyMetadata {
             // mission event. A later timed wave need not wait for an
             // unrelated earlier dialogue-triggered reinforcement.
             let mut wave = self.reinforcements.remove(index).expect("due wave").as_ref().clone();
+            let repeat_every_ticks = wave.repeat_every_ticks;
             changed = true;
             let (ships, squads) = (wave.ships.len(), wave.squads.len());
             let invalid = |error| NativeLevelStepError::Reinforcements(error);
@@ -1405,6 +1432,18 @@ impl NativePolicyOnlyMetadata {
             events.record_reinforcements(
                 tick, ships, squads, policy_agents, group_agents,
             )?;
+            if let Some(interval) = repeat_every_ticks {
+                let next_tick = tick.checked_add(interval)
+                    .ok_or_else(|| invalid("Repeating campaign wave exceeds the Level clock".into()))?;
+                self.reinforcements.push_back(Arc::new(ReinforcementWave {
+                    due: ReinforcementDue::Tick(next_tick),
+                    repeat_every_ticks: Some(interval),
+                    entry: None,
+                    repair_titania_entry: false,
+                    squads: Vec::new(), ships: Vec::new(),
+                    policy_agents: 0, group_agents: Vec::new(),
+                }));
+            }
         }
         if changed {
             self.reinforcement_wakeup = ReinforcementWakeup::from_waves(

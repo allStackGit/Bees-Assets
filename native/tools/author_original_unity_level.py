@@ -927,6 +927,22 @@ def _source_neptune_production_waves(scene: dict, player_side: int) -> list[dict
          ("YellowJacket", 4, True, True), ("YellowJacket", 4, True, True),
          ("Leafcutter", 4, True, True), ("Leafcutter", 4, True, True)],
     ]
+    late_wave = [
+        ("Honeybee", 2, True, True),
+        ("Wasp", 6, True, True), ("Wasp", 6, True, True),
+        ("Hornet", 8, True, True), ("Hornet", 8, True, True),
+        ("YellowJacket", 4, True, True),
+        ("YellowJacket", 4, True, True),
+        ("YellowJacket", 4, True, True),
+        ("Leafcutter", 6, True, True), ("Leafcutter", 6, True, True),
+    ]
+    late_wave_growth = [
+        ("Wasp", 6, True, True), ("Wasp", 6, True, True),
+        ("Hornet", 8, True, True),
+        ("YellowJacket", 4, True, True),
+        ("YellowJacket", 4, True, True),
+        ("Leafcutter", 6, True, True), ("Leafcutter", 6, True, True),
+    ]
     build_method = source[end:source.find("private void CancelNeptune2Waves", end)]
     late_specs = [(name, int(count), fewer == "true", more == "true")
         for name, count, fewer, more in re.findall(
@@ -942,8 +958,13 @@ def _source_neptune_production_waves(scene: dict, player_side: int) -> list[dict
             r"\s*(\d+)(?:,\s*(true|false))?(?:,\s*(true|false))?\)",
             method[wave4_start:wave4_end],
         )]
+    growth = re.findall(
+        r"for\s*\(int\s+i\s*=\s*0;\s*i\s*<\s*waveCount\s*-\s*5;\s*i\+\+\)",
+        build_method,
+    )
     if (calls != expected[:3] or len(calls) != 3 or
-            wave4_specs != expected[3] or late_specs[:len(expected[3])] != expected[3] or
+            wave4_specs != expected[3] or late_specs != late_wave + late_wave_growth or
+            len(growth) != 1 or
             [int(value) for value in re.findall(
                 r"ScaledTimer\s+wave[1-4]\s*=\s*new ScaledTimer\(([0-9]+)f", method)] !=
                 [120, 240, 360, 480] or "wave5.Reuse(60f" not in method):
@@ -975,6 +996,30 @@ def _source_neptune_production_waves(scene: dict, player_side: int) -> list[dict
     waves.append({"after_seconds": 480,
                   "saved_squad_ids": veterans + selected,
                   "spawn": [home[0] + 100, home[1]], "entry": home})
+    selected_ids.update(veterans)
+    selected_ids.update(selected)
+    wave_number = 5
+    while True:
+        after_seconds = 480 + (wave_number - 4) * 60
+        specs = late_wave + late_wave_growth * (wave_number - 5)
+        selected = _source_saved_squad_selection(
+            scene, enemy_side, specs, selected_ids,
+        )
+        if not selected:
+            waves.append({
+                "after_seconds": after_seconds,
+                "saved_squad_ids": [],
+                "repeat_after_seconds": 60,
+                "spawn": [home[0] + 100, home[1]], "entry": home,
+            })
+            break
+        selected_ids.update(selected)
+        waves.append({
+            "after_seconds": after_seconds,
+            "saved_squad_ids": selected,
+            "spawn": [home[0] + 100, home[1]], "entry": home,
+        })
+        wave_number += 1
     return waves
 
 

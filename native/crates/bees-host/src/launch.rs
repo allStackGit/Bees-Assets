@@ -320,6 +320,10 @@ struct ReinforcementConfig {
     on_map_object_destroyed: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     on_mining_asteroid_depleted: Option<i64>,
+    /// Repeat an explicitly empty source campaign timer while its story
+    /// continues to announce waves after the saved enemy roster is exhausted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repeat_after_seconds: Option<f32>,
     squad_item_ids: Vec<i64>,
     /// Explicit physical starting center (may be outside scene bounds).
     /// Omitted for older captured waves whose ships are already positioned.
@@ -1329,6 +1333,7 @@ fn make_setup(
             };
             Ok(bees_host::NativeReinforcementPlan {
                 activation,
+                repeat_after_seconds: wave.repeat_after_seconds,
                 squad_item_ids: wave.squad_item_ids.iter()
                     .map(|id| remapped_squads.get(id).copied().unwrap_or(*id)).collect(),
                 spawn: wave.spawn.map(vec2),
