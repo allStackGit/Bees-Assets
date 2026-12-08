@@ -16,6 +16,7 @@ import os
 import pickle
 import secrets
 import sys
+from pathlib import Path
 
 import cloudpickle
 
@@ -496,7 +497,8 @@ def _run_arena_frames(conn, steps, env, stats, frame, server, worker_id,
                 for token, boundary, actions in items:
                     if token != generation or frame.pending.get(boundary.arena) != boundary:
                         raise RuntimeError("Invalid arena action generation.")
-                    response = encode_action(boundary, actions)
+                    response = (codec.encode_shared(boundary, actions) if type(actions) is int
+                                else encode_action(boundary, actions))
                     attach_controls(response, boundary)
                     frame.retire(boundary)
                     replies.append((boundary, response))
@@ -572,7 +574,7 @@ def _run_arena_frames(conn, steps, env, stats, frame, server, worker_id,
 
 def communicator(conn, steps, factory_bytes, worker_id, engine_config,
                  analytics_messages, log_level, timer_interval, shared, generation,
-                 arena_count=0):
+                 arena_count=0, action_path=None):
     # Halifax uses the patched native wheel. Hub remote actors supply
     # a separately provisioned official low-thread wheel, loaded only
     # in this process before any ML-Agents imports.
@@ -610,6 +612,9 @@ def communicator(conn, steps, factory_bytes, worker_id, engine_config,
         analytics = DefaultTrainingAnalyticsSideChannel() if worker_id == 0 else None
         if analytics is not None:
             channels.append(analytics)
+        if action_path is not None:
+            from bees_arena_shared_actions import ENV
+            os.environ[ENV] = action_path
         env = factory(worker_id, channels)
         # Catch accidental dependency creep at the actual worker boundary,
         # after importing the environment factory and creating the player.
@@ -637,6 +642,8 @@ def communicator(conn, steps, factory_bytes, worker_id, engine_config,
                                                float(PROTOCOL_VERSION))
                 parameters.set_float_parameter("bees_arena_protocol_count", arena_count)
                 parameters.set_float_parameter("bees_arena_compact_observations", 1.0)
+                if action_path is not None:
+                    parameters.set_float_parameter("bees_arena_shared_actions", 1.0)
                 message = UnityMessageProto()
                 message.header.status = 200
                 message.unity_input.CopyFrom(env._generate_reset_input())
@@ -761,6 +768,7 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0):
 
         def __init__(self):
             self.shared = {}
+            self.action_memory = {}
             self.connections = {}
             self.ready = deque()
             self.local = deque()
@@ -775,6 +783,10 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0):
             self.local = deque(row for row in self.local if row.worker_id != worker_id)
             generation = secrets.token_hex(8)
             shared = ctx.RawArray("B", _STEP_SHARED_BYTES)
+            inference = os.environ.get("BEES_LOCAL_INFERENCE_DIRECTORY")
+            if arena_count and inference and sys.platform.startswith("linux"):
+                from bees_arena_shared_actions import ActionMemory
+                self.action_memory[worker_id] = ActionMemory.create(Path(inference).parent, arena_count)
             reader, writer = ctx.Pipe(duplex=False)
             self.shared[worker_id] = (generation, shared, reader)
             self.connections[reader] = (worker_id, generation)
@@ -784,6 +796,9 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0):
             current = self.shared.get(worker_id)
             if current is not None and current[0] == generation:
                 del self.shared[worker_id]
+                memory = self.action_memory.pop(worker_id, None)
+                if memory is not None:
+                    memory.close()
                 reader = current[2]
                 self.connections.pop(reader, None)
                 self.failed.discard(reader)
@@ -919,6 +934,7 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0):
             self.waiting = True
             self.previous_step = EnvironmentStep.empty(self.worker_id)
             self.previous_all_action_info = {}
+            self.direct_behaviors = set()
 
         def accept(self, response):
             boundary = response.boundary
@@ -928,6 +944,7 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0):
                     or (previous is not None and boundary.sequence <= previous.sequence)):
                 raise UnityCommunicationException("Unexpected arena observation boundary.")
             self.boundary = boundary
+            self.direct_behaviors.clear()
             self.waiting = False
             payload = response.payload
             self.previous_step = ArenaEnvironmentStep(
@@ -935,12 +952,46 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0):
                 self.previous_all_action_info, payload.environment_stats, boundary)
             return self.previous_step
 
+        def action_destination(self, name, decisions):
+            memory = self.worker.action_memory
+            if memory is None:
+                return None
+            memory.acknowledged()
+            expected = self.previous_step.current_all_step_result
+            first = 0
+            for behavior in sorted(expected):
+                rows = expected[behavior][0]
+                if behavior == name:
+                    if rows is not decisions:
+                        raise UnityCommunicationException("Shared action decision identity changed.")
+                    return memory.path.name, self.arena, first
+                first += len(rows)
+            raise UnityCommunicationException("Shared action behavior is absent.")
+
         def action_packet(self, payload):
             if self.waiting or self.boundary is None:
                 raise UnityCommunicationException("No outstanding arena action boundary.")
-            actions = {name: (tuple(info.agent_ids), info.env_action)
-                       for name, info in payload.items() if len(info.agent_ids)}
-            return self.worker.generation, self.boundary, actions
+            memory = self.worker.action_memory
+            if memory is None:
+                actions = {name: (tuple(info.agent_ids), info.env_action)
+                           for name, info in payload.items() if len(info.agent_ids)}
+                return self.worker.generation, self.boundary, actions
+            memory.acknowledged()
+            expected = self.previous_step.current_all_step_result
+            names = {name for name, pair in expected.items() if len(pair[0])}
+            if names != {name for name, info in payload.items() if len(info.agent_ids)}:
+                raise UnityCommunicationException("Incomplete shared arena action behaviors.")
+            first = 0
+            for name in sorted(names):
+                info = payload[name]
+                if tuple(info.agent_ids) != tuple(expected[name][0].agent_id):
+                    raise UnityCommunicationException("Shared arena action identities changed.")
+                if name not in self.direct_behaviors:
+                    memory.write(self.arena, first, info.env_action.continuous,
+                                 info.env_action.discrete)
+                first += len(info.agent_ids)
+            memory.commit(self.boundary, first)
+            return self.worker.generation, self.boundary, first
 
         def send(self, cmd, payload=None):
             if cmd != EnvironmentCommand.STEP:
@@ -948,10 +999,11 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0):
             self.worker.send_arena_actions((self.action_packet(payload),))
 
     class Worker(UnityEnvWorker):
-        def __init__(self, process, worker_id, conn, analytics, generation):
+        def __init__(self, process, worker_id, conn, analytics, generation, action_memory=None):
             super().__init__(process, worker_id, conn)
             self.analytics = analytics
             self.generation = generation
+            self.action_memory = action_memory
             self.arena_slots = ([ArenaSlot(self, arena) for arena in range(arena_count)]
                                 if arena_count else None)
 
@@ -1227,15 +1279,17 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0):
                     analytics.environment_initialized(run_options)
                     messages = analytics.message_queue[:]
                     analytics.message_queue.clear()
+                action_memory = step_queue.action_memory.get(worker_id)
                 process = ctx.Process(
                     target=communicator,
                     name=f"bees-unity-communicator-{worker_id}",
                     args=(child, writer, cloudpickle.dumps(env_factory),
                           worker_id, engine, messages, logger.level, timer_interval,
-                          shared, generation, arena_count),
+                          shared, generation, arena_count,
+                          str(action_memory.path) if action_memory else None),
                 )
                 process.start()
-                return Worker(process, worker_id, parent, analytics, generation)
+                return Worker(process, worker_id, parent, analytics, generation, action_memory)
             except BaseException:
                 parent.close()
                 if generation is not None:

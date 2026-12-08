@@ -37,6 +37,7 @@ REQUIRED_RUNTIME_FILES = (
     "bees_managed_remote_worker.py",
     "bees_mlagents_learn.py",
     "bees_arena_rpc.py",
+    "bees_arena_shared_actions.py",
     "bees_lightweight_unity_communicator.py",
     "bees_mlagents_ppo_compat.py",
     "bees_mlagents_structured_policy.py",

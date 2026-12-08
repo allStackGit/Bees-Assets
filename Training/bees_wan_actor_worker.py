@@ -1360,6 +1360,8 @@ def run_local_inference_owner(directory: Path) -> int:
         torch.cuda.set_per_process_memory_fraction(fraction, 0)
     pending = queue.Queue(maxsize=64)
     pending_cohorts = collections.deque()
+    from bees_arena_shared_actions import ActionMappings
+    action_mappings = ActionMappings(directory.parent)
 
     def enqueue_cohorts(owner, cohorts):
         # A reader publishes a complete frame atomically. Otherwise the
@@ -1867,11 +1869,18 @@ def run_local_inference_owner(directory: Path) -> int:
                 if isinstance(output,tuple) and output[0]=="action-rows":
                     _,c,d,array=output
                     rows=array[offset:end]
+                    if getattr(steps, "_bees_shared_action_targets", ()):
+                        if c != 11 or d != 11:
+                            raise ValueError("Shared arena action ABI differs.")
+                        action_mappings.write(steps, rows[:,c:2*c], rows[:,2*c:2*c+d])
                     value=(("action-rows",c,d,rows) if isinstance(result,AsyncReply)
                            else _decode_structured_action_rows(rows,c,d))
                 else:
                     value={name:_slice_local_inference(field,offset,end)
                            for name,field in output.items()}
+                    if getattr(steps, "_bees_shared_action_targets", ()):
+                        action = value["env_action"]
+                        action_mappings.write(steps, action.continuous, action.discrete)
                 replies.append((result,value))
                 offset=end
             respond_completed(replies)
@@ -2611,6 +2620,7 @@ def run_local_inference_owner(directory: Path) -> int:
                 pass
             close_primary_lease()
         finally:
+            action_mappings.close()
             listener.close()
     return 0
 

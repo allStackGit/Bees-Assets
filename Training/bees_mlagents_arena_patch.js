@@ -127,6 +127,72 @@ const RPC=`
         private UnityMessageProto m_BeesResetReply;
         private int m_BeesTaggedArenaCount;
         private bool m_BeesCompactObservations;
+        private System.IO.MemoryMappedFiles.MemoryMappedFile m_BeesActionMemory;
+        private System.IO.MemoryMappedFiles.MemoryMappedViewAccessor m_BeesActionView;
+        private float[][] m_BeesSharedContinuous;
+        private int[][] m_BeesSharedDiscrete;
+        private const int BeesActionCapacity = 4096;
+        private const int BeesActionWidth = 11;
+        private const int BeesActionRowBytes = 44;
+        private const int BeesActionHeader = 64;
+        private const int BeesActionSlotHeader = 32;
+        private const int BeesActionSlotBytes = BeesActionSlotHeader + 2 * BeesActionCapacity * BeesActionRowBytes;
+
+        private void BeesOpenActionMemory(int arenaCount)
+        {
+            string filename = Environment.GetEnvironmentVariable("BEES_ARENA_ACTION_MEMORY");
+            if (String.IsNullOrEmpty(filename))
+                throw new InvalidOperationException("Missing shared arena action memory.");
+            m_BeesActionMemory = System.IO.MemoryMappedFiles.MemoryMappedFile.CreateFromFile(
+                filename, System.IO.FileMode.Open, null, 0, System.IO.MemoryMappedFiles.MemoryMappedFileAccess.ReadWrite);
+            m_BeesActionView = m_BeesActionMemory.CreateViewAccessor();
+            if (m_BeesActionView.Capacity != BeesActionHeader + 16L * BeesActionSlotBytes ||
+                m_BeesActionView.ReadUInt32(0) != 0x314D4142u ||
+                m_BeesActionView.ReadInt32(4) != arenaCount ||
+                m_BeesActionView.ReadInt32(8) != BeesActionCapacity ||
+                m_BeesActionView.ReadInt32(12) != BeesActionWidth)
+                throw new InvalidOperationException("Incompatible shared arena action layout.");
+            m_BeesSharedContinuous = new float[arenaCount][];
+            m_BeesSharedDiscrete = new int[arenaCount][];
+            for (int arena = 0; arena < arenaCount; arena++)
+            {
+                m_BeesSharedContinuous[arena] = new float[BeesActionCapacity * BeesActionWidth];
+                m_BeesSharedDiscrete[arena] = new int[BeesActionCapacity * BeesActionWidth];
+            }
+            m_BeesActionView.Write(16, 1);
+        }
+
+        private void BeesApplySharedActions(int arena, BeesArenaFrame frame)
+        {
+            long offset = BeesActionHeader + (long)arena * BeesActionSlotBytes;
+            int count = frame.Ids.Values.Sum(ids => ids.Count);
+            if (count > BeesActionCapacity || m_BeesActionView.ReadUInt64(offset) != frame.Epoch ||
+                m_BeesActionView.ReadUInt64(offset + 8) != frame.Boundary ||
+                m_BeesActionView.ReadInt32(offset + 16) != count)
+                throw new InvalidOperationException("Shared arena action boundary mismatch.");
+            var continuous = m_BeesSharedContinuous[arena];
+            var discrete = m_BeesSharedDiscrete[arena];
+            int elements = count * BeesActionWidth;
+            if (m_BeesActionView.ReadArray(offset + BeesActionSlotHeader, continuous, 0, elements) != elements ||
+                m_BeesActionView.ReadArray(offset + BeesActionSlotHeader + BeesActionCapacity * BeesActionRowBytes,
+                    discrete, 0, elements) != elements)
+                throw new InvalidOperationException("Incomplete shared arena action rows.");
+            int row = 0;
+            foreach (var entry in frame.Ids.OrderBy(pair => pair.Key, StringComparer.Ordinal))
+            {
+                if (entry.Value.Count == 0) continue;
+                if (!m_LastActionsReceived.TryGetValue(entry.Key, out var stored))
+                    throw new InvalidOperationException("Shared arena action identity expired.");
+                foreach (int id in entry.Value)
+                {
+                    if (!stored.ContainsKey(id))
+                        throw new InvalidOperationException("Shared arena action identity expired.");
+                    int first = row++ * BeesActionWidth;
+                    stored[id] = new ActionBuffers(new ActionSegment<float>(continuous, first, BeesActionWidth),
+                        new ActionSegment<int>(discrete, first, BeesActionWidth));
+                }
+            }
+        }
         private const int BeesObservationWidth = 7743;
         private const int BeesObservationBlocks = (BeesObservationWidth + 31) / 32;
         private const int BeesObservationHeader = 4 + (BeesObservationBlocks + 7) / 8;
@@ -283,6 +349,8 @@ const RPC=`
             m_BeesTaggedArenaCount = arenaCount;
             m_BeesCompactObservations = Academy.Instance.EnvironmentParameters.GetWithDefault(
                 "bees_arena_compact_observations", 0f) == 1f;
+            if (Academy.Instance.EnvironmentParameters.GetWithDefault("bees_arena_shared_actions", 0f) == 1f)
+                BeesOpenActionMemory(arenaCount);
         }
 
         [UnityEngine.Scripting.Preserve]
@@ -492,7 +560,10 @@ const RPC=`
             if (input.Command != CommandProto.Step || m_BeesResetArenas.Count != 0)
                 throw new InvalidOperationException("Unexpected action during tagged reset.");
             BeesArenaApplyControls(response);
-            BeesArenaApplyFrameActions(frame, input);
+            if (m_BeesActionView != null)
+                BeesApplySharedActions(arena, frame);
+            else
+                BeesArenaApplyFrameActions(frame, input);
             UpdateSentActionSpec(frame.Specs);
             return true;
         }
@@ -622,7 +693,8 @@ function recoverOriginal(directory) {
     const dispose='public void Dispose()\n        {';
     const legacy=dispose+'\n            if (m_BeesArenaCall != null)\n            {\n                m_BeesArenaCall.Dispose();\n                m_BeesArenaCall = null;\n                m_IsOpen = false;\n            }';
     const tagged=dispose+'\n            if (BeesArenaExchangePending)\n            {\n                m_BeesArenaFrame?.Call.Dispose();\n                m_BeesArenaFrame = null;\n                foreach (var frame in m_BeesTaggedFrames.Values) frame.Call.Dispose();\n                m_BeesTaggedFrames.Clear();\n                m_IsOpen = false;\n            }';
-    undo(rpc,original[rpc].includes(legacy)?legacy:tagged,dispose);
+    const shared=tagged.replace('m_IsOpen = false;\\n            }','m_IsOpen = false;\\n            }\\n            m_BeesActionView?.Dispose();\\n            m_BeesActionMemory?.Dispose();');
+    undo(rpc,original[rpc].includes(legacy)?legacy:original[rpc].includes(shared)?shared:tagged,dispose);
     const compact='var obsProto = BeesArenaObservation(sensor);';
     if(original[rpc].includes(compact))
         undo(rpc,compact,'var obsProto = sensor.GetObservationProto(m_ObservationWriter);');
@@ -644,7 +716,7 @@ function patchOriginal(original) {
         'Runtime/Academy.cs':insert(original['Runtime/Academy.cs'],'        public void EnvironmentStep()\n',ACADEMY),
         'Runtime/Communicator/RpcCommunicator.cs':insert(rpc.replace(observationAnchor,'var obsProto = BeesArenaObservation(sensor);'),'        public void DecideBatch()\n',RPC)
             .replace('public void DecideBatch()\n        {','public void DecideBatch()\n        {\n            if (m_BeesArenaEnabled) return;')
-            .replace('public void Dispose()\n        {','public void Dispose()\n        {\n            if (BeesArenaExchangePending)\n            {\n                m_BeesArenaFrame?.Call.Dispose();\n                m_BeesArenaFrame = null;\n                foreach (var frame in m_BeesTaggedFrames.Values) frame.Call.Dispose();\n                m_BeesTaggedFrames.Clear();\n                m_IsOpen = false;\n            }'),
+            .replace('public void Dispose()\n        {','public void Dispose()\n        {\n            if (BeesArenaExchangePending)\n            {\n                m_BeesArenaFrame?.Call.Dispose();\n                m_BeesArenaFrame = null;\n                foreach (var frame in m_BeesTaggedFrames.Values) frame.Call.Dispose();\n                m_BeesTaggedFrames.Clear();\n                m_IsOpen = false;\n            }\n            m_BeesActionView?.Dispose();\n            m_BeesActionMemory?.Dispose();'),
     };
 }
 function prepare(project) {

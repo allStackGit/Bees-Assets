@@ -317,6 +317,20 @@ class ArenaFrameCodec:
         del self._expected[boundary.arena]
         return response
 
+    def encode_shared(self, boundary, count):
+        from mlagents_envs.communicator_objects.command_pb2 import STEP
+        from mlagents_envs.communicator_objects.unity_message_pb2 import UnityMessageProto
+
+        record = self._expected.get(boundary.arena)
+        if (record is None or record[0] != boundary
+                or count != sum(map(len, record[1].values()))):
+            raise ArenaProtocolError("Missing matching shared arena actions.")
+        response = UnityMessageProto()
+        response.header.status = 200
+        response.unity_input.rl_input.command = STEP
+        del self._expected[boundary.arena]
+        return response
+
     def reset_replies(self, boundaries):
         from mlagents_envs.communicator_objects.command_pb2 import RESET
         from mlagents_envs.communicator_objects.unity_message_pb2 import UnityMessageProto

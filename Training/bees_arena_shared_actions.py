@@ -1,0 +1,142 @@
+"""Local fixed-layout arena actions shared by inference, collector and Unity.
+
+The collector owns the boundary commit, not the numeric actions. GPU owners
+can write each behavior's disjoint rows as soon as inference completes.
+The existing control reply orders Unity's read after the boundary commit.
+"""
+from __future__ import annotations
+
+from collections import OrderedDict
+import mmap
+import os
+from pathlib import Path
+import re
+import stat
+import struct
+import tempfile
+
+import numpy as np
+
+MAX_ARENAS = 16
+CAPACITY = 4096
+WIDTH = 11
+HEADER = 64
+SLOT_HEADER = 32
+ROW_BYTES = WIDTH * 4
+SLOT_BYTES = SLOT_HEADER + 2 * CAPACITY * ROW_BYTES
+FILE_BYTES = HEADER + MAX_ARENAS * SLOT_BYTES
+MAGIC = b"BAM1"
+NAME = re.compile(r"arena-actions-[a-zA-Z0-9_]+")
+ENV = "BEES_ARENA_ACTION_MEMORY"
+
+
+def _offset(arena):
+    if type(arena) is not int or not 0 <= arena < MAX_ARENAS:
+        raise ValueError("Invalid shared action arena.")
+    return HEADER + arena * SLOT_BYTES
+
+
+class ActionMemory:
+    def __init__(self, path, mapping, *, owned=False):
+        self.path, self.mapping, self.owned = Path(path), mapping, owned
+        self._acknowledged = False
+
+    @classmethod
+    def create(cls, directory, arena_count):
+        if not 1 <= arena_count <= MAX_ARENAS:
+            raise ValueError("Invalid shared action population.")
+        fd, name = tempfile.mkstemp(prefix="arena-actions-", dir=directory)
+        try:
+            os.ftruncate(fd, FILE_BYTES)
+            mapping = mmap.mmap(fd, FILE_BYTES, access=mmap.ACCESS_WRITE)
+            struct.pack_into("<4sIII", mapping, 0, MAGIC, arena_count, CAPACITY, WIDTH)
+            return cls(name, mapping, owned=True)
+        except BaseException:
+            os.unlink(name)
+            raise
+        finally:
+            os.close(fd)
+
+    @classmethod
+    def open(cls, directory, name):
+        if not isinstance(name, str) or NAME.fullmatch(name) is None:
+            raise ValueError("Invalid shared action mapping name.")
+        path = Path(directory) / name
+        fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_mode & 0o077 or info.st_size != FILE_BYTES):
+                raise ValueError("Invalid shared action mapping.")
+            mapping = mmap.mmap(fd, FILE_BYTES, access=mmap.ACCESS_WRITE)
+        finally:
+            os.close(fd)
+        if mapping[:4] != MAGIC:
+            mapping.close()
+            raise ValueError("Unsupported shared action layout.")
+        return cls(path, mapping)
+
+    def acknowledged(self):
+        if not self._acknowledged:
+            self._acknowledged = struct.unpack_from("<I", self.mapping, 16)[0] == 1
+        if not self._acknowledged:
+            raise RuntimeError("Unity did not negotiate the shared action layout.")
+
+    def write(self, arena, first, continuous, discrete):
+        if (type(first) is not int or first < 0 or
+                not isinstance(continuous, np.ndarray) or not isinstance(discrete, np.ndarray)
+                or continuous.ndim != 2 or continuous.shape[1] != WIDTH
+                or discrete.shape != continuous.shape or first + len(continuous) > CAPACITY):
+            raise ValueError("Invalid shared action row range.")
+        offset = _offset(arena) + SLOT_HEADER + first * ROW_BYTES
+        shape = continuous.shape
+        # Two typed destinations match Unity's ActionBuffers. No intermediate
+        # ActionTuple, pickled array, or protobuf action is required here.
+        np.copyto(np.ndarray(shape, dtype="<f4", buffer=self.mapping, offset=offset),
+                  continuous, casting="same_kind")
+        np.copyto(np.ndarray(shape, dtype="<i4", buffer=self.mapping,
+                             offset=offset + CAPACITY * ROW_BYTES),
+                  discrete, casting="unsafe")
+
+    def commit(self, boundary, count):
+        if type(count) is not int or not 0 <= count <= CAPACITY:
+            raise ValueError("Invalid shared action count.")
+        # All writes finish before the collector commits and sends the
+        # existing scalar control acknowledgement. The reader only accesses
+        # these rows after that reply; no concurrent overwrite is allowed.
+        struct.pack_into("<QQI", self.mapping, _offset(boundary.arena),
+                         boundary.epoch, boundary.sequence, count)
+
+    def close(self):
+        self.mapping.close()
+        if self.owned:
+            self.path.unlink(missing_ok=True)
+
+
+class ActionMappings:
+    """Inference owner cache; unique filenames cannot be rebound on resize."""
+    def __init__(self, directory):
+        self.directory = Path(directory)
+        self.mappings = OrderedDict()
+
+    def get(self, name):
+        memory = self.mappings.pop(name, None)
+        if memory is None:
+            memory = ActionMemory.open(self.directory, name)
+        self.mappings[name] = memory
+        if len(self.mappings) > 256:
+            _, retired = self.mappings.popitem(last=False)
+            retired.close()
+        return memory
+
+    def write(self, steps, continuous, discrete):
+        targets = getattr(steps, "_bees_shared_action_targets", ())
+        for name, arena, first, start, end in targets:
+            if not 0 <= start < end <= len(continuous):
+                raise ValueError("Invalid shared action source range.")
+            self.get(name).write(arena, first, continuous[start:end], discrete[start:end])
+
+    def close(self):
+        for memory in self.mappings.values():
+            memory.close()
+        self.mappings.clear()

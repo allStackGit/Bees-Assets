@@ -1027,11 +1027,13 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
 
         def finish_shared(name, run_out):
             policy = self.policies[name]
-            _,global_agent_ids,ranges = shared_batches[name]
+            shared_steps,global_agent_ids,ranges = shared_batches[name]
             frozen = not isinstance(policy,TorchPolicy)
             if not frozen:
                 policy.save_memories(global_agent_ids,run_out.get("memory_out"))
             policy.check_nan_action(run_out.get("action"))
+            direct = getattr(shared_steps, "_bees_shared_action_targets", ())
+            direct_ranges = {(target[3], target[4]) for target in direct}
             with hierarchical_timer("BeesBatch.split"):
                 for worker,decisions,start,end in ranges:
                     local_outputs = split_outputs(run_out,start,end)
@@ -1040,6 +1042,8 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                         env_action=local_outputs.get("env_action",ActionTuple()),
                         outputs={"action":local_outputs["action"]} if frozen else local_outputs,
                         agent_ids=list(decisions.agent_id))
+                    if (start,end) in direct_ranges:
+                        worker.direct_behaviors.add(name)
                     complete_worker(worker)
             send_ready()
 
@@ -1074,6 +1078,14 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                     ids.extend(get_global_agent_id(worker.worker_id,int(agent))
                                for agent in decisions.agent_id)
                     start = end
+                targets = []
+                for worker,decisions,start,end in ranges:
+                    destination = getattr(worker, "action_destination", None)
+                    target = destination(behavior_name, decisions) if destination else None
+                    if target is not None:
+                        targets.append((*target, start, end))
+                if targets:
+                    steps._bees_shared_action_targets = tuple(targets)
                 shared_batches[behavior_name] = (steps,ids,ranges)
                 shared_clients.setdefault(client,[]).append((behavior_name,key,steps,ids))
             if shared_batches and profiler is not None:
