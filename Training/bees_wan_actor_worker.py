@@ -920,9 +920,9 @@ class _InferenceGraphCache:
         # When a capture boundary has been admitted, select the lane
         # whose repeated misses earned it. Round-robin would otherwise
         # spread the candidate visits across unrelated static addresses.
-        hot = [i for i in idle if self.candidates.get((id(policy),layout,i),0)>=7]
-        self.lane = (ready_cached or (hot if self.capture_permitted else [])
-                     or idle or cached or order)[0]
+        hot = ([i for i in idle if self.candidates.get((id(policy),layout,i),0)>=7]
+               if self.capture_permitted and not ready_cached else [])
+        self.lane = (ready_cached or hot or idle or cached or order)[0]
         self.next_lane = (self.lane+1)%len(self.streams)
         self.stream = self.streams[self.lane]
         return self.stream
@@ -950,10 +950,15 @@ class _InferenceGraphCache:
         keys=[(id(policy),layout,i) for i in range(len(self.streams))]
         # Only missing, demonstrably hot layouts qualify. Do not query the
         # allocator on the common graph hit or cold-layout path.
-        return (not any(key in self.entries for key in keys)
-                and any(self.candidates.get(key,0)>=7 for key in keys)
-                and len(self.entries)<self.max_entries
-                and self.torch.cuda.memory_reserved()<=self.max_reserved)
+        if (any(key in self.entries for key in keys)
+                or not any(self.candidates.get(key,0)>=7 for key in keys)
+                or len(self.entries)>=self.max_entries
+                or self.torch.cuda.memory_reserved()>self.max_reserved):
+            return False
+        # Do not drain live work for a capture that the device's existing
+        # free-memory guard would immediately reject.
+        free,_=self.torch.cuda.mem_get_info()
+        return free>=(1024 if self.overflow else 512)*1024**2
 
     def synchronize(self):
         for stream in self.streams:
