@@ -349,13 +349,19 @@ def _install_arena_rpc_server(arena_count):
 
 
 def _run_arena_frames(conn, steps, env, stats, frame, server, worker_id,
-                      generation, timer_interval):
+                      generation, timer_interval, parameters, analytics):
     """Service ready actions and received observations without env.step()."""
     from bees_arena_rpc import ArenaFrameCodec
     from mlagents_envs.timers import get_timer_root, reset_timers
 
     codec = ArenaFrameCodec(env, stats, server.arena_count)
     count = 0
+    # A control batch travels on every eligible reply until an observation
+    # proves that Unity has consumed it. The player applies the batch once
+    # by serial, regardless of which arena's RPC completes first.
+    control_serial = 0
+    control_bytes = b""
+    control_sent = {}
     while True:
         ready = wait((conn, server.reader))
         if conn in ready:
@@ -367,8 +373,23 @@ def _run_arena_frames(conn, steps, env, stats, frame, server, worker_id,
                 if token != generation or frame.pending.get(boundary.arena) != boundary:
                     raise RuntimeError("Invalid arena action generation.")
                 response = codec.encode(boundary, actions)
+                new_controls = bytes(env._side_channel_manager.generate_side_channel_messages())
+                if new_controls:
+                    if control_bytes and control_sent:
+                        raise RuntimeError("New arena controls require the previous publication to drain.")
+                    control_serial += 1
+                    control_bytes += new_controls
+                if control_bytes:
+                    response.header.message = str(control_serial)
+                    response.unity_input.rl_input.side_channel = control_bytes
+                    control_sent[boundary.arena] = boundary.sequence
                 frame.retire(boundary)
                 server.reply(boundary, response)
+            elif command == "ENVIRONMENT_PARAMETERS":
+                parameters.message_queue.extend(payload)
+            elif command == "TRAINING_STARTED":
+                if analytics is not None:
+                    analytics.message_queue.extend(payload)
             elif command == "BEHAVIOR_SPECS":
                 conn.send((command, worker_id, env.behavior_specs))
             else:
@@ -378,6 +399,9 @@ def _run_arena_frames(conn, steps, env, stats, frame, server, worker_id,
                 raise RuntimeError("Unsupported tagged arena control: " + command)
         if server.reader in ready:
             boundary, request = server.receive()
+            if boundary.sequence > control_sent.get(boundary.arena, boundary.sequence):
+                control_bytes = b""
+                control_sent.clear()
             result, env_stats = frame.decode(codec, boundary, request)
             count += 1
             sampled = count % timer_interval == 0
@@ -470,7 +494,7 @@ def communicator(conn, steps, factory_bytes, worker_id, engine_config,
                 env._is_first_message = False
                 conn.send((command, worker_id, generation))
                 _run_arena_frames(conn, steps, env, stats, frame, server,
-                                  worker_id, generation, timer_interval)
+                                  worker_id, generation, timer_interval, parameters, analytics)
                 break
             if arena_count and command in ("STEP", "RESET"):
                 raise RuntimeError("Tagged Unity communicator requires START_TAGGED.")
@@ -840,6 +864,8 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0):
                 self._bees_scheduling_slots = self._arena_slots
                 self._bees_response_slot = self._arena_response_slot
                 self._bees_step_slot = self._arena_step_slot
+                self._bees_drain_arena_steps = self._drain_arena_steps
+                self._bees_publish_policy_telemetry = self._publish_policy_telemetry
             try:
                 for worker_id in range(count):
                     self.env_workers.append(self.create_worker(
@@ -861,6 +887,45 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0):
 
         def _arena_step_slot(self, step):
             return self.env_workers[step.worker_id].arena_slots[step.arena_boundary.arena]
+
+        def _publish_policy_telemetry(self, parameters):
+            if any(slot.waiting for slot in self._arena_slots()):
+                raise RuntimeError("Policy telemetry requires drained arena actions.")
+            for worker in self.env_workers:
+                worker.send(EnvironmentCommand.ENVIRONMENT_PARAMETERS, parameters)
+
+        def _drain_arena_steps(self, worker_offset, timeout_seconds, *, retain_completed):
+            import time
+            from bees_wan_actor_worker import _remap_completed_steps
+
+            deadline = time.monotonic() + timeout_seconds
+            responses = []
+            pending = {slot._bees_schedule_key for slot in self._arena_slots() if slot.waiting}
+            while pending:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Timed out draining tagged arena actions.")
+                try:
+                    response = self.step_queue.get(timeout=remaining)
+                except Empty as exc:
+                    raise TimeoutError("Timed out draining tagged arena actions.") from exc
+                if (response.worker_id == getattr(self, "_bees_resize_candidate_id", None)
+                        or response.worker_id in getattr(self, "_bees_resize_candidate_ids", ())):
+                    continue
+                if response.cmd == EnvironmentCommand.ENV_EXITED:
+                    raise response.payload
+                slot = self._arena_response_slot(response)
+                if slot._bees_schedule_key not in pending:
+                    raise UnityCommunicationException("Unexpected arena response at policy boundary.")
+                pending.remove(slot._bees_schedule_key)
+                responses.append(response)
+            if not responses:
+                return 0
+            mapped = _remap_completed_steps(self, self._postprocess_steps(responses), worker_offset)
+            if retain_completed:
+                self.process_steps(mapped)
+                return len(mapped)
+            return 0
 
         def _reset_env(self, config=None):
             if not arena_count:
