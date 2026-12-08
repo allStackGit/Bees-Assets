@@ -3154,7 +3154,11 @@ def main():
                                     "arena_ready_to_send_seconds","arena_sent_to_apply_seconds",
                                     "arena_sent_boundaries","arena_applied_boundaries",
                                     "step_wall_seconds","step_cpu_seconds","step_calls",
-                                    "get_steps_wall_seconds","get_steps_cpu_seconds","get_steps_calls")
+                                    "get_steps_wall_seconds","get_steps_cpu_seconds","get_steps_calls",
+                                    "arena_wait_wall_seconds","arena_wait_cpu_seconds","arena_wait_calls",
+                                    "arena_decode_wall_seconds","arena_decode_cpu_seconds","arena_decode_calls",
+                                    "arena_action_encode_wall_seconds","arena_action_encode_cpu_seconds","arena_action_encode_calls",
+                                    "arena_ipc_send_wall_seconds","arena_ipc_send_cpu_seconds","arena_ipc_send_calls")
                                     or type(value) not in (int,float) or type(prior) not in (int,float)
                                     or not math.isfinite(value) or not math.isfinite(prior) or value<prior):
                                     continue
