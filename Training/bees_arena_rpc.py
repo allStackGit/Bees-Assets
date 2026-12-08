@@ -173,12 +173,17 @@ class ArenaRpcServicer:
     def __init__(self, router, legacy_exchange):
         self.router = router
         self.legacy_exchange = legacy_exchange
+        self.tagged_enabled = False
 
     async def Exchange(self, request, context):
         import grpc
 
         metadata = tuple(context.invocation_metadata())
-        if not any(key in _HEADERS for key, _ in metadata):
+        tagged = any(key in _HEADERS for key, _ in metadata)
+        if tagged != self.tagged_enabled:
+            await context.abort(grpc.StatusCode.FAILED_PRECONDITION,
+                                "Arena transport mode has not been negotiated.")
+        if not tagged:
             return await self.legacy_exchange(request, context)
         try:
             if request.header.status != 200 or not request.HasField("unity_output"):
@@ -286,3 +291,198 @@ class ArenaFrameCodec:
     def require_drained(self):
         if self._expected:
             raise ArenaProtocolError("Arena codec still owns action obligations.")
+
+
+class _LegacyMailbox:
+    """Bridge the pinned synchronous Academy handshake to the aio server."""
+
+    def __init__(self, loop):
+        from threading import Condition
+
+        self.loop = loop
+        self.condition = Condition()
+        self.pending = None
+        self.closed = False
+
+    async def exchange(self, request, context):
+        import grpc
+
+        future = self.loop.create_future()
+        with self.condition:
+            rejected = self.closed or self.pending is not None
+            if not rejected:
+                self.pending = [request, future, False]
+                self.condition.notify_all()
+        if rejected:
+            await context.abort(grpc.StatusCode.FAILED_PRECONDITION,
+                                "Overlapping legacy Academy exchange.")
+        try:
+            return await future
+        except asyncio.CancelledError:
+            self.close()
+            raise
+
+    def poll(self, timeout=0):
+        with self.condition:
+            return self.condition.wait_for(
+                lambda: self.closed or (
+                    self.pending is not None and not self.pending[2]),
+                timeout,
+            )
+
+    def recv(self):
+        with self.condition:
+            self.condition.wait_for(
+                lambda: self.closed or (
+                    self.pending is not None and not self.pending[2]))
+            if self.closed:
+                raise EOFError("Legacy Academy mailbox closed.")
+            request = self.pending[0]
+            self.pending[0] = None
+            self.pending[2] = True
+            return request
+
+    def send(self, response):
+        with self.condition:
+            if self.closed or self.pending is None or not self.pending[2]:
+                raise BrokenPipeError("No matching legacy Academy request.")
+            future = self.pending[1]
+            self.pending = None
+
+        def complete():
+            if not future.done():
+                future.set_result(response)
+
+        self.loop.call_soon_threadsafe(complete)
+
+    def close(self):
+        with self.condition:
+            if self.closed:
+                return
+            self.closed = True
+            pending, self.pending = self.pending, None
+            self.condition.notify_all()
+        if pending is not None:
+            try:
+                self.loop.call_soon_threadsafe(pending[1].cancel)
+            except RuntimeError:
+                pass
+
+
+class ArenaRpcServer:
+    """One loopback aio server per Unity player.
+
+    The communicator retains its single synchronous pipe loop and vendor
+    initialization APIs. The server loop owns all RPC futures. A small
+    notification pipe exposes received frames to multiprocessing.connection.wait
+    on both Linux and Windows; protobuf objects remain in process, not in
+    the pipe. There is one event-loop thread per player, never per arena.
+    """
+
+    def __init__(self, port, arena_count):
+        from concurrent.futures import Future
+        from multiprocessing import Pipe
+        from queue import SimpleQueue
+        from threading import Thread
+
+        self.port = port
+        self.arena_count = arena_count
+        self.reader, self._writer = Pipe(duplex=False)
+        self._incoming = SimpleQueue()
+        self._started = Future()
+        self._thread = Thread(target=self._run, name="bees-arena-rpc", daemon=True)
+        self._thread.start()
+        try:
+            self._started.result()
+        except BaseException:
+            self._thread.join()
+            self.reader.close()
+            self._writer.close()
+            raise
+
+    def _run(self):
+        try:
+            asyncio.run(self._serve())
+        except BaseException as exc:
+            if not self._started.done():
+                self._started.set_exception(exc)
+            else:
+                self._notify(exc)
+
+    def _notify(self, item):
+        self._incoming.put(item)
+        self._writer.send_bytes(b"1")
+
+    async def _serve(self):
+        import grpc
+        from mlagents_envs.communicator_objects.unity_to_external_pb2_grpc import (
+            add_UnityToExternalProtoServicer_to_server,
+        )
+
+        self._loop = asyncio.get_running_loop()
+        self._stop = asyncio.Event()
+        self.parent_conn = _LegacyMailbox(self._loop)
+        self.router = ArenaRpcRouter(self.arena_count)
+        self.servicer = ArenaRpcServicer(self.router, self.parent_conn.exchange)
+        server = grpc.aio.server(options=(("grpc.so_reuseport", 0),))
+        pump = None
+        try:
+            add_UnityToExternalProtoServicer_to_server(self.servicer, server)
+            bound = server.add_insecure_port("127.0.0.1:" + str(self.port))
+            if not bound or (self.port != 0 and bound != self.port):
+                raise RuntimeError("Unity arena RPC port could not be bound.")
+            self.port = bound
+            await server.start()
+            pump = asyncio.create_task(self._pump_requests())
+            self._started.set_result(None)
+            await self._stop.wait()
+        finally:
+            self.router.close()
+            self.parent_conn.close()
+            if pump is not None:
+                pump.cancel()
+                await asyncio.gather(pump, return_exceptions=True)
+            await server.stop(0)
+
+    async def _pump_requests(self):
+        try:
+            while True:
+                self._notify(await self.router.receive())
+        except ArenaTransportClosed as exc:
+            if not self._stop.is_set():
+                self._notify(exc)
+
+    def receive(self):
+        self.reader.recv_bytes()
+        item = self._incoming.get_nowait()
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+    def _on_loop(self, function, *args):
+        async def call():
+            return function(*args)
+
+        if not self._thread.is_alive():
+            raise ArenaTransportClosed("Arena RPC server stopped.")
+        return asyncio.run_coroutine_threadsafe(call(), self._loop).result()
+
+    def enable_tagged(self):
+        # Called before releasing the negotiated startup RESET response.
+        # No ordinary untagged rollout is allowed after this transition.
+        def enable():
+            if self.router.outstanding or self.servicer.tagged_enabled:
+                raise ArenaProtocolError("Invalid arena transport activation.")
+            self.servicer.tagged_enabled = True
+
+        self._on_loop(enable)
+
+    def reply(self, boundary, response):
+        self._on_loop(self.router.reply, boundary, response)
+
+    def stop(self, grace=0):
+        if self._thread.is_alive():
+            self._loop.call_soon_threadsafe(self._stop.set)
+            self._thread.join()
+        self.reader.close()
+        self._writer.close()
