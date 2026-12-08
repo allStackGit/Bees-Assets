@@ -4645,6 +4645,7 @@ fn prepare_freeplay(
         return Err(invalid("FreePlay hull source uses different faction IDs").into());
     }
     let donors = sources.donors.as_slice();
+    let has_authored_enemy_reserve_roster = !level.enemy_reinforcements.is_empty();
     let has_embedded_fleet_ids = level.enemy_squads.iter()
         .chain(level.enemy_reinforcements.iter()
             .filter(|_| level.enemy_reinforcements_option == 1))
@@ -4681,15 +4682,20 @@ fn prepare_freeplay(
     // only when reinforcement mode is enabled. Keep them in the physical
     // source roster so the native Level can stage them through its normal
     // timed reinforcement scheduler rather than deploying them at time zero.
+    let reserve_roster = if has_authored_enemy_reserve_roster {
+        &level.enemy_reinforcements
+    } else {
+        &level.enemy_squads
+    };
     let active_reinforcements = level.enemy_reinforcements_option == 1 &&
-        (!level.enemy_reinforcements.is_empty() || !level.enemy_squads.is_empty());
+        !reserve_roster.is_empty();
     if active_reinforcements {
         // Unity uses the initial enemy roster as the reinforcement roster
         // when the option is enabled without an explicitly saved reserve.
-        let reinforcements = if level.enemy_reinforcements.is_empty() {
-            level.enemy_squads.clone()
-        } else {
+        let reinforcements = if has_authored_enemy_reserve_roster {
             level.enemy_reinforcements.clone()
+        } else {
+            level.enemy_squads.clone()
         };
         if reinforcements.iter().any(|squad|
             squad.side != level.side || squad.ships.is_empty())
