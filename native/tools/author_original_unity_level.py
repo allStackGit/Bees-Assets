@@ -551,6 +551,10 @@ def _source_saved_squad_selection(
     excluded_item_ids: set[int] | None = None,
 ) -> list[int]:
     """Mirror Unity GetSquadByComposition over captured saved-squad order."""
+    if (scene.get("schema_version", 0) >= 69 and
+            any(type(squad.get("saved_squad_is_loaded_into_level")) is not bool
+                for squad in scene.get("squads", []))):
+        raise ValueError("Unity source schema 69 must export SavedSquad loaded state")
     ships = {ship.get("entity_id"): ship for ship in scene.get("ships", [])
         if is_int(ship.get("entity_id"), 1, (1 << 63) - 1)}
     candidates = []
