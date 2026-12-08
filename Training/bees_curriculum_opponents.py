@@ -207,7 +207,8 @@ class CurriculumOpponentPool:
         # A parent may stop on the boundary after its final optimizer drain.
         # Use that exact resumed policy for the missing boundary, not a future
         # policy or a fabricated checkpoint from a skipped stage.
-        if self.stage > 1 and not any(row["completed_stage"] == self.stage - 1 for row in self.rows):
+        if (self.stage > 1 and self.initial_step == self.plan["stages"][self.stage - 1]["start_step"]
+                and not any(row["completed_stage"] == self.stage - 1 for row in self.rows)):
             self._capture(trainer, self.stage - 1, int(trainer.get_step))
 
     def completed_update(self, trainer):

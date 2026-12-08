@@ -190,7 +190,7 @@ function normalize(parameters,context,approved) {
         throw Error('Bees evaluation profile must be off, scripted-maps-v1 or scripted-coverage-v2, with 1–100 matches per scenario.');
     const evaluationDefinition=validateDefinition(parameters);
     const curriculumEvaluationOpponents=parameters.curriculum_evaluation_opponents??0;
-    if(curriculumEvaluationOpponents&&(!approved.curriculum_opponents||!localCollectors))
+    if(curriculumEvaluationOpponents&&(!approved.curriculum_evaluation||!localCollectors))
         throw Error('Activate a current isolated learner for automatic curriculum evaluations.');
     const historicalOpponents=validateHistoricalOpponents(parameters);
     const curriculumTrainingOpponents=parameters.curriculum_training_opponents??0;
@@ -442,6 +442,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
         fs.readFileSync(curriculumTransport,'utf8').includes('CURRICULUM_GZIP_PREFIX = "gzip:"');
     const approved={protocol,trainer_defaults:Object.freeze(defaults),design_evaluation:designEvaluation,faction_evaluation:factionEvaluation,
         compressed_curriculum:compressedCurriculum,curriculum_opponents:curriculumOpponents,
+        curriculum_evaluation:curriculumEvaluation,
         curriculum_experience_sampling:curriculumSampling,
         local_collector_pipeline:localCollectorPipeline,historical_checkpoint_pool:historicalCheckpointPool,
         ...(key?{wan_key_fingerprint:key.fingerprint}:{}),

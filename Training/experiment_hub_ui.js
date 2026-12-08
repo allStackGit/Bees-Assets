@@ -7674,7 +7674,10 @@ document.addEventListener('DOMContentLoaded', () => {
         refreshSelectOptions(reuse,[new Option('Create new definition',''),...configs.filter(c=>
             c.parameters?.evaluation_profile==='design-v1'&&!c.parameters.curriculum_evaluation_opponents).map(c=>new Option(c.name+' · revision '+c.revision,c.id))]);
         if([...reuse.options].some(o=>o.value===prior))reuse.value=prior;
-        const parameters=configs.find(c=>c.id===$('hub-bees-suite-target').value)?.parameters;
+        const selectedConfig=configs.find(c=>c.id===$('hub-bees-suite-target').value);
+        const modeKey=selectedConfig?selectedConfig.id+':'+selectedConfig.revision:'';
+        if(editor.beesModeKey!==modeKey){editor.beesModeKey=modeKey;editor.beesLoadMode();}
+        const parameters=selectedConfig?.parameters;
         const capabilities=state.machines.map(machine=>[machine.id,machine.status,
             machine.design_catalog?.bees_native?.runtime_version,
             machine.design_catalog?.bees_native?.compatible_opponent_runtimes]);
@@ -8559,6 +8562,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 'No progress reported'));
             const curriculumSummary=hubBeesCurriculumSummary(j,update);
             if(curriculumSummary)learningCell.append(recordHeading(curriculumSummary));
+            if(j.project_id==='bees_native'&&(j.frozen_parameters?.curriculum_training_opponents||j.frozen_parameters?.curriculum_evaluation_opponents))
+                learningCell.append(button('Manage curriculum opponents',()=>openCurriculumOpponentDialog(j)));
             const fullLearning=learningSummary(j)+evaluation+availability+regressionText;
             if(fullLearning&&fullLearning!=='—')
                 learningCell.append(recordDetail('job-progress:'+j.id,
@@ -11416,6 +11421,98 @@ document.addEventListener('DOMContentLoaded', () => {
             controls,message);
         dialog.addEventListener('close',()=>dialog.remove(),{once:true});
         document.body.append(dialog);dialog.showModal();
+    }
+    function openCurriculumOpponentDialog(job) {
+        const dialog=document.createElement('dialog');
+        dialog.style.width='min(900px, 90vw)';
+        dialog.style.maxHeight='85vh';
+        dialog.style.overflow='auto';
+        const heading=document.createElement('h3');
+        heading.textContent='Curriculum opponents — '+hubJobLabel(job);
+        const note=document.createElement('p');
+        note.textContent='Retain the newest checkpoints up to each limit. Pin older models to protect them from eviction; exclude a model to remove it persistently. Checkpoints and completed evaluations are never deleted. Changes apply at the next policy publication or evaluation queue boundary.';
+        const content=document.createElement('div'),message=document.createElement('p');
+        message.setAttribute('role','status');
+        let snapshot=null,readControls=null;
+        const controls=document.createElement('div');controls.className='hub-controls';
+        const refresh=button('Refresh',load);
+        const save=button('Save pool changes',async()=>{
+            if(!snapshot||!readControls)return;
+            save.disabled=true;refresh.disabled=true;
+            try {
+                const result=await action('hub/curriculum-opponents',{job_id:job.id,
+                    revision:snapshot.revision,controls:readControls()});
+                render(result);
+                message.textContent='Pool controls saved.';
+            }catch(error){message.textContent=String(error.message||error);}
+            finally{save.disabled=false;refresh.disabled=false;}
+        });
+        save.disabled=true;
+        controls.append(refresh,save,button('Close',()=>dialog.close()));
+        function render(data) {
+            snapshot=data;content.replaceChildren();
+            const stage=document.createElement('p');
+            stage.textContent='Stage '+data.stage+' · boundary step '+data.step.toLocaleString();
+            content.append(stage);
+            const readers={};
+            for(const name of ['training','evaluation']) {
+                const pool=data.controls[name];
+                if(!pool.limit){readers[name]=()=>pool;continue;}
+                const section=document.createElement('fieldset');
+                const legend=document.createElement('legend');
+                legend.textContent=(name==='training'?'Training':'Evaluation')+' — '+data.retained[name].length+' retained';
+                section.append(legend);
+                const label=document.createElement('label');
+                const limit=document.createElement('input');
+                limit.type='number';limit.min='1';limit.max='64';limit.step='1';limit.value=String(pool.limit);
+                label.append(document.createTextNode('Maximum opponents '),limit);section.append(label);
+                const table=document.createElement('table');
+                const header=document.createElement('tr');
+                for(const title of ['Checkpoint','Step','SHA-256','Status','Pin','Exclude']) {
+                    const th=document.createElement('th');th.textContent=title;header.append(th);
+                }
+                table.append(header);
+                const rows=[];
+                const unique=[...new Map(data.entries.map(row=>[row.model_sha256,row])).values()]
+                    .sort((a,b)=>b.completed_stage-a.completed_stage);
+                for(const row of unique) {
+                    const tr=document.createElement('tr'),sha=row.model_sha256;
+                    for(const value of [row.completed_stage?'After stage '+row.completed_stage:'Initial policy',
+                        row.step.toLocaleString(),sha.slice(0,12),pool.excluded.includes(sha)?'Excluded':
+                        data.retained[name].includes(sha)?'Retained':'Archived']) {
+                        const td=document.createElement('td');td.textContent=value;tr.append(td);
+                    }
+                    const pin=document.createElement('input'),exclude=document.createElement('input');
+                    for(const [input,selected,title] of [[pin,pool.pinned,'Pin'],[exclude,pool.excluded,'Exclude']]) {
+                        input.type='checkbox';input.checked=selected.includes(sha);
+                        input.setAttribute('aria-label',title+' '+sha.slice(0,12));
+                        const td=document.createElement('td');td.append(input);tr.append(td);
+                    }
+                    pin.addEventListener('change',()=>{if(pin.checked)exclude.checked=false;});
+                    exclude.addEventListener('change',()=>{if(exclude.checked)pin.checked=false;});
+                    table.append(tr);rows.push({sha,pin,exclude});
+                }
+                section.append(table);content.append(section);
+                readers[name]=()=>({limit:Number(limit.value),
+                    pinned:rows.filter(r=>r.pin.checked).map(r=>r.sha),
+                    excluded:rows.filter(r=>r.exclude.checked).map(r=>r.sha)});
+            }
+            readControls=()=>({schema_version:1,training:readers.training(),evaluation:readers.evaluation()});
+            save.disabled=!data.entries.length;
+        }
+        async function load() {
+            save.disabled=true;refresh.disabled=true;
+            try {
+                const response=await fetch('/api/hub/curriculum-opponents?job_id='+encodeURIComponent(job.id),{cache:'no-store'});
+                const data=await response.json();
+                if(!response.ok)throw Error(data.error||'Opponent archive unavailable.');
+                render(data);message.textContent='';
+            }catch(error){message.textContent=String(error.message||error);}
+            finally{refresh.disabled=false;}
+        }
+        dialog.append(heading,note,content,controls,message);
+        dialog.addEventListener('close',()=>dialog.remove(),{once:true});
+        document.body.append(dialog);dialog.showModal();void load();
     }
     async function duplicateJobIntoTrain(job,workers) {
         const saved=frozenTrainConfiguration(job);

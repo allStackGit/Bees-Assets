@@ -316,9 +316,12 @@ class ZeroLocalElasticWanEnvManagerMixin(elastic.ElasticWanEnvManagerMixin):
         # learner. Draw from that model and the permanent pins immediately.
         if (self._bees_historical_models and brain_name in ("BeesRL1v1?team=2", "BeesRL1v1?team=3")):
             import numpy as np
-            index = np.random.randint(len(self._bees_historical_models) + 1)
-            if index:
-                policy = self._historical_policy(policy, self._bees_historical_models[index - 1])
+            if self._bees_auto_history:
+                policy = self._historical_policy(policy, self._bees_historical_models[np.random.randint(len(self._bees_historical_models))])
+            else:
+                index = np.random.randint(len(self._bees_historical_models) + 1)
+                if index:
+                    policy = self._historical_policy(policy, self._bees_historical_models[index - 1])
         EnvManager.set_policy(self, brain_name, policy)
         if self._bees_local_manager is not None:
             self._bees_local_manager.set_policy(brain_name, policy)

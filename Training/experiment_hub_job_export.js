@@ -503,4 +503,4 @@ class JobExporter {
         }
     }
 }
-module.exports={JobExporter};
+module.exports={JobExporter,loadRoots,trustedRoot};

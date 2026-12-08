@@ -1338,7 +1338,10 @@ def publish_policy_candidate(root: Path, job: dict) -> Path:
             raise ValueError("Evaluated Bees candidate requires its completed evaluation receipt.")
         summary = json.loads(evaluation_source.read_text(encoding="utf-8"))
         from bees_curriculum_opponents import effective_evaluation_job
-        evaluated_job = effective_evaluation_job(job, evaluation_source.parent, receipt["steps_completed"], digest)
+        evaluated_step = summary.get("steps_completed") if isinstance(summary, dict) else None
+        if type(evaluated_step) is not int or not 0 <= evaluated_step <= receipt["steps_completed"]:
+            raise ValueError("Evaluation step is outside the candidate checkpoint history.")
+        evaluated_job = effective_evaluation_job(job, evaluation_source.parent, evaluated_step, digest)
         if not isinstance(summary, dict) or (
             summary.get("schema_version") != 1 or
             summary.get("job_id") != job["job_id"] or
