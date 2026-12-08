@@ -5853,7 +5853,9 @@ pub fn connect_remote_with_trust(
                     }
                 }
             }
-            if !shooting_menu {
+            if !shooting_menu && !show_controls_help && !controls_open && !show_codex &&
+                !show_campaign_rewards
+            {
                 let motion = controls.camera_direction(&window) *
                     cam.pan_distance(elapsed, camera_motion, false);
                 if motion != Vec2::ZERO {

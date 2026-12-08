@@ -1961,7 +1961,9 @@ impl NativeClient {
         }
         let camera_motion = self.active_source_camera();
         let speed = self.renderer.camera.pan_distance(elapsed, camera_motion, false);
-        let keyboard_pan = if self.show_controls_help || self.renderer.show_shooting_menu {
+        let keyboard_pan = if self.show_controls_help || self.controls_open || self.codex_open ||
+            self.renderer.show_shooting_menu
+        {
             Vec2::ZERO
         } else {
             self.controls.camera_direction(&self.window) * speed
