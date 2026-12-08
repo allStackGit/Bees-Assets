@@ -459,6 +459,12 @@ class LocalInferencePool:
                 del wave["owners"][index]
                 if not wave["owners"]:
                     del self._async_waves[wave_id]
+                # Structured owners send one contiguous action/statistics
+                # matrix. Construct the vendor objects on the collector
+                # that consumes them, not on the shared GPU dispatcher.
+                if isinstance(output,tuple) and output[0]=="action-rows":
+                    _,c,d,array=output
+                    output=_decode_structured_action_rows(array,c,d)
                 # Dispatch this completed cohort immediately, before
                 # consuming another socket frame. The caller owns manager
                 # state, so no additional worker or synchronization is needed.
@@ -1729,12 +1735,25 @@ def run_local_inference_owner(directory: Path) -> int:
         # Deliver one bounded frame per client without waiting for future
         # GPU work. Each logical reply retains its exact wave/cohort index.
         by_client={}
+        samples=over_100ms=over_1s=0
+        seconds=0.0
+        now=time.perf_counter()
         for result,value in replies:
-            if isinstance(result,AsyncReply) and result.batched:
-                note_async_reply(result)
-                by_client.setdefault(result.replies,[]).append(result.frame((True,value)))
+            if isinstance(result,AsyncReply):
+                elapsed=now-result.queued_at
+                samples+=1
+                seconds+=elapsed
+                over_100ms+=int(elapsed>=0.1)
+                over_1s+=int(elapsed>=1.0)
+                if result.batched:
+                    by_client.setdefault(result.replies,[]).append(result.frame((True,value)))
+                else:
+                    result.put((True,value))
             else:
                 respond(result,value)
+        if samples:
+            add_stage(async_reply_ready_wall_seconds=seconds,async_reply_samples=samples,
+                      async_replies_over_100ms=over_100ms,async_replies_over_1s=over_1s)
         for destination,frames in by_client.items():
             for start in range(0,len(frames),16):
                 chunk=tuple(frames[start:start+16])
@@ -1860,7 +1879,9 @@ def run_local_inference_owner(directory: Path) -> int:
                 end=offset+len(steps)
                 if isinstance(output,tuple) and output[0]=="action-rows":
                     _,c,d,array=output
-                    value=_decode_structured_action_rows(array[offset:end],c,d)
+                    rows=array[offset:end]
+                    value=(("action-rows",c,d,rows) if isinstance(result,AsyncReply)
+                           else _decode_structured_action_rows(rows,c,d))
                 else:
                     value={name:_slice_local_inference(field,offset,end)
                            for name,field in output.items()}
