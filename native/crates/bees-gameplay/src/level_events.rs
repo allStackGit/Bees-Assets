@@ -948,6 +948,23 @@ impl NativeLevelEventProcessor {
         Ok(())
     }
 
+    pub fn restore_imported_patrol_command(
+        &mut self,
+        order: NativeSquadOrder<'_>,
+        sequence: u64,
+        shooting: StrategyIdentity,
+        command_poll: ScaledTimer,
+        corners: [Vec2; 4],
+    ) -> Result<(), GameCommandError> {
+        self.commands.restore_imported_patrol_command(
+            &self.roster, order, sequence, shooting, command_poll, corners,
+        )?;
+        let next_sequence = sequence.checked_add(1)
+            .ok_or(GameCommandError::LocalCommandIdExhausted)?;
+        self.next_local_command_sequence = self.next_local_command_sequence.max(next_sequence);
+        Ok(())
+    }
+
     pub fn commands(&self) -> &NativeSquadCommandDirector { &self.commands }
 
     /// Source FinalizeUserCommand, retaining the real outcome/reservation

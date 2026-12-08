@@ -8,6 +8,15 @@ namespace Assets.Scripts.Levels.Commands
         private Vector2 _position, _topRight, _bottomLeft;
         private Vector2 _ten = Vector2.one * 10;
 
+        public Vector2 NativeTopLeft => GetDestinations().Count == 4
+            ? GetDestinations()[0] : Vector2.zero;
+        public Vector2 NativeTopRight => GetDestinations().Count == 4
+            ? GetDestinations()[1] : Vector2.zero;
+        public Vector2 NativeBottomRight => GetDestinations().Count == 4
+            ? GetDestinations()[2] : Vector2.zero;
+        public Vector2 NativeBottomLeft => GetDestinations().Count == 4
+            ? GetDestinations()[3] : Vector2.zero;
+
         public void Execute(ConfigData.ShootingStrategyTypes shootingStrategy, long commandOutcomeId, long shootingStrategyOutcomeId, Vector2 topLeft, Vector2 bottomRight)
         {
             base.Execute(shootingStrategy, commandOutcomeId, shootingStrategyOutcomeId, true);

@@ -1771,6 +1771,7 @@ impl NativePhysicalScene {
                 initial_charge_command: None,
                 initial_bombing_command: None,
                 initial_mining_command: None,
+                initial_patrol_command: None,
             });
         }
         if assigned.len() + template_ids.len() != ship_sides.len() ||
