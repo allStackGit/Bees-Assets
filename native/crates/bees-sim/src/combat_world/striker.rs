@@ -28,6 +28,12 @@ pub struct GameStrikerCarrier {
     pub refill_distance: f32,
 }
 
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct StrikerInitialState {
+    pub bomb_ready: bool,
+    pub reload_timer: ScaledTimer,
+}
+
 impl GameStrikerCarrier {
     pub(super) fn valid(self) -> bool {
         self.carrier_id.is_none_or(|id| id > 0) &&
@@ -115,6 +121,30 @@ impl CombatWorld {
 
     pub fn game_striker_bomb_ready(&self, striker_id: i64) -> Option<bool> {
         self.game_strikers.get(&striker_id).map(|state| state.ready)
+    }
+
+    pub fn restore_striker_initial_state(
+        &mut self, striker_id: i64, initial: StrikerInitialState,
+    ) -> Result<(), CombatWorldError> {
+        if !initial.reload_timer.valid_recovery() ||
+            initial.reload_timer.canceled || !initial.reload_timer.recurring ||
+            (initial.reload_timer.length_seconds - 1.0).abs() > 0.001 {
+            return Err(CombatWorldError::InvalidGameStriker);
+        }
+        if let Some(runtime) = self.game_strikers.get_mut(&striker_id) {
+            runtime.ready = initial.bomb_ready;
+            runtime.reload_timer = initial.reload_timer;
+        } else if let Some(runtime) = self.policy_ship_runtime
+            .get_mut(&striker_id).and_then(|ship| match ship.special.as_mut() {
+                Some(PolicyShipSpecial::Striker(runtime)) => Some(runtime),
+                _ => None,
+            }) {
+            runtime.ready = initial.bomb_ready;
+            runtime.reload_timer = initial.reload_timer;
+        } else {
+            return Err(CombatWorldError::InvalidGameStriker);
+        }
+        Ok(())
     }
 
     pub fn game_striker_carrier(&self, striker_id: i64)

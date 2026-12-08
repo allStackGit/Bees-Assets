@@ -112,6 +112,7 @@ use self::barge::GameBargeCharge;
 pub use self::barge::GameBargeChargeInitialState;
 use self::striker::GameStrikerRuntime;
 pub use self::striker::GameStrikerCarrier;
+pub use self::striker::StrikerInitialState;
 pub use self::warp::WARP_GATE_OPENING_SECONDS;
 pub use self::mining::{is_mining_ship_type, MINING_FACTORY_TYPE, MINING_CARPENTER_BEE_TYPE};
 pub use self::shot_outcomes::{ProjectileRootOutcome, ProjectileOutcomeMeasurements};

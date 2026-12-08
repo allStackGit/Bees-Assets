@@ -272,6 +272,8 @@ internal static class NativePhysicalSceneExporter
         public bool initial_charge_queued;
         public bool initial_charge_command_owned;
         public bool initial_charge_completed;
+        public bool striker_bomb_ready;
+        public float striker_reload_elapsed_seconds;
         public long carrier_id;
         public Vector2 last_carrier_position;
         public Vector2 offset_from_center;
@@ -495,6 +497,7 @@ internal static class NativePhysicalSceneExporter
         public SourceActiveMoveCommand initial_move_command;
         public SourceActiveAggressiveCommand initial_aggressive_command;
         public SourceActiveChargeCommand initial_charge_command;
+        public SourceActiveBombingCommand initial_bombing_command;
         public bool initial_scripted_queue_repeat;
         public List<SourceScriptedCommand> initial_scripted_queue =
             new List<SourceScriptedCommand>();
@@ -529,6 +532,23 @@ internal static class NativePhysicalSceneExporter
     {
         public long command_id, enemy_squad_item_id;
         public SourceTimerState command_poll, timeout;
+    }
+
+    [Serializable]
+    private sealed class SourceActiveBombingCommand
+    {
+        public long command_id, enemy_squad_item_id;
+        public SourceTimerState command_poll;
+        public bool fast_poll;
+        public int timer_loops;
+        public List<SourceStrikerBombingState> strikers = new List<SourceStrikerBombingState>();
+    }
+
+    [Serializable]
+    private sealed class SourceStrikerBombingState
+    {
+        public long ship_id;
+        public bool completed, returned;
     }
 
     [Serializable]
@@ -632,7 +652,7 @@ internal static class NativePhysicalSceneExporter
     [Serializable]
     private sealed class PhysicalScene
     {
-        public int schema_version = 52;
+        public int schema_version = 53;
         public SourceTargetingContext targeting_context;
         public int source_frame_count = Time.frameCount;
         // Stage.Pool.ItemCount is the source's shared next-identity
@@ -1398,6 +1418,8 @@ internal static class NativePhysicalSceneExporter
                     active.CommandType == ConfigData.CommandTypes.Aggressive;
                 bool isCharge = active is Charge &&
                     active.CommandType == ConfigData.CommandTypes.Charge;
+                bool isBombingRun = active is BombingRun &&
+                    active.CommandType == ConfigData.CommandTypes.BombingRun;
                 bool isUncreditedRandomMove = isRandomMove && active.OutcomeId == 0;
                 MoveToPoint honeybeeOpeningMove = active as MoveToPoint;
                 Vector2 honeybeeOpeningDestination = honeybeeOpeningMove != null
@@ -1420,11 +1442,11 @@ internal static class NativePhysicalSceneExporter
                 bool hasQueueState = squad.HasCommandQueue ||
                     squad.CommandQueue.Count > 0 || squad.CommandQueueEmptyAction != null;
                 if (!squad.HasCommand || active == null || active.IsDead || active.IsFinalized ||
-                    (!isPointMove && !isRandomMove && !isAggressive && !isCharge) || active.IsHiveMindCommand ||
+                    (!isPointMove && !isRandomMove && !isAggressive && !isCharge && !isBombingRun) || active.IsHiveMindCommand ||
                     active.ItemId <= 0 || active.OutcomeId != 0 ||
-                    (!(isUncreditedRandomMove || isAggressive || isCharge) &&
+                    (!(isUncreditedRandomMove || isAggressive || isCharge || isBombingRun) &&
                         (active.HasStoredOutcomeRecord || active.HasShootingStrategy)) ||
-                    (isAggressive || isCharge
+                    (isAggressive || isCharge || isBombingRun
                         ? (!active.HasEnemy || active.EnemySquad == null || active.EnemySquad.IsDead ||
                             active.EnemySquad.Level != level || active.EnemySquad.Side == squad.Side ||
                             active.EnemySquad.ItemId <= 0)
@@ -1437,13 +1459,13 @@ internal static class NativePhysicalSceneExporter
                     !IsFinite(active.CommandTimer.Length) || active.CommandTimer.Length <= 0f ||
                     !IsFinite(active.CommandTimer.Elapsed) || active.CommandTimer.Elapsed < 0f ||
                     !active.CommandTimer.IsRecurring ||
-                    (!isAggressive && (active.TimeoutTimer.Action == null ||
+                    (!isAggressive && !isBombingRun && (active.TimeoutTimer.Action == null ||
                         active.TimeoutTimer.IsCanceled ||
                         !IsFinite(active.TimeoutTimer.Length) || active.TimeoutTimer.Length <= 0f ||
                         !IsFinite(active.TimeoutTimer.Elapsed) || active.TimeoutTimer.Elapsed < 0f ||
                         active.TimeoutTimer.IsRecurring)))
                     throw new InvalidOperationException(
-                        "Only active MoveToPoint, MoveToRandom, Aggressive, or Charge commands with representable state can be imported: " + squad.ItemId);
+                        "Only active MoveToPoint, MoveToRandom, Aggressive, Charge, or BombingRun commands with representable state can be imported: " + squad.ItemId);
                 if (isAggressive)
                 {
                     Aggressive aggressive = (Aggressive)active;
@@ -1526,6 +1548,54 @@ internal static class NativePhysicalSceneExporter
                             start_immediate = active.TimeoutTimer.StartImmediate,
                         },
                     };
+                }
+                else if (isBombingRun)
+                {
+                    BombingRun bombing = (BombingRun)active;
+                    if (members.Count == 0 || members.Any(member => member == null ||
+                        (member.ShipType != ConfigData.ShipTypes.FireBarge &&
+                         member.ShipType != ConfigData.ShipTypes.Striker &&
+                         member.ShipType != ConfigData.ShipTypes.YellowJacket)) ||
+                        bombing.NativeTimerLoops < 0 ||
+                        (bombing.IsCloseToTarget
+                            ? Mathf.Abs(active.CommandTimer.Length - 0.25f) > 0.001f
+                            : Mathf.Abs(active.CommandTimer.Length - 2f) > 0.001f))
+                        throw new InvalidOperationException(
+                            "BombingRun has an unrepresentable active roster or timer: " + squad.ItemId);
+                    SourceActiveBombingCommand capture = new SourceActiveBombingCommand {
+                        command_id = active.ItemId,
+                        enemy_squad_item_id = active.EnemySquad.ItemId,
+                        command_poll = new SourceTimerState {
+                            length_seconds = active.CommandTimer.Length,
+                            elapsed_seconds = active.CommandTimer.Elapsed,
+                            recurring = active.CommandTimer.IsRecurring,
+                            canceled = active.CommandTimer.IsCanceled,
+                            start_immediate = active.CommandTimer.StartImmediate,
+                        },
+                        fast_poll = bombing.IsCloseToTarget,
+                        timer_loops = bombing.NativeTimerLoops,
+                    };
+                    foreach (Striker striker in members.OfType<Striker>())
+                    {
+                        if (striker.HasReturnedToCarrier && !striker.HasCompletedRun)
+                            throw new InvalidOperationException(
+                                "Striker return state has no completed run: " + striker.Id);
+                        capture.strikers.Add(new SourceStrikerBombingState {
+                            ship_id = striker.Id,
+                            completed = striker.HasCompletedRun,
+                            returned = striker.HasReturnedToCarrier,
+                        });
+                    }
+                    long[] completedStrikerIds = capture.strikers
+                        .Where(striker => striker.returned)
+                        .Select(striker => striker.ship_id).OrderBy(id => id).ToArray();
+                    long[] sourceCompletedIds = bombing.ShipsCompletedCommand
+                        .Where(ship => ship != null).Select(ship => ship.Id)
+                        .OrderBy(id => id).ToArray();
+                    if (!completedStrikerIds.SequenceEqual(sourceCompletedIds))
+                        throw new InvalidOperationException(
+                            "BombingRun completed-Striker set is inconsistent: " + squad.ItemId);
+                    sourceSquad.initial_bombing_command = capture;
                 }
                 else
                 {
@@ -2632,9 +2702,13 @@ internal static class NativePhysicalSceneExporter
         Weapon weapon = null;
         if (ship is Striker striker)
         {
-            if (!striker.IsBombReady || striker.HasDroppedBomb || striker.HasCompletedRun)
-                throw new InvalidOperationException("Cannot export an active Striker lifecycle: " + ship.Id);
+            if (!striker.TryCopyNativeBombRuntime(
+                    out bool bombReady, out float reloadElapsed) ||
+                (striker.IsBombReady && reloadElapsed >= 1f))
+                throw new InvalidOperationException("Cannot export an invalid Striker reload timer: " + ship.Id);
             result.kind = "striker";
+            result.striker_bomb_ready = bombReady;
+            result.striker_reload_elapsed_seconds = reloadElapsed;
             // CarrierShip clears a dead Carrier relationship. A living
             // standalone Striker keeps the source behavior: it may deliver
             // its loaded Bomb, but cannot reload from a missing Carrier.

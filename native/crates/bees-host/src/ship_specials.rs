@@ -1,7 +1,7 @@
 //! Immutable source ship-special inputs shared by scene startup and the
 //! Level's spawned-ship metadata. All execution remains in CombatWorld.
 use std::sync::Arc;
-use bees_sim::combat_world::{CombatWorld, CombatWorldError, GameBargeChargeInitialState, GameStrikerCarrier, ScoutBeaconSpec, QueenSpawnSpec, QueenSpawnInitialState};
+use bees_sim::combat_world::{CombatWorld, CombatWorldError, GameBargeChargeInitialState, GameStrikerCarrier, StrikerInitialState, ScoutBeaconSpec, QueenSpawnSpec, QueenSpawnInitialState};
 use bees_sim::combat_perception_bridge::AuthoredShipPerception;
 use bees_sim::perception_weapons::SelfWeapon;
 use crate::policy_only_metadata::NativeSourceVision;
@@ -31,7 +31,10 @@ pub enum NativeAuthoredShipSpecial {
         initial_manual_charge: Option<GameBargeChargeInitialState>,
     },
     FireBarge { power: i32 },
-    Striker { power: i32, carrier: GameStrikerCarrier },
+    Striker {
+        power: i32, carrier: GameStrikerCarrier,
+        initial: Option<StrikerInitialState>,
+    },
     YellowJacket { power: i32 },
     Scout {
         beacon: Arc<NativeBeaconTemplate>, enabled: bool,
@@ -58,11 +61,14 @@ impl NativeAuthoredShipSpecial {
                 world.configure_fire_barge_bomb(id, power)?;
                 if policy { world.configure_policy_fire_barge(id, power)?; }
             }
-            Self::Striker { power, carrier } => {
+            Self::Striker { power, carrier, initial } => {
                 if policy { world.configure_policy_striker(
                     id, carrier.carrier_id, carrier.last_carrier_position, power,
                 )?; }
                 else { world.configure_game_striker(id, carrier)?; }
+                if let Some(initial) = initial {
+                    world.restore_striker_initial_state(id, initial)?;
+                }
             }
             Self::Barge { power, can_override_bounds, initial_manual_charge } => {
                 if policy {

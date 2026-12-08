@@ -874,6 +874,10 @@ struct UnityShipSpecial {
     scout_enabled: bool,
     scout_beacons_dropped: Option<u8>,
     scout_remaining_cooldown_seconds: Option<f32>,
+    #[serde(default)]
+    striker_bomb_ready: Option<bool>,
+    #[serde(default)]
+    striker_reload_elapsed_seconds: Option<f32>,
     beacon: Option<UnityBeaconTemplate>,
     queen_spawn: Option<native_game_scene::GameQueenSpawn>,
 }
@@ -970,7 +974,18 @@ impl UnityShipSpecial {
                     .is_some_and(|point| point.into_vec().is_finite())) &&
                 self.offset_from_center.into_vec().is_finite() &&
                 self.refill_distance.is_finite() && self.refill_distance > 0.0 =>
-                NativeAuthoredShipSpecial::Striker { power: self.power, carrier: GameStrikerCarrier {
+                NativeAuthoredShipSpecial::Striker { power: self.power,
+                    initial: if schema >= 53 {
+                        let bomb_ready = self.striker_bomb_ready.ok_or_else(invalid)?;
+                        let elapsed = self.striker_reload_elapsed_seconds.ok_or_else(invalid)?;
+                        let reload_timer = bees_sim::timer::ScaledTimer::from_source_phase(
+                            1.0, elapsed, true, false,
+                        ).ok_or_else(invalid)?;
+                        Some(bees_sim::combat_world::StrikerInitialState {
+                            bomb_ready, reload_timer,
+                        })
+                    } else { None },
+                    carrier: GameStrikerCarrier {
                     carrier_id: (self.carrier_id != 0).then_some(self.carrier_id),
                     last_carrier_position: if schema < 44 { Vec2::ZERO } else {
                         self.last_carrier_position.expect("schema 44 requires Striker position")
@@ -1249,6 +1264,8 @@ struct UnitySquad {
     #[serde(default)]
     initial_charge_command: Option<UnityInitialChargeCommand>,
     #[serde(default)]
+    initial_bombing_command: Option<UnityInitialBombingCommand>,
+    #[serde(default)]
     initial_scripted_queue_repeat: bool,
     #[serde(default)]
     initial_scripted_queue: Vec<UnityScriptedCommand>,
@@ -1287,6 +1304,23 @@ struct UnityInitialChargeCommand {
     enemy_squad_item_id: i64,
     command_poll: bees_sim::timer::ScaledTimer,
     timeout: bees_sim::timer::ScaledTimer,
+}
+
+#[derive(Deserialize)]
+struct UnityInitialBombingCommand {
+    command_id: i64,
+    enemy_squad_item_id: i64,
+    command_poll: bees_sim::timer::ScaledTimer,
+    fast_poll: bool,
+    timer_loops: i32,
+    strikers: Vec<UnityBombingStrikerState>,
+}
+
+#[derive(Deserialize)]
+struct UnityBombingStrikerState {
+    ship_id: i64,
+    completed: bool,
+    returned: bool,
 }
 
 #[derive(Deserialize)]
@@ -2267,6 +2301,7 @@ pub struct NativeSourceSquad {
     pub initial_move_command: Option<crate::scene_builder::NativeAuthoredMoveCommand>,
     pub initial_aggressive_command: Option<NativeSourceAggressiveCommand>,
     pub initial_charge_command: Option<NativeSourceChargeCommand>,
+    pub initial_bombing_command: Option<NativeSourceBombingCommand>,
 }
 
 #[derive(Clone)]
@@ -2285,6 +2320,17 @@ pub struct NativeSourceChargeCommand {
     pub shooting: bees_hivemind::protocol::StrategyIdentity,
     pub command_poll: bees_sim::timer::ScaledTimer,
     pub timeout: bees_sim::timer::ScaledTimer,
+}
+
+#[derive(Clone)]
+pub struct NativeSourceBombingCommand {
+    pub sequence: u64,
+    pub enemy_squad_item_id: i64,
+    pub shooting: bees_hivemind::protocol::StrategyIdentity,
+    pub command_poll: bees_sim::timer::ScaledTimer,
+    pub fast_poll: bool,
+    pub timer_loops: u64,
+    pub strikers: Vec<(i64, bool, bool)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6614,6 +6660,20 @@ impl NativePhysicalScene {
                         timeout: command.timeout,
                     }
                 ),
+                initial_bombing_command: source.initial_bombing_command.as_ref().map(|command|
+                    crate::scene_builder::NativeAuthoredBombingCommand {
+                        sequence: command.sequence,
+                        enemy: SquadLifetime {
+                            level_id, squad_id: command.enemy_squad_item_id,
+                            lifecycle_id: command.enemy_squad_item_id as u64,
+                        },
+                        shooting: command.shooting,
+                        command_poll: command.command_poll,
+                        fast_poll: command.fast_poll,
+                        timer_loops: command.timer_loops,
+                        strikers: command.strikers.clone(),
+                    }
+                ),
             }
         ).collect())
     }
@@ -8606,6 +8666,58 @@ impl NativePhysicalScene {
                 None => None,
                 _ => return Err(NativeSnapshotError::InvalidSquad(squad.item_id)),
             };
+            let initial_bombing_command = match squad.initial_bombing_command {
+                Some(command) if raw.schema_version >= 53 &&
+                    command.command_id > 0 && command.enemy_squad_item_id > 0 &&
+                    command.command_poll.valid_recovery() &&
+                    !command.command_poll.canceled && command.command_poll.recurring &&
+                    command.timer_loops >= 0 &&
+                    (if command.fast_poll {
+                        (command.command_poll.length_seconds - 0.25).abs() <= 0.001
+                    } else {
+                        (command.command_poll.length_seconds - 2.0).abs() <= 0.001
+                    }) && !squad.member_ids.is_empty() &&
+                    squad.member_ids.iter().all(|id|
+                        matches!(ship_types.get(id), Some(&10) | Some(&19) | Some(&22))
+                    ) && initial_move_command.is_none() &&
+                    initial_aggressive_command.is_none() &&
+                    initial_charge_command.is_none() &&
+                    squad.is_hivemind_controlled != Some(true) => {
+                    let mut striker_states = Vec::with_capacity(command.strikers.len());
+                    let mut striker_ids = HashSet::with_capacity(command.strikers.len());
+                    for state in command.strikers {
+                        if state.ship_id <= 0 || state.returned && !state.completed ||
+                            ship_types.get(&state.ship_id) != Some(&19) ||
+                            !striker_ids.insert(state.ship_id) {
+                            return Err(NativeSnapshotError::InvalidSquad(squad.item_id));
+                        }
+                        striker_states.push((state.ship_id, state.completed, state.returned));
+                    }
+                    striker_states.sort_unstable_by_key(|state| state.0);
+                    let mut expected_strikers = squad.member_ids.iter().copied()
+                        .filter(|id| ship_types.get(id) == Some(&19))
+                        .collect::<Vec<_>>();
+                    expected_strikers.sort_unstable();
+                    if striker_states.iter().map(|state| state.0).collect::<Vec<_>>() !=
+                        expected_strikers {
+                        return Err(NativeSnapshotError::InvalidSquad(squad.item_id));
+                    }
+                    Some(NativeSourceBombingCommand {
+                        sequence: command.command_id as u64,
+                        enemy_squad_item_id: command.enemy_squad_item_id,
+                        shooting: bees_hivemind::protocol::StrategyIdentity {
+                            id: (shooting_index + 1) as u8,
+                            name: bees_hivemind::protocol::SHOOTING_STRATEGIES[shooting_index],
+                        },
+                        command_poll: command.command_poll,
+                        fast_poll: command.fast_poll,
+                        timer_loops: command.timer_loops as u64,
+                        strikers: striker_states,
+                    })
+                },
+                None => None,
+                _ => return Err(NativeSnapshotError::InvalidSquad(squad.item_id)),
+            };
             source_squads.push(NativeSourceSquad {
                 saved_squad_id,
                 custom_color_rgb,
@@ -8635,6 +8747,7 @@ impl NativePhysicalScene {
                 initial_move_command,
                 initial_aggressive_command,
                 initial_charge_command,
+                initial_bombing_command,
             });
         }
         for squad in &source_squads {
@@ -8647,6 +8760,14 @@ impl NativePhysicalScene {
                 }
             }
             if let Some(command) = squad.initial_charge_command.as_ref() {
+                let enemy = source_squads.iter().find(|candidate|
+                    candidate.item_id == command.enemy_squad_item_id
+                ).ok_or(NativeSnapshotError::InvalidSquad(squad.item_id))?;
+                if enemy.side == squad.side || enemy.members.is_empty() {
+                    return Err(NativeSnapshotError::InvalidSquad(squad.item_id));
+                }
+            }
+            if let Some(command) = squad.initial_bombing_command.as_ref() {
                 let enemy = source_squads.iter().find(|candidate|
                     candidate.item_id == command.enemy_squad_item_id
                 ).ok_or(NativeSnapshotError::InvalidSquad(squad.item_id))?;

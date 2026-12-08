@@ -439,6 +439,61 @@ impl NativeBombingRun {
         }))
     }
 
+    pub(super) fn restore_imported(
+        world: &CombatWorld,
+        order: NativeSquadOrder<'_>,
+        fast_poll: bool,
+        timer_loops: u64,
+        striker_states: &[(i64, bool, bool)],
+    ) -> Result<Self, GameCommandError> {
+        let enemy = order.enemy.filter(|enemy| enemy.is_alive)
+            .ok_or(GameCommandError::InvalidEnemy)?;
+        if !order.formation.valid() || order.members.is_empty() {
+            return Err(GameCommandError::InvalidCombatSnapshot);
+        }
+        let mut expected_strikers = Vec::new();
+        let mut has_contact_bombers = false;
+        for member in order.members {
+            let ship = world.ship(member.ship_id)
+                .ok_or(GameCommandError::InvalidSquad)?;
+            if ship.vitals.is_dead() || !matches!(ship.ship_type, 10 | 19 | 22) ||
+                world.special_weapon_spec(member.ship_id).is_none() {
+                return Err(GameCommandError::InvalidCombatSnapshot);
+            }
+            if ship.ship_type == 19 {
+                if world.game_striker_bomb_ready(member.ship_id).is_none() {
+                    return Err(GameCommandError::MissingCombatSnapshot);
+                }
+                expected_strikers.push(member.ship_id);
+            }
+            has_contact_bombers |= matches!(ship.ship_type, 19 | 22);
+        }
+        expected_strikers.sort_unstable();
+        let mut strikers = Vec::with_capacity(striker_states.len());
+        for &(ship_id, completed, returned) in striker_states {
+            if returned && !completed {
+                return Err(GameCommandError::InvalidCombatSnapshot);
+            }
+            strikers.push(StrikerRunState { ship_id, completed, returned });
+        }
+        if strikers.iter().map(|state| state.ship_id).collect::<Vec<_>>() !=
+            expected_strikers {
+            return Err(GameCommandError::InvalidCombatSnapshot);
+        }
+        let mut target = NativeAttackTarget::new(enemy.owner);
+        target.validate(order.owner, enemy.owner)?;
+        Ok(Self {
+            target,
+            members: order.members.to_vec(),
+            formation: order.formation,
+            fast_poll,
+            timer_loops,
+            has_contact_bombers,
+            strikers,
+            ranked_enemies: Vec::new(),
+        })
+    }
+
     pub fn enemy_owner(&self) -> SquadLifetime {
         self.target.owner()
     }

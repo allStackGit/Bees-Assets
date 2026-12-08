@@ -22,6 +22,17 @@ namespace Assets.Scripts.Entities.Ships
         public Bomb Bomb;
         public Vector2 LastCarrierPosition;
 
+        internal bool TryCopyNativeBombRuntime(out bool bombReady, out float reloadElapsed)
+        {
+            bombReady = IsBombReady;
+            reloadElapsed = _checkCarrierReloadTimer.Elapsed;
+            return !_checkCarrierReloadTimer.IsCanceled &&
+                _checkCarrierReloadTimer.IsRecurring &&
+                Mathf.Abs(_checkCarrierReloadTimer.Length - 1f) <= 0.001f &&
+                !float.IsNaN(reloadElapsed) && !float.IsInfinity(reloadElapsed) &&
+                reloadElapsed >= 0f;
+        }
+
         public override void Create(Stage stage)
         {
             base.Create(stage);

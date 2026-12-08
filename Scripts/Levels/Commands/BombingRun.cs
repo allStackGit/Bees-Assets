@@ -266,6 +266,7 @@ namespace Assets.Scripts.Levels.Commands
         }
 
         private int _timerLoops;
+        internal int NativeTimerLoops => _timerLoops;
         private List<Ship> _timer_ships;
         private List<long> _timer_FireBargesToDetonate = new List<long>();
         private Ship _timer_currentShip;

@@ -987,6 +987,7 @@ impl NativePhysicalScene {
                     refill_distance.is_finite() && *refill_distance > 0.0 =>
                     Some(NativeAuthoredShipSpecial::Striker {
                         power: *power,
+                        initial: None,
                         carrier: GameStrikerCarrier {
                             carrier_id: *carrier_id,
                             last_carrier_position: last_carrier_position.map_or(
