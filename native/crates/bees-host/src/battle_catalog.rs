@@ -138,9 +138,9 @@ impl CampaignIntermission {
 pub struct Mission {
     pub id: String,
     pub player_side: i32,
-    /// Original Unity LevelOptions scout report shown before fleet preparation.
+    /// Original Unity LevelOptions details shown while preparing a mission.
     #[serde(default)]
-    pub enemy_report: Option<String>,
+    pub level_details: Option<String>,
     /// Source Codex entries awarded at mission ending, independent of
     /// whether this battle advances the campaign or grants FleetShips.
     #[serde(default)]

@@ -2074,9 +2074,22 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
             "bank_player_minerals": story is None or story in mining_stories,
         }
         if args.original_campaign:
-            report = args.original_campaign_levels[index - 1]["EnemyReport"]
-            if report:
-                mission["enemy_report"] = report
+            source_level = args.original_campaign_levels[index - 1]
+            map_name = ("Pluto", "Neptune", "Titania", "Uranus")[source_level["MapIndex"]]
+            asteroid_option = source_level["AsteroidOption"]
+            asteroid_label = {0: "No", 1: "Yes", 2: "Tons"}.get(asteroid_option)
+            if asteroid_label is None:
+                raise ValueError(f"mission {index} has unsupported source AsteroidOption")
+            report = source_level["EnemyReport"]
+            mission["level_details"] = "\n".join((
+                f"Map: {map_name}",
+                f"Obstacles: {'No' if source_level['Obstacles'] == 'No' else 'Yes'}",
+                f"Asteroids: {asteroid_label}",
+                f"Fog of War: {'Yes' if source_level['FogOfWar'] == 1 else 'No'}",
+                f"Mining: {'Yes' if source_level['Mining'] == 1 else 'No'}",
+                "",
+                f"Scout Report: {report}",
+            ))
         codex = dict(story_codex.get(story, []))
         for kind, condition in explicit_codex.get(index, []):
             if kind in codex and codex[kind] != condition:

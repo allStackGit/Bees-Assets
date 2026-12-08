@@ -14317,16 +14317,24 @@ fn run_campaign_game_menu(
                     transmission.push(NativeCampaignIntermission::Preparation(preparation));
                 }
                 if !transmission.is_empty() {
-                    if bees_host::presentation::show_campaign_intermission_with_report(
-                        &transmission,
-                        mission.enemy_report.as_deref().map(|report|
-                            (entry.title.as_str(), report)),
-                        &audio_preferences,
+                    if show_campaign_intermission(
+                        &transmission, &audio_preferences,
                     )? {
                         seen_intermission.insert(mission.id.clone());
                     }
                     // Both original LevelIntro screens precede fleet
                     // preparation. Never create a World on closing either.
+                    continue;
+                }
+            }
+        }
+        if !hosted {
+            if let Some(details) = entry.mission.as_ref()
+                .and_then(|mission| mission.level_details.as_deref())
+            {
+                if !bees_host::presentation::show_campaign_level_details(
+                    entry.title.trim(), details,
+                )? {
                     continue;
                 }
             }

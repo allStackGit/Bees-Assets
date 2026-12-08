@@ -262,7 +262,7 @@ pub use battle_menu::{
     NativeTacticsMenuRow, NativeTacticsFormationPreview, NativeTacticsFormationShip,
     NativeNameMenuRow, NativeNameTarget,
     NativeCampaignMenuStats, NativeCampaignDebrief, select_battle, select_library,
-    show_audio_settings, show_campaign_intermission, show_campaign_intermission_with_report,
+    show_audio_settings, show_campaign_intermission, show_campaign_level_details,
     show_campaign_debrief, show_library_notice,
     confirm_disable_campaign_tips,
     choose_freeplay_squads, choose_campaign_squads, choose_freeplay_reserve,

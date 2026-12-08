@@ -620,25 +620,12 @@ pub fn show_campaign_intermission(
     intermissions: &[super::campaign_dialogue::NativeCampaignIntermission],
     audio_settings: &Path,
 ) -> Result<bool, minifb::Error> {
-    show_campaign_intermission_with_report(intermissions, None, audio_settings)
-}
-
-/// Present the source LevelOptions scout report in the same premission
-/// transmission as its authored campaign dialogue.
-pub fn show_campaign_intermission_with_report(
-    intermissions: &[super::campaign_dialogue::NativeCampaignIntermission],
-    report: Option<(&str, &str)>,
-    audio_settings: &Path,
-) -> Result<bool, minifb::Error> {
     // A travel intermission owns presentation only: no physical World,
     // mission receipt, or fleet changes are created until battle launch.
-    let mut lines = intermissions.iter().copied().flat_map(|intermission|
+    let lines = intermissions.iter().copied().flat_map(|intermission|
         intermission.lines().map(move |(speaker, message)|
             (intermission.title(), speaker, message))
     ).collect::<Vec<_>>();
-    if let Some((title, message)) = report.filter(|(_, message)| !message.trim().is_empty()) {
-        lines.push((title, "Scout Report", message));
-    }
     if lines.is_empty() { return Ok(true); }
     let mut window = Window::new("Bees | Campaign intermission",
         WIDTH, HEIGHT, WindowOptions {
@@ -760,6 +747,56 @@ pub fn show_campaign_intermission_with_report(
                 else { "Continue dialogue" }, 2, TEXT);
         text::draw_centered(&mut pixels, WIDTH, 458,
             "Space / Enter / Click reveal/next   Left previous   S skip   Esc back", 1, MUTED);
+        window.update_with_buffer(&pixels, WIDTH, HEIGHT)?;
+    }
+    Ok(false)
+}
+
+/// Show the source SquadMaker level details after a campaign mission is
+/// selected and before the player chooses its fleet deployment.
+pub fn show_campaign_level_details(
+    mission: &str,
+    details: &str,
+) -> Result<bool, minifb::Error> {
+    let mut window = Window::new("Bees | Campaign level details",
+        WIDTH, HEIGHT, WindowOptions {
+            resize: true, scale_mode: ScaleMode::AspectRatioStretch,
+            ..WindowOptions::default()
+        })?;
+    window.set_target_fps(30);
+    let mut pixels = vec![0; WIDTH * HEIGHT];
+    let mut mouse_down = false;
+    while window.is_open() {
+        if window.is_key_pressed(Key::Escape, KeyRepeat::No) { return Ok(false); }
+        let click = window.get_mouse_down(MouseButton::Left);
+        let advance = window.is_key_pressed(Key::Enter, KeyRepeat::No) ||
+            window.is_key_pressed(Key::Space, KeyRepeat::No) ||
+            (click && !mouse_down && super::virtual_window_mouse(&window, WIDTH, HEIGHT)
+                .is_some_and(|(_, y)| y >= 400.0));
+        mouse_down = click;
+        if advance { return Ok(true); }
+        pixels.fill(0x080e19);
+        text::draw_centered(&mut pixels, WIDTH, 40, mission, 2, TEXT);
+        text::draw_centered(&mut pixels, WIDTH, 82, "Level details", 1, MUTED);
+        for y in 118..385 { pixels[y * WIDTH + 42..y * WIDTH + WIDTH - 42].fill(0x111e2e); }
+        let mut y = 138;
+        for source_line in details.lines() {
+            if source_line.is_empty() { y += 12; continue; }
+            let mut rest = source_line;
+            while !rest.is_empty() && y < 370 {
+                let prefix = text::fit(rest, WIDTH - 110);
+                if prefix.is_empty() { break; }
+                let length = if prefix.len() == rest.len() { prefix.len() }
+                    else { prefix.rfind(' ').filter(|&i| i != 0).unwrap_or(prefix.len()) };
+                text::draw_at(&mut pixels, WIDTH, 60, y, &rest[..length], 1, TEXT);
+                y += text::HEIGHT + 6;
+                rest = rest[length..].trim_start();
+            }
+        }
+        text::draw_centered(&mut pixels, WIDTH, 420,
+            "Enter / Space / Click: continue to fleet preparation", 1, MUTED);
+        text::draw_centered(&mut pixels, WIDTH, 458,
+            "Esc: return to campaign", 1, MUTED);
         window.update_with_buffer(&pixels, WIDTH, HEIGHT)?;
     }
     Ok(false)
