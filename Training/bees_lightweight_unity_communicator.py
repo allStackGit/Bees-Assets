@@ -544,6 +544,29 @@ def _run_arena_frames(conn, steps, env, stats, frame, server, worker_id,
     control_serial = 0
     controls = deque()
     control_sent = {}
+    mapped = getattr(server,"mapped_control",False)
+
+    def publish_mapped_controls():
+        nonlocal control_serial
+        from mlagents_envs.communicator_objects.unity_message_pb2 import UnityMessageProto
+        from mlagents_envs.communicator_objects.command_pb2 import STEP
+        acknowledged = server.acknowledged_control()
+        if acknowledged > control_serial:
+            raise RuntimeError("Invalid mapped control acknowledgement.")
+        while controls and controls[0][0]<=acknowledged:
+            controls.popleft()
+        data = bytes(env._side_channel_manager.generate_side_channel_messages())
+        if not data:
+            return
+        control_serial += 1
+        controls.append((control_serial,data))
+        response = UnityMessageProto()
+        response.header.status = 200
+        response.header.message = str(controls[0][0])+":"+ ",".join(
+            str(len(data)) for _,data in controls)
+        response.unity_input.rl_input.command = STEP
+        response.unity_input.rl_input.side_channel = b"".join(data for _,data in controls)
+        server.publish_controls(response)
 
     def attach_controls(response, boundary):
         nonlocal control_serial
@@ -570,6 +593,8 @@ def _run_arena_frames(conn, steps, env, stats, frame, server, worker_id,
             if command == "CLOSE":
                 return
             if command in ("ARENA_ACTION", "ARENA_ACTIONS"):
+                if mapped:
+                    raise RuntimeError("Mapped actions must not use the communicator pipe.")
                 items = (payload,) if command == "ARENA_ACTION" else payload
                 if not 1 <= len(items) <= server.arena_count:
                     raise RuntimeError("Invalid ready arena action batch.")
@@ -593,8 +618,11 @@ def _run_arena_frames(conn, steps, env, stats, frame, server, worker_id,
                         or any(b.epoch + 1 != epoch for b in boundaries)):
                     raise RuntimeError("Tagged reset requires a complete parked player.")
                 replies = codec.reset_replies(boundaries)
+                if mapped:
+                    publish_mapped_controls()
                 for boundary, response in replies:
-                    attach_controls(response, boundary)
+                    if not mapped:
+                        attach_controls(response, boundary)
                     frame.retire(boundary)
                 try:
                     server.reset(replies, epoch)
@@ -602,14 +630,21 @@ def _run_arena_frames(conn, steps, env, stats, frame, server, worker_id,
                     raise UnityCommunicationException("Tagged Unity connection closed.") from exc
                 # Every new-epoch frame proves the whole reset and control
                 # suffix were applied, regardless of the restarted sequence.
-                controls.clear()
-                control_sent.clear()
+                if not mapped:
+                    controls.clear()
+                    control_sent.clear()
                 conn.send((command, worker_id, epoch))
             elif command == "ENVIRONMENT_PARAMETERS":
                 parameters.message_queue.extend(payload)
+                if mapped:
+                    publish_mapped_controls()
+                    conn.send(("MAPPED_CONTROL",worker_id,command))
             elif command == "TRAINING_STARTED":
                 if analytics is not None:
                     analytics.message_queue.extend(payload)
+                if mapped:
+                    publish_mapped_controls()
+                    conn.send(("MAPPED_CONTROL",worker_id,command))
             elif command == "BEHAVIOR_SPECS":
                 for validate in validators:
                     validate({}, complete=True)
@@ -620,6 +655,11 @@ def _run_arena_frames(conn, steps, env, stats, frame, server, worker_id,
             packets = []
             try:
                 for boundary, request in server.receive_ready():
+                    if mapped:
+                        previous = frame.pending.get(boundary.arena)
+                        if previous is not None:
+                            codec.retire_shared(previous,server.memory.completed_count(previous))
+                            frame.retire(previous)
                     delivered = control_sent.pop(boundary.arena, None)
                     if delivered is not None:
                         sequence, serial = delivered
@@ -635,6 +675,8 @@ def _run_arena_frames(conn, steps, env, stats, frame, server, worker_id,
                         frame.pending[boundary.arena] = boundary
                     else:
                         result, env_stats = decode_frame(codec, boundary, request)
+                    if mapped:
+                        publish_mapped_controls()
                     startup_arenas.add(boundary.arena)
                     complete = len(startup_arenas) == server.arena_count
                     for validate in validators:
@@ -757,7 +799,7 @@ def communicator(conn, steps, factory_bytes, worker_id, engine_config,
                 server.enable_tagged()
                 server.parent_conn.send(message)
                 env._is_first_message = False
-                conn.send((command, worker_id, generation))
+                conn.send((command, worker_id, (generation,mapped_server is not None)))
                 try:
                     _run_arena_frames(conn, steps, env, stats, frame, mapped_server or server,
                                       worker_id, generation, timer_interval, parameters, analytics)
@@ -1154,10 +1196,13 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0):
             self.analytics = analytics
             self.generation = generation
             self.action_memory = action_memory
+            self.mapped_control = False
             self.arena_slots = ([ArenaSlot(self, arena) for arena in range(arena_count)]
                                 if arena_count else None)
 
         def send_arena_actions(self, packets):
+            if self.mapped_control:
+                return
             try:
                 self.conn.send(("ARENA_ACTIONS", packets))
             except (BrokenPipeError, EOFError, OSError) as exc:
@@ -1196,8 +1241,11 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0):
             name, worker, payload = self.conn.recv()
             if name == "ENV_EXITED":
                 raise payload
-            if (name, worker, payload) != ("START_TAGGED", self.worker_id, self.generation):
+            if (name != "START_TAGGED" or worker != self.worker_id
+                    or not isinstance(payload,tuple) or len(payload)!=2
+                    or payload[0]!=self.generation or type(payload[1]) is not bool):
                 raise UnityCommunicationException("Invalid tagged startup acknowledgement.")
+            self.mapped_control = payload[1]
 
         def send(self, cmd, payload=None):
             if cmd == EnvironmentCommand.STEP:
@@ -1222,6 +1270,18 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0):
                 payload = None
             try:
                 self.conn.send((cmd.name, payload))
+                if self.mapped_control and cmd in (EnvironmentCommand.ENVIRONMENT_PARAMETERS,
+                                                   EnvironmentCommand.TRAINING_STARTED):
+                    # A real policy/curriculum update is synchronous once,
+                    # not once per decision. Inference may only resume
+                    # after the new shared control publication exists.
+                    if not self.conn.poll(float(options.env_settings.timeout_wait)):
+                        raise TimeoutError("Timed out publishing mapped process controls.")
+                    name,worker,reply = self.conn.recv()
+                    if name == "ENV_EXITED":
+                        raise reply
+                    if (name,worker,reply)!=("MAPPED_CONTROL",self.worker_id,cmd.name):
+                        raise UnityCommunicationException("Invalid mapped control acknowledgement.")
             except (BrokenPipeError, EOFError) as exc:
                 raise UnityCommunicationException("UnityEnvironment worker: send failed.") from exc
 

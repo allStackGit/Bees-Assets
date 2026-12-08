@@ -38,8 +38,9 @@ CONTROL_HEADER = 64
 REQUEST_BYTES = 8 * 1024 * 1024
 REPLY_BYTES = 256 * 1024
 CONTROL_SLOT_BYTES = CONTROL_HEADER + REQUEST_BYTES + REPLY_BYTES
-FILE_BYTES = CONTROL_BASE + MAX_ARENAS * CONTROL_SLOT_BYTES
-MAGIC = b"BAM6"
+GLOBAL_CONTROL_BASE = CONTROL_BASE + MAX_ARENAS * CONTROL_SLOT_BYTES
+FILE_BYTES = GLOBAL_CONTROL_BASE + CONTROL_HEADER + REPLY_BYTES
+MAGIC = b"BAM7"
 OBSERVATION_REFERENCE = b"BSO1"
 OBSERVATION_WIDTH = 7743
 OBSERVATION_ROW_BYTES = OBSERVATION_WIDTH * 4
@@ -163,14 +164,33 @@ class ActionMemory:
         # copy; no serialized inference array or reassembly is needed.
         return self._rows(arena, first, count).copy()
 
+    def _commit_header(self,boundary,count,armed):
+        offset = _offset(boundary.arena)
+        if struct.unpack_from("<I",self.mapping,20)[0]:
+            # The matching sequence, published last, is the only ordinary
+            # action release. Unity no longer needs a STEP control reply.
+            store = _release_store()
+            address = ctypes.addressof(ctypes.c_char.from_buffer(self.mapping,offset+8))
+            store(address,0,3)
+            struct.pack_into("<Q",self.mapping,offset,boundary.epoch)
+            struct.pack_into("<II",self.mapping,offset+16,count,armed)
+            store(address,boundary.sequence,3)
+            if not armed:
+                self.notify()
+        else:
+            struct.pack_into("<QQII",self.mapping,offset,
+                             boundary.epoch,boundary.sequence,count,armed)
+
     def commit(self, boundary, count):
         if type(count) is not int or not 0 <= count <= CAPACITY:
             raise ValueError("Invalid shared action count.")
-        # All writes finish before the collector commits and sends the
-        # existing scalar control acknowledgement. The reader only accesses
-        # these rows after that reply; no concurrent overwrite is allowed.
-        struct.pack_into("<QQII", self.mapping, _offset(boundary.arena),
-                         boundary.epoch, boundary.sequence, count, 0)
+        self._commit_header(boundary,count,0)
+
+    def completed_count(self,boundary):
+        epoch,sequence,count,_ = struct.unpack_from("<QQII",self.mapping,_offset(boundary.arena))
+        if (epoch,sequence)!=(boundary.epoch,boundary.sequence) or count>CAPACITY:
+            raise RuntimeError("Unity advanced without matching shared actions.")
+        return count
 
     def arm(self, boundary, count):
         if type(count) is not int or not 0 < count <= CAPACITY:
@@ -179,8 +199,7 @@ class ActionMemory:
         # One writer per behavior, one aligned release marker per range.
         # Clear markers before issuing requests, while Unity is parked.
         self.mapping[offset+READY_OFFSET:offset+READY_OFFSET+count*8] = bytes(count*8)
-        struct.pack_into("<QQII", self.mapping, offset,
-                         boundary.epoch, boundary.sequence, count, 1)
+        self._commit_header(boundary,count,1)
 
     def publish(self, arena, first, count, epoch, sequence, *, packed):
         offset = _offset(arena)
@@ -325,6 +344,8 @@ class MappedArenaServer:
         self.epoch = 0
         self.last = [0]*arena_count
         self.pending = {}
+        self.mapped_control = True
+        self.control_version = 0
         try:
             os.mkfifo(self.path,0o600)
             self.reader = os.open(self.path,os.O_RDWR|os.O_NONBLOCK|os.O_CLOEXEC)
@@ -347,14 +368,37 @@ class MappedArenaServer:
             offset = self._control(arena)
             epoch, sequence, size = struct.unpack_from("<QQI",self.memory.mapping,offset)
             if (epoch != self.epoch or sequence <= self.last[arena]
-                    or arena in self.pending or not 0 < size <= REQUEST_BYTES):
+                    or not 0 < size <= REQUEST_BYTES):
                 raise ArenaProtocolError("Invalid mapped arena request boundary.")
             start = offset+CONTROL_HEADER
             request = MappedArenaRequest(self.memory.mapping[start:start+size])
             boundary = ArenaBoundary(arena,epoch,sequence)
+            previous = self.pending.get(arena)
+            if previous is not None:
+                self.memory.completed_count(previous)
             self.pending[arena] = boundary
             self.last[arena] = sequence
             yield boundary,request
+
+    def acknowledged_control(self):
+        return struct.unpack_from("<Q",self.memory.mapping,GLOBAL_CONTROL_BASE+16)[0]
+
+    def publish_controls(self,response):
+        """Publish only actual changes; one seqlock per Unity player."""
+        data = response.SerializeToString()
+        if not 0<len(data)<=REPLY_BYTES:
+            raise RuntimeError("Mapped process controls exceed reserved extent.")
+        offset = GLOBAL_CONTROL_BASE
+        address = ctypes.addressof(ctypes.c_char.from_buffer(self.memory.mapping,offset))
+        store = _release_store()
+        self.control_version += 2
+        # Odd means the payload is being replaced. Readers accept only
+        # equal even versions before and after copying the rare control.
+        store(address,self.control_version-1,5)
+        struct.pack_into("<I",self.memory.mapping,offset+8,len(data))
+        self.memory.mapping[offset+CONTROL_HEADER:offset+CONTROL_HEADER+len(data)] = data
+        store(address,self.control_version,3)
+        self.memory.notify()
 
     def reply_ready(self, replies):
         from bees_arena_rpc import ArenaProtocolError
@@ -366,8 +410,8 @@ class MappedArenaServer:
                 raise ArenaProtocolError("Invalid mapped reply obligation.")
             seen.add(boundary.arena)
             input = response.unity_input.rl_input
-            if input.command not in (STEP,RESET) or input.agent_actions:
-                raise ArenaProtocolError("Mapped control must not contain numeric actions.")
+            if input.command != RESET or input.agent_actions:
+                raise ArenaProtocolError("Mapped per-arena replies are reserved for reset.")
             data = (response.SerializeToString()
                     if input.side_channel or response.header.message else b"")
             if len(data) > REPLY_BYTES:

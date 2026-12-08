@@ -152,7 +152,9 @@ const RPC=`
         private const int BeesRequestBytes = 8 * 1024 * 1024;
         private const int BeesReplyBytes = 256 * 1024;
         private const int BeesControlSlotBytes = BeesControlHeader + BeesRequestBytes + BeesReplyBytes;
-        private const long BeesSharedFileBytes = BeesControlBase + 16L * BeesControlSlotBytes;
+        private const long BeesGlobalControlBase = BeesControlBase + 16L * BeesControlSlotBytes;
+        private const long BeesSharedFileBytes = BeesGlobalControlBase + BeesControlHeader + BeesReplyBytes;
+        private ulong m_BeesGlobalControlVersion;
         private bool m_BeesMappedControl;
         private int m_BeesNotifyFd = -1;
         private System.IO.MemoryMappedFiles.MemoryMappedViewStream[] m_BeesMappedRequests;
@@ -188,6 +190,7 @@ const RPC=`
             }
             m_BeesMappedReplyBytes = new byte[BeesReplyBytes];
             m_BeesMappedControl = true;
+            m_BeesActionView.Write(20,1);
         }
 
         private void BeesWriteMappedRow(string behavior, int id, int group, float reward,
@@ -288,6 +291,36 @@ const RPC=`
                 throw new InvalidOperationException("Cannot publish mapped arena readiness.");
         }
 
+        private void BeesApplyMappedControls()
+        {
+            while (true)
+            {
+                ulong version = m_BeesActionView.ReadUInt64(BeesGlobalControlBase);
+                if (version == m_BeesGlobalControlVersion) return;
+                if ((version & 1UL) != 0)
+                {
+                    System.Threading.Thread.Yield();
+                    continue;
+                }
+                System.Threading.Thread.MemoryBarrier();
+                int size = m_BeesActionView.ReadInt32(BeesGlobalControlBase + 8);
+                if (size <= 0 || size > BeesReplyBytes)
+                    throw new InvalidOperationException("Invalid mapped process control size.");
+                if (m_BeesActionView.ReadArray(BeesGlobalControlBase + BeesControlHeader,
+                    m_BeesMappedReplyBytes,0,size) != size)
+                    throw new InvalidOperationException("Incomplete mapped process controls.");
+                System.Threading.Thread.MemoryBarrier();
+                if (m_BeesActionView.ReadUInt64(BeesGlobalControlBase) != version)
+                    continue;
+                var response = UnityMessageProto.Parser.ParseFrom(m_BeesMappedReplyBytes,0,size);
+                BeesArenaApplyControls(response);
+                m_BeesGlobalControlVersion = version;
+                System.Threading.Thread.MemoryBarrier();
+                m_BeesActionView.Write(BeesGlobalControlBase + 16,m_BeesControlSerial);
+                return;
+            }
+        }
+
         private bool BeesTryReadMappedReply(BeesArenaFrame frame)
         {
             if (frame.MappedReply != null) return true;
@@ -344,7 +377,7 @@ const RPC=`
                 filename, System.IO.FileMode.Open, null, 0, System.IO.MemoryMappedFiles.MemoryMappedFileAccess.ReadWrite);
             m_BeesActionView = m_BeesActionMemory.CreateViewAccessor(0, BeesSharedFileBytes);
             if (m_BeesActionView.Capacity != BeesSharedFileBytes ||
-                m_BeesActionView.ReadUInt32(0) != 0x364D4142u ||
+                m_BeesActionView.ReadUInt32(0) != 0x374D4142u ||
                 m_BeesActionView.ReadInt32(4) != arenaCount ||
                 m_BeesActionView.ReadInt32(8) != BeesActionCapacity ||
                 m_BeesActionView.ReadInt32(12) != BeesActionWidth)
@@ -387,9 +420,12 @@ const RPC=`
             long offset = BeesActionHeader + (long)arena * BeesActionSlotBytes;
             // The STEP control reply orders the arm header before this read.
             // A normal commit or RESET has no early readiness obligation.
-            if (m_BeesActionView.ReadUInt64(offset) != frame.Epoch ||
-                m_BeesActionView.ReadUInt64(offset + 8) != frame.Boundary ||
-                m_BeesActionView.ReadInt32(offset + 20) != 1)
+            if (m_BeesActionView.ReadUInt64(offset + 8) != frame.Boundary)
+                return !m_BeesMappedControl;
+            System.Threading.Thread.MemoryBarrier();
+            if (m_BeesActionView.ReadUInt64(offset) != frame.Epoch)
+                return !m_BeesMappedControl;
+            if (m_BeesActionView.ReadInt32(offset + 20) != 1)
                 return true;
             int first = 0;
             foreach (var entry in frame.Ids.OrderBy(pair => pair.Key, StringComparer.Ordinal))
@@ -596,9 +632,8 @@ const RPC=`
                     foreach (var entry in m_BeesTaggedFrames)
                     {
                         var frame = entry.Value;
-                        if (BeesTryReadMappedReply(frame) &&
-                            (frame.MappedReply.UnityInput.RlInput.Command != CommandProto.Step ||
-                             BeesSharedActionsReady(entry.Key,frame)))
+                        if (BeesTryReadMappedReply(frame) ||
+                            BeesSharedActionsReady(entry.Key,frame))
                             return;
                     }
                     BeesWaitSharedProgress(observed,false);
@@ -824,7 +859,10 @@ const RPC=`
                     throw new InvalidOperationException("Tagged reset must occur between arena sweeps.");
                 // All arenas are parked. Apply process-wide controls and
                 // reset exactly once, never from an arena capture scope.
-                BeesArenaApplyControls(m_BeesResetReply);
+                if (m_BeesMappedControl)
+                    BeesApplyMappedControls();
+                else
+                    BeesArenaApplyControls(m_BeesResetReply);
                 m_BeesResetReply = null;
                 m_BeesResetArenas.Clear();
                 m_BeesArenaOutputs.Clear();
@@ -891,10 +929,19 @@ const RPC=`
                 throw new InvalidOperationException("Missing matching tagged arena RPC.");
             if (frame.Call == null)
             {
-                if (!BeesTryReadMappedReply(frame) ||
-                    (frame.MappedReply.UnityInput.RlInput.Command == CommandProto.Step &&
-                     !BeesSharedActionsReady(arena,frame)))
-                    return false;
+                // No STEP reply exists on the mapped path. RESET alone
+                // uses the reply slot; actions release directly by sequence.
+                if (!BeesTryReadMappedReply(frame))
+                {
+                    if (!BeesSharedActionsReady(arena,frame)) return false;
+                    if (m_BeesResetArenas.Count != 0)
+                        throw new InvalidOperationException("Unexpected mapped action during reset.");
+                    m_BeesTaggedFrames.Remove(arena);
+                    BeesApplyMappedControls();
+                    BeesApplySharedActions(arena,frame);
+                    UpdateSentActionSpec(frame.Specs);
+                    return true;
+                }
             }
             else
             {
