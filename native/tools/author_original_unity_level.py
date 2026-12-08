@@ -20,14 +20,28 @@ import shutil
 import tempfile
 
 from native_training_artifacts import atomic_json, file_sha256, sync_directory
+from native_campaign_catalog import (
+    load_original_campaign_catalog, load_original_campaign_levels,
+)
 
 
-# Keep aligned with NativePhysicalScene::SNAPSHOT_VERSION. Version 35 added
-# the complete physical source identity/capability contract; later schema
-# versions remain compatible because the native importer validates each
-# added field according to its source version, including current schema 69.
+# Version 35 added the complete physical source identity/capability contract.
+# Follow the Rust importer's declared maximum so the authoring gate cannot
+# silently lag behind the schema it will hand to NativePhysicalScene.
 FULL_PHYSICAL_SOURCE_SCHEMA_MIN = 35
-FULL_PHYSICAL_SOURCE_SCHEMA_MAX = 69
+_native_snapshot_source = (
+    Path(__file__).resolve().parents[1] /
+    "crates/bees-host/src/unity_scene_snapshot.rs"
+).read_text(encoding="utf-8")
+_native_snapshot_version = re.search(
+    r"const\s+SNAPSHOT_VERSION:\s*u32\s*=\s*(\d+)\s*;",
+    _native_snapshot_source,
+)
+if _native_snapshot_version is None:
+    raise RuntimeError("NativePhysicalScene snapshot version is unavailable")
+FULL_PHYSICAL_SOURCE_SCHEMA_MAX = int(_native_snapshot_version.group(1))
+if FULL_PHYSICAL_SOURCE_SCHEMA_MAX < FULL_PHYSICAL_SOURCE_SCHEMA_MIN:
+    raise RuntimeError("NativePhysicalScene snapshot version predates full physical sources")
 
 
 def has_supported_full_physical_schema(scene: dict) -> bool:
@@ -1152,20 +1166,40 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
         return {}
     if type(mission_id) is not int:
         raise ValueError("Original campaign LevelOptions ID must be an integer")
-    campaign_maps = {
-        0: 0, 1: 0, 2: 0, 3: 0, 4: 1, 5: 1,
-        6: 1, 7: 2, 8: 2, 9: 3, 10: 3, 11: 3,
-    }
-    expected_map = campaign_maps.get(mission_id)
-    if expected_map is None:
+    catalog = load_original_campaign_catalog()
+    levels = load_original_campaign_levels()
+    if not 0 <= mission_id < len(levels):
         return {}
+    source_level = levels[mission_id]
+    expected_map = source_level["MapIndex"]
+    if catalog[mission_id]["map_index"] != expected_map:
+        raise ValueError(
+            f"Original campaign mission {mission_id} map disagrees with CampaignMissionCatalog"
+        )
+    source_name = scene.get("source_level_options_name")
+    if source_name is not None and source_name != source_level["Name"]:
+        raise ValueError(
+            f"Original campaign mission {mission_id} name disagrees with campaign_levels.json"
+        )
+    source_capacity = scene.get("source_level_supply_capacity")
+    if (source_capacity is not None and
+            (type(source_capacity) is not int or
+             (source_capacity >= 0 and
+              source_capacity != source_level["SupplyCapacity"]))):
+        raise ValueError(
+            f"Original campaign mission {mission_id} supply capacity disagrees with campaign_levels.json"
+        )
     targeting = scene.get("targeting_context")
     source_map = scene.get("source_level_map_index")
     player_side = targeting.get("user_side") if isinstance(targeting, dict) else None
+    supply_player_side = scene.get("source_level_supply_player_side")
     if (type(source_map) is not int or source_map != expected_map or
             not isinstance(targeting, dict) or
             targeting.get("has_player") is not True or
-            type(player_side) is not int or player_side not in (1, 2)):
+            type(player_side) is not int or player_side not in (1, 2) or
+            (supply_player_side is not None and
+             (type(supply_player_side) is not int or
+              supply_player_side != player_side))):
         raise ValueError(
             f"Original campaign mission {mission_id} lacks its source-authored map/player identity"
         )
