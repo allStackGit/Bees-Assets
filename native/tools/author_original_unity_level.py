@@ -406,7 +406,7 @@ def native_game_run(
 
 
 def _source_pluto_anomaly_reinforcements(
-    scene: dict, actors: dict,
+    scene: dict, actors: dict, derive_reinforcements: bool = True,
 ) -> tuple[list[dict], list[dict]]:
     """Translate Pluto I's two AddReinforcementSquads calls by saved fleet identity."""
     source_file = (Path(__file__).resolve().parents[2] /
@@ -494,42 +494,43 @@ def _source_pluto_anomaly_reinforcements(
         actors["Honeybee"] in squad.get("member_ids", [])}
     if len(initial_bee_squads) != 1:
         raise ValueError("Original Pluto I needs one owning squad for its initial Honeybee")
-    candidates = []
-    for squad in scene.get("squads", []):
-        order = squad.get("saved_squad_order")
-        saved_id = squad.get("saved_squad_id")
-        members = [ships.get(ship_id) for ship_id in squad.get("member_ids", [])]
-        alive = [ship for ship in members if ship is not None and ship.get("health", 0) > 0]
-        types = {ship.get("ship_type") for ship in alive}
-        if (squad.get("side") != 3 - actors["player_side"] or
-                squad.get("item_id") in initial_bee_squads or
-                not is_int(saved_id, 1, (1 << 63) - 1) or
-                not is_int(order, 0, (1 << 31) - 1) or
-                not alive or len(types) != 1):
-            continue
-        candidates.append((order, squad, next(iter(types)), len(alive)))
-    candidates.sort(key=lambda row: row[0])
-    if len({row[0] for row in candidates}) != len(candidates):
-        raise ValueError("Original Pluto I saved squad order is ambiguous")
-    ship_types = {"Honeybee": 14, "Hornet": 15, "Wasp": 21}
     selected = []
-    selected_ids = set()
-    for name, requested, can_fewer, can_more in blocks[1][0]:
-        ship_type = ship_types.get(name)
-        matches = [row for row in candidates
-            if row[1]["item_id"] not in selected_ids and row[2] == ship_type]
-        exact = next((row for row in matches if row[3] == requested), None)
-        chosen = exact
-        if chosen is None and can_fewer:
-            chosen = next((row for row in matches if row[3] <= requested), None)
-        if chosen is None and can_more:
-            chosen = next((row for row in matches if row[3] >= requested), None)
-        if chosen is None:
-            # The source list may contain null when no eligible SavedSquad
-            # remains; AddReinforcementSquads skips that missing selection.
-            continue
-        selected.append(chosen[1]["item_id"])
-        selected_ids.add(chosen[1]["item_id"])
+    if derive_reinforcements:
+        candidates = []
+        for squad in scene.get("squads", []):
+            order = squad.get("saved_squad_order")
+            saved_id = squad.get("saved_squad_id")
+            members = [ships.get(ship_id) for ship_id in squad.get("member_ids", [])]
+            alive = [ship for ship in members if ship is not None and ship.get("health", 0) > 0]
+            types = {ship.get("ship_type") for ship in alive}
+            if (squad.get("side") != 3 - actors["player_side"] or
+                    squad.get("item_id") in initial_bee_squads or
+                    not is_int(saved_id, 1, (1 << 63) - 1) or
+                    not is_int(order, 0, (1 << 31) - 1) or
+                    not alive or len(types) != 1):
+                continue
+            candidates.append((order, squad, next(iter(types)), len(alive)))
+        candidates.sort(key=lambda row: row[0])
+        if len({row[0] for row in candidates}) != len(candidates):
+            raise ValueError("Original Pluto I saved squad order is ambiguous")
+        ship_types = {"Honeybee": 14, "Hornet": 15, "Wasp": 21}
+        selected_ids = set()
+        for name, requested, can_fewer, can_more in blocks[1][0]:
+            ship_type = ship_types.get(name)
+            matches = [row for row in candidates
+                if row[1]["item_id"] not in selected_ids and row[2] == ship_type]
+            exact = next((row for row in matches if row[3] == requested), None)
+            chosen = exact
+            if chosen is None and can_fewer:
+                chosen = next((row for row in matches if row[3] <= requested), None)
+            if chosen is None and can_more:
+                chosen = next((row for row in matches if row[3] >= requested), None)
+            if chosen is None:
+                # The source list may contain null when no eligible SavedSquad
+                # remains; AddReinforcementSquads skips that missing selection.
+                continue
+            selected.append(chosen[1]["item_id"])
+            selected_ids.add(chosen[1]["item_id"])
     bee_owners = [squad for squad in scene.get("squads", [])
         if squad.get("side") == 3 - actors["player_side"] and
         actors["Honeybee"] in squad.get("member_ids", [])]
@@ -540,7 +541,7 @@ def _source_pluto_anomaly_reinforcements(
             not is_int(bee_owners[0].get("item_id"), 1, (1 << 63) - 1) or
             not is_int(scout_owners[0].get("item_id"), 1, (1 << 63) - 1)):
         raise ValueError("Original Pluto I source actors lack unique owning squads")
-    return [
+    waves = [
         {
             "on_campaign_cue": "pluto_scout_report_complete",
             "squad_item_ids": [gunships[0]["item_id"]],
@@ -553,7 +554,8 @@ def _source_pluto_anomaly_reinforcements(
             "spawn": [bee_home[0], bee_home[1] + 50],
             "entry": bee_home,
         },
-    ], [
+    ]
+    queues = [
         {
             "squad_item_id": scout_owners[0]["item_id"],
             "repeat": False,
@@ -570,6 +572,7 @@ def _source_pluto_anomaly_reinforcements(
             }],
         },
     ]
+    return (waves if derive_reinforcements else []), queues
 
 
 def source_campaign_level_contract(scene: dict, level_contract: dict | None = None) -> dict:
@@ -634,7 +637,7 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
         scripted_queues = (level_contract or {}).get("scripted_queues")
         if not reinforcements or not scripted_queues:
             derived_waves, derived_queues = _source_pluto_anomaly_reinforcements(
-                scene, actors,
+                scene, actors, derive_reinforcements=not bool(reinforcements),
             )
             if not reinforcements:
                 dialogue["reinforcements"] = derived_waves
