@@ -529,6 +529,7 @@ impl GameQueenSpawn {
                 firepower: minion.firepower,
                 special_weapon: bees_sim::combat_world::NativeSpecialWeaponSpec {
                     weapon_id: 0, slot: weapon.slot, power: weapon.power,
+                    initial_target_ship_id: None,
                     mount_offset: offset,
                     linecast_offset: weapon.linecast_offset.map(|xy|
                         Vec2::new(xy[0], xy[1])),
@@ -1120,7 +1121,7 @@ impl NativePhysicalScene {
                 }
                 Some(bees_sim::combat_world::NativeSpecialWeaponSpec {
                     weapon_id: weapon.weapon_id, slot: weapon.slot,
-                    power: weapon.power, mount_offset,
+                    power: weapon.power, initial_target_ship_id: None, mount_offset,
                     linecast_offset: weapon.linecast_offset.map(|xy|
                         Vec2::new(xy[0], xy[1])),
                     charge_range: charge, proximity,

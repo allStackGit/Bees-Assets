@@ -8,6 +8,9 @@ pub struct NativeSpecialWeaponSpec {
     pub weapon_id: i64,
     pub slot: usize,
     pub power: i32,
+    /// Source Bomb.TargetShip whose damage lease was active at snapshot.
+    #[serde(default)]
+    pub initial_target_ship_id: Option<i64>,
     /// Captured Weapon.GetPosition relative to the ship, not its visual piece.
     pub mount_offset: Vec2,
     /// Source Weapon.HasClearLineOfFire starts from PieceTransform, not
@@ -80,6 +83,7 @@ impl SpecialWeaponContacts {
         self.spec.weapon_id > 0 && self.spec.slot < 5 &&
         self.spec.power >= 0 && self.spec.mount_offset.is_finite() &&
         self.spec.linecast_offset.is_none_or(|offset| offset.is_finite()) &&
+        self.spec.initial_target_ship_id.is_none_or(|id| id > 0) &&
         self.spec.charge_range.is_none_or(|range| range.valid()) &&
         self.spec.proximity.is_none_or(|range| range.valid()) &&
         (ship_type == 0 && self.spec.charge_range.is_some() ||
@@ -107,12 +111,21 @@ impl CombatWorld {
             self.obstacle_by_id.contains_key(&spec.weapon_id) || self.map_objects.contains_key(&spec.weapon_id) {
             return Err(CombatWorldError::InvalidBombTarget);
         }
+        if spec.initial_target_ship_id.is_some_and(|id| id <= 0) {
+            return Err(CombatWorldError::InvalidBombTarget);
+        }
         let next = spec.weapon_id.checked_add(1).ok_or(CombatWorldError::EntityIdExhausted)?;
         self.reserved_entity_ids.remove(&spec.weapon_id);
         self.observe_entity_frontier(next);
-        self.special_weapons.insert(ship_id, SpecialWeaponContacts { spec,
+        let initial_target_ship_id = spec.initial_target_ship_id;
+        let mut persistent_spec = spec;
+        persistent_spec.initial_target_ship_id = None;
+        self.special_weapons.insert(ship_id, SpecialWeaponContacts { spec: persistent_spec,
             charge: WeaponRangeContacts::default(), proximity: WeaponRangeContacts::default(),
             body: HashSet::new(), next_body: HashSet::new() });
+        if let Some(target_id) = initial_target_ship_id {
+            self.assign_game_bomb_target(ship_id, spec.weapon_id, target_id, spec.power)?;
+        }
         Ok(())
     }
 

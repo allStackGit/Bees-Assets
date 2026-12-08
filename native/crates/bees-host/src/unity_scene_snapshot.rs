@@ -1094,6 +1094,8 @@ struct UnitySpecialWeapon {
     weapon_id: i64,
     slot: usize,
     power: i32,
+    #[serde(default)]
+    initial_target_ship_id: i64,
     mount_offset: UnityVec2,
     /// Source Weapon.HasClearLineOfFire uses PieceTransform, not
     /// Weapon.GetPosition. Existing recordings may omit this.
@@ -7388,14 +7390,18 @@ impl NativePhysicalScene {
             let special_weapon = match ship.special_weapon {
                 Some(source) if matches!(ship.ship_type, 0 | 10 | 19 | 22) &&
                     source.weapon_id > 0 && source.slot < 5 && source.power == source_special_power &&
-                    source.power >= 0 && source.mount_offset.into_vec().is_finite() => {
+                    source.power >= 0 && source.initial_target_ship_id >= 0 &&
+                    source.mount_offset.into_vec().is_finite() => {
                     let charge_range = source.charge_range.map(|value| value.into_native(ship.entity_id)).transpose()?;
                     let proximity = source.proximity.map(|value| value.into_native(ship.entity_id)).transpose()?;
                     if (ship.ship_type == 0 && charge_range.is_none()) || (ship.ship_type != 0 && proximity.is_none()) {
                         return Err(NativeSnapshotError::InvalidShip(ship.entity_id));
                     }
                     Some(bees_sim::combat_world::NativeSpecialWeaponSpec {
-                        weapon_id: source.weapon_id, slot: source.slot, power: source.power, mount_offset: source.mount_offset.into_vec(),
+                        weapon_id: source.weapon_id, slot: source.slot, power: source.power,
+                        initial_target_ship_id: (source.initial_target_ship_id > 0)
+                            .then_some(source.initial_target_ship_id),
+                        mount_offset: source.mount_offset.into_vec(),
                         linecast_offset: source.linecast_offset.map(UnityVec2::into_vec),
                         charge_range, proximity,
                     })

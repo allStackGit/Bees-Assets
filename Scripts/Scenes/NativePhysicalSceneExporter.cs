@@ -337,6 +337,9 @@ internal static class NativePhysicalSceneExporter
     private sealed class SourceSpecialWeapon
     {
         public int weapon_id, power, slot;
+        // Bomb.SetTargetShip owns a damage reservation until the command
+        // retargets, finalizes, or transfers it to a projectile.
+        public long initial_target_ship_id;
         public Vector2 mount_offset;
         public Vector2 linecast_offset;
         public SourceTrigger charge_range, proximity;
@@ -2557,6 +2560,8 @@ internal static class NativePhysicalSceneExporter
         }
         return new SourceSpecialWeapon {
             weapon_id = weapon.Id, power = weapon.Power,
+            initial_target_ship_id = weapon is Bomb bomb && bomb.TargetShip != null &&
+                !bomb.TargetShip.IsDead ? bomb.TargetShip.Id : 0,
             slot = slot,
             // Weapon.GetPosition is authoritative; Bomb inherits the ship
             // origin even when its visual piece has an offset.
