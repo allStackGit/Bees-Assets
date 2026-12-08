@@ -1248,6 +1248,72 @@ def _source_titania_minesweeper_wave(scene: dict, player_side: int) -> list[dict
              "spawn": [325, -225], "entry": [200, -225]}]
 
 
+def _validate_source_campaign_options(
+    scene: dict, level: dict, mission_id: int, player_side: int,
+) -> None:
+    """Keep captured campaign runtime flags tied to persisted LevelOptions."""
+    schema_version = scene.get("schema_version", 0)
+    option_ranges = {
+        "Mining": (0, 1), "FogOfWar": (0, 1), "AsteroidOption": (0, 1, 2),
+    }
+    for name, allowed in option_ranges.items():
+        if type(level[name]) is not int or level[name] not in allowed:
+            raise ValueError(
+                f"Original campaign mission {mission_id} has unsupported {name} option"
+            )
+    checks = (
+        ("activate_mining", level["Mining"] == 1),
+        ("activate_fog_of_war", level["FogOfWar"] == 1),
+        ("activate_collision_asteroids", level["AsteroidOption"] > 0),
+    )
+    for field, expected in checks:
+        actual = scene.get(field)
+        if (schema_version >= SOURCE_CAMPAIGN_OPTIONS_SCHEMA_MIN and
+                type(actual) is not bool) or (
+                actual is not None and actual != expected
+        ):
+            raise ValueError(
+                f"Original campaign mission {mission_id} {field} disagrees "
+                "with campaign_levels.json"
+            )
+
+    # Zero is Level.Setup's sentinel for the selected Map prefab default.
+    positions = scene.get("starting_positions")
+    if not isinstance(positions, list) or len(positions) != 2:
+        if schema_version >= SOURCE_CAMPAIGN_OPTIONS_SCHEMA_MIN:
+            raise ValueError(
+                f"Original campaign mission {mission_id} has no source starting positions"
+            )
+        return
+    for option_name, side in (("UserStartingPosition", player_side),
+                              ("AIStartingPosition", 3 - player_side)):
+        # Titania II changes its user deployment after setup in source code.
+        if mission_id == 8 and option_name == "UserStartingPosition":
+            continue
+        option = level[option_name]
+        if (not isinstance(option, dict) or
+                type(option.get("x")) not in (int, float) or
+                type(option.get("y")) not in (int, float)):
+            raise ValueError(
+                f"Original campaign mission {mission_id} has invalid {option_name}"
+            )
+        expected = [option["x"], option["y"]]
+        if expected == [0, 0]:
+            continue
+        actual = positions[side - 1]
+        if isinstance(actual, dict):
+            actual = [actual.get("x"), actual.get("y")]
+        if (not isinstance(actual, list) or len(actual) != 2 or
+                any(type(value) not in (int, float) or not math.isfinite(value)
+                    for value in actual) or
+                any(abs(value - target) > 0.001
+                    for value, target in zip(actual, expected))):
+            raise ValueError(
+                f"Original campaign mission {mission_id} {option_name} "
+                "disagrees with campaign_levels.json"
+            )
+
+
 def source_campaign_level_contract(scene: dict, level_contract: dict | None = None) -> dict:
     """Derive campaign fields fully identified by source Level data.
 
@@ -1304,6 +1370,7 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
         raise ValueError(
             f"Original campaign mission {mission_id} lacks its source-authored map/player identity"
         )
+    _validate_source_campaign_options(scene, source_level, mission_id, player_side)
     dialogue = {"player_side": player_side}
     if mission_id == 0:
         # Pluto I creates the Gunship after its opening report. The capture
