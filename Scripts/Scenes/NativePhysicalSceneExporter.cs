@@ -526,6 +526,24 @@ internal static class NativePhysicalSceneExporter
     }
 
     [Serializable]
+    private sealed class SourceSavedSquadRoster
+    {
+        public long saved_squad_id;
+        public int side, saved_squad_order, battles_fought;
+        public bool is_loaded_into_level;
+        public List<SourceSavedSquadShip> ships = new List<SourceSavedSquadShip>();
+    }
+
+    [Serializable]
+    private sealed class SourceSavedSquadShip
+    {
+        public long fleet_ship_id;
+        public int ship_type;
+        public bool is_dead;
+        public Vector2 offset;
+    }
+
+    [Serializable]
     private sealed class SourceActiveMoveCommand
     {
         public long command_id;
@@ -795,10 +813,44 @@ internal static class NativePhysicalSceneExporter
         return new[] { center.x, center.y };
     }
 
+    private static List<SourceSavedSquadRoster> ExportSavedSquadRoster()
+    {
+        var result = new List<SourceSavedSquadRoster>();
+        List<SavedSquad> squads = ConfigData.CurrentShips.GetSavedSquads();
+        for (int order = 0; order < squads.Count; order++)
+        {
+            SavedSquad squad = squads[order];
+            if (squad == null || squad.Id <= 0) continue;
+            var entry = new SourceSavedSquadRoster {
+                saved_squad_id = squad.Id,
+                side = squad.Side,
+                saved_squad_order = order,
+                battles_fought = squad.Stats != null ? squad.Stats.BattlesFought : 0,
+                is_loaded_into_level = squad.IsLoadedIntoLevel,
+            };
+            foreach (SquadShip member in squad.GetSquadShips())
+            {
+                if (member == null) continue;
+                FleetShip ship = member.GetFleetShip();
+                if (ship == null || member.FleetId == 0)
+                    throw new InvalidOperationException(
+                        "Cannot export a SavedSquad member without its FleetShip identity.");
+                entry.ships.Add(new SourceSavedSquadShip {
+                    fleet_ship_id = member.FleetId,
+                    ship_type = (int)member.ShipType,
+                    is_dead = ship.IsDead,
+                    offset = member.Offset,
+                });
+            }
+            result.Add(entry);
+        }
+        return result;
+    }
+
     [Serializable]
     private sealed class PhysicalScene
     {
-        public int schema_version = 69;
+        public int schema_version = 70;
         public SourceTargetingContext targeting_context;
         public int source_frame_count = Time.frameCount;
         // Stage.Pool.ItemCount is the source's shared next-identity
@@ -872,6 +924,10 @@ internal static class NativePhysicalSceneExporter
         public Vector2 navigation_x_axis_world, navigation_y_axis_world;
         public List<SourceShip> ships = new List<SourceShip>();
         public List<SourceSquad> squads = new List<SourceSquad>();
+        // Source campaign selectors read CurrentShips' persistent roster,
+        // including SavedSquads with no live Squad or Ship in this Level.
+        public List<SourceSavedSquadRoster> saved_squad_roster =
+            new List<SourceSavedSquadRoster>();
         public List<SourceObstacle> obstacles = new List<SourceObstacle>();
         public List<SourceObstacle> asteroid_pieces = new List<SourceObstacle>();
         public List<SourceMapObject> map_objects = new List<SourceMapObject>();
@@ -1084,6 +1140,7 @@ internal static class NativePhysicalSceneExporter
             collision_asteroid_timer = CaptureCollisionAsteroidTimer(level),
             starting_positions = (Vector2[])level.StartingPositions.Clone(),
             original_squad_counts = (int[])level.State.OriginalSquadCounts.Clone(),
+            saved_squad_roster = ExportSavedSquadRoster(),
             navigation_map_width = level.MapWidth,
             navigation_map_height = level.MapHeight,
             navigation_origin_world = level.Map.Transform.TransformPoint(

@@ -78,7 +78,7 @@ mod saved_squad_formation;
 mod native_squad_merge;
 pub use saved_squad_formation::{NativeSavedSquadFormation, NativeSquadFormationKind};
 
-const SNAPSHOT_VERSION: u32 = 69;
+const SNAPSHOT_VERSION: u32 = 70;
 
 /// Uranus II scripts six physical MiningAsteroids and then moves each
 /// source-owned collider to a particular location before play. Use the
@@ -632,7 +632,27 @@ struct UnitySnapshot {
     projectiles: Vec<UnityProjectile>,
     squads: Vec<UnitySquad>,
     #[serde(default)]
+    saved_squad_roster: Option<Vec<UnitySavedSquadRoster>>,
+    #[serde(default)]
     hivemind_discovery: Vec<UnityHiveMindDiscovery>,
+}
+
+#[derive(Deserialize)]
+struct UnitySavedSquadRoster {
+    saved_squad_id: i64,
+    side: i32,
+    saved_squad_order: i32,
+    battles_fought: i32,
+    is_loaded_into_level: bool,
+    ships: Vec<UnitySavedSquadShip>,
+}
+
+#[derive(Deserialize)]
+struct UnitySavedSquadShip {
+    fleet_ship_id: i64,
+    ship_type: u8,
+    is_dead: bool,
+    offset: UnityVec2,
 }
 
 #[derive(Deserialize)]
@@ -1699,6 +1719,7 @@ pub enum NativeSnapshotError {
     InvalidSquad(i64),
     DuplicateSquad(i64),
     DuplicateSquadShip(i64),
+    InvalidSavedSquadRoster,
     DuplicateTurretSlot { ship_id: i64, slot: usize },
     InvalidTurret { ship_id: i64, slot: usize },
     UnknownPolicyShip(i64),
@@ -2161,6 +2182,9 @@ pub struct NativePhysicalScene {
     pub has_obstacles: bool,
     pub command_settings: bees_gameplay::commands::HiveMindCommandSettings,
     pub entities: Vec<NativeAuthoredEntity>,
+    /// Persistent source SavedSquads, including squads that have not been
+    /// materialized into this Level's live Stage yet.
+    pub saved_squad_roster: Vec<NativeSavedSquadRoster>,
     initial_discovery: Vec<crate::scene_builder::NativeAuthoredDiscovery>,
     pub initial_projectiles: Vec<NativeAuthoredProjectile>,
     pub initial_projectile_roots: Vec<NativeAuthoredProjectileRoot>,
@@ -2489,6 +2513,24 @@ pub struct NativeSourceSquad {
     pub initial_swipe_command: Option<NativeSourceSwipeCommand>,
     pub initial_in_and_out_command: Option<NativeSourceInAndOutCommand>,
     pub initial_retreat_command: Option<NativeSourceRetreatCommand>,
+}
+
+#[derive(Clone, Debug)]
+pub struct NativeSavedSquadRoster {
+    pub saved_squad_id: i64,
+    pub side: i32,
+    pub order: usize,
+    pub battles_fought: u32,
+    pub is_loaded_into_level: bool,
+    pub ships: Vec<NativeSavedSquadRosterShip>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct NativeSavedSquadRosterShip {
+    pub fleet_ship_id: i64,
+    pub ship_type: u8,
+    pub is_dead: bool,
+    pub offset: Vec2,
 }
 
 #[derive(Clone)]
@@ -7227,6 +7269,53 @@ impl NativePhysicalScene {
         if !(20..=SNAPSHOT_VERSION).contains(&raw.schema_version) {
             return Err(NativeSnapshotError::UnsupportedSchema(raw.schema_version));
         }
+        let raw_saved_roster = match (raw.schema_version >= 70,
+            raw.saved_squad_roster)
+        {
+            (true, Some(roster)) if roster.len() <= 32768 => roster,
+            (false, Some(roster)) if roster.len() <= 32768 => roster,
+            (false, None) => Vec::new(),
+            _ => return Err(NativeSnapshotError::InvalidSavedSquadRoster),
+        };
+        let mut saved_squad_ids = HashSet::with_capacity(raw_saved_roster.len());
+        let mut saved_squad_orders = HashSet::with_capacity(raw_saved_roster.len());
+        let mut fleet_ship_ids = HashSet::new();
+        let mut saved_squad_roster = Vec::with_capacity(raw_saved_roster.len());
+        for squad in raw_saved_roster {
+            if squad.saved_squad_id <= 0 || !matches!(squad.side, 1 | 2) ||
+                squad.saved_squad_order < 0 || squad.battles_fought < 0 ||
+                squad.ships.len() > 64 ||
+                !saved_squad_ids.insert(squad.saved_squad_id) ||
+                !saved_squad_orders.insert(squad.saved_squad_order)
+            {
+                return Err(NativeSnapshotError::InvalidSavedSquadRoster);
+            }
+            let mut ships = Vec::with_capacity(squad.ships.len());
+            for ship in squad.ships {
+                let offset = ship.offset.into_vec();
+                if ship.fleet_ship_id == 0 || !offset.is_finite() ||
+                    offset.x.abs() > 4096.0 || offset.y.abs() > 4096.0 ||
+                    !fleet_ship_ids.insert(ship.fleet_ship_id)
+                {
+                    return Err(NativeSnapshotError::InvalidSavedSquadRoster);
+                }
+                ships.push(NativeSavedSquadRosterShip {
+                    fleet_ship_id: ship.fleet_ship_id,
+                    ship_type: ship.ship_type,
+                    is_dead: ship.is_dead,
+                    offset,
+                });
+            }
+            saved_squad_roster.push(NativeSavedSquadRoster {
+                saved_squad_id: squad.saved_squad_id,
+                side: squad.side,
+                order: squad.saved_squad_order as usize,
+                battles_fought: squad.battles_fought as u32,
+                is_loaded_into_level: squad.is_loaded_into_level,
+                ships,
+            });
+        }
+        saved_squad_roster.sort_unstable_by_key(|squad| squad.order);
         let source_pool_item_count = if raw.schema_version >= 35 {
             let frontier = raw.source_pool_item_count
                 .filter(|frontier| *frontier > 0 && *frontier < i64::MAX)
@@ -10007,6 +10096,7 @@ impl NativePhysicalScene {
             has_obstacles: raw.has_obstacles,
             command_settings,
             entities,
+            saved_squad_roster,
             initial_discovery,
             initial_projectiles,
             initial_projectile_roots,
