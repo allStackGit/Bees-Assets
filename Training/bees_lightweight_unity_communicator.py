@@ -151,6 +151,84 @@ class _ArenaStepSlabs:
         del self.pending[boundary.arena]
 
 
+class _PackedArenaObservations:
+    """One lossless batch, retained in source block layout until the collector."""
+    WIDTH = 7743
+    BLOCKS = (WIDTH + 31) // 32
+    HEADER = 4 + (BLOCKS + 7) // 8
+
+    def __init__(self, offsets, positions, values):
+        self.offsets, self.positions, self.values = offsets, positions, values
+
+    @classmethod
+    def from_protos(cls, observations):
+        import numpy as np
+
+        positions, values = [], []
+        offsets = np.empty(len(observations)+1, dtype=np.int64)
+        offsets[0] = 0
+        for i, obs in enumerate(observations):
+            if obs.WhichOneof("observation_data") == "compressed_data":
+                data = obs.compressed_data
+                if (obs.compression_type != 0 or tuple(obs.shape) != (cls.WIDTH,)
+                        or len(data) < cls.HEADER or data[:4] != b"BBO1"):
+                    raise ValueError("Invalid compact arena observation.")
+                bitmap = np.unpackbits(np.frombuffer(data, dtype=np.uint8,
+                    offset=4, count=cls.HEADER-4), bitorder="little")
+                if bitmap[cls.BLOCKS:].any():
+                    raise ValueError("Invalid compact observation block index.")
+                pos = np.flatnonzero(bitmap[:cls.BLOCKS]).astype(np.uint16)
+                if len(data) != cls.HEADER+len(pos)*128:
+                    raise ValueError("Invalid compact arena observation length.")
+                val = np.frombuffer(data, dtype="<f4", offset=cls.HEADER).reshape(-1,32)
+                if len(pos) and pos[-1] == cls.BLOCKS-1 and val[-1,cls.WIDTH%32:].view(np.uint32).any():
+                    raise ValueError("Nonzero compact observation padding.")
+            else:
+                # Dense fallback can coexist in the same behavior frame.
+                raw = np.asarray(obs.float_data.data, dtype=np.float32)
+                if raw.shape != (cls.WIDTH,):
+                    raise ValueError("Invalid dense arena observation shape.")
+                padded = np.zeros(cls.BLOCKS*32,dtype=np.float32)
+                padded[:cls.WIDTH] = raw
+                blocks = padded.reshape(-1,32)
+                pos = np.flatnonzero(np.bitwise_or.reduce(
+                    blocks.view(np.uint32),axis=1)).astype(np.uint16)
+                val = blocks[pos]
+            if not np.isfinite(val).all():
+                raise ValueError("Nonfinite arena observation.")
+            positions.append(pos)
+            values.append(val)
+            offsets[i+1] = offsets[i]+len(pos)
+        return cls(offsets, np.concatenate(positions), np.concatenate(values,axis=0))
+
+    def unpack(self):
+        import numpy as np
+        from bees_wan_transport import CollectorBlockObservation, _BlockWireObservationBacking
+
+        # Both the retained trajectory and dense inference view originate
+        # from the exact same received blocks. Do not repack retained rows.
+        backing = _BlockWireObservationBacking(self.WIDTH,self.offsets,self.positions,self.values)
+        count = len(self.offsets)-1
+        padded = np.zeros((count,self.BLOCKS,32),dtype=np.float32)
+        owners = np.repeat(np.arange(count),np.diff(self.offsets))
+        padded[owners,self.positions] = self.values
+        dense = padded.reshape(count,-1)[:,:self.WIDTH].copy()
+        return dense, [CollectorBlockObservation(backing,i) for i in range(count)]
+
+
+def _restore_arena_observations(payload):
+    result, _, _ = payload
+    for decision, terminal in result.values():
+        for steps in (decision,terminal):
+            packed = {}
+            for index, matrix in enumerate(steps.obs):
+                if isinstance(matrix,_PackedArenaObservations):
+                    steps.obs[index], packed[index] = matrix.unpack()
+            if packed:
+                steps._bees_received_blocks = packed
+    return payload
+
+
 def decode_arena_step_packet(name, payload, shared, generation, arena_count):
     """Collector-side decode, retaining independent trajectory-owned arrays."""
     from bees_arena_rpc import ArenaBoundary, MAX_ARENAS
@@ -165,7 +243,7 @@ def decode_arena_step_packet(name, payload, shared, generation, arena_count):
         raise RuntimeError("Invalid or retired arena step identity.")
     if name == "ARENA_STEP":
         result, = body
-        return boundary, result
+        return boundary, _restore_arena_observations(result)
 
     metadata, descriptors = body
     slot_bytes = (_STEP_SHARED_BYTES // arena_count) & ~7
@@ -180,10 +258,10 @@ def decode_arena_step_packet(name, payload, shared, generation, arena_count):
     with memoryview(shared).cast("B") as source:
         buffers = [bytearray(source[start+offset:start+offset+size])
                    for offset, size in descriptors]
-    return boundary, pickle.loads(metadata, buffers=buffers)
+    return boundary, _restore_arena_observations(pickle.loads(metadata, buffers=buffers))
 
 
-def _install_native_float_observations(shared_writer=None):
+def _install_native_float_observations(shared_writer=None, *, tagged=False):
     """Decode native packed protobuf float vectors without boxing every scalar."""
     import math
     import numpy as np
@@ -203,6 +281,10 @@ def _install_native_float_observations(shared_writer=None):
         shape = tuple(observation_spec.shape)
         count = len(agent_info_list)
         width = math.prod(shape)
+        if tagged and shape == (_PackedArenaObservations.WIDTH,) and count:
+            observations = [agent.observations[obs_index] for agent in agent_info_list]
+            if any(obs.WhichOneof("observation_data") == "compressed_data" for obs in observations):
+                return _PackedArenaObservations.from_protos(observations)
         # Small or empty fields have little to gain. Native serialization
         # of FloatData uses one packed little-endian fixed32 field (tag 0x0a).
         if not count or width < 256:
@@ -505,7 +587,7 @@ def communicator(conn, steps, factory_bytes, worker_id, engine_config,
     logging_util.set_log_level(log_level)
     frame=(_ArenaStepSlabs(shared, arena_count) if arena_count
            else _StepSharedWriter(shared))
-    _install_native_float_observations(frame)
+    _install_native_float_observations(frame, tagged=bool(arena_count))
     if arena_count:
         _install_arena_rpc_server(arena_count)
     else:
@@ -550,6 +632,7 @@ def communicator(conn, steps, factory_bytes, worker_id, engine_config,
                 parameters.set_float_parameter("bees_arena_protocol_version",
                                                float(PROTOCOL_VERSION))
                 parameters.set_float_parameter("bees_arena_protocol_count", arena_count)
+                parameters.set_float_parameter("bees_arena_compact_observations", 1.0)
                 message = UnityMessageProto()
                 message.header.status = 200
                 message.unity_input.CopyFrom(env._generate_reset_input())
