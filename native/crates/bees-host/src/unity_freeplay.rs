@@ -4719,6 +4719,7 @@ fn prepare_freeplay(
     scene_json["full_collision_asteroids"] = json!([]);
     scene_json["initial_random_full_asteroids"] = json!(0);
     document["levels"][0]["initial_full_asteroids"] = json!(0);
+    document["levels"][0]["unity_asteroid_option"] = json!(asteroid_option);
     let source_asteroids = asteroids.then_some(&environment.collision_asteroids);
     if let Some(source) = source_asteroids {
         let timer = source.timer(asteroid_option);

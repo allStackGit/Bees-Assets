@@ -234,6 +234,10 @@ struct LevelConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     collision_asteroid_timer:
         Option<bees_gameplay::level_rules::NativeCollisionAsteroidTimerSpec>,
+    /// Resolved Unity LevelOptions.AsteroidOption retained for the matching
+    /// FreePlay level preview (0 = none, 1 = yes, 2+ = tons).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unity_asteroid_option: Option<i32>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -9711,10 +9715,17 @@ fn choose_saved_freeplay_deployment(
         bees_host::unity_scene_snapshot::NativeMapBackdrop::Titania => "Titania",
         bees_host::unity_scene_snapshot::NativeMapBackdrop::Uranus => "Uranus",
     });
+    let asteroids = match level.unity_asteroid_option {
+        Some(0) => "No",
+        Some(1) => "Yes",
+        Some(_) => "Tons",
+        None if scene.activate_collision_asteroids => "Yes",
+        None => "No",
+    };
     let mut details = format!(
         "Map: {map}\nObstacles: {}\nAsteroids: {}\nFog of War: {}\nMining: {}",
         if scene.has_obstacles { "Yes" } else { "No" },
-        if scene.activate_collision_asteroids { "Yes" } else { "No" },
+        asteroids,
         if scene.activate_fog_of_war.unwrap_or(false) { "Yes" } else { "No" },
         if scene.activate_mining.unwrap_or(false) { "Yes" } else { "No" },
     );
