@@ -168,6 +168,37 @@ fn living_external_squad(
     Ok(squad)
 }
 
+fn filter_embedded_fleet_losses(
+    squads: &mut Vec<SourceSquad>, fleet: &HashMap<i64, ExternalFleetShip>,
+    ships: &bees_sim::ship_assets::ShipAssetCatalog,
+) -> io::Result<usize> {
+    let mut removed = 0;
+    for squad in squads.iter_mut() {
+        let mut living = Vec::with_capacity(squad.ships.len());
+        for ship in squad.ships.drain(..) {
+            let Some(id) = ship.fleet_id.filter(|id| *id >= 0) else {
+                // Unity-generated hulls use negative FleetShip IDs and have
+                // no persistent dead/live record to consult.
+                living.push(ship);
+                continue;
+            };
+            let record = fleet.get(&id)
+                .ok_or_else(|| invalid(format!("embedded Unity FleetShip {id} was not found")))?;
+            if ships.by_type(record.kind).is_none_or(|kind| kind.name != ship.ship_type) {
+                return Err(invalid(format!("embedded Unity FleetShip {id} changed ship class")));
+            }
+            if record.dead == 1 {
+                removed += 1;
+            } else {
+                living.push(ship);
+            }
+        }
+        squad.ships = living;
+    }
+    squads.retain(|squad| !squad.ships.is_empty());
+    Ok(removed)
+}
+
 fn resolve_saved_squads(
     squad_list: &mut Vec<SourceSquad>, ids: &[i64], side: i32, files: FleetFiles<'_>,
     ships: &bees_sim::ship_assets::ShipAssetCatalog,
@@ -4614,6 +4645,28 @@ fn prepare_freeplay(
         return Err(invalid("FreePlay hull source uses different faction IDs").into());
     }
     let donors = sources.donors.as_slice();
+    let has_embedded_fleet_ids = level.enemy_squads.iter()
+        .chain(level.enemy_reinforcements.iter()
+            .filter(|_| level.enemy_reinforcements_option == 1))
+        .flat_map(|squad| &squad.ships)
+        .any(|ship| ship.fleet_id.is_some_and(|id| id >= 0));
+    let filtered_inline_losses = if has_embedded_fleet_ids {
+        let files = external.ok_or_else(|| invalid(
+            "embedded Unity opponent FleetIds require --enemy-fleet",
+        ))?;
+        let fleet = read_original_fleet(files.fleet, stage.ship_catalog())?;
+        let mut filtered = filter_embedded_fleet_losses(
+            &mut level.enemy_squads, &fleet, stage.ship_catalog(),
+        )?;
+        if level.enemy_reinforcements_option == 1 {
+            filtered += filter_embedded_fleet_losses(
+                &mut level.enemy_reinforcements, &fleet, stage.ship_catalog(),
+            )?;
+        }
+        filtered
+    } else {
+        0
+    };
     let external_squads = if level.enemy_existing_squads.is_empty() {
         0
     } else {
@@ -4987,6 +5040,7 @@ fn prepare_freeplay(
         "level_id": level.id, "opponent_squads": opposition.len(),
         "rebuilt_opposition": rebuilt.is_some(),
         "resolved_external_opponent_squads": external_squads,
+        "filtered_embedded_fleet_losses": filtered_inline_losses,
         "validated_hull_sources": donors.len(),
         "campaign_hull_sources": sources.campaign_donor_count, "stock_hull_classes": sources.stock_hull_count,
         "built_in_stage": builtin,
