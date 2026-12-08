@@ -694,6 +694,12 @@ def _prepare_block_observation_metadata(table):
                 [count],[count],raw=True))
         if len(parts)==1:
             presence,flags,movement,faction = parts[0]
+            # The wire sidecar requires contiguous arrays. In particular
+            # faction is a column view into the feature gather.
+            presence = {name:np.ascontiguousarray(value)
+                        for name,value in presence.items()}
+            flags,movement,faction = map(np.ascontiguousarray,
+                                         (flags,movement,faction))
         else:
             presence = {name:np.concatenate([part[0][name] for part in parts])
                         for name in parts[0][0]}
@@ -735,16 +741,19 @@ def _local_block_observation_table(width,rows):
                 stop += 1
             boundaries = backing.offsets[index:index+stop-first+1]
             lo,hi = int(boundaries[0]),int(boundaries[-1])
-            np.subtract(boundaries[1:],lo,out=offsets[first+1:stop+1])
-            offsets[first+1:stop+1] += offsets[first]
-            runs.append((backing,lo,hi,int(offsets[first]),int(offsets[stop])))
+            if stop==first+1:
+                offsets[stop] = hi-lo
+            else:
+                np.subtract(boundaries[1:],boundaries[:-1],
+                            out=offsets[first+1:stop+1])
+            runs.append((backing.positions[lo:hi],backing.values[lo:hi]))
             first = stop
+        np.cumsum(offsets,out=offsets)
         positions = np.empty(int(offsets[-1]),dtype=np.uint16)
         values = np.empty((len(positions)+1,32),dtype=np.float32)
         values[-1].fill(0)
-        for backing,lo,hi,start,stop in runs:
-            positions[start:stop] = backing.positions[lo:hi]
-            values[start:stop] = backing.values[lo:hi]
+        np.concatenate([pos for pos,_ in runs],out=positions)
+        np.concatenate([val for _,val in runs],axis=0,out=values[:-1])
         return _restore_verified_block_observation_table(width,offsets,positions,values)
 
     blocks = (width+31)//32
