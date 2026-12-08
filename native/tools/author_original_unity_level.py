@@ -1337,6 +1337,15 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
             f"Original campaign mission {mission_id} map disagrees with CampaignMissionCatalog"
         )
     schema_version = scene.get("schema_version", 0)
+    expected_background = ("pluto", "neptune", "titania", "uranus")[expected_map]
+    background = scene.get("map_background")
+    if ((schema_version >= SOURCE_CAMPAIGN_OPTIONS_SCHEMA_MIN and
+         background is None) or
+            (background is not None and background != expected_background)):
+        raise ValueError(
+            f"Original campaign mission {mission_id} map prefab disagrees "
+            "with campaign_levels.json"
+        )
     source_name = scene.get("source_level_options_name")
     if ((schema_version >= SOURCE_CAMPAIGN_OPTIONS_SCHEMA_MIN and source_name is None) or
             (source_name is not None and source_name != source_level["Name"])):
