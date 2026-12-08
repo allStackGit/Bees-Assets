@@ -141,6 +141,23 @@ class ArenaRpcRouter:
         del self._pending[boundary.arena]
         obligation.reply.set_result(response)
 
+    def reset(self, replies, epoch):
+        """Release every parked arena in one event-loop turn, then advance."""
+        if (self._closed or len(self._pending) != self.arena_count
+                or len(replies) != self.arena_count or self._ready
+                or epoch != self.epoch + 1 or epoch > _MAX_SEQUENCE):
+            raise ArenaProtocolError("Arena reset requires all players' boundaries.")
+        for boundary, _ in replies:
+            pending = self._pending.get(boundary.arena)
+            if (pending is None or pending.boundary != boundary
+                    or not pending.delivered or pending.reply.done()):
+                raise ArenaProtocolError("Invalid arena reset obligation.")
+        if len({boundary.arena for boundary, _ in replies}) != self.arena_count:
+            raise ArenaProtocolError("Duplicate arena reset obligation.")
+        for boundary, response in replies:
+            self.reply(boundary, response)
+        self.advance_epoch(epoch)
+
     def advance_epoch(self, epoch):
         if (self._closed or self._pending or self._ready
                 or type(epoch) is not int or epoch != self.epoch + 1
@@ -292,6 +309,23 @@ class ArenaFrameCodec:
                 row.vector_actions_deprecated.extend(action.discrete[index])
         del self._expected[boundary.arena]
         return response
+
+    def reset_replies(self, boundaries):
+        from mlagents_envs.communicator_objects.command_pb2 import RESET
+        from mlagents_envs.communicator_objects.unity_message_pb2 import UnityMessageProto
+
+        if (len(boundaries) != self.arena_count
+                or {b.arena: b for b in boundaries}
+                   != {arena: record[0] for arena, record in self._expected.items()}):
+            raise ArenaProtocolError("Reset requires all outstanding arena frames.")
+        replies = []
+        for boundary in boundaries:
+            response = UnityMessageProto()
+            response.header.status = 200
+            response.unity_input.rl_input.command = RESET
+            replies.append((boundary, response))
+        self._expected.clear()
+        return replies
 
     def require_drained(self):
         if self._expected:
@@ -495,6 +529,9 @@ class ArenaRpcServer:
         if not self._thread.is_alive():
             raise ArenaTransportClosed("Arena RPC server stopped.")
         self._loop.call_soon_threadsafe(complete)
+
+    def reset(self, replies, epoch):
+        self._on_loop(self.router.reset, replies, epoch)
 
     def stop(self, grace=0):
         if self._thread.is_alive():
