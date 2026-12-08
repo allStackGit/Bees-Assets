@@ -214,6 +214,75 @@ class ElasticActorSession(worker.ActorSession):
             self._active_upload_workers = min(lanes, self._allocation_upload_limit)
             self._requested_gather_index = gather
         self.manager._bees_before_worker_restart = self._before_worker_restart
+        if getattr(self.manager, "_bees_scheduling_slots", None) is not None:
+            self.manager._bees_recover_tagged_player = self._recover_tagged_player
+
+    def _recover_tagged_player(self, failure, gathered):
+        """Replace only the failed player generation; keep healthy responses."""
+        import datetime
+        from mlagents.trainers.subprocess_env_manager import EnvironmentCommand
+
+        manager = self.manager
+        identifier = int(failure.worker_id)
+        manager._assert_worker_can_restart(identifier, failure.payload)
+        finish = getattr(manager, "_bees_finish_inference", None)
+        if finish is not None:
+            finish()
+        self._before_worker_restart()
+        self._cleanup_worker_agent_state(self.worker_offset + identifier)
+        old = manager.env_workers[identifier]
+        self._retire_unmanaged_scale_up_worker(old, identifier)
+        gathered[:] = [response for response in gathered if response.worker_id != identifier]
+        candidate = None
+        buffered = []
+        initial = []
+        try:
+            manager.recent_restart_timestamps[identifier].append(datetime.datetime.now())
+            manager.restart_counts[identifier] += 1
+            deadline = time.monotonic() + self._live_resize_startup_timeout_seconds()
+            candidate = manager.create_worker(identifier, manager.step_queue,
+                                              manager.env_factory, manager.run_options)
+            if manager.env_parameters is not None:
+                candidate.send(EnvironmentCommand.ENVIRONMENT_PARAMETERS, manager.env_parameters)
+            candidate.start_tagged()
+            candidate.confirm_tagged(max(0., deadline-time.monotonic()))
+            seen = set()
+            while len(seen) < len(candidate.arena_slots):
+                remaining = deadline-time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Replacement Unity player did not publish its initial arenas.")
+                response = manager.step_queue.get(timeout=remaining)
+                if response.worker_id != identifier:
+                    buffered.append(response)
+                    continue
+                if response.cmd == EnvironmentCommand.ENV_EXITED:
+                    raise response.payload
+                if (response.cmd != EnvironmentCommand.STEP
+                        or getattr(response, "generation", None) != candidate.generation
+                        or response.boundary.arena in seen):
+                    raise RuntimeError("Invalid replacement arena frame.")
+                initial.append(response)
+                seen.add(response.boundary.arena)
+            candidate.send(EnvironmentCommand.BEHAVIOR_SPECS)
+            if not candidate.conn.poll(max(0., deadline-time.monotonic())):
+                raise TimeoutError("Replacement Unity player did not confirm its policy ABI.")
+            specs = candidate.recv()
+            if specs.cmd != EnvironmentCommand.BEHAVIOR_SPECS or not self._behavior_specs_match(specs.payload):
+                raise RuntimeError("Replacement Unity player changed behavior specifications.")
+            parameters = getattr(manager, "_bees_policy_telemetry_parameters", None)
+            if parameters is not None:
+                candidate.send(EnvironmentCommand.ENVIRONMENT_PARAMETERS, parameters)
+            manager.env_workers[identifier] = candidate
+            gathered.extend(initial)
+            print(f"[Bees WAN actor] recovered tagged Unity player {identifier}; "
+                  "healthy player generations retained.", flush=True)
+        except BaseException:
+            if candidate is not None:
+                self._retire_unmanaged_scale_up_worker(candidate, identifier)
+            raise
+        finally:
+            for response in buffered:
+                manager.step_queue.put(response)
 
     def _before_worker_restart(self) -> None:
         # The upstream restart routine drains the shared response queue and
