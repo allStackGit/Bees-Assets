@@ -270,10 +270,10 @@ def native_game_run(
             (source_mission == 3 and ("survival" not in contract or
                                       not contract.get("reinforcements"))) or
             (source_mission == 8 and "survival" not in contract) or
-            (source_mission in (0, 1, 2, 3) and not contract.get("reinforcements")) or
+            (source_mission in (0, 1, 2, 3, 5) and not contract.get("reinforcements")) or
             (source_mission == 0 and not contract.get("scripted_queues"))):
         for field, value in source_campaign_level_contract(scene, contract).items():
-            if (source_mission in (0, 1, 2, 3) and field in ("reinforcements", "scripted_queues")
+            if (source_mission in (0, 1, 2, 3, 5) and field in ("reinforcements", "scripted_queues")
                     and not contract.get(field)):
                 contract[field] = value
             else:
@@ -788,6 +788,110 @@ def _source_pluto_evacuation_waves(scene: dict, player_side: int) -> list[dict]:
     return waves
 
 
+def _source_neptune_production_waves(scene: dict, player_side: int) -> list[dict]:
+    """Translate Neptune II's timed physical SavedSquad arrivals."""
+    source_file = (Path(__file__).resolve().parents[2] /
+                   "Scripts/Levels/Level.Campaign.Neptune.cs")
+    source = source_file.read_text(encoding="utf-8")
+    start = source.find("private void StartNeptune2Waves()")
+    end = source.find("private List<SavedSquad> BuildNeptune2LateWave", start)
+    if start < 0 or end < 0:
+        raise ValueError("Unity Neptune II source wave methods are unavailable")
+    method = source[start:end]
+    calls = []
+    cursor = 0
+    marker = "AddReinforcementSquads(new List<SavedSquad>()"
+    while (position := method.find(marker, cursor)) >= 0:
+        opening = method.find("{", position + len(marker))
+        depth = 0
+        closing = None
+        for offset in range(opening, len(method)):
+            depth += (method[offset] == "{") - (method[offset] == "}")
+            if depth == 0:
+                closing = offset
+                break
+        if closing is None:
+            raise ValueError("Unity Neptune II source squad list is malformed")
+        specs = [(name, int(count), fewer == "true", more == "true")
+            for name, count, fewer, more in re.findall(
+                r"GetSquadByComposition\(this,\s*ConfigData\.ShipTypes\.(\w+),"
+                r"\s*(\d+)(?:,\s*(true|false))?(?:,\s*(true|false))?\)",
+                method[opening + 1:closing],
+            )]
+        calls.append(specs)
+        cursor = closing + 1
+    expected = [
+        [("Honeybee", 2, True, True), ("Honeybee", 2, True, True),
+         ("Hornet", 4, True, True), ("Hornet", 4, True, True)],
+        [("Honeybee", 2, True, True), ("Wasp", 4, True, True),
+         ("Hornet", 4, True, True), ("Hornet", 4, True, True)],
+        [("Honeybee", 2, True, True), ("Wasp", 4, True, True),
+         ("Wasp", 4, True, True), ("Hornet", 6, True, True),
+         ("Hornet", 6, True, True), ("YellowJacket", 4, True, True),
+         ("YellowJacket", 4, True, True), ("YellowJacket", 4, True, True)],
+        [("Honeybee", 2, True, True), ("Wasp", 6, True, True),
+         ("Wasp", 6, True, True), ("Hornet", 8, True, True),
+         ("Hornet", 8, True, True), ("YellowJacket", 4, True, True),
+         ("YellowJacket", 4, True, True), ("YellowJacket", 4, True, True),
+         ("Leafcutter", 4, True, True), ("Leafcutter", 4, True, True)],
+    ]
+    build_method = source[end:source.find("private void CancelNeptune2Waves", end)]
+    late_specs = [(name, int(count), fewer == "true", more == "true")
+        for name, count, fewer, more in re.findall(
+            r"GetSquadByComposition\(this,\s*ConfigData\.ShipTypes\.(\w+),"
+            r"\s*(\d+)(?:,\s*(true|false))?(?:,\s*(true|false))?\)",
+            build_method,
+        )]
+    wave4_start = method.find("reinforcementSquads.AddRange(new List<SavedSquad>()")
+    wave4_end = method.find("AddReinforcementSquads(reinforcementSquads,", wave4_start)
+    wave4_specs = [(name, int(count), fewer == "true", more == "true")
+        for name, count, fewer, more in re.findall(
+            r"GetSquadByComposition\(this,\s*ConfigData\.ShipTypes\.(\w+),"
+            r"\s*(\d+)(?:,\s*(true|false))?(?:,\s*(true|false))?\)",
+            method[wave4_start:wave4_end],
+        )]
+    if (calls != expected[:3] or len(calls) != 3 or
+            wave4_specs != expected[3] or late_specs[:len(expected[3])] != expected[3] or
+            [int(value) for value in re.findall(
+                r"ScaledTimer\s+wave[1-4]\s*=\s*new ScaledTimer\(([0-9]+)f", method)] !=
+                [120, 240, 360, 480] or "wave5.Reuse(60f" not in method):
+        raise ValueError("Unity Neptune II source wave compositions or schedule changed")
+    homes = scene.get("starting_positions")
+    if not isinstance(homes, list) or len(homes) != 2:
+        raise ValueError("Original Neptune II needs the source Bee starting position")
+    home = homes[2 - player_side]
+    if isinstance(home, dict):
+        home = [home.get("x"), home.get("y")]
+    if (not isinstance(home, list) or len(home) != 2 or
+            any(type(value) not in (int, float) or not math.isfinite(value)
+                for value in home)):
+        raise ValueError("Original Neptune II needs a finite source Bee starting position")
+    selected_ids: set[int] = set()
+    waves = []
+    enemy_side = 3 - player_side
+    for delay, specs in zip((120, 240, 360), expected[:3]):
+        selected = _source_saved_squad_selection(
+            scene, enemy_side, specs, selected_ids,
+        )
+        selected_ids.update(selected)
+        waves.append({"after_seconds": delay, "squad_item_ids": selected,
+                      "spawn": [home[0] + 100, home[1]], "entry": home})
+    veterans = [squad["item_id"] for squad in sorted(scene.get("squads", []),
+        key=lambda row: row.get("saved_squad_order", -1))
+        if squad.get("side") == enemy_side and
+        squad["item_id"] not in selected_ids and
+        is_int(squad.get("saved_squad_id"), 1, (1 << 63) - 1) and
+        is_int(squad.get("saved_squad_battles_fought"), 1, (1 << 31) - 1) and
+        squad.get("member_ids")]
+    selected = _source_saved_squad_selection(
+        scene, enemy_side, expected[3], selected_ids | set(veterans),
+    )
+    waves.append({"after_seconds": 480,
+                  "squad_item_ids": veterans + selected,
+                  "spawn": [home[0] + 100, home[1]], "entry": home})
+    return waves
+
+
 def source_campaign_level_contract(scene: dict, level_contract: dict | None = None) -> dict:
     """Derive campaign fields fully identified by source Level data.
 
@@ -948,6 +1052,9 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
     elif mission_id == 5:
         # Neptune II opens a player-activated retreat zone after its real
         # briefing; automatic_withdrawal therefore remains the source default.
+        dialogue["reinforcements"] = _source_neptune_production_waves(
+            scene, player_side,
+        )
         kind = "neptune_production"
     elif mission_id == 8:
         objective = (level_contract or {}).get("survival")
