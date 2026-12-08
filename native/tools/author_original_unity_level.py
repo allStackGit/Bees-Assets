@@ -25,9 +25,9 @@ from native_training_artifacts import atomic_json, file_sha256, sync_directory
 # Keep aligned with NativePhysicalScene::SNAPSHOT_VERSION. Version 35 added
 # the complete physical source identity/capability contract; later schema
 # versions remain compatible because the native importer validates each
-# added field according to its source version, including current schema 68.
+# added field according to its source version, including current schema 69.
 FULL_PHYSICAL_SOURCE_SCHEMA_MIN = 35
-FULL_PHYSICAL_SOURCE_SCHEMA_MAX = 68
+FULL_PHYSICAL_SOURCE_SCHEMA_MAX = 69
 
 
 def has_supported_full_physical_schema(scene: dict) -> bool:
@@ -561,6 +561,7 @@ def _source_saved_squad_selection(
         alive = [ship for ship in members if ship is not None and ship.get("health", 0) > 0]
         types = {ship.get("ship_type") for ship in alive}
         if (squad.get("side") != side or
+                squad.get("saved_squad_is_loaded_into_level") is True or
                 squad.get("item_id") in (excluded_item_ids or set()) or
                 not is_int(saved_id, 1, (1 << 63) - 1) or
                 not is_int(order, 0, (1 << 31) - 1) or
@@ -769,6 +770,7 @@ def _source_pluto_evacuation_waves(scene: dict, player_side: int) -> list[dict]:
     veterans = [squad["item_id"] for squad in sorted(scene.get("squads", []),
         key=lambda row: row.get("saved_squad_order", -1))
         if squad.get("side") == enemy_side and
+        squad.get("saved_squad_is_loaded_into_level") is not True and
         is_int(squad.get("saved_squad_id"), 1, (1 << 63) - 1) and
         is_int(squad.get("saved_squad_battles_fought"), 1, (1 << 31) - 1) and
         squad.get("member_ids")]
@@ -880,6 +882,7 @@ def _source_neptune_production_waves(scene: dict, player_side: int) -> list[dict
         key=lambda row: row.get("saved_squad_order", -1))
         if squad.get("side") == enemy_side and
         squad["item_id"] not in selected_ids and
+        squad.get("saved_squad_is_loaded_into_level") is not True and
         is_int(squad.get("saved_squad_id"), 1, (1 << 63) - 1) and
         is_int(squad.get("saved_squad_battles_fought"), 1, (1 << 31) - 1) and
         squad.get("member_ids")]
@@ -997,6 +1000,7 @@ def _source_uranus_defensive_waves(scene: dict, player_side: int) -> list[dict]:
                     key=lambda row: row.get("saved_squad_order", -1))
                     if squad.get("side") == enemy_side and
                     squad["item_id"] not in used and
+                    squad.get("saved_squad_is_loaded_into_level") is not True and
                     is_int(squad.get("saved_squad_id"), 1, (1 << 63) - 1) and
                     is_int(squad.get("saved_squad_battles_fought"), 1, (1 << 31) - 1) and
                     squad.get("member_ids")]

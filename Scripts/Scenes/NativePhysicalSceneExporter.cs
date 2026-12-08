@@ -479,6 +479,9 @@ internal static class NativePhysicalSceneExporter
         // Source campaign waves may select previously battle-tested Bee
         // SavedSquads independently of their composition.
         public int saved_squad_battles_fought = -1;
+        // CurrentShips.GetSquadByComposition and veteran-wave filters both
+        // exclude squads already loaded into the active Level.
+        public bool saved_squad_is_loaded_into_level;
         public int side;
         public int squad_number;
         public bool is_minion_squad;
@@ -795,7 +798,7 @@ internal static class NativePhysicalSceneExporter
     [Serializable]
     private sealed class PhysicalScene
     {
-        public int schema_version = 68;
+        public int schema_version = 69;
         public SourceTargetingContext targeting_context;
         public int source_frame_count = Time.frameCount;
         // Stage.Pool.ItemCount is the source's shared next-identity
@@ -1467,6 +1470,8 @@ internal static class NativePhysicalSceneExporter
                 saved_squad_order = savedSquadOrder,
                 saved_squad_battles_fought = squad.SavedSquad != null
                     ? squad.SavedSquad.Stats.BattlesFought : -1,
+                saved_squad_is_loaded_into_level = squad.SavedSquad != null &&
+                    squad.SavedSquad.IsLoadedIntoLevel,
                 squad_number = squad.SquadNumber,
                 is_minion_squad = squad.IsMinionSquad,
                 user_controlled = squad.IsUserControlled,
