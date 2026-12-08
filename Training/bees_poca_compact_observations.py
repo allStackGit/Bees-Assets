@@ -292,6 +292,46 @@ class CompactObservationPool:
             return None
         if table is not None and table.width != width:
             raise ValueError("Typed observation width differs from the training ABI.")
+        if table is not None and getattr(table,"_bees_block_table",False):
+            # The collector wrote the learner block ABI. A complete upload
+            # borrows its private mapping directly; other selections gather
+            # only their blocks without expanding or repacking observations.
+            ids = np.asarray(rows,dtype=np.int64)
+            counts = table.offsets[ids+1]-table.offsets[ids]
+            sentinels = 1 if segment_ends is None else len(segment_ends)
+            size = (len(ids)+1)*8+int(counts.sum())*(BLOCK*4+2)+sentinels*BLOCK*4
+            if size>max_bytes or (require_savings and size*4>len(ids)*width*4*3):
+                return None
+            if (segment_ends is None and len(ids)==table.row_count
+                    and np.array_equal(ids,np.arange(table.row_count,dtype=np.int64))):
+                values = table.values if table.values.flags.writeable else table.values.copy()
+                return cls(width,table.offsets,table.positions,torch.from_numpy(values))
+            offsets = np.empty(len(ids)+1,dtype=np.int64)
+            offsets[0] = 0
+            np.cumsum(counts,out=offsets[1:])
+            storage = np.empty((int(offsets[-1])+sentinels,BLOCK),dtype=np.float32)
+            positions = np.empty(int(offsets[-1]),dtype=np.uint16)
+            segments = [len(ids)] if segment_ends is None else segment_ends.tolist()
+            result = []
+            first = 0
+            for segment,last in enumerate(segments):
+                lo,hi = int(offsets[first]),int(offsets[last])
+                view = storage[lo+segment:hi+segment+1]
+                view[-1].fill(0)
+                for start in range(first,last,CHUNK_ROWS):
+                    stop = min(start+CHUNK_ROWS,last)
+                    a,b = int(offsets[start]),int(offsets[stop])
+                    packed = np.repeat(table.offsets[ids[start:stop]]-
+                                       offsets[start:stop]+a,counts[start:stop])
+                    packed += np.arange(b-a,dtype=np.int64)
+                    positions[a:b] = table.positions[packed]
+                    np.take(table.values,packed,axis=0,out=view[a-lo:b-lo])
+                result.append(cls(width,offsets[first:last+1]-lo,
+                                  positions[lo:hi],torch.from_numpy(view)))
+                first = last
+            if segment_ends is None:
+                return result[0]
+            return (result,storage) if return_backing else result
         if table is not None:
             # The wire table is already validated by admission. Native
             # conversion writes directly into final packed blocks and
@@ -1379,7 +1419,7 @@ def wire_observation_identities(table, row_ids):
         base = getattr(table,"_bees_wire_identity_base",None)
         if base is None:
             base = _next_wire_identity
-            _next_wire_identity += len(table.occupancy)
+            _next_wire_identity += len(table.offsets)-1
             if _next_wire_identity>np.iinfo(np.int64).max:
                 raise RuntimeError("Observation identity space exhausted.")
             table._bees_wire_identity_base = base
@@ -1463,7 +1503,7 @@ class PreparedObservationChunks:
             cached = getattr(table,"_block_fingerprints",None)
             if cached is None:
                 cached = table.__dict__.setdefault(
-                    "_block_fingerprints",[None]*len(table.occupancy))
+                    "_block_fingerprints",[None]*(len(table.offsets)-1))
             row_ids = row_ids.tolist()
         for index,(lo,hi) in enumerate(zip(pool.offsets[:-1],pool.offsets[1:])):
             identity = row_ids[index] if cached is not None else None
