@@ -757,6 +757,24 @@ pub fn show_level_details(
     mission: &str,
     details: &str,
 ) -> Result<bool, minifb::Error> {
+    let mut lines = Vec::new();
+    for source_line in details.lines() {
+        if source_line.is_empty() {
+            lines.push(String::new());
+            continue;
+        }
+        let mut rest = source_line;
+        while !rest.is_empty() {
+            let prefix = text::fit(rest, WIDTH - 110);
+            if prefix.is_empty() { break; }
+            let length = if prefix.len() == rest.len() { prefix.len() }
+                else { prefix.rfind(' ').filter(|&index| index != 0).unwrap_or(prefix.len()) };
+            lines.push(rest[..length].to_owned());
+            rest = rest[length..].trim_start();
+        }
+    }
+    let line_height = text::HEIGHT + 6;
+    let visible_lines = (370 - 138) / line_height;
     let mut window = Window::new("Bees | Level details",
         WIDTH, HEIGHT, WindowOptions {
             resize: true, scale_mode: ScaleMode::AspectRatioStretch,
@@ -765,8 +783,24 @@ pub fn show_level_details(
     window.set_target_fps(30);
     let mut pixels = vec![0; WIDTH * HEIGHT];
     let mut mouse_down = false;
+    let mut first_line = 0;
     while window.is_open() {
         if window.is_key_pressed(Key::Escape, KeyRepeat::No) { return Ok(false); }
+        if window.is_key_pressed(Key::Home, KeyRepeat::No) {
+            first_line = 0;
+        } else if window.is_key_pressed(Key::End, KeyRepeat::No) {
+            first_line = lines.len().saturating_sub(visible_lines);
+        } else if window.is_key_pressed(Key::PageUp, KeyRepeat::Yes) {
+            first_line = first_line.saturating_sub(visible_lines);
+        } else if window.is_key_pressed(Key::PageDown, KeyRepeat::Yes) {
+            first_line = first_line.saturating_add(visible_lines)
+                .min(lines.len().saturating_sub(visible_lines));
+        } else if window.is_key_pressed(Key::Up, KeyRepeat::Yes) {
+            first_line = first_line.saturating_sub(1);
+        } else if window.is_key_pressed(Key::Down, KeyRepeat::Yes) {
+            first_line = first_line.saturating_add(1)
+                .min(lines.len().saturating_sub(visible_lines));
+        }
         let click = window.get_mouse_down(MouseButton::Left);
         let advance = window.is_key_pressed(Key::Enter, KeyRepeat::No) ||
             window.is_key_pressed(Key::Space, KeyRepeat::No) ||
@@ -779,18 +813,15 @@ pub fn show_level_details(
         text::draw_centered(&mut pixels, WIDTH, 82, "Level details", 1, MUTED);
         for y in 118..385 { pixels[y * WIDTH + 42..y * WIDTH + WIDTH - 42].fill(0x111e2e); }
         let mut y = 138;
-        for source_line in details.lines() {
-            if source_line.is_empty() { y += 12; continue; }
-            let mut rest = source_line;
-            while !rest.is_empty() && y < 370 {
-                let prefix = text::fit(rest, WIDTH - 110);
-                if prefix.is_empty() { break; }
-                let length = if prefix.len() == rest.len() { prefix.len() }
-                    else { prefix.rfind(' ').filter(|&i| i != 0).unwrap_or(prefix.len()) };
-                text::draw_at(&mut pixels, WIDTH, 60, y, &rest[..length], 1, TEXT);
-                y += text::HEIGHT + 6;
-                rest = rest[length..].trim_start();
+        for line in lines.iter().skip(first_line).take(visible_lines) {
+            if !line.is_empty() {
+                text::draw_at(&mut pixels, WIDTH, 60, y, line, 1, TEXT);
             }
+            y += line_height;
+        }
+        if lines.len() > visible_lines {
+            text::draw_centered(&mut pixels, WIDTH, 390,
+                "Up / Down scroll   Page Up / Page Down jump   Home / End", 1, MUTED);
         }
         text::draw_centered(&mut pixels, WIDTH, 420,
             "Enter / Space / Click: continue to fleet preparation", 1, MUTED);

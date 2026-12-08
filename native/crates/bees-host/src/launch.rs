@@ -9738,20 +9738,28 @@ fn choose_saved_freeplay_deployment(
             .flat_map(|squad| squad.members.iter().copied())
             .collect::<HashSet<_>>();
         let mut enemy_counts = BTreeMap::<String, usize>::new();
+        let mut reinforcement_counts = BTreeMap::<String, usize>::new();
         for entity in &scene.entities {
             let bees_host::scene_builder::NativeAuthoredEntity::Ship(ship) = entity else { continue; };
-            if ship.side != enemy_side || ship.vitals.is_dead() ||
-                deferred_ship_ids.contains(&ship.entity_id)
-            {
-                continue;
-            }
+            if ship.side != enemy_side || ship.vitals.is_dead() { continue; }
             let name = assets.ship_catalog().by_type(ship.ship_type)
                 .map_or("Unknown", |hull| hull.name.as_str());
-            *enemy_counts.entry(name.to_owned()).or_default() += 1;
+            let counts = if deferred_ship_ids.contains(&ship.entity_id) {
+                &mut reinforcement_counts
+            } else {
+                &mut enemy_counts
+            };
+            *counts.entry(name.to_owned()).or_default() += 1;
         }
         details.push_str("\n\nEnemies:");
         for (name, count) in enemy_counts {
             details.push_str(&format!("\n\t- {name}: {count}"));
+        }
+        if !reinforcement_counts.is_empty() {
+            details.push_str("\n\nEnemy reinforcements:");
+            for (name, count) in reinforcement_counts {
+                details.push_str(&format!("\n\t- {name}: {count}"));
+            }
         }
     }
     if !bees_host::presentation::show_level_details(&saved.name, &details)? {
