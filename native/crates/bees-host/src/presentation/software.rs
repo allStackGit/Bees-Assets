@@ -397,6 +397,9 @@ pub struct NativeSoftwareRenderer {
     /// or on a remote client whose World projection is visibility-limited.
     /// This flag changes rendering and picking only; no physical rules.
     fog_override_off: bool,
+    /// Campaign LevelOptions.HasSquadActionBox controls the clickable
+    /// tactical panel; keyboard bindings remain available independently.
+    squad_action_box_enabled: bool,
     /// UI lifecycle only: Unity FogOfWarVision remains after a ship death,
     /// shrinking its mask by 0.8 every 0.1 simulation seconds.
     fog_sight_frame: Option<FogVisibilityFrame>,
@@ -1876,6 +1879,7 @@ impl NativeSoftwareRenderer {
             cached_map_background: Vec::new(),
             cached_map_key: None, last_drawn_map_key: None,
             fog_coverage: Vec::new(), fog_override_off: false,
+            squad_action_box_enabled: true,
             fog_sight_frame: None, fog_sight: FogSight::default(),
             fog_visibility: RefCell::new(None),
             fog_visibility_measurements: Cell::default(),
@@ -3126,7 +3130,8 @@ impl NativeSoftwareRenderer {
     pub fn tactical_action_at(
         &self, view: &NativeRenderWorldView<'_>, x: f32, y: f32,
     ) -> Option<super::HudAction> {
-        if self.show_shooting_menu || self.opening_hud_locked || self.spectator_mode { return None; }
+        if !self.squad_action_box_enabled || self.show_shooting_menu ||
+            self.opening_hud_locked || self.spectator_mode { return None; }
         let action = tactical_hud::hit(self.width, self.height, x, y)?;
         let available = match action {
             super::HudAction::SelectAll => true,
@@ -3134,6 +3139,10 @@ impl NativeSoftwareRenderer {
             _ => !self.selection.squads().is_empty(),
         };
         available.then_some(action)
+    }
+
+    pub fn set_squad_action_box_enabled(&mut self, enabled: bool) {
+        self.squad_action_box_enabled = enabled;
     }
 
     pub(crate) fn selection_has_beacon_enabled_scout(&self, view: &NativeRenderWorldView<'_>) -> bool {
@@ -4854,11 +4863,13 @@ impl NativeSoftwareRenderer {
                 view.player_authority.player_permissions(owner)
                     .is_some_and(|permission| permission.locked_on));
         if !self.opening_hud_locked && !self.spectator_mode {
-            let show_beacon = self.selection_has_beacon_enabled_scout(view);
-            counts.tactical_buttons_drawn = self.draw_tactical_bar(
-                self.show_campaign_tooltips && gunship_attack_prompt == Some(true), show_beacon,
-                &mut counts.pluto_tutorial_control_highlights,
-            );
+            if self.squad_action_box_enabled {
+                let show_beacon = self.selection_has_beacon_enabled_scout(view);
+                counts.tactical_buttons_drawn = self.draw_tactical_bar(
+                    self.show_campaign_tooltips && gunship_attack_prompt == Some(true), show_beacon,
+                    &mut counts.pluto_tutorial_control_highlights,
+                );
+            }
             counts.selected_command_rows = self.draw_selected_command_status(view);
             self.draw_selected_priority(view);
             if self.show_shooting_menu { self.draw_shooting_menu(view); }

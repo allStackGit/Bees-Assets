@@ -190,6 +190,9 @@ struct LevelConfig {
     survival: Option<SurvivalConfig>,
     demolition: Option<DemolitionConfig>,
     escort: Option<EscortConfig>,
+    /// Source LevelOptions.HasSquadActionBox; absent means standard native HUD.
+    #[serde(default)]
+    has_squad_action_box: Option<bool>,
     /// Physical named-hull objective in the shared CombatWorld.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     target_ship: Option<TargetShipConfig>,
@@ -16075,6 +16078,8 @@ fn run_battle(
             client_bounds[0], Some(&profile_root),
         )?;
         client.set_source_game_speeds(source_levels.iter().map(|source| source.time_scale).collect());
+        client.set_squad_action_box_enabled(config.levels.first()
+            .and_then(|level| level.has_squad_action_box).unwrap_or(true));
         client.set_squad_practice(practice);
         client.set_fish_tank_history(fish_tank_history);
         client.set_audio_preferences(profile_root.join("audio-settings.json"));

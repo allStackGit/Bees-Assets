@@ -892,6 +892,10 @@ impl NativeClient {
         self.squad_practice = practice;
     }
 
+    pub fn set_squad_action_box_enabled(&mut self, enabled: bool) {
+        self.renderer.set_squad_action_box_enabled(enabled);
+    }
+
     pub fn set_freeplay_restart_allowed(&mut self,allowed:bool) {
         self.allow_freeplay_restart=allowed;
     }

@@ -32,6 +32,8 @@ def load_original_campaign_levels() -> tuple[dict, ...]:
     if (not isinstance(levels, list) or len(levels) != 12 or
             any(not isinstance(level, dict) or not required_fields.issubset(level)
                 for level in levels) or
+            any(type(level[field]) is not bool for level in levels
+                for field in ("HasPreLevelIntro", "HasSquadActionBox")) or
             [level["Id"] for level in levels] != list(range(12))):
         raise ValueError(
             "campaign_levels.json must contain all twelve ordered persisted campaign missions"
