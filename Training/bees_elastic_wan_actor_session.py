@@ -426,7 +426,9 @@ class ElasticActorSession(worker.ActorSession):
         manager = self.manager
         local_worker_id = len(manager.env_workers) - 1
         target = manager.env_workers[local_worker_id]
-        if target.waiting:
+        parked = getattr(manager, "player_parked", None)
+        if (target.waiting if parked is None or target.arena_slots is None
+                else not parked(target)):
             raise RuntimeError("cannot retire a Unity worker with an in-flight step")
 
         target.request_close()
@@ -541,6 +543,9 @@ class ElasticActorSession(worker.ActorSession):
         # manager queue even though this candidate was never admitted to env_workers.
         # Remove only that candidate's notifications before ordinary manager stepping
         # resumes; preserve every response from the existing live environments.
+        discard = getattr(manager, "discard_candidate_steps", None)
+        if discard is not None:
+            discard(local_worker_id)
         drop = getattr(manager.step_queue,"drop_worker",None)
         if drop is not None:
             drop(local_worker_id)
@@ -608,6 +613,7 @@ class ElasticActorSession(worker.ActorSession):
             return False
 
         previous_count = int(self.env_count)
+        tagged = getattr(manager, "_bees_scheduling_slots", None) is not None
         try:
             pending = self._pending_scale_up
             if pending is not None and (
@@ -630,12 +636,15 @@ class ElasticActorSession(worker.ActorSession):
                         identifier,manager.step_queue,manager.env_factory,manager.run_options)
                     pending["candidates"].append({
                         "worker":candidate, "id":identifier,
-                        "phase":EnvironmentCommand.RESET, "initial":None,
+                        "phase":"START_TAGGED" if tagged else EnvironmentCommand.RESET, "initial":None,
                         "deadline":time.monotonic()+self._live_resize_startup_timeout_seconds(),
                     })
                     if manager.env_parameters is not None:
                         candidate.send(EnvironmentCommand.ENVIRONMENT_PARAMETERS,manager.env_parameters)
-                    candidate.send(EnvironmentCommand.RESET,self._current_env_config)
+                    if tagged:
+                        candidate.start_tagged()
+                    else:
+                        candidate.send(EnvironmentCommand.RESET,self._current_env_config)
                 return False
 
             # Poll every candidate independently. A slow first RESET must
@@ -649,6 +658,18 @@ class ElasticActorSession(worker.ActorSession):
                     continue
                 if time.monotonic() >= candidate["deadline"]:
                     raise TimeoutError(f"new Unity worker {identifier} startup timed out")
+                if candidate["phase"] == "START_TAGGED":
+                    if process.conn.poll(0):
+                        process.confirm_tagged(0)
+                        candidate["phase"] = "ARENA_FRAMES"
+                    continue
+                if candidate["phase"] == "ARENA_FRAMES":
+                    initial = manager.candidate_steps(process)
+                    if initial is not None:
+                        candidate["initial"] = initial
+                        candidate["phase"] = EnvironmentCommand.BEHAVIOR_SPECS
+                        process.send(EnvironmentCommand.BEHAVIOR_SPECS)
+                    continue
                 if not process.conn.poll(0):
                     continue
                 response = process.recv()
@@ -675,16 +696,27 @@ class ElasticActorSession(worker.ActorSession):
                 identifier = candidate["id"]
                 if self._curriculum is not None:
                     process.send(EnvironmentCommand.ENVIRONMENT_PARAMETERS,manager.env_parameters)
-                initial = EnvironmentStep(candidate["initial"],identifier,{}, {})
-                mapped = worker._remap_step(initial,self.worker_offset)
-                process.previous_step = mapped
+                if tagged:
+                    # Candidate slots are parked until admission. Publish
+                    # the current policy telemetry before their first action.
+                    parameters = getattr(manager, "_bees_policy_telemetry_parameters", None)
+                    if parameters is not None:
+                        process.send(EnvironmentCommand.ENVIRONMENT_PARAMETERS, parameters)
+                    for slot, initial in zip(process.arena_slots, candidate["initial"]):
+                        mapped = worker._remap_step(initial, self.worker_offset)
+                        slot.previous_step = mapped
+                        initial_steps.append(mapped)
+                else:
+                    initial = EnvironmentStep(candidate["initial"],identifier,{}, {})
+                    mapped = worker._remap_step(initial,self.worker_offset)
+                    process.previous_step = mapped
+                    initial_steps.append(mapped)
                 manager.env_workers.append(process)
                 manager.recent_restart_timestamps.append([])
                 manager.restart_counts.append(0)
                 manager.workers_alive += 1
                 pending["candidates"].pop(0)
                 manager._bees_resize_candidate_ids.discard(identifier)
-                initial_steps.append(mapped)
             if not pending["candidates"]:
                 self._pending_scale_up = None
                 manager._bees_resize_candidate_ids = set()
@@ -738,7 +770,10 @@ class ElasticActorSession(worker.ActorSession):
         manager = self.manager
         local_worker_id = len(manager.env_workers) - 1
         target = manager.env_workers[local_worker_id]
-        if target.waiting or local_worker_id in getattr(manager,"_bees_inference_workers",()):
+        if getattr(manager, "_bees_scheduling_slots", None) is not None:
+            if not manager.player_parked(target):
+                return False
+        elif target.waiting or local_worker_id in getattr(manager,"_bees_inference_workers",()):
             return False
 
         previous_count = int(self.env_count)
