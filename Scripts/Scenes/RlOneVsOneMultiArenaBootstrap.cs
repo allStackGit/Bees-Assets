@@ -377,6 +377,15 @@ internal interface IRlOwnedArenaExchange
     bool TryApplyActions(Level arena, ulong sequence);
 }
 
+// An arena-aware communicator captures records emitted anywhere in an
+// owned tick, not just during the explicit decision publication call.
+internal interface IRlOwnedArenaCapture
+{
+    bool UsesCaptureScopes { get; }
+    void EnterArenaScope(int arena);
+    void LeaveArenaScope();
+}
+
 /// <summary>
 /// Cooperative scheduler: one outstanding decision boundary per arena, fair
 /// round-robin advancement, no waiting on transport or on unrelated arenas.
@@ -397,6 +406,7 @@ internal sealed class RlOwnedArenaScheduler
 
     private readonly Slot[] _slots;
     private readonly IRlOwnedArenaExchange _exchange;
+    private readonly IRlOwnedArenaCapture _capture;
     private int _cursor;
     private bool _pumping;
 
@@ -405,6 +415,8 @@ internal sealed class RlOwnedArenaScheduler
         if (arenas == null || arenas.Count == 0 || exchange == null)
             throw new ArgumentException("Arena scheduler requires arenas and an exchange.");
         _exchange = exchange;
+        var capture = exchange as IRlOwnedArenaCapture;
+        _capture = capture != null && capture.UsesCaptureScopes ? capture : null;
         _slots = new Slot[arenas.Count];
         var worlds = new HashSet<PhysicsScene2D>();
         for (int i = 0; i < arenas.Count; i++)
@@ -444,38 +456,46 @@ internal sealed class RlOwnedArenaScheduler
             int stalled = 0;
             while (advanced < maximumTicks && stalled < _slots.Length)
             {
-                Slot slot = _slots[_cursor];
+                int arenaIndex = _cursor;
+                Slot slot = _slots[arenaIndex];
                 _cursor = (_cursor + 1) % _slots.Length;
                 bool progress = false;
-
-                if (slot.CurrentPhase == Phase.Discover)
+                _capture?.EnterArenaScope(arenaIndex);
+                try
                 {
-                    RlOneVsOneAgent.CollectOwnedArenaDecisions(slot.Arena, slot.Decisions);
-                    slot.CurrentPhase = Phase.Publish;
-                    progress = true;
+                    if (slot.CurrentPhase == Phase.Discover)
+                    {
+                        RlOneVsOneAgent.CollectOwnedArenaDecisions(slot.Arena, slot.Decisions);
+                        slot.CurrentPhase = Phase.Publish;
+                        progress = true;
+                    }
+                    if (slot.CurrentPhase == Phase.Publish &&
+                        _exchange.TryPublishBoundary(slot.Arena, slot.Sequence, slot.Decisions, out bool awaitingActions))
+                    {
+                        if (slot.Decisions.Count != 0 && !awaitingActions)
+                            throw new InvalidOperationException("Exchange accepted decisions without an action obligation.");
+                        slot.CurrentPhase = awaitingActions ? Phase.AwaitActions : Phase.Advance;
+                        progress = true;
+                    }
+                    if (slot.CurrentPhase == Phase.AwaitActions &&
+                        _exchange.TryApplyActions(slot.Arena, slot.Sequence))
+                    {
+                        slot.CurrentPhase = Phase.Advance;
+                        progress = true;
+                    }
+                    if (slot.CurrentPhase == Phase.Advance)
+                    {
+                        slot.Arena.AdvanceOwnedArenaTick();
+                        slot.Decisions.Clear();
+                        slot.Sequence = checked(slot.Sequence + 1);
+                        slot.CurrentPhase = Phase.Discover;
+                        advanced++;
+                        progress = true;
+                    }
                 }
-                if (slot.CurrentPhase == Phase.Publish &&
-                    _exchange.TryPublishBoundary(slot.Arena, slot.Sequence, slot.Decisions, out bool awaitingActions))
+                finally
                 {
-                    if (slot.Decisions.Count != 0 && !awaitingActions)
-                        throw new InvalidOperationException("Exchange accepted decisions without an action obligation.");
-                    slot.CurrentPhase = awaitingActions ? Phase.AwaitActions : Phase.Advance;
-                    progress = true;
-                }
-                if (slot.CurrentPhase == Phase.AwaitActions &&
-                    _exchange.TryApplyActions(slot.Arena, slot.Sequence))
-                {
-                    slot.CurrentPhase = Phase.Advance;
-                    progress = true;
-                }
-                if (slot.CurrentPhase == Phase.Advance)
-                {
-                    slot.Arena.AdvanceOwnedArenaTick();
-                    slot.Decisions.Clear();
-                    slot.Sequence = checked(slot.Sequence + 1);
-                    slot.CurrentPhase = Phase.Discover;
-                    advanced++;
-                    progress = true;
+                    _capture?.LeaveArenaScope();
                 }
                 stalled = progress ? 0 : stalled + 1;
             }
@@ -493,12 +513,13 @@ internal sealed class RlOwnedArenaScheduler
 /// package. Ordinary editor and nontraining builds remain source-compatible
 /// with the stock package. Delegate binding happens once, not per decision.
 /// </summary>
-internal sealed class RlMlAgentsArenaExchange : IRlOwnedArenaExchange
+internal sealed class RlMlAgentsArenaExchange : IRlOwnedArenaExchange, IRlOwnedArenaCapture
 {
     private sealed class Obligation
     {
         internal ulong Boundary;
         internal ulong Frame;
+        internal bool Outstanding;
         internal long ReadyAt;
         internal long SentAt;
         internal readonly List<RlOneVsOneAgent> Agents = new List<RlOneVsOneAgent>();
@@ -508,6 +529,11 @@ internal sealed class RlMlAgentsArenaExchange : IRlOwnedArenaExchange
         new Dictionary<Level, Obligation>();
     private readonly Func<bool> _poll, _begin, _closed;
     private readonly Action _wait;
+    private readonly ulong? _taggedEpoch;
+    private readonly Action<int> _enterScope;
+    private readonly Action _leaveScope;
+    private readonly Func<int, ulong, ulong, bool> _beginTagged, _completeTagged;
+    private int _captureArena = -1;
     private readonly Func<ulong> _nextFrame, _completedFrame, _resetFrame;
     private readonly Action<Unity.MLAgents.Agent> _send, _apply, _discard;
     internal static Action<Unity.MLAgents.Agent> IncrementAgentStep;
@@ -529,8 +555,11 @@ internal sealed class RlMlAgentsArenaExchange : IRlOwnedArenaExchange
         return (Action<Unity.MLAgents.Agent>)method.CreateDelegate(typeof(Action<Unity.MLAgents.Agent>));
     }
 
-    internal RlMlAgentsArenaExchange()
+    // The default remains the existing transport. A tagged epoch can only
+    // be supplied after both peers complete process-wide negotiation.
+    internal RlMlAgentsArenaExchange(ulong? taggedEpoch = null)
     {
+        _taggedEpoch = taggedEpoch;
         var academy = Unity.MLAgents.Academy.Instance;
         var communicatorMethod = academy.GetType().GetMethod("BeesArenaCommunicator");
         if (communicatorMethod == null)
@@ -543,6 +572,13 @@ internal sealed class RlMlAgentsArenaExchange : IRlOwnedArenaExchange
         _nextFrame = Bind<Func<ulong>>(communicator, "get_BeesArenaNextSequence");
         _completedFrame = Bind<Func<ulong>>(communicator, "get_BeesArenaCompletedSequence");
         _resetFrame = Bind<Func<ulong>>(communicator, "get_BeesArenaResetSequence");
+        if (_taggedEpoch.HasValue)
+        {
+            _enterScope = Bind<Action<int>>(communicator, "BeesArenaEnterScope");
+            _leaveScope = Bind<Action>(communicator, "BeesArenaLeaveScope");
+            _beginTagged = Bind<Func<int, ulong, ulong, bool>>(communicator, "BeesArenaBeginTaggedExchange");
+            _completeTagged = Bind<Func<int, ulong, ulong, bool>>(communicator, "BeesArenaTryCompleteTaggedExchange");
+        }
         _send = BindAgent("BeesArenaSendDecision");
         _apply = BindAgent("BeesArenaApplyDecision");
         _discard = BindAgent("BeesArenaDiscardDecision");
@@ -550,8 +586,26 @@ internal sealed class RlMlAgentsArenaExchange : IRlOwnedArenaExchange
         Bind<Action>(academy, "BeesArenaBeginManualStepping")();
     }
 
+    public bool UsesCaptureScopes => _taggedEpoch.HasValue;
+
+    public void EnterArenaScope(int arena)
+    {
+        if (_captureArena != -1)
+            throw new InvalidOperationException("Nested arena capture.");
+        _enterScope(arena);
+        _captureArena = arena;
+    }
+
+    public void LeaveArenaScope()
+    {
+        _leaveScope();
+        _captureArena = -1;
+    }
+
     internal bool PollReset()
     {
+        if (UsesCaptureScopes)
+            return false; // Tagged process control is negotiated separately.
         bool completed = _poll();
         ulong reset = _resetFrame();
         if (reset == _seenReset)
@@ -570,6 +624,7 @@ internal sealed class RlMlAgentsArenaExchange : IRlOwnedArenaExchange
             foreach (var agent in entry.Agents)
                 _discard(agent);
             entry.Agents.Clear();
+            entry.Outstanding = false;
         }
         return true;
     }
@@ -577,13 +632,14 @@ internal sealed class RlMlAgentsArenaExchange : IRlOwnedArenaExchange
     internal bool Closed => _closed();
     internal void Flush()
     {
+        if (UsesCaptureScopes) return; // Each captured boundary is already submitted.
         bool sent = _begin();
         if (!sent || !RlTrainingStageProfile.Enabled) return;
         long now = System.Diagnostics.Stopwatch.GetTimestamp();
         ulong sentFrame = _nextFrame() - 1;
         foreach (var entry in _obligations.Values)
         {
-            if (entry.Agents.Count == 0 || entry.Frame != sentFrame) continue;
+            if (!entry.Outstanding || entry.Frame != sentFrame) continue;
             entry.SentAt = now;
             RlTrainingStageProfile.RecordArenaSend(now - entry.ReadyAt);
         }
@@ -602,8 +658,8 @@ internal sealed class RlMlAgentsArenaExchange : IRlOwnedArenaExchange
         int queued = 0, sent = 0;
         foreach (var entry in _obligations.Values)
         {
-            if (entry.Agents.Count == 0) continue;
-            if (entry.Frame == nextFrame) queued++;
+            if (!entry.Outstanding) continue;
+            if (!UsesCaptureScopes && entry.Frame == nextFrame) queued++;
             else sent++;
         }
         long started = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -619,17 +675,17 @@ internal sealed class RlMlAgentsArenaExchange : IRlOwnedArenaExchange
         IReadOnlyList<RlOneVsOneAgent> decisions, out bool awaitingActions)
     {
         awaitingActions = decisions.Count != 0;
-        if (!awaitingActions)
+        if (!awaitingActions && !UsesCaptureScopes)
             return true;
         if (!_obligations.TryGetValue(arena, out var entry))
         {
             entry = new Obligation();
             _obligations.Add(arena, entry);
         }
-        if (entry.Agents.Count != 0)
+        if (entry.Outstanding)
             throw new InvalidOperationException("An arena already owns an outstanding action boundary.");
         entry.Boundary = sequence;
-        entry.Frame = _nextFrame();
+        entry.Frame = UsesCaptureScopes ? sequence : _nextFrame();
         foreach (var agent in decisions)
         {
             _send(agent);
@@ -640,15 +696,32 @@ internal sealed class RlMlAgentsArenaExchange : IRlOwnedArenaExchange
             entry.ReadyAt = System.Diagnostics.Stopwatch.GetTimestamp();
             entry.SentAt = 0;
         }
+        if (UsesCaptureScopes)
+        {
+            // Terminal-only frames also receive an acknowledgement. No
+            // later boundary may overtake their team completion records.
+            bool published = _beginTagged(_captureArena, _taggedEpoch.Value, sequence);
+            if (!published && awaitingActions)
+                throw new InvalidOperationException("Decision capture did not produce an RPC.");
+            awaitingActions = published;
+            if (published && RlTrainingStageProfile.Enabled)
+            {
+                entry.SentAt = System.Diagnostics.Stopwatch.GetTimestamp();
+                RlTrainingStageProfile.RecordArenaSend(entry.SentAt - entry.ReadyAt);
+            }
+        }
+        entry.Outstanding = awaitingActions;
         return true;
     }
 
     public bool TryApplyActions(Level arena, ulong sequence)
     {
         if (!_obligations.TryGetValue(arena, out var entry) ||
-            entry.Boundary != sequence || entry.Agents.Count == 0)
+            entry.Boundary != sequence || !entry.Outstanding)
             throw new InvalidOperationException("Missing arena action obligation.");
-        if (_completedFrame() < entry.Frame)
+        if (UsesCaptureScopes
+            ? !_completeTagged(_captureArena, _taggedEpoch.Value, sequence)
+            : _completedFrame() < entry.Frame)
             return false;
         if (RlTrainingStageProfile.Enabled && entry.SentAt != 0)
             RlTrainingStageProfile.RecordArenaApply(
@@ -656,6 +729,7 @@ internal sealed class RlMlAgentsArenaExchange : IRlOwnedArenaExchange
         foreach (var agent in entry.Agents)
             _apply(agent);
         entry.Agents.Clear();
+        entry.Outstanding = false;
         return true;
     }
 }
