@@ -92,32 +92,37 @@ namespace Bees.Tests.EditMode
             const float max = 11f;
             List<Rect> layout = (List<Rect>)buildLayout.Invoke(
                 null,
-                new object[] { min, max, min, max, 12345, 0f });
+                new object[] { min, max, min, max, 12345, 0f, null });
 
             Assert.That(layout, Is.Not.Empty);
             float playableArea = (max - min) * (max - min);
             float obstacleArea = 0f;
-            float corridorHalfWidth = (max - min) * 0.25f;
+            const float gap = 4f;
             for (int i = 0; i < layout.Count; i++)
             {
                 Rect obstacle = layout[i];
                 obstacleArea += obstacle.width * obstacle.height;
 
-                Assert.That(
-                    obstacle.xMax <= -corridorHalfWidth || obstacle.xMin >= corridorHalfWidth,
-                    Is.True,
-                    "Every static obstacle must stay outside the full-height central corridor.");
-                Assert.That(
-                    obstacle.yMax <= -corridorHalfWidth || obstacle.yMin >= corridorHalfWidth,
-                    Is.True,
-                    "Every static obstacle must stay outside the full-width central corridor.");
+                Assert.That(obstacle.xMin, Is.GreaterThanOrEqualTo(min + gap - 0.001f));
+                Assert.That(obstacle.yMin, Is.GreaterThanOrEqualTo(min + gap - 0.001f));
+                Assert.That(obstacle.xMax, Is.LessThanOrEqualTo(max - gap + 0.001f));
+                Assert.That(obstacle.yMax, Is.LessThanOrEqualTo(max - gap + 0.001f));
+                for (int j = 0; j < i; j++)
+                {
+                    Rect other = layout[j];
+                    Assert.That(obstacle.xMax + gap <= other.xMin + 0.001f ||
+                        obstacle.xMin - gap >= other.xMax - 0.001f ||
+                        obstacle.yMax + gap <= other.yMin + 0.001f ||
+                        obstacle.yMin - gap >= other.yMax - 0.001f, Is.True,
+                        "Obstacle passages must preserve the clearance gap.");
+                }
             }
 
             Assert.That(obstacleArea, Is.LessThanOrEqualTo(playableArea * 0.25f + 0.001f));
 
             List<Rect> oversizedShipLayout = (List<Rect>)buildLayout.Invoke(
                 null,
-                new object[] { min, max, min, max, 12345, 10.5f });
+                new object[] { min, max, min, max, 12345, 10.5f, null });
             Assert.That(oversizedShipLayout, Is.Empty,
                 "When the selected ships need nearly the full arena width, obstacle generation must yield rather than block movement.");
         }

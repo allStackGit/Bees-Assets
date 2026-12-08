@@ -209,7 +209,8 @@ namespace Assets.Scripts.Levels
                 MinY,
                 MaxY,
                 random.Next(),
-                GetRlStaticObstacleMinimumCorridorHalfWidth());
+                GetRlStaticObstacleMaximumShipRadius(),
+                IsRlStaticObstacleClearOfStartingShips);
 
             if (layout.Count > 0 &&
                 global::RlOneVsOneTrainingBootstrap.ObserveVisibleObstaclesRequested)
@@ -233,29 +234,27 @@ namespace Assets.Scripts.Levels
             Physics2D.SyncTransforms();
         }
 
-        private float GetRlStaticObstacleMinimumCorridorHalfWidth()
+        private float GetRlStaticObstacleMaximumShipRadius()
         {
-            float largestShipExtent = 0f;
-            int shipCount = global::RlOneVsOneTrainingBootstrap.OptionsFor(this).ShipsPerSide;
-            int[] sides =
-            {
-                ConfigData.Configuration.BeeSide,
-                ConfigData.Configuration.HumanSide,
-            };
+            float radius = 0f;
+            foreach (Ship ship in _rlSpawnShips)
+                radius = Mathf.Max(radius, GetRlShipClearanceRadius(ship));
+            return radius;
+        }
 
-            for (int sideIndex = 0; sideIndex < sides.Length; sideIndex++)
+        private bool IsRlStaticObstacleClearOfStartingShips(Rect obstacle)
+        {
+            for (int i = 0; i < _rlSpawnShips.Count; i++)
             {
-                for (int shipIndex = 0; shipIndex < shipCount; shipIndex++)
-                {
-                    ConfigData.ShipTypes shipType =
-                        global::RlOneVsOnePerArenaMatchups.GetShipType(this, sides[sideIndex], shipIndex);
-                    largestShipExtent = Mathf.Max(
-                        largestShipExtent,
-                        GetRlShipClearanceRadius(shipType));
-                }
+                Vector2 position = _rlSpawnPositions[i];
+                float radius = GetRlShipClearanceRadius(_rlSpawnShips[i]);
+                if (position.x + radius >= obstacle.xMin &&
+                    position.x - radius <= obstacle.xMax &&
+                    position.y + radius >= obstacle.yMin &&
+                    position.y - radius <= obstacle.yMax)
+                    return false;
             }
-
-            return largestShipExtent + 1f;
+            return true;
         }
 
         internal static List<Rect> BuildRlTrainingObstacleLayout(
@@ -264,108 +263,74 @@ namespace Assets.Scripts.Levels
             float minY,
             float maxY,
             int seed,
-            float minimumCorridorHalfWidth)
+            float maximumShipRadius,
+            System.Predicate<Rect> canPlace)
         {
             List<Rect> layout = new List<Rect>();
             float playableWidth = Mathf.Max(0f, maxX - minX);
             float playableHeight = Mathf.Max(0f, maxY - minY);
-            if (playableWidth <= 0f || playableHeight <= 0f)
-            {
+            // Inflate every rectangular obstacle by the largest rotation-safe
+            // ship radius, and shrink the arena by that same radius. Keeping
+            // the inflated rectangles disjoint and strictly inside the
+            // shrunken arena guarantees a connected free region. Reserve an
+            // additional navigation grid cell for a usable passage.
+            float gap = Mathf.Max(RlStaticObstacleBoundaryMargin,
+                2f * Mathf.Max(0f, maximumShipRadius) + Pathfinder.Scale);
+            float availableWidth = playableWidth - 2f * gap;
+            float availableHeight = playableHeight - 2f * gap;
+            if (availableWidth < RlStaticObstacleMinimumSize ||
+                availableHeight < RlStaticObstacleMinimumSize)
                 return layout;
-            }
 
             float maximumArea = playableWidth * playableHeight * RlStaticObstacleMaximumAreaFraction;
-            float centerX = (minX + maxX) * 0.5f;
-            float centerY = (minY + maxY) * 0.5f;
-
-            // Keep the middle half of the smaller playable dimension clear on both axes. The
-            // resulting full-width/full-height cross guarantees that corner obstacles cannot join
-            // into a wall that partitions the arena.
-            float corridorHalfWidth = Mathf.Max(
-                Mathf.Min(playableWidth, playableHeight) * 0.25f,
-                Mathf.Max(0f, minimumCorridorHalfWidth));
-            Rect[] cells =
-            {
-                Rect.MinMaxRect(
-                    minX + RlStaticObstacleBoundaryMargin,
-                    minY + RlStaticObstacleBoundaryMargin,
-                    centerX - corridorHalfWidth,
-                    centerY - corridorHalfWidth),
-                Rect.MinMaxRect(
-                    centerX + corridorHalfWidth,
-                    minY + RlStaticObstacleBoundaryMargin,
-                    maxX - RlStaticObstacleBoundaryMargin,
-                    centerY - corridorHalfWidth),
-                Rect.MinMaxRect(
-                    minX + RlStaticObstacleBoundaryMargin,
-                    centerY + corridorHalfWidth,
-                    centerX - corridorHalfWidth,
-                    maxY - RlStaticObstacleBoundaryMargin),
-                Rect.MinMaxRect(
-                    centerX + corridorHalfWidth,
-                    centerY + corridorHalfWidth,
-                    maxX - RlStaticObstacleBoundaryMargin,
-                    maxY - RlStaticObstacleBoundaryMargin),
-            };
-
+            // Preserve the previous approximate maximum obstacle dimensions
+            // (80% of a quarter of the arena), without restricting their centers.
+            float maximumWidth = Mathf.Min(availableWidth,
+                Mathf.Max(RlStaticObstacleMinimumSize, playableWidth * 0.2f));
+            float maximumHeight = Mathf.Min(availableHeight,
+                Mathf.Max(RlStaticObstacleMinimumSize, playableHeight * 0.2f));
             System.Random random = new System.Random(seed);
-            int[] cellOrder = { 0, 1, 2, 3 };
-            for (int i = cellOrder.Length - 1; i > 0; i--)
-            {
-                int swapIndex = random.Next(i + 1);
-                (cellOrder[i], cellOrder[swapIndex]) = (cellOrder[swapIndex], cellOrder[i]);
-            }
-
             int desiredCount = random.Next(1, RlStaticObstacleMaximumCount + 1);
             float usedArea = 0f;
-            for (int orderIndex = 0; orderIndex < cellOrder.Length && layout.Count < desiredCount; orderIndex++)
+            // Never force an unsafe layout just to reach the sampled count.
+            // Small maps and crowded fleets may legitimately fit fewer obstacles.
+            for (int attempt = 0; attempt < 128 && layout.Count < desiredCount; attempt++)
             {
-                Rect cell = cells[cellOrder[orderIndex]];
-                if (cell.width < RlStaticObstacleMinimumSize || cell.height < RlStaticObstacleMinimumSize)
-                {
-                    continue;
-                }
-
-                float maximumWidth = Mathf.Max(
-                    RlStaticObstacleMinimumSize,
-                    Mathf.Min(cell.width, cell.width * 0.8f));
-                float maximumHeight = Mathf.Max(
-                    RlStaticObstacleMinimumSize,
-                    Mathf.Min(cell.height, cell.height * 0.8f));
-                float width = Mathf.Lerp(
-                    RlStaticObstacleMinimumSize,
-                    maximumWidth,
-                    (float)random.NextDouble());
-                float height = Mathf.Lerp(
-                    RlStaticObstacleMinimumSize,
-                    maximumHeight,
-                    (float)random.NextDouble());
-
                 float remainingArea = maximumArea - usedArea;
                 if (remainingArea < RlStaticObstacleMinimumSize * RlStaticObstacleMinimumSize)
-                {
                     break;
-                }
-
-                float area = width * height;
-                if (area > remainingArea)
+                float width = Mathf.Lerp(RlStaticObstacleMinimumSize, maximumWidth, (float)random.NextDouble());
+                float height = Mathf.Lerp(RlStaticObstacleMinimumSize, maximumHeight, (float)random.NextDouble());
+                if (width * height > remainingArea)
                 {
-                    float scale = Mathf.Sqrt(remainingArea / area);
+                    float scale = Mathf.Sqrt(remainingArea / (width * height));
                     width *= scale;
                     height *= scale;
                     if (width < RlStaticObstacleMinimumSize || height < RlStaticObstacleMinimumSize)
-                    {
                         continue;
-                    }
                 }
 
-                float x = Mathf.Lerp(cell.xMin, cell.xMax - width, (float)random.NextDouble());
-                float y = Mathf.Lerp(cell.yMin, cell.yMax - height, (float)random.NextDouble());
-                Rect obstacleRect = new Rect(x, y, width, height);
-                layout.Add(obstacleRect);
-                usedArea += obstacleRect.width * obstacleRect.height;
+                Rect candidate = new Rect(
+                    Mathf.Lerp(minX + gap, maxX - gap - width, (float)random.NextDouble()),
+                    Mathf.Lerp(minY + gap, maxY - gap - height, (float)random.NextDouble()),
+                    width, height);
+                bool separated = true;
+                foreach (Rect obstacle in layout)
+                {
+                    if (candidate.xMax + gap > obstacle.xMin &&
+                        candidate.xMin - gap < obstacle.xMax &&
+                        candidate.yMax + gap > obstacle.yMin &&
+                        candidate.yMin - gap < obstacle.yMax)
+                    {
+                        separated = false;
+                        break;
+                    }
+                }
+                if (!separated || (canPlace != null && !canPlace(candidate)))
+                    continue;
+                layout.Add(candidate);
+                usedArea += width * height;
             }
-
             return layout;
         }
 

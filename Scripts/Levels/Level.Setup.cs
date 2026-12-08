@@ -70,6 +70,10 @@ namespace Assets.Scripts.Levels
                     RandomizeRlOneVsOneFacing(ConfigData.Configuration.UserSide);
                 }
                 AssignShipClearancesForSetup();
+                // Static RL geometry is chosen only after every actual starting
+                // hull (including Carrier children) has a valid position.
+                if (rlShipSetup && global::RlOneVsOneTrainingBootstrap.OptionsFor(this).StaticObstaclesEnabled)
+                    SetupObstacleLayoutAndPathfinder();
                 if (CurrentLevelOptions.EnemyReinforcementDelay == 0)
                 {
                     CurrentLevelOptions.EnemyReinforcementDelay = ConfigData.StandardReinforcementsDelay;
@@ -113,6 +117,17 @@ namespace Assets.Scripts.Levels
                     MaximumClearance = clearance;
                 }
             }
+        }
+
+        private void SetupObstacleLayoutAndPathfinder()
+        {
+            SpawnObstacles();
+            // SpawnObstacles activates pooled objects after layout creation.
+            Physics2D.SyncTransforms();
+            if (Pathfinder != null)
+                Pathfinder.Setup();
+            else
+                Pathfinder = new Pathfinder(this);
         }
 
         private ScaledTimer _timeoutTimer = new ScaledTimer();
@@ -203,19 +218,9 @@ namespace Assets.Scripts.Levels
 
             }
 
-            if (HasObstacles) 
-            {
-                SpawnObstacles();
-                if (Pathfinder != null)
-                {
-                    Pathfinder.Setup();
-                }
-                else
-                {
-                    Pathfinder = new Pathfinder(this);
-                }
-
-            }
+            if (HasObstacles &&
+                !(rlArena && global::RlOneVsOneTrainingBootstrap.OptionsFor(this).StaticObstaclesEnabled))
+                SetupObstacleLayoutAndPathfinder();
 
             if (ConfigData.CurrentGameMode == ConfigData.GameModes.FishTank)
             {
