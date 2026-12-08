@@ -66,8 +66,18 @@ impl MiningRun {
         )) {
             return Err(GameCommandError::InvalidCombatSnapshot);
         }
-        let animation_started = state.currently_mining.iter()
-            .map(|&id| (id, 0.0)).collect();
+        let mut animation_elapsed = HashMap::with_capacity(state.animation_elapsed.len());
+        if state.animation_elapsed.iter().any(|&(id, elapsed)|
+            !state.currently_mining.contains(&id) || !elapsed.is_finite() ||
+                !(0.0..=3600.0).contains(&elapsed) ||
+                animation_elapsed.insert(id, elapsed).is_some()
+        ) || (!state.animation_elapsed.is_empty() &&
+            animation_elapsed.len() != state.currently_mining.len()) {
+            return Err(GameCommandError::InvalidCombatSnapshot);
+        }
+        let animation_started = state.currently_mining.iter().map(|&id| {
+            (id, -animation_elapsed.get(&id).copied().unwrap_or(0.0))
+        }).collect();
         let registered = state.eligible.iter().map(|id|
             state.currently_mining.contains(id)
         ).collect();
@@ -230,7 +240,8 @@ impl MiningRun {
     pub(super) fn valid_animation_clock(&self) -> bool {
         self.animation_clock.is_finite() && self.animation_clock >= 0.0 &&
         self.animation_started.iter().all(|(id, time)|
-            self.currently_mining.contains(id) && (0.0..=self.animation_clock).contains(time))
+            self.currently_mining.contains(id) && time.is_finite() &&
+                (-3600.0..=self.animation_clock).contains(time))
     }
 
     pub(super) fn advance(

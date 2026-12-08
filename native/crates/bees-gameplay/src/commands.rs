@@ -63,6 +63,9 @@ pub struct NativeMiningInitialState {
     pub destination_offset: Vec2,
     pub eligible: Vec<i64>,
     pub currently_mining: Vec<i64>,
+    /// Per-ship source animation time at the physical scene handoff.
+    /// Older Unity exports omit it and resume their enrolled animations at zero.
+    pub animation_elapsed: Vec<(i64, f32)>,
     pub has_found_all: bool,
     pub mined_tsv: i64,
     pub mining_timer: Option<ScaledTimer>,

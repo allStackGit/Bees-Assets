@@ -583,6 +583,14 @@ internal static class NativePhysicalSceneExporter
         public bool has_found_all;
         public List<long> mining_ship_ids = new List<long>();
         public List<long> currently_mining_ship_ids = new List<long>();
+        public List<SourceMiningAnimationState> mining_animation_states = new List<SourceMiningAnimationState>();
+    }
+
+    [Serializable]
+    private sealed class SourceMiningAnimationState
+    {
+        public long ship_id;
+        public float elapsed_seconds;
     }
 
     [Serializable]
@@ -779,7 +787,7 @@ internal static class NativePhysicalSceneExporter
     [Serializable]
     private sealed class PhysicalScene
     {
-        public int schema_version = 64;
+        public int schema_version = 65;
         public SourceTargetingContext targeting_context;
         public int source_frame_count = Time.frameCount;
         // Stage.Pool.ItemCount is the source's shared next-identity
@@ -1858,6 +1866,29 @@ internal static class NativePhysicalSceneExporter
                             start_immediate = active.CommandTimer.StartImmediate,
                         },
                     };
+                    foreach (long miningShipId in currentlyMiningIds)
+                    {
+                        Ship miningShip = members.First(member => member.Id == miningShipId);
+                        Animator animator = miningShip.ShipAnimationController != null
+                            ? miningShip.ShipAnimationController.Animator : null;
+                        if (animator == null && miningShip.ShipAnimation != null)
+                        {
+                            animator = miningShip.ShipAnimation.GetComponentInChildren<Animator>();
+                        }
+                        float elapsedSeconds = 0f;
+                        if (animator != null && animator.isActiveAndEnabled)
+                        {
+                            AnimatorStateInfo animationState = animator.GetCurrentAnimatorStateInfo(0);
+                            elapsedSeconds = animationState.normalizedTime * animationState.length;
+                        }
+                        if (!IsFinite(elapsedSeconds) || elapsedSeconds < 0f)
+                            throw new InvalidOperationException(
+                                "Mining ship animation phase cannot be represented: " + miningShipId);
+                        capture.mining_animation_states.Add(new SourceMiningAnimationState {
+                            ship_id = miningShipId,
+                            elapsed_seconds = elapsedSeconds,
+                        });
+                    }
                     if (hasMiningTimer)
                     {
                         capture.mining_poll = new SourceTimerState {

@@ -78,7 +78,7 @@ mod saved_squad_formation;
 mod native_squad_merge;
 pub use saved_squad_formation::{NativeSavedSquadFormation, NativeSquadFormationKind};
 
-const SNAPSHOT_VERSION: u32 = 64;
+const SNAPSHOT_VERSION: u32 = 65;
 
 /// Uranus II scripts six physical MiningAsteroids and then moves each
 /// source-owned collider to a particular location before play. Use the
@@ -1372,6 +1372,15 @@ struct UnityInitialMiningCommand {
     has_found_all: bool,
     mining_ship_ids: Vec<i64>,
     currently_mining_ship_ids: Vec<i64>,
+    #[serde(default)]
+    mining_animation_states: Vec<UnityMiningAnimationState>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnityMiningAnimationState {
+    ship_id: i64,
+    elapsed_seconds: f32,
 }
 
 #[derive(Deserialize)]
@@ -9208,6 +9217,21 @@ impl NativePhysicalScene {
                         command.mining_poll.is_none() {
                         return Err(NativeSnapshotError::InvalidSquad(squad.item_id));
                     }
+                    let mut animation_seen = HashSet::with_capacity(
+                        command.mining_animation_states.len(),
+                    );
+                    if (raw.schema_version >= 65 && command.mining_animation_states.len() !=
+                        command.currently_mining_ship_ids.len()) ||
+                        command.mining_animation_states.iter().any(|state|
+                            !command.currently_mining_ship_ids.contains(&state.ship_id) ||
+                            !state.elapsed_seconds.is_finite() ||
+                            !(0.0..=3600.0).contains(&state.elapsed_seconds) ||
+                            !animation_seen.insert(state.ship_id)
+                        ) {
+                        return Err(NativeSnapshotError::InvalidSquad(squad.item_id));
+                    }
+                    let animation_elapsed = command.mining_animation_states.into_iter()
+                        .map(|state| (state.ship_id, state.elapsed_seconds)).collect();
                     Some(NativeSourceMiningCommand {
                         sequence: command.command_id as u64,
                         shooting: bees_hivemind::protocol::StrategyIdentity {
@@ -9220,6 +9244,7 @@ impl NativePhysicalScene {
                             destination_offset: command.destination_offset.into_vec(),
                             eligible: command.mining_ship_ids,
                             currently_mining: command.currently_mining_ship_ids,
+                            animation_elapsed,
                             has_found_all: command.has_found_all,
                             mined_tsv: command.mined_tsv,
                             mining_timer: command.mining_poll,
