@@ -1019,6 +1019,67 @@ def _source_uranus_defensive_waves(scene: dict, player_side: int) -> list[dict]:
     return waves
 
 
+def _source_uranus_new_threat_wave(scene: dict, player_side: int) -> list[dict]:
+    """Translate Uranus III's delayed reinforcement from its source callback."""
+    source_file = (Path(__file__).resolve().parents[2] /
+                   "Scripts/Levels/Level.Campaign.Uranus3.cs")
+    source = source_file.read_text(encoding="utf-8")
+    timer = "ScaledTimer reinforcements = new ScaledTimer(60f, () =>"
+    if source.count(timer) != 1:
+        raise ValueError("Unity Uranus III must define one 60-second reinforcement timer")
+    timer_start = source.index(timer)
+    add = source.find("AddReinforcementSquads(new List<SavedSquad>()", timer_start)
+    if add < 0:
+        raise ValueError("Unity Uranus III delayed reinforcement call is unavailable")
+    opening = source.find("{", add + len("AddReinforcementSquads(new List<SavedSquad>()"))
+    depth = 0
+    closing = None
+    for offset in range(opening, len(source)):
+        depth += (source[offset] == "{") - (source[offset] == "}")
+        if depth == 0:
+            closing = offset
+            break
+    if closing is None:
+        raise ValueError("Unity Uranus III delayed squad list is malformed")
+    specs = [(name, int(count), fewer == "true", more == "true")
+        for name, count, fewer, more in re.findall(
+            r"GetSquadByComposition\(this,\s*ConfigData\.ShipTypes\.(\w+),"
+            r"\s*(\d+)(?:,\s*(true|false))?(?:,\s*(true|false))?\)",
+            source[opening + 1:closing],
+        )]
+    expected = [
+        ("Honeybee", 2, True, True),
+        ("Wasp", 2, True, True),
+        ("Hornet", 4, True, True),
+        ("YellowJacket", 4, True, True),
+        ("YellowJacket", 4, True, True),
+    ]
+    call_end = source.find(");", closing)
+    callback_end = source.find("});", closing)
+    callback = source[timer_start:callback_end] if callback_end >= 0 else ""
+    route = re.search(
+        r"\}\s*,\s*spawnPositions\[0\]\s*,\s*spawnPositions\[1\]\s*\)",
+        source[closing:call_end + 2] if call_end >= 0 else "",
+    )
+    if (specs != expected or not route or callback_end < 0 or
+            "AddReinforcementsToHivemindCommandQueue();" not in callback or
+            "Uranus_ANewThreat.GetRange(7, 2)" not in callback):
+        raise ValueError("Unity Uranus III delayed wave composition, route, or follow-up changed")
+    homes = scene.get("starting_positions")
+    if not isinstance(homes, list) or len(homes) != 2:
+        raise ValueError("Original Uranus III needs source starting positions")
+    home = homes[(3 - player_side) - 1]
+    if isinstance(home, dict):
+        home = [home.get("x"), home.get("y")]
+    if (not isinstance(home, list) or len(home) != 2 or
+            any(type(value) not in (int, float) or not math.isfinite(value)
+                for value in home)):
+        raise ValueError("Original Uranus III needs a finite source Bee starting position")
+    selected = _source_saved_squad_selection(scene, 3 - player_side, specs)
+    return [{"after_seconds": 60, "squad_item_ids": selected,
+             "spawn": [home[0] + 100, home[1]], "entry": home}]
+
+
 def _source_titania_minesweeper_wave(scene: dict, player_side: int) -> list[dict]:
     """Translate Titania I's timed patrol reinforcement from Unity source."""
     source_file = (Path(__file__).resolve().parents[2] /
@@ -1184,6 +1245,9 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
         dialogue["has_cruiser"] = any(
             ship.get("side") == player_side and ship.get("ship_type") == 6
             for ship in scene["ships"]
+        )
+        dialogue["reinforcements"] = _source_uranus_new_threat_wave(
+            scene, player_side,
         )
         kind = "uranus_new_threat"
     elif mission_id == 3:
