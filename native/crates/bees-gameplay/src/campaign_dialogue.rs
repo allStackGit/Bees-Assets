@@ -434,6 +434,13 @@ pub enum CampaignObjectiveKind {
 }
 
 impl CampaignDialogue {
+    /// Source Pluto I turns the tactical panel on after Tom's gunship
+    /// briefing. Keep the authored transition in checkpointed campaign
+    /// state so a save/load and later mission cues preserve it.
+    pub fn tactical_panel_unlocked(&self) -> bool {
+        matches!(self.mode, DialogueMode::PlutoAnomaly { gunship_briefed: true, .. })
+    }
+
     pub fn objective_kind(&self) -> Option<CampaignObjectiveKind> {
         // Every authored campaign mode has a public mission identity.
         // The single dialogue state machine remains the owner of that

@@ -2257,6 +2257,8 @@ where
             campaign_allows_surrender: world.state.campaign_dialogue.as_ref()
                 .is_none_or(|dialogue| dialogue.allows_surrender()),
             campaign_dialogue: world.state.campaign_dialogue.as_ref().map(|dialogue| dialogue.current()),
+            campaign_tactical_panel_unlocked: world.state.campaign_dialogue.as_ref()
+                .is_some_and(|dialogue| dialogue.tactical_panel_unlocked()),
             campaign_dialogue_side: world.state.campaign_dialogue.as_ref().map(|dialogue| dialogue.player_side()),
             campaign_camera_ship: world.state.campaign_dialogue.as_ref()
                 .and_then(|dialogue| dialogue.camera_subject()),

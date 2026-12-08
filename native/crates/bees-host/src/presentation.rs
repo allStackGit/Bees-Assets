@@ -547,6 +547,7 @@ pub struct NativeRenderWorldView<'a> {
     pub(crate) local_held_fire_active: bool,
     pub campaign_allows_surrender: bool,
     pub campaign_dialogue: Option<(u32, bees_gameplay::campaign_dialogue::CampaignCue)>,
+    pub campaign_tactical_panel_unlocked: bool,
     /// The original CampaignDialogue player's side, not a mutable local
     /// viewer. Dedicated multiplayer hosts can have no local viewer.
     pub campaign_dialogue_side: Option<i32>,
