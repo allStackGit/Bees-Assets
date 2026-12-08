@@ -388,6 +388,22 @@ def _run_arena_frames(conn, steps, env, stats, frame, server, worker_id,
                 attach_controls(response, boundary)
                 frame.retire(boundary)
                 server.reply(boundary, response)
+            elif command == "RESET_TAGGED":
+                token, boundaries, epoch = payload
+                if (token != generation or len(boundaries) != server.arena_count
+                        or {b.arena: b for b in boundaries} != frame.pending
+                        or any(b.epoch + 1 != epoch for b in boundaries)):
+                    raise RuntimeError("Tagged reset requires a complete parked player.")
+                replies = codec.reset_replies(boundaries)
+                for boundary, response in replies:
+                    attach_controls(response, boundary)
+                    frame.retire(boundary)
+                server.reset(replies, epoch)
+                # Every new-epoch frame proves the whole reset and control
+                # suffix were applied, regardless of the restarted sequence.
+                controls.clear()
+                control_sent.clear()
+                conn.send((command, worker_id, epoch))
             elif command == "ENVIRONMENT_PARAMETERS":
                 parameters.message_queue.extend(payload)
             elif command == "TRAINING_STARTED":
@@ -761,6 +777,7 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0):
             self._bees_schedule_key = (self.worker_id, arena)
             self.arena = arena
             self.boundary = None
+            self.epoch = 0
             self.waiting = True
             self.previous_step = EnvironmentStep.empty(self.worker_id)
             self.previous_all_action_info = {}
@@ -769,9 +786,8 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0):
             boundary = response.boundary
             previous = self.boundary
             if (not self.waiting or response.generation != self.worker.generation
-                    or boundary.arena != self.arena
-                    or (previous is not None and (boundary.epoch != previous.epoch
-                        or boundary.sequence <= previous.sequence))):
+                    or boundary.arena != self.arena or boundary.epoch != self.epoch
+                    or (previous is not None and boundary.sequence <= previous.sequence)):
                 raise UnityCommunicationException("Unexpected arena observation boundary.")
             self.boundary = boundary
             self.waiting = False
@@ -804,6 +820,30 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0):
 
         def start_tagged(self):
             self.conn.send(("START_TAGGED", None))
+
+        def reset_tagged(self):
+            slots = self.arena_slots
+            if any(slot.waiting or slot.boundary is None for slot in slots):
+                raise RuntimeError("Reset requires a parked Unity player.")
+            epoch = slots[0].epoch + 1
+            boundaries = tuple(slot.boundary for slot in slots)
+            self.conn.send(("RESET_TAGGED", (self.generation, boundaries, epoch)))
+            for slot in slots:
+                slot.epoch = epoch
+                slot.boundary = None
+                slot.waiting = True
+                slot.previous_step = EnvironmentStep.empty(self.worker_id)
+                slot.previous_all_action_info = {}
+            return epoch
+
+        def confirm_reset(self, epoch, timeout):
+            if not self.conn.poll(timeout):
+                raise TimeoutError("Timed out acknowledging tagged reset.")
+            name, worker, payload = self.conn.recv()
+            if name == "ENV_EXITED":
+                raise payload
+            if (name, worker, payload) != ("RESET_TAGGED", self.worker_id, epoch):
+                raise UnityCommunicationException("Invalid tagged reset acknowledgement.")
 
         def confirm_tagged(self, timeout):
             if not self.conn.poll(timeout):
@@ -937,17 +977,20 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0):
         def _reset_env(self, config=None):
             if not arena_count:
                 return super()._reset_env(config)
-            if self._tagged_started:
-                raise RuntimeError("Live tagged reset requires the process control barrier.")
             import time
 
             self.set_env_parameters(config)
             timeout = float(self.run_options.env_settings.timeout_wait)
             deadline = time.monotonic() + timeout
-            for worker in self.env_workers:
-                worker.start_tagged()
-            for worker in self.env_workers:
-                worker.confirm_tagged(max(0.0, deadline-time.monotonic()))
+            if self._tagged_started:
+                epochs = [(worker, worker.reset_tagged()) for worker in self.env_workers]
+                for worker, epoch in epochs:
+                    worker.confirm_reset(epoch, max(0.0, deadline-time.monotonic()))
+            else:
+                for worker in self.env_workers:
+                    worker.start_tagged()
+                for worker in self.env_workers:
+                    worker.confirm_tagged(max(0.0, deadline-time.monotonic()))
 
             # Exactly one initial boundary per arena, not one per process.
             # Do not dispatch actions until policies and AgentManagers are installed.
