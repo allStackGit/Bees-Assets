@@ -1915,6 +1915,12 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
             source_path, args.player_side, mission_stories.get(index),
         )
         apply_story(index, scene, run)
+        if (mission_stories.get(index) == "titania_beenoculars" and
+                index not in variants["defeat"]):
+            # Unity selects 330/480 seconds from the preceding Minesweeper
+            # result inside the same mission method. Reuse its immutable
+            # physical scene and authored waves for the lost-route clock.
+            variants["defeat"][index] = (index - 1, None)
         if stable_roster is None:
             stable_roster = provenance["player_fleet_contract"]
         elif provenance["player_fleet_contract"] != stable_roster:
@@ -2081,17 +2087,15 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
         if mission_stories.get(index) == "titania_beenoculars":
             mission["score_on_victory_only"] = True
             # TitaniaRouteState carries the preceding real Minesweeper
-            # result. The default battle is the 330s victory route; the
-            # 480s defeat route must be a separately authored physical
-            # battle, not a runtime multiplier or guessed wave schedule.
+            # result. Both route clocks come from the same source method and
+            # share its physical scene and timed Bee waves.
             if (index <= 1 or
                     mission_stories.get(index - 1) != "titania_minesweeper" or
-                    index not in variants["defeat"] or
                     variants["defeat"][index][0] != index - 1 or
                     run["levels"][0]["survival"]["seconds"] != 330):
                 raise ValueError(
                     "Titania Beenoculars needs the preceding Minesweeper "
-                    "and an authored 480-second --mission-defeat-variant"
+                    "and its source-derived 330-second victory route"
                 )
             mission["advance_on"] = "finished"
             mission["grant_on"] = "finished"
@@ -2352,10 +2356,29 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                     f"mission {index} {outcome} variant requires a reachable "
                     f"{outcome} or finished gate on mission {previous}"
                 )
-            variant_scene, variant_run, provenance_variant = input_mission(
-                variant_path.resolve(strict=True), args.player_side,
-                mission_stories.get(index),
-            )
+            if variant_path is None:
+                if (outcome != "defeat" or
+                        mission_stories.get(index) != "titania_beenoculars"):
+                    raise ValueError("only Titania Beenoculars has a source-derived route variant")
+                variant_origin = source_path
+                variant_scene = copy.deepcopy(scene)
+                variant_run = copy.deepcopy(run)
+                variant_run["levels"][0]["campaign_dialogue"] = None
+                variant_run["levels"][0]["survival"]["seconds"] = 480
+                fixed_dt = variant_scene.get("fixed_dt_seconds")
+                if (type(fixed_dt) not in (int, float) or
+                        not math.isfinite(fixed_dt) or fixed_dt <= 0):
+                    raise ValueError("Titania Beenoculars route needs the source fixed-step duration")
+                variant_run["max_rounds"] = max(
+                    variant_run["max_rounds"], math.ceil(480 / fixed_dt),
+                )
+                provenance_variant = copy.deepcopy(provenance)
+            else:
+                variant_origin = variant_path.resolve(strict=True)
+                variant_scene, variant_run, provenance_variant = input_mission(
+                    variant_origin, args.player_side,
+                    mission_stories.get(index),
+                )
             apply_story(index, variant_scene, variant_run)
             if (mission_stories.get(index) == "titania_beenoculars" and
                     (outcome != "defeat" or previous != index - 1 or
@@ -2375,11 +2398,11 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
             variant_run_file = f"{ident}.{outcome}.run.json"
             variant_run = copy.deepcopy(variant_run)
             provenance_variant["stage_assets"] = package_stage_assets(
-                variant_path.resolve(strict=True), variant_run, stage_files,
+                variant_origin, variant_run, stage_files,
             )
             if variant_run.get("model_manifest") is not None:
                 provenance_variant["packaged_model"] = package_model_manifest(
-                    variant_path.resolve(strict=True), variant_run,
+                    variant_origin, variant_run,
                     f"{ident}.{outcome}", outputs, model_files,
                     runtime_files, provenance_variant,
                 )
