@@ -44,9 +44,17 @@ internal sealed class RlOneVsOneMultiArenaBootstrap : MonoBehaviour
             Unity.Jobs.LowLevel.Unsafe.JobsUtility.JobWorkerCount = 0;
             Debug.Log("Bees headless owned arenas: inline Unity jobs.");
         }
-        bootstrap._exchange = new RlMlAgentsArenaExchange();
+        // The lightweight communicator advertises the tagged protocol in
+        // its initial Academy RESET. Existing workers do not advertise it.
+        float protocol = Unity.MLAgents.Academy.Instance.EnvironmentParameters.GetWithDefault(
+            "bees_arena_protocol_version", 0f);
+        if (protocol != 0f && protocol != 1f)
+            throw new InvalidOperationException("Unsupported Bees arena transport version.");
+        bootstrap._exchange = new RlMlAgentsArenaExchange(protocol == 1f ? (ulong?)0 : null);
         bootstrap._scheduler = new RlOwnedArenaScheduler(stage.Levels, bootstrap._exchange);
-        Debug.Log("Bees independent arena scheduler enabled.");
+        Debug.Log(protocol == 1f
+            ? "Bees independent tagged arena transport enabled."
+            : "Bees independent arena scheduler enabled.");
     }
 
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
