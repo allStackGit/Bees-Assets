@@ -428,14 +428,36 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
         raise ValueError(
             f"Original campaign mission {mission_id} lacks its source-authored map/player identity"
         )
-    if mission_id == 0:
-        raise ValueError(
-            f"Original campaign mission {mission_id} requires an explicit "
-            "campaign_dialogue contract for the delayed Gunship actor identity "
-            "and encounter commands"
-        )
     dialogue = {"player_side": player_side}
-    if mission_id == 1:
+    if mission_id == 0:
+        # Pluto I creates the Gunship after its opening report. The capture
+        # retains the source actor and squad identities; bind the native cue
+        # state to those actors instead of requiring a duplicate ID contract.
+        expected = (
+            ("Scout", player_side, 18),
+            ("Honeybee", 3 - player_side, 14),
+            ("Gunship", player_side, 13),
+        )
+        actors = {}
+        for name, side, ship_type in expected:
+            matches = [ship for ship in scene.get("ships", [])
+                if ship.get("side") == side and ship.get("ship_type") == ship_type]
+            if (len(matches) != 1 or
+                    not is_int(matches[0].get("entity_id"), 1, (1 << 63) - 1)):
+                raise ValueError(
+                    f"Original Pluto I requires its uniquely captured {name} actor"
+                )
+            actors[name] = matches[0]["entity_id"]
+        dialogue.update({
+            "scout_id": actors["Scout"],
+            "honeybee_id": actors["Honeybee"],
+            "gunship_id": actors["Gunship"],
+            "withdrawal_before_report": True,
+            "gunship_briefing_after_entry": True,
+            "gunship_contact_briefing": True,
+        })
+        kind = "pluto_anomaly"
+    elif mission_id == 1:
         # Pluto II constructs two one-ship Scout squads first and names the
         # first one Squad #1; its tutorial and command gate are bound to
         # that real ship. Keep source squad allocation order via item_id.
