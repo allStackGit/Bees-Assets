@@ -10155,6 +10155,7 @@ impl NativePhysicalScene {
                 hivemind,
                 is_carrier_squad: squad.is_carrier_squad,
                 should_chase: squad.should_chase.unwrap_or(false),
+                is_matching_speed: squad.is_matching_speed.unwrap_or(false),
                 matching_speed,
                 cease_fire: squad.cease_fire,
                 hotkey_number,

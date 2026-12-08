@@ -1760,6 +1760,7 @@ impl NativePhysicalScene {
                     locked_on: squad.locked_on,
                 },
                 should_chase: squad.should_chase,
+                is_matching_speed: squad.matching_speed.is_some(),
                 matching_speed: squad.matching_speed,
                 cease_fire: Some(squad.cease_fire),
                 shooting: bees_hivemind::protocol::StrategyIdentity {
