@@ -1141,6 +1141,8 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                 self._bees_finish_inference = lambda: finish_inference(self,dispatch=False)
                 self._bees_dispatch_ready_inference = lambda: (
                     poll_inference(self) if self._bees_async_inference_allowed() else None)
+                self._bees_retire_early_action = lambda: poll_inference(
+                    self,wait=True,dispatch=self._bees_async_inference_allowed())
             if client is not self._bees_inference_client:
                 raise RuntimeError("Collector inference owner changed without a session boundary.")
             # Fully mapped waves may authorize Unity before the forward
@@ -1151,10 +1153,9 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                      and len(shared_batches)==len(behavior_entries)
                      and early_release_available()
                      and all(getattr(slot.worker, "action_memory", None) is not None
-                             and set(name for name,pair in slot.previous_step.current_all_step_result.items()
-                                     if len(pair[0])) ==
-                                 set(name for name,entries in behavior_entries.items()
-                                     if any(worker is slot for worker,_ in entries))
+                             and sum(bool(len(pair[0])) for pair in
+                                     slot.previous_step.current_all_step_result.values()) ==
+                                 remaining[slot_key(slot)]
                              for slot in idle_workers)
                      and all(sum(target[4]-target[3] for target in getattr(
                                  steps,"_bees_shared_action_targets",()))==len(steps)
@@ -1464,8 +1465,7 @@ def _install_fast_env_manager(stage_profiler=None):
                 while getattr(slot,"early_pending",False):
                     if not getattr(self,"_bees_inference_waves",None):
                         raise RuntimeError("Early arena action lost its inference record.")
-                    allowed = getattr(self,"_bees_async_inference_allowed",None)
-                    poll_inference(self,wait=True,dispatch=bool(allowed and allowed()))
+                    self._bees_retire_early_action()
                 if key in step_workers:
                     raise RuntimeError("Duplicate arena response in a collector batch.")
                 # _postprocess_steps validates and releases this slot.

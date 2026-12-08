@@ -1946,7 +1946,13 @@ def run_local_inference_owner(directory: Path) -> int:
                 # All numeric rows are visible before publishing the
                 # per-behavior release marker. The collector's completion
                 # socket is now only needed for training ownership.
-                action_mappings.publish_early(steps)
+                packed = isinstance(output,tuple) and output[0] in (
+                    "action-rows","direct-shared-action-rows")
+                if not packed and getattr(steps,"_bees_early_action_targets",()):
+                    action = value["action"]
+                    if not (np.isfinite(action.continuous).all() and np.isfinite(action.discrete).all()):
+                        raise RuntimeError("Nonfinite early arena policy output.")
+                action_mappings.publish_early(steps, packed=packed)
                 replies.append((result,value))
                 offset=end
             respond_completed(replies)

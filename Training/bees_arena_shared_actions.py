@@ -41,22 +41,30 @@ ENV = "BEES_ARENA_ACTION_MEMORY"
 
 
 _atomic_store = None
+_atomic_increment = None
+_libc = None
+_WAKE_OFFSET = 24
 
 def _release_store():
-    global _atomic_store
+    global _atomic_store, _atomic_increment, _libc
     if _atomic_store is None:
         lib = ctypes.CDLL("libatomic.so.1")
         store = getattr(lib, "__atomic_store_8")
         store.argtypes = (ctypes.c_void_p, ctypes.c_uint64, ctypes.c_int)
         store.restype = None
-        _atomic_store = store
+        increment = getattr(lib, "__atomic_fetch_add_4")
+        increment.argtypes = (ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int)
+        increment.restype = ctypes.c_uint32
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.syscall.restype = ctypes.c_long
+        _atomic_increment, _libc, _atomic_store = increment, libc, store
     return _atomic_store
 
 
 def early_release_available():
-    # Unity's aligned 64-bit mapped reads are atomic on this target.
+    # Aligned 64-bit reads and Linux x86-64's shared futex ABI.
     import platform
-    if platform.machine().lower() not in ("x86_64", "amd64"):
+    if platform.system() != "Linux" or platform.machine().lower() not in ("x86_64", "amd64"):
         return False
     try:
         _release_store()
@@ -167,18 +175,29 @@ class ActionMemory:
         struct.pack_into("<QQII", self.mapping, offset,
                          boundary.epoch, boundary.sequence, count, 1)
 
-    def publish(self, arena, first, count, epoch, sequence):
+    def publish(self, arena, first, count, epoch, sequence, *, packed):
         offset = _offset(arena)
         e, s, rows, armed = struct.unpack_from("<QQII", self.mapping, offset)
         if (not armed or (e, s) != (epoch, sequence)
                 or not 0 <= first < first+count <= rows):
             raise RuntimeError("Early action publication lost boundary ownership.")
         # The simulator must never advance on invalid numerical actions.
-        if not np.isfinite(self._rows(arena, first, count)[:, :3*WIDTH]).all():
+        first_column = 0 if packed else WIDTH
+        if not np.isfinite(self._rows(arena, first, count)[:, first_column:3*WIDTH]).all():
             raise RuntimeError("Nonfinite shared arena actions.")
         address = ctypes.addressof(ctypes.c_char.from_buffer(
             self.mapping, offset+READY_OFFSET+first*8))
         _release_store()(address, sequence, 3)  # __ATOMIC_RELEASE
+
+    def notify(self):
+        # Increment before wake, so a reader that is about to sleep cannot
+        # miss publication. The wake word is shared by all arenas in this
+        # Unity process; no per-arena thread or event object is necessary.
+        address = ctypes.addressof(ctypes.c_char.from_buffer(self.mapping, _WAKE_OFFSET))
+        _atomic_increment(address, 1, 3)
+        _libc.syscall(ctypes.c_long(202), ctypes.c_void_p(address),
+                      ctypes.c_int(1), ctypes.c_int(1), ctypes.c_void_p(),
+                      ctypes.c_void_p(), ctypes.c_int(0))
 
     def observation(self, arena, reference):
         if (not isinstance(reference, bytes) or len(reference) != 12
@@ -273,10 +292,15 @@ class ActionMappings:
             cursor = end
         return complete and cursor == len(rows)
 
-    def publish_early(self, steps):
+    def publish_early(self, steps, *, packed):
         targets = getattr(steps, "_bees_early_action_targets", ())
+        changed = set()
         for name, arena, first, start, end, epoch, sequence in targets:
-            self.get(name).publish(arena, first, end-start, epoch, sequence)
+            memory = self.get(name)
+            memory.publish(arena, first, end-start, epoch, sequence, packed=packed)
+            changed.add(memory)
+        for memory in changed:
+            memory.notify()
 
     def close(self):
         if self.dma is not None:

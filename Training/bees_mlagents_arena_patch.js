@@ -168,6 +168,28 @@ const RPC=`
             m_BeesActionView.Write(16, 1);
         }
 
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+        private struct BeesFutexTimeout
+        {
+            internal long Seconds;
+            internal long Nanoseconds;
+        }
+
+        [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "syscall", SetLastError = true)]
+        private static extern long BeesFutex(long number, IntPtr address, int operation,
+            uint expected, ref BeesFutexTimeout timeout, IntPtr address2, int value3);
+
+        private void BeesWaitSharedProgress(uint observed, bool rpcPending)
+        {
+            // Only invoked when a completed control reply is waiting on
+            // mapped actions, a mode negotiated on Linux x86-64.
+            var timeout = new BeesFutexTimeout { Seconds = 0,
+                Nanoseconds = rpcPending ? 250000 : 20000000 };
+            var address = new IntPtr(m_BeesActionView.SafeMemoryMappedViewHandle
+                .DangerousGetHandle().ToInt64() + m_BeesActionView.PointerOffset + 24);
+            BeesFutex(202, address, 0, observed, ref timeout, IntPtr.Zero, 0);
+        }
+
         private bool BeesSharedActionsReady(int arena, BeesArenaFrame frame)
         {
             if (m_BeesActionView == null) return true;
@@ -361,14 +383,29 @@ const RPC=`
             {
                 // The caller found no runnable arena. Wake for whichever
                 // exchange completes first, not a designated arena.
-                var pending = m_BeesTaggedFrames.Values
-                    .Where(frame => !frame.Call.ResponseAsync.IsCompleted)
-                    .Select(frame => (System.Threading.Tasks.Task)frame.Call.ResponseAsync).ToList();
-                // An already authorized exchange may now wait solely on
-                // shared memory. Do not block on another arena's RPC.
-                if (pending.Count != m_BeesTaggedFrames.Count)
-                    pending.Add(System.Threading.Tasks.Task.Delay(1));
-                System.Threading.Tasks.Task.WhenAny(pending).GetAwaiter().GetResult();
+                // Read the wake counter before checking the readiness
+                // markers. FUTEX_WAIT returns immediately if it changed.
+                uint observed = m_BeesActionView == null ? 0 : m_BeesActionView.ReadUInt32(24);
+                var pending = new List<System.Threading.Tasks.Task>();
+                bool waitingForMemory = false;
+                foreach (var entry in m_BeesTaggedFrames)
+                {
+                    var task = entry.Value.Call.ResponseAsync;
+                    if (!task.IsCompleted)
+                    {
+                        pending.Add(task);
+                        continue;
+                    }
+                    if (task.Status != System.Threading.Tasks.TaskStatus.RanToCompletion ||
+                        task.Result.UnityInput?.RlInput?.Command != CommandProto.Step ||
+                        BeesSharedActionsReady(entry.Key, entry.Value))
+                        return;
+                    waitingForMemory = true;
+                }
+                if (waitingForMemory)
+                    BeesWaitSharedProgress(observed, pending.Count != 0);
+                else if (pending.Count != 0)
+                    System.Threading.Tasks.Task.WhenAny(pending).GetAwaiter().GetResult();
             }
             else if (m_BeesResetArenas.Count == 0 ||
                 m_BeesResetArenas.Count != m_BeesTaggedArenaCount)
