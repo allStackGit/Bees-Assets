@@ -2826,6 +2826,15 @@ document.addEventListener('DOMContentLoaded', () => {
         return key==='steps_completed'&&project==='tinybrains'
             ?'Cumulative TinyBrains updates':chartAxes[key]?.label;
     }
+    // Latest means newest created selected training job, never the first
+    // comparison slot or most recently updated metrics. Exclude imported
+    // evaluation-only audits, which have no native training diagnostics.
+    function latestComparisonJob(jobs) {
+        return jobs.filter(job=>!job.evaluation_history_only)
+            .reduce((latest,job)=>!latest||
+                Date.parse(job.created_at)>Date.parse(latest.created_at)?job:latest,null);
+    }
+    let completeComparisonExportActive=false;
     function renderComparison() {
         if(!state)return;
         const jobs=project==='bees'?(state.bees?.runs||[]):
@@ -3086,8 +3095,15 @@ document.addEventListener('DOMContentLoaded', () => {
         const hasExportData=runs.some(run=>hubComparisonPoints(run).length);
         const legacyBeesCoordinator=project==='bees'&&
             !document.documentElement.dataset.hubDefaultProject;
-        $('hub-compare-export-full').disabled=!runs.length||
+        const completeExportUnavailable=completeComparisonExportActive||
             (project==='bees'&&!legacyBeesCoordinator);
+        $('hub-compare-export-full').disabled=completeExportUnavailable||!runs.length;
+        const latest=latestComparisonJob(runs.map(run=>run.job));
+        const latestButton=$('hub-compare-export-latest');
+        latestButton.disabled=completeExportUnavailable||!latest;
+        latestButton.title=latest?'Export only '+hubJobLabel(latest)+
+            ' (newest selected run), without changing the comparison.':
+            'Select a training run to export its complete diagnostics.';
         $('hub-compare-export-csv').disabled=!hasExportData||!selectedMetrics.length;
         $('hub-compare-export-json').disabled=!hasExportData&&!runs.some(run=>
             hubComparisonTerminal(run.job)||hubComparisonEvaluation(run.job));
@@ -4601,16 +4617,26 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     // The coordinator invokes only an installed trusted exporter. No browser
     // request can choose a filesystem path, executable or checkpoint filename.
-    async function exportCompleteComparison() {
-        const ids=compareSlots.map(slot=>$('hub-compare-'+slot).value).filter(Boolean);
+    async function exportCompleteComparison(latestOnly=false) {
+        if(completeComparisonExportActive)throw Error('A diagnostic export is already preparing.');
+        let ids=compareSlots.map(slot=>$('hub-compare-'+slot).value).filter(Boolean);
+        if(latestOnly) {
+            const jobs=project==='bees'?(state?.bees?.runs||[]):(state?.jobs||[])
+                .filter(job=>job.project_id===project);
+            const latest=latestComparisonJob(jobs.filter(job=>ids.includes(job.id)));
+            if(!latest)throw Error('Select a training run to export.');
+            ids=[latest.id];
+        }
         if(!ids.length||new Set(ids).size!==ids.length)
             throw Error('Choose at least one distinct managed job.');
-        const button=$('hub-compare-export-full');
-        button.disabled=true;
+        completeComparisonExportActive=true;
+        $('hub-compare-export-full').disabled=true;
+        $('hub-compare-export-latest').disabled=true;
         const message=$('hub-compare-export-message');
         try {
             const includeReplays=$('hub-compare-export-replays').checked;
-            feedback('hub-compare-export-message','Preparing complete job archives'+
+            feedback('hub-compare-export-message',
+                (latestOnly?'Preparing latest selected run archive':'Preparing complete job archives')+
                 (includeReplays?' with available raw replays':' without raw replays')+
                 '; no training files will be modified.');
             const requested=await action('hub/exports',{
@@ -4668,7 +4694,10 @@ document.addEventListener('DOMContentLoaded', () => {
                     feedback('hub-compare-export-message','Preparing ZIP archives; project-owned histories remain untouched.');
             }
             throw Error('Export is still preparing. Check the export status before starting another.');
-        }finally { button.disabled=false; }
+        }finally {
+            completeComparisonExportActive=false;
+            renderComparison();
+        }
     }
     const tinyBrainsPicker=document.createElement('fieldset');
     tinyBrainsPicker.className='hub-tinybrains-picker';
@@ -9681,12 +9710,22 @@ document.addEventListener('DOMContentLoaded', () => {
         document.createTextNode(' Export every recorded metric, including those not retained in charts'));
     $('hub-compare-export-full').insertAdjacentElement(
         'beforebegin',exportAllMetricsLabel);
-    $('hub-compare-export-full').addEventListener('click',async()=>{
-        try{await exportCompleteComparison();}
-        catch(error){
-            feedback('hub-compare-export-message',String(error.message||error));
-        }
-    });
+    const latestExportButton=document.createElement('button');
+    latestExportButton.id='hub-compare-export-latest';
+    latestExportButton.type='button';
+    latestExportButton.textContent='Export latest run';
+    latestExportButton.disabled=true;
+    $('hub-compare-export-full').insertAdjacentElement('afterend',latestExportButton);
+    for(const [id,latestOnly] of [
+        ['hub-compare-export-full',false],['hub-compare-export-latest',true],
+    ]) {
+        $(id).addEventListener('click',async()=>{
+            try{await exportCompleteComparison(latestOnly);}
+            catch(error){
+                feedback('hub-compare-export-message',String(error.message||error));
+            }
+        });
+    }
     function candidateRankingText(decision) {
         if(!Array.isArray(decision.ranked)||!decision.ranked.length)
             throw Error('No comparable independently evaluated candidates.');
