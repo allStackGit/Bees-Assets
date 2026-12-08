@@ -723,6 +723,7 @@ impl<A> NativeAuthoredLevel<NativePolicyOnlyMetadata, A> {
     pub(crate) fn stage_reinforcements(
         &mut self, plans: Vec<NativeReinforcementPlan>, dt: f32,
         vacant_squads: &HashMap<i64, i32>,
+        loaded_squads: &HashSet<i64>,
     ) -> Result<(), &'static str>
     {
         if plans.is_empty() { return Ok(()); }
@@ -874,6 +875,9 @@ impl<A> NativeAuthoredLevel<NativePolicyOnlyMetadata, A> {
             for &id in &plan.squad_item_ids {
                 if !seen_squads.insert(id) {
                     return Err("A squad may arrive in only one reinforcement wave");
+                }
+                if loaded_squads.contains(&id) {
+                    return Err("A loaded SavedSquad cannot be staged as a future reinforcement");
                 }
             }
             // The original LevelConstructor skips an empty persistent

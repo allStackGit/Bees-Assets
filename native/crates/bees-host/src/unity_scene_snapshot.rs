@@ -1242,6 +1242,8 @@ impl UnityColor {
 #[derive(Deserialize)]
 struct UnitySquad {
     saved_squad_id: Option<i64>,
+    #[serde(default)]
+    saved_squad_is_loaded_into_level: Option<bool>,
     banned_strategies: Option<Vec<String>>,
     is_carrier_squad: Option<bool>,
     squad_number: Option<i32>,
@@ -2438,6 +2440,9 @@ pub struct NativeSourceSquad {
     /// Stable native SavedSquad.Id, distinct from the transient Stage
     /// squad ItemId. Older Unity exports have no durable saved identity.
     pub saved_squad_id: Option<i64>,
+    /// Source SavedSquad load state used to validate authored future waves.
+    /// Historical Unity snapshots did not export this value.
+    pub saved_squad_is_loaded_into_level: Option<bool>,
     /// Optional authored SavedSquad.Color. None preserves original art;
     /// neither simulator physics nor policy observation depends on color.
     pub custom_color_rgb: Option<[u8; 3]>,
@@ -6507,6 +6512,10 @@ impl NativePhysicalScene {
             .filter(|squad| squad.members.is_empty())
             .map(|squad| (squad.item_id, squad.side))
             .collect::<HashMap<_, _>>();
+        let loaded_squads = self.source_squads.iter()
+            .filter(|squad| squad.saved_squad_is_loaded_into_level == Some(true))
+            .map(|squad| squad.item_id)
+            .collect::<HashSet<_>>();
         let mut authored = self.into_policy_only_level(NativePolicyOnlyLevelSetup {
             world_id: setup.world_id,
             level_id: setup.level_id,
@@ -6621,7 +6630,9 @@ impl NativePhysicalScene {
                 (objective.attacking_side, objective.target_map_object_id)),
             &authored_fire_tanks, dt, authored.campaign_dialogue,
         ).map_err(NativePolicyOnlyLevelError::InvalidScriptedCommands)?;
-        authored.stage_reinforcements(setup.reinforcements, dt, &vacant_squads)
+        authored.stage_reinforcements(
+            setup.reinforcements, dt, &vacant_squads, &loaded_squads,
+        )
             .map_err(NativePolicyOnlyLevelError::InvalidReinforcements)?;
         if let Some(story) = authored.campaign_dialogue {
             let player_side = story.player_side();
@@ -8659,6 +8670,11 @@ impl NativePhysicalScene {
             if squad.item_id <= 0 || squad.side <= 0 || squad.member_ids.is_empty() {
                 return Err(NativeSnapshotError::InvalidSquad(squad.item_id));
             }
+            if raw.schema_version >= 69 &&
+                squad.saved_squad_is_loaded_into_level.is_none()
+            {
+                return Err(NativeSnapshotError::InvalidSquad(squad.item_id));
+            }
             if !squad_ids.insert(squad.item_id) {
                 return Err(NativeSnapshotError::DuplicateSquad(squad.item_id));
             }
@@ -9656,6 +9672,7 @@ impl NativePhysicalScene {
             }
             source_squads.push(NativeSourceSquad {
                 saved_squad_id,
+                saved_squad_is_loaded_into_level: squad.saved_squad_is_loaded_into_level,
                 custom_color_rgb,
                 command_bans,
                 hivemind,
