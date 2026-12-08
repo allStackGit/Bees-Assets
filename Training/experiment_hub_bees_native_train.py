@@ -2142,9 +2142,14 @@ def main():
             local_arenas_per_process=int(requested)
         if not 1<=local_arenas_per_process<=16:
             raise ValueError("Local Unity arena group must be between 1 and 16.")
-        if not job.get("auto_envs") and job["num_envs"]%local_arenas_per_process:
-            raise ValueError("Fixed environment count must be divisible by arenas per player.")
-        initial_processes=max(collectors,math.ceil(job["num_envs"]/local_arenas_per_process))
+        if job.get("auto_envs"):
+            initial_processes=max(collectors,math.ceil(job["num_envs"]/local_arenas_per_process))
+        else:
+            initial_processes,remainder=divmod(job["num_envs"],local_arenas_per_process)
+            if remainder:
+                raise ValueError("Fixed environment count must be divisible by arenas per player.")
+            if initial_processes<collectors:
+                raise ValueError("Fixed arena population requires at least one player per collector.")
         per,remainder=divmod(initial_processes,collectors)
         log(f"[Bees native arenas] processes={initial_processes} arenas_per_process={local_arenas_per_process} "
             f"arenas={initial_processes*local_arenas_per_process}",flush=True)
