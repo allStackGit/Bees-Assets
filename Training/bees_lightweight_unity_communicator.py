@@ -339,7 +339,13 @@ def _install_arena_rpc_server(arena_count):
         except Exception as exc:
             raise rpc_communicator.UnityWorkerInUseException(self.worker_id) from exc
 
+    def close(self):
+        if self.is_open:
+            self.is_open = False
+            self.server.stop(0)
+
     rpc_communicator.RpcCommunicator.create_server = create_server
+    rpc_communicator.RpcCommunicator.close = close
 
 
 def _run_arena_frames(conn, steps, env, stats, frame, server, worker_id,
@@ -516,14 +522,6 @@ def communicator(conn, steps, factory_bytes, worker_id, engine_config,
     finally:
         try:
             if env is not None:
-                if arena_count:
-                    rpc = env._communicator
-                    if rpc.is_open:
-                        # Do not send an untagged quit on an active arena
-                        # transport. Close outstanding RPCs before the vendor
-                        # environment reaps the player.
-                        rpc.server.stop(0)
-                        rpc.is_open = False
                 env.close()
         finally:
             conn.close()
@@ -535,10 +533,11 @@ def communicator(conn, steps, factory_bytes, worker_id, engine_config,
                 steps.close()
 
 
-def create_manager(factory, options, count, timer_interval):
+def create_manager(factory, options, count, timer_interval, *, arena_count=0):
     # This function runs only in the collector. Do not move these imports
     # to module scope: spawn imports this module in the communicator too.
-    from mlagents.trainers.env_manager import EnvManager
+    from typing import NamedTuple
+    from mlagents.trainers.env_manager import EnvManager, EnvironmentStep
     from mlagents.trainers.subprocess_env_manager import (
         EnvironmentCommand, EnvironmentResponse, StepResponse,
         SubprocessEnvManager, UnityEnvWorker, logger,
@@ -552,6 +551,24 @@ def create_manager(factory, options, count, timer_interval):
     # Forking an already initialized collector inherits policy/trajectory
     # heaps and native-library state. Every communicator starts clean.
     ctx = mp.get_context("spawn")
+
+    class ArenaStepResponse(NamedTuple):
+        cmd: object
+        worker_id: int
+        payload: object
+        boundary: object
+        generation: str
+
+    class ArenaEnvironmentStep(NamedTuple):
+        current_all_step_result: dict
+        worker_id: int
+        brain_name_to_action_info: dict
+        environment_stats: dict
+        arena_boundary: object
+
+        @property
+        def name_behavior_ids(self):
+            return self.current_all_step_result.keys()
 
     def decode(response):
         name, worker_id, payload = response
@@ -643,6 +660,16 @@ def create_manager(factory, options, count, timer_interval):
                 name, sender, payload = response
                 if sender != worker_id:
                     raise UnityCommunicationException("Mismatched Unity response pipe identity.")
+                if name in ("ARENA_STEP", "ARENA_STEP_SHARED"):
+                    if not arena_count:
+                        raise UnityCommunicationException("Unexpected tagged Unity step.")
+                    current = self.shared.get(worker_id)
+                    if current is None:
+                        raise UnityCommunicationException("Retired arena response pipe.")
+                    boundary, frame = decode_arena_step_packet(
+                        name, payload, current[1], generation, arena_count)
+                    return ArenaStepResponse(EnvironmentCommand.STEP, worker_id,
+                                             StepResponse(*frame), boundary, generation)
                 if name == "STEP_SHARED":
                     token, metadata, descriptors = payload
                     current = self.shared.get(worker_id)
@@ -693,10 +720,67 @@ def create_manager(factory, options, count, timer_interval):
             # The direct transport has no feeder thread.
             pass
 
+    class ArenaSlot:
+        """Action/transition ownership; process identity stays unchanged."""
+
+        def __init__(self, worker, arena):
+            self.worker = worker
+            self.worker_id = worker.worker_id
+            self._bees_schedule_key = (self.worker_id, arena)
+            self.arena = arena
+            self.boundary = None
+            self.waiting = True
+            self.previous_step = EnvironmentStep.empty(self.worker_id)
+            self.previous_all_action_info = {}
+
+        def accept(self, response):
+            boundary = response.boundary
+            previous = self.boundary
+            if (not self.waiting or response.generation != self.worker.generation
+                    or boundary.arena != self.arena
+                    or (previous is not None and (boundary.epoch != previous.epoch
+                        or boundary.sequence <= previous.sequence))):
+                raise UnityCommunicationException("Unexpected arena observation boundary.")
+            self.boundary = boundary
+            self.waiting = False
+            payload = response.payload
+            self.previous_step = ArenaEnvironmentStep(
+                payload.all_step_result, self.worker_id,
+                self.previous_all_action_info, payload.environment_stats, boundary)
+            return self.previous_step
+
+        def send(self, cmd, payload=None):
+            if cmd != EnvironmentCommand.STEP:
+                raise RuntimeError("Arena controls require a player-level barrier.")
+            if self.waiting or self.boundary is None:
+                raise UnityCommunicationException("No outstanding arena action boundary.")
+            actions = {name: (tuple(info.agent_ids), info.env_action)
+                       for name, info in payload.items() if len(info.agent_ids)}
+            try:
+                self.worker.conn.send(("ARENA_ACTION",
+                    (self.worker.generation, self.boundary, actions)))
+            except (BrokenPipeError, EOFError, OSError) as exc:
+                raise UnityCommunicationException("Unity arena action send failed.") from exc
+
     class Worker(UnityEnvWorker):
-        def __init__(self, process, worker_id, conn, analytics):
+        def __init__(self, process, worker_id, conn, analytics, generation):
             super().__init__(process, worker_id, conn)
             self.analytics = analytics
+            self.generation = generation
+            self.arena_slots = ([ArenaSlot(self, arena) for arena in range(arena_count)]
+                                if arena_count else None)
+
+        def start_tagged(self):
+            self.conn.send(("START_TAGGED", None))
+
+        def confirm_tagged(self, timeout):
+            if not self.conn.poll(timeout):
+                raise TimeoutError("Timed out negotiating tagged arena startup.")
+            name, worker, payload = self.conn.recv()
+            if name == "ENV_EXITED":
+                raise payload
+            if (name, worker, payload) != ("START_TAGGED", self.worker_id, self.generation):
+                raise UnityCommunicationException("Invalid tagged startup acknowledgement.")
 
         def send(self, cmd, payload=None):
             if cmd == EnvironmentCommand.STEP:
@@ -750,6 +834,11 @@ def create_manager(factory, options, count, timer_interval):
             self.env_parameters = None
             self.recent_restart_timestamps = [[] for _ in range(count)]
             self.restart_counts = [0] * count
+            self._tagged_started = False
+            if arena_count:
+                self._bees_scheduling_slots = self._arena_slots
+                self._bees_response_slot = self._arena_response_slot
+                self._bees_step_slot = self._arena_step_slot
             try:
                 for worker_id in range(count):
                     self.env_workers.append(self.create_worker(
@@ -758,6 +847,75 @@ def create_manager(factory, options, count, timer_interval):
             except BaseException:
                 self.close()
                 raise
+
+        def _arena_slots(self):
+            return [slot for worker in self.env_workers for slot in worker.arena_slots]
+
+        def _arena_response_slot(self, response):
+            worker = self.env_workers[response.worker_id]
+            if (not isinstance(response, ArenaStepResponse)
+                    or response.generation != worker.generation):
+                raise UnityCommunicationException("Invalid arena response identity.")
+            return worker.arena_slots[response.boundary.arena]
+
+        def _arena_step_slot(self, step):
+            return self.env_workers[step.worker_id].arena_slots[step.arena_boundary.arena]
+
+        def _reset_env(self, config=None):
+            if not arena_count:
+                return super()._reset_env(config)
+            if self._tagged_started:
+                raise RuntimeError("Live tagged reset requires the process control barrier.")
+            import time
+
+            self.set_env_parameters(config)
+            timeout = float(self.run_options.env_settings.timeout_wait)
+            deadline = time.monotonic() + timeout
+            for worker in self.env_workers:
+                worker.start_tagged()
+            for worker in self.env_workers:
+                worker.confirm_tagged(max(0.0, deadline-time.monotonic()))
+
+            # Exactly one initial boundary per arena, not one per process.
+            # Do not dispatch actions until policies and AgentManagers are installed.
+            responses = []
+            seen = set()
+            expected = len(self.env_workers)*arena_count
+            while len(seen) < expected:
+                remaining = deadline-time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Timed out collecting initial tagged arena observations.")
+                try:
+                    response = self.step_queue.get(timeout=remaining)
+                except Empty as exc:
+                    raise TimeoutError("Timed out collecting initial tagged arena observations.") from exc
+                if response.cmd == EnvironmentCommand.ENV_EXITED:
+                    raise response.payload
+                slot = self._arena_response_slot(response)
+                if slot._bees_schedule_key in seen:
+                    raise UnityCommunicationException("Duplicate initial arena boundary.")
+                seen.add(slot._bees_schedule_key)
+                responses.append(response)
+            self._tagged_started = True
+            return self._postprocess_steps(responses)
+
+        def _postprocess_steps(self, env_steps):
+            if not arena_count:
+                return super()._postprocess_steps(env_steps)
+            from mlagents_envs.timers import hierarchical_timer
+
+            steps = []
+            timer_nodes = []
+            for response in env_steps:
+                slot = self._arena_response_slot(response)
+                steps.append(slot.accept(response))
+                if response.payload.timer_root:
+                    timer_nodes.append(response.payload.timer_root)
+            if timer_nodes:
+                with hierarchical_timer("workers") as main_timer_node:
+                    for node in timer_nodes:
+                        main_timer_node.merge(node, root_name="worker_root", is_parallel=True)
+            return steps
 
         @staticmethod
         def create_worker(worker_id, step_queue, env_factory, run_options):
@@ -779,10 +937,10 @@ def create_manager(factory, options, count, timer_interval):
                     name=f"bees-unity-communicator-{worker_id}",
                     args=(child, writer, cloudpickle.dumps(env_factory),
                           worker_id, engine, messages, logger.level, timer_interval,
-                          shared, generation),
+                          shared, generation, arena_count),
                 )
                 process.start()
-                return Worker(process, worker_id, parent, analytics)
+                return Worker(process, worker_id, parent, analytics, generation)
             except BaseException:
                 parent.close()
                 if generation is not None:
