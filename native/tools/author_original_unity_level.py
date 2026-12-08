@@ -29,6 +29,7 @@ from native_campaign_catalog import (
 # Follow the Rust importer's declared maximum so the authoring gate cannot
 # silently lag behind the schema it will hand to NativePhysicalScene.
 FULL_PHYSICAL_SOURCE_SCHEMA_MIN = 35
+SOURCE_CAMPAIGN_OPTIONS_SCHEMA_MIN = 72
 _native_snapshot_source = (
     Path(__file__).resolve().parents[1] /
     "crates/bees-host/src/unity_scene_snapshot.rs"
@@ -569,7 +570,7 @@ def _source_saved_squad_selection(
     if (scene.get("schema_version", 0) >= 69 and
             any(type(squad.get("saved_squad_is_loaded_into_level")) is not bool
                 for squad in scene.get("squads", []))):
-        raise ValueError("Unity source schema 69 must export SavedSquad loaded state")
+        raise ValueError("Unity source schema 69+ must export SavedSquad loaded state")
     roster = scene.get("saved_squad_roster")
     if scene.get("schema_version", 0) >= 70 and not isinstance(roster, list):
         raise ValueError("Unity source schema 70 must export the complete SavedSquad roster")
@@ -1176,16 +1177,21 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
         raise ValueError(
             f"Original campaign mission {mission_id} map disagrees with CampaignMissionCatalog"
         )
+    schema_version = scene.get("schema_version", 0)
     source_name = scene.get("source_level_options_name")
-    if source_name is not None and source_name != source_level["Name"]:
+    if ((schema_version >= SOURCE_CAMPAIGN_OPTIONS_SCHEMA_MIN and source_name is None) or
+            (source_name is not None and source_name != source_level["Name"])):
         raise ValueError(
             f"Original campaign mission {mission_id} name disagrees with campaign_levels.json"
         )
     source_capacity = scene.get("source_level_supply_capacity")
-    if (source_capacity is not None and
-            (type(source_capacity) is not int or
-             (source_capacity >= 0 and
-              source_capacity != source_level["SupplyCapacity"]))):
+    invalid_capacity = source_capacity is not None and (
+        type(source_capacity) is not int or
+        ((schema_version >= SOURCE_CAMPAIGN_OPTIONS_SCHEMA_MIN or source_capacity >= 0) and
+         source_capacity != source_level["SupplyCapacity"])
+    )
+    if (schema_version >= SOURCE_CAMPAIGN_OPTIONS_SCHEMA_MIN and
+            source_capacity is None) or invalid_capacity:
         raise ValueError(
             f"Original campaign mission {mission_id} supply capacity disagrees with campaign_levels.json"
         )
@@ -1197,6 +1203,8 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
             not isinstance(targeting, dict) or
             targeting.get("has_player") is not True or
             type(player_side) is not int or player_side not in (1, 2) or
+            (schema_version >= SOURCE_CAMPAIGN_OPTIONS_SCHEMA_MIN and
+             supply_player_side is None) or
             (supply_player_side is not None and
              (type(supply_player_side) is not int or
               supply_player_side != player_side))):
