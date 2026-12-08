@@ -24,8 +24,13 @@ HEADER = 64
 SLOT_HEADER = 32
 ROW_BYTES = WIDTH * 4
 SLOT_BYTES = SLOT_HEADER + 2 * CAPACITY * ROW_BYTES
-FILE_BYTES = HEADER + MAX_ARENAS * SLOT_BYTES
-MAGIC = b"BAM1"
+OBSERVATION_BASE = HEADER + MAX_ARENAS * SLOT_BYTES
+# Sparse file-backed allocation: only written pages consume tmpfs. The
+# per-arena limit also bounds payload memory for very large fleets.
+OBSERVATION_SLOT_BYTES = 4 * 1024 * 1024
+FILE_BYTES = OBSERVATION_BASE + MAX_ARENAS * OBSERVATION_SLOT_BYTES
+MAGIC = b"BAM2"
+OBSERVATION_REFERENCE = b"BSO1"
 NAME = re.compile(r"arena-actions-[a-zA-Z0-9_]+")
 ENV = "BEES_ARENA_ACTION_MEMORY"
 
@@ -109,6 +114,20 @@ class ActionMemory:
         # these rows after that reply; no concurrent overwrite is allowed.
         struct.pack_into("<QQI", self.mapping, _offset(boundary.arena),
                          boundary.epoch, boundary.sequence, count)
+
+    def observation(self, arena, reference):
+        if (not isinstance(reference, bytes) or len(reference) != 12
+                or reference[:4] != OBSERVATION_REFERENCE):
+            raise ValueError("Invalid shared observation reference.")
+        _offset(arena)
+        offset, size = struct.unpack_from("<II", reference, 4)
+        if (offset % 4 or not 0 < size <= 7743 * 4
+                or offset + size > OBSERVATION_SLOT_BYTES):
+            raise ValueError("Invalid shared observation extent.")
+        start = OBSERVATION_BASE + arena * OBSERVATION_SLOT_BYTES + offset
+        # The player remains parked until the collector commits its action
+        # boundary. The consumer must retain independent trajectory storage.
+        return memoryview(self.mapping)[start:start + size]
 
     def close(self):
         self.mapping.close()

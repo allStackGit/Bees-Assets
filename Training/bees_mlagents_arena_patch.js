@@ -109,6 +109,7 @@ const RPC=`
             internal bool Pending;
             internal bool PublishedObservations;
             internal System.IO.MemoryStream SideChannels;
+            internal int SharedObservationCursor;
         }
 
         private readonly Dictionary<int, BeesArenaOutput> m_BeesArenaOutputs =
@@ -137,6 +138,9 @@ const RPC=`
         private const int BeesActionHeader = 64;
         private const int BeesActionSlotHeader = 32;
         private const int BeesActionSlotBytes = BeesActionSlotHeader + 2 * BeesActionCapacity * BeesActionRowBytes;
+        private const long BeesObservationBase = BeesActionHeader + 16L * BeesActionSlotBytes;
+        private const int BeesObservationSlotBytes = 4 * 1024 * 1024;
+        private const long BeesSharedFileBytes = BeesObservationBase + 16L * BeesObservationSlotBytes;
 
         private void BeesOpenActionMemory(int arenaCount)
         {
@@ -145,9 +149,9 @@ const RPC=`
                 throw new InvalidOperationException("Missing shared arena action memory.");
             m_BeesActionMemory = System.IO.MemoryMappedFiles.MemoryMappedFile.CreateFromFile(
                 filename, System.IO.FileMode.Open, null, 0, System.IO.MemoryMappedFiles.MemoryMappedFileAccess.ReadWrite);
-            m_BeesActionView = m_BeesActionMemory.CreateViewAccessor(0, BeesActionHeader + 16L * BeesActionSlotBytes);
-            if (m_BeesActionView.Capacity != BeesActionHeader + 16L * BeesActionSlotBytes ||
-                m_BeesActionView.ReadUInt32(0) != 0x314D4142u ||
+            m_BeesActionView = m_BeesActionMemory.CreateViewAccessor(0, BeesSharedFileBytes);
+            if (m_BeesActionView.Capacity != BeesSharedFileBytes ||
+                m_BeesActionView.ReadUInt32(0) != 0x324D4142u ||
                 m_BeesActionView.ReadInt32(4) != arenaCount ||
                 m_BeesActionView.ReadInt32(8) != BeesActionCapacity ||
                 m_BeesActionView.ReadInt32(12) != BeesActionWidth)
@@ -198,6 +202,54 @@ const RPC=`
         private const int BeesObservationHeader = 4 + (BeesObservationBlocks + 7) / 8;
         private byte[] m_BeesObservationBytes;
         private int[] m_BeesObservationBits;
+        private float[] m_BeesDenseObservation;
+        private readonly byte[] m_BeesObservationReference = new byte[12];
+
+        // A descriptor replaces the numeric protobuf payload. The mapped
+        // bytes are written once and stay owned by this arena until STEP.
+        private ByteString BeesStoreObservation(byte[] compact, int size, List<float> dense = null)
+        {
+            if (m_BeesActionView == null || m_BeesTaggedFrames.ContainsKey(m_BeesCaptureArena))
+                return null;
+            var output = m_BeesArenaOutputs[m_BeesCaptureArena];
+            int first = (output.SharedObservationCursor + 3) & ~3;
+            if (size > BeesObservationSlotBytes - first)
+                return null;
+            long address = BeesObservationBase + (long)m_BeesCaptureArena * BeesObservationSlotBytes + first;
+            if (dense == null)
+                m_BeesActionView.WriteArray(address, compact, 0, size);
+            else
+            {
+                if (m_BeesDenseObservation == null) m_BeesDenseObservation = new float[BeesObservationWidth];
+                dense.CopyTo(m_BeesDenseObservation);
+                m_BeesActionView.WriteArray(address, m_BeesDenseObservation, 0, BeesObservationWidth);
+            }
+            output.SharedObservationCursor = first + size;
+            var reference = m_BeesObservationReference;
+            reference[0] = 66; reference[1] = 83; reference[2] = 79; reference[3] = 49; // BSO1
+            for (int i = 0; i < 4; i++)
+            {
+                reference[4 + i] = (byte)(first >> (8 * i));
+                reference[8 + i] = (byte)(size >> (8 * i));
+            }
+            return ByteString.CopyFrom(reference);
+        }
+
+        private static ObservationProto BeesObservationDescriptor(ISensor sensor, ByteString bytes)
+        {
+            var spec = sensor.GetObservationSpec();
+            var result = new ObservationProto
+            {
+                CompressedData = bytes,
+                CompressionType = CompressionTypeProto.None,
+                Name = sensor.GetName(),
+                ObservationType = (ObservationTypeProto)spec.ObservationType
+            };
+            result.Shape.Add(BeesObservationWidth);
+            for (int i = 0; i < spec.DimensionProperties.Length; i++)
+                result.DimensionProperties.Add((int)spec.DimensionProperties[i]);
+            return result;
+        }
 
         // Same 32-float block convention used by the learner's retained
         // observation table. The private tagged protocol keeps the vendor
@@ -237,7 +289,11 @@ const RPC=`
                 }
                 if (occupied == 0) continue;
                 if (cursor + 128 >= BeesObservationWidth * 4)
-                    return sensor.GetObservationProto(m_ObservationWriter);
+                {
+                    var dense = BeesStoreObservation(null, BeesObservationWidth * 4, values);
+                    return dense == null ? sensor.GetObservationProto(m_ObservationWriter)
+                        : BeesObservationDescriptor(sensor, dense);
+                }
                 bytes[4 + block / 8] |= (byte)(1 << (block % 8));
                 for (int i = 0; i < 32; i++)
                 {
@@ -248,17 +304,8 @@ const RPC=`
                     bytes[cursor++] = (byte)(value >> 24);
                 }
             }
-            var result = new ObservationProto
-            {
-                CompressedData = ByteString.CopyFrom(bytes, 0, cursor),
-                CompressionType = CompressionTypeProto.None,
-                Name = sensor.GetName(),
-                ObservationType = (ObservationTypeProto)spec.ObservationType
-            };
-            result.Shape.Add(BeesObservationWidth);
-            for (int i = 0; i < spec.DimensionProperties.Length; i++)
-                result.DimensionProperties.Add((int)spec.DimensionProperties[i]);
-            return result;
+            return BeesObservationDescriptor(sensor,
+                BeesStoreObservation(bytes, cursor) ?? ByteString.CopyFrom(bytes, 0, cursor));
         }
         private bool m_BeesArenaEnabled;
 
@@ -445,6 +492,7 @@ const RPC=`
                 else if (local != null)
                     output.SideChannel = ByteString.CopyFrom(local.GetBuffer(), 0, checked((int)local.Length));
                 if (local != null) local.SetLength(0);
+                captured.SharedObservationCursor = 0;
             }
             var message = new UnityOutputProto { RlOutput = output };
             if (specs != null)

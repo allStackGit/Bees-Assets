@@ -164,15 +164,41 @@ class _PackedArenaObservations:
     @classmethod
     def from_protos(cls, observations):
         import numpy as np
+        from bees_arena_shared_actions import OBSERVATION_REFERENCE
 
-        positions, values = [], []
-        offsets = np.empty(len(observations)+1, dtype=np.int64)
-        offsets[0] = 0
-        for i, obs in enumerate(observations):
+        rows = []
+        shared = False
+        for obs in observations:
             if obs.WhichOneof("observation_data") == "compressed_data":
                 data = obs.compressed_data
-                if (obs.compression_type != 0 or tuple(obs.shape) != (cls.WIDTH,)
-                        or len(data) < cls.HEADER or data[:4] != b"BBO1"):
+                if obs.compression_type != 0 or tuple(obs.shape) != (cls.WIDTH,):
+                    raise ValueError("Invalid compact arena observation.")
+                if data[:4] == OBSERVATION_REFERENCE:
+                    if len(data) != 12:
+                        raise ValueError("Invalid shared observation descriptor.")
+                    shared = True
+                    rows.append(("shared", data))
+                else:
+                    rows.append(("compact", data))
+            else:
+                raw = np.asarray(obs.float_data.data, dtype=np.float32)
+                rows.append(("dense", raw))
+        if shared:
+            # Only descriptors pass through the communicator and collector
+            # response pipe. The collector reads the player's mapping itself.
+            return _SharedArenaObservations(tuple(rows))
+        return cls.from_rows(rows)
+
+    @classmethod
+    def from_rows(cls, rows):
+        import numpy as np
+
+        positions, values = [], []
+        offsets = np.empty(len(rows)+1, dtype=np.int64)
+        offsets[0] = 0
+        for i, (kind, data) in enumerate(rows):
+            if kind == "compact":
+                if len(data) < cls.HEADER or bytes(data[:4]) != b"BBO1":
                     raise ValueError("Invalid compact arena observation.")
                 bitmap = np.unpackbits(np.frombuffer(data, dtype=np.uint8,
                     offset=4, count=cls.HEADER-4), bitorder="little")
@@ -184,9 +210,8 @@ class _PackedArenaObservations:
                 val = np.frombuffer(data, dtype="<f4", offset=cls.HEADER).reshape(-1,32)
                 if len(pos) and pos[-1] == cls.BLOCKS-1 and val[-1,cls.WIDTH%32:].view(np.uint32).any():
                     raise ValueError("Nonzero compact observation padding.")
-            else:
-                # Dense fallback can coexist in the same behavior frame.
-                raw = np.asarray(obs.float_data.data, dtype=np.float32)
+            elif kind == "dense":
+                raw = data
                 if raw.shape != (cls.WIDTH,):
                     raise ValueError("Invalid dense arena observation shape.")
                 padded = np.zeros(cls.BLOCKS*32,dtype=np.float32)
@@ -195,11 +220,15 @@ class _PackedArenaObservations:
                 pos = np.flatnonzero(np.bitwise_or.reduce(
                     blocks.view(np.uint32),axis=1)).astype(np.uint16)
                 val = blocks[pos]
+            else:
+                raise ValueError("Unsupported arena observation storage.")
             if not np.isfinite(val).all():
                 raise ValueError("Nonfinite arena observation.")
             positions.append(pos)
             values.append(val)
             offsets[i+1] = offsets[i]+len(pos)
+        # Concatenation is the single retention copy. Shared input slots
+        # may be reused by Unity once this boundary receives its actions.
         return cls(offsets, np.concatenate(positions), np.concatenate(values,axis=0))
 
     def unpack(self):
@@ -220,20 +249,44 @@ class _PackedArenaObservations:
         return dense, [CollectorBlockObservation(backing,i) for i in range(count)]
 
 
-def _restore_arena_observations(payload):
+class _SharedArenaObservations:
+    """Small descriptors for player-owned observation bytes, not a second slab."""
+    def __init__(self, rows):
+        self.rows = rows
+
+    def unpack(self, memory, boundary):
+        import numpy as np
+        if memory is None:
+            raise RuntimeError("Shared observation arrived without its player mapping.")
+        rows = []
+        for kind, data in self.rows:
+            if kind != "shared":
+                rows.append((kind, data))
+                continue
+            view = memory.observation(boundary.arena, data)
+            if len(view) == _PackedArenaObservations.WIDTH * 4:
+                rows.append(("dense", np.frombuffer(view, dtype="<f4")))
+            else:
+                rows.append(("compact", view))
+        return _PackedArenaObservations.from_rows(rows).unpack()
+
+
+def _restore_arena_observations(payload, memory=None, boundary=None):
     result, _, _ = payload
     for decision, terminal in result.values():
         for steps in (decision,terminal):
             packed = {}
             for index, matrix in enumerate(steps.obs):
-                if isinstance(matrix,_PackedArenaObservations):
+                if isinstance(matrix,_SharedArenaObservations):
+                    steps.obs[index], packed[index] = matrix.unpack(memory, boundary)
+                elif isinstance(matrix,_PackedArenaObservations):
                     steps.obs[index], packed[index] = matrix.unpack()
             if packed:
                 steps._bees_received_blocks = packed
     return payload
 
 
-def decode_arena_step_packet(name, payload, shared, generation, arena_count):
+def decode_arena_step_packet(name, payload, shared, generation, arena_count, action_memory=None):
     """Collector-side decode, retaining independent trajectory-owned arrays."""
     from bees_arena_rpc import ArenaBoundary, MAX_ARENAS
 
@@ -247,7 +300,7 @@ def decode_arena_step_packet(name, payload, shared, generation, arena_count):
         raise RuntimeError("Invalid or retired arena step identity.")
     if name == "ARENA_STEP":
         result, = body
-        return boundary, _restore_arena_observations(result)
+        return boundary, _restore_arena_observations(result, action_memory, boundary)
 
     metadata, descriptors = body
     slot_bytes = (_STEP_SHARED_BYTES // arena_count) & ~7
@@ -262,7 +315,8 @@ def decode_arena_step_packet(name, payload, shared, generation, arena_count):
     with memoryview(shared).cast("B") as source:
         buffers = [bytearray(source[start+offset:start+offset+size])
                    for offset, size in descriptors]
-    return boundary, _restore_arena_observations(pickle.loads(metadata, buffers=buffers))
+    return boundary, _restore_arena_observations(
+        pickle.loads(metadata, buffers=buffers), action_memory, boundary)
 
 
 def _install_native_float_observations(shared_writer=None, *, tagged=False):
@@ -877,7 +931,8 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0):
                     decoded = []
                     for kind, packet in packets:
                         boundary, frame = decode_arena_step_packet(
-                            kind, packet, current[1], generation, arena_count)
+                            kind, packet, current[1], generation, arena_count,
+                            self.action_memory.get(worker_id))
                         decoded.append(ArenaStepResponse(EnvironmentCommand.STEP, worker_id,
                                            StepResponse(*frame), boundary, generation))
                     self.local.extend(decoded[1:])
