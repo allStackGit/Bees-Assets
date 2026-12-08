@@ -8,7 +8,7 @@ const fs=require('node:fs');
 const path=require('node:path');
 const os=require('node:os');
 const crypto=require('node:crypto');
-const {execFile}=require('node:child_process');
+const {execFile,spawn}=require('node:child_process');
 const {promisify}=require('node:util');
 const {validateLocalInput,gpuRuntimeProof}=
     require('./experiment_hub_linux_supervisor');
@@ -102,6 +102,39 @@ function writeAtomic(file,value,{exclusive=false}={}) {
         // of native ownership behind or consume disk on every retry.
         if(fs.existsSync(tmp))fs.unlinkSync(tmp);
     }
+}
+// Only installed adapters choose artifact paths. Do not create a job
+// directory here: the adapter owns its exclusive creation at Start.
+function diagnosticDirectory(adapter,jobId) {
+    if(!UUID.test(String(jobId))||typeof adapter?.artifact_export_dir!=='function')return null;
+    const dir=adapter.artifact_export_dir(jobId);
+    if(!path.isAbsolute(dir)||fs.realpathSync(dir)!==dir)return null;
+    const stat=fs.lstatSync(dir);
+    if(!stat.isDirectory()||stat.isSymbolicLink()||
+        (typeof process.getuid==='function'&&stat.uid!==process.getuid()))return null;
+    return dir;
+}
+function launchErrorDetail(error) {
+    // execFile's message embeds the full command, including environment
+    // arguments. Prefer the daemon's actual stderr, never that command.
+    if(typeof error?.cmd==='string')
+        return String(error.stderr||error.stdout||error.code||error.signal||'Docker command failed').trim();
+    return String(error?.message||error);
+}
+function appendLaunchDiagnostic(adapter,jobId,detail) {
+    try {
+        const dir=diagnosticDirectory(adapter,jobId);
+        if(!dir)return false;
+        const file=path.join(dir,'docker-launch.log');
+        const fd=fs.openSync(file,fs.constants.O_WRONLY|fs.constants.O_CREAT|
+            fs.constants.O_APPEND|fs.constants.O_NOFOLLOW,0o600);
+        try {
+            const stat=fs.fstatSync(fd);
+            if(!stat.isFile()||stat.nlink!==1)return false;
+            fs.writeSync(fd,new Date().toISOString()+' '+String(detail).slice(0,16384)+'\n');
+        }finally{fs.closeSync(fd);}
+        return true;
+    }catch{return false;}
 }
 function parseInspect(text) {
     const result=JSON.parse(text);
@@ -499,6 +532,14 @@ class DockerSupervisor {
             throw Error('Docker job already has an ownership record; reconcile instead.');
         const invocation=validateLocalInput(job,lease,this.machineId,
             this.adapters,os,this.gpuEnabled);
+        try {
+            return await this.launchValidated(job,lease,invocation);
+        }catch(error) {
+            appendLaunchDiagnostic(this.adapters[job.project_id],job.id,launchErrorDetail(error));
+            throw error;
+        }
+    }
+    async launchValidated(job,lease,invocation) {
         const d=fixedDockerSpec(this.adapters[job.project_id]);
         const remoteNetwork=job.project_id==='tinybrains'
             ?job.frozen_parameters?.remote_rollouts===true
@@ -607,10 +648,55 @@ class DockerSupervisor {
                 ?{...r,container_id:created.Id}:r));
             await this.call(['start',name],30000);
         }catch(error) {
-            throw Error('Docker launch ambiguous; ownership retained for reconciliation: '+
-                String(error.message||error).slice(0,140));
+            const detail=launchErrorDetail(error);
+            appendLaunchDiagnostic(this.adapters[job.project_id],job.id,detail);
+            throw Error('Docker launch ambiguous; ownership retained for reconciliation: '+detail.slice(0,140));
         }
         return this.reconcile(job.id);
+    }
+    async captureTerminalConsole(record,doc) {
+        const adapter=this.adapters[record.project_id];
+        if(typeof adapter?.artifact_export_dir!=='function')return null;
+        let temporary=null,fd=null;
+        try {
+            const dir=diagnosticDirectory(adapter,record.job_id);
+            if(!dir)throw Error('Job artifact directory unavailable.');
+            const target=path.join(dir,'docker-console.log');
+            if(fs.existsSync(target)) {
+                const existing=fs.lstatSync(target);
+                if(!existing.isFile()||existing.isSymbolicLink()||existing.nlink!==1)
+                    throw Error('Existing Docker console log is not a private regular file.');
+                return null;
+            }
+            temporary=target+'.'+crypto.randomBytes(8).toString('hex')+'.tmp';
+            fd=fs.openSync(temporary,'wx',0o600);
+            fs.writeSync(fd,JSON.stringify({
+                container_id:doc.Id,exit_code:doc.State.ExitCode,
+                oom_killed:doc.State.OOMKilled,error:doc.State.Error,
+                started_at:doc.State.StartedAt,finished_at:doc.State.FinishedAt,
+            })+'\n');
+            // The daemon retains the detached process's stdout/stderr even
+            // if Python failed before creating any trainer-owned log. Stream
+            // it to disk without execFile's 1 MiB buffer or a tail-only cut.
+            const result=await new Promise(resolve=>{
+                const child=spawn(this.command,[...this.prefix,'logs','--timestamps',doc.Id],
+                    {stdio:['ignore',fd,fd],timeout:20000});
+                let failure=null;
+                child.once('error',error=>{failure=launchErrorDetail(error);});
+                child.once('close',(code,signal)=>resolve(failure||
+                    (code===0?null:'Docker logs exited with '+(signal||code))));
+            });
+            if(result)fs.writeSync(fd,'\n[Hub] Console capture incomplete: '+result+'\n');
+            fs.fsyncSync(fd);
+            fs.closeSync(fd);fd=null;
+            fs.renameSync(temporary,target);temporary=null;
+            return result;
+        }catch(error) {
+            return launchErrorDetail(error);
+        }finally {
+            if(fd!==null)fs.closeSync(fd);
+            if(temporary!==null)try{fs.unlinkSync(temporary);}catch{}
+        }
     }
     async reconcile(jobId) {
         const record=this.state.find(r=>r.job_id===jobId);
@@ -652,6 +738,10 @@ class DockerSupervisor {
                     fs.existsSync(record.checkpoint_stop_file);
             }else state='failed';
         }
+        const consoleIssue=['finished','stopped','failed'].includes(state)
+            ?await this.captureTerminalConsole(record,doc):null;
+        if(consoleIssue)appendLaunchDiagnostic(this.adapters[record.project_id],record.job_id,
+            'Docker console capture: '+consoleIssue);
         const updated={...record,container_id:doc.Id,state,
             ...(state==='stopped'&&verified?{checkpoint_stop_verified:true}:{})};
         if(record.state!==state||record.container_id!==doc.Id||
@@ -660,7 +750,11 @@ class DockerSupervisor {
         const measured=['running','stop_requested'].includes(state)
             ?dockerCgroupCounters(doc):{};
         return {state,checkpoint_stop_verified:verified,...measured,
-            ...(state==='failed'?{diagnostic:'Docker trainer exit code '+doc.State.ExitCode}:{}),
+            ...(state==='failed'?{diagnostic:('Docker trainer exit code '+doc.State.ExitCode+
+                (doc.State.OOMKilled?' (OOM killed)':'')+
+                (doc.State.Error?' · '+doc.State.Error:'')+
+                (consoleIssue?' · console capture: '+consoleIssue:'')).slice(0,220)}:
+                consoleIssue?{diagnostic:('Docker console capture: '+consoleIssue).slice(0,220)}:{}),
         };
     }
     async stop(jobId,options={}) {

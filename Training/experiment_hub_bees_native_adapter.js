@@ -19,6 +19,8 @@ const {unityWorkerTreeSha256,pinnedWorkerRelease}=
 
 const UUID=/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 const SHA=/^[0-9a-f]{64}$/;
+// Resolved curricula repeat inherited environment arguments across up to 64 stages.
+const MAX_NATIVE_JOB_BYTES=4*1024*1024;
 const HUB_NATIVE_JOB_PROTOCOL=3;
 const MIN_NATIVE_JOB_PROTOCOL=2;
 const PCI=/^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$/;
@@ -484,7 +486,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
         if(receipt.sha256!==context.expected_parent_model_sha256)
             throw Error('Bees parent checkpoint model changed since the Hub recorded it.');
         const source=path.join(artifacts,parentId,'job.json');
-        if(fs.realpathSync(source)!==source||fs.statSync(source).size>65536)
+        if(fs.realpathSync(source)!==source||fs.statSync(source).size>MAX_NATIVE_JOB_BYTES)
             throw Error('Bees parent frozen job definition is missing or redirected.');
         const parent=JSON.parse(fs.readFileSync(source,'utf8'));
         if(parent.job_id!==parentId||
@@ -530,7 +532,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
             if(typeof opponent==='string')continue;
             const sourceRoot=path.join(artifacts,opponent.job_id);
             const sourceJob=path.join(sourceRoot,'job.json');
-            if(fs.realpathSync(sourceJob)!==sourceJob||fs.statSync(sourceJob).size>65536)
+            if(fs.realpathSync(sourceJob)!==sourceJob||fs.statSync(sourceJob).size>MAX_NATIVE_JOB_BYTES)
                 throw Error('Frozen opponent job definition is unavailable.');
             const job=JSON.parse(fs.readFileSync(sourceJob,'utf8'));
             if(job.job_id!==opponent.job_id||!SHA.test(String(job.runtime_version||''))||
@@ -592,7 +594,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
             throw Error('Invalid Bees evaluation dispatch or suite.');
         const root=jobPath(artifacts,context);
         const input=path.join(root,'job.json');
-        if(fs.realpathSync(input)!==input||fs.statSync(input).size>65536)
+        if(fs.realpathSync(input)!==input||fs.statSync(input).size>MAX_NATIVE_JOB_BYTES)
             throw Error('Frozen Bees evaluation job is unavailable.');
         const job=JSON.parse(fs.readFileSync(input,'utf8'));
         const suite=BEES_FINAL_SUITES[job.evaluation_profile];
@@ -1096,8 +1098,10 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                 opponent_script_sha256:approved.opponent_script_sha256,
             };
             const input=path.join(root,'job.json');
-            fs.writeFileSync(input,JSON.stringify(job,null,2)+'\n',
-                {flag:'wx',mode:0o600});
+            const serialized=JSON.stringify(job,null,2)+'\n';
+            if(Buffer.byteLength(serialized)>MAX_NATIVE_JOB_BYTES)
+                throw Error('Frozen Bees job definition exceeds the 4 MiB reader limit.');
+            fs.writeFileSync(input,serialized,{flag:'wx',mode:0o600});
             return ['-B',runner,'--job',input];
         },
         readProgress(context) {
@@ -1217,7 +1221,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                     }
                     // New jobs archive outcomes only through readEvaluation.
                     const input=path.join(root,'job.json');
-                    if(fs.realpathSync(input)!==input||fs.statSync(input).size>65536)
+                    if(fs.realpathSync(input)!==input||fs.statSync(input).size>MAX_NATIVE_JOB_BYTES)
                         throw Error('Frozen Bees job is unavailable.');
                     if(JSON.parse(fs.readFileSync(input,'utf8')).evaluation_outcomes_only!==true) {
                         value.source_modified_at=fs.statSync(summary).mtime.toISOString();
@@ -1240,7 +1244,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                     // Historical terminal jobs belong to their own frozen
                     // job definition, not the newly activated worker release.
                     const input=path.join(root,'job.json');
-                    if(fs.realpathSync(input)!==input||fs.statSync(input).size>65536)
+                    if(fs.realpathSync(input)!==input||fs.statSync(input).size>MAX_NATIVE_JOB_BYTES)
                         throw Error('Bees frozen job definition is missing or redirected.');
                     const original=JSON.parse(fs.readFileSync(input,'utf8'));
                     if(original.job_id!==context.job_id||

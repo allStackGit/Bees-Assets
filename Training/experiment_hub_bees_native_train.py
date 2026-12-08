@@ -30,6 +30,7 @@ from bees_runtime_capacity import MAX_NATIVE_REMOTE_ENVS, cgroup_memory_sample, 
 from bees_unity_worker_runtime import StagedUnityPlayer, clone_or_copy
 from bees_hub_episode_metrics import EpisodeMetrics
 
+MAX_NATIVE_JOB_BYTES = 4 * 1024 * 1024
 HUB_NATIVE_JOB_PROTOCOL = 3
 EXTERNAL_CHECKPOINT_EVALUATION = True
 LOCAL_COLLECTOR_PIPELINE = True
@@ -218,8 +219,9 @@ def _curriculum_extends(previous, current, checkpoint_step):
 
 
 def inspect_job(filename: Path, *, evaluation_only=False) -> dict:
-    if not filename.is_absolute() or filename.is_symlink() or filename.stat().st_size > 65536:
-        raise ValueError("Job definition must be a small regular private file.")
+    if (not filename.is_absolute() or filename.is_symlink() or not filename.is_file()
+            or filename.stat().st_size > MAX_NATIVE_JOB_BYTES):
+        raise ValueError("Job definition must be a regular private file no larger than 4 MiB.")
     job = json.loads(filename.read_text(encoding="utf-8"))
     keys = {
         "schema_version","job_id","game_binary","game_sha256",
@@ -478,7 +480,7 @@ def stage_parent_checkpoint(root: Path, job: dict) -> bool:
     if parent.is_symlink() or not parent.is_dir() or (
         parent_job_file.is_symlink() or not parent_job_file.is_file()
         or receipt_file.is_symlink() or not receipt_file.is_file()
-        or parent_job_file.stat().st_size > 65536
+        or parent_job_file.stat().st_size > MAX_NATIVE_JOB_BYTES
         or receipt_file.stat().st_size > 4096
     ):
         raise ValueError("Parent Bees Hub job or checkpoint receipt is missing or redirected.")
