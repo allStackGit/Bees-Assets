@@ -77,9 +77,9 @@ const ACADEMY=`
 #endif
 `;
 const RPC=`
-        // Exactly one outstanding unary exchange for the existing Python
-        // protocol. The next output frame and ordered identity lists belong
-        // exclusively to the Unity main thread while this call is in flight.
+        // Each RPC owns its detached observation frame and ordered action
+        // identities until completion. Legacy Python retains one outstanding
+        // frame; the tagged protocol can own one per arena on the same channel.
         private sealed class BeesArenaFrame
         {
             internal readonly Dictionary<string, List<int>> Ids;
@@ -276,9 +276,11 @@ const RPC=`
                 if (!input.AgentActions.TryGetValue(entry.Key, out var actionList) ||
                     actionList.Value.Count != entry.Value.Count)
                     throw new InvalidOperationException("Owned arena RPC action count mismatch: " + entry.Key);
-                if (!m_LastActionsReceived.TryGetValue(entry.Key, out var stored) ||
-                    entry.Value.Any(id => !stored.ContainsKey(id)))
+                if (!m_LastActionsReceived.TryGetValue(entry.Key, out var stored))
                     throw new InvalidOperationException("Owned arena action identity expired.");
+                foreach (int id in entry.Value)
+                    if (!stored.ContainsKey(id))
+                        throw new InvalidOperationException("Owned arena action identity expired.");
             }
             foreach (var entry in frame.Ids)
             {
