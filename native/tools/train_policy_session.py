@@ -24,6 +24,7 @@ from tempfile import TemporaryDirectory
 from urllib.error import URLError
 from urllib.request import urlopen
 
+from native_device_config import CUDA_DEVICE_CHOICES, TORCH_DEVICE_CHOICES
 from native_training_artifacts import (atomic_json, check_learner, file_sha256,
                                        native_input_dependencies,
                                        check_native_input_dependencies,
@@ -945,7 +946,7 @@ def evaluate_monitor_suites(directory, manifest, recipe, *, due):
             not isinstance(monitor_gpus, list) or
             len(monitor_gpus) != recipe.get("monitor_evaluation_parallelism", 1) or
             len(monitor_gpus) < 2 or len(set(monitor_gpus)) != len(monitor_gpus) or
-            any(device not in ("cuda:0", "cuda:1", "cuda:2", "cuda:3")
+            any(device not in CUDA_DEVICE_CHOICES
                 for device in monitor_gpus)):
         raise ValueError("native monitoring GPU allocations changed after publication")
     for number, suite in enumerate(recipe.get("monitor_evaluations", []), 1):
@@ -1884,7 +1885,7 @@ def main():
     parser.add_argument("--parallel-monitor-suites", type=int, default=1,
                         help="concurrent native monitoring evaluations (1..16); needs a pinned rollout binary")
     parser.add_argument("--monitor-evaluation-gpus", nargs="+",
-                        choices=("cuda:0", "cuda:1", "cuda:2", "cuda:3"),
+                        choices=CUDA_DEVICE_CHOICES,
                         help="explicit exclusive GPU lanes for monitoring suites; "
                              "one distinct ordinal per --parallel-monitor-suites worker")
     parser.add_argument("--checkpoint-selection", choices=(
@@ -1900,7 +1901,7 @@ def main():
                         help="run a pinned holdout every N optimizer rounds and at the final target (default: 1)")
     parser.add_argument("--evaluation-physics-workers", type=int,
                         help="independent native CPU physics workers for each holdout; does not change rollout allocation")
-    parser.add_argument("--evaluation-inference-device", choices=("cpu", "cuda:0", "cuda:1", "cuda:2", "cuda:3"),
+    parser.add_argument("--evaluation-inference-device", choices=TORCH_DEVICE_CHOICES,
                         help="fixed PyTorch inference placement for identical evaluation suites")
     parser.add_argument("--early-stop-patience", type=int,
                         help="stop after this many evaluated rounds without significant wins or goal successes")

@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import uuid
 
+from native_device_config import TORCH_DEVICE_CHOICES
 from native_windows_rollout_job import run_owned_native_process
 from native_mission_contract import level_has_goal, verified_policy_observations
 from native_training_artifacts import (file_sha256, check_learner, sync_directory, atomic_json,
@@ -593,8 +594,8 @@ def evaluate(source_path, manifest, output, learner_side, binary, policy_seed,
     model_store = env.get("BEES_NATIVE_MODEL_STORE")
     model_dependencies = native_manifest_model_dependencies(manifest, model_store)
     if inference_device is not None:
-        if inference_device not in ("cpu", "cuda:0", "cuda:1", "cuda:2", "cuda:3"):
-            raise ValueError("native evaluation inference device must be cpu or cuda:0..cuda:3")
+        if inference_device not in TORCH_DEVICE_CHOICES:
+            raise ValueError("native evaluation inference device must be cpu or cuda:0..cuda:7")
         # An ONNX execution-provider manifest cannot be relocated through
         # PyTorch's device selector. Never report a CPU evaluation while an
         # ONNX opponent still requires a CUDA/ROCm execution provider.
@@ -859,7 +860,7 @@ def main():
                         help="manifest slot that owns the selected training weights")
     parser.add_argument("--selected-training-round", type=int,
                         help="original completed training round for comparison")
-    parser.add_argument("--inference-device", choices=("cpu", "cuda:0", "cuda:1", "cuda:2", "cuda:3"),
+    parser.add_argument("--inference-device", choices=TORCH_DEVICE_CHOICES,
                         help="override PyTorch model placement without changing checkpoint or manifest")
     args = parser.parse_args()
     if args.learner_side not in (1, 2):

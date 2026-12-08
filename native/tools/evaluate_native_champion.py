@@ -15,6 +15,7 @@ import math
 from pathlib import Path
 import time
 
+from native_device_config import CUDA_DEVICE_CHOICES, TORCH_DEVICE_CHOICES
 from evaluate_policy import evaluate, terminal_matchup
 from native_training_artifacts import (
     atomic_json, file_sha256, native_manifest_model_dependencies,
@@ -86,7 +87,7 @@ def gate(source, candidate_manifest, candidate_checkpoint, candidate_slot,
                 not isinstance(assignment_gpus, (list, tuple)) or
                 len(assignment_gpus) != 2 or
                 len(set(assignment_gpus)) != 2 or
-                any(gpu not in ("cuda:0", "cuda:1", "cuda:2", "cuda:3")
+                any(gpu not in CUDA_DEVICE_CHOICES
                     for gpu in assignment_gpus)):
             raise ValueError(
                 "parallel champion gate requires two distinct explicitly assigned GPUs "
@@ -253,11 +254,11 @@ def main():
     parser.add_argument("--rollout-binary", type=Path)
     parser.add_argument("--policy-seed", type=int, default=0)
     parser.add_argument("--physics-workers", type=int)
-    parser.add_argument("--inference-device", choices=("cpu", "cuda:0", "cuda:1", "cuda:2", "cuda:3"))
+    parser.add_argument("--inference-device", choices=TORCH_DEVICE_CHOICES)
     parser.add_argument("--parallel-assignments", action="store_true",
                         help="run both canonical faction assignments on separate CPU native processes")
     parser.add_argument("--assignment-gpus", nargs=2,
-                        choices=("cuda:0", "cuda:1", "cuda:2", "cuda:3"),
+                        choices=CUDA_DEVICE_CHOICES,
                         help="run both faction assignments concurrently on two distinct GPUs")
     args = parser.parse_args()
     if not 0 <= args.policy_seed < (1 << 63):

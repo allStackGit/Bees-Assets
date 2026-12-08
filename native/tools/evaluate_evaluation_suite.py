@@ -15,6 +15,7 @@ from pathlib import Path
 import threading
 import time
 
+from native_device_config import CUDA_DEVICE_CHOICES, TORCH_DEVICE_CHOICES
 from evaluate_policy import evaluate, terminal_matchup, verified_evaluation_device
 from native_training_artifacts import (
     atomic_json, check_native_input_dependencies, file_sha256,
@@ -41,7 +42,7 @@ def evaluate_suite(sources: list[Path], model_manifest: Path, output: Path,
         if (device is not None or scenario_workers < 2 or
                 len(scenario_devices) != scenario_workers or
                 len(set(scenario_devices)) != scenario_workers or
-                any(value not in ("cuda:0", "cuda:1", "cuda:2", "cuda:3")
+                any(value not in CUDA_DEVICE_CHOICES
                     for value in scenario_devices)):
             raise ValueError("parallel GPU evaluation needs one distinct explicitly allocated GPU per worker")
         if binary is None:
@@ -456,7 +457,7 @@ def evaluate_both_sides(sources: list[Path], model_manifest: Path, output: Path,
             device is not None or scenario_workers < 2 or
             len(scenario_devices) != scenario_workers or
             len(set(scenario_devices)) != scenario_workers or
-            any(value not in ("cuda:0", "cuda:1", "cuda:2", "cuda:3")
+            any(value not in CUDA_DEVICE_CHOICES
                 for value in scenario_devices) or binary is None
     ):
         raise ValueError("paired GPU evaluation needs a fixed binary and a distinct GPU per worker")
@@ -822,8 +823,8 @@ def main():
     parser.add_argument("--policy-seed", type=int, default=0)
     parser.add_argument("--rollout-binary", type=Path)
     parser.add_argument("--physics-workers", type=int)
-    parser.add_argument("--inference-device", choices=("cpu", "cuda:0", "cuda:1", "cuda:2", "cuda:3"))
-    parser.add_argument("--inference-devices", nargs="+", choices=("cuda:0", "cuda:1", "cuda:2", "cuda:3"),
+    parser.add_argument("--inference-device", choices=TORCH_DEVICE_CHOICES)
+    parser.add_argument("--inference-devices", nargs="+", choices=CUDA_DEVICE_CHOICES,
                         help="one exclusive GPU per parallel scenario lane (requires --parallel-scenarios)")
     parser.add_argument("--resume", action="store_true",
                         help="continue unfinished scenarios from an unchanged pinned suite request")

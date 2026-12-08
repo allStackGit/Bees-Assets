@@ -21,6 +21,7 @@ from time import perf_counter_ns
 
 import numpy as np
 
+from native_device_config import TORCH_DEVICE_CHOICES
 from native_gpu_allocation import (
     rocm_visible_gpu_pci, cuda_visible_gpu_pci, cuda_visible_gpu_uuid,
 )
@@ -529,7 +530,7 @@ def checked_manifest(path: Path, expected_digest: bytes | None = None,
         # Include the effective device in the resident-model cache identity.
         runtime_device = os.environ.get("BEES_NATIVE_INFERENCE_DEVICE_OVERRIDE")
         if runtime_device is not None:
-            if runtime_device not in ("cpu", "cuda:0", "cuda:1", "cuda:2", "cuda:3"):
+            if runtime_device not in TORCH_DEVICE_CHOICES:
                 raise ValueError("unsupported native inference device override")
             if backend in ("torchscript", "mlagents"):
                 config = {**config, "device": runtime_device}

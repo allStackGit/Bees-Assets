@@ -25,6 +25,7 @@ from native_training_artifacts import (atomic_json, file_sha256, sync_directory,
                                        verify_frozen_stage_assets)
 from native_training_holdout import write_native_holdout
 from policy_worker import checked_manifest, install_bees_actor, mlagents_behavior_spec
+from native_device_config import CUDA_DEVICE_CHOICES, TORCH_DEVICE_CHOICES
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -802,7 +803,7 @@ def main() -> None:
     parser.add_argument("--parallel-monitor-suites", type=int, default=1,
                         help="parallel independent monitoring suites with explicit CPU or GPU allocation")
     parser.add_argument("--monitor-evaluation-gpus", nargs="+",
-                        choices=("cuda:0", "cuda:1", "cuda:2", "cuda:3"),
+                        choices=CUDA_DEVICE_CHOICES,
                         help="one distinct GPU per parallel monitoring worker; each GPU owns a serial suite lane")
     parser.add_argument("--checkpoint-selection", choices=("primary", "mean", "worst", "mean-scene", "worst-scene"), default="primary",
                         help="optional model selection by primary, mean or worst independent holdout")
@@ -812,7 +813,7 @@ def main() -> None:
                         help="fixed nonnegative int63 holdout inference sampling seed")
     parser.add_argument("--evaluation-every", type=int, default=1,
                         help="fixed native holdout cadence in completed PPO rounds (default: 1)")
-    parser.add_argument("--evaluation-inference-device", choices=("cpu", "cuda:0", "cuda:1", "cuda:2", "cuda:3"),
+    parser.add_argument("--evaluation-inference-device", choices=TORCH_DEVICE_CHOICES,
                         help="pin fixed holdout and monitor inference to CPU or a visible GPU")
     parser.add_argument("--evaluation-physics-workers", type=int,
                         help="CPU physics workers in each independent holdout, not training rollout workers")
