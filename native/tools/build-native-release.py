@@ -64,7 +64,11 @@ def release_target(triple: str | None) -> tuple[str | None, str]:
     cross-target Cargo artifact is missing.
     """
     if triple is None:
-        return None, ".exe" if os.name == "nt" else ""
+        if sys.platform not in ("win32", "linux"):
+            raise ValueError(
+                "host releases require Windows or Linux; pass --target to cross-build"
+            )
+        return None, ".exe" if sys.platform == "win32" else ""
     if not re.fullmatch(r"[A-Za-z0-9_]+(?:-[A-Za-z0-9_]+){2,4}", triple):
         raise ValueError("invalid Rust target triple")
     architecture = triple.split("-", 1)[0]
