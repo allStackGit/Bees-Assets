@@ -2829,7 +2829,8 @@ document.addEventListener('DOMContentLoaded', () => {
             .reduce((latest,job)=>!latest||
                 Date.parse(job.created_at)>Date.parse(latest.created_at)?job:latest,null);
     }
-    let completeComparisonExportActive=false;
+    let completeJobExportActive=false;
+    const runLogExportControls=new Map();
     function renderComparison() {
         if(!state)return;
         const jobs=project==='bees'?(state.bees?.runs||[]):
@@ -3090,7 +3091,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const hasExportData=runs.some(run=>hubComparisonPoints(run).length);
         const legacyBeesCoordinator=project==='bees'&&
             !document.documentElement.dataset.hubDefaultProject;
-        const completeExportUnavailable=completeComparisonExportActive||
+        const completeExportUnavailable=completeJobExportActive||
             (project==='bees'&&!legacyBeesCoordinator);
         $('hub-compare-export-full').disabled=completeExportUnavailable||!runs.length;
         const latest=latestComparisonJob(runs.map(run=>run.job));
@@ -4798,8 +4799,93 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     // The coordinator invokes only an installed trusted exporter. No browser
     // request can choose a filesystem path, executable or checkpoint filename.
+    async function prepareCompleteJobExport(payload,onProgress) {
+        if(completeJobExportActive)throw Error('A diagnostic export is already preparing.');
+        completeJobExportActive=true;
+        try {
+            const requested=await action('hub/exports',payload);
+            // Poll the read-only export rather than holding an HTTP download
+            // response open while the coordinator builds the ZIP parts.
+            for(let attempt=0;attempt<900;attempt++) {
+                await new Promise(resolve=>setTimeout(resolve,2000));
+                const response=await fetch('/api/hub/exports/'+requested.id,
+                    {cache:'no-store'});
+                const result=await response.json();
+                if(!response.ok)throw Error(result.error||response.statusText);
+                if(result.status==='failed')
+                    throw Error(result.error||'Job archive generation failed.');
+                if(result.status==='ready')return result;
+                if(attempt%15===0)onProgress(
+                    'Preparing ZIP archives; project-owned histories remain untouched.');
+            }
+            throw Error('Export is still preparing. Check the export status before starting another.');
+        }finally {
+            completeJobExportActive=false;
+        }
+    }
+    function renderCompleteJobExportResult(message,result,includeReplays) {
+        message.replaceChildren(document.createTextNode(
+            result.parts.length+' independently downloadable ZIP part(s), each at most 500 MB. '+
+            (includeReplays
+                ?Number.isSafeInteger(result.replay_files_included)
+                    ?result.replay_files_included+
+                        ' locally available raw replay file(s) included. '
+                    :'Replay inclusion requested; check the ZIP manifest for availability. '
+                :'Raw replay files excluded. ')+
+            (result.missing_artifact_job_ids?.length
+                ?'Some jobs have no local artifacts: '+
+                  result.missing_artifact_job_ids.join(', ')+'. ':'')+
+            (result.missing_sources?.length
+                ?'Unavailable log sources: '+result.missing_sources
+                    .slice(0,8).map(item=>item.job_id.slice(-8)+
+                        '/'+item.label+' ('+item.reason+')').join(', ')+
+                    ((result.missing_source_count||result.missing_sources.length)>8
+                        ?' and '+((result.missing_source_count||result.missing_sources.length)-8)+' more':'')+
+                    '. See the ZIP manifest for details. ':'')+
+            (result.files_extended_during_copy_count
+                ?result.files_extended_during_copy_count+
+                    ' log file(s) grew during export; only their captured byte prefixes are included. '+
+                    'See export-manifest.json for file details. ':'')+
+            'Select each part: '));
+        for(const [i,part] of result.parts.entries()) {
+            const link=document.createElement('a');
+            link.href='/api/hub/exports/'+result.id+'/part/'+(i+1);
+            link.textContent=part.name+' ('+(part.bytes/1e6).toFixed(1)+' MB)';
+            link.rel='noopener';
+            link.style.marginRight='12px';
+            message.append(link);
+        }
+    }
+    // The Monitor rows are rebuilt on every Hub poll. Retain these controls
+    // by job ID so in-progress exports and completed download links survive.
+    function controlsForRunLogExport(job) {
+        if(runLogExportControls.has(job.id))return runLogExportControls.get(job.id);
+        const message=document.createElement('p');
+        message.setAttribute('role','status');
+        message.hidden=true;
+        const control=button('Export run logs',async()=>{
+            message.hidden=false;
+            control.disabled=true;
+            message.textContent='Preparing run logs and all recorded metrics; raw replays excluded.';
+            try {
+                const result=await prepareCompleteJobExport({
+                    project_id:job.project_id,job_ids:[job.id],
+                    metrics:[],all_recorded_metrics:true,include_replays:false,
+                },text=>{message.textContent=text;});
+                renderCompleteJobExportResult(message,result,false);
+            }catch(error) {
+                message.textContent=String(error.message||error);
+            }finally {
+                control.disabled=false;
+            }
+        });
+        control.title='Export all available logs and recorded metrics for this run, including failure diagnostics; raw replays excluded.';
+        const controls={control,message};
+        runLogExportControls.set(job.id,controls);
+        return controls;
+    }
     async function exportCompleteComparison(latestOnly=false) {
-        if(completeComparisonExportActive)throw Error('A diagnostic export is already preparing.');
+        if(completeJobExportActive)throw Error('A diagnostic export is already preparing.');
         let ids=compareSlots.map(slot=>$('hub-compare-'+slot).value).filter(Boolean);
         if(latestOnly) {
             const jobs=project==='bees'?(state?.bees?.runs||[]):(state?.jobs||[])
@@ -4810,7 +4896,6 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         if(!ids.length||new Set(ids).size!==ids.length)
             throw Error('Choose at least one distinct managed job.');
-        completeComparisonExportActive=true;
         $('hub-compare-export-full').disabled=true;
         $('hub-compare-export-latest').disabled=true;
         const message=$('hub-compare-export-message');
@@ -4820,63 +4905,15 @@ document.addEventListener('DOMContentLoaded', () => {
                 (latestOnly?'Preparing latest selected run archive':'Preparing complete job archives')+
                 (includeReplays?' with available raw replays':' without raw replays')+
                 '; no training files will be modified.');
-            const requested=await action('hub/exports',{
+            const result=await prepareCompleteJobExport({
                 project_id:project,job_ids:ids,
                 metrics:exportAllMetricsToggle.checked?[]:
                     selectedComparisonMetrics().map(key=>key.slice(7)),
                 all_recorded_metrics:exportAllMetricsToggle.checked,
                 include_replays:includeReplays,
-            });
-            // An export is read-only and asynchronous. Poll its status rather
-            // than attempting a single unbounded HTTP download response.
-            for(let attempt=0;attempt<900;attempt++) {
-                await new Promise(resolve=>setTimeout(resolve,2000));
-                const response=await fetch('/api/hub/exports/'+requested.id,
-                    {cache:'no-store'});
-                const result=await response.json();
-                if(!response.ok)throw Error(result.error||response.statusText);
-                if(result.status==='failed')
-                    throw Error(result.error||'Job archive generation failed.');
-                if(result.status==='ready') {
-                    message.replaceChildren(document.createTextNode(
-                        result.parts.length+' independently downloadable ZIP part(s), each at most 500 MB. '+
-                        (includeReplays
-                            ?Number.isSafeInteger(result.replay_files_included)
-                                ?result.replay_files_included+
-                                    ' locally available raw replay file(s) included. '
-                                :'Replay inclusion requested; check the ZIP manifest for availability. '
-                            :'Raw replay files excluded. ')+
-                        (result.missing_artifact_job_ids?.length
-                            ?'Some jobs have no local artifacts: '+
-                              result.missing_artifact_job_ids.join(', ')+'. ':'')+
-                        (result.missing_sources?.length
-                            ?'Unavailable log sources: '+result.missing_sources
-                                .slice(0,8).map(item=>item.job_id.slice(-8)+
-                                    '/'+item.label+' ('+item.reason+')').join(', ')+
-                                ((result.missing_source_count||result.missing_sources.length)>8
-                                    ?' and '+((result.missing_source_count||result.missing_sources.length)-8)+' more':'')+
-                                '. See the ZIP manifest for details. ':'')+
-                        (result.files_extended_during_copy_count
-                            ?result.files_extended_during_copy_count+
-                                ' log file(s) grew during export; only their captured byte prefixes are included. '+
-                                'See export-manifest.json for file details. ':'')+
-                        'Select each part: '));
-                    for(const [i,part] of result.parts.entries()) {
-                        const link=document.createElement('a');
-                        link.href='/api/hub/exports/'+requested.id+'/part/'+(i+1);
-                        link.textContent=part.name+' ('+(part.bytes/1e6).toFixed(1)+' MB)';
-                        link.rel='noopener';
-                        link.style.marginRight='12px';
-                        message.append(link);
-                    }
-                    return;
-                }
-                if(attempt%15===0)
-                    feedback('hub-compare-export-message','Preparing ZIP archives; project-owned histories remain untouched.');
-            }
-            throw Error('Export is still preparing. Check the export status before starting another.');
+            },text=>feedback('hub-compare-export-message',text));
+            renderCompleteJobExportResult(message,result,includeReplays);
         }finally {
-            completeComparisonExportActive=false;
             renderComparison();
         }
     }
@@ -8185,6 +8222,9 @@ document.addEventListener('DOMContentLoaded', () => {
             (automation.waiting_reason?' · '+automation.waiting_reason:'')+
             (automation.last_error?' · REQUIRES REVIEW: '+automation.last_error:''));
         $('hub-job-rows').replaceChildren();
+        const retainedJobIds=new Set((state.jobs||[]).map(job=>job.id));
+        for(const id of runLogExportControls.keys())
+            if(!retainedJobIds.has(id))runLogExportControls.delete(id);
         const displayedTrialBatches=new Set();
         for(const j of hubVisibleJobs(records,50)) {
             const tr=document.createElement('tr');
@@ -9262,11 +9302,14 @@ document.addEventListener('DOMContentLoaded', () => {
             const primary=document.createElement('div');
             primary.className='hub-job-action-primary';
             for(const item of important)primary.append(item);
+            const logExport=controlsForRunLogExport(j);
+            primary.append(logExport.control);
             const more=document.createElement('div');
             more.className='hub-job-action-other';
             more.append(...[...actions.childNodes]);
             actions.replaceChildren();
             if(primary.childNodes.length)actions.append(primary);
+            actions.append(logExport.message);
             if(j.status==='waiting_adapter'&&!j.lease_id) {
                 const reason=capacityAllocationMessages.get(j.id);
                 const message=document.createElement('p');
