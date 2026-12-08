@@ -21,6 +21,16 @@ use bees_hivemind::dispatch::LocalCommandKind;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+const LOCAL_OPTIMIZER_GPU_LIMIT: usize = 8;
+const LOCAL_TORCH_DEVICES: [&str; LOCAL_OPTIMIZER_GPU_LIMIT + 1] = [
+    "cpu", "cuda:0", "cuda:1", "cuda:2", "cuda:3",
+    "cuda:4", "cuda:5", "cuda:6", "cuda:7",
+];
+const LOCAL_CUDA_DEVICES: [&str; LOCAL_OPTIMIZER_GPU_LIMIT] = [
+    "cuda:0", "cuda:1", "cuda:2", "cuda:3",
+    "cuda:4", "cuda:5", "cuda:6", "cuda:7",
+];
+
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(ErrorKind::InvalidInput, message.into())
 }
@@ -666,10 +676,17 @@ fn hub_arguments(
 }
 
 fn valid_torch_device(device: &str) -> bool {
-    // These are the same PyTorch-visible device indices on CUDA and ROCm.
-    // The training interpreter validates actual availability before using
-    // a chosen device; the game never guesses PCI or visible GPU topology.
-    matches!(device, "cpu" | "cuda" | "cuda:0" | "cuda:1" | "cuda:2" | "cuda:3")
+    // CUDA and ROCm use the same PyTorch device names. The training
+    // interpreter validates actual availability before using a chosen
+    // device; the game does not guess PCI or visible GPU topology.
+    device == "cpu" || device == "cuda" ||
+        device.strip_prefix("cuda:")
+            .and_then(|index| index.parse::<usize>().ok())
+            .is_some_and(|index| index < LOCAL_OPTIMIZER_GPU_LIMIT)
+}
+
+fn is_local_cuda_device(device: &str) -> bool {
+    LOCAL_CUDA_DEVICES.contains(&device)
 }
 
 fn append_training_arguments(
@@ -743,7 +760,7 @@ fn append_training_arguments(
         let mut seen = std::collections::HashSet::new();
         for gpu in gpus {
             let name = gpu.as_str()
-                .filter(|gpu| matches!(*gpu, "cuda:0" | "cuda:1" | "cuda:2" | "cuda:3"))
+                .filter(|gpu| is_local_cuda_device(gpu))
                 .ok_or_else(|| invalid("native monitor requires a supported CUDA/ROCm GPU"))?;
             if !seen.insert(name) {
                 return Err(invalid("native monitor GPUs must be distinct").into());
@@ -835,7 +852,7 @@ fn append_training_arguments(
     // Pin the allocation in this job's immutable invocation so resuming
     // cannot silently switch the optimizer's local process count.
     let learner_gpus = recipe["learner_gpus"].as_u64().unwrap_or(1);
-    if !(1..=8).contains(&learner_gpus) ||
+    if !(1..=LOCAL_OPTIMIZER_GPU_LIMIT as u64).contains(&learner_gpus) ||
         (learner_gpus > 1 && device != "cuda:0") {
         return Err(invalid(
             "multi-GPU native PPO requires the local CUDA/ROCm device group starting at cuda:0",
@@ -1262,17 +1279,21 @@ pub(super) fn choose_and_train(
         )? else { return Ok(()); };
         (Some(worlds), Some(workers), None, processes, binary)
     };
-    let device_rows = [
-        BattleMenuRow { title: "CPU", status: "  [Optimizer]", unlocked: true },
-        BattleMenuRow { title: "CUDA / ROCm GPU 0", status: "  [Optimizer device cuda:0]", unlocked: true },
-        BattleMenuRow { title: "CUDA / ROCm GPU 1", status: "  [Optimizer device cuda:1]", unlocked: true },
-        BattleMenuRow { title: "CUDA / ROCm GPU 2", status: "  [Optimizer device cuda:2]", unlocked: true },
-        BattleMenuRow { title: "CUDA / ROCm GPU 3", status: "  [Optimizer device cuda:3]", unlocked: true },
-    ];
+    let optimizer_titles = LOCAL_TORCH_DEVICES.iter().map(|device| {
+        if *device == "cpu" { "CPU optimizer".to_owned() }
+        else { format!("CUDA / ROCm GPU {}", &device[5..]) }
+    }).collect::<Vec<_>>();
+    let device_rows = optimizer_titles.iter().zip(LOCAL_TORCH_DEVICES)
+        .map(|(title, device)| BattleMenuRow {
+            title,
+            status: if device == "cpu" { "  [Optimizer]" }
+                else { "  [Dedicated optimizer device]" },
+            unlocked: true,
+        }).collect::<Vec<_>>();
     let mut device_selection = 0;
     let Some(device) = select_library(&device_rows, &mut device_selection, false)?
         else { return Ok(()); };
-    let optimizer_device = ["cpu", "cuda:0", "cuda:1", "cuda:2", "cuda:3"][device];
+    let optimizer_device = LOCAL_TORCH_DEVICES[device];
     let learner_gpus = if device == 1 {
         // The user explicitly chooses the local process count; never infer
         // extra optimizer ranks from the number of visible devices.
@@ -1306,24 +1327,22 @@ pub(super) fn choose_and_train(
         (choice + 1) as u32
     } else { 1_u32 };
     let inference_device = if !use_hub {
-        let inference_choices = ["cpu", "cuda:0", "cuda:1", "cuda:2", "cuda:3"];
-        let rows = [
-            BattleMenuRow { title: "CPU policy inference",
-                status: "  [Local CPU resident model]", unlocked: true },
-            BattleMenuRow { title: "GPU 0 policy inference",
-                status: "  [CUDA / ROCm cuda:0]", unlocked: true },
-            BattleMenuRow { title: "GPU 1 policy inference",
-                status: "  [CUDA / ROCm cuda:1]", unlocked: true },
-            BattleMenuRow { title: "GPU 2 policy inference",
-                status: "  [CUDA / ROCm cuda:2]", unlocked: true },
-            BattleMenuRow { title: "GPU 3 policy inference",
-                status: "  [CUDA / ROCm cuda:3]", unlocked: true },
-        ];
+        let inference_titles = LOCAL_TORCH_DEVICES.iter().map(|device| {
+            if *device == "cpu" { "CPU policy inference".to_owned() }
+            else { format!("GPU {} policy inference", &device[5..]) }
+        }).collect::<Vec<_>>();
+        let rows = inference_titles.iter().zip(LOCAL_TORCH_DEVICES)
+            .map(|(title, device)| BattleMenuRow {
+                title,
+                status: if device == "cpu" { "  [Local CPU resident model]" }
+                    else { "  [CUDA / ROCm resident model]" },
+                unlocked: true,
+            }).collect::<Vec<_>>();
         let mut choice = if device == 0 { 0 } else { device };
         let Some(selected) = select_library(&rows, &mut choice, false)? else {
             return Ok(());
         };
-        inference_choices[selected]
+        LOCAL_TORCH_DEVICES[selected]
     } else {
         // Hub collector GPU allocation belongs to the approved per-machine
         // plan; a local device index must not be forwarded to remote agents.
@@ -1333,14 +1352,10 @@ pub(super) fn choose_and_train(
     // Fixed holdouts run on the local host even when training collectors
     // are distributed. Record their device independently of the PPO
     // optimizer so evaluations can use a secondary CUDA/ROCm card.
-    let evaluation_devices = ["cpu", "cuda:0", "cuda:1", "cuda:2", "cuda:3"];
-    let evaluation_titles = [
-        "CPU evaluation inference",
-        "CUDA / ROCm GPU 0 evaluation inference",
-        "CUDA / ROCm GPU 1 evaluation inference",
-        "CUDA / ROCm GPU 2 evaluation inference",
-        "CUDA / ROCm GPU 3 evaluation inference",
-    ];
+    let evaluation_titles = LOCAL_TORCH_DEVICES.iter().map(|device| {
+        if *device == "cpu" { "CPU evaluation inference".to_owned() }
+        else { format!("CUDA / ROCm GPU {} evaluation inference", &device[5..]) }
+    }).collect::<Vec<_>>();
     let evaluation_rows = evaluation_titles.iter().map(|title| BattleMenuRow {
         title, status: "  [Independent fixed-holdout device]", unlocked: true,
     }).collect::<Vec<_>>();
@@ -1348,7 +1363,7 @@ pub(super) fn choose_and_train(
     let Some(evaluation_index) = select_library(
         &evaluation_rows, &mut evaluation_selection, false,
     )? else { return Ok(()); };
-    let evaluation_inference_device = evaluation_devices[evaluation_index];
+    let evaluation_inference_device = LOCAL_TORCH_DEVICES[evaluation_index];
     let Some(holdout_worlds) = choose_count(
         "Fixed-seed native holdout arenas", &[8, 16, 32, 64, 128],
     )? else { return Ok(()); };
@@ -1386,7 +1401,7 @@ pub(super) fn choose_and_train(
                 else { return Ok(()); };
             let count = eligible[index].0;
             if count == 0 { None } else {
-                let options = ["cuda:0", "cuda:1", "cuda:2", "cuda:3"];
+                let options = LOCAL_CUDA_DEVICES;
                 let mut gpus: Vec<String> = Vec::with_capacity(count);
                 for lane in 0..count {
                     let remaining = options.iter().copied().filter(|name|
@@ -2207,7 +2222,7 @@ fn evaluate_training_checkpoint(
     {
         return Err(invalid("native evaluation has an invalid recorded inference device").into());
     }
-    let devices = ["cpu", "cuda:0", "cuda:1", "cuda:2", "cuda:3"];
+    let devices = LOCAL_TORCH_DEVICES;
     let device_titles = std::iter::once(format!(
         "Use recorded evaluation device ({})",
         default_device.unwrap_or("manifest default")
