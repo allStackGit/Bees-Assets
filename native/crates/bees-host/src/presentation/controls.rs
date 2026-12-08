@@ -148,6 +148,7 @@ const NUMPAD_KEYS: [Key; 10] = [Key::NumPad0, Key::NumPad1, Key::NumPad2, Key::N
 const CAMERA_ACTIONS: [&str; 4] = [
     "Move Camera Right", "Move Camera Left", "Move Camera Up", "Move Camera Down",
 ];
+const STORED_BINDINGS_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Clone, Default)]
 struct UnityHotkeys {
@@ -756,10 +757,11 @@ impl NativeControls {
                 }
                 let stored: StoredBindings = serde_json::from_slice(&bytes)
                     .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-                if stored.schema_version != 1 {
+                if !matches!(stored.schema_version, 1 | STORED_BINDINGS_SCHEMA_VERSION) {
                     return Err(io::Error::new(io::ErrorKind::InvalidData,
                         "unsupported native control settings schema"));
                 }
+                let migrate_source_defaults = stored.schema_version == 1;
                 unity = UnityHotkeys::parse(stored.unity_hotkeys)?;
                 // Existing source hotkey settings predate tactical
                 // Shift aliases. Never invalidate a user's chosen direct
@@ -769,7 +771,7 @@ impl NativeControls {
                     name.starts_with("Tactic: "));
                 let has_combined=stored.bindings.contains_key(
                     "Show Ranges + Manual Fire");
-                for (action, letter) in stored.bindings {
+                for (action, letter) in &stored.bindings {
                     let index=DEFAULTS.iter().chain(SHIFTED.iter())
                         .chain(TACTICAL_SHIFTED.iter())
                         .position(|&(name,_)|name==action)
@@ -779,10 +781,32 @@ impl NativeControls {
                         .chain(std::iter::once(Key::Comma))
                         .find(|key|
                             (index>=DEFAULTS.len() || *key!=Key::Comma) &&
-                            format!("{key:?}")==letter)
+                            format!("{key:?}")==letter.as_str())
                     else { return Err(io::Error::new(io::ErrorKind::InvalidData,
                         format!("invalid native hotkey for {action}: {letter}"))) };
                     keys[index]=key;
+                }
+                if migrate_source_defaults {
+                    // Upgrade only values that still equal the previous
+                    // built-in defaults. Any different value is a user's
+                    // deliberate binding and remains unchanged.
+                    const SOURCE_DEFAULT_MIGRATIONS: &[(&str, Key, Key)] = &[
+                        ("Show Ranges", Key::B, Key::R),
+                        ("Fit Camera", Key::F, Key::Z),
+                        ("Mini Map", Key::I, Key::M),
+                        ("Manual Fire", Key::J, Key::F),
+                        ("Mine", Key::M, Key::L),
+                        ("Retreat", Key::R, Key::N),
+                    ];
+                    for &(action, previous, source_default) in SOURCE_DEFAULT_MIGRATIONS {
+                        let Some(index) = DEFAULTS.iter().position(|&(name, _)| name == action)
+                            else { continue };
+                        if stored.bindings.get(action).is_some_and(|key|
+                            key == &format!("{previous:?}"))
+                        {
+                            keys[index] = source_default;
+                        }
+                    }
                 }
                 if !has_combined {
                     // Existing customized layouts may have reassigned W.
@@ -1294,7 +1318,8 @@ impl NativeControls {
             bindings.insert((*name).to_string(),format!("{key:?}"));
         }
         let record=StoredBindings {
-            schema_version: 1, bindings, unity_hotkeys: self.unity.codes.clone(),
+            schema_version: STORED_BINDINGS_SCHEMA_VERSION,
+            bindings, unity_hotkeys: self.unity.codes.clone(),
         };
         let parent=self.path.parent().ok_or_else(||io::Error::new(
             io::ErrorKind::InvalidInput,"native controls require a filename"))?;
