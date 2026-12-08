@@ -793,6 +793,11 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
         kind = "pluto_reinforcements"
     elif mission_id == 2:
         dialogue["reinforcements"] = _source_pluto_pushback_wave(scene, player_side)
+        officer_bits = {18: 1, 12: 2, 13: 4, 7: 8}
+        dialogue["speaker_mask"] = 0
+        for ship in scene.get("ships", []):
+            if ship.get("side") == player_side:
+                dialogue["speaker_mask"] |= officer_bits.get(ship.get("ship_type"), 0)
         kind = "pluto_pushback"
     elif mission_id == 9:
         # The Uranus I source script keeps one named Bumblebee in its third
@@ -827,13 +832,6 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
             for ship in scene["ships"]
         )
         kind = "uranus_new_threat"
-    elif mission_id == 2:
-        officer_bits = {18: 1, 12: 2, 13: 4, 7: 8}
-        dialogue["speaker_mask"] = 0
-        for ship in scene.get("ships", []):
-            if ship.get("side") == player_side:
-                dialogue["speaker_mask"] |= officer_bits.get(ship.get("ship_type"), 0)
-        kind = "pluto_pushback"
     elif mission_id == 3:
         protected = [ship.get("entity_id") for ship in scene.get("ships", [])
             if ship.get("side") == player_side and ship.get("ship_type") == 23]
