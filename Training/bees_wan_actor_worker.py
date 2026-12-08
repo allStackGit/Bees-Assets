@@ -876,7 +876,6 @@ class _InferenceGraphCache:
         self.last_used = {}
         self.capture_seconds = 0.0
         self.capture_permitted = True
-        self.next_capture_at = 0.0
         self.capture_busy_skips = 0
         self.replay_gpu_seconds = 0.0
         self.replay_samples = 0
@@ -946,7 +945,7 @@ class _InferenceGraphCache:
     def capture_due(self, policy, prepared):
         """A repeatedly used layout must not require an accidentally idle GPU."""
         layout=self.prepared_layout(prepared)
-        if layout is None or time.monotonic()<self.next_capture_at:
+        if layout is None:
             return False
         keys=[(id(policy),layout,i) for i in range(len(self.streams))]
         # Only missing, demonstrably hot layouts qualify. Do not query the
@@ -1052,11 +1051,10 @@ class _InferenceGraphCache:
         # torch.cuda.graph enters a capture scope that may synchronize
         # the device and allocator. Never interrupt another live lane to
         # capture a rare shape, or repeatedly capture after model churn.
-        if visits<8 or not self.capture_permitted or time.monotonic()<self.next_capture_at:
+        if visits<8 or not self.capture_permitted:
             self.capture_busy_skips += int(visits>=8)
             self.eager += 1
             return forward(packed,masks),None
-        self.next_capture_at = time.monotonic()+1.0
         free,_ = torch.cuda.mem_get_info()
         if free < (1024 if self.overflow else 512)*1024**2:
             self.memory_skips += 1
