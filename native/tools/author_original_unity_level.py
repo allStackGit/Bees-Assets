@@ -289,7 +289,24 @@ def native_game_run(
             (source_mission in SOURCE_DERIVED_REINFORCEMENT_MISSIONS and
              not contract.get("reinforcements")) or
             (source_mission == 0 and not contract.get("scripted_queues"))):
-        for field, value in source_campaign_level_contract(scene, contract).items():
+        derived_campaign = source_campaign_level_contract(scene, contract)
+        source_dialogue = derived_campaign.pop("campaign_dialogue", {})
+        if source_dialogue:
+            dialogue = contract.setdefault("campaign_dialogue", {})
+            if not isinstance(dialogue, dict):
+                raise ValueError("Native campaign dialogue contract must be an object")
+            for mission_kind, source_fields in source_dialogue.items():
+                fields = dialogue.setdefault(mission_kind, {})
+                if not isinstance(fields, dict):
+                    raise ValueError(
+                        f"Native {mission_kind} dialogue contract must be an object"
+                    )
+                # The physical source owns required actor identities and
+                # defaults; an explicit mission contract may refine them,
+                # but a partial object must not erase omitted source fields.
+                for name, value in source_fields.items():
+                    fields.setdefault(name, value)
+        for field, value in derived_campaign.items():
             if (source_mission in SOURCE_DERIVED_REINFORCEMENT_MISSIONS and
                     field == "reinforcements" and not contract.get(field)) or (
                     source_mission in (0, 1, 2, 3) and field == "scripted_queues" and
