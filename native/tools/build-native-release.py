@@ -218,6 +218,8 @@ def main(argv: list[str] | None = None) -> None:
         parser.error(str(error))
     if not CARGO.is_file() or not LOCK.is_file() or not PACKAGER.is_file():
         parser.error("the canonical native workspace, lockfile or packager is missing")
+    if args.output.exists() or args.output.is_symlink():
+        parser.error("native release destination already exists")
     output = args.output.resolve()
     if output.exists() or output.is_symlink():
         parser.error("native release destination already exists")
