@@ -8,7 +8,7 @@ const path=require('node:path');
 const crypto=require('node:crypto');
 const {spawnSync}=require('node:child_process');
 const {validateProgress,MAX_PROGRESS_BYTES}=require('./experiment_hub_progress');
-const {fields:environmentFields,validateEnvironmentArgs,resolveCurriculum,stripMetricLoggingArgs,stripMetricLoggingCurriculum,curriculumExtends}=require('./experiment_hub_bees_environment');
+const {fields:environmentFields,validateEnvironmentArgs,resolveCurriculum,stripMetricLoggingArgs,stripMetricLoggingCurriculum,curriculumExtends,curriculumNeedsCompression}=require('./experiment_hub_bees_environment');
 const trainerSettings=require('./experiment_hub_bees_hyperparameters');
 const {SUITES:BEES_FINAL_SUITES,validateDefinition,validateHistoricalOpponents,
     canonicalConditions,casesFor,hasPendingExternalEvaluation}=require('./experiment_hub_bees_evaluation');
@@ -146,6 +146,8 @@ function normalize(parameters,context,approved) {
     const curriculum=parameters.curriculum===undefined?null:resolveCurriculum(envArgs,parameters.curriculum);
     if(curriculum&&(!approved.curriculum_experience_sampling||!localCollectors||curriculum.total_steps!==maxSteps))
         throw Error('Activate a curriculum-capable Unity build and isolated Bees collectors with the frozen curriculum step total.');
+    if(curriculum&&curriculumNeedsCompression(curriculum)&&!approved.compressed_curriculum)
+        throw Error('Activate a rebuilt Bees worker and matching Python runtime to use a large curriculum.');
     const overrides=trainerSettings.validate(parameters.hyperparameters??{},
         approved.protocol,approved.trainer_defaults);
     if(curriculum&&((overrides.lambd??approved.trainer_defaults.lambd)!==1||
@@ -419,7 +421,11 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
     const historicalCheckpointPool=localCollectorPipeline&&
         fs.readFileSync(runner,'utf8').includes('HISTORICAL_CHECKPOINT_POOL = True');
     const curriculumSampling=localCollectorPipeline&&fs.readFileSync(runner,'utf8').includes('CURRICULUM_EXPERIENCE_SAMPLING = True');
+    const curriculumTransport=path.join(pinned.root,'bees_wan_transport.py');
+    const compressedCurriculum=curriculumSampling&&fs.existsSync(curriculumTransport)&&
+        fs.readFileSync(curriculumTransport,'utf8').includes('CURRICULUM_GZIP_PREFIX = "gzip:"');
     const approved={protocol,trainer_defaults:Object.freeze(defaults),design_evaluation:designEvaluation,faction_evaluation:factionEvaluation,
+        compressed_curriculum:compressedCurriculum,
         curriculum_experience_sampling:curriculumSampling,
         local_collector_pipeline:localCollectorPipeline,historical_checkpoint_pool:historicalCheckpointPool,
         ...(key?{wan_key_fingerprint:key.fingerprint}:{}),

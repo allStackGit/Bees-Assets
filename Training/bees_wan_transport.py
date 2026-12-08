@@ -5,6 +5,9 @@ cohort during retries or choose raw on an unmeasured slow link.
 """
 from __future__ import annotations
 
+import base64
+import gzip
+import io
 import json
 import math
 import pickle
@@ -15,6 +18,8 @@ from typing import Any, NamedTuple
 
 HYBRID_SELF_PLAY_FLAG = "--bees-hybrid-self-play-latest-ratio"
 CURRICULUM_FLAG = "--rl-curriculum-json="
+CURRICULUM_GZIP_PREFIX = "gzip:"
+CURRICULUM_JSON_LIMIT = 2 * 1024 * 1024
 CURRICULUM_STAGE_PARAMETER = "bees_curriculum_stage"
 CURRICULUM_REPLAY_PARAMETER = "bees_curriculum_replay_probability"
 
@@ -135,10 +140,29 @@ def encode_curriculum_argument(plan, seed, initial_step):
 
 
 def _encode_curriculum_payload(payload):
-    encoded = CURRICULUM_FLAG + json.dumps(payload, separators=(",", ":"), ensure_ascii=True)
+    raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=True)
+    if len(raw) > CURRICULUM_JSON_LIMIT:
+        raise ValueError("Resolved Bees curriculum exceeds the decoded size limit.")
+    encoded = CURRICULUM_FLAG + raw
     if len(encoded) > 20000:
-        raise ValueError("Resolved Bees curriculum exceeds the portable command-line budget.")
+        compressed = gzip.compress(raw.encode("ascii"), compresslevel=6, mtime=0)
+        encoded = CURRICULUM_FLAG + CURRICULUM_GZIP_PREFIX + base64.b64encode(compressed).decode("ascii")
+    if len(encoded) > 20000:
+        raise ValueError("Compressed Bees curriculum exceeds the portable command-line budget.")
     return encoded
+
+
+def _decode_curriculum_payload(argument):
+    raw = argument[len(CURRICULUM_FLAG):]
+    if raw.startswith(CURRICULUM_GZIP_PREFIX):
+        if len(argument) > 20000:
+            raise ValueError("Compressed Bees curriculum exceeds the portable command-line budget.")
+        compressed = base64.b64decode(raw[len(CURRICULUM_GZIP_PREFIX):], validate=True)
+        with gzip.GzipFile(fileobj=io.BytesIO(compressed), mode="rb") as stream:
+            raw = stream.read(CURRICULUM_JSON_LIMIT + 1).decode("utf-8")
+    if len(raw) > CURRICULUM_JSON_LIMIT:
+        raise ValueError("Resolved Bees curriculum exceeds the decoded size limit.")
+    return json.loads(raw)
 
 
 def curriculum_from_options(run_options):
@@ -148,7 +172,7 @@ def curriculum_from_options(run_options):
         return None
     if len(matches) != 1:
         raise ValueError("Duplicate Bees curriculum argument.")
-    payload = json.loads(matches[0][len(CURRICULUM_FLAG):])
+    payload = _decode_curriculum_payload(matches[0])
     if not isinstance(payload, dict) or set(payload) != {"seed", "initial_stage", "initial_replay_probability", "total_steps", "stages"}:
         raise ValueError("Invalid Bees curriculum payload.")
     validate_curriculum({key: payload[key] for key in ("total_steps", "stages")})

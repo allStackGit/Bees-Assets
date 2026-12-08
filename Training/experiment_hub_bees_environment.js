@@ -1,5 +1,7 @@
 'use strict';
 
+const {gzipSync}=require('node:zlib');
+
 // Dedicated Unity options mirror RlOneVsOneTrainingOptions. The saved
 // representation remains the native --rl-* argument list so existing job
 // definitions, WAN actors and frozen Python runners share one contract.
@@ -126,6 +128,14 @@ function mergeEnvironmentArgs(base,overrides) {
 // A saved Design owns one curriculum definition. Stage numbers are one-based.
 // A stage inherits the immediately preceding resolved environment; replay
 // references always point to complete earlier environments, not their deltas.
+function curriculumTransportJson(plan) {
+    return JSON.stringify(plan).replace(/[^\x00-\x7e]/g,ch=>
+        '\\u'+ch.charCodeAt(0).toString(16).padStart(4,'0'));
+}
+function curriculumNeedsCompression(plan) {
+    // Reserve room for seed, assignment metadata and the argument prefix.
+    return curriculumTransportJson(plan).length>19500;
+}
 function resolveCurriculum(base,plan) {
     if(!plan||typeof plan!=='object'||Array.isArray(plan)||
         Object.keys(plan).some(k=>!['schema_version','replay_fraction','stages'].includes(k))||
@@ -167,9 +177,12 @@ function resolveCurriculum(base,plan) {
             ...(latestRatio===undefined?{}:{self_play:{latest_ratio:latestRatio}})});
     }
     const result={total_steps:total,stages:resolved};
-    // Resolved stage lists travel to Windows and Linux Unity actors in one argument.
-    if(JSON.stringify(result).replace(/[^\x00-\x7f]/g,'\\u0000').length>19500)
-        throw Error('Resolved Bees curriculum exceeds the portable Unity command-line budget. Reduce stage count or repeated options.');
+    // Repeated inherited options compress well. Keep the portable command
+    // budget on the transmitted bytes, not the resolved curriculum.
+    if(curriculumNeedsCompression(result)&&
+        gzipSync(curriculumTransportJson(result),{level:6}).toString('base64').length>19500)
+        throw Error('Compressed Bees curriculum exceeds the portable Unity command-line budget.');
+
     return result;
 }
 
@@ -193,4 +206,4 @@ function curriculumExtends(previous,current) {
 }
 
 module.exports={fields,validateEnvironmentArgs,mergeEnvironmentArgs,resolveCurriculum,
-    stripMetricLoggingArgs,stripMetricLoggingCurriculum,curriculumExtends};
+    stripMetricLoggingArgs,stripMetricLoggingCurriculum,curriculumExtends,curriculumNeedsCompression};

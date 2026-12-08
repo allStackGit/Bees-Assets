@@ -6,6 +6,9 @@ using Assets.Scripts.UIComponents;
 using Assets.Scripts.UI_Components;
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.IO.Compression;
+using System.Text;
 using Unity.MLAgents;
 using UnityEngine;
 using UnityEngine.Rendering;
@@ -47,6 +50,36 @@ internal static class RlOneVsOneTrainingBootstrap
     internal const string CurriculumStageParameter = "bees_curriculum_stage";
     internal const string CurriculumReplayParameter = "bees_curriculum_replay_probability";
     private const string CurriculumArgument = "--rl-curriculum-json=";
+    private const string CurriculumGzipPrefix = "gzip:";
+    private const int CurriculumJsonLimit = 2 * 1024 * 1024;
+
+    private static string DecodeCurriculumArgument(string argument)
+    {
+        string json = argument.Substring(CurriculumArgument.Length);
+        if (json.StartsWith(CurriculumGzipPrefix, StringComparison.Ordinal))
+        {
+            if (argument.Length > 20000)
+                throw new ArgumentException("Compressed Bees curriculum exceeds the portable command-line budget.");
+            byte[] compressed = Convert.FromBase64String(json.Substring(CurriculumGzipPrefix.Length));
+            using (var input = new MemoryStream(compressed))
+            using (var gzip = new GZipStream(input, CompressionMode.Decompress))
+            using (var output = new MemoryStream())
+            {
+                byte[] buffer = new byte[8192];
+                int count;
+                while ((count = gzip.Read(buffer, 0, buffer.Length)) > 0)
+                {
+                    if (output.Length + count > CurriculumJsonLimit)
+                        throw new ArgumentException("Resolved Bees curriculum exceeds the decoded size limit.");
+                    output.Write(buffer, 0, count);
+                }
+                json = Encoding.UTF8.GetString(output.ToArray());
+            }
+        }
+        if (json.Length > CurriculumJsonLimit)
+            throw new ArgumentException("Resolved Bees curriculum exceeds the decoded size limit.");
+        return json;
+    }
 
     [Serializable]
     private sealed class CurriculumSelfPlay
@@ -177,7 +210,7 @@ internal static class RlOneVsOneTrainingBootstrap
             return;
         }
         CurriculumDefinition plan = JsonUtility.FromJson<CurriculumDefinition>(
-            encoded.Substring(CurriculumArgument.Length));
+            DecodeCurriculumArgument(encoded));
         if (plan == null || plan.stages == null || plan.stages.Length < 1 ||
             plan.stages.Length > 64 || plan.initial_stage < 1 || plan.initial_stage > plan.stages.Length ||
             plan.seed < 0)
