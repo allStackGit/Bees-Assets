@@ -3739,14 +3739,18 @@ def _policy_versions_within_lag(current, supplied, max_lag):
 
 def _compact_observation_manager_type(base):
     """Pack only the retained per-agent views, not live inference batches."""
-    from bees_wan_transport import CollectorObservation
+    from bees_wan_transport import CollectorObservation,CollectorBlockObservation
     from mlagents_envs.base_env import DecisionStep, TerminalStep
 
     class CompactObservationManager(base):
-        def __init__(self, *args, compact_observations=False, **kwargs):
+        def __init__(self, *args, compact_observations=False, block_observations=None, **kwargs):
             super().__init__(*args, **kwargs)
             self._compact_observations = compact_observations
+            self._block_observations = block_observations or (lambda: False)
             self._compact_step_rows = {}
+
+        def _observation_packer(self):
+            return CollectorBlockObservation if self._block_observations() else CollectorObservation
 
         def _compact_step(self, step):
             if not self._compact_observations:
@@ -3756,7 +3760,8 @@ def _compact_observation_manager_type(base):
             key = (type(step), int(step.agent_id))
             obs = self._compact_step_rows.get(key)
             if obs is None:
-                obs = [CollectorObservation.pack(row) for row in step.obs]
+                pack = self._observation_packer().pack
+                obs = [pack(row) for row in step.obs]
                 self._compact_step_rows[key] = obs
             return step._replace(obs=obs)
 
@@ -3769,12 +3774,12 @@ def _compact_observation_manager_type(base):
         def add_experiences(self, decision_steps, terminal_steps, worker_id, previous_action):
             try:
                 if self._compact_observations:
+                    pack_rows = self._observation_packer().pack_rows
                     for step_type, steps in ((DecisionStep, decision_steps),
                                              (TerminalStep, terminal_steps)):
                         if len(steps) < 4:
                             continue
-                        columns = [CollectorObservation.pack_rows(matrix)
-                                   for matrix in steps.obs]
+                        columns = [pack_rows(matrix) for matrix in steps.obs]
                         self._compact_step_rows.update(
                             ((step_type, int(agent)), list(obs))
                             for agent, obs in zip(steps.agent_id, zip(*columns)))
@@ -4784,6 +4789,10 @@ class ActorSession:
                     and self.session.get("external_trajectory_buffers") is True
                     and len(spec.observation_specs) == 1
                     and len(spec.observation_specs[0].shape) == 1),
+                block_observations=lambda: (
+                    self.client._local_shared_trajectory_upload
+                    and self.client._external_trajectory_buffers
+                    and self.client._typed_trajectory_observations),
                 **({
                     "versions": lambda: self.policy_versions,
                     "retain_training": hybrid_ratio is None or is_current_self_play_behavior(behavior_id),

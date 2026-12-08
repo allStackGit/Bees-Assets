@@ -2353,17 +2353,11 @@ def _poca_observed_bootstrap_members(trajectories):
             return None
         row = observations[0]
         if isinstance(row, CollectorObservation):
-            if (row.width != BEES_OBSERVATION_SIZE or not row.occupancy
-                    or len(row.occupancy) != (row.width+7)//8):
+            if row.width != BEES_OBSERVATION_SIZE:
                 return None
-            if not row.occupancy[0] & 1:
-                return True
-            if len(row.values) < 4:
+            bits = row.first_scalar_bits()
+            if bits is None:
                 return None
-            # CollectorObservation stores native uint32 float bits in
-            # increasing scalar order. The first occupied bit is scalar 0.
-            import sys
-            bits = int.from_bytes(row.values[:4], sys.byteorder)
             return not ((bits & 0x7f800000) == 0x7f800000 and
                         (bits & 0x007fffff) != 0)
         if (not isinstance(row, np.ndarray) or row.dtype != np.float32
@@ -4364,8 +4358,16 @@ def _prepare_poca_typed_cohort(policy,buffers,available):
             # cache is owned by the wire table, never a global row cache.
             packed = getattr(table,"_bees_packed_upload",None)
             table_rows = len(table.offsets)-1
-            if (packed is None and any(lookups.shape[1] for _,_,lookups in records)
-                    and table_rows*BEES_OBSERVATION_SIZE*4<=4*bound
+            native_blocks = getattr(table,"_bees_block_table",False)
+            if native_blocks:
+                share_upload = (table.offsets.nbytes+table.positions.nbytes+
+                                table.values.nbytes<=bound)
+                # Metadata gathering also needs a bounded row lookup.
+                share_upload = share_upload and table_rows*((BEES_OBSERVATION_SIZE+31)//32)*4<=bound
+            else:
+                share_upload = (any(lookups.shape[1] for _,_,lookups in records)
+                                and table_rows*BEES_OBSERVATION_SIZE*4<=4*bound)
+            if (packed is None and share_upload
                     and getattr(table,"_bees_pack_rejected_bound",-1)<bound):
                 lock = table.__dict__.setdefault("_bees_pack_lock",threading.Lock())
                 with lock:
@@ -11282,7 +11284,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         through either the four observation fields or the bootstrap tail.
         """
         from mlagents.trainers.buffer import AgentBufferField
-        from bees_wan_transport import PreparedPocaTrajectory, _WireObservationRow
+        from bees_wan_transport import PreparedPocaTrajectory, _WireObservationRow, _BlockWireObservationRow
 
         convert = trajectory.to_agentbuffer
         owner = getattr(convert,"__self__",None)
@@ -11293,6 +11295,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             return replacements
 
         def detach(row):
+            if isinstance(row,_BlockWireObservationRow):
+                return row.detached()
             if isinstance(row,_WireObservationRow):
                 # Preserve sparse bits, including NaNs and signed zeros,
                 # without keeping the complete sealed upload alive.

@@ -601,8 +601,24 @@ def _restore_verified_block_observation_table(width,offsets,positions,values):
 
 
 def _local_block_observation_table(width,rows):
-    """Build the final block ABI at the sender, in bounded scalar-row runs."""
+    """Join collector-native blocks; accept older scalar rows during cutover."""
     import numpy as np
+
+    if any(isinstance(row,CollectorBlockObservation) for row in rows):
+        # Only mixed cohorts from a capability transition need conversion.
+        native = [row if isinstance(row,CollectorBlockObservation)
+                  else CollectorBlockObservation.pack(np.asarray(row,dtype=np.float32))
+                  for row in rows]
+        parts = [row.block_arrays() for row in native]
+        offsets = np.empty(len(rows)+1,dtype=np.int64)
+        offsets[0] = 0
+        np.cumsum([len(pos) for pos,_ in parts],dtype=np.int64,out=offsets[1:])
+        positions = np.empty(int(offsets[-1]),dtype=np.uint16)
+        values = np.empty((len(positions)+1,32),dtype=np.float32)
+        values[-1].fill(0)
+        np.concatenate([pos for pos,_ in parts],out=positions)
+        np.concatenate([val for _,val in parts],axis=0,out=values[:-1])
+        return _restore_verified_block_observation_table(width,offsets,positions,values)
 
     blocks = (width+31)//32
     offsets = np.empty(len(rows)+1,dtype=np.int64)
@@ -860,7 +876,7 @@ def _typed_observation_reductions(payload, *, typed_fields=False, local_blocks=F
     field_specs = []
 
     def register(row):
-        if type(row) is not CollectorObservation:
+        if type(row) not in (CollectorObservation,CollectorBlockObservation):
             return None
         key = id(row)
         identity = identities.get(key)
@@ -1260,6 +1276,17 @@ class CollectorObservation:
     def nbytes(self):
         return len(self.occupancy) + len(self.values)
 
+    def first_scalar_bits(self):
+        import sys
+
+        bitmap = self.occupancy
+        if not bitmap or len(bitmap)!=(self.width+7)//8:
+            return None
+        if not bitmap[0]&1:
+            return 0
+        values = self.values
+        return int.from_bytes(values[:4],sys.byteorder) if len(values)>=4 else None
+
     def copy_into(self, destination):
         """Restore exact float bits into an existing contiguous float32 row."""
         import numpy as np
@@ -1326,13 +1353,32 @@ class _BlockWireObservationRow(_WireObservationRow):
     """Lazy legacy row interface over learner-native blocks."""
     __slots__ = ()
 
+    def block_arrays(self):
+        backing = self._backing
+        lo,hi = backing.offsets[self._index:self._index+2]
+        return backing.positions[lo:hi],backing.values[lo:hi]
+
+    @property
+    def nbytes(self):
+        positions,values = self.block_arrays()
+        return positions.nbytes+values.nbytes
+
+    def first_scalar_bits(self):
+        import numpy as np
+        positions,values = self.block_arrays()
+        return int(values.view(np.uint32)[0,0]) if len(positions) and positions[0]==0 else 0
+
+    def detached(self):
+        import numpy as np
+        positions,values = self.block_arrays()
+        backing = _BlockWireObservationBacking(self.width,
+            np.array([0,len(positions)],dtype=np.int64),positions.copy(),values.copy())
+        return CollectorBlockObservation(backing,0)
+
     def copy_into(self,destination):
         if destination.shape!=self.shape or destination.dtype!=self.dtype:
             raise ValueError("Invalid compact observation destination.")
-        backing = self._backing
-        lo,hi = backing.offsets[self._index:self._index+2]
-        positions = backing.positions[lo:hi]
-        values = backing.values[lo:hi]
+        positions,values = self.block_arrays()
         destination.fill(0)
         full,tail = divmod(self.width,32)
         if tail and len(positions) and positions[-1]==full:
@@ -1353,6 +1399,49 @@ class _BlockWireObservationRow(_WireObservationRow):
     def values(self):
         bits = self._scalar_bits()
         return bits[bits!=0].tobytes()
+
+
+class CollectorBlockObservation(_BlockWireObservationRow):
+    """One immutable retained observation in the learner's block layout.
+
+    Focal/group references share row identity. A small decision wave shares
+    one compact allocation; no scalar bitmap or scalar-value vector is made.
+    The inherited scalar reduction is only for untyped compatibility paths.
+    """
+    __slots__ = ()
+
+    @classmethod
+    def pack(cls,row):
+        import numpy as np
+        if (not isinstance(row,np.ndarray) or row.dtype!=np.float32
+                or row.ndim!=1 or not 256<=row.size<=1_000_000):
+            return CollectorObservation.pack(row)
+        return cls.pack_rows(row[None,:])[0]
+
+    @classmethod
+    def pack_rows(cls,matrix):
+        import numpy as np
+        if (not isinstance(matrix,np.ndarray) or matrix.dtype!=np.float32
+                or matrix.ndim!=2 or not 256<=matrix.shape[1]<=1_000_000):
+            return CollectorObservation.pack_rows(matrix)
+        width = matrix.shape[1]
+        blocks = (width+31)//32
+        result = []
+        for first in range(0,len(matrix),128):
+            source = np.ascontiguousarray(matrix[first:first+128]).view(np.uint32)
+            if width%32:
+                padded = np.zeros((len(source),blocks*32),dtype=np.uint32)
+                padded[:,:width] = source
+                source = padded
+            source = source.reshape(len(source),blocks,32)
+            owners,positions = np.nonzero(np.bitwise_or.reduce(source,axis=2))
+            offsets = np.empty(len(source)+1,dtype=np.int64)
+            offsets[0] = 0
+            np.cumsum(np.bincount(owners,minlength=len(source)),out=offsets[1:])
+            backing = _BlockWireObservationBacking(width,offsets,
+                positions.astype(np.uint16),source[owners,positions].view(np.float32))
+            result.extend(cls(backing,i) for i in range(len(source)))
+        return result
 
 
 class TerminalExperience(NamedTuple):
