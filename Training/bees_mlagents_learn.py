@@ -905,17 +905,30 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
             # The completed transition must still be processed on the
             # rollout thread before any new action is applied. Only submit
             # immutable, feed-forward GPU requests in this early phase.
-            # Zero-action workers and mixed/direct cohorts use normal dispatch.
-            if not behavior_entries or not all(remaining.values()):
-                return
-            for name in behavior_entries:
+            # Terminal-only or locally evaluated arenas must not suppress
+            # early GPU submission for unrelated ready arenas. Leave each
+            # ineligible slot parked until its transition has been processed.
+            excluded = {key for key,count in remaining.items() if not count}
+            for name,entries in behavior_entries.items():
                 policy=self.policies[name]
                 binding=getattr(policy,"_bees_shared_inference",None)
                 if (binding is None or policy.use_recurrent
                         or not callable(getattr(binding[0],"request_many",None))
                         or not isinstance(policy,TorchPolicy)
                         and not getattr(policy,"bees_batch_inference_safe",False)):
+                    excluded.update(slot_key(worker) for worker,_ in entries)
+            if excluded:
+                idle_workers = [worker for worker in idle_workers
+                                if slot_key(worker) not in excluded]
+                if not idle_workers:
                     return
+                remaining = {key:count for key,count in remaining.items() if key not in excluded}
+                worker_actions = {key:info for key,info in worker_actions.items() if key not in excluded}
+                behavior_entries = {name:eligible for name,entries in behavior_entries.items()
+                                    if (eligible := [(worker,steps) for worker,steps in entries
+                                                     if slot_key(worker) not in excluded])}
+            if not behavior_entries:
+                return
         sent = set()
         streaming = False
         action_started = time.perf_counter() if profiler is not None else 0.0
