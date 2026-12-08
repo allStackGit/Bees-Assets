@@ -658,7 +658,13 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
     def concatenate_decision_steps(entries, action_spec):
         # Single-worker batches do not need to copy all observation and ID arrays.
         if len(entries) == 1:
-            return entries[0][1]
+            steps=entries[0][1]
+            # Only a legacy local actor needs the dense vendor interface.
+            from bees_lightweight_unity_communicator import _RetainedObservationBatch
+            for i,obs in enumerate(steps.obs):
+                if isinstance(obs,_RetainedObservationBatch):
+                    steps.obs[i]=np.asarray(obs)
+            return steps
         first_steps = entries[0][1]
         obs = [
             np.concatenate([steps.obs[index] for _, steps in entries], axis=0)
@@ -1285,8 +1291,10 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                         start = end
                 else:
                     for worker, decision_steps in entries:
+                        dense_steps=concatenate_decision_steps(
+                            [(worker,decision_steps)],policy.behavior_spec.action_spec)
                         worker_actions[slot_key(worker)][behavior_name] = policy.get_action(
-                            decision_steps, worker.worker_id
+                            dense_steps, worker.worker_id
                         )
                 for worker,_ in entries:
                     complete_worker(worker)

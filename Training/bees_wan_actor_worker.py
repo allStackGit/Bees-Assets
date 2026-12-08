@@ -1486,7 +1486,8 @@ def run_local_inference_owner(directory: Path) -> int:
                                     staged_shared_action_rows=0,work_coalesced_requests=0,
                                     work_coalesced_agents=0,preparation_start_wait_count=0,
                                     preparation_start_wait_wall_seconds=0.,
-                                    direct_mapped_plan_batches=0,direct_mapped_plan_agents=0)
+                                    direct_mapped_plan_batches=0,direct_mapped_plan_agents=0,
+                                    direct_sparse_observation_rows=0,direct_mapped_source_bytes=0)
     def add_stage(**values):
         with stage_lock:
             stage_totals.update(values)
@@ -2138,13 +2139,15 @@ def run_local_inference_owner(directory: Path) -> int:
                 combined=_MappedInferenceCohort(group)
                 protected=set()
                 spans=tuple(span for steps in combined.parts
-                            for span in steps.dense_parts(mappings,protected))
+                            for span in steps.observation_parts(mappings,protected))
                 ids=[agent for _,local_ids,_ in group for agent in local_ids]
                 add_stage(merge_cpu_seconds=time.thread_time()-stage_cpu)
                 plan_cpu=time.thread_time()
                 host_plan=_prepare_structured_inference(policy,combined,graph_cache,
                     host_buffers=input_slots[input_slot],dense_parts=spans)
                 # No exported mmap view is kept in the prepared result.
+                sparse_rows=sum(part.ndim==1 for part in spans)
+                source_bytes=sum(part.nbytes for part in spans)
                 del spans
                 add_stage(host_plan_cpu_seconds=time.thread_time()-plan_cpu)
                 if host_plan is not None and host_plan[2] is not None:
@@ -2152,6 +2155,8 @@ def run_local_inference_owner(directory: Path) -> int:
                               mapped_observation_bytes=len(combined)*BEES_OBSERVATION_SIZE*4,
                               native_plan_batches=1,native_plan_agents=len(combined),
                               direct_mapped_plan_batches=1,direct_mapped_plan_agents=len(combined),
+                              direct_sparse_observation_rows=sparse_rows,
+                              direct_mapped_source_bytes=source_bytes,
                               batch_assembly_wall_seconds=time.perf_counter()-assembly_started,
                               batch_assembly_count=1)
                     return combined,ids,host_plan,assembly_started,time.perf_counter()
@@ -4370,6 +4375,12 @@ def _compact_observation_manager_type(base):
 
         def add_experiences(self, decision_steps, terminal_steps, worker_id, previous_action):
             try:
+                if not self._compact_observations:
+                    from bees_lightweight_unity_communicator import _RetainedObservationBatch
+                    for steps in (decision_steps,terminal_steps):
+                        for i,obs in enumerate(steps.obs):
+                            if isinstance(obs,_RetainedObservationBatch):
+                                steps.obs[i]=np.asarray(obs)
                 if self._compact_observations:
                     packer = self._observation_packer()
                     pack_rows = packer.pack_rows
@@ -4379,8 +4390,9 @@ def _compact_observation_manager_type(base):
                     minimum = 2 if packer is CollectorBlockObservation else 4
                     for step_type, steps in ((DecisionStep, decision_steps),
                                              (TerminalStep, terminal_steps)):
-                        received = (getattr(steps, "_bees_received_blocks", {})
-                                    if packer is CollectorBlockObservation else {})
+                        # These immutable rows also support the scalar wire
+                        # reducer when the broker has no native block support.
+                        received = getattr(steps, "_bees_received_blocks", {})
                         if not len(steps) or (len(steps) < minimum and not received):
                             continue
                         columns = [received[index] if index in received else pack_rows(matrix)

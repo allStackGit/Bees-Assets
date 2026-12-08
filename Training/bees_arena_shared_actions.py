@@ -273,6 +273,30 @@ class ActionMemory:
                                 buffer=self.mapping, offset=start+first)
                      for first,count in spans)
 
+    def observation_parts(self,arena,references):
+        # Keep dense spans contiguous; each sparse source is an aligned
+        # byte record in the original arena mapping.
+        parts=[]
+        dense=[]
+        for ref in references:
+            if (not isinstance(ref,bytes) or len(ref)!=12 or ref[:4]!=OBSERVATION_REFERENCE):
+                raise ValueError("Invalid mapped observation reference.")
+            offset,size=struct.unpack_from("<II",ref,4)
+            if size==OBSERVATION_ROW_BYTES:
+                dense.append(ref)
+                continue
+            if dense:
+                parts.extend(self.dense_observation_parts(arena,dense))
+                dense.clear()
+            view=self.observation(arena,ref)
+            if not (36<=size<OBSERVATION_ROW_BYTES and (size-36)%128==0
+                    and bytes(view[:4])==b"BBO2"):
+                raise ValueError("Invalid mapped sparse observation.")
+            parts.append(np.frombuffer(view,dtype=np.uint8))
+        if dense:
+            parts.extend(self.dense_observation_parts(arena,dense))
+        return tuple(parts)
+
     def close(self):
         self.mapping.close()
         if self.owned:
@@ -480,13 +504,13 @@ class MappedLocalDecisions:
         return cls(sources,field("reward"),field("agent_id"),masks,
                    field("group_id"),field("group_reward"))
 
-    def dense_parts(self,mappings,protected):
+    def observation_parts(self,mappings,protected):
         parts=[]
         for name, arena, references in self.sources:
             memory = mappings.get(name, protected)
             protected.add(memory)
-            parts.extend(memory.dense_observation_parts(arena,references))
-        if sum(map(len,parts)) != len(self):
+            parts.extend(memory.observation_parts(arena,references))
+        if sum(len(part) if part.ndim==2 else 1 for part in parts) != len(self):
             raise ValueError("Incomplete mapped inference observation rows.")
         return tuple(parts)
 
@@ -494,7 +518,14 @@ class MappedLocalDecisions:
         from bees_mlagents_structured_policy import CompactInferenceObservations, CompactLocalDecisions
         from mlagents_envs.base_env import DecisionSteps
 
-        parts=self.dense_parts(mappings,set())
+        parts=self.observation_parts(mappings,set())
+        if any(part.ndim==1 for part in parts):
+            # Only legacy or graph-disabled evaluation materializes the
+            # vendor dense ABI. The normal mapped graph reads blocks in place.
+            from bees_lightweight_unity_communicator import _PackedArenaObservations
+            parts=tuple(part if part.ndim==2 else
+                        _PackedArenaObservations.from_rows((("compact",part),)).unpack()[0]
+                        for part in parts)
         # The native packer consumes the original mapped row spans. It
         # owns its compact result, so no map survives into graph execution.
         observations = CompactInferenceObservations.pack_native(tuple(parts)) if structured else None

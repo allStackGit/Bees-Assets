@@ -233,13 +233,16 @@ class _PackedArenaObservations:
         # may be reused by Unity once this boundary receives its actions.
         return cls(offsets, np.concatenate(positions), np.concatenate(values,axis=0))
 
+    def retained(self):
+        from bees_wan_transport import CollectorBlockObservation, _BlockWireObservationBacking
+        backing = _BlockWireObservationBacking(self.WIDTH,self.offsets,self.positions,self.values)
+        return [CollectorBlockObservation(backing,i) for i in range(len(self.offsets)-1)]
+
     def unpack(self):
         import numpy as np
-        from bees_wan_transport import CollectorBlockObservation, _BlockWireObservationBacking
 
         # Both the retained trajectory and dense inference view originate
         # from the exact same received blocks. Do not repack retained rows.
-        backing = _BlockWireObservationBacking(self.WIDTH,self.offsets,self.positions,self.values)
         count = len(self.offsets)-1
         dense = np.zeros((count,self.WIDTH),dtype=np.float32)
         owners = np.repeat(np.arange(count),np.diff(self.offsets))
@@ -248,13 +251,51 @@ class _PackedArenaObservations:
         dense[:,:full*32].reshape(count,full,32)[owners[ordinary],self.positions[ordinary]] = self.values[ordinary]
         if tail:
             dense[owners[~ordinary],full*32:] = self.values[~ordinary,:tail]
-        return dense, [CollectorBlockObservation(backing,i) for i in range(count)]
+        return dense, self.retained()
+
+
+class _RetainedObservationBatch:
+    """Immutable block rows; dense materialization is a compatibility operation."""
+    def __init__(self,rows):
+        import numpy as np
+        self.rows=tuple(rows)
+        self.shape=(len(rows),_PackedArenaObservations.WIDTH)
+        self.dtype=np.dtype(np.float32)
+        self.ndim=2
+
+    def __len__(self):
+        return len(self.rows)
+
+    def __getitem__(self,index):
+        if isinstance(index,(int,)):
+            return self.rows[index]
+        import numpy as np
+        if isinstance(index,np.integer):
+            return self.rows[int(index)]
+        return np.asarray(self)[index]
+
+    def __array__(self,dtype=None,copy=None):
+        import numpy as np
+        result=np.empty(self.shape,dtype=self.dtype)
+        for i,row in enumerate(self.rows):
+            row.copy_into(result[i])
+        return result if dtype is None else result.astype(dtype,copy=False)
 
 
 class _SharedArenaObservations:
     """Small descriptors for player-owned observation bytes, not a second slab."""
     def __init__(self, rows):
         self.rows = rows
+
+    def mapped_references(self):
+        import struct
+        from bees_arena_shared_actions import OBSERVATION_ROW_BYTES
+        if all(kind=="shared" and (struct.unpack_from("<I",data,8)[0]==OBSERVATION_ROW_BYTES
+                or (36<=struct.unpack_from("<I",data,8)[0]<OBSERVATION_ROW_BYTES
+                    and (struct.unpack_from("<I",data,8)[0]-36)%128==0))
+               for kind,data in self.rows):
+            return tuple(data for _,data in self.rows)
+        return None
 
     def dense_references(self):
         from bees_arena_shared_actions import OBSERVATION_ROW_BYTES
@@ -288,7 +329,13 @@ class _SharedArenaObservations:
                 rows.append(("dense", np.frombuffer(view, dtype="<f4")))
             else:
                 rows.append(("compact", view))
-        return _PackedArenaObservations.from_rows(rows).unpack()
+        packed=_PackedArenaObservations.from_rows(rows)
+        references=self.mapped_references()
+        if references and all(kind=="compact" and bytes(data[:4])==b"BBO2"
+                              or kind=="dense" for kind,data in rows):
+            retained=packed.retained()
+            return _RetainedObservationBatch(retained),retained
+        return packed.unpack()
 
 
 def _restore_arena_observations(payload, memory=None, boundary=None):
@@ -299,7 +346,7 @@ def _restore_arena_observations(payload, memory=None, boundary=None):
             for index, matrix in enumerate(steps.obs):
                 if isinstance(matrix,_SharedArenaObservations):
                     steps.obs[index], packed[index] = matrix.unpack(memory, boundary)
-                    references = matrix.dense_references()
+                    references = matrix.mapped_references()
                     if steps is decision and len(steps.obs)==1 and references:
                         steps._bees_mapped_dense_observations = (
                             memory.path.name,boundary.arena,references)

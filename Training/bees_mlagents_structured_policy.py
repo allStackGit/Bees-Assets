@@ -1514,8 +1514,8 @@ class _NativeCompactGraphPlan:
 
 
 def _native_compact_graph_plan(device,parts,batch_size,action_mask,host_buffers,pinned,*,dense=False):
-    from bees_native_observation_pack import prepare_graph_parts,prepare_dense_graph_parts
-    pack=prepare_dense_graph_parts if dense else prepare_graph_parts
+    from bees_native_observation_pack import prepare_graph_parts,prepare_mapped_graph_parts
+    pack=prepare_mapped_graph_parts if dense else prepare_graph_parts
     kwargs=(dict(width=BEES_OBSERVATION_SIZE,ranges=_NORMALIZED_FIXED_RANGES,
                  self_weapon_start=SELF_WEAPON_START,self_weapon_slots=BEES_WEAPON_SLOTS,
                  self_weapon_width=SELF_WEAPON_SIZE,faction_start=FACTION_INDEX)
@@ -1569,7 +1569,7 @@ def prepare_packed_inference(policy, observations, *, compact=False, graph_bucke
                 or values.shape[1] != BEES_OBSERVATION_SIZE or not len(values)))):
         return None
     device = parameter.device
-    real_count = (sum(map(len,dense_parts)) if dense_parts is not None
+    real_count = (sum(len(part) if part.ndim==2 else 1 for part in dense_parts) if dense_parts is not None
                   else sum(part.count for part in compact_parts) if compact_parts is not None
                   else compact_observations.count if compact_observations is not None else len(values))
     batch_size = real_count if padded_batch_size is None else padded_batch_size
