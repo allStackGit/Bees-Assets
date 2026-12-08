@@ -14316,8 +14316,12 @@ fn run_campaign_game_menu(
                 if let Some(intermission) = &mission.intermission {
                     transmission.push(intermission.resolve(&progress));
                 }
-                if let Some(preparation) = mission.preparation {
-                    transmission.push(NativeCampaignIntermission::Preparation(preparation));
+                if mission.has_pre_level_intro.unwrap_or(true) {
+                    if let Some(preparation) = mission.preparation {
+                        transmission.push(
+                            NativeCampaignIntermission::Preparation(preparation),
+                        );
+                    }
                 }
                 if !transmission.is_empty() {
                     if show_campaign_intermission(

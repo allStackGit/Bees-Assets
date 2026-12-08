@@ -2075,6 +2075,7 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
         }
         if args.original_campaign:
             source_level = args.original_campaign_levels[index - 1]
+            mission["has_pre_level_intro"] = source_level["HasPreLevelIntro"]
             run["levels"][0]["has_squad_action_box"] = source_level["HasSquadActionBox"]
             map_name = ("Pluto", "Neptune", "Titania", "Uranus")[source_level["MapIndex"]]
             asteroid_option = source_level["AsteroidOption"]

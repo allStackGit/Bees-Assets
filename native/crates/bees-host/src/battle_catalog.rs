@@ -138,6 +138,10 @@ impl CampaignIntermission {
 pub struct Mission {
     pub id: String,
     pub player_side: i32,
+    /// Original Unity LevelOptions.HasPreLevelIntro controls only the
+    /// mission-specific preparation screen, not interplanetary dialogue.
+    #[serde(default)]
+    pub has_pre_level_intro: Option<bool>,
     /// Original Unity LevelOptions details shown while preparing a mission.
     #[serde(default)]
     pub level_details: Option<String>,
