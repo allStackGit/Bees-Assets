@@ -9,6 +9,11 @@ namespace Assets.Scripts.Levels.Commands
         private float _idealDistance, _angle;
         private Vector2 _lastDestination;
 
+        internal bool NativeReachedEnemy => _gotToEnemy;
+        internal bool NativeHasSetIdealDistance => _hasSetIdealDistance;
+        internal float NativeIdealDistance => _idealDistance;
+        internal Vector2 NativeLastDestination => _lastDestination;
+
         public void Execute(ConfigData.ShootingStrategyTypes shootingStrategy, long commandOutcomeId, long shootingStrategyOutcomeId)
         {
             base.Execute(shootingStrategy, commandOutcomeId, shootingStrategyOutcomeId, false);

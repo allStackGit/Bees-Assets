@@ -78,7 +78,7 @@ mod saved_squad_formation;
 mod native_squad_merge;
 pub use saved_squad_formation::{NativeSavedSquadFormation, NativeSquadFormationKind};
 
-const SNAPSHOT_VERSION: u32 = 54;
+const SNAPSHOT_VERSION: u32 = 55;
 
 /// Uranus II scripts six physical MiningAsteroids and then moves each
 /// source-owned collider to a particular location before play. Use the
@@ -1262,6 +1262,8 @@ struct UnitySquad {
     #[serde(default)]
     initial_aggressive_command: Option<UnityInitialAggressiveCommand>,
     #[serde(default)]
+    initial_circle_command: Option<UnityInitialCircleCommand>,
+    #[serde(default)]
     initial_charge_command: Option<UnityInitialChargeCommand>,
     #[serde(default)]
     initial_bombing_command: Option<UnityInitialBombingCommand>,
@@ -1298,6 +1300,17 @@ struct UnityInitialAggressiveCommand {
     target_original_queue: Vec<i64>,
     target_pending_queue: Vec<i64>,
     retained_targets: Vec<UnityRetainedCommandTarget>,
+}
+
+#[derive(Deserialize)]
+struct UnityInitialCircleCommand {
+    command_id: i64,
+    enemy_squad_item_id: i64,
+    command_poll: bees_sim::timer::ScaledTimer,
+    reached_enemy: bool,
+    has_set_ideal_distance: bool,
+    ideal_distance: f32,
+    last_destination: UnityVec2,
 }
 
 #[derive(Deserialize)]
@@ -2316,6 +2329,7 @@ pub struct NativeSourceSquad {
     pub shooting: bees_hivemind::protocol::StrategyIdentity,
     pub initial_move_command: Option<crate::scene_builder::NativeAuthoredMoveCommand>,
     pub initial_aggressive_command: Option<NativeSourceAggressiveCommand>,
+    pub initial_circle_command: Option<NativeSourceCircleCommand>,
     pub initial_charge_command: Option<NativeSourceChargeCommand>,
     pub initial_bombing_command: Option<NativeSourceBombingCommand>,
     pub initial_mining_command: Option<NativeSourceMiningCommand>,
@@ -2328,6 +2342,15 @@ pub struct NativeSourceAggressiveCommand {
     pub shooting: bees_hivemind::protocol::StrategyIdentity,
     pub command_poll: bees_sim::timer::ScaledTimer,
     pub state: bees_gameplay::commands::ImportedAggressiveState,
+}
+
+#[derive(Clone)]
+pub struct NativeSourceCircleCommand {
+    pub sequence: u64,
+    pub enemy_squad_item_id: i64,
+    pub shooting: bees_hivemind::protocol::StrategyIdentity,
+    pub command_poll: bees_sim::timer::ScaledTimer,
+    pub state: bees_gameplay::commands::NativeCircleInitialState,
 }
 
 #[derive(Clone)]
@@ -6673,6 +6696,18 @@ impl NativePhysicalScene {
                         state: command.state.clone(),
                     }
                 ),
+                initial_circle_command: source.initial_circle_command.as_ref().map(|command|
+                    crate::scene_builder::NativeAuthoredCircleCommand {
+                        sequence: command.sequence,
+                        enemy: SquadLifetime {
+                            level_id, squad_id: command.enemy_squad_item_id,
+                            lifecycle_id: command.enemy_squad_item_id as u64,
+                        },
+                        shooting: command.shooting,
+                        command_poll: command.command_poll,
+                        state: command.state,
+                    }
+                ),
                 initial_charge_command: source.initial_charge_command.as_ref().map(|command|
                     crate::scene_builder::NativeAuthoredChargeCommand {
                         sequence: command.sequence,
@@ -8679,6 +8714,36 @@ impl NativePhysicalScene {
                 None => None,
                 _ => return Err(NativeSnapshotError::InvalidSquad(squad.item_id)),
             };
+            let initial_circle_command = match squad.initial_circle_command {
+                Some(command) if raw.schema_version >= 55 &&
+                    command.command_id > 0 && command.enemy_squad_item_id > 0 &&
+                    command.command_poll.valid_recovery() &&
+                    !command.command_poll.canceled && command.command_poll.recurring &&
+                    (command.command_poll.length_seconds -
+                        if command.reached_enemy { 0.25 } else { 3.0 }).abs() <= 0.001 &&
+                    command.reached_enemy == command.has_set_ideal_distance &&
+                    command.ideal_distance.is_finite() && command.ideal_distance >= 0.0 &&
+                    command.last_destination.into_vec().is_finite() &&
+                    !squad.member_ids.is_empty() &&
+                    initial_move_command.is_none() && initial_aggressive_command.is_none() =>
+                    Some(NativeSourceCircleCommand {
+                        sequence: command.command_id as u64,
+                        enemy_squad_item_id: command.enemy_squad_item_id,
+                        shooting: bees_hivemind::protocol::StrategyIdentity {
+                            id: (shooting_index + 1) as u8,
+                            name: bees_hivemind::protocol::SHOOTING_STRATEGIES[shooting_index],
+                        },
+                        command_poll: command.command_poll,
+                        state: bees_gameplay::commands::NativeCircleInitialState {
+                            reached_enemy: command.reached_enemy,
+                            has_set_ideal_distance: command.has_set_ideal_distance,
+                            ideal_distance: command.ideal_distance,
+                            last_destination: command.last_destination.into_vec(),
+                        },
+                    }),
+                None => None,
+                _ => return Err(NativeSnapshotError::InvalidSquad(squad.item_id)),
+            };
             let initial_charge_command = match squad.initial_charge_command {
                 Some(command) if raw.schema_version >= 52 &&
                     command.command_id > 0 && command.enemy_squad_item_id > 0 &&
@@ -8824,6 +8889,11 @@ impl NativePhysicalScene {
                 None => None,
                 _ => return Err(NativeSnapshotError::InvalidSquad(squad.item_id)),
             };
+            if initial_circle_command.is_some() &&
+                (initial_charge_command.is_some() || initial_bombing_command.is_some() ||
+                    initial_mining_command.is_some()) {
+                return Err(NativeSnapshotError::InvalidSquad(squad.item_id));
+            }
             source_squads.push(NativeSourceSquad {
                 saved_squad_id,
                 custom_color_rgb,
@@ -8852,6 +8922,7 @@ impl NativePhysicalScene {
                 },
                 initial_move_command,
                 initial_aggressive_command,
+                initial_circle_command,
                 initial_charge_command,
                 initial_bombing_command,
                 initial_mining_command,
@@ -8859,6 +8930,14 @@ impl NativePhysicalScene {
         }
         for squad in &source_squads {
             if let Some(command) = squad.initial_aggressive_command.as_ref() {
+                let enemy = source_squads.iter().find(|candidate|
+                    candidate.item_id == command.enemy_squad_item_id
+                ).ok_or(NativeSnapshotError::InvalidSquad(squad.item_id))?;
+                if enemy.side == squad.side || enemy.members.is_empty() {
+                    return Err(NativeSnapshotError::InvalidSquad(squad.item_id));
+                }
+            }
+            if let Some(command) = squad.initial_circle_command.as_ref() {
                 let enemy = source_squads.iter().find(|candidate|
                     candidate.item_id == command.enemy_squad_item_id
                 ).ok_or(NativeSnapshotError::InvalidSquad(squad.item_id))?;

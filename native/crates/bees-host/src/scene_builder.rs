@@ -233,6 +233,7 @@ pub struct NativeAuthoredSquad {
     pub queen_wave_sequence: Option<u64>,
     pub initial_move_command: Option<NativeAuthoredMoveCommand>,
     pub initial_aggressive_command: Option<NativeAuthoredAggressiveCommand>,
+    pub initial_circle_command: Option<NativeAuthoredCircleCommand>,
     pub initial_charge_command: Option<NativeAuthoredChargeCommand>,
     pub initial_bombing_command: Option<NativeAuthoredBombingCommand>,
     pub initial_mining_command: Option<NativeAuthoredMiningCommand>,
@@ -255,6 +256,15 @@ pub struct NativeAuthoredAggressiveCommand {
     pub shooting: bees_hivemind::protocol::StrategyIdentity,
     pub command_poll: bees_sim::timer::ScaledTimer,
     pub state: bees_gameplay::commands::ImportedAggressiveState,
+}
+
+#[derive(Clone)]
+pub struct NativeAuthoredCircleCommand {
+    pub sequence: u64,
+    pub enemy: SquadLifetime,
+    pub shooting: bees_hivemind::protocol::StrategyIdentity,
+    pub command_poll: bees_sim::timer::ScaledTimer,
+    pub state: bees_gameplay::commands::NativeCircleInitialState,
 }
 
 #[derive(Clone)]
@@ -934,6 +944,7 @@ impl NativeSceneAssets {
         squads.sort_unstable_by_key(|squad| squad.owner.squad_id);
         let mut imported_move_commands = Vec::new();
         let mut imported_aggressive_commands = Vec::new();
+        let mut imported_circle_commands = Vec::new();
         let mut imported_charge_commands = Vec::new();
         let mut imported_bombing_commands = Vec::new();
         let mut imported_mining_commands = Vec::new();
@@ -941,6 +952,7 @@ impl NativeSceneAssets {
             let owner = squad.owner;
             let initial_command = squad.initial_move_command;
             let initial_aggressive = squad.initial_aggressive_command.clone();
+            let initial_circle = squad.initial_circle_command.clone();
             let initial_charge = squad.initial_charge_command.clone();
             let initial_bombing = squad.initial_bombing_command.clone();
             let initial_mining = squad.initial_mining_command.clone();
@@ -950,6 +962,9 @@ impl NativeSceneAssets {
             }
             if let Some(command) = initial_aggressive {
                 imported_aggressive_commands.push((owner, command));
+            }
+            if let Some(command) = initial_circle {
+                imported_circle_commands.push((owner, command));
             }
             if let Some(command) = initial_charge {
                 imported_charge_commands.push((owner, command));
@@ -990,6 +1005,29 @@ impl NativeSceneAssets {
                 scouting: None,
             };
             events.restore_imported_aggressive_command(
+                &combat, order, command.sequence, command.shooting,
+                command.command_poll, command.state,
+            ).map_err(NativeSceneBuildError::Command)?;
+        }
+        for (owner, command) in imported_circle_commands {
+            let setup = authored.metadata.imported_aggressive_order(
+                &combat, events.roster(), owner, command.enemy,
+            ).map_err(NativeSceneBuildError::Command)?;
+            if setup.owner != owner || setup.enemy.owner != command.enemy {
+                return Err(NativeSceneBuildError::Command(
+                    bees_gameplay::commands::GameCommandError::InvalidCombatSnapshot,
+                ));
+            }
+            let order = bees_gameplay::commands::NativeSquadOrder {
+                targeting: setup.targeting,
+                owner: setup.owner,
+                members: &setup.members,
+                squad_center: setup.squad_center,
+                formation: setup.formation,
+                enemy: Some(setup.enemy),
+                scouting: None,
+            };
+            events.restore_imported_circle_command(
                 &combat, order, command.sequence, command.shooting,
                 command.command_poll, command.state,
             ).map_err(NativeSceneBuildError::Command)?;

@@ -1766,6 +1766,7 @@ impl NativePhysicalScene {
                 },
                 initial_move_command: None,
                 initial_aggressive_command: None,
+                initial_circle_command: None,
                 initial_charge_command: None,
                 initial_bombing_command: None,
                 initial_mining_command: None,

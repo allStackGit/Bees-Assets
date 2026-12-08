@@ -68,6 +68,14 @@ pub struct NativeMiningInitialState {
     pub mining_timer: Option<ScaledTimer>,
     pub stop_moving_timer: Option<ScaledTimer>,
 }
+
+#[derive(Clone, Copy)]
+pub struct NativeCircleInitialState {
+    pub reached_enemy: bool,
+    pub has_set_ideal_distance: bool,
+    pub ideal_distance: f32,
+    pub last_destination: Vec2,
+}
 pub use self::bombing::{
     NativeBombWeapon, NativeBombingActivation, NativeBombingTimerSnapshot,
     NativeBombingRun, assign_initial_bombing_run_targets,
@@ -1044,6 +1052,66 @@ impl NativeSquadCommandDirector {
             swipe: None,
             in_and_out: None,
             aggressive: Some(aggressive),
+            bombing: None,
+            charge: None,
+            mining: None,
+            heal: None,
+            scouting: None,
+            full_retreat: None,
+            member_ids: squad.members.clone(),
+            movement_route_unavailable: false,
+        });
+        self.measurements.activated += 1;
+        self.measurements.peak_active = self.measurements.peak_active.max(self.active.len());
+        Ok(())
+    }
+
+    pub(crate) fn restore_imported_circle_command(
+        &mut self,
+        roster: &NativeSquadRoster,
+        world: &CombatWorld,
+        order: NativeSquadOrder<'_>,
+        sequence: u64,
+        shooting: StrategyIdentity,
+        command_poll: ScaledTimer,
+        state: NativeCircleInitialState,
+    ) -> Result<(), GameCommandError> {
+        let squad = roster.get(order.owner).ok_or(GameCommandError::InvalidSquad)?;
+        let expected_poll = if state.reached_enemy { 0.25 } else { 3.0 };
+        if self.active.contains_key(&order.owner) || sequence == u64::MAX ||
+            squad.members.is_empty() || order.members.len() != squad.members.len() ||
+            !order.members.iter().zip(&squad.members).all(|(member, &id)|
+                member.ship_id == id
+            ) || !command_poll.valid_recovery() || command_poll.canceled ||
+            !command_poll.recurring ||
+            (command_poll.length_seconds - expected_poll).abs() > 0.001 {
+            return Err(GameCommandError::InvalidCombatSnapshot);
+        }
+        let enemy = order.enemy.filter(|enemy| enemy.is_alive)
+            .ok_or(GameCommandError::InvalidEnemy)?;
+        let circle = CircleRun::restore_imported(world, order, state)?;
+        let selection = NativeCommandSelection::local(
+            NativeLocalCommandIdentity {
+                source: NativeLocalCommandSource::Scripted,
+                sequence,
+            },
+            LocalCommandKind::CircleSquad,
+            shooting,
+        )?;
+        self.active.insert(order.owner, ActiveNativeCommand {
+            targeting: None,
+            selected_enemy: Some(enemy.owner),
+            preferred_weapon_enemy: Some(enemy.owner),
+            bombard_map_object: None,
+            selection,
+            timeout: None,
+            command_poll: Some(command_poll),
+            patrol: None,
+            following: None,
+            circle: Some(circle),
+            swipe: None,
+            in_and_out: None,
+            aggressive: None,
             bombing: None,
             charge: None,
             mining: None,

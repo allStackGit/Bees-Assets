@@ -496,6 +496,7 @@ internal static class NativePhysicalSceneExporter
         public string shooting_strategy;
         public SourceActiveMoveCommand initial_move_command;
         public SourceActiveAggressiveCommand initial_aggressive_command;
+        public SourceActiveCircleCommand initial_circle_command;
         public SourceActiveChargeCommand initial_charge_command;
         public SourceActiveBombingCommand initial_bombing_command;
         public SourceActiveMiningCommand initial_mining_command;
@@ -526,6 +527,16 @@ internal static class NativePhysicalSceneExporter
         public List<long> target_pending_queue = new List<long>();
         public List<SourceRetainedCommandTarget> retained_targets =
             new List<SourceRetainedCommandTarget>();
+    }
+
+    [Serializable]
+    private sealed class SourceActiveCircleCommand
+    {
+        public long command_id, enemy_squad_item_id;
+        public SourceTimerState command_poll;
+        public bool reached_enemy, has_set_ideal_distance;
+        public float ideal_distance;
+        public Vector2 last_destination;
     }
 
     [Serializable]
@@ -664,7 +675,7 @@ internal static class NativePhysicalSceneExporter
     [Serializable]
     private sealed class PhysicalScene
     {
-        public int schema_version = 54;
+        public int schema_version = 55;
         public SourceTargetingContext targeting_context;
         public int source_frame_count = Time.frameCount;
         // Stage.Pool.ItemCount is the source's shared next-identity
@@ -1428,6 +1439,8 @@ internal static class NativePhysicalSceneExporter
                     active.CommandType == ConfigData.CommandTypes.MoveToRandom;
                 bool isAggressive = active is Aggressive &&
                     active.CommandType == ConfigData.CommandTypes.Aggressive;
+                bool isCircle = active is CircleSquad &&
+                    active.CommandType == ConfigData.CommandTypes.CircleSquad;
                 bool isCharge = active is Charge &&
                     active.CommandType == ConfigData.CommandTypes.Charge;
                 bool isBombingRun = active is BombingRun &&
@@ -1458,9 +1471,9 @@ internal static class NativePhysicalSceneExporter
                 if (!squad.HasCommand || active == null || active.IsDead || active.IsFinalized ||
                     (!isPointMove && !isRandomMove && !isAggressive && !isCharge && !isBombingRun && !isMining) || active.IsHiveMindCommand ||
                     active.ItemId <= 0 || active.OutcomeId != 0 ||
-                    (!(isUncreditedRandomMove || isAggressive || isCharge || isBombingRun || isMining) &&
+                    (!(isUncreditedRandomMove || isAggressive || isCircle || isCharge || isBombingRun || isMining) &&
                         (active.HasStoredOutcomeRecord || active.HasShootingStrategy)) ||
-                    (isAggressive || isCharge || isBombingRun
+                    (isAggressive || isCircle || isCharge || isBombingRun
                         ? (!active.HasEnemy || active.EnemySquad == null || active.EnemySquad.IsDead ||
                             active.EnemySquad.Level != level || active.EnemySquad.Side == squad.Side ||
                             active.EnemySquad.ItemId <= 0)
@@ -1473,13 +1486,13 @@ internal static class NativePhysicalSceneExporter
                     !IsFinite(active.CommandTimer.Length) || active.CommandTimer.Length <= 0f ||
                     !IsFinite(active.CommandTimer.Elapsed) || active.CommandTimer.Elapsed < 0f ||
                     !active.CommandTimer.IsRecurring ||
-                    (!isAggressive && !isBombingRun && !isMining && (active.TimeoutTimer.Action == null ||
+                    (!isAggressive && !isCircle && !isBombingRun && !isMining && (active.TimeoutTimer.Action == null ||
                         active.TimeoutTimer.IsCanceled ||
                         !IsFinite(active.TimeoutTimer.Length) || active.TimeoutTimer.Length <= 0f ||
                         !IsFinite(active.TimeoutTimer.Elapsed) || active.TimeoutTimer.Elapsed < 0f ||
                         active.TimeoutTimer.IsRecurring)))
                     throw new InvalidOperationException(
-                        "Only active MoveToPoint, MoveToRandom, Aggressive, Charge, BombingRun, or Mining commands with representable state can be imported: " + squad.ItemId);
+                        "Only active MoveToPoint, MoveToRandom, Aggressive, CircleSquad, Charge, BombingRun, or Mining commands with representable state can be imported: " + squad.ItemId);
                 if (isAggressive)
                 {
                     Aggressive aggressive = (Aggressive)active;
@@ -1537,6 +1550,34 @@ internal static class NativePhysicalSceneExporter
                         throw new InvalidOperationException(
                             "Aggressive command has an invalid target queue: " + squad.ItemId);
                     sourceSquad.initial_aggressive_command = capture;
+                }
+                else if (isCircle)
+                {
+                    CircleSquad circle = (CircleSquad)active;
+                    if (circle.NativeReachedEnemy != circle.NativeHasSetIdealDistance ||
+                        !IsFinite(circle.NativeIdealDistance) || circle.NativeIdealDistance < 0f ||
+                        !IsFinite(circle.NativeLastDestination.x) ||
+                        !IsFinite(circle.NativeLastDestination.y) ||
+                        (circle.NativeReachedEnemy
+                            ? Mathf.Abs(active.CommandTimer.Length - 0.25f) > 0.001f
+                            : Mathf.Abs(active.CommandTimer.Length - 3f) > 0.001f))
+                        throw new InvalidOperationException(
+                            "CircleSquad has an unrepresentable active orbit state: " + squad.ItemId);
+                    sourceSquad.initial_circle_command = new SourceActiveCircleCommand {
+                        command_id = active.ItemId,
+                        enemy_squad_item_id = active.EnemySquad.ItemId,
+                        command_poll = new SourceTimerState {
+                            length_seconds = active.CommandTimer.Length,
+                            elapsed_seconds = active.CommandTimer.Elapsed,
+                            recurring = active.CommandTimer.IsRecurring,
+                            canceled = active.CommandTimer.IsCanceled,
+                            start_immediate = active.CommandTimer.StartImmediate,
+                        },
+                        reached_enemy = circle.NativeReachedEnemy,
+                        has_set_ideal_distance = circle.NativeHasSetIdealDistance,
+                        ideal_distance = circle.NativeIdealDistance,
+                        last_destination = circle.NativeLastDestination,
+                    };
                 }
                 else if (isCharge)
                 {

@@ -147,6 +147,35 @@ pub(super) struct CircleRun {
 }
 
 impl CircleRun {
+    pub(super) fn restore_imported(
+        world: &CombatWorld,
+        order: NativeSquadOrder<'_>,
+        state: NativeCircleInitialState,
+    ) -> Result<Self, GameCommandError> {
+        let enemy = order.enemy.filter(|enemy| enemy.is_alive)
+            .ok_or(GameCommandError::InvalidEnemy)?;
+        if !order.formation.valid() || order.members.is_empty() ||
+            state.reached_enemy != state.has_set_ideal_distance ||
+            !state.ideal_distance.is_finite() || state.ideal_distance < 0.0 ||
+            !state.last_destination.is_finite() ||
+            order.members.iter().any(|member|
+                world.validate_ship_game_order(member.ship_id).is_err()
+            ) {
+            return Err(GameCommandError::InvalidCombatSnapshot);
+        }
+        let mut target = NativeAttackTarget::new(enemy.owner);
+        target.validate(order.owner, enemy.owner)?;
+        Ok(Self {
+            target,
+            members: order.members.to_vec(),
+            formation: order.formation,
+            reached_enemy: state.reached_enemy,
+            ideal_distance: state.has_set_ideal_distance
+                .then_some(state.ideal_distance),
+            last_destination: state.last_destination,
+        })
+    }
+
     pub(super) fn valid_recovery(&self) -> bool {
         self.formation.valid() && self.last_destination.is_finite() &&
             self.ideal_distance.is_none_or(|distance|
