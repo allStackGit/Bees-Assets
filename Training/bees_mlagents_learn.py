@@ -1286,6 +1286,9 @@ def _install_fast_env_manager(stage_profiler=None):
                 # The pending Unity process is not an active environment.
                 # Its private RESET/spec handshake and cleanup are owned
                 # by the elastic actor, never normal manager restart logic.
+                accept_candidate = getattr(self, "_bees_accept_candidate_response", None)
+                if accept_candidate is not None:
+                    accept_candidate(step)
                 return False
             if step.cmd == EnvironmentCommand.ENV_EXITED:
                 if response_slot is not None:
