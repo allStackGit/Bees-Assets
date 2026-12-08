@@ -1099,6 +1099,12 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                     direct[key] = cohort
 
         for behavior_name, tagged_entries in local_cohorts:
+            # Deliver completed shared actions between independent CPU
+            # policy calls instead of holding them until all local
+            # opponents have finished. The rollout thread remains the
+            # only owner of Unity dispatch and trajectory bookkeeping.
+            if async_possible:
+                poll_inference(self)
             entries = [(worker, steps) for _, worker, steps in tagged_entries]
             policy = self.policies[behavior_name]
             if not isinstance(policy, TorchPolicy):
@@ -1207,6 +1213,8 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
 
         # Shared replies will dispatch their workers on completion. For
         # mixed waves, local actions are now also ready for that callback.
+        if async_possible:
+            poll_inference(self)
         send_ready(force=not async_possible)
 
     batched_queue_steps._bees_batched_inference = True

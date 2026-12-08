@@ -1619,7 +1619,17 @@ def run_local_inference_owner(directory: Path) -> int:
                 time.perf_counter() - started,
             ), None))
 
+    deferred_collection = False
+
     def collect_unused():
+        nonlocal deferred_collection
+        # Reference-only binds can finish while other collectors still
+        # use the old model. Keep storage alive until all outstanding GPU
+        # events retire; never recycle weights or captures in flight.
+        if active:
+            deferred_collection = True
+            return
+        deferred_collection = False
         used = {key for mapping in references.values() for key in mapping.values()}
         # A disconnect or bind can be gathered after an authorized infer
         # request. Its queued actions must retain their exact policy until
@@ -1989,6 +1999,9 @@ def run_local_inference_owner(directory: Path) -> int:
         while True:
             while retire_wave():
                 pass
+            if deferred_collection and not active:
+                collect_unused()
+                identities_dirty = True
             try:
                 if carried_item is None:
                     first = take_pending(timeout=0.0001 if active else
@@ -2001,6 +2014,9 @@ def run_local_inference_owner(directory: Path) -> int:
                 if not active and primary_lease.guard is not None:
                     close_primary_lease()
                 if not active:
+                    if deferred_collection:
+                        collect_unused()
+                        identities_dirty = True
                     graph_cache.finish_timings()
                     publish_statistics(time.monotonic())
                 continue
@@ -2013,9 +2029,21 @@ def run_local_inference_owner(directory: Path) -> int:
                         for _,binding,_ in snapshot_waiters.get(first[1][1],())))
             mutates=(command not in ("infer","stats","prefetch","snapshot-ready")
                      or snapshot_mutates)
+            if command=="bind":
+                # A local bind is either a reference-only cache hit or
+                # an asynchronous snapshot request. Actual weight loading
+                # happens at bind-ready, which still owns the GPU fence.
+                _,generation,_,_,_,_,digest=first[1]
+                cached=any(key[:3]==generation and (digest is None or key[3]==digest)
+                           for key in policies)
+                if cached or (not remote_group and not overflow):
+                    mutates=False
             if mutates:
+                fence_started=time.perf_counter()
                 while retire_wave(wait=True):
                     pass
+                add_stage(policy_fence_wait_wall_seconds=time.perf_counter()-fence_started,
+                          policy_fence_wait_count=1)
                 close_primary_lease()
                 graph_cache.finish_timings()
                 # Trimming is safe after every prior decision has retired.
@@ -2228,6 +2256,27 @@ def run_local_inference_owner(directory: Path) -> int:
                                     overflow or payload.get("provider") in (None, "CPUExecutionProvider")):
                                 respond(result, {"status": "cpu-only"})
                                 continue
+                            # Exact weight identity, spec and network settings
+                            # already define a legal shared structured cohort.
+                            # Retain one installed actor for matching roles;
+                            # graph addresses need not change with role names.
+                            identity=payload.get("_bees_inference_identity")
+                            if payload.get("kind")=="torch" and identity and key not in policies:
+                                from mlagents.trainers.behavior_id_utils import BehaviorIdentifiers
+                                settings=options.behaviors[BehaviorIdentifiers.from_name_behavior_id(behavior).brain_name]
+                                alias=next((other for other,model in policies.items()
+                                    if other[0]==session_id
+                                    and other[1].partition("?")[0]==behavior.partition("?")[0]
+                                    and metadata[other].get("inference_identity")==identity
+                                    and metadata[other].get("step")==int(payload["step"])
+                                    and not getattr(settings.hyperparameters,"shared_critic",False)
+                                    and _structured_graph_eligible(model)
+                                    and model.network_settings==settings.network_settings
+                                    and wan._behavior_spec_signature(model.behavior_spec)==wan._behavior_spec_signature(spec)),None)
+                                if alias is not None:
+                                    policies[key]=policies[alias]
+                                    metadata[key]=dict(metadata[alias])
+                                    total_snapshot_reuses+=1
                         else:
                             _, key, spec, options, seed, payload = message
                         if key not in policies:
@@ -2386,8 +2435,17 @@ def run_local_inference_owner(directory: Path) -> int:
                     if slot is None:
                         break
                     key,group=work.popleft()
-                    future=prepare_executor.submit(prepare_cohort,key,group,slot)
-                    preparing[future]=(key,group,slot)
+                    if not active and not preparing and not ready and not work:
+                        # A single ready cohort on an idle device has
+                        # nothing to overlap. Avoid executor round trips.
+                        try:
+                            ready.append((key,group,slot,prepare_cohort(key,group,slot)))
+                        except Exception as exc:
+                            for _,_,result in group:
+                                respond(result,error=exc)
+                    else:
+                        future=prepare_executor.submit(prepare_cohort,key,group,slot)
+                        preparing[future]=(key,group,slot)
                     used_slots.add(slot)
                 if preparing or ready or work:
                     # Poll completed actions even when all remaining

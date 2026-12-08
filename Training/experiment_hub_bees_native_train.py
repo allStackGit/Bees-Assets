@@ -2564,11 +2564,25 @@ def main():
                 return
         except (OSError,ValueError,KeyError,TypeError):
             return
+        inference_sample=None
+        try:
+            report=root/"inference-live.json"
+            if report.is_file() and not report.is_symlink() and report.stat().st_size<=16384:
+                inference=json.loads(report.read_text())
+                if (inference.get("job_id")==job["job_id"]
+                        and 0<=now-inference["sampled_monotonic"]<=30):
+                    inference_sample=tuple(float(inference[key]) for key in (
+                        "request_queue_wait_wall_seconds","async_request_samples",
+                        "async_reply_ready_wall_seconds","async_reply_samples"))
+                    if any(not math.isfinite(v) or v<0 for v in inference_sample):
+                        inference_sample=None
+        except (OSError,ValueError,TypeError,KeyError):
+            inference_sample=None
         if state["baseline"] is None:
-            state["baseline"]=(sample,now,usage,accepted,stamp)
+            state["baseline"]=(sample,now,usage,accepted,stamp,inference_sample)
             state["trial_started"]=now
             return
-        previous,wall_start,cpu,previous_accepted,previous_stamp=state["baseline"]
+        previous,wall_start,cpu,previous_accepted,previous_stamp,previous_inference=state["baseline"]
         elapsed=sample[0]-previous[0]
         # Require several complete PPO cycles. A single long episode
         # burst, graph warmup or policy publication is not a population
@@ -2606,6 +2620,19 @@ def main():
               f"optimizer_busy={optimizer_busy:.1%} peak_ram={peak:.1%} "
               f"peak_vram={peak_vram:.1%}",flush=True)
         rates=state["rates"]
+        latency=None
+        if inference_sample is not None and previous_inference is not None:
+            delta=[a-b for a,b in zip(inference_sample,previous_inference)]
+            if min(delta)>=0 and delta[1]>0 and delta[3]>0:
+                latency=delta[2]/delta[3]
+                log(f"[Bees adaptive inference] envs={count} "
+                    f"queue_wait_ms={1000*delta[0]/delta[1]:.2f} "
+                    f"request_reply_ms={1000*latency:.2f}",flush=True)
+        latency_by_count=state.setdefault("inference_latency_by_count",{})
+        if not rates:
+            latency_by_count.clear()
+        if latency is not None:
+            latency_by_count[count]=latency
         if peak_vram>=0.95 and rates:
             state.update(settled=True,retry_at=now+1800,reason="GPU memory headroom")
             set_count(state["best_count"],"leased GPU memory headroom")
@@ -2632,8 +2659,20 @@ def main():
         upper=min(64*collectors,count+room)
         if peak_vram>=0.90:
             upper=count
+        # When more arenas increase inference delay without delivering
+        # a meaningful sustained gain, stop the upward sweep and refine
+        # the measured bracket instead. Latency alone never caps growth.
+        lower=max((k for k in rates if k<count),default=None)
+        search_direction=state["direction"]
+        if (search_direction>0 and lower is not None and latency is not None
+                and lower in latency_by_count and latency_by_count[lower]>0
+                and latency>1.25*latency_by_count[lower]
+                and rate<=1.05*rates[lower]):
+            search_direction=0
+            log("[Bees adaptive collectors] inference contention without sustained gain; "
+                "refine measured populations.",flush=True)
         target,direction=next_population_probe(
-            rates,count,collectors,upper,state["direction"],step_floor=collectors,
+            rates,count,collectors,upper,search_direction,step_floor=collectors,
             min_relative_gain=0.03,refinement_floor=max(1,best_count//20))
         state["direction"]=direction
         if target is None:
