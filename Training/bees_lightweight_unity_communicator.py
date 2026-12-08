@@ -254,10 +254,28 @@ class _SharedArenaObservations:
     def __init__(self, rows):
         self.rows = rows
 
+    def dense_references(self):
+        from bees_arena_shared_actions import OBSERVATION_ROW_BYTES
+        import struct
+        if all(kind == "shared" and struct.unpack_from("<I",data,8)[0] == OBSERVATION_ROW_BYTES
+               for kind,data in self.rows):
+            return tuple(data for _,data in self.rows)
+        return None
+
     def unpack(self, memory, boundary):
         import numpy as np
         if memory is None:
             raise RuntimeError("Shared observation arrived without its player mapping.")
+        references = self.dense_references()
+        if references:
+            from bees_wan_transport import CollectorBlockObservation
+            parts = memory.dense_observation_parts(boundary.arena,references)
+            # Preserve the collector's vendor DecisionSteps contract and
+            # retain PPO blocks directly from the original dense rows.
+            dense = np.concatenate(parts,axis=0) if len(parts)>1 else parts[0].copy()
+            if not np.isfinite(dense).all():
+                raise ValueError("Nonfinite mapped arena observation.")
+            return dense, CollectorBlockObservation.pack_rows(dense)
         rows = []
         for kind, data in self.rows:
             if kind != "shared":
@@ -279,6 +297,10 @@ def _restore_arena_observations(payload, memory=None, boundary=None):
             for index, matrix in enumerate(steps.obs):
                 if isinstance(matrix,_SharedArenaObservations):
                     steps.obs[index], packed[index] = matrix.unpack(memory, boundary)
+                    references = matrix.dense_references()
+                    if steps is decision and len(steps.obs)==1 and references:
+                        steps._bees_mapped_dense_observations = (
+                            memory.path.name,boundary.arena,references)
                 elif isinstance(matrix,_PackedArenaObservations):
                     steps.obs[index], packed[index] = matrix.unpack()
             if packed:

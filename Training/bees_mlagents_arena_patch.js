@@ -316,6 +316,13 @@ const RPC=`
             var values = vector.GetObservations();
             if (values.Count != BeesObservationWidth)
                 return sensor.GetObservationProto(m_ObservationWriter);
+            // The local inference owner can borrow the original dense
+            // vectors. Do not scan and compact them just to expand them
+            // again on the CPU. The compact encoder is only the bounded
+            // overflow/remote fallback.
+            var mapped = BeesStoreObservation(null, BeesObservationWidth * 4, values);
+            if (mapped != null)
+                return BeesObservationDescriptor(sensor, mapped);
             if (m_BeesObservationBytes == null)
             {
                 m_BeesObservationBytes = new byte[BeesObservationHeader + BeesObservationBlocks * 128];

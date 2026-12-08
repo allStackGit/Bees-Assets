@@ -36,6 +36,8 @@ OBSERVATION_SLOT_BYTES = 4 * 1024 * 1024
 FILE_BYTES = OBSERVATION_BASE + MAX_ARENAS * OBSERVATION_SLOT_BYTES
 MAGIC = b"BAM4"
 OBSERVATION_REFERENCE = b"BSO1"
+OBSERVATION_WIDTH = 7743
+OBSERVATION_ROW_BYTES = OBSERVATION_WIDTH * 4
 NAME = re.compile(r"arena-actions-[a-zA-Z0-9_]+")
 ENV = "BEES_ARENA_ACTION_MEMORY"
 
@@ -213,10 +215,92 @@ class ActionMemory:
         # boundary. The consumer must retain independent trajectory storage.
         return memoryview(self.mapping)[start:start + size]
 
+    def dense_observation_parts(self, arena, references):
+        """Borrow contiguous original vector rows, with no gather or decode."""
+        _offset(arena)
+        if arena >= struct.unpack_from("<I", self.mapping, 4)[0]:
+            raise ValueError("Invalid observation arena population.")
+        spans = []
+        for reference in references:
+            if (not isinstance(reference, bytes) or len(reference) != 12
+                    or reference[:4] != OBSERVATION_REFERENCE):
+                raise ValueError("Invalid dense observation reference.")
+            offset, size = struct.unpack_from("<II", reference, 4)
+            if offset % 4 or size != OBSERVATION_ROW_BYTES or offset+size > OBSERVATION_SLOT_BYTES:
+                raise ValueError("Invalid mapped dense observation extent.")
+            if spans and spans[-1][0]+spans[-1][1]*size == offset:
+                first, count = spans[-1]
+                spans[-1] = (first, count+1)
+            else:
+                spans.append((offset, 1))
+        start = OBSERVATION_BASE + arena*OBSERVATION_SLOT_BYTES
+        return tuple(np.ndarray((count, OBSERVATION_WIDTH), dtype="<f4",
+                                buffer=self.mapping, offset=start+first)
+                     for first,count in spans)
+
     def close(self):
         self.mapping.close()
         if self.owned:
             self.path.unlink(missing_ok=True)
+
+
+class MappedLocalDecisions:
+    """Inference request containing only player observation references and metadata.
+
+    The collector owns the boundary until inference completes (including
+    early-authorized waves). Unity cannot replace the observed rows until
+    the corresponding policy has consumed them and published its actions.
+    """
+    def __init__(self, sources, reward, agent_id, action_mask, group_id, group_reward):
+        self.sources = sources
+        self.reward, self.agent_id, self.action_mask = reward, agent_id, action_mask
+        self.group_id, self.group_reward = group_id, group_reward
+
+    def __len__(self):
+        return len(self.agent_id)
+
+    @classmethod
+    def from_entries(cls, entries, action_spec):
+        steps = tuple(steps for _,steps in entries)
+        sources = tuple(getattr(row,"_bees_mapped_dense_observations",None) for row in steps)
+        if not sources or any(source is None or len(source[2]) != len(row)
+                              for source,row in zip(sources,steps)):
+            return None
+        def field(name):
+            parts = [getattr(row,name) for row in steps]
+            return parts[0] if len(parts)==1 else np.concatenate(parts,axis=0)
+        masks = None
+        if action_spec.discrete_size and any(row.action_mask is not None for row in steps):
+            masks = [np.concatenate([
+                row.action_mask[i] if row.action_mask is not None
+                else np.zeros((len(row),width),dtype=bool) for row in steps])
+                for i,width in enumerate(action_spec.discrete_branches)]
+        return cls(sources,field("reward"),field("agent_id"),masks,
+                   field("group_id"),field("group_reward"))
+
+    def resolve(self, mappings, *, structured):
+        from bees_mlagents_structured_policy import CompactInferenceObservations, CompactLocalDecisions
+        from mlagents_envs.base_env import DecisionSteps
+
+        parts, protected = [], set()
+        for name, arena, references in self.sources:
+            memory = mappings.get(name, protected)
+            protected.add(memory)
+            parts.extend(memory.dense_observation_parts(arena,references))
+        if sum(map(len,parts)) != len(self):
+            raise ValueError("Incomplete mapped inference observation rows.")
+        # The native packer consumes the original mapped row spans. It
+        # owns its compact result, so no map survives into graph execution.
+        observations = CompactInferenceObservations.pack_native(tuple(parts)) if structured else None
+        if observations is None:
+            dense = np.concatenate(parts,axis=0) if len(parts)>1 else parts[0].copy()
+            if structured:
+                observations = CompactInferenceObservations.pack_numpy(dense)
+            if observations is None:
+                return DecisionSteps(obs=[dense],reward=self.reward,agent_id=self.agent_id,
+                    action_mask=self.action_mask,group_id=self.group_id,group_reward=self.group_reward)
+        return CompactLocalDecisions(observations,self.reward,self.agent_id,self.action_mask,
+                                     self.group_id,self.group_reward)
 
 
 class ActionMappings:

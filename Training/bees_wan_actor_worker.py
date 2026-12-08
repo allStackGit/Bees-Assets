@@ -369,6 +369,10 @@ class LocalInferencePool:
         return True
 
     def prepare_decisions(self, entries, policy):
+        from bees_arena_shared_actions import MappedLocalDecisions
+        mapped = MappedLocalDecisions.from_entries(entries,policy.behavior_spec.action_spec)
+        if mapped is not None:
+            return mapped
         # The collector already owns the original dense rows for PPO.
         # Build the wire directly from worker chunks, rather than first
         # concatenating a wide intermediate DecisionSteps matrix.
@@ -2074,6 +2078,12 @@ def run_local_inference_owner(directory: Path) -> int:
                     respond(result,error=exc)
         graph_cache.finish_timings()
 
+    # Preparation lanes borrow the existing player mappings. Keep their
+    # read-side LRU separate from the execution owner's HIP registrations.
+    observation_local = threading.local()
+    observation_caches = []
+    observation_cache_lock = threading.Lock()
+
     def prepare_cohort(key,group,input_slot):
         # No model mutation can run until every future in this wave has
         # retired. Host plans read immutable policy shape information and
@@ -2082,6 +2092,26 @@ def run_local_inference_owner(directory: Path) -> int:
         policy=policies[key]
         stage_cpu=time.thread_time()
         from bees_mlagents_structured_policy import CompactLocalDecisions, BEES_OBSERVATION_SIZE
+        from bees_arena_shared_actions import MappedLocalDecisions
+        if any(isinstance(steps,MappedLocalDecisions) for steps,_,_ in group):
+            mappings = getattr(observation_local,"mappings",None)
+            if mappings is None:
+                mappings = observation_local.mappings = ActionMappings(directory.parent)
+                with observation_cache_lock:
+                    observation_caches.append(mappings)
+            structured = _structured_graph_eligible(policy)
+            resolved = []
+            mapped_rows = 0
+            for steps,ids,result in group:
+                if isinstance(steps,MappedLocalDecisions):
+                    mapped_rows += len(steps)
+                    steps = steps.resolve(mappings,structured=structured)
+                resolved.append((steps,ids,result))
+            # Keep the original group for action destinations and reply
+            # ownership. Only host input assembly consumes these views.
+            group = resolved
+            add_stage(mapped_observation_rows=mapped_rows,
+                      mapped_observation_bytes=mapped_rows*BEES_OBSERVATION_SIZE*4)
         compact_requests=[steps for steps,_,_ in group if isinstance(steps,CompactLocalDecisions)]
         if compact_requests:
             add_stage(compact_requests=len(compact_requests),
@@ -2715,6 +2745,8 @@ def run_local_inference_owner(directory: Path) -> int:
             close_primary_lease()
         finally:
             try:
+                for mappings in observation_caches:
+                    mappings.close()
                 action_mappings.close()
             finally:
                 listener.close()
