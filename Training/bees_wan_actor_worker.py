@@ -1200,7 +1200,7 @@ def _prepare_structured_inference(policy, decisions, graph_cache=None, *, allow_
 
 def _evaluate_structured_inference(policy, decisions, ids, graph_cache=None, *, defer=False,
                                    allow_cpu=False, prepared=None, independent_output=False,
-                                   raw_rows=False):
+                                   raw_rows=False, borrow_output=False):
     """Keep the vendor action/statistics contract with one output transfer.
 
     This path is limited to the exact feed-forward Bees Torch actor. Other
@@ -1236,7 +1236,7 @@ def _evaluate_structured_inference(policy, decisions, ids, graph_cache=None, *, 
             return _finish_structured_inference(
                 policy, count, output, host, defer=defer,
                 independent_output=independent_output, graph_cache=graph_cache,
-                raw_rows=raw_rows)
+                raw_rows=raw_rows, borrow_output=borrow_output)
     with packed_gpu_inference(policy,None,compact=True,
                               graph_staging=graph_cache.stage if use_graph else None,
                               prepared=host_plan) as packed:
@@ -1266,7 +1266,8 @@ def _evaluate_structured_inference(policy, decisions, ids, graph_cache=None, *, 
             output,host = graph_cache.execute(policy,packed,masks,forward)
         return _finish_structured_inference(policy, count, output, host,
                                             defer=defer, independent_output=independent_output,
-                                            graph_cache=graph_cache,raw_rows=raw_rows)
+                                            graph_cache=graph_cache,raw_rows=raw_rows,
+                                            borrow_output=borrow_output)
 
 
 def _decode_structured_action_rows(array,c,d):
@@ -1282,9 +1283,11 @@ def _decode_structured_action_rows(array,c,d):
 
 
 def _finish_structured_inference(policy, count, output, host, *, defer, independent_output,
-                                 graph_cache=None,raw_rows=False):
+                                 graph_cache=None,raw_rows=False,borrow_output=False):
     from mlagents.torch_utils import torch
 
+    if borrow_output and not (defer and raw_rows and independent_output):
+        raise ValueError("Borrowed inference rows require deferred raw output.")
     spec = policy.behavior_spec.action_spec
     c,d = int(spec.continuous_size),int(spec.discrete_size)
     def decode(host_array):
@@ -1318,17 +1321,28 @@ def _finish_structured_inference(policy, count, output, host, *, defer, independ
         # recycle the pinned destination, independent of reply serialization.
         host.copy_(output,non_blocking=True)
         event.record(torch.cuda.current_stream(output.device))
+        def release():
+            nonlocal slot
+            if slot is not None:
+                graph_cache.output_slots.put(slot)
+                slot = None
+
         def complete():
             _wait_inference_event(event)
             array = host.numpy()
-            if slot is not None:
-                array = array[:count].copy()
-                graph_cache.output_slots.put(slot)
-            elif not independent_output:
-                array = array[:count].copy()
+            if not borrow_output:
+                if slot is not None:
+                    array = array[:count].copy()
+                    release()
+                elif not independent_output:
+                    array = array[:count].copy()
             return decode(array)
         if defer:
             complete.ready = event.query
+            if borrow_output:
+                # The consumer copies straight from this pinned view into
+                # the final arena mapping before returning the pool slot.
+                complete.release = release
             return complete
         return complete()
     return decode(output.detach().cpu().numpy())
@@ -1855,6 +1869,7 @@ def run_local_inference_owner(directory: Path) -> int:
         service_intervals[:] = [(max(a,oldest),b) for a,b in service_intervals if b>oldest]
 
     def deliver(group,count,output,started,submitted):
+        release_output = getattr(output, "release", None)
         try:
             if callable(output):
                 stage_wall,stage_cpu=time.perf_counter(),time.thread_time()
@@ -1879,6 +1894,11 @@ def run_local_inference_owner(directory: Path) -> int:
                         # arena's final mapping. Return completion only.
                         value = ("shared-action-rows", c, d)
                     else:
+                        # Only a legacy/mixed reply must outlive the pinned
+                        # destination. Mapped cohorts never copy to an
+                        # intermediate ordinary host matrix.
+                        if release_output is not None:
+                            rows = rows.copy()
                         value=(("action-rows",c,d,rows) if isinstance(result,AsyncReply)
                                else _decode_structured_action_rows(rows,c,d))
                 else:
@@ -1895,6 +1915,9 @@ def run_local_inference_owner(directory: Path) -> int:
         except Exception as exc:
             for _,_,result in group:
                 respond(result,error=exc)
+        finally:
+            if release_output is not None:
+                release_output()
 
     def retire_wave(*, wait=False):
         # Check each outstanding stream once; an unrelated slow stream
@@ -1947,7 +1970,11 @@ def run_local_inference_owner(directory: Path) -> int:
                         with torch.cuda.stream(stream):
                             output=_evaluate_structured_inference(
                                 policy,combined,ids,graph_cache,defer=True,
-                                prepared=host_plan,independent_output=True,raw_rows=True)
+                                prepared=host_plan,independent_output=True,raw_rows=True,
+                                borrow_output=all(
+                                    sum(target[4]-target[3] for target in getattr(
+                                        steps,"_bees_shared_action_targets",()))==len(steps)
+                                    for steps,_,_ in group))
                 add_stage(prepare_forward_cpu_seconds=time.thread_time()-stage_cpu)
                 submitted=time.perf_counter()
                 add_stage(device_launch_wall_seconds=submitted-lease_entered,
@@ -1973,9 +2000,13 @@ def run_local_inference_owner(directory: Path) -> int:
                 if item[0] is group:
                     del active[ticket]
                     try:
-                        item[2]()  # return the pinned output slot
+                        item[2]()  # wait for completion before releasing storage
                     except Exception:
                         pass
+                    finally:
+                        release = getattr(item[2], "release", None)
+                        if release is not None:
+                            release()
             if isinstance(exc,torch.cuda.OutOfMemoryError) and overflow:
                 torch.cuda.empty_cache()
                 account(0,0,0,len(group),assembly_started,time.perf_counter())
