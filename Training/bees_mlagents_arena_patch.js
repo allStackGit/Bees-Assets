@@ -514,15 +514,16 @@ function prepare(project) {
     const destination=path.join(packages,PACKAGE);
     const marker=path.join(destination,'.bees-arena-patch.json');
     const patchIdentity=sha(fs.readFileSync(__filename));
-    if(fs.existsSync(destination)) {
+    const existing=fs.existsSync(destination);
+    if(existing) {
         if(!fs.existsSync(marker))throw Error('Refusing to replace an existing unowned embedded ML-Agents package.');
         const record=JSON.parse(fs.readFileSync(marker,'utf8'));
-        if(record.patch!==patchIdentity||record.version!==VERSION)
-            throw Error('Embedded Bees ML-Agents patch differs; remove the owned embedded package before preparing again.');
+        if(record.version!==VERSION||!record.files)
+            throw Error('Embedded Bees ML-Agents package ownership/version differs.');
         for(const name of Object.keys(SOURCES))
             if(sha(fs.readFileSync(path.join(destination,name)))!==record.files[name])
                 throw Error('Embedded ML-Agents source changed: '+name);
-        return destination;
+        if(record.patch===patchIdentity)return destination;
     }
     const cache=path.join(project,'Library','PackageCache');
     const candidates=fs.readdirSync(cache).filter(n=>n.startsWith(PACKAGE+'@')).map(n=>path.join(cache,n))
@@ -530,8 +531,12 @@ function prepare(project) {
     if(candidates.length!==1)throw Error('Expected exactly one installed ML-Agents '+VERSION+' package.');
     const patched=patchSources(candidates[0]);
     const temp=fs.mkdtempSync(path.join(packages,'.bees-mlagents-'));
+    let backup=null;
     try {
-        fs.cpSync(candidates[0],temp,{recursive:true});
+        // Preserve every unmodified embedded file when advancing our
+        // adapter. Only regenerate the three owned sources from the
+        // hash-pinned original package, never patch an already patched file.
+        fs.cpSync(existing?destination:candidates[0],temp,{recursive:true});
         const files={};
         for(const [name,source] of Object.entries(patched)) {
             fs.chmodSync(path.join(temp,name),0o644);
@@ -539,11 +544,22 @@ function prepare(project) {
             files[name]=sha(Buffer.from(source));
         }
         fs.writeFileSync(path.join(temp,'.bees-arena-patch.json'),JSON.stringify({version:VERSION,patch:patchIdentity,files})+'\n');
-        fs.renameSync(temp,destination);
+        if(existing) {
+            backup=fs.mkdtempSync(path.join(packages,'.bees-mlagents-previous-'));
+            fs.renameSync(destination,path.join(backup,PACKAGE));
+        }
+        try { fs.renameSync(temp,destination); }
+        catch(error) {
+            if(backup!==null)fs.renameSync(path.join(backup,PACKAGE),destination);
+            throw error;
+        }
     } catch(error) {
         fs.rmSync(temp,{recursive:true,force:true});
+        if(backup!==null&&fs.existsSync(destination))
+            fs.rmSync(backup,{recursive:true,force:true});
         throw error;
     }
+    if(backup!==null)fs.rmSync(backup,{recursive:true,force:true});
     return destination;
 }
 module.exports={prepare,patchSources};
