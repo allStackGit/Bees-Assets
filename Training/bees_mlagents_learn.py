@@ -795,7 +795,10 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                 wave["finish"](wave["cohorts"][index][0],output)
             if len(wave["received"])==len(wave["cohorts"]):
                 if dispatch:
-                    wave["send"](force=True)
+                    # A mixed wave may complete its GPU cohorts before
+                    # the rollout thread finishes the local policies.
+                    # Only a fully ready worker may receive STEP.
+                    wave["send"](force=wave["local_complete"])
                 else:
                     # Only unsent workers still belong to this wave. A
                     # previously dispatched worker may already own a newer one.
@@ -1038,7 +1041,8 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
             workers = set(remaining)-sent
             pending.update(workers)
             waves[wave_id] = {"cohorts":cohorts,"received":set(),"finish":finish_shared,
-                              "send":send_ready,"workers":workers,"sent":sent,"started":started}
+                              "send":send_ready,"workers":workers,"sent":sent,"started":started,
+                              "local_complete":len(shared_batches)==len(behavior_entries)}
             if profiler is not None:
                 profiler.observe("policy_inference_prepare",time.perf_counter()-started)
                 for _,_,steps,_ in cohorts:
@@ -1214,8 +1218,13 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
         # Shared replies will dispatch their workers on completion. For
         # mixed waves, local actions are now also ready for that callback.
         if async_possible:
+            wave = waves.get(wave_id)
+            if wave is not None:
+                wave["local_complete"]=True
             poll_inference(self)
-        send_ready(force=not async_possible)
+            send_ready(force=wave_id not in waves)
+        else:
+            send_ready(force=True)
 
     batched_queue_steps._bees_batched_inference = True
     batched_queue_steps._bees_cpu_inference = bool(cpu_inference)

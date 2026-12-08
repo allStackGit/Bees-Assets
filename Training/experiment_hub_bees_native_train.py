@@ -686,7 +686,7 @@ class EventProgress:
         filename=self.root/(name+".json")
         if not filename.exists():
             return None
-        if filename.is_symlink() or not filename.is_file() or filename.stat().st_size>(16384 if name.startswith("policy-lag-") or name=="ppo-live" else 4096):
+        if filename.is_symlink() or not filename.is_file() or filename.stat().st_size>(16384 if name.startswith("policy-lag-") or name in ("ppo-live","inference-live","overflow-inference-live") else 4096):
             raise ValueError("Invalid local Bees learner telemetry file.")
         data=json.loads(filename.read_text(encoding="utf-8"))
         if (not isinstance(data,dict) or data.get("schema_version")!=1 or
@@ -967,6 +967,7 @@ class EventProgress:
                     ("graph_failures","count"),("graph_entries","count"),
                     ("graph_snapshot_reuses","count"),("graph_evictions","count"),
                     ("graph_memory_skips","count"),("graph_admission_skips","count"),("graph_capture_seconds","seconds"),
+                    ("graph_capture_busy_skips","count"),
                     ("graph_replay_gpu_seconds_sampled","seconds"),
                     ("graph_replay_samples","count"),("queue_depth","count"),
                     ("gpu_allocator_allocated_bytes","count"),
@@ -979,6 +980,7 @@ class EventProgress:
                     ("async_reply_ready_wall_seconds","seconds"),("async_reply_samples","count"),
                     ("async_replies_over_100ms","count"),("async_replies_over_1s","count"),
                     ("control_dispatch_wall_seconds","seconds"),("control_dispatch_calls","count"),
+                    ("policy_fence_wait_wall_seconds","seconds"),("policy_fence_wait_count","count"),
                     ("reply_send_wall_seconds","seconds"),("reply_queue_wait_wall_seconds","seconds"),
                     ("reply_wire_bytes","bytes"),("reply_messages","count"),
                     ("reply_wire_frames","count"),("merge_cpu_seconds","seconds"),
@@ -1023,6 +1025,7 @@ class EventProgress:
                     ("async_replies_over_100ms","async_reply_samples","async_reply_over_100ms_fraction","ratio"),
                     ("async_replies_over_1s","async_reply_samples","async_reply_over_1s_fraction","ratio"),
                     ("control_dispatch_wall_seconds","control_dispatch_calls","mean_control_dispatch_seconds","seconds"),
+                    ("policy_fence_wait_wall_seconds","policy_fence_wait_count","mean_policy_fence_wait_seconds","seconds"),
                     ("reply_messages","reply_wire_frames","mean_replies_per_wire_frame","scalar"),
                 ):
                     n,d=inference.get(numerator),inference.get(denominator)

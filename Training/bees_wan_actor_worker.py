@@ -1851,7 +1851,7 @@ def run_local_inference_owner(directory: Path) -> int:
             time.sleep(0.00005)
         return False
 
-    def launch_cohort(key,group,combined,ids,host_plan,assembly_started,input_slot):
+    def launch_cohort(key,group,combined,ids,host_plan,assembly_started,prepared_at,input_slot):
         nonlocal streams_need_weight_fence
         lease_started=time.perf_counter()
         try:
@@ -1859,7 +1859,7 @@ def run_local_inference_owner(directory: Path) -> int:
                 lease_entered=time.perf_counter()
                 add_stage(device_lease_wait_wall_seconds=lease_entered-lease_started,
                           device_lease_wait_count=1,
-                          device_submission_queue_wall_seconds=0.0,
+                          device_submission_queue_wall_seconds=max(0.,lease_started-prepared_at),
                           device_submission_queue_count=1)
                 if not admitted:
                     for _,_,result in group:
@@ -1959,7 +1959,7 @@ def run_local_inference_owner(directory: Path) -> int:
         add_stage(host_plan_cpu_seconds=time.thread_time()-plan_cpu)
         add_stage(batch_assembly_wall_seconds=time.perf_counter()-assembly_started,
                   batch_assembly_count=1)
-        return combined,ids,host_plan,assembly_started
+        return combined,ids,host_plan,assembly_started,time.perf_counter()
 
     for index in range(2):
         threading.Thread(target=fetch_snapshots, daemon=True,
@@ -2422,9 +2422,9 @@ def run_local_inference_owner(directory: Path) -> int:
                 # preparation or a slow policy in the same dispatch wave.
                 while ready and len(active)<len(graph_cache.streams):
                     key,group,slot,prepared=ready.popleft()
-                    combined,ids,host_plan,assembly_started=prepared
+                    combined,ids,host_plan,assembly_started,prepared_at=prepared
                     graph_cache.capture_permitted=not active and not preparing
-                    launch_cohort(key,group,combined,ids,host_plan,assembly_started,slot)
+                    launch_cohort(key,group,combined,ids,host_plan,assembly_started,prepared_at,slot)
                     while retire_wave():
                         pass
                 used_slots={item[6] for item in active.values()}
