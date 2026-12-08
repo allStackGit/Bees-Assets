@@ -676,6 +676,7 @@ class ElasticWanBroker(base.WanActorBroker):
             "typed_trajectory_observation_fields": self.threaded_mode,
             "native_block_trajectory_observations": self.threaded_mode,
             "native_block_observation_metadata": self.threaded_mode,
+            "aligned_trajectory_buffers": self.threaded_mode,
             "experience_pool": self._pool_memory is not None,
             "experience_pool_reserve_bytes": self._pool_memory.reserve if self._pool_memory is not None else 0,
             "mlagents_version": base.EXPECTED_MLAGENTS_VERSION,

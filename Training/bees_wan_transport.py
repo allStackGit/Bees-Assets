@@ -222,6 +222,7 @@ def is_current_self_play_behavior(behavior_id):
 # frame. The learner copies reusable remote shared-memory buffers, but can
 # retain private mappings of immutable local frames through exported arrays.
 _FRAME_MAGIC = b"BEESBUF1"
+_ALIGNED_FRAME_MAGIC = b"BEESBUF2"
 _FRAME_HEADER = struct.Struct("!8sQQ")
 _FRAME_LENGTH = struct.Struct("!Q")
 _MIN_EXTERNAL_BUFFER = 4096
@@ -1238,7 +1239,7 @@ class LocalTrajectoryFrame:
 
 def encode_trajectory_frame(payload, *, typed_actions=False, typed_observations=False,
                             typed_observation_fields=False, local_frame=False,
-                            native_blocks=None,native_metadata=False):
+                            native_blocks=None,native_metadata=False,aligned_buffers=False):
     if native_blocks is None:
         native_blocks = local_frame
     chunks = []
@@ -1271,8 +1272,21 @@ def encode_trajectory_frame(payload, *, typed_actions=False, typed_observations=
         parts = (metadata,)
     else:
         table = b"".join(_FRAME_LENGTH.pack(chunk.nbytes) for chunk in chunks)
-        parts = (_FRAME_HEADER.pack(_FRAME_MAGIC, len(metadata), len(chunks)),
-                 table, metadata, *chunks)
+        if aligned_buffers:
+            # Protocol-5 buffers begin at naturally aligned addresses,
+            # including when borrowed directly from a sealed mmap.
+            parts = [_FRAME_HEADER.pack(_ALIGNED_FRAME_MAGIC,len(metadata),len(chunks)),
+                     table,metadata]
+            offset = _FRAME_HEADER.size+len(table)+len(metadata)
+            for chunk in chunks:
+                padding = (-offset)&7
+                if padding:
+                    parts.append(bytes(padding))
+                parts.append(chunk)
+                offset += padding+chunk.nbytes
+        else:
+            parts = (_FRAME_HEADER.pack(_FRAME_MAGIC, len(metadata), len(chunks)),
+                     table, metadata, *chunks)
     # The local writer copies each external buffer directly into its final
     # sealed backing store, not into a joined Python bytes object first.
     return LocalTrajectoryFrame.create(parts) if local_frame else b"".join(parts)
@@ -1326,11 +1340,13 @@ def decode_trajectory_frame(data, *, own_buffers=False, preserve_compact=False,
         return pickle.loads(data, **kwargs)
 
     view = memoryview(data)
-    if len(view) < len(_FRAME_MAGIC) or view[:len(_FRAME_MAGIC)] != _FRAME_MAGIC:
+    if len(view)<len(_FRAME_MAGIC) or bytes(view[:len(_FRAME_MAGIC)]) not in (
+            _FRAME_MAGIC,_ALIGNED_FRAME_MAGIC):
         return loads(view)
     if len(view) < _FRAME_HEADER.size:
         raise ValueError("Truncated WAN trajectory frame.")
-    _, metadata_bytes, count = _FRAME_HEADER.unpack_from(view)
+    magic, metadata_bytes, count = _FRAME_HEADER.unpack_from(view)
+    aligned = magic==_ALIGNED_FRAME_MAGIC
     table_end = _FRAME_HEADER.size + count * _FRAME_LENGTH.size
     data_start = table_end + metadata_bytes
     if not count or not metadata_bytes or data_start > len(view):
@@ -1340,6 +1356,8 @@ def decode_trajectory_frame(data, *, own_buffers=False, preserve_compact=False,
     lengths = view[_FRAME_HEADER.size:table_end]
     total = data_start
     for (size,) in _FRAME_LENGTH.iter_unpack(lengths):
+        if aligned:
+            total = (total+7)&~7
         if size < _MIN_EXTERNAL_BUFFER or total + size > len(view):
             raise ValueError("Invalid WAN trajectory external buffer length.")
         total += size
@@ -1349,6 +1367,8 @@ def decode_trajectory_frame(data, *, own_buffers=False, preserve_compact=False,
     def buffers():
         offset = data_start
         for (size,) in _FRAME_LENGTH.iter_unpack(lengths):
+            if aligned:
+                offset = (offset+7)&~7
             chunk = view[offset:offset + size]
             # Only the learner mutates its own data or retains it after IPC
             # release. Admission is read-only and retains the original frame.

@@ -4622,6 +4622,7 @@ def _prepare_poca_action_chunk(buffer):
             array = field
         fixed[key] = np.ascontiguousarray(array, dtype=dtype)
     grouped = {}
+    coordinates = None
     for key, dtype in ((BufferKey.GROUP_CONTINUOUS_ACTION, np.float32),
                        (BufferKey.GROUP_DISCRETE_ACTION, np.int64)):
         if key in buffer and len(buffer[key]) == rows:
@@ -4635,10 +4636,12 @@ def _prepare_poca_action_chunk(buffer):
                     # groupmates. Scatter real actions into position-major
                     # storage with one native assignment, preserving row order.
                     padded = np.zeros((maximum,rows,*array.shape[1:]),dtype=dtype)
-                    row_ids = np.repeat(np.arange(rows,dtype=np.int64),lengths)
-                    starts = np.cumsum(lengths,dtype=np.int64)-lengths
-                    positions = np.arange(len(array),dtype=np.int64)-np.repeat(starts,lengths)
-                    padded[positions,row_ids] = array
+                    if coordinates is None or not np.array_equal(coordinates[0],lengths):
+                        row_ids = np.repeat(np.arange(rows,dtype=np.int64),lengths)
+                        starts = np.cumsum(lengths,dtype=np.int64)-lengths
+                        positions = np.arange(len(array),dtype=np.int64)-np.repeat(starts,lengths)
+                        coordinates = (lengths,positions,row_ids)
+                    padded[coordinates[1],coordinates[2]] = array
                     grouped[key] = tuple(padded)
                 else:
                     grouped[key] = ()
@@ -4918,6 +4921,73 @@ def _poca_tensor_cache_nbytes(value) -> int:
     return int(visit(value))
 
 
+def _poca_promote_fixed_scalar_pack(source,promoted,device):
+    """Install one resident scalar backing from the original CPU targets."""
+    from mlagents.torch_utils import torch
+
+    names = [(None,key) for key in ("advantages","movement_activity")]
+    names += [(key,name) for key in ("returns","old_values","old_baselines")
+              for name in source.get(key,{})]
+    fields = []
+    for parent,key in names:
+        owner = source if parent is None else source[parent]
+        value = owner.get(key)
+        if (isinstance(value,torch.Tensor) and value.device.type=="cpu"
+                and value.dtype==torch.float32 and value.ndim==1):
+            fields.append((parent,key,value))
+    if len(fields)<2 or len({len(value) for _,_,value in fields})!=1:
+        return None
+    # All values are immutable for the lifetime of this PPO update.
+    try:
+        host = torch.empty((len(fields),len(fields[0][2])),dtype=torch.float32,
+                           device="cpu",pin_memory=True)
+    except RuntimeError:
+        return None
+    for index,(_,_,value) in enumerate(fields):
+        host[index].copy_(value)
+    packed = transfer_tensor(host,device,non_blocking=True)
+    rows = {}
+    for index,(parent,key,_) in enumerate(fields):
+        owner = promoted if parent is None else promoted[parent]
+        owner[key] = packed[index]
+        rows[id(owner[key])] = index
+    promoted["_resident_scalar_pack"] = (packed,rows)
+    return packed
+
+
+def _poca_promote_cache(cache,device):
+    """Transfer immutable fixed targets once and retain cache field views."""
+    from mlagents.torch_utils import torch
+
+    # Shallow copies of dictionaries permit removing packed fields from
+    # the generic mover without changing the authoritative CPU cache.
+    source = dict(cache)
+    for key in ("returns","old_values","old_baselines"):
+        if key in source:
+            source[key] = dict(source[key])
+    packed_fields = {}
+    try:
+        packed_fields = {key:{} for key in ("returns","old_values","old_baselines")}
+        packed = _poca_promote_fixed_scalar_pack(cache,packed_fields,device)
+    except torch.cuda.OutOfMemoryError:
+        packed = None
+    if packed is None:
+        return _poca_move_cache_tensors(cache,device)
+    for key in ("advantages","movement_activity"):
+        if key in packed_fields:
+            source.pop(key,None)
+    for parent in ("returns","old_values","old_baselines"):
+        for key in packed_fields[parent]:
+            source[parent].pop(key,None)
+    promoted = _poca_move_cache_tensors(source,device)
+    for key,value in packed_fields.items():
+        if key in ("returns","old_values","old_baselines"):
+            promoted.setdefault(key,{}).update(value)
+        else:
+            promoted[key] = value
+    return promoted
+
+
 def _poca_move_cache_tensors(value, device):
     """Recursively move tensor storage, leaving numpy metadata on CPU."""
 
@@ -5095,7 +5165,7 @@ def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
             if 0 < fixed_bytes <= max(0, int(free_bytes) - int(reserve_bytes)):
                 started = time.perf_counter()
                 try:
-                    resident = _poca_move_cache_tensors(fixed, device)
+                    resident = _poca_promote_cache(fixed, device)
                 except torch.cuda.OutOfMemoryError:
                     torch.cuda.empty_cache()
                 else:
@@ -5109,7 +5179,7 @@ def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
 
     started = time.perf_counter()
     try:
-        promoted = _poca_move_cache_tensors(cache, device)
+        promoted = _poca_promote_cache(cache, device)
     except RuntimeError as exc:
         if "out of memory" not in str(exc).lower():
             raise
@@ -5184,7 +5254,7 @@ def _poca_pack_resident_scalar_fields(cache):
     """Keep homogeneous PPO targets contiguous in a single gather source."""
     from mlagents.torch_utils import torch
 
-    if cache is None or cache.get("storage") != "cuda":
+    if cache is None or cache.get("storage") != "cuda" or "_resident_scalar_pack" in cache:
         return
     fields = [(cache, key) for key in ("advantages", "movement_activity")]
     fields += [(cache[key], name) for key in ("returns", "old_values", "old_baselines")
