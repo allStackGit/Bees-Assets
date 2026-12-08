@@ -646,6 +646,7 @@ def write_launchers(output: Path, binary_name: str,
     windows_start = (
         "@echo off\n"
         "setlocal EnableExtensions DisableDelayedExpansion\n"
+        'set "BEES_CALLER_DIR=%CD%"\n'
         # pushd maps an installation on a Windows network share for the
         # lifetime of the launcher, including relative game/tool paths.
         'pushd "%~dp0" || exit /b 1\n'
@@ -716,12 +717,14 @@ def write_launchers(output: Path, binary_name: str,
         launcher.write_text(
             windows_start +
             'if "%~1"=="" (echo Usage: %~nx0 HOST:PORT TOKEN_FILE SIDE [--spectate] 1>&2 & popd & exit /b 2)\n' +
-            'if not exist "%~2" (echo A private player token file is required 1>&2 & popd & exit /b 2)\n' +
+            'set "BEES_TOKEN=%~2"\n' +
+            'if not "%BEES_TOKEN:~1,1%"==":" if not "%BEES_TOKEN:~0,2%"=="\\\\" set "BEES_TOKEN=%BEES_CALLER_DIR%\\%BEES_TOKEN%"\n' +
+            'if not exist "%BEES_TOKEN%" (echo A private player token file is required 1>&2 & popd & exit /b 2)\n' +
             'if not "%~3"=="1" if not "%~3"=="2" (echo SIDE must be 1 or 2 1>&2 & popd & exit /b 2)\n' +
             'if "%~4"=="--spectate" (\n' +
-            f'  ".\\{binary_name}" connect "%~1" --token-file "%~2" --side "%~3" --spectate\n' +
+            f'  ".\\{binary_name}" connect "%~1" --token-file "%BEES_TOKEN%" --side "%~3" --spectate\n' +
             ') else (\n' +
-            f'  ".\\{binary_name}" connect "%~1" --token-file "%~2" --side "%~3"\n' +
+            f'  ".\\{binary_name}" connect "%~1" --token-file "%BEES_TOKEN%" --side "%~3"\n' +
             ')\n' + windows_finish,
             encoding="utf-8", newline="\r\n",
         )
@@ -730,12 +733,14 @@ def write_launchers(output: Path, binary_name: str,
         launcher.write_text(
             "#!/bin/sh\n"
             "set -eu\n"
+            'caller_dir="$PWD"\n'
             'cd "$(dirname "$0")"\n'
             'if [ "$#" -lt 3 ]; then\n'
             '  echo "Usage: $0 HOST:PORT TOKEN_FILE SIDE [--spectate]" >&2\n'
             '  exit 2\n'
             'fi\n'
             'address="$1"; token="$2"; side="$3"; shift 3\n'
+            'case "$token" in /*) ;; *) token="$caller_dir/$token" ;; esac\n'
             f'exec "./{binary_name}" connect "$address" '
             '--token-file "$token" --side "$side" "$@"\n',
             encoding="utf-8", newline="\n",
