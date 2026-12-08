@@ -159,6 +159,7 @@ impl CombatWorld {
         dropped: u8,
         remaining_cooldown: f32,
         enabled: bool,
+        cooldown_at_exact_boundary: bool,
     ) -> Result<(), CombatWorldError> {
         if dropped > MAX_BEACONS || !remaining_cooldown.is_finite() ||
             !(0.0..=COOLDOWN_SECONDS).contains(&remaining_cooldown) ||
@@ -178,7 +179,8 @@ impl CombatWorld {
         };
         runtime.dropped = dropped;
         runtime.remaining_cooldown = remaining_cooldown;
-        runtime.cooldown_at_exact_boundary = false;
+        runtime.cooldown_at_exact_boundary = cooldown_at_exact_boundary &&
+            remaining_cooldown == 0.0;
         runtime.enabled = enabled;
         Ok(())
     }

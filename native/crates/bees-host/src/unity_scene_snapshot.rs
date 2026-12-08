@@ -78,7 +78,7 @@ mod saved_squad_formation;
 mod native_squad_merge;
 pub use saved_squad_formation::{NativeSavedSquadFormation, NativeSquadFormationKind};
 
-const SNAPSHOT_VERSION: u32 = 65;
+const SNAPSHOT_VERSION: u32 = 66;
 
 /// Uranus II scripts six physical MiningAsteroids and then moves each
 /// source-owned collider to a particular location before play. Use the
@@ -874,6 +874,7 @@ struct UnityShipSpecial {
     scout_enabled: bool,
     scout_beacons_dropped: Option<u8>,
     scout_remaining_cooldown_seconds: Option<f32>,
+    scout_cooldown_ready: Option<bool>,
     #[serde(default)]
     striker_bomb_ready: Option<bool>,
     #[serde(default)]
@@ -1008,6 +1009,11 @@ impl UnityShipSpecial {
                     None if schema < 37 => 0.0,
                     _ => return Err(invalid()),
                 };
+                let cooldown_ready = match self.scout_cooldown_ready {
+                    Some(value) if schema >= 66 => value,
+                    None if schema < 66 => true,
+                    _ => return Err(invalid()),
+                };
                 if dropped > 5 || (dropped == 5 && self.scout_enabled) {
                     return Err(invalid());
                 }
@@ -1031,6 +1037,8 @@ impl UnityShipSpecial {
                 { return Err(invalid()); }
                 NativeAuthoredShipSpecial::Scout {
                     enabled: self.scout_enabled, dropped, remaining_cooldown_seconds,
+                    cooldown_at_exact_boundary: remaining_cooldown_seconds == 0.0 &&
+                        !cooldown_ready,
                     beacon: Arc::new(NativeBeaconTemplate {
                     physical: ScoutBeaconSpec {
                         combat_activity: source.combat_activity.map(UnityCombatActivity::convert).transpose()?,
@@ -5625,11 +5633,13 @@ impl NativePhysicalScene {
                 }
                 match &mut new_ship.special {
                     Some(NativeAuthoredShipSpecial::Scout {
-                        enabled, dropped, remaining_cooldown_seconds, ..
+                        enabled, dropped, remaining_cooldown_seconds,
+                        cooldown_at_exact_boundary, ..
                     }) => {
                         *enabled = true;
                         *dropped = 0;
                         *remaining_cooldown_seconds = 0.0;
+                        *cooldown_at_exact_boundary = false;
                     }
                     Some(NativeAuthoredShipSpecial::Queen { minions, initial }) => {
                         *initial = bees_sim::combat_world::QueenSpawnInitialState::fresh(

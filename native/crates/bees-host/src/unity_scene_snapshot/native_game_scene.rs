@@ -1070,6 +1070,7 @@ impl NativePhysicalScene {
                         enabled: *enabled,
                         dropped: 0,
                         remaining_cooldown_seconds: 0.0,
+                        cooldown_at_exact_boundary: false,
                         beacon: Arc::new(template),
                     })
                 },

@@ -39,6 +39,7 @@ pub enum NativeAuthoredShipSpecial {
     Scout {
         beacon: Arc<NativeBeaconTemplate>, enabled: bool,
         dropped: u8, remaining_cooldown_seconds: f32,
+        cooldown_at_exact_boundary: bool,
     },
     Queen { minions: Arc<NativeQueenTemplate>, initial: QueenSpawnInitialState },
 }
@@ -89,7 +90,8 @@ impl NativeAuthoredShipSpecial {
                     id, Arc::new(minions.physical.clone()), initial,
                 )?;
             }
-            Self::Scout { beacon, enabled, dropped, remaining_cooldown_seconds } => {
+            Self::Scout { beacon, enabled, dropped, remaining_cooldown_seconds,
+                cooldown_at_exact_boundary } => {
                 if policy {
                     world.configure_policy_scout(id, beacon.physical.clone())?;
                 } else {
@@ -97,6 +99,7 @@ impl NativeAuthoredShipSpecial {
                 }
                 world.set_authored_scout_runtime(
                     id, dropped, remaining_cooldown_seconds, enabled,
+                    cooldown_at_exact_boundary,
                 )?;
             }
             // Non-policy YellowJacket attacks remain command-owned and

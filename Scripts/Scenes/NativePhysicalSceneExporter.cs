@@ -281,6 +281,7 @@ internal static class NativePhysicalSceneExporter
         public bool scout_enabled;
         public int scout_beacons_dropped;
         public float scout_remaining_cooldown_seconds;
+        public bool scout_cooldown_ready;
         public SourceBeaconTemplate beacon = new SourceBeaconTemplate();
     }
 
@@ -787,7 +788,7 @@ internal static class NativePhysicalSceneExporter
     [Serializable]
     private sealed class PhysicalScene
     {
-        public int schema_version = 65;
+        public int schema_version = 66;
         public SourceTargetingContext targeting_context;
         public int source_frame_count = Time.frameCount;
         // Stage.Pool.ItemCount is the source's shared next-identity
@@ -3440,6 +3441,8 @@ internal static class NativePhysicalSceneExporter
             result.scout_enabled = scout.CanDropBeacons;
             result.scout_beacons_dropped = scout.BeaconsDropped;
             result.scout_remaining_cooldown_seconds = remainingCooldown;
+            result.scout_cooldown_ready = clock - scout.TimeSinceLastBeaconDropped >
+                ConfigData.MinimumDelayPerBeacon;
             result.beacon = ExportBeaconTemplate(ship);
             return result;
         }
