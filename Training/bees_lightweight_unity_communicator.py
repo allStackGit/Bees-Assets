@@ -351,7 +351,8 @@ def _install_arena_rpc_server(arena_count):
 def _run_arena_frames(conn, steps, env, stats, frame, server, worker_id,
                       generation, timer_interval, parameters, analytics):
     """Service ready actions and received observations without env.step()."""
-    from bees_arena_rpc import ArenaFrameCodec
+    from bees_arena_rpc import ArenaFrameCodec, ArenaTransportClosed
+    from mlagents_envs.exception import UnityCommunicationException
     from mlagents_envs.timers import get_timer_root, reset_timers
 
     codec = ArenaFrameCodec(env, stats, server.arena_count)
@@ -379,7 +380,14 @@ def _run_arena_frames(conn, steps, env, stats, frame, server, worker_id,
             response.unity_input.rl_input.side_channel = b"".join(data for _, data in controls)
             control_sent[boundary.arena] = (boundary.sequence, controls[-1][0])
     while True:
-        ready = wait((conn, server.reader))
+        ready = wait((conn, server.reader), timeout=1.0)
+        if not ready:
+            # Unlike env.step(), an arena communicator may legitimately
+            # remain idle while the collector holds all action obligations.
+            # Check actual process exit, not elapsed simulation inactivity.
+            if env._process is not None and env._process.poll() is not None:
+                raise UnityCommunicationException("Tagged Unity player exited.")
+            continue
         if conn in ready:
             command, payload = conn.recv()
             if command == "CLOSE":
@@ -420,7 +428,10 @@ def _run_arena_frames(conn, steps, env, stats, frame, server, worker_id,
             else:
                 raise RuntimeError("Unsupported tagged arena control: " + command)
         if server.reader in ready:
-            boundary, request = server.receive()
+            try:
+                boundary, request = server.receive()
+            except ArenaTransportClosed as exc:
+                raise UnityCommunicationException("Tagged Unity connection closed.") from exc
             delivered = control_sent.pop(boundary.arena, None)
             if delivered is not None:
                 sequence, serial = delivered
