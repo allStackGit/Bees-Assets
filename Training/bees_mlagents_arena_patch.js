@@ -122,6 +122,9 @@ const RPC=`
         private ulong m_BeesArenaCompletedSequence;
         private ulong m_BeesArenaResetSequence;
         private ulong m_BeesControlSerial;
+        private readonly HashSet<int> m_BeesResetArenas = new HashSet<int>();
+        private UnityMessageProto m_BeesResetReply;
+        private int m_BeesTaggedArenaCount;
         private bool m_BeesArenaEnabled;
 
         internal void BeesArenaEnable() { m_BeesArenaEnabled = true; }
@@ -152,7 +155,8 @@ const RPC=`
                     m_BeesTaggedFrames.Values.Select(frame => frame.Call.ResponseAsync))
                     .GetAwaiter().GetResult();
             }
-            else
+            else if (m_BeesResetArenas.Count == 0 ||
+                m_BeesResetArenas.Count != m_BeesTaggedArenaCount)
                 throw new InvalidOperationException("No outstanding exchange for stalled arenas.");
         }
 
@@ -203,9 +207,17 @@ const RPC=`
         }
 
         [UnityEngine.Scripting.Preserve]
+        public void BeesArenaConfigureTagged(int arenaCount)
+        {
+            if (arenaCount < 1 || arenaCount > 16 || m_BeesTaggedArenaCount != 0)
+                throw new InvalidOperationException("Invalid tagged arena population.");
+            m_BeesTaggedArenaCount = arenaCount;
+        }
+
+        [UnityEngine.Scripting.Preserve]
         public void BeesArenaEnterScope(int arena)
         {
-            if (arena < 0 || arena >= 16 || m_BeesCaptureArena != -1 ||
+            if (arena < 0 || arena >= m_BeesTaggedArenaCount || m_BeesCaptureArena != -1 ||
                 m_BeesArenaFrame != null || m_NeedCommunicateThisStep)
                 throw new InvalidOperationException("Cannot enter arena scope with unowned output or a legacy exchange.");
 
@@ -308,6 +320,37 @@ const RPC=`
         [UnityEngine.Scripting.Preserve]
         public bool BeesArenaPollExchange()
         {
+            if (m_BeesTaggedArenaCount != 0)
+            {
+                if (m_BeesResetArenas.Count != m_BeesTaggedArenaCount)
+                    return false;
+                if (m_BeesCaptureArena != -1 || m_BeesTaggedFrames.Count != 0)
+                    throw new InvalidOperationException("Tagged reset must occur between arena sweeps.");
+                // All arenas are parked. Apply process-wide controls and
+                // reset exactly once, never from an arena capture scope.
+                BeesArenaApplyControls(m_BeesResetReply);
+                m_BeesResetReply = null;
+                m_BeesResetArenas.Clear();
+                m_BeesArenaOutputs.Clear();
+                m_BeesGlobalOutput = null;
+                m_LastActionsReceived.Clear();
+                foreach (var list in m_CurrentUnityRlOutput.AgentInfos.Values)
+                    list.Value.Clear();
+                m_OrderedAgentsRequestingDecisions.Clear();
+                m_NeedCommunicateThisStep = false;
+                SideChannelManager.GetSideChannelMessage();
+                SendCommandEvent(CommandProto.Reset);
+                // Reset callbacks may retire old agents. These records
+                // belong to the invalidated epoch, not the new rollout.
+                foreach (var list in m_CurrentUnityRlOutput.AgentInfos.Values)
+                    list.Value.Clear();
+                m_OrderedAgentsRequestingDecisions.Clear();
+                m_LastActionsReceived.Clear();
+                m_NeedCommunicateThisStep = false;
+                SideChannelManager.GetSideChannelMessage();
+                m_BeesArenaResetSequence = checked(m_BeesArenaResetSequence + 1);
+                return true;
+            }
             if (m_BeesArenaFrame == null || !m_BeesArenaFrame.Call.ResponseAsync.IsCompleted)
                 return false;
             var frame = m_BeesArenaFrame;
@@ -344,6 +387,8 @@ const RPC=`
         [UnityEngine.Scripting.Preserve]
         public bool BeesArenaTryCompleteTaggedExchange(int arena, ulong epoch, ulong boundary)
         {
+            if (m_BeesCaptureArena == arena && m_BeesResetArenas.Contains(arena))
+                return false;
             if (m_BeesCaptureArena != arena ||
                 !m_BeesTaggedFrames.TryGetValue(arena, out var frame) ||
                 frame.Epoch != epoch || frame.Boundary != boundary)
@@ -353,10 +398,22 @@ const RPC=`
             m_BeesTaggedFrames.Remove(arena);
             var response = BeesArenaReadReply(frame);
             var input = response.UnityInput.RlInput;
-            // Process-wide reset and quit require a separate control
-            // boundary. Do not mistake either for an arena action reply.
-            if (input.Command == CommandProto.Reset || input.Command == CommandProto.Quit)
-                throw new InvalidOperationException("Unexpected control command in tagged arena RPC.");
+            if (input.Command == CommandProto.Reset)
+            {
+                // RESET acknowledges the observation but never supplies
+                // actions. Keep this arena parked until all replies arrive.
+                if (epoch != m_BeesArenaResetSequence || !m_BeesResetArenas.Add(arena))
+                    throw new InvalidOperationException("Invalid tagged reset acknowledgement.");
+                if (m_BeesResetReply != null &&
+                    (m_BeesResetReply.Header.Message != response.Header.Message ||
+                     !m_BeesResetReply.UnityInput.RlInput.SideChannel.Equals(input.SideChannel)))
+                    throw new InvalidOperationException("Inconsistent tagged reset controls.");
+                m_BeesResetReply = response;
+                UpdateSentActionSpec(frame.Specs);
+                return false;
+            }
+            if (input.Command != CommandProto.Step || m_BeesResetArenas.Count != 0)
+                throw new InvalidOperationException("Unexpected action during tagged reset.");
             BeesArenaApplyControls(response);
             BeesArenaApplyFrameActions(frame, input);
             UpdateSentActionSpec(frame.Specs);
