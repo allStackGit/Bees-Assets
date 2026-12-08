@@ -47,7 +47,13 @@ struct SourceLevel {
     mining: i32,
     supply_capacity: i32,
     #[serde(default)]
+    enemy_reinforcements_option: i32,
+    #[serde(default)]
+    enemy_reinforcement_delay: i32,
+    #[serde(default)]
     enemy_squads: Vec<SourceSquad>,
+    #[serde(default)]
+    enemy_reinforcements: Vec<SourceSquad>,
     #[serde(default)]
     enemy_existing_squads: Vec<i64>,
     #[serde(default)]
@@ -4614,6 +4620,21 @@ fn prepare_freeplay(
         resolve_saved_squads(&mut level.enemy_squads, &level.enemy_existing_squads,
             level.side, files, stage.ship_catalog())?
     };
+    let initial_enemy_squad_count = level.enemy_squads.len();
+    // Unity's LevelConstructor adds these squads to the enemy override roster
+    // only when reinforcement mode is enabled. Keep them in the physical
+    // source roster so the native Level can stage them through its normal
+    // timed reinforcement scheduler rather than deploying them at time zero.
+    let active_reinforcements = level.enemy_reinforcements_option == 1 &&
+        !level.enemy_reinforcements.is_empty();
+    if active_reinforcements {
+        if level.enemy_reinforcements.iter().any(|squad|
+            squad.side != level.side || squad.ships.is_empty())
+        {
+            return Err(invalid("Unity enemy reinforcements must be nonempty squads of the saved enemy faction").into());
+        }
+        level.enemy_squads.extend(level.enemy_reinforcements.iter().cloned());
+    }
     let mut player_squads = player.map(|selection| {
         let mut squads = Vec::new();
         resolve_saved_squads(&mut squads, selection.squad_ids, player_side,
@@ -4765,19 +4786,49 @@ fn prepare_freeplay(
         level.user_starting_position.nonzero_coordinates().unwrap_or(source_map.player_home))?;
     move_fleet(&mut scene_json, &scene, level.side,
         level.ai_starting_position.nonzero_coordinates().unwrap_or(source_map.ai_home))?;
-    let rebuilt = if builtin || level.match_opposition(&scene, &stage).is_err() {
+    let rebuilt = if builtin || active_reinforcements || level.match_opposition(&scene, &stage).is_err() {
         Some(rebuild_fleet(&level.enemy_squads, level.side, &mut scene_json, &scene,
             &stage, config.next_squad_item_id, &layout, donors, !builtin)?)
     } else { None };
     let direct;
-    let opposition = if let Some(plan) = &rebuilt {
+    let all_opposition = if let Some(plan) = &rebuilt {
         document["next_squad_item_id"] = json!(plan.next_squad);
         plan.matches.as_slice()
     } else {
         direct = level.match_opposition(&scene, &stage)?;
         direct.as_slice()
     };
-    let restored_slots = apply_saved_squad_settings(&mut scene_json, opposition)?;
+    if all_opposition.len() < initial_enemy_squad_count {
+        return Err(invalid("native FreePlay template lost an authored enemy squad during reconstruction").into());
+    }
+    let opposition = &all_opposition[..initial_enemy_squad_count];
+    let restored_slots = apply_saved_squad_settings(&mut scene_json, all_opposition)?;
+    if active_reinforcements {
+        let reinforcement_matches = &all_opposition[initial_enemy_squad_count..];
+        if reinforcement_matches.is_empty() {
+            return Err(invalid("enabled Unity reinforcements have no living ships").into());
+        }
+        let delay = if level.enemy_reinforcement_delay > 0 {
+            level.enemy_reinforcement_delay
+        } else {
+            60
+        };
+        let wave = json!({
+            "after_seconds": delay,
+            "squad_item_ids": reinforcement_matches.iter().map(|squad| squad.item_id).collect::<Vec<_>>(),
+            "spawn": null,
+            "entry": null
+        });
+        if !document["levels"][0]["reinforcements"].is_array() {
+            document["levels"][0]["reinforcements"] = json!([]);
+        }
+        let waves = document["levels"][0]["reinforcements"].as_array_mut()
+            .expect("initialized reinforcement list");
+        let insertion = waves.iter().position(|existing|
+            existing["after_seconds"].as_f64().is_some_and(|time| time > f64::from(delay)))
+            .unwrap_or(waves.len());
+        waves.insert(insertion, wave);
+    }
     let player_plan = player_squads.as_ref().map(|squads| {
         let next = rebuilt.as_ref().map_or(config.next_squad_item_id, |plan| plan.next_squad);
         rebuild_fleet(squads, player_side, &mut scene_json, &scene, &stage, next, &layout, donors, !builtin)
