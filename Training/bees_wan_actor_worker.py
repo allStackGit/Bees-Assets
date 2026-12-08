@@ -2746,6 +2746,7 @@ class BrokerClient:
         self._upload_connections = threading.local()
         self._raw_trajectory_upload = False
         self._local_shared_trajectory_upload = False
+        self._local_shared_slab_upload = False
         self._adaptive_trajectory_upload = False
         self._upload_receipts_enabled = False
         self._prepared_poca_behaviors = frozenset()
@@ -2862,6 +2863,10 @@ class BrokerClient:
         self._upload_connections.local_socket = None
         if local is not None:
             local.close()
+        slab_fds = getattr(self._upload_connections,"slab_fds",{})
+        self._upload_connections.slab_fds = {}
+        for fd in slab_fds.values():
+            os.close(fd)
 
     def close(self) -> None:
         self._upload_connections.encoded_cohort = None
@@ -3049,6 +3054,8 @@ class BrokerClient:
         if self._encoding_session != value.get("session_id"):
             self._encoding_session = value.get("session_id")
         self._upload_receipts_enabled = value.get("idempotent_trajectory_upload") is True
+        self._local_shared_slab_upload = (
+            self._local_shared_trajectory_upload and value.get("local_shared_slab_upload") is True)
         self._external_trajectory_buffers = value.get("external_trajectory_buffers") is True
         self._typed_trajectory_actions = value.get("typed_trajectory_actions") is True
         self._typed_trajectory_observations = value.get("typed_trajectory_observations") is True
@@ -3193,7 +3200,8 @@ class BrokerClient:
 
     def _submit_local_frame(self,payload,frame):
         from multiprocessing.connection import Client
-        from multiprocessing.reduction import send_handle
+        from multiprocessing.reduction import send_handle,recv_handle
+        from bees_wan_transport import LocalTrajectoryParts,LocalTrajectoryFrame
         local=self._upload_connections
         started=time.perf_counter()
         try:
@@ -3202,11 +3210,42 @@ class BrokerClient:
                 conn=Client("\0"+os.environ["BEES_LOCAL_UPLOAD_SOCKET"],family="AF_UNIX",
                             authkey=self.token.encode("utf-8"))
                 local.local_socket=conn
-            conn.send((payload["session_id"],_trajectory_step_count(payload["trajectories"]),len(frame)))
-            send_handle(conn,frame.fd,0)
-            if not conn.poll(self.timeout):
-                raise TimeoutError("Local trajectory acknowledgment timed out.")
-            status,detail=conn.recv()
+            steps = _trajectory_step_count(payload["trajectories"])
+            if isinstance(frame,LocalTrajectoryParts):
+                conn.send(("slab",payload["session_id"],steps,len(frame)))
+                if not conn.poll(self.timeout):
+                    raise TimeoutError("Local experience storage reservation timed out.")
+                status,detail = conn.recv()
+                if status=="slab-ready":
+                    identity,offset,new = detail
+                    fds = getattr(local,"slab_fds",None)
+                    if fds is None:
+                        fds = local.slab_fds = {}
+                    if new:
+                        fds[identity] = recv_handle(conn)
+                    frame.write_to(fds[identity],offset)
+                    conn.send(("publish",identity,offset))
+                    if not conn.poll(self.timeout):
+                        raise TimeoutError("Local experience publication timed out.")
+                    status,detail = conn.recv()
+                elif status=="slab-unavailable":
+                    # An allocation/resource failure retains the established
+                    # sealed transfer; the canonical parts need not be encoded again.
+                    fallback = LocalTrajectoryFrame.create(frame.parts)
+                    try:
+                        conn.send((payload["session_id"],steps,len(fallback)))
+                        send_handle(conn,fallback.fd,0)
+                        if not conn.poll(self.timeout):
+                            raise TimeoutError("Local trajectory acknowledgment timed out.")
+                        status,detail=conn.recv()
+                    finally:
+                        fallback.close()
+            else:
+                conn.send((payload["session_id"],steps,len(frame)))
+                send_handle(conn,frame.fd,0)
+                if not conn.poll(self.timeout):
+                    raise TimeoutError("Local trajectory acknowledgment timed out.")
+                status,detail=conn.recv()
         except (EOFError,OSError) as exc:
             self._close_upload_connection()
             raise BrokerUnavailable("Local trajectory broker unavailable.") from exc
@@ -3275,7 +3314,8 @@ class BrokerClient:
                         typed_observation_fields=self._typed_trajectory_observation_fields,
                         local_frame=self._local_shared_trajectory_upload,native_blocks=blocks,
                         native_metadata=blocks and self._native_block_observation_metadata,
-                        aligned_buffers=self._aligned_trajectory_buffers)
+                        aligned_buffers=self._aligned_trajectory_buffers,
+                        local_slab=self._local_shared_slab_upload)
                 return pickle.dumps(wire,protocol=pickle.HIGHEST_PROTOCOL)
 
             # Both paths carry the same block ABI. Only a cohort that

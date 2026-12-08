@@ -112,7 +112,9 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
 
     def session_payload(self):
         return dict(super().session_payload(),
-                    local_shared_trajectory_upload=self._local_listener is not None)
+                    local_shared_trajectory_upload=self._local_listener is not None,
+                    local_shared_slab_upload=(self._local_listener is not None
+                        and getattr(self,"_experience_slabs",None) is not None))
 
     def _accept_local_uploads(self):
         from multiprocessing import AuthenticationError
@@ -128,18 +130,51 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
                              name="bees-local-upload",daemon=True).start()
 
     def _serve_local_uploads(self, conn):
-        from multiprocessing.reduction import recv_handle
-        from bees_wan_transport import LocalTrajectoryFrame, decode_trajectory_frame
+        from multiprocessing.reduction import recv_handle,send_handle
+        from bees_wan_transport import LocalTrajectoryFrame,decode_trajectory_frame
+        announced = set()
         try:
             while not self._closed:
                 request = conn.recv()
+                slab_request = (isinstance(request,tuple) and len(request)==4
+                                and request[0]=="slab")
+                if slab_request:
+                    request = request[1:]
                 if (not isinstance(request,tuple) or len(request)!=3
                         or type(request[1]) is not int or not 0<=request[1]<=100000000
                         or type(request[2]) is not int
                         or not 0<request[2]<=base.MAX_DECOMPRESSED_PAYLOAD_BYTES):
                     raise ValueError("Invalid local trajectory request.")
                 session,steps,size = request
-                frame = LocalTrajectoryFrame.receive(recv_handle(conn),size)
+                if slab_request:
+                    if session!=self.session_id:
+                        conn.send(("session-changed","Local trajectory session changed."))
+                        continue
+                    pool = getattr(self,"_experience_slabs",None)
+                    if pool is None:
+                        conn.send(("slab-unavailable","Shared slab storage unavailable."))
+                        continue
+                    try:
+                        frame = pool.reserve(size)
+                    except (OSError,ValueError):
+                        conn.send(("slab-unavailable","Shared slab allocation refused."))
+                        continue
+                    try:
+                        identity = frame.slab.identity
+                        new = identity not in announced
+                        conn.send(("slab-ready",(identity,frame.offset,new)))
+                        if new:
+                            send_handle(conn,frame.slab.fd,0)
+                            announced.add(identity)
+                        if not conn.poll(120):
+                            raise TimeoutError("Unpublished experience slab reservation.")
+                        if conn.recv()!=("publish",identity,frame.offset):
+                            raise ValueError("Invalid experience slab publication.")
+                    except BaseException:
+                        frame.cancel()
+                        raise
+                else:
+                    frame = LocalTrajectoryFrame.receive(recv_handle(conn),size)
                 admission = None
                 decoder = False
                 mapping = payload = None
@@ -171,7 +206,7 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
                             outcome=("backpressure",reason)
                         else:
                             direct = getattr(self,"retain_decoded_trajectories",False)
-                            mapping=frame.map(private=direct)
+                            mapping = frame.borrow() if slab_request else frame.map(private=direct)
                             payload=decode_trajectory_frame(
                                 mapping,preserve_compact=True,admission_only=not direct,
                                 borrow_local=direct)
@@ -189,9 +224,10 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
                 except (ValueError,RuntimeError) as exc:
                     outcome=("invalid-request",str(exc))
                 finally:
-                    # The admitted queue retains the sealed FD, never the
-                    # decoded Python graph. Dropping the mapping here is
-                    # safe even when a temporary NumPy view owns its lifetime.
+                    # Unpublished or rejected slab leases can return now.
+                    # Published storage follows the decoded array lifetime.
+                    if slab_request:
+                        frame.cancel()
                     payload=mapping=frame=None
                     if admission is not None:
                         self.release_decode_admission(admission)
@@ -580,6 +616,19 @@ class _DirectExperienceWanBroker(_SharedMemoryWanBroker):
     admission limit; the trainer never receives another serialized frame.
     """
     retain_decoded_trajectories = True
+
+    def __init__(self,*args,**kwargs):
+        super().__init__(*args,**kwargs)
+        from bees_wan_transport import LocalExperienceSlabPool
+        self._experience_slabs = (LocalExperienceSlabPool()
+            if self._pool_memory is not None and LocalExperienceSlabPool.supported() else None)
+
+    def close(self):
+        try:
+            super().close()
+        finally:
+            if self._experience_slabs is not None:
+                self._experience_slabs.close()
 
 
 class IsolatedElasticWanBroker:

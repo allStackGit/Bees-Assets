@@ -1155,6 +1155,174 @@ def _typed_observation_reductions(payload, *, typed_fields=False, local_blocks=F
     return reductions
 
 
+LOCAL_EXPERIENCE_SLAB_BYTES = 64 * 1024**2
+
+
+class LocalTrajectoryParts:
+    """Canonical upload arrays retained until their publication is acknowledged.
+
+    No joined bytes or per-upload memory file is made. A retry writes the
+    same immutable parts into a newly leased region.
+    """
+    def __init__(self,parts):
+        self.parts = tuple(memoryview(part).cast("B") for part in parts if len(part))
+        self.size = sum(part.nbytes for part in self.parts)
+
+    def __len__(self):
+        return self.size
+
+    def close(self):
+        self.parts = ()
+
+    def write_to(self,fd,offset):
+        import os
+        import itertools
+        try:
+            maximum = min(1024,max(1,int(os.sysconf("SC_IOV_MAX"))))
+        except (OSError,ValueError):
+            maximum = 16
+        source = iter(self.parts)
+        start = offset
+        while True:
+            views = list(itertools.islice(source,maximum))
+            if not views:
+                break
+            while views:
+                written = os.pwritev(fd,views,offset)
+                if written<=0:
+                    raise OSError("Incomplete shared experience write.")
+                offset += written
+                consumed = 0
+                while consumed<len(views) and written>=len(views[consumed]):
+                    written -= len(views[consumed])
+                    consumed += 1
+                views = views[consumed:]
+                if written:
+                    views[0] = views[0][written:]
+        if offset-start!=self.size:
+            raise OSError("Shared experience extent changed.")
+
+
+class _ExperienceSlab:
+    def __init__(self,identity):
+        import fcntl
+        import mmap
+        import os
+        self.identity = identity
+        self.fd = os.memfd_create("bees-experience-slab",
+                                  os.MFD_CLOEXEC|os.MFD_ALLOW_SEALING)
+        try:
+            os.ftruncate(self.fd,LOCAL_EXPERIENCE_SLAB_BYTES)
+            # Reusable regions cannot be write-sealed. Prevent resizing
+            # instead; only a leased region is writable by its producer.
+            fcntl.fcntl(self.fd,fcntl.F_ADD_SEALS,
+                        fcntl.F_SEAL_SEAL|fcntl.F_SEAL_SHRINK|fcntl.F_SEAL_GROW)
+            self.mapping = mmap.mmap(self.fd,LOCAL_EXPERIENCE_SLAB_BYTES,
+                                     access=mmap.ACCESS_WRITE)
+        except BaseException:
+            os.close(self.fd)
+            raise
+        self.free = [(0,LOCAL_EXPERIENCE_SLAB_BYTES)]
+
+
+class _ExperienceSlabLease:
+    def __init__(self,pool,slab,offset,size,extent):
+        self.pool,self.slab,self.offset = pool,slab,offset
+        self.size,self.extent = size,extent
+        self.borrowed = self.cancelled = False
+
+    def __len__(self):
+        return self.size
+
+    def borrow(self):
+        import ctypes
+        import weakref
+        if self.borrowed or self.cancelled:
+            raise RuntimeError("Experience slab lease was already consumed.")
+        # Every protocol-5 ndarray retains a view of this buffer exporter.
+        # Derived NumPy slices and torch.from_numpy retain that ownership.
+        # Do not recycle the region on receipt, drain, or trajectory dequeue.
+        anchor = (ctypes.c_ubyte*self.size).from_buffer(self.slab.mapping,self.offset)
+        weakref.finalize(anchor,self.pool.release,self.slab,self.offset,self.extent).atexit = False
+        self.borrowed = True
+        return memoryview(anchor).cast("B")
+
+    def cancel(self):
+        if not self.borrowed and not self.cancelled:
+            self.cancelled = True
+            self.pool.release(self.slab,self.offset,self.extent)
+
+
+class LocalExperienceSlabPool:
+    """Learner-owned sparse shared storage, reused after the last array view."""
+
+    def __init__(self):
+        import mmap
+        import threading
+        self.page = mmap.PAGESIZE
+        self.slabs = []
+        self.lock = threading.Lock()
+        self.closed = False
+
+    @staticmethod
+    def supported():
+        import mmap
+        import os
+        return all(hasattr(os,name) for name in ("memfd_create","pwritev")) and hasattr(mmap,"MADV_REMOVE")
+
+    def reserve(self,size):
+        if type(size) is not int or not 0<size<=LOCAL_EXPERIENCE_SLAB_BYTES:
+            raise ValueError("Invalid experience slab extent.")
+        extent = ((size+self.page-1)//self.page)*self.page
+        with self.lock:
+            if self.closed:
+                raise OSError("Experience storage is closed.")
+            for slab in self.slabs:
+                for index,(offset,length) in enumerate(slab.free):
+                    if length>=extent:
+                        if length==extent:
+                            del slab.free[index]
+                        else:
+                            slab.free[index] = (offset+extent,length-extent)
+                        return _ExperienceSlabLease(self,slab,offset,size,extent)
+            slab = _ExperienceSlab(len(self.slabs))
+            self.slabs.append(slab)
+            slab.free = ([(extent,LOCAL_EXPERIENCE_SLAB_BYTES-extent)]
+                         if extent<LOCAL_EXPERIENCE_SLAB_BYTES else [])
+            return _ExperienceSlabLease(self,slab,0,size,extent)
+
+    def release(self,slab,offset,extent):
+        import mmap
+        with self.lock:
+            if self.closed:
+                return
+            # Drop physical pages, not just allocator ownership. An idle
+            # slab must not retain the reservoir's previous RAM high-water.
+            try:
+                slab.mapping.madvise(mmap.MADV_REMOVE,offset,extent)
+            except OSError:
+                pass
+            spans = sorted((*slab.free,(offset,extent)))
+            merged = []
+            for start,length in spans:
+                if merged and merged[-1][0]+merged[-1][1]==start:
+                    first,previous = merged[-1]
+                    merged[-1] = (first,previous+length)
+                else:
+                    merged.append((start,length))
+            slab.free = merged
+
+    def close(self):
+        import os
+        with self.lock:
+            self.closed = True
+            slabs,self.slabs = self.slabs,[]
+            for slab in slabs:
+                os.close(slab.fd)
+                # A borrowed ndarray may still own the mmap after shutdown.
+                # Its exporter controls the mapping's remaining lifetime.
+
+
 class LocalTrajectoryFrame:
     """Own an immutable Linux memfd until admission/learner handoff ends.
 
@@ -1246,7 +1414,8 @@ class LocalTrajectoryFrame:
 
 def encode_trajectory_frame(payload, *, typed_actions=False, typed_observations=False,
                             typed_observation_fields=False, local_frame=False,
-                            native_blocks=None,native_metadata=False,aligned_buffers=False):
+                            native_blocks=None,native_metadata=False,aligned_buffers=False,
+                            local_slab=False):
     if native_blocks is None:
         native_blocks = local_frame
     chunks = []
@@ -1296,7 +1465,14 @@ def encode_trajectory_frame(payload, *, typed_actions=False, typed_observations=
                      table, metadata, *chunks)
     # The local writer copies each external buffer directly into its final
     # sealed backing store, not into a joined Python bytes object first.
-    return LocalTrajectoryFrame.create(parts) if local_frame else b"".join(parts)
+    if local_frame:
+        if local_slab:
+            upload = LocalTrajectoryParts(parts)
+            if len(upload)<=LOCAL_EXPERIENCE_SLAB_BYTES:
+                return upload
+            return LocalTrajectoryFrame.create(upload.parts)
+        return LocalTrajectoryFrame.create(parts)
+    return b"".join(parts)
 
 
 def decode_trajectory_frame(data, *, own_buffers=False, preserve_compact=False,
