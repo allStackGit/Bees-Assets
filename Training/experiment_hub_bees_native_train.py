@@ -1795,11 +1795,13 @@ def main():
     if learner_gpu_env:
         child_env.pop('CUDA_VISIBLE_DEVICES', None)
         child_env.update(learner_gpu_env)
-    # Inference-limited actor pipelines use independent physical devices.
-    # Do not introduce a second inference owner or lend the inference
-    # device to PPO while optimizing the observation/action critical path.
+    # Keep PPO on its dedicated device. For adaptive two-device jobs,
+    # qualify inference-only borrowing against measured learner throughput.
+    # Never lend the dedicated inference device to PPO in this search.
     dual_enabled = bool(dual_learner_env and actor_pipeline)
-    overflow_enabled = False
+    overflow_enabled = (dual_enabled and bool(job.get("auto_envs"))
+                        and job.get("inference_device")=="separate"
+                        and sys.platform.startswith("linux"))
     gpu_lock = root/"learner-gpu"
     secondary_share_path = root/"secondary-learner-share"
     for key in ("BEES_LEARNER_GPU_LOCK","BEES_SECONDARY_LEARNER_GPU_LOCK",
@@ -1807,7 +1809,11 @@ def main():
         child_env.pop(key,None)
     if dual_enabled:
         secondary_share_path.write_text("0\n",encoding="ascii")
-        log("[Bees GPU allocation] dedicated inference and PPO devices; no borrowing",flush=True)
+        if overflow_enabled:
+            child_env["BEES_LEARNER_GPU_LOCK"]=str(gpu_lock)
+            log("[Bees GPU allocation] dedicated PPO; qualify idle learner inference borrowing",flush=True)
+        else:
+            log("[Bees GPU allocation] dedicated inference and PPO devices; no borrowing",flush=True)
     capacity_lock = root/"capacity-trial.lock"
     if native_wan:
         child_env["BEES_CAPACITY_TRIAL_LOCK"]=str(capacity_lock)
@@ -1953,7 +1959,7 @@ def main():
     # Trial IDs encode (secondary optimizer share, overflow collector count).
     # Keep the old count-based state machine and use a single atomic route
     # decision for the pair. IDs are internal, not environment counts.
-    gpu_shares=(0,50,25,75) if overflow_enabled else (0,)
+    gpu_shares=(0,)
     gpu_route_width=collectors+1
     def decode_gpu_route(index):
         share_index, overflow_count=divmod(index,gpu_route_width)
