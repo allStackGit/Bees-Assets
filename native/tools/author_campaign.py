@@ -26,6 +26,7 @@ from carrier_family import (
     carrier_parent_id, source_carrier_groups, squad_members, has_policy,
     stationary_fleet_source,
 )
+from native_campaign_catalog import load_original_campaign_catalog
 
 
 # Source CampaignMissionCatalog.cs is the original persisted level index.
@@ -54,20 +55,12 @@ def bind_original_campaign(args):
     This is only source selection; BattleCatalog still validates each
     original mission, all branch variants and physical FleetShip lineage.
     """
-    source = Path(__file__).resolve().parents[2] / (
-        "Scripts/Levels/CampaignMissionCatalog.cs"
-    )
-    definitions = [
-        (int(index), name, int(map_index), setup_method) for index, name, map_index, setup_method in re.findall(
-            r'new MissionDefinition\(\s*(\d+)\s*,\s*"([^"]+)"\s*,\s*(\d+)\s*,\s*nameof\(Level\.([A-Za-z0-9_]+)\)',
-            source.read_text(encoding="utf-8"),
-        )
-    ]
+    definitions = load_original_campaign_catalog()
     expected = [
         (index, name, map_index) for index, (name, _, map_index)
         in enumerate(ORIGINAL_CAMPAIGN_LEVELS)
     ]
-    actual = [(index, name, map_index) for index, name, map_index, _ in definitions]
+    actual = [(row["id"], row["name"], row["map_index"]) for row in definitions]
     if actual != expected or len(definitions) != len(ORIGINAL_CAMPAIGN_LEVELS):
         raise ValueError("the original persisted campaign IDs, maps, or order changed")
     expected_setups = [
@@ -77,7 +70,7 @@ def bind_original_campaign(args):
         "Titania1MinesweeperCampaign", "Titania2BeenocularsCampaign",
         "Uranus1OnTheOffensive", "Uranus2OnTheDefensive", "Uranus3ANewThreat",
     ]
-    if [setup for _, _, _, setup in definitions] != expected_setups:
+    if [row["setup_method"] for row in definitions] != expected_setups:
         raise ValueError("the original campaign setup methods changed")
     if len(args.mission) != len(ORIGINAL_CAMPAIGN_LEVELS) or args.player_side != 2:
         raise ValueError(

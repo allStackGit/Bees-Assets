@@ -22,6 +22,7 @@ from native_release_stock import (
     CARRIER_STOCK_KEYS, stock_collision_matrix, stock_configuration, stock_starting_settings,
 )
 from native_training_artifacts import atomic_json, file_sha256, sync_directory
+from native_campaign_catalog import load_original_campaign_catalog
 
 
 @dataclass(frozen=True)
@@ -178,19 +179,13 @@ def source_capture_path(
 
 def validate_original_campaign_sources(configuration: dict, sources: list[Path]) -> None:
     """Reject wrong or reordered original missions before native authoring work."""
-    catalog_path = Path(__file__).resolve().parents[2] / "Scripts/Levels/CampaignMissionCatalog.cs"
-    definitions = [
-        (int(index), name, int(map_index))
-        for index, name, map_index in re.findall(
-            r'new MissionDefinition\(\s*(\d+)\s*,\s*"([^"]+)"\s*,\s*(\d+)',
-            catalog_path.read_text(encoding="utf-8"),
-        )
-    ]
-    if (len(definitions) != 12 or
-            [index for index, _, _ in definitions] != list(range(12)) or
-            len(configuration["missions"]) != len(definitions)):
+    definitions = load_original_campaign_catalog()
+    if len(configuration["missions"]) != len(definitions):
         raise ValueError("original CampaignMissionCatalog no longer matches the twelve-mission authoring contract")
-    for source, (mission_id, name, map_index) in zip(sources, definitions):
+    for source, definition in zip(sources, definitions):
+        mission_id, name, map_index = (
+            definition["id"], definition["name"], definition["map_index"]
+        )
         snapshot = json.loads(source.read_text(encoding="utf-8"))
         context = snapshot.get("targeting_context") if isinstance(snapshot, dict) else None
         if (not isinstance(snapshot, dict) or
@@ -593,20 +588,7 @@ def publish_original_campaign(collection: Path, options_file: Path, stock_assets
     missions = receipt.get("missions")
     if not isinstance(missions, list) or len(missions) != 12:
         raise ValueError("full original campaign requires all twelve source missions")
-    catalog_file = (
-        Path(__file__).resolve().parents[2] /
-        "Scripts/Levels/CampaignMissionCatalog.cs"
-    )
-    definitions = [
-        (int(index), name, int(map_index))
-        for index, name, map_index in re.findall(
-            r'new MissionDefinition\(\s*(\d+)\s*,\s*"([^"]+)"\s*,\s*(\d+)',
-            catalog_file.read_text(encoding="utf-8"),
-        )
-    ]
-    if (len(definitions) != 12 or
-            [index for index, _, _ in definitions] != list(range(12))):
-        raise ValueError("original Unity campaign level catalog has changed")
+    definitions = load_original_campaign_catalog()
     mission_paths = []
     for index, row in enumerate(missions):
         path = (collection / row["run"]).resolve(strict=True)
@@ -617,7 +599,10 @@ def publish_original_campaign(collection: Path, options_file: Path, stock_assets
                 file_sha256(physical) != row["scene_sha256"]):
             raise ValueError("original campaign Level changed since source collection")
         snapshot = json.loads(physical.read_text(encoding="utf-8"))
-        mission_id, name, map_index = definitions[index]
+        definition = definitions[index]
+        mission_id, name, map_index = (
+            definition["id"], definition["name"], definition["map_index"]
+        )
         if (snapshot.get("source_level_options_id") != mission_id or
                 snapshot.get("source_level_options_name") != name or
                 snapshot.get("source_level_map_index") != map_index or
