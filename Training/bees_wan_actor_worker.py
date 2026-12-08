@@ -918,10 +918,34 @@ class _InferenceGraphCache:
         ready_cached = [i for i in cached if i in idle]
         # Under saturation prefer an already captured lane to generating
         # extra graph pools that cannot increase simultaneous execution.
-        self.lane = (ready_cached or idle or cached or order)[0]
+        # When a capture boundary has been admitted, select the lane
+        # whose repeated misses earned it. Round-robin would otherwise
+        # spread the candidate visits across unrelated static addresses.
+        hot = [i for i in idle if self.candidates.get((id(policy),layout,i),0)>=7]
+        self.lane = (ready_cached or (hot if self.capture_permitted else [])
+                     or idle or cached or order)[0]
         self.next_lane = (self.lane+1)%len(self.streams)
         self.stream = self.streams[self.lane]
         return self.stream
+
+    def capture_due(self, policy, prepared):
+        """A repeatedly used layout must not require an accidentally idle GPU."""
+        if (not self.enabled or prepared is None or not prepared[0]
+                or time.monotonic()<self.next_capture_at
+                or len(self.entries)>=self.max_entries
+                or self.torch.cuda.memory_reserved()>self.max_reserved):
+            return False
+        host_plan=prepared[2]
+        if host_plan is None:
+            return False
+        layout=host_plan.layout if hasattr(host_plan,"layout") else host_plan[-1]
+        if layout is None:
+            return False
+        keys=[(id(policy),layout,i) for i in range(len(self.streams))]
+        # Do not interrupt active work just to replicate an existing graph
+        # on another lane. Only missing, demonstrably hot layouts qualify.
+        return (not any(key in self.entries for key in keys)
+                and any(self.candidates.get(key,0)>=7 for key in keys))
 
     def synchronize(self):
         for stream in self.streams:
@@ -2420,9 +2444,21 @@ def run_local_inference_owner(directory: Path) -> int:
                             respond(result,error=exc)
                 # Launch any ready plan instead of waiting for the oldest
                 # preparation or a slow policy in the same dispatch wave.
+                capture_waiting=False
                 while ready and len(active)<len(graph_cache.streams):
-                    key,group,slot,prepared=ready.popleft()
+                    key,group,slot,prepared=ready[0]
                     combined,ids,host_plan,assembly_started,prepared_at=prepared
+                    if graph_cache.capture_due(policies[key],host_plan):
+                        # Stop admitting new preparation briefly and let
+                        # outstanding host plans and GPU events retire.
+                        # Capture can then occur safely even under sustained
+                        # demand, rather than falling back to eager forever.
+                        if preparing:
+                            capture_waiting=True
+                            break
+                        while retire_wave(wait=True):
+                            pass
+                    ready.popleft()
                     graph_cache.capture_permitted=not active and not preparing
                     launch_cohort(key,group,combined,ids,host_plan,assembly_started,prepared_at,slot)
                     while retire_wave():
@@ -2430,7 +2466,8 @@ def run_local_inference_owner(directory: Path) -> int:
                 used_slots={item[6] for item in active.values()}
                 used_slots.update(item[2] for item in preparing.values())
                 used_slots.update(item[2] for item in ready)
-                while work and len(preparing)+len(ready)<preparation_width:
+                while (work and not capture_waiting
+                       and len(preparing)+len(ready)<preparation_width):
                     slot=next((i for i in range(len(input_slots)) if i not in used_slots),None)
                     if slot is None:
                         break
