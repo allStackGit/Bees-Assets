@@ -143,15 +143,50 @@ def validate_existing_challenge(output, max_squad_size):
     catalog, library, _, _ = assembler.assemble(
         output.resolve(), None, None, max_squad_size,
     )
+    catalog_upgrade = False
     for name, expected in (
         ("challenge.catalog.json", catalog),
         ("library.json", library),
     ):
         path = output / name
-        if path.is_symlink() or not path.is_file() or (
-                json.loads(path.read_text(encoding="utf-8")) != expected):
+        if path.is_symlink() or not path.is_file():
             raise ValueError(
                 f"published Challenge contains a changed or incomplete {name}")
+        actual = json.loads(path.read_text(encoding="utf-8"))
+        if actual == expected:
+            continue
+        if name == "challenge.catalog.json":
+            previous_catalog = json.loads(json.dumps(expected))
+            for battle in previous_catalog["battles"]:
+                battle["mission"].pop("level_details", None)
+            if actual == previous_catalog:
+                catalog_upgrade = True
+                continue
+        raise ValueError(
+            f"published Challenge contains a changed or incomplete {name}")
+    if catalog_upgrade:
+        path = output / "challenge.catalog.json"
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=output,
+                prefix=".challenge-catalog-", suffix=".json", delete=False,
+            ) as stream:
+                temporary = Path(stream.name)
+                json.dump(catalog, stream, indent=2, ensure_ascii=False)
+                stream.write("\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, path)
+            if hasattr(os, "O_DIRECTORY"):
+                directory_fd = os.open(output, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
+        finally:
+            if temporary is not None and temporary.exists():
+                temporary.unlink()
     return catalog
 
 
