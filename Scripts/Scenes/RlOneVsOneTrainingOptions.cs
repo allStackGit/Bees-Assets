@@ -49,6 +49,8 @@ internal sealed class RlOneVsOneTrainingOptions
     internal const string HumanShipTypesFlag = "--rl-human-ship-types";
     internal const string MatchupModeFlag = "--rl-matchup-mode";
     internal const string CollisionAsteroidSpawnSecondsFlag = "--rl-collision-asteroid-spawn-seconds";
+    internal const string CollisionAsteroidSpawnSecondsMinimumFlag = "--rl-collision-asteroid-spawn-seconds-min";
+    internal const string CollisionAsteroidSpawnSecondsMaximumFlag = "--rl-collision-asteroid-spawn-seconds-max";
     internal const string StaticObstaclesFlag = "--rl-static-obstacles";
     internal const string MiningAsteroidsFlag = "--rl-mining-asteroids";
     internal const string CommunicationLoggingFlag = "--rl-log-communications";
@@ -167,7 +169,16 @@ internal sealed class RlOneVsOneTrainingOptions
             (teamId == 0 && AgentMovementDisabled) ||
             (teamId == 1 && OpponentMovementDisabled);
     }
+    private bool _collisionAsteroidSpawnSecondsSpecified;
+    private float? _collisionAsteroidSpawnSecondsMinimum;
+    private float? _collisionAsteroidSpawnSecondsMaximum;
+    // Preserve existing activation checks: zero means disabled, otherwise
+    // this property holds the minimum interval of the validated range.
     internal float CollisionAsteroidSpawnSeconds { get; private set; }
+    internal float CollisionAsteroidSpawnSecondsMinimum => _collisionAsteroidSpawnSecondsMinimum ?? CollisionAsteroidSpawnSeconds;
+    internal float CollisionAsteroidSpawnSecondsMaximum => _collisionAsteroidSpawnSecondsMaximum ?? CollisionAsteroidSpawnSeconds;
+    internal bool HasVariableCollisionAsteroidSpawnInterval =>
+        CollisionAsteroidSpawnSecondsMinimum != CollisionAsteroidSpawnSecondsMaximum;
     internal bool StaticObstaclesEnabled { get; private set; }
     internal bool MiningAsteroidsEnabled { get; private set; }
     internal bool CommunicationLoggingEnabled { get; private set; }
@@ -319,6 +330,15 @@ internal sealed class RlOneVsOneTrainingOptions
             else if (TryReadOption(argument, CollisionAsteroidSpawnSecondsFlag, args, ref i, out value))
             {
                 options.CollisionAsteroidSpawnSeconds = ParseFloat(value, CollisionAsteroidSpawnSecondsFlag);
+                options._collisionAsteroidSpawnSecondsSpecified = true;
+            }
+            else if (TryReadOption(argument, CollisionAsteroidSpawnSecondsMinimumFlag, args, ref i, out value))
+            {
+                options._collisionAsteroidSpawnSecondsMinimum = ParseFloat(value, CollisionAsteroidSpawnSecondsMinimumFlag);
+            }
+            else if (TryReadOption(argument, CollisionAsteroidSpawnSecondsMaximumFlag, args, ref i, out value))
+            {
+                options._collisionAsteroidSpawnSecondsMaximum = ParseFloat(value, CollisionAsteroidSpawnSecondsMaximumFlag);
             }
             else if (TryReadBooleanOption(argument, StaticObstaclesFlag, args, ref i, out bool staticObstacles))
             {
@@ -407,9 +427,11 @@ internal sealed class RlOneVsOneTrainingOptions
         string mapDescription = HasMapSizeRange
             ? $"map_size_range={FormatFloat(_mapSizeMinimum)}..{FormatFloat(_mapSizeMaximum)}"
             : $"map_size={FormatFloat(_mapSize)}";
-        string collisionAsteroidDescription = CollisionAsteroidSpawnSeconds > 0f
-            ? $"{FormatFloat(CollisionAsteroidSpawnSeconds)}s"
-            : "off";
+        string collisionAsteroidDescription = HasVariableCollisionAsteroidSpawnInterval
+            ? $"{FormatFloat(CollisionAsteroidSpawnSecondsMinimum)}..{FormatFloat(CollisionAsteroidSpawnSecondsMaximum)}s"
+            : CollisionAsteroidSpawnSeconds > 0f
+                ? $"{FormatFloat(CollisionAsteroidSpawnSeconds)}s"
+                : "off";
         return $"health_ratio={FormatFloat(HealthRatio)} {mapDescription} " +
                $"initial_engagement_distance={FormatFloat(InitialEngagementDistance)} " +
                $"episode_timeout={EpisodeTimeoutSeconds}s ships_per_side={(HasVariableShipCount ? $"{ShipsPerSideMinimum}..{ShipsPerSideMaximum}" : ShipsPerSide.ToString())} " +
@@ -534,6 +556,20 @@ internal sealed class RlOneVsOneTrainingOptions
         if (DecisionPeriod <= 0)
         {
             throw new ArgumentException($"{DecisionPeriodFlag} must be a positive whole number of physics steps.");
+        }
+        if (_collisionAsteroidSpawnSecondsMinimum.HasValue != _collisionAsteroidSpawnSecondsMaximum.HasValue ||
+            (_collisionAsteroidSpawnSecondsSpecified && _collisionAsteroidSpawnSecondsMinimum.HasValue))
+            throw new ArgumentException("Set both collision asteroid spawn interval bounds, or one fixed interval.");
+        if (_collisionAsteroidSpawnSecondsMinimum.HasValue)
+        {
+            float minimum = CollisionAsteroidSpawnSecondsMinimum;
+            float maximum = CollisionAsteroidSpawnSecondsMaximum;
+            if (float.IsNaN(minimum) || float.IsInfinity(minimum) ||
+                float.IsNaN(maximum) || float.IsInfinity(maximum) ||
+                minimum < 0f || maximum < minimum || maximum > 86400f ||
+                (minimum == 0f && maximum != 0f))
+                throw new ArgumentException("Collision asteroid intervals must be ordered positive seconds up to 86400, or both zero to disable.");
+            CollisionAsteroidSpawnSeconds = minimum;
         }
         if (float.IsNaN(CollisionAsteroidSpawnSeconds) ||
             float.IsInfinity(CollisionAsteroidSpawnSeconds) ||

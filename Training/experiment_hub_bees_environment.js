@@ -19,7 +19,8 @@ const fields=Object.freeze([
     field('episode_timeout','Episode timeout (seconds)','integer',120,1,86400),
     field('decision_period','Physics steps per decision','integer',5,1,1000),
     {...field('matchup_mode','Matchup selection','enum','fixed'),options:['fixed','sampled']},
-    field('collision_asteroid_spawn_seconds','Collision asteroid spawn interval (0 disables)','number',0,0,86400),
+    field('collision_asteroid_spawn_seconds_min','Minimum collision asteroid spawn interval (seconds)','number',0,0,86400),
+    field('collision_asteroid_spawn_seconds_max','Maximum collision asteroid spawn interval (seconds; both 0 disables)','number',0,0,86400),
     field('static_obstacles','Static obstacles','boolean',false),
     field('mining_asteroids','Mining asteroids','boolean',false),
     field('disable_movement','Disable movement for both teams','boolean',false),
@@ -36,7 +37,9 @@ const legacyLoggingFields=[
 ];
 const flagFor=f=>'--rl-'+f.key.split('.')[1].replaceAll('_','-');
 const legacyLoggingFlags=new Set(legacyLoggingFields.map(flagFor));
-const byFlag=new Map([...fields,...legacyLoggingFields].map(f=>[flagFor(f),f]));
+const byFlag=new Map([...fields,...legacyLoggingFields,
+    field('collision_asteroid_spawn_seconds','Collision asteroid spawn interval','number',0,0,86400)]
+    .map(f=>[flagFor(f),f]));
 function stripMetricLoggingArgs(args) {
     if(!Array.isArray(args))return args;
     return args.filter(arg=>typeof arg!=='string'||!legacyLoggingFlags.has(arg.split('=')[0].toLowerCase()));
@@ -90,6 +93,12 @@ function validateEnvironmentArgs(args=[]) {
     if((lo===undefined)!==(hi===undefined)||lo!==undefined&&(
         lo>hi||values.has('--rl-map-size')))
         throw Error('Set both map range endpoints in ascending order, or one fixed map size.');
+    const asteroidMin=values.get('--rl-collision-asteroid-spawn-seconds-min');
+    const asteroidMax=values.get('--rl-collision-asteroid-spawn-seconds-max');
+    if((asteroidMin===undefined)!==(asteroidMax===undefined)||asteroidMin!==undefined&&(
+        asteroidMin>asteroidMax||asteroidMin===0&&asteroidMax!==0||
+        values.has('--rl-collision-asteroid-spawn-seconds')))
+        throw Error('Set both collision asteroid interval bounds to ordered positive seconds (or both zero), or one fixed interval.');
     const mode=values.get('--rl-matchup-mode')??'fixed';
     const shipMin=values.get('--rl-ships-per-side-min'),shipMax=values.get('--rl-ships-per-side-max');
     if((shipMin===undefined)!==(shipMax===undefined)||shipMin!==undefined&&(
@@ -133,6 +142,11 @@ function mergeEnvironmentArgs(base,overrides) {
         throw Error('A curriculum stage cannot set both a fixed ship count and a ship count range.');
     if(changes.has(shipFixed)){flags.delete(shipLo);flags.delete(shipHi);}
     if(changes.has(shipLo)||changes.has(shipHi))flags.delete(shipFixed);
+    const asteroidFixed='--rl-collision-asteroid-spawn-seconds',asteroidLo=asteroidFixed+'-min',asteroidHi=asteroidFixed+'-max';
+    if(changes.has(asteroidFixed)&&(changes.has(asteroidLo)||changes.has(asteroidHi)))
+        throw Error('A curriculum stage cannot set both a fixed asteroid interval and an interval range.');
+    if(changes.has(asteroidFixed)){flags.delete(asteroidLo);flags.delete(asteroidHi);}
+    if(changes.has(asteroidLo)||changes.has(asteroidHi))flags.delete(asteroidFixed);
     for(const [key,arg] of changes)flags.set(key,arg);
     return validateEnvironmentArgs([...flags.values()]);
 }

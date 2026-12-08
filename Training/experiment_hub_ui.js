@@ -5235,7 +5235,9 @@ document.addEventListener('DOMContentLoaded', () => {
         const find=name=>args.find(arg=>arg.split('=')[0].toLowerCase()===name);
         const existing=find(flag)||
             (['--rl-map-size-min','--rl-map-size-max'].includes(flag)?find('--rl-map-size'):
-            ['--rl-ships-per-side-min','--rl-ships-per-side-max'].includes(flag)?find('--rl-ships-per-side'):null);
+            ['--rl-ships-per-side-min','--rl-ships-per-side-max'].includes(flag)?find('--rl-ships-per-side'):
+            ['--rl-collision-asteroid-spawn-seconds-min','--rl-collision-asteroid-spawn-seconds-max'].includes(flag)?
+                find('--rl-collision-asteroid-spawn-seconds'):null);
         if(!existing)return field.default;
         const index=existing.indexOf('=');
         const raw=index<0?'true':existing.slice(index+1);
@@ -5299,6 +5301,13 @@ document.addEventListener('DOMContentLoaded', () => {
             }
             if(changes.has('--rl-ships-per-side-min')||changes.has('--rl-ships-per-side-max'))
                 inherited.delete('--rl-ships-per-side');
+            const asteroidFixed='--rl-collision-asteroid-spawn-seconds';
+            if(changes.has(asteroidFixed)){
+                inherited.delete(asteroidFixed+'-min');
+                inherited.delete(asteroidFixed+'-max');
+            }
+            if(changes.has(asteroidFixed+'-min')||changes.has(asteroidFixed+'-max'))
+                inherited.delete(asteroidFixed);
             for(const [key,arg] of changes)inherited.set(key,arg);
             const end=start+stage.steps;
             rows[i].querySelector('[data-stage-preview]').textContent=
@@ -5565,13 +5574,17 @@ document.addEventListener('DOMContentLoaded', () => {
             const fixed='--rl-map-size',lo='--rl-map-size-min',hi='--rl-map-size-max';
             const shipFixed='--rl-ships-per-side',shipLo='--rl-ships-per-side-min',shipHi='--rl-ships-per-side-max';
             const hasShipRange=beesEnv.has(shipLo)&&beesEnv.has(shipHi);
+            const asteroidFixed='--rl-collision-asteroid-spawn-seconds',asteroidLo=asteroidFixed+'-min',asteroidHi=asteroidFixed+'-max';
+            const hasAsteroidRange=beesEnv.has(asteroidLo)&&beesEnv.has(asteroidHi);
             const existing=new Set(previous.map(arg=>arg.split('=')[0].toLowerCase()));
             const args=previous.filter(arg=>{
                 const flag=arg.split('=')[0].toLowerCase();
-                return !beesEnv.has(flag)&&flag!==fixed&&(!hasShipRange||flag!==shipFixed);
+                return !beesEnv.has(flag)&&flag!==fixed&&(!hasShipRange||flag!==shipFixed)&&
+                    (!hasAsteroidRange||flag!==asteroidFixed);
             });
             for(const [flag,{value,field}] of beesEnv) {
-                if(flag===lo||flag===hi||hasShipRange&&(flag===shipLo||flag===shipHi))continue;
+                if(flag===lo||flag===hi||hasShipRange&&(flag===shipLo||flag===shipHi)||
+                    hasAsteroidRange&&(flag===asteroidLo||flag===asteroidHi))continue;
                 if(value!==field.default||existing.has(flag))args.push(flag+'='+String(value));
             }
             const min=beesEnv.get(lo)?.value,max=beesEnv.get(hi)?.value;
@@ -5587,6 +5600,14 @@ document.addEventListener('DOMContentLoaded', () => {
                 if(min!==max)args.push(shipLo+'='+min,shipHi+'='+max);
                 else if(min!==1||existing.has(shipFixed)||existing.has(shipLo)||existing.has(shipHi))
                     args.push(shipFixed+'='+min);
+            }
+            if(hasAsteroidRange) {
+                const min=beesEnv.get(asteroidLo).value,max=beesEnv.get(asteroidHi).value;
+                if(min>max||min===0&&max!==0)
+                    throw Error('Set ordered positive collision asteroid spawn intervals, or both zero to disable.');
+                if(min!==max)args.push(asteroidLo+'='+min,asteroidHi+'='+max);
+                else if(min!==0||existing.has(asteroidFixed)||existing.has(asteroidLo)||existing.has(asteroidHi))
+                    args.push(asteroidFixed+'='+min);
             }
             for(const input of $('hub-design-editor').querySelectorAll('[data-bees-roster]')) {
                 const flag=input.dataset.beesRoster;

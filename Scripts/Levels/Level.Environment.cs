@@ -425,10 +425,17 @@ namespace Assets.Scripts.Levels
 
                 if (global::RlOneVsOneTrainingBootstrap.IsActiveFor(Stage))
                 {
-                    float spawnSeconds = global::RlOneVsOneTrainingBootstrap.OptionsFor(this).CollisionAsteroidSpawnSeconds;
-                    if (spawnSeconds > 0f)
+                    var options = global::RlOneVsOneTrainingBootstrap.OptionsFor(this);
+                    if (options.CollisionAsteroidSpawnSeconds > 0f)
                     {
-                        _asteroidSpawnTimer.Reuse(spawnSeconds, SpawnAsteroid, true);
+                        if (options.HasVariableCollisionAsteroidSpawnInterval)
+                        {
+                            _asteroidSpawnTimer.Reuse(SampleRlAsteroidSpawnInterval(options), SpawnRlRangedAsteroid, true);
+                        }
+                        else
+                        {
+                            _asteroidSpawnTimer.Reuse(options.CollisionAsteroidSpawnSeconds, SpawnAsteroid, true);
+                        }
                         AddTimer(_asteroidSpawnTimer);
                     }
                 }
@@ -517,6 +524,25 @@ namespace Assets.Scripts.Levels
         }
 
         private ScaledTimer _asteroidSpawnTimer = new ScaledTimer();
+        private System.Random _rlAsteroidIntervalRandom;
+
+        private float SampleRlAsteroidSpawnInterval(global::RlOneVsOneTrainingOptions options)
+        {
+            if (_rlAsteroidIntervalRandom == null)
+                _rlAsteroidIntervalRandom = new System.Random(global::RlOneVsOneScenarioSeed.Create(
+                    this, global::RlOneVsOneScenarioSeed.AsteroidIntervalStreamSalt));
+            return Mathf.Lerp(options.CollisionAsteroidSpawnSecondsMinimum,
+                options.CollisionAsteroidSpawnSecondsMaximum, (float)_rlAsteroidIntervalRandom.NextDouble());
+        }
+
+        private void SpawnRlRangedAsteroid()
+        {
+            SpawnAsteroid();
+            // Reuse increments the timer generation and resets elapsed time.
+            // The existing recurring timer remains registered with this Level.
+            _asteroidSpawnTimer.Reuse(SampleRlAsteroidSpawnInterval(
+                global::RlOneVsOneTrainingBootstrap.OptionsFor(this)), SpawnRlRangedAsteroid, true);
+        }
         private void SpawnAsteroid()
         {
             Stage.Pool.GetCollisionAsteroidFromPool().Setup(this);
