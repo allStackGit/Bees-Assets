@@ -1200,7 +1200,7 @@ def _prepare_structured_inference(policy, decisions, graph_cache=None, *, allow_
 
 def _evaluate_structured_inference(policy, decisions, ids, graph_cache=None, *, defer=False,
                                    allow_cpu=False, prepared=None, independent_output=False,
-                                   raw_rows=False, borrow_output=False):
+                                   raw_rows=False, borrow_output=False, direct_transfer=None):
     """Keep the vendor action/statistics contract with one output transfer.
 
     This path is limited to the exact feed-forward Bees Torch actor. Other
@@ -1236,7 +1236,8 @@ def _evaluate_structured_inference(policy, decisions, ids, graph_cache=None, *, 
             return _finish_structured_inference(
                 policy, count, output, host, defer=defer,
                 independent_output=independent_output, graph_cache=graph_cache,
-                raw_rows=raw_rows, borrow_output=borrow_output)
+                raw_rows=raw_rows, borrow_output=borrow_output,
+                direct_transfer=direct_transfer)
     with packed_gpu_inference(policy,None,compact=True,
                               graph_staging=graph_cache.stage if use_graph else None,
                               prepared=host_plan) as packed:
@@ -1267,7 +1268,8 @@ def _evaluate_structured_inference(policy, decisions, ids, graph_cache=None, *, 
         return _finish_structured_inference(policy, count, output, host,
                                             defer=defer, independent_output=independent_output,
                                             graph_cache=graph_cache,raw_rows=raw_rows,
-                                            borrow_output=borrow_output)
+                                            borrow_output=borrow_output,
+                                            direct_transfer=direct_transfer)
 
 
 def _decode_structured_action_rows(array,c,d):
@@ -1283,7 +1285,8 @@ def _decode_structured_action_rows(array,c,d):
 
 
 def _finish_structured_inference(policy, count, output, host, *, defer, independent_output,
-                                 graph_cache=None,raw_rows=False,borrow_output=False):
+                                 graph_cache=None,raw_rows=False,borrow_output=False,
+                                 direct_transfer=None):
     from mlagents.torch_utils import torch
 
     if borrow_output and not (defer and raw_rows and independent_output):
@@ -1295,6 +1298,22 @@ def _finish_structured_inference(policy, count, output, host, *, defer, independ
         # The local scheduler can split contiguous rows before constructing
         # vendor objects. No custom object crosses the existing IPC ABI.
         return ("action-rows",c,d,array) if raw_rows else _decode_structured_action_rows(array,c,d)
+    if direct_transfer is not None:
+        if not (defer and independent_output and raw_rows and c == 11 and d == 11):
+            raise ValueError("Direct shared DMA requires the packed Bees action ABI.")
+        stream = torch.cuda.current_stream(output.device)
+        direct_transfer.copy(output, stream)
+        event = torch.cuda.Event(blocking=True)
+        event.record(stream)
+        def complete_direct():
+            _wait_inference_event(event)
+            # Retain the eager source tensor until the event completes.
+            if output.shape[0] < count:
+                raise RuntimeError("Incomplete direct inference output.")
+            return ("direct-shared-action-rows", c, d)
+        complete_direct.ready = event.query
+        complete_direct.release = direct_transfer.release
+        return complete_direct
     if defer or host is not None:
         slot = None
         if independent_output and graph_cache is not None:
@@ -1881,7 +1900,12 @@ def run_local_inference_owner(directory: Path) -> int:
             replies=[]
             for steps,_,result in group:
                 end=offset+len(steps)
-                if isinstance(output,tuple) and output[0]=="action-rows":
+                if isinstance(output,tuple) and output[0]=="direct-shared-action-rows":
+                    _,c,d=output
+                    value=("shared-action-rows",c,d)
+                    add_stage(direct_action_dma_rows=len(steps),
+                              direct_action_dma_bytes=len(steps)*56*4)
+                elif isinstance(output,tuple) and output[0]=="action-rows":
                     _,c,d,array=output
                     rows=array[offset:end]
                     shared = False
@@ -1941,6 +1965,7 @@ def run_local_inference_owner(directory: Path) -> int:
     def launch_cohort(key,group,combined,ids,host_plan,assembly_started,prepared_at,input_slot,lane):
         nonlocal streams_need_weight_fence
         lease_started=time.perf_counter()
+        transfer = None
         try:
             with primary_lease.slot() as admitted:
                 lease_entered=time.perf_counter()
@@ -1968,13 +1993,19 @@ def run_local_inference_owner(directory: Path) -> int:
                     else:
                         stream=graph_cache.select_stream({lane})
                         with torch.cuda.stream(stream):
+                            if _structured_graph_eligible(policy):
+                                transfer = action_mappings.direct_transfer(torch, group)
                             output=_evaluate_structured_inference(
                                 policy,combined,ids,graph_cache,defer=True,
                                 prepared=host_plan,independent_output=True,raw_rows=True,
                                 borrow_output=all(
                                     sum(target[4]-target[3] for target in getattr(
                                         steps,"_bees_shared_action_targets",()))==len(steps)
-                                    for steps,_,_ in group))
+                                    for steps,_,_ in group),
+                                direct_transfer=transfer)
+                            if transfer is not None and not transfer.submitted:
+                                transfer.release()
+                                transfer = None
                 add_stage(prepare_forward_cpu_seconds=time.thread_time()-stage_cpu)
                 submitted=time.perf_counter()
                 add_stage(device_launch_wall_seconds=submitted-lease_entered,
@@ -1987,6 +2018,8 @@ def run_local_inference_owner(directory: Path) -> int:
                                         assembly_started,submitted,host_plan,input_slot,graph_key,lane)
                 else:
                     deliver(group,len(combined),output,assembly_started,submitted)
+                # Active completion (or deliver) owns the registration now.
+                transfer = None
                 release_started=time.perf_counter()
             add_stage(device_lease_release_wall_seconds=time.perf_counter()-release_started,
                       device_lease_release_count=1)
@@ -1994,6 +2027,8 @@ def run_local_inference_owner(directory: Path) -> int:
             # Do not release an input/output address while a partial GPU
             # operation may still be using it.
             graph_cache.synchronize()
+            if transfer is not None:
+                transfer.release()
             # If lease cleanup failed after registering a completion, that
             # cohort must not be delivered twice or retain its slot forever.
             for ticket,item in tuple(active.items()):

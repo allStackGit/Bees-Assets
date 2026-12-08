@@ -7,6 +7,7 @@ The existing control reply orders Unity's read after the boundary commit.
 from __future__ import annotations
 
 from collections import OrderedDict
+import ctypes
 import mmap
 import os
 from pathlib import Path
@@ -155,6 +156,7 @@ class ActionMappings:
     def __init__(self, directory):
         self.directory = Path(directory)
         self.mappings = OrderedDict()
+        self.dma = None
 
     def get(self, name):
         memory = self.mappings.pop(name, None)
@@ -162,9 +164,41 @@ class ActionMappings:
             memory = ActionMemory.open(self.directory, name)
         self.mappings[name] = memory
         if len(self.mappings) > 256:
-            _, retired = self.mappings.popitem(last=False)
-            retired.close()
+            candidate = next((key for key, item in self.mappings.items()
+                              if key != name and (self.dma is None or not self.dma.busy(item))), None)
+            if candidate is not None:
+                retired = self.mappings.pop(candidate)
+                if self.dma is not None:
+                    self.dma.unregister(retired)
+                retired.close()
         return memory
+
+    def direct_transfer(self, torch, group):
+        if not getattr(torch.version, "hip", None):
+            return None
+        if self.dma is None:
+            self.dma = _HipActionDMA()
+        if not self.dma.available:
+            return None
+        destinations = []
+        base_row = 0
+        for steps, _, _ in group:
+            cursor = 0
+            for name, arena, first, start, end in getattr(steps, "_bees_shared_action_targets", ()):
+                if not 0 <= start < end <= len(steps) or start != cursor:
+                    return None
+                if type(first) is not int or not 0 <= first <= first+end-start <= CAPACITY:
+                    raise ValueError("Invalid direct action destination.")
+                memory = self.get(name)
+                if arena >= struct.unpack_from("<I", memory.mapping, 4)[0]:
+                    raise ValueError("Invalid direct action arena.")
+                offset = _offset(arena) + SLOT_HEADER + first * ROW_BYTES
+                destinations.append((memory, offset, base_row+start, end-start))
+                cursor = end
+            if cursor != len(steps):
+                return None
+            base_row += len(steps)
+        return self.dma.prepare(destinations, base_row)
 
     def write(self, steps, continuous, discrete):
         targets = getattr(steps, "_bees_shared_action_targets", ())
@@ -188,6 +222,136 @@ class ActionMappings:
         return complete and cursor == len(rows)
 
     def close(self):
+        if self.dma is not None:
+            self.dma.close()
         for memory in self.mappings.values():
             memory.close()
         self.mappings.clear()
+
+
+class _HipActionDMA:
+    """Register the existing action pages once, not the observation slab.
+
+    A failed registration selects the existing staging path for that
+    mapping. Only the inference owner loads HIP or submits device copies.
+    """
+    MAX_PINNED = 512 * 1024 * 1024
+
+    def __init__(self):
+        self.available = False
+        self.registered = OrderedDict()
+        self.inflight = {}
+        self.rejected = set()
+        self.pinned_bytes = 0
+        try:
+            self.lib = ctypes.CDLL("libamdhip64.so")
+            ptr, size, integer = ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int
+            self.lib.hipHostRegister.argtypes = (ptr, size, ctypes.c_uint)
+            self.lib.hipHostRegister.restype = integer
+            self.lib.hipHostUnregister.argtypes = (ptr,)
+            self.lib.hipHostUnregister.restype = integer
+            self.lib.hipMemcpyAsync.argtypes = (ptr, ptr, size, integer, ptr)
+            self.lib.hipMemcpyAsync.restype = integer
+            self.available = True
+        except (OSError, AttributeError):
+            print("[Bees local inference] HIP direct action DMA unavailable; using pinned staging.", flush=True)
+
+    def busy(self, memory):
+        return bool(self.inflight.get(memory))
+
+    def unregister(self, memory):
+        if self.busy(memory):
+            raise RuntimeError("Cannot unmap an outstanding shared action DMA.")
+        record = self.registered.get(memory)
+        if record is not None:
+            base, size = record
+            status = self.lib.hipHostUnregister(base)
+            if status:
+                raise RuntimeError(f"HIP shared action unregister failed ({status}).")
+            del self.registered[memory]
+            self.pinned_bytes -= size
+        self.rejected.discard(memory.path.name)
+
+    def _register(self, memory):
+        record = self.registered.get(memory)
+        if record is not None:
+            self.registered.move_to_end(memory)
+            return record[0]
+        if memory.path.name in self.rejected:
+            return None
+        arena_count = struct.unpack_from("<I", memory.mapping, 4)[0]
+        if not 1 <= arena_count <= MAX_ARENAS:
+            raise ValueError("Invalid mapped player population.")
+        page = mmap.PAGESIZE
+        size = (HEADER + arena_count*SLOT_BYTES + page-1)//page*page
+        while self.pinned_bytes+size > self.MAX_PINNED:
+            candidate = next((item for item in self.registered if not self.busy(item)), None)
+            if candidate is None:
+                return None
+            self.unregister(candidate)
+        base = ctypes.addressof(ctypes.c_char.from_buffer(memory.mapping))
+        status = self.lib.hipHostRegister(base, size, 0)
+        if status:
+            self.rejected.add(memory.path.name)
+            print(f"[Bees local inference] Shared action registration failed ({status}); "
+                  "using pinned staging for this player.", flush=True)
+            return None
+        self.registered[memory] = (base, size)
+        self.pinned_bytes += size
+        return base
+
+    def prepare(self, destinations, count):
+        held, planned = set(), []
+        try:
+            for memory, offset, start, rows in destinations:
+                base = self._register(memory)
+                if base is None:
+                    return None
+                if memory not in held:
+                    self.inflight[memory] = self.inflight.get(memory, 0)+1
+                    held.add(memory)
+                planned.append((base+offset, start, rows))
+            result = _HipActionTransfer(self, planned, held, count)
+            held = set()
+            return result
+        finally:
+            self.release(held)
+
+    def release(self, held):
+        for memory in held:
+            remaining = self.inflight[memory]-1
+            if remaining:
+                self.inflight[memory] = remaining
+            else:
+                del self.inflight[memory]
+
+    def close(self):
+        if self.inflight:
+            raise RuntimeError("Shared action DMA closed with outstanding transfers.")
+        for memory in tuple(self.registered):
+            self.unregister(memory)
+
+
+class _HipActionTransfer:
+    def __init__(self, owner, destinations, held, count):
+        self.owner, self.destinations, self.held, self.count = owner, destinations, held, count
+        self.submitted = False
+
+    def copy(self, output, stream):
+        if (self.submitted or output.ndim != 2 or output.shape[0] < self.count
+                or output.shape[1] != PACKED_WIDTH or output.element_size() != 4
+                or not output.is_cuda or not output.is_contiguous()):
+            raise RuntimeError("Invalid packed GPU output for direct shared action DMA.")
+        source = output.data_ptr()
+        self.submitted = True
+        for address, start, rows in self.destinations:
+            status = self.owner.lib.hipMemcpyAsync(address, source+start*ROW_BYTES,
+                                                   rows*ROW_BYTES, 2, stream.cuda_stream)
+            if status:
+                # The owner must synchronize before releasing destinations
+                # after any partially submitted set of copies.
+                raise RuntimeError(f"HIP shared action copy failed ({status}).")
+
+    def release(self):
+        self.owner.release(self.held)
+        self.held.clear()
