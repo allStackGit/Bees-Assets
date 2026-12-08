@@ -486,6 +486,10 @@ class _TypedObservationTable:
                 raise ValueError("Malformed typed observation value offsets.")
         self.width,self.occupancy,self.values,self.offsets = width,occupancy,values,offsets
 
+    @property
+    def row_count(self):
+        return len(self.offsets)-1
+
     def __reduce_ex__(self, protocol):
         return (type(self),(self.width,self.occupancy,self.values,self.offsets))
 
@@ -511,7 +515,7 @@ class _TypedObservationTable:
         return lock
 
     def row(self, index):
-        if type(index) is not int or not 0 <= index < len(self.occupancy):
+        if type(index) is not int or not 0 <= index < self.row_count:
             raise ValueError("Invalid typed observation row index.")
         with self._row_lock():
             rows = self._row_storage()
@@ -543,6 +547,99 @@ class _TypedObservationTable:
         return rows[index]
 
 
+class _BlockObservationTable(_TypedObservationTable):
+    """Sealed local storage in the exact learner compact-pool ABI."""
+    _bees_block_table = True
+
+    def __init__(self,width,offsets,positions,values):
+        import numpy as np
+
+        if type(width) is not int or not 0 < width <= 1_000_000:
+            raise ValueError("Invalid block observation width.")
+        blocks = (width+31)//32
+        if (type(offsets) is not np.ndarray or offsets.dtype != np.int64
+                or offsets.ndim != 1 or not len(offsets)
+                or not offsets.flags.c_contiguous or offsets[0]!=0
+                or np.any(offsets[1:]<offsets[:-1])
+                or type(positions) is not np.ndarray or positions.dtype!=np.uint16
+                or positions.ndim!=1 or not positions.flags.c_contiguous
+                or offsets[-1]!=len(positions)
+                or (len(positions) and positions.max()>=blocks)
+                or type(values) is not np.ndarray or values.dtype!=np.float32
+                or values.shape!=(len(positions)+1,32)
+                or not values.flags.c_contiguous or values[-1].view(np.uint32).any()):
+            raise ValueError("Malformed block observation table.")
+        # A decrease or duplicate position is valid only between rows.
+        boundaries = np.flatnonzero(positions[1:]<=positions[:-1])+1
+        if len(boundaries):
+            locations = np.searchsorted(offsets,boundaries)
+            if not np.array_equal(offsets[locations],boundaries):
+                raise ValueError("Unordered block observation positions.")
+        if width%32 and np.any(values[:-1][positions==blocks-1, width%32:].view(np.uint32)):
+            raise ValueError("Nonzero padding in block observation table.")
+        self.width,self.offsets,self.positions,self.values = width,offsets,positions,values
+
+    def __reduce_ex__(self,protocol):
+        return (type(self),(self.width,self.offsets,self.positions,self.values))
+
+    def _row_storage(self):
+        rows = getattr(self,"_rows",None)
+        if rows is None:
+            rows = self._rows = [None]*self.row_count
+            self._row_backing = _BlockWireObservationBacking(
+                self.width,self.offsets,self.positions,self.values)
+        return rows
+
+    def _make_row(self,index):
+        return _BlockWireObservationRow(self._row_backing,index)
+
+
+def _restore_verified_block_observation_table(width,offsets,positions,values):
+    table = _BlockObservationTable.__new__(_BlockObservationTable)
+    table.width,table.offsets,table.positions,table.values = width,offsets,positions,values
+    return table
+
+
+def _local_block_observation_table(width,rows):
+    """Build the final block ABI at the sender, in bounded scalar-row runs."""
+    import numpy as np
+
+    blocks = (width+31)//32
+    offsets = np.empty(len(rows)+1,dtype=np.int64)
+    offsets[0] = 0
+
+    def bitmap(first,last):
+        return np.frombuffer(b"".join(row.occupancy for row in rows[first:last]),
+                             dtype=np.uint8).reshape(last-first,-1)
+
+    for first in range(0,len(rows),128):
+        last = min(first+128,len(rows))
+        mask = bitmap(first,last)
+        complete,extra = divmod(mask.shape[1],4)
+        counts = np.count_nonzero(np.bitwise_or.reduce(
+            mask[:,:complete*4].reshape(last-first,complete,4),axis=2),
+            axis=1) if complete else np.zeros(last-first,dtype=np.int64)
+        if extra:
+            counts += np.bitwise_or.reduce(mask[:,complete*4:],axis=1)!=0
+        np.cumsum(counts,dtype=np.int64,out=offsets[first+1:last+1])
+        offsets[first+1:last+1] += offsets[first]
+    positions = np.empty(int(offsets[-1]),dtype=np.uint16)
+    values = np.zeros((len(positions)+1,32),dtype=np.float32)
+    bits = values.view(np.uint32)
+    for first in range(0,len(rows),128):
+        last = min(first+128,len(rows))
+        mask = np.unpackbits(bitmap(first,last),axis=1,count=blocks*32,bitorder="little")
+        scalars = np.flatnonzero(mask)
+        unique,inverse = np.unique(scalars//32,return_inverse=True)
+        source = np.frombuffer(b"".join(row.values for row in rows[first:last]),dtype=np.uint32)
+        lo,hi = int(offsets[first]),int(offsets[last])
+        if len(source)!=len(scalars) or len(unique)!=hi-lo:
+            raise ValueError("Invalid scalar observation extent.")
+        positions[lo:hi] = unique%blocks
+        bits[lo+inverse,scalars%32] = source
+    return _restore_verified_block_observation_table(width,offsets,positions,values)
+
+
 def _restore_verified_observation_table(width, occupancy, values, offsets):
     # Admission already validated the identical immutable sealed frame.
     table = _TypedObservationTable.__new__(_TypedObservationTable)
@@ -562,7 +659,7 @@ def _admit_typed_observation(table, index):
     # Construction of the table already validates every bitmap and value
     # extent. Check each reference without creating a row object or two
     # memoryviews which admission would immediately discard.
-    if type(table) is not _TypedObservationTable or type(index) is not int or not 0 <= index < len(table.occupancy):
+    if type(table) not in (_TypedObservationTable,_BlockObservationTable) or type(index) is not int or not 0 <= index < table.row_count:
         raise ValueError("Invalid typed observation row index.")
     return None
 
@@ -572,10 +669,10 @@ def _validate_observation_field(field_type, state, table, indices, lengths):
     from mlagents.trainers.buffer import AgentBufferField
 
     if (not isinstance(field_type, type) or not issubclass(field_type, AgentBufferField)
-            or not isinstance(state, dict) or type(table) is not _TypedObservationTable
+            or not isinstance(state, dict) or type(table) not in (_TypedObservationTable,_BlockObservationTable)
             or type(indices) is not np.ndarray or indices.dtype != np.int32
             or indices.ndim != 1 or not len(indices)
-            or indices.min() < 0 or indices.max() >= len(table.occupancy)):
+            or indices.min() < 0 or indices.max() >= table.row_count):
         raise ValueError("Malformed typed observation field.")
     if lengths is not None:
         _validate_typed_group_lengths(indices, lengths)
@@ -635,7 +732,7 @@ class TypedObservationField:
 
     @property
     def references(self):
-        # Wire staging accepts only original scalar-sparse tables.
+        # Wire staging accepts original scalar or block-sparse tables.
         # Completed block tables expose the same lazy field interface,
         # but must never be sent back through scalar wire conversion.
         return (self.parts[0] if len(self.parts)==1
@@ -750,7 +847,7 @@ def _restore_verified_compact_observation_field(field_type,state,table,indices,l
     return _restore_owned_compact_observation_field(field_type,state,table,indices,lengths,verified=True)
 
 
-def _typed_observation_reductions(payload, *, typed_fields=False):
+def _typed_observation_reductions(payload, *, typed_fields=False, local_blocks=False):
     """Discover each shared observation and its field index in one pass."""
     import numpy as np
     from mlagents.trainers.trajectory import ObsUtil, GroupObsUtil
@@ -826,12 +923,15 @@ def _typed_observation_reductions(payload, *, typed_fields=False):
     for width,rows in by_width.items():
         if len(rows)<2:
             continue
-        occupancy = np.frombuffer(b"".join(row.occupancy for row in rows),dtype=np.uint8).reshape(len(rows),-1)
-        values = np.frombuffer(b"".join(row.values for row in rows),dtype=np.uint8)
-        offsets = np.empty(len(rows)+1,dtype=np.int64)
-        offsets[0] = 0
-        np.cumsum([len(row.values) for row in rows],dtype=np.int64,out=offsets[1:])
-        table = _restore_verified_observation_table(width,occupancy,values,offsets)
+        if local_blocks:
+            table = _local_block_observation_table(width,rows)
+        else:
+            occupancy = np.frombuffer(b"".join(row.occupancy for row in rows),dtype=np.uint8).reshape(len(rows),-1)
+            values = np.frombuffer(b"".join(row.values for row in rows),dtype=np.uint8)
+            offsets = np.empty(len(rows)+1,dtype=np.int64)
+            offsets[0] = 0
+            np.cumsum([len(row.values) for row in rows],dtype=np.int64,out=offsets[1:])
+            table = _restore_verified_observation_table(width,occupancy,values,offsets)
         tables[width] = table
         reductions.update((id(row),(_restore_typed_observation,(table,index)))
                           for index,row in enumerate(rows))
@@ -947,7 +1047,8 @@ def encode_trajectory_frame(payload, *, typed_actions=False, typed_observations=
         import io
         reductions = _typed_action_reductions(payload) if typed_actions else {}
         if typed_observations:
-            reductions.update(_typed_observation_reductions(payload, typed_fields=typed_observation_fields))
+            reductions.update(_typed_observation_reductions(
+                payload,typed_fields=typed_observation_fields,local_blocks=local_frame))
 
         class TypedActionPickler(pickle.Pickler):
             def reducer_override(self, value):
@@ -996,8 +1097,11 @@ def decode_trajectory_frame(data, *, own_buffers=False, preserve_compact=False,
                     return _restore_verified_typed_action_field
                 if own_buffers:
                     return _restore_learner_typed_action_field
-            if verified_local and module == __name__ and name == "_TypedObservationTable":
-                return _restore_verified_observation_table
+            if verified_local and module == __name__:
+                if name == "_TypedObservationTable":
+                    return _restore_verified_observation_table
+                if name == "_BlockObservationTable":
+                    return _restore_verified_block_observation_table
             if module == __name__ and name == "_restore_typed_observation_field":
                 return (_restore_verified_compact_observation_field if verified_local
                         else _restore_owned_compact_observation_field if own_buffers
@@ -1209,6 +1313,46 @@ class _WireObservationRow(CollectorObservation):
         offsets = self._backing.offsets
         lo,hi = int(offsets[self._index]),int(offsets[self._index+1])
         return self._backing.values[lo:hi]
+
+
+class _BlockWireObservationBacking(NamedTuple):
+    width: int
+    offsets: Any
+    positions: Any
+    values: Any
+
+
+class _BlockWireObservationRow(_WireObservationRow):
+    """Lazy legacy row interface over learner-native blocks."""
+    __slots__ = ()
+
+    def copy_into(self,destination):
+        if destination.shape!=self.shape or destination.dtype!=self.dtype:
+            raise ValueError("Invalid compact observation destination.")
+        backing = self._backing
+        lo,hi = backing.offsets[self._index:self._index+2]
+        positions = backing.positions[lo:hi]
+        values = backing.values[lo:hi]
+        destination.fill(0)
+        full,tail = divmod(self.width,32)
+        if tail and len(positions) and positions[-1]==full:
+            destination[full*32:] = values[-1,:tail]
+            positions,values = positions[:-1],values[:-1]
+        destination[:full*32].reshape(full,32)[positions] = values
+
+    def _scalar_bits(self):
+        import numpy as np
+        return self.__array__().view(np.uint32)
+
+    @property
+    def occupancy(self):
+        import numpy as np
+        return np.packbits(self._scalar_bits()!=0,bitorder="little").tobytes()
+
+    @property
+    def values(self):
+        bits = self._scalar_bits()
+        return bits[bits!=0].tobytes()
 
 
 class TerminalExperience(NamedTuple):
