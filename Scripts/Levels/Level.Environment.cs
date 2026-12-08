@@ -148,7 +148,9 @@ namespace Assets.Scripts.Levels
         }
 
         private const float RlStaticObstacleMaximumAreaFraction = 0.25f;
-        private const int RlStaticObstacleMaximumCount = 4;
+        // Bound arena-reset work and the number of pooled physics objects even on
+        // the largest supported maps. The actual count depends on available space.
+        private const int RlStaticObstacleMaximumCount = 128;
         private const float RlStaticObstacleMinimumSize = Pathfinder.Scale;
         private const float RlStaticObstacleBoundaryMargin = 1f;
 
@@ -283,24 +285,51 @@ namespace Assets.Scripts.Levels
                 return layout;
 
             float maximumArea = playableWidth * playableHeight * RlStaticObstacleMaximumAreaFraction;
-            // Preserve the previous approximate maximum obstacle dimensions
-            // (80% of a quarter of the arena), without restricting their centers.
+            // A map's largest obstacles scale with its dimensions, while the
+            // minimum stays in world units. Sample each obstacle separately
+            // so a large arena can mix small hazards and substantial barriers.
             float maximumWidth = Mathf.Min(availableWidth,
-                Mathf.Max(RlStaticObstacleMinimumSize, playableWidth * 0.2f));
+                Mathf.Max(RlStaticObstacleMinimumSize, playableWidth * 0.3f));
             float maximumHeight = Mathf.Min(availableHeight,
-                Mathf.Max(RlStaticObstacleMinimumSize, playableHeight * 0.2f));
+                Mathf.Max(RlStaticObstacleMinimumSize, playableHeight * 0.3f));
             System.Random random = new System.Random(seed);
-            int desiredCount = random.Next(1, RlStaticObstacleMaximumCount + 1);
+            // Include deliberately empty arenas, independent of clearance failures.
+            if (random.Next(10) == 9)
+                return layout;
+
+            // Estimate how many minimum-size obstacles could fit with mandatory
+            // passages, then sample from sparse through dense configurations.
+            float pitch = gap + RlStaticObstacleMinimumSize;
+            int columns = Mathf.Max(1, Mathf.FloorToInt((availableWidth + gap) / pitch));
+            int rows = Mathf.Max(1, Mathf.FloorToInt((availableHeight + gap) / pitch));
+            int capacity = Mathf.Min(RlStaticObstacleMaximumCount, columns * rows);
+            float density = (float)random.NextDouble();
+            int desiredCount = 1 + Mathf.FloorToInt(density * density * (capacity - 1));
+            // Include the upper endpoint without biasing every map toward the maximum.
+            desiredCount = Mathf.Clamp(desiredCount + (random.NextDouble() < density ? 1 : 0), 1, capacity);
             float usedArea = 0f;
-            // Never force an unsafe layout just to reach the sampled count.
-            // Small maps and crowded fleets may legitimately fit fewer obstacles.
-            for (int attempt = 0; attempt < 128 && layout.Count < desiredCount; attempt++)
+            int consecutiveMisses = 0;
+            // More attempts for dense maps, but stop early if no remaining
+            // candidates fit. The count is a target, never a safety exception.
+            for (int attempt = 0; attempt < 128 + desiredCount * 16 &&
+                consecutiveMisses < 96 && layout.Count < desiredCount; attempt++)
             {
+                consecutiveMisses++;
                 float remainingArea = maximumArea - usedArea;
                 if (remainingArea < RlStaticObstacleMinimumSize * RlStaticObstacleMinimumSize)
                     break;
-                float width = Mathf.Lerp(RlStaticObstacleMinimumSize, maximumWidth, (float)random.NextDouble());
-                float height = Mathf.Lerp(RlStaticObstacleMinimumSize, maximumHeight, (float)random.NextDouble());
+                // Logarithmic sampling keeps small obstacles common even
+                // when the arena is huge. A shared scale plus independently
+                // varied dimensions produces both compact and elongated shapes.
+                float size = (float)random.NextDouble();
+                float widthLimit = random.Next(3) == 0 ? Mathf.Min(16f, maximumWidth) : maximumWidth;
+                float heightLimit = widthLimit < maximumWidth ? Mathf.Min(16f, maximumHeight) : maximumHeight;
+                float width = RlStaticObstacleMinimumSize * Mathf.Pow(
+                    widthLimit / RlStaticObstacleMinimumSize, size);
+                float height = RlStaticObstacleMinimumSize * Mathf.Pow(
+                    heightLimit / RlStaticObstacleMinimumSize, size);
+                width = Mathf.Lerp(RlStaticObstacleMinimumSize, width, 0.35f + 0.65f * (float)random.NextDouble());
+                height = Mathf.Lerp(RlStaticObstacleMinimumSize, height, 0.35f + 0.65f * (float)random.NextDouble());
                 if (width * height > remainingArea)
                 {
                     float scale = Mathf.Sqrt(remainingArea / (width * height));
@@ -330,6 +359,7 @@ namespace Assets.Scripts.Levels
                     continue;
                 layout.Add(candidate);
                 usedArea += width * height;
+                consecutiveMisses = 0;
             }
             return layout;
         }
