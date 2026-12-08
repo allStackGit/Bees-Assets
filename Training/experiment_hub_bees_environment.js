@@ -171,7 +171,7 @@ function resolveCurriculum(base,plan) {
     if(typeof fraction!=='number'||!Number.isFinite(fraction)||fraction<0||fraction>=1)
         throw Error('Earlier-environment fraction must be at least 0 and less than 1.');
     let args=validateEnvironmentArgs(base),total=0,latestRatio;
-    const names=new Set(),resolved=[];
+    const resolved=[];
     for(const [i,stage] of plan.stages.entries()) {
         const index=i+1;
         if(!stage||typeof stage!=='object'||Array.isArray(stage)||
@@ -182,8 +182,6 @@ function resolveCurriculum(base,plan) {
             stage.steps>100000000000-total)
             throw Error('Invalid Bees curriculum stage '+index+': use a name and 1,000 or more steps within the total 100 billion step limit.');
         const title=stage.name.trim();
-        if(names.has(title))throw Error('Duplicate curriculum stage name: '+title);
-        names.add(title);
         const earlier=stage.replay_stages??[];
         if(!Array.isArray(earlier)||new Set(earlier).size!==earlier.length||
             earlier.some(n=>!Number.isSafeInteger(n)||n<1||n>=index))
