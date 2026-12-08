@@ -2281,15 +2281,27 @@ def run_local_inference_owner(directory: Path) -> int:
                     lane=next(j for j in ((graph_cache.next_lane+k)%len(graph_cache.streams)
                                           for k in range(len(graph_cache.streams))) if j in free)
                     break
-            # Otherwise enqueue an already captured graph behind its
-            # earlier D2H rather than waiting for the CPU to retire it.
-            # Do not queue eager work or extend learner GPU borrowing.
+            # Use the second submission credit for any captured graph.
+            # A graph already in flight must stay on its owning stream;
+            # an independent graph can follow another graph on any lane.
+            # Both H2D/replay/D2H sequences then have stream ordering.
+            # Never queue eager work or extend learner GPU borrowing.
             if index is None and not overflow:
+                spare={j for j,depth in depths.items() if depth==1}
                 for i,(candidate,_,_,plan) in enumerate(ready):
                     graph_key=graph_cache.prepared_key(policies[candidate],plan[2])
+                    if graph_key not in graph_cache.entries:
+                        continue
                     owner=busy_graphs.get(graph_key)
-                    if owner is not None and depths[owner]==1:
+                    if owner is not None:
+                        if owner not in spare:
+                            continue
                         index,lane=i,owner
+                    elif spare:
+                        index=i
+                        lane=next(j for j in ((graph_cache.next_lane+k)%len(graph_cache.streams)
+                                              for k in range(len(graph_cache.streams))) if j in spare)
+                    if index is not None:
                         break
             if index is None:
                 break
@@ -2338,7 +2350,14 @@ def run_local_inference_owner(directory: Path) -> int:
             from concurrent.futures import wait, FIRST_COMPLETED
             wait(preparing,return_when=FIRST_COMPLETED)
         elif not retire_wave() and (active or not ready):
+            # A prepared plan is waiting for an execution credit. Count
+            # actual blocked waits, not GPU execution or preparation time.
+            blocked=bool(ready and active and not capture_waiting)
+            started=time.perf_counter() if blocked else None
             time.sleep(0.00005)
+            if blocked:
+                add_stage(dispatch_capacity_wait_wall_seconds=time.perf_counter()-started,
+                          dispatch_capacity_wait_count=1)
 
     try:
         while True:
