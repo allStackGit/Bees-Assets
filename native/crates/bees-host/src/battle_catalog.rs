@@ -243,7 +243,7 @@ struct CampaignFreeplayReveal {
     on: AdvanceOn,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VictoryShipGrant {
     pub ship_type: u8,
@@ -3302,16 +3302,34 @@ impl BattleCatalog {
                 // Awarded hulls and SavedSquads are one atomic campaign
                 // outcome. They are reconstructed together from this
                 // immutable winning battle, not from player-edit receipts.
-                if !outcome.awarded_ships.is_empty() || !outcome.awarded_squads.is_empty() {
+                if !outcome.awarded_ships.is_empty() || !outcome.awarded_squads.is_empty() ||
+                    outcome.carrier_reward_suppressed {
                     if (!state.latest_victory && !mission.grants_on_finished()) ||
                         state.grants_claimed {
                         return Err(invalid("campaign victory ships were granted on an ineligible or repeated result"));
                     }
-                    if outcome.awarded_squads.len() != mission.victory_squads.len() {
+                    if outcome.carrier_reward_suppressed &&
+                        (!state.latest_victory || !mission.victory_grants.iter().any(|grant|
+                            grant.ship_type == 5
+                        ))
+                    {
+                        return Err(invalid("Carrier reward suppression requires a winning mission with an authored Carrier grant"));
+                    }
+                    let suppressed_carrier_squads = if outcome.carrier_reward_suppressed {
+                        mission.victory_grants.iter().filter(|grant| grant.ship_type == 5)
+                            .map(|grant| grant.saved_squad_id).collect::<HashSet<_>>()
+                    } else { HashSet::new() };
+                    let expected_squads = mission.victory_squads.iter().filter(|squad|
+                        !suppressed_carrier_squads.contains(&squad.saved_squad_id) ||
+                            mission.victory_grants.iter().any(|grant|
+                                grant.saved_squad_id == squad.saved_squad_id && grant.ship_type != 5
+                            )
+                    ).collect::<Vec<_>>();
+                    if outcome.awarded_squads.len() != expected_squads.len() {
                         return Err(invalid("campaign winning SavedSquad reward count differs from authored mission"));
                     }
                     for (received, expected) in outcome.awarded_squads.iter()
-                        .zip(&mission.victory_squads)
+                        .zip(expected_squads)
                     {
                         if received.saved_squad_id != expected.saved_squad_id ||
                             received.template_saved_squad_id != expected.template_saved_squad_id ||
@@ -3325,6 +3343,7 @@ impl BattleCatalog {
                     }
                     let mut selected = HashMap::<u8, u32>::new();
                     let expected: Vec<_> = mission.victory_grants.iter()
+                        .filter(|grant| !(outcome.carrier_reward_suppressed && grant.ship_type == 5))
                         .flat_map(|grant| std::iter::repeat((
                             grant.ship_type, grant.saved_squad_id,
                         )).take(grant.count as usize))

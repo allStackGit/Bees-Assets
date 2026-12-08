@@ -2975,6 +2975,8 @@ struct CampaignMission<'a> {
     fish_tank_unlock_path: Option<&'a Path>,
     campaign_id: &'a str,
     mission_id: &'a str,
+    campaign_objective: Option<bees_gameplay::campaign_dialogue::CampaignObjectiveKind>,
+    carrier_reward_suppression: bool,
     player_side: i32,
     deployed_squads: Option<&'a [i64]>,
     fleet_inspection: Option<&'a NativeFleetCareerHistory>,
@@ -3181,6 +3183,8 @@ impl CampaignReplaySetup {
             fish_tank_unlock_path: None,
             campaign_id: &self.campaign_id,
             mission_id: &self.mission_id,
+            campaign_objective: None,
+            carrier_reward_suppression: false,
             player_side: self.player_side,
             deployed_squads: self.deployed_squads.as_deref(),
             fleet_inspection: self.fleet_inspection.as_ref(),
@@ -3251,7 +3255,14 @@ struct CampaignOutcome {
     /// supplied mission terminal state, not a separate campaign timer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     evacuated_personnel: Option<u32>,
+    /// Neptune III's source ending explicitly withholds the Carrier until
+    /// the Titania sequence. This records that authored reward adjustment
+    /// so career reconstruction verifies the same effective reward set.
+    #[serde(default, skip_serializing_if = "is_false")]
+    carrier_reward_suppressed: bool,
 }
+
+fn is_false(value: &bool) -> bool { !*value }
 
 impl CampaignOutcome {
     fn mission_victory(&self) -> bool {
@@ -5561,6 +5572,13 @@ fn launch_catalog_battle(
     // cannot launch a stale roster if another client edited the account.
     let mut progress = catalog.load_progress(output_root)?;
     let config = resolve(catalog_root, entry.config_for(&progress));
+    let campaign_objective = if entry.mission.is_some() {
+        let authored: RunConfig = serde_json::from_slice(&fs::read(&config)?)?;
+        if authored.levels.len() != 1 {
+            return Err(invalid("a campaign mission needs exactly one authored Level").into());
+        }
+        authored.levels[0].campaign_dialogue.map(|spec| spec.objective_kind())
+    } else { None };
     let fish_tank_unlock_path = if entry.mission.is_some() &&
         (interactive || env::var_os("BEES_NATIVE_REMOTE_LISTEN").is_some()) &&
         !matches!(mode, CatalogBattleMode::ListDeployment)
@@ -5751,9 +5769,30 @@ fn launch_catalog_battle(
     // One winning mission can create new persistent player squads and
     // award hulls directly into those squads. Both use the existing
     // scene editor at the next Level, not a parallel gameplay roster.
+    let suppress_neptune_carrier = campaign_objective == Some(
+        bees_gameplay::campaign_dialogue::CampaignObjectiveKind::NeptunePressingForward,
+    );
+    let suppressed_carrier_squads = entry.mission.as_ref().map(|mission|
+        mission.victory_grants.iter().filter(|grant|
+            suppress_neptune_carrier && grant.ship_type == 5
+        ).map(|grant| grant.saved_squad_id).collect::<HashSet<_>>()
+    ).unwrap_or_default();
+    let victory_grant_specs = entry.mission.as_ref().map(|mission|
+        mission.victory_grants.iter().copied().filter(|grant|
+            !(suppress_neptune_carrier && grant.ship_type == 5)
+        ).collect::<Vec<_>>()
+    ).unwrap_or_default();
+    let victory_squad_specs = entry.mission.as_ref().map(|mission|
+        mission.victory_squads.iter().filter(|squad|
+            !suppressed_carrier_squads.contains(&squad.saved_squad_id) ||
+                victory_grant_specs.iter().any(|grant|
+                    grant.saved_squad_id == squad.saved_squad_id
+                )
+        ).collect::<Vec<_>>()
+    ).unwrap_or_default();
     let grant_squads = entry.mission.as_ref()
         .filter(|mission| !progress.grants_claimed(&mission.id))
-        .map(|mission| mission.victory_squads.iter().map(|award|
+        .map(|mission| victory_squad_specs.iter().map(|award|
             NativeCreatedSquad {
                 saved_squad_id: award.saved_squad_id,
                 template_saved_squad_id: award.template_saved_squad_id,
@@ -5764,9 +5803,10 @@ fn launch_catalog_battle(
     // mission before mutating progress or opening the physical battle.
     let grants = entry.mission.as_ref()
         .filter(|mission| !progress.grants_claimed(&mission.id) &&
-            !mission.victory_grants.is_empty())
+            !victory_grant_specs.is_empty())
         .map(|mission| plan_native_victory_grants(
-            catalog, catalog_root, &progress, mission, &grant_squads,
+            catalog, catalog_root, &progress, mission,
+            &victory_grant_specs, &grant_squads,
         )).transpose()?.unwrap_or_default();
     if !grant_squads.is_empty() && grants.is_empty() {
         preflight_native_fleet_edit_with_squads(
@@ -5830,6 +5870,9 @@ fn launch_catalog_battle(
             fish_tank_target,
             fish_tank_unlock_path: fish_tank_unlock_path.as_deref(),
             campaign_id, mission_id: &mission.id, player_side: mission.player_side,
+            campaign_objective,
+            carrier_reward_suppression: suppress_neptune_carrier && mission.victory_grants
+                .iter().any(|grant| grant.ship_type == 5),
             deployed_squads: None,
             fleet_inspection: fleet_inspection.as_ref(),
             codex_known: codex_known.as_deref(),
@@ -5966,15 +6009,16 @@ fn plan_native_victory_grants(
     catalog: &battle_catalog::BattleCatalog, root: &Path,
     progress: &battle_catalog::CampaignProgress<'_>,
     mission: &battle_catalog::Mission,
+    grant_specs: &[battle_catalog::VictoryShipGrant],
     earned_squads: &[NativeCreatedSquad],
 ) -> Result<Vec<NativePurchasedShip>, Box<dyn Error>> {
     // Project the entire career roster. The preflight chooses casualties
     // per authored mission rather than inheriting this battle's loss mode.
     let mut projected = progress.purchases_for_side(mission.player_side);
     let mut grants = Vec::new();
-    let reward_count: usize = mission.victory_grants.iter()
+    let reward_count: usize = grant_specs.iter()
         .map(|grant| grant.count as usize).sum();
-    for grant in &mission.victory_grants {
+    for grant in grant_specs {
         let shop = catalog.buildable_ships.iter().find(|shop|
             shop.player_side == mission.player_side &&
             shop.ship_type == grant.ship_type
@@ -18487,6 +18531,7 @@ fn run_battle(
                 player_side: mission.player_side, winner_side: result.winner_side,
                 mission_success: Some(mission_success),
                 evacuated_personnel,
+                carrier_reward_suppressed: mission_success && mission.carrier_reward_suppression,
                 awarded_ships,
                 defeat_salvage_ships: Vec::new(),
                 awarded_squads: if mission_success || mission.grants_on_finished {

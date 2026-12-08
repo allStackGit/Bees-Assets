@@ -116,6 +116,25 @@ pub enum CampaignDialogueSpec {
 }
 
 impl CampaignDialogueSpec {
+    /// Stable authored objective identity for campaign progression and
+    /// presentation. Consumers must not infer this from a scene name.
+    pub fn objective_kind(self) -> CampaignObjectiveKind {
+        match self {
+            Self::PlutoAnomaly { .. } => CampaignObjectiveKind::PlutoAnomaly,
+            Self::PlutoReinforcements { .. } => CampaignObjectiveKind::PlutoReinforcements,
+            Self::TitaniaMinesweeper { .. } => CampaignObjectiveKind::TitaniaMinesweeper,
+            Self::TitaniaBeenoculars { .. } => CampaignObjectiveKind::TitaniaBeenoculars,
+            Self::PlutoPushback { .. } => CampaignObjectiveKind::PlutoPushback,
+            Self::NeptunePressingForward { .. } => CampaignObjectiveKind::NeptunePressingForward,
+            Self::NeptuneSeizeMeans { .. } => CampaignObjectiveKind::NeptuneSeizeMeans,
+            Self::NeptuneProduction { .. } => CampaignObjectiveKind::NeptuneProduction,
+            Self::PlutoEvacuation { .. } => CampaignObjectiveKind::PlutoEvacuation,
+            Self::UranusNewThreat { .. } => CampaignObjectiveKind::UranusNewThreat,
+            Self::UranusDefensive { .. } => CampaignObjectiveKind::UranusDefensive,
+            Self::UranusOffensive { .. } => CampaignObjectiveKind::UranusOffensive,
+        }
+    }
+
     /// Older native runs record an explicit retreat order. Keep those
     /// runs replayable while matching the briefing-created source zones
     /// for newly authored Neptune II and Uranus II campaigns.
