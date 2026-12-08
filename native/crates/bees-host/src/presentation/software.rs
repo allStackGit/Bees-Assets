@@ -3637,7 +3637,10 @@ impl NativeSoftwareRenderer {
             let nearby = enemy && distance <= tactical_hud::CONTEXT_ATTACK_RADIUS_SQUARED;
             let hit = body.input_hit(point, 0.0);
             if hit.is_none() && !nearby { continue; }
-            if !self.pointer_ship_visible(view, ship.entity_id, position) { continue; }
+            // Unity's right-click path raycasts physical Ship colliders and
+            // checks nearby AI ships from Level.State, even under the visual
+            // fog overlay. Keep fog restrictions on inspection/selection;
+            // this context command follows the original physical query.
 
             let key = (distance, ship.entity_id);
             if let Some(hit) = hit {
