@@ -505,8 +505,11 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                 installedPolicyAbi(path.dirname(parent.trainer_source),installedRoot,parent.runtime_version).abi!==currentPolicyAbi)
                 throw Error('Bees checkpoint upgrade requires an identical frozen policy ABI.');
         }
-        if(!curriculumExtends(parent.curriculum??null,frozen.curriculum??null))
-            throw Error('Bees checkpoint continuation may extend the curriculum but cannot rewrite existing stages.');
+        const checkpointStep=receipt.steps_completed;
+        if(!Number.isSafeInteger(checkpointStep)||checkpointStep<0||checkpointStep>=frozen.maxSteps)
+            throw Error('Continuation maximum steps must exceed its verified parent checkpoint.');
+        if(!curriculumExtends(parent.curriculum??null,frozen.curriculum??null,checkpointStep))
+            throw Error('Bees checkpoint continuation cannot rewrite curriculum stages already experienced at step '+checkpointStep+'. Future stages may be changed.');
         const previous=parent.hyperparameters||{};
         if([...new Set([...Object.keys(previous),...Object.keys(frozen.hyperparameters)])]
             .some(key=>previous[key]!==frozen.hyperparameters[key]))
