@@ -4652,7 +4652,7 @@ fn prepare_freeplay(
         .any(|ship| ship.fleet_id.is_some_and(|id| id >= 0));
     let filtered_inline_losses = if has_embedded_fleet_ids {
         let files = external.ok_or_else(|| invalid(
-            "embedded Unity opponent FleetIds require --enemy-fleet",
+            "embedded Unity opponent FleetIds require --enemy-squads and --enemy-fleet",
         ))?;
         let fleet = read_original_fleet(files.fleet, stage.ship_catalog())?;
         let mut filtered = filter_embedded_fleet_losses(
