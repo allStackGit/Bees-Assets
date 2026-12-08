@@ -937,7 +937,7 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                     }
                     try:
                         parameters = getattr(self, "_bees_policy_telemetry_parameters", None)
-                        if (parameters is not None and
+                        if (slots is None and parameters is not None and
                                 getattr(worker, "_bees_policy_telemetry_parameters", None) is not parameters):
                             # The worker queues these side-channel values before
                             # the same STEP's actions. Unity processes them before
