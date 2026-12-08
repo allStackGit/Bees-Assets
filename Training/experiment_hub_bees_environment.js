@@ -209,23 +209,38 @@ function resolveCurriculum(base,plan) {
     return result;
 }
 
-// Both inputs are resolved, validated schedules. Retain all existing
-// stage boundaries except the final end, which may move forward. A new
-// suffix can then extend training without reinterpreting the old schedule.
-function curriculumExtends(previous,current) {
+// Compare the experienced prefix at the verified checkpoint, not the
+// abandoned future schedule. Keep stage indices, scenario settings and
+// replay choices stable for the learning steps already represented.
+function curriculumExtends(previous,current,checkpointStep) {
+    if(!Number.isSafeInteger(checkpointStep)||checkpointStep<0)return false;
     if(previous==null||current==null)return previous==null&&current==null;
     const old=stripMetricLoggingCurriculum(previous);
     const next=stripMetricLoggingCurriculum(current);
-    if(!old.stages.length||next.stages.length<old.stages.length||
-        next.total_steps<old.total_steps)return false;
-    return old.stages.every((stage,i)=>{
+    if(!old.stages.length||next.total_steps<=checkpointStep)return false;
+    const {isDeepStrictEqual}=require('node:util');
+    const comparable=({name,...stage})=>({...stage,
+        environment_args:stage.environment_args.slice().sort()});
+    for(const [i,stage] of old.stages.entries()) {
+        // A boundary at the checkpoint itself has no learning steps yet.
+        if(stage.start_step>=checkpointStep)break;
         const candidate=next.stages[i];
-        if(i!==old.stages.length-1)
-            return JSON.stringify(stage)===JSON.stringify(candidate);
-        if(candidate.steps<stage.steps||candidate.end_step<stage.end_step)return false;
-        return JSON.stringify(stage)===JSON.stringify({...candidate,
-            steps:stage.steps,end_step:stage.end_step});
-    });
+        if(!candidate)return false;
+        // Preserve completed intervals. For the stage containing the
+        // checkpoint, permit a different future end, but not a retroactive
+        // transition. Preserve the existing final-stage extension rule,
+        // including checkpoints that overshot the original budget.
+        const active=stage.end_step>checkpointStep;
+        const final=i===old.stages.length-1;
+        if(active||final) {
+            const minimum=active?checkpointStep:stage.end_step;
+            if(candidate.end_step<minimum||candidate.end_step<checkpointStep&&final)
+                return false;
+            if(!isDeepStrictEqual(comparable(stage),comparable({...candidate,
+                steps:stage.steps,end_step:stage.end_step})))return false;
+        }else if(!isDeepStrictEqual(comparable(stage),comparable(candidate)))return false;
+    }
+    return true;
 }
 
 module.exports={fields,validateEnvironmentArgs,mergeEnvironmentArgs,resolveCurriculum,
