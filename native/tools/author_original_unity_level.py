@@ -15,6 +15,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import tempfile
 
@@ -265,8 +266,11 @@ def native_game_run(
     if not isinstance(contract, dict):
         raise ValueError("Native authored mission Level contract must be an object")
     contract = dict(contract)
-    if "campaign_dialogue" not in contract:
-        contract.update(source_campaign_level_contract(scene, contract))
+    source_mission = scene.get("source_level_options_id")
+    if ("campaign_dialogue" not in contract or
+            (source_mission == 8 and "survival" not in contract)):
+        for field, value in source_campaign_level_contract(scene, contract).items():
+            contract.setdefault(field, value)
     forbidden = {"scene", "world_id", "level_id", "seed", "episode_seeds",
                  "model_slots", "policy_episode", "source"}
     if forbidden & set(contract):
@@ -396,12 +400,11 @@ def native_game_run(
 
 
 def source_campaign_level_contract(scene: dict, level_contract: dict | None = None) -> dict:
-    """Derive only campaign dialogue fully identified by source Level data.
+    """Derive campaign fields fully identified by source Level data.
 
-    Derive only source dialogue fields determined by immutable LevelOptions
-    identity, the captured physical fleet, and explicit source objectives.
     Runtime-generated actor IDs, campaign-progress state, script queues,
-    and reinforcement plans remain in the explicit Level contract.
+    and reinforcement plans remain in the explicit Level contract unless
+    the immutable source method and captured entities determine them.
     """
     mission_id = scene.get("source_level_options_id")
     if mission_id is None:
@@ -518,8 +521,41 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
         kind = "neptune_production"
     elif mission_id == 8:
         objective = (level_contract or {}).get("survival")
+        if objective is None:
+            # Titania II creates its HumanTarget from source code after the
+            # briefing. The source scene supplies that runtime entity ID;
+            # the Unity mission method is authoritative for the route clock.
+            source_file = (Path(__file__).resolve().parents[2] /
+                           "Scripts/Levels/Titania2Beenoculars.cs")
+            source_text = source_file.read_text(encoding="utf-8")
+            durations = {}
+            for route, name in (("victory", "victorySurvivalDuration"),
+                                ("defeat", "defeatSurvivalDuration")):
+                matches = re.findall(
+                    rf"const\s+float\s+{name}\s*=\s*([0-9]+(?:\.[0-9]+)?)f\s*;",
+                    source_text,
+                )
+                if len(matches) != 1:
+                    raise ValueError(
+                        f"Titania II source must define one {name} duration"
+                    )
+                durations[route] = float(matches[0])
+            if durations != {"victory": 330.0, "defeat": 480.0}:
+                raise ValueError("Titania II source survival routes are not supported")
+            targets = [ship for ship in scene.get("ships", [])
+                if ship.get("side") == player_side and ship.get("ship_type") == 23]
+            if len(targets) != 1 or not is_int(
+                    targets[0].get("entity_id"), 1, (1 << 63) - 1):
+                raise ValueError(
+                    "Original Titania II needs its uniquely captured player HumanTarget"
+                )
+            objective = {
+                "defending_side": player_side,
+                "protected_ship_id": targets[0]["entity_id"],
+                "seconds": durations["victory"],
+            }
         if not isinstance(objective, dict):
-            raise ValueError("Original Titania II requires its captured survival objective")
+            raise ValueError("Original Titania II survival objective must be an object")
         duration = objective.get("seconds")
         protected_id = objective.get("protected_ship_id")
         target = [ship for ship in scene["ships"]
@@ -537,7 +573,10 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
         kind = "titania_beenoculars"
     else:
         kind = "titania_minesweeper"
-    return {"campaign_dialogue": {kind: dialogue}}
+    derived = {"campaign_dialogue": {kind: dialogue}}
+    if mission_id == 8 and not (level_contract or {}).get("survival"):
+        derived["survival"] = objective
+    return derived
 
 
 def author(output: Path, source_path: Path, matrix_path: Path,
