@@ -2548,16 +2548,38 @@ def main():
         if ppo is None or ppo["sampled_monotonic"]<=state["deadline"]:
             return
         sample=(ppo["sampled_monotonic"],ppo["updates"],
-                ppo["total_minibatches"],ppo["total_seconds"])
+                ppo["total_minibatches"],ppo["total_seconds"],
+                ppo["total_buffer_experiences"])
+        # Completed PPO work may be fed by a reservoir built at the
+        # previous population. Measure fresh accepted learning rows too;
+        # a small population must not win by consuming its predecessor's
+        # backlog. Use the broker-wide counter once, including remote actors.
+        try:
+            status=json.loads((root/"wan-status.json").read_text())
+            accepted=status["accepted_learning_and_other_steps_total"]
+            stamp=status["reported_at_unix_ms"]
+            if (status.get("job_id")!=job["job_id"]
+                    or type(accepted) is not int or accepted<0
+                    or not 0<=time.time()*1000-stamp<=30000):
+                return
+        except (OSError,ValueError,KeyError,TypeError):
+            return
         if state["baseline"] is None:
-            state["baseline"]=(sample,now,usage)
+            state["baseline"]=(sample,now,usage,accepted,stamp)
             state["trial_started"]=now
             return
-        previous,wall_start,cpu=state["baseline"]
+        previous,wall_start,cpu,previous_accepted,previous_stamp=state["baseline"]
         elapsed=sample[0]-previous[0]
-        if elapsed<120 or sample[1]-previous[1]<1:
+        if elapsed<120 or sample[1]-previous[1]<3:
             return
-        rate=(sample[2]-previous[2])/elapsed
+        supply_elapsed=(stamp-previous_stamp)/1000
+        rows=sample[4]-previous[4]
+        if supply_elapsed<=0 or accepted<previous_accepted or rows<=0:
+            state["baseline"]=None
+            return
+        completed_rate=(sample[2]-previous[2])/elapsed
+        supply_rate=(accepted-previous_accepted)/supply_elapsed
+        rate=min(completed_rate,supply_rate*(sample[2]-previous[2])/rows)
         utilization=(usage-cpu)/(max(now-wall_start,1e-9)*1e6*job["cpu_quota"])
         update_rate=(sample[1]-previous[1])/elapsed
         optimizer_busy=max(0.0,(sample[3]-previous[3])/elapsed)
@@ -2575,7 +2597,8 @@ def main():
         marginal=max(slopes,default=memory_samples[count]/count)
         headroom=max(0,min(ram_room,ram_budget-memory_samples[count]))
         room=int(headroom/max(marginal,1))
-        log(f"[Bees adaptive sample] envs={count} completed_minibatches_per_second={rate:.2f} "
+        log(f"[Bees adaptive sample] envs={count} completed_minibatches_per_second={completed_rate:.2f} "
+              f"sustainable_minibatches_per_second={rate:.2f} fresh_experience_sps={supply_rate:.2f} "
               f"updates_per_hour={update_rate*3600:.2f} cpu={utilization:.1%} "
               f"optimizer_busy={optimizer_busy:.1%} peak_ram={peak:.1%} "
               f"peak_vram={peak_vram:.1%}",flush=True)

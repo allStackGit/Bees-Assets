@@ -2002,16 +2002,15 @@ def run_local_inference_owner(directory: Path) -> int:
             # Gather only while previous work can overlap the wait. A
             # short batch arriving at an idle owner still launches promptly.
             # A full compatible cohort needs no additional gather delay.
-            gather = (min(0.001,recent_forward_seconds*0.5)
-                      if active and not overflow and wave_agents<target_agents
-                      else 0.0)
-            deadline = time.monotonic()+gather
+            # There is a free execution credit here. Any explicit gather
+            # sleep would leave that lane idle, even if a different lane
+            # is executing. Consume only already-ready requests; when
+            # all credits are busy their completion wait already batches.
             while (first_key is not None and len(items)<64
                     and wave_agents<wave_target
                     and (not overflow or max(cohort_agents.values())<target_agents)):
                 try:
-                    remaining = deadline-time.monotonic()
-                    item = take_pending(timeout=max(0.0,remaining))
+                    item = take_pending()
                     if item[1][0]!="infer":
                         carried_item = item
                         break

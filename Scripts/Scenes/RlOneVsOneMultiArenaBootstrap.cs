@@ -127,10 +127,30 @@ internal sealed class RlOneVsOneMultiArenaBootstrap : MonoBehaviour
                     enabled = false;
                     return;
                 }
-                int advanced = _scheduler.Pump(Math.Max(1, _stage.Levels.Count * 2));
+                // Send and poll between bounded arena sweeps rather
+                // than holding completed decisions until two sweeps of
+                // physics have finished. Keep all Unity access on the
+                // main thread and apply a reset only between pumps.
+                int budget = Math.Max(1, _stage.Levels.Count);
+                int advanced = _scheduler.Pump(budget);
                 _exchange.Flush();
                 if (advanced == 0)
+                {
                     _exchange.WaitForProgress();
+                }
+                else
+                {
+                    if (_exchange.PollReset())
+                        _scheduler.ResetBoundaries();
+                    if (_exchange.Closed)
+                    {
+                        _scheduler = null;
+                        enabled = false;
+                        return;
+                    }
+                    _scheduler.Pump(budget);
+                    _exchange.Flush();
+                }
             }
             catch (Exception exception)
             {

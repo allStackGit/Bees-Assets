@@ -1470,7 +1470,8 @@ def _poca_inverse_group_size_weights(
     return None if weights is None else reference.new_tensor(weights)
 
 
-def _normalize_poca_advantages(policy, batch, *, write_back=True):
+def _normalize_poca_advantages(policy, batch, *, write_back=True,
+                               groupmate_counts=None, loss_masks=None):
     """Standardize advantages with the same 1/N team-timestep weighting as the loss."""
 
     import numpy as np
@@ -1492,7 +1493,8 @@ def _normalize_poca_advantages(policy, batch, *, write_back=True):
         policy,
         batch,
         int(advantages.shape[0]),
-        loss_masks=staged(BufferKey.MASKS),
+        groupmate_counts=groupmate_counts,
+        loss_masks=staged(BufferKey.MASKS) if loss_masks is None else loss_masks,
     )
     if weights is None:
         weights = np.ones(advantages.shape[0], dtype=np.float32)
@@ -4651,7 +4653,8 @@ def _prepare_poca_action_chunk(buffer):
     return rows, fixed, grouped
 
 
-def _build_poca_update_tensor_cache(optimizer, buffer, *, normalized_advantages=None):
+def _build_poca_update_tensor_cache(optimizer, buffer, *, normalized_advantages=None,
+                                    groupmate_counts=None, prepared_loss_masks=None):
     """Tensorize fixed PPO fields once while retaining group observations ragged."""
 
     import numpy as np
@@ -4677,7 +4680,8 @@ def _build_poca_update_tensor_cache(optimizer, buffer, *, normalized_advantages=
     size = buffer.num_experiences
     if size <= 0:
         return None
-    groupmate_counts = _poca_groupmate_counts(policy, buffer, size)
+    if groupmate_counts is None:
+        groupmate_counts = _poca_groupmate_counts(policy, buffer, size)
     if groupmate_counts is None:
         return None
 
@@ -4753,7 +4757,9 @@ def _build_poca_update_tensor_cache(optimizer, buffer, *, normalized_advantages=
             torch.long,
         )
         action_masks = field_tensor(BufferKey.ACTION_MASK, torch.float32)
-        loss_masks = field_tensor(BufferKey.MASKS, torch.bool)
+        loss_masks = (field_tensor(BufferKey.MASKS, torch.bool)
+                      if prepared_loss_masks is None else
+                      _poca_cpu_tensor(prepared_loss_masks,torch.bool))
         advantages = (field_tensor(BufferKey.ADVANTAGES, torch.float32)
                       if normalized_advantages is None else
                       _poca_cpu_tensor(normalized_advantages,torch.float32))
@@ -12044,8 +12050,20 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
 
         normalization_started = time.perf_counter()
         with learner_stage("ppo.advantage_normalization"):
+            # The frozen buffer's group counts and loss mask are shared
+            # by advantage normalization and the minibatch cache. Do not
+            # traverse the same trajectory chunks twice.
+            import numpy as np
+            from mlagents.trainers.buffer import BufferKey
+            counts = _poca_groupmate_counts(self.policy,update_buffer,buffer_length)
+            chunks = getattr(update_buffer,"_bees_action_chunks",None)
+            loss_masks = None
+            if (chunks and sum(part[0] for part in chunks)==buffer_length
+                    and all(BufferKey.MASKS in part[1] for part in chunks)):
+                loss_masks = np.concatenate([part[1][BufferKey.MASKS] for part in chunks])
             normalized_advantages = _normalize_poca_advantages(
-                self.policy, update_buffer, write_back=False)
+                self.policy, update_buffer, write_back=False,
+                groupmate_counts=counts,loss_masks=loss_masks)
         _poca_record_timing(
             "advantage_normalization",
             time.perf_counter() - normalization_started,
@@ -12057,6 +12075,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 self.optimizer,
                 update_buffer,
                 normalized_advantages=normalized_advantages,
+                groupmate_counts=counts,prepared_loss_masks=loss_masks,
             )
         if tensor_cache is None:
             from mlagents.trainers.buffer import BufferKey
