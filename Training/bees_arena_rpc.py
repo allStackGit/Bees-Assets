@@ -237,7 +237,7 @@ def mapped_direct_steps(rows,spec):
     done = (rows["flags"] & 1)!=0
     decision,terminal = rows[~done],rows[done]
     def observations(part):
-        return ([_SharedArenaObservations(tuple(("shared",reference(row)) for row in part))]
+        return ([_SharedArenaObservations(tuple(("shared",mapped_observation_reference(row)) for row in part))]
                 if len(part) else [np.empty((0,7743),dtype=np.float32)])
     masks = None
     branches = spec.action_spec.discrete_branches
