@@ -355,6 +355,10 @@ def _run_arena_frames(conn, steps, env, stats, frame, server, worker_id,
     from mlagents_envs.timers import get_timer_root, reset_timers
 
     codec = ArenaFrameCodec(env, stats, server.arena_count)
+    validators = tuple(callback for callback in (
+        getattr(env, "_bees_verify_population", None),
+        getattr(env, "_bees_verify_hybrid", None)) if callback is not None)
+    startup_arenas = set()
     count = 0
     # Ordered, unacknowledged side-channel publications. Each reply carries
     # the outstanding suffix. Unity consumes each serial once, even when
@@ -410,11 +414,10 @@ def _run_arena_frames(conn, steps, env, stats, frame, server, worker_id,
                 if analytics is not None:
                     analytics.message_queue.extend(payload)
             elif command == "BEHAVIOR_SPECS":
+                for validate in validators:
+                    validate({}, complete=True)
                 conn.send((command, worker_id, env.behavior_specs))
             else:
-                # Process-wide reset, resize and parameter publication
-                # require a negotiated control barrier, not an arbitrary
-                # side-channel update on one concurrent action reply.
                 raise RuntimeError("Unsupported tagged arena control: " + command)
         if server.reader in ready:
             boundary, request = server.receive()
@@ -426,6 +429,10 @@ def _run_arena_frames(conn, steps, env, stats, frame, server, worker_id,
                 while controls and controls[0][0] <= serial:
                     controls.popleft()
             result, env_stats = frame.decode(codec, boundary, request)
+            startup_arenas.add(boundary.arena)
+            complete = len(startup_arenas) == server.arena_count
+            for validate in validators:
+                validate(env_stats, complete=complete)
             count += 1
             sampled = count % timer_interval == 0
             payload = (result, get_timer_root() if sampled else None, env_stats)
