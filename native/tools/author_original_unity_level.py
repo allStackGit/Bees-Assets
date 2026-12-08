@@ -18,6 +18,7 @@ from pathlib import Path
 import re
 import shutil
 import tempfile
+from functools import lru_cache
 
 from native_training_artifacts import atomic_json, file_sha256, sync_directory
 from native_campaign_catalog import (
@@ -592,6 +593,22 @@ def _source_pluto_anomaly_reinforcements(
     return (waves if derive_reinforcements else []), queues
 
 
+@lru_cache(maxsize=1)
+def _source_ship_type_values() -> dict[str, int]:
+    """Read the serialized ship type values from Unity's authoritative enum."""
+    source_file = Path(__file__).resolve().parents[2] / "Scripts/ConfigData.Types.cs"
+    source = source_file.read_text(encoding="utf-8")
+    match = re.search(r"public\s+enum\s+ShipTypes\s*\{([^}]*)\}", source, re.S)
+    if match is None:
+        raise ValueError("Unity ConfigData.ShipTypes enum is unavailable")
+    body = re.sub(r"//[^\n]*|/\*.*?\*/", "", match.group(1), flags=re.S)
+    names = [name.strip() for name in body.split(",") if name.strip()]
+    if (not names or len(set(names)) != len(names) or
+            any(re.fullmatch(r"[A-Za-z_]\w*", name) is None for name in names)):
+        raise ValueError("Unity ConfigData.ShipTypes enum is not a sequential name list")
+    return {name: value for value, name in enumerate(names)}
+
+
 def _source_saved_squad_selection(
     scene: dict, side: int, specs: list[tuple[str, int, bool, bool]],
     excluded_saved_squad_ids: set[int] | None = None,
@@ -641,12 +658,13 @@ def _source_saved_squad_selection(
     candidates.sort(key=lambda row: row[0])
     if len({row[0] for row in candidates}) != len(candidates):
         raise ValueError("Original campaign saved squad order is ambiguous")
-    ship_types = {"Bumblebee": 3, "Honeybee": 14, "Hornet": 15, "Leafcutter": 16,
-                  "Wasp": 21, "YellowJacket": 22}
+    ship_types = _source_ship_type_values()
     selected = []
     selected_ids = set()
     for name, requested, can_fewer, can_more in specs:
-        ship_type = ship_types.get(name)
+        if name not in ship_types:
+            raise ValueError(f"Unity source campaign names unknown ship type {name!r}")
+        ship_type = ship_types[name]
         matches = [row for row in candidates
             if row[1] not in selected_ids and row[2] == ship_type]
         chosen = next((row for row in matches if row[3] == requested), None)
