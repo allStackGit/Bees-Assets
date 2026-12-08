@@ -875,6 +875,9 @@ class _InferenceGraphCache:
         self.accesses = 0
         self.last_used = {}
         self.capture_seconds = 0.0
+        self.capture_permitted = True
+        self.next_capture_at = 0.0
+        self.capture_busy_skips = 0
         self.replay_gpu_seconds = 0.0
         self.replay_samples = 0
         self.replay_events = []
@@ -1013,9 +1016,14 @@ class _InferenceGraphCache:
             self.admission_skips += 1
             self.eager += 1
             return forward(packed,masks),None
-        if visits<4:
+        # torch.cuda.graph enters a capture scope that may synchronize
+        # the device and allocator. Never interrupt another live lane to
+        # capture a rare shape, or repeatedly capture after model churn.
+        if visits<8 or not self.capture_permitted or time.monotonic()<self.next_capture_at:
+            self.capture_busy_skips += int(visits>=8)
             self.eager += 1
             return forward(packed,masks),None
+        self.next_capture_at = time.monotonic()+1.0
         free,_ = torch.cuda.mem_get_info()
         if free < (1024 if self.overflow else 512)*1024**2:
             self.memory_skips += 1
@@ -1063,15 +1071,18 @@ class _InferenceGraphCache:
         # releasing cold captures here, not between live actions.
         if not self.needs_boundary_trim():
             return
-        count=max(1,len(self.entries)//4)
+        count=max(1,len(self.entries)//8)
+        removed=0
         for key in tuple(self.entries):
-            if count<=0 or self.accesses-self.last_used.get(key,0)<256:
+            if count<=0 or self.accesses-self.last_used.get(key,0)<1024:
                 break
             del self.entries[key]
             self.last_used.pop(key,None)
             self.evictions+=1
+            removed+=1
             count-=1
-        self.torch.cuda.empty_cache()
+        if removed:
+            self.torch.cuda.empty_cache()
 
     def finish_timings(self):
         pending = []
@@ -1708,6 +1719,7 @@ def run_local_inference_owner(directory: Path) -> int:
             "graph_evictions": graph_cache.evictions,
             "graph_memory_skips": graph_cache.memory_skips,
             "graph_admission_skips": graph_cache.admission_skips,
+            "graph_capture_busy_skips": graph_cache.capture_busy_skips,
             "graph_capture_seconds": graph_cache.capture_seconds,
             "graph_replay_gpu_seconds_sampled": graph_cache.replay_gpu_seconds,
             "graph_replay_samples": graph_cache.replay_samples,
@@ -1739,12 +1751,16 @@ def run_local_inference_owner(directory: Path) -> int:
         last_memory_signature = signature
         last_metric_at = now
 
-    # The dispatcher itself owns GPU submission and completion. There is
-    # no executor queue of prepared work and no thread per pending event.
-    # Each stream has at most one outstanding cohort. Its storage remains
-    # owned until the D2H completion event has been observed and decoded.
+    # Only the dispatcher touches GPU streams, models and graph entries.
+    # Two bounded CPU preparation lanes can assemble the next cohort
+    # independently while existing execution streams finish. Each input
+    # slot belongs to exactly one preparation or outstanding DMA.
+    from concurrent.futures import ThreadPoolExecutor
     active = {}
-    input_slots = [{} for _ in graph_cache.streams]
+    preparation_width = min(2,len(graph_cache.streams))
+    prepare_executor = ThreadPoolExecutor(max_workers=preparation_width,
+                                         thread_name_prefix="bees-infer-prepare")
+    input_slots = [{} for _ in range(len(graph_cache.streams)+preparation_width)]
     streams_need_weight_fence = True
     primary_lease = PrimaryInferenceLease()
 
@@ -1893,6 +1909,47 @@ def run_local_inference_owner(directory: Path) -> int:
                 for _,_,result in group:
                     respond(result,error=exc)
         graph_cache.finish_timings()
+
+    def prepare_cohort(key,group,input_slot):
+        # No model mutation can run until every future in this wave has
+        # retired. Host plans read immutable policy shape information and
+        # use exclusively leased scratch and pinned buffers.
+        assembly_started=time.perf_counter()
+        policy=policies[key]
+        stage_cpu=time.thread_time()
+        from bees_mlagents_structured_policy import CompactLocalDecisions, BEES_OBSERVATION_SIZE
+        compact_requests=[steps for steps,_,_ in group if isinstance(steps,CompactLocalDecisions)]
+        if compact_requests:
+            add_stage(compact_requests=len(compact_requests),
+                      compact_agents=sum(len(steps) for steps in compact_requests),
+                      compact_observation_bytes=sum(steps.observations.nbytes for steps in compact_requests),
+                      compact_observation_dense_bytes=sum(len(steps)*BEES_OBSERVATION_SIZE*4 for steps in compact_requests))
+        scratch=input_slots[input_slot].setdefault("merge",{})
+        direct=(graph_cache.enabled and len(compact_requests)==len(group)
+                and _structured_graph_eligible(policy))
+        if direct:
+            combined=_CompactInferenceCohort(group,policy.behavior_spec.action_spec,scratch)
+        else:
+            combined=_merge_local_decisions(group,policy.behavior_spec.action_spec,
+                                            scratch=scratch)
+        ids=[agent for _,local_ids,_ in group for agent in local_ids]
+        add_stage(merge_cpu_seconds=time.thread_time()-stage_cpu)
+        plan_cpu=time.thread_time()
+        host_plan=(None if getattr(policy,"bees_batch_inference_safe",False)
+                   else _prepare_structured_inference(policy,combined,graph_cache,
+                         host_buffers=input_slots[input_slot]))
+        if direct:
+            if host_plan is not None and host_plan[2] is not None:
+                add_stage(native_plan_batches=1,native_plan_agents=len(combined))
+            else:
+                combined=combined.materialize()
+                host_plan=_prepare_structured_inference(policy,combined,graph_cache,
+                             host_buffers=input_slots[input_slot])
+                add_stage(native_plan_fallback_batches=1)
+        add_stage(host_plan_cpu_seconds=time.thread_time()-plan_cpu)
+        add_stage(batch_assembly_wall_seconds=time.perf_counter()-assembly_started,
+                  batch_assembly_count=1)
+        return combined,ids,host_plan,assembly_started
 
     for index in range(2):
         threading.Thread(target=fetch_snapshots, daemon=True,
@@ -2273,61 +2330,71 @@ def run_local_inference_owner(directory: Path) -> int:
             for key,group in grouped.items():
                 execution.setdefault(representatives.get(key,key),[]).extend(group)
 
-            # Prepare only when there is a free execution slot. Submit
-            # directly, then return to gathering or retiring completed work.
+            # Bound compatible cohorts at whole-request boundaries.
+            # A large policy cohort must not monopolize all submission
+            # time ahead of a small independent policy. Preserve order
+            # within each request and interleave the resulting cohorts.
+            chunks=[]
             for key,group in execution.items():
+                parts=[]
+                current=[]
+                rows=0
+                for item in group:
+                    count=len(item[0])
+                    if current and rows+count>target_agents:
+                        parts.append((key,current))
+                        current=[]
+                        rows=0
+                    current.append(item)
+                    rows+=count
+                if current:
+                    parts.append((key,current))
+                chunks.append(collections.deque(parts))
+            work=collections.deque()
+            while chunks:
+                for parts in chunks:
+                    work.append(parts.popleft())
+                chunks=[parts for parts in chunks if parts]
+            preparing={}
+            ready=collections.deque()
+            while work or preparing or ready:
                 while retire_wave():
                     pass
-                if len(active)>=len(graph_cache.streams):
-                    capacity_started=time.perf_counter()
-                    while len(active)>=len(graph_cache.streams):
-                        retire_wave(wait=True)
-                    add_stage(dispatch_capacity_wait_wall_seconds=time.perf_counter()-capacity_started,
-                              dispatch_capacity_wait_count=1)
-                assembly_started=time.perf_counter()
-                try:
-                    policy=policies[key]
-                    stage_cpu=time.thread_time()
-                    from bees_mlagents_structured_policy import CompactLocalDecisions, BEES_OBSERVATION_SIZE
-                    compact_requests=[steps for steps,_,_ in group if isinstance(steps,CompactLocalDecisions)]
-                    if compact_requests:
-                        add_stage(compact_requests=len(compact_requests),
-                                  compact_agents=sum(len(steps) for steps in compact_requests),
-                                  compact_observation_bytes=sum(steps.observations.nbytes for steps in compact_requests),
-                                  compact_observation_dense_bytes=sum(len(steps)*BEES_OBSERVATION_SIZE*4 for steps in compact_requests))
-                    # Reuse native merge destinations and pinned staging
-                    # buffers only after the prior cohort has completed.
-                    used_slots={item[6] for item in active.values()}
-                    input_slot=next(i for i in range(len(input_slots)) if i not in used_slots)
-                    scratch=input_slots[input_slot].setdefault("merge",{})
-                    direct=(graph_cache.enabled and len(compact_requests)==len(group)
-                            and _structured_graph_eligible(policy))
-                    if direct:
-                        combined=_CompactInferenceCohort(group,policy.behavior_spec.action_spec,scratch)
-                    else:
-                        combined=_merge_local_decisions(group,policy.behavior_spec.action_spec,
-                                                        scratch=scratch)
-                    ids=[agent for _,local_ids,_ in group for agent in local_ids]
-                    add_stage(merge_cpu_seconds=time.thread_time()-stage_cpu)
-                    plan_cpu=time.thread_time()
-                    host_plan=(None if getattr(policy,"bees_batch_inference_safe",False)
-                               else _prepare_structured_inference(policy,combined,graph_cache,
-                                     host_buffers=input_slots[input_slot]))
-                    if direct:
-                        if host_plan is not None and host_plan[2] is not None:
-                            add_stage(native_plan_batches=1,native_plan_agents=len(combined))
-                        else:
-                            combined=combined.materialize()
-                            host_plan=_prepare_structured_inference(policy,combined,graph_cache,
-                                         host_buffers=input_slots[input_slot])
-                            add_stage(native_plan_fallback_batches=1)
-                    add_stage(host_plan_cpu_seconds=time.thread_time()-plan_cpu)
-                    add_stage(batch_assembly_wall_seconds=time.perf_counter()-assembly_started,
-                              batch_assembly_count=1)
-                    launch_cohort(key,group,combined,ids,host_plan,assembly_started,input_slot)
-                except Exception as exc:
-                    for _,_,result in group:
-                        respond(result,error=exc)
+                for future,(key,group,slot) in tuple(preparing.items()):
+                    if not future.done():
+                        continue
+                    del preparing[future]
+                    try:
+                        ready.append((key,group,slot,future.result()))
+                    except Exception as exc:
+                        for _,_,result in group:
+                            respond(result,error=exc)
+                # Launch any ready plan instead of waiting for the oldest
+                # preparation or a slow policy in the same dispatch wave.
+                while ready and len(active)<len(graph_cache.streams):
+                    key,group,slot,prepared=ready.popleft()
+                    combined,ids,host_plan,assembly_started=prepared
+                    graph_cache.capture_permitted=not active and not preparing
+                    launch_cohort(key,group,combined,ids,host_plan,assembly_started,slot)
+                    while retire_wave():
+                        pass
+                used_slots={item[6] for item in active.values()}
+                used_slots.update(item[2] for item in preparing.values())
+                used_slots.update(item[2] for item in ready)
+                while work and len(preparing)+len(ready)<preparation_width:
+                    slot=next((i for i in range(len(input_slots)) if i not in used_slots),None)
+                    if slot is None:
+                        break
+                    key,group=work.popleft()
+                    future=prepare_executor.submit(prepare_cohort,key,group,slot)
+                    preparing[future]=(key,group,slot)
+                    used_slots.add(slot)
+                if preparing or ready or work:
+                    # Poll completed actions even when all remaining
+                    # host plans are expensive. Do not block on a future
+                    # while a different stream has finished its D2H.
+                    if not retire_wave():
+                        time.sleep(0.00005)
 
             if grouped_keys:
                 used = {key for mapping in references.values() for key in mapping.values()}
@@ -2357,6 +2424,7 @@ def run_local_inference_owner(directory: Path) -> int:
                 inference_seconds = 0.0
     finally:
         try:
+            prepare_executor.shutdown(wait=True)
             while retire_wave(wait=True):
                 pass
             close_primary_lease()

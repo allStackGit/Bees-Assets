@@ -2570,7 +2570,10 @@ def main():
             return
         previous,wall_start,cpu,previous_accepted,previous_stamp=state["baseline"]
         elapsed=sample[0]-previous[0]
-        if elapsed<120 or sample[1]-previous[1]<3:
+        # Require several complete PPO cycles. A single long episode
+        # burst, graph warmup or policy publication is not a population
+        # benchmark, particularly in the later multi-ship curriculum.
+        if elapsed<180 or sample[1]-previous[1]<5:
             return
         supply_elapsed=(stamp-previous_stamp)/1000
         rows=sample[4]-previous[4]
@@ -2634,9 +2637,14 @@ def main():
             min_relative_gain=0.03,refinement_floor=max(1,best_count//20))
         state["direction"]=direction
         if target is None:
-            state.update(settled=True,retry_at=now+1800,
+            # Avoid destroying live arenas for a marginal noisy gain.
+            # The search still measures genuinely different populations;
+            # this hysteresis only governs the final retained topology.
+            retained=count if rates[count]>=0.95*rates[best_count] else best_count
+            state.update(best_count=retained,best_rate=rates[retained],
+                         settled=True,retry_at=now+1800,
                          reason="measured neighboring populations exhausted")
-            set_count(best_count,"retain best measured population")
+            set_count(retained,"retain qualified sustainable population")
         else:
             set_count(target,"measure coarse-to-fine optimizer throughput")
 
