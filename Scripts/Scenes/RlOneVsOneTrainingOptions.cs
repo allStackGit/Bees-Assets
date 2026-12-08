@@ -579,16 +579,24 @@ internal sealed class RlOneVsOneTrainingOptions
         }
         else
         {
-            float largest = 0f, armed = 0f;
+            float largest = 0f, armed = 0f, queen = 0f;
             foreach (var type in types)
             {
                 float r = RlOneVsOneArenaMapSizeState.GetRotationSafeShipRadius(type);
+                if (type == ConfigData.ShipTypes.Queen)
+                {
+                    queen = r;
+                    continue;
+                }
                 largest = Math.Max(largest, r);
                 if (!RlShipCombatCapability.IsWeaponless(type))
                     armed = Math.Max(armed, r);
             }
+            int queens = queen > 0f ? Math.Min(count, RlShipCombatCapability.MaximumQueensPerFleet) : 0;
+            if (queens < count && largest <= 0f)
+                throw new ArgumentException("Sampled fleet requires non-Queen candidates when exceeding the two-Queen limit.");
             for (int i = 0; i < count; i++)
-                radii[i] = i == count - 1 ? armed : largest;
+                radii[i] = i < queens ? queen : queens == 0 && i == count - 1 ? armed : largest;
         }
         Array.Sort(radii);
         Array.Reverse(radii);
@@ -658,6 +666,10 @@ internal sealed class RlOneVsOneTrainingOptions
 
     private void ValidateComposition(List<ConfigData.ShipTypes> shipTypes, string flag)
     {
+        // A single fixed Queen type already expands to one Queen plus Wasps.
+        // Explicit mixed rosters must obey the same initial fleet cap.
+        if (!RlShipCombatCapability.HasAllowedQueenCount(shipTypes))
+            throw new ArgumentException($"{flag} allows at most two Queens per fleet.");
         if (shipTypes.Count != 1 && (HasVariableShipCount || shipTypes.Count != ShipsPerSide))
         {
             throw new ArgumentException(

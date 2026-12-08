@@ -5,6 +5,17 @@ using System.Text;
 
 internal static class RlShipCombatCapability
 {
+    internal const int MaximumQueensPerFleet = 2;
+
+    internal static bool HasAllowedQueenCount(IReadOnlyList<ConfigData.ShipTypes> composition)
+    {
+        int queens = 0;
+        for (int i = 0; i < composition.Count; i++)
+            if (composition[i] == ConfigData.ShipTypes.Queen && ++queens > MaximumQueensPerFleet)
+                return false;
+        return true;
+    }
+
     internal static bool IsWeaponless(ConfigData.ShipTypes shipType)
     {
         switch (shipType)
@@ -164,6 +175,7 @@ internal sealed class RlShipCompositionSampler
     private readonly ConfigData.ShipTypes[] _shipTypes;
     private readonly int _shipsPerSide;
     private readonly Random _random;
+    private readonly long[,] _suffixCounts;
 
     internal long CombinationCount { get; }
     internal long ValidCombinationCount { get; }
@@ -206,7 +218,20 @@ internal sealed class RlShipCompositionSampler
         }
 
         _shipsPerSide = shipsPerSide;
-        CombinationCount = Choose(_shipTypes.Length + shipsPerSide - 1, shipsPerSide);
+        // Count only allowed multisets. Unranking this suffix table samples
+        // them directly, without rejection of fleets containing excess Queens.
+        _suffixCounts = new long[_shipTypes.Length + 1, shipsPerSide + 1];
+        _suffixCounts[_shipTypes.Length, 0] = 1;
+        for (int type = _shipTypes.Length - 1; type >= 0; type--)
+        {
+            for (int slots = 0; slots <= shipsPerSide; slots++)
+            {
+                int limit = MaximumCopies(type, slots);
+                for (int copies = 0; copies <= limit; copies++)
+                    checked { _suffixCounts[type, slots] += _suffixCounts[type + 1, slots - copies]; }
+            }
+        }
+        CombinationCount = _suffixCounts[0, shipsPerSide];
         if (CombinationCount <= 0)
         {
             throw new InvalidOperationException("RL fleet composition count overflowed or was empty.");
@@ -245,27 +270,35 @@ internal sealed class RlShipCompositionSampler
         }
 
         ConfigData.ShipTypes[] composition = new ConfigData.ShipTypes[_shipsPerSide];
-        int minimumTypeIndex = 0;
+        int written = 0;
         long remainingRank = rank;
-        for (int slot = 0; slot < _shipsPerSide; slot++)
+        for (int type = 0; type < _shipTypes.Length && written < _shipsPerSide; type++)
         {
-            int remainingSlots = _shipsPerSide - slot;
-            for (int typeIndex = minimumTypeIndex; typeIndex < _shipTypes.Length; typeIndex++)
+            int slots = _shipsPerSide - written;
+            // Descending multiplicity preserves the original lexicographic
+            // ordering of unrestricted multisets.
+            for (int copies = MaximumCopies(type, slots); copies >= 0; copies--)
             {
-                long suffixCount = remainingSlots == 1
-                    ? 1
-                    : Choose((_shipTypes.Length - typeIndex) + remainingSlots - 2, remainingSlots - 1);
-                if (remainingRank < suffixCount)
+                long suffixCount = _suffixCounts[type + 1, slots - copies];
+                if (remainingRank >= suffixCount)
                 {
-                    composition[slot] = _shipTypes[typeIndex];
-                    minimumTypeIndex = typeIndex;
-                    break;
+                    remainingRank -= suffixCount;
+                    continue;
                 }
-                remainingRank -= suffixCount;
+                for (int i = 0; i < copies; i++)
+                    composition[written++] = _shipTypes[type];
+                break;
             }
         }
+        if (written != _shipsPerSide)
+            throw new InvalidOperationException("RL fleet composition rank did not resolve.");
         return composition;
     }
+
+    private int MaximumCopies(int type, int remainingSlots) =>
+        _shipTypes[type] == ConfigData.ShipTypes.Queen
+            ? Math.Min(remainingSlots, RlShipCombatCapability.MaximumQueensPerFleet)
+            : remainingSlots;
 
     private void ShuffleSlots(ConfigData.ShipTypes[] composition)
     {

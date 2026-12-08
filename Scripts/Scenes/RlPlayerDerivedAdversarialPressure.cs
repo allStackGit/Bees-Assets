@@ -177,6 +177,9 @@ internal static class RlPlayerDerivedAdversarialPressure
             composition[i] = shipType;
         }
 
+        if (!RlShipCombatCapability.HasAllowedQueenCount(composition))
+            throw new ArgumentException($"{CommandLineFlag} scenario {scenarioId} allows at most two Queens per fleet.");
+
         if (!RlShipCombatCapability.HasAnyWeapon(composition))
         {
             throw new ArgumentException(
