@@ -1681,15 +1681,20 @@ def run_local_inference_owner(directory: Path) -> int:
                 # Preserve captured addresses across snapshot generations.
                 # On the borrowed GPU retain at most two graph-backed spares,
                 # only below the same graph memory budget used for capture.
+                # The last alias to retire is not necessarily the role
+                # that constructed this actor. Keep reusable storage under
+                # its original construction identity, so the next first
+                # binding can actually find it.
+                storage_key=getattr(policy,"_bees_inference_storage_key",key[:2])
                 can_spare = (not overflow or
                     (any(k[0]==id(policy) for k in graph_cache.entries)
-                     and (len(spares)<2 or key[:2] in spares)
+                     and (len(spares)<2 or storage_key in spares)
                      and torch.cuda.memory_reserved()<graph_cache.max_reserved))
-                if can_spare and kind == "torch" and key[:2] in active_behaviors:
-                    previous = spares.get(key[:2])
+                if can_spare and kind == "torch" and storage_key in active_behaviors:
+                    previous = spares.get(storage_key)
                     if graph_cache is not None and previous is not None:
                         graph_cache.discard(previous)
-                    spares[key[:2]] = policy
+                    spares[storage_key] = policy
                 elif graph_cache is not None:
                     graph_cache.discard(policy)
                 removed = True
@@ -2362,6 +2367,8 @@ def run_local_inference_owner(directory: Path) -> int:
                                                 graph_cache.snapshot_reuses += 1
                                             else:
                                                 graph_cache.discard(policy)
+                                    if kind=="torch":
+                                        policy._bees_inference_storage_key=key[:2]
                                     policies[key] = policy
                                     metadata[key] = {"kind": payload.get("kind", "torch"),
                                                      "step": int(payload.get("step", 0)),
