@@ -57,6 +57,17 @@ mod bombing;
 mod charge;
 pub use self::charge::NativeChargeTimerSnapshot;
 use self::charge::NativeChargeRun;
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct NativeMiningInitialState {
+    pub target_id: i64,
+    pub destination_offset: Vec2,
+    pub eligible: Vec<i64>,
+    pub currently_mining: Vec<i64>,
+    pub has_found_all: bool,
+    pub mined_tsv: i64,
+    pub mining_timer: Option<ScaledTimer>,
+    pub stop_moving_timer: Option<ScaledTimer>,
+}
 pub use self::bombing::{
     NativeBombWeapon, NativeBombingActivation, NativeBombingTimerSnapshot,
     NativeBombingRun, assign_initial_bombing_run_targets,
@@ -120,6 +131,13 @@ pub struct NativeAggressiveImportOrder {
     pub owner: SquadLifetime,
     pub targeting: Option<crate::squad_targeting::NativeInstalledTargeting>,
     pub enemy: NativeEnemySquad,
+    pub squad_center: Vec2,
+    pub formation: SquadFormationOptions,
+    pub members: Vec<SquadFormationMember>,
+}
+
+pub struct NativeMiningImportOrder {
+    pub owner: SquadLifetime,
     pub squad_center: Vec2,
     pub formation: SquadFormationOptions,
     pub members: Vec<SquadFormationMember>,
@@ -1153,6 +1171,61 @@ impl NativeSquadCommandDirector {
             bombing: Some(bombing),
             charge: None,
             mining: None,
+            heal: None,
+            scouting: None,
+            full_retreat: None,
+            member_ids: squad.members.clone(),
+            movement_route_unavailable: false,
+        });
+        self.measurements.activated += 1;
+        self.measurements.peak_active = self.measurements.peak_active.max(self.active.len());
+        Ok(())
+    }
+
+    pub(crate) fn restore_imported_mining_command(
+        &mut self,
+        roster: &NativeSquadRoster,
+        world: &CombatWorld,
+        order: NativeSquadOrder<'_>,
+        sequence: u64,
+        shooting: StrategyIdentity,
+        command_poll: ScaledTimer,
+        state: NativeMiningInitialState,
+    ) -> Result<(), GameCommandError> {
+        let squad = roster.get(order.owner).ok_or(GameCommandError::InvalidSquad)?;
+        if self.active.contains_key(&order.owner) || sequence == u64::MAX ||
+            squad.members.is_empty() || order.members.len() != squad.members.len() ||
+            !order.members.iter().zip(&squad.members).all(|(member, &id)|
+                member.ship_id == id
+            ) || !command_poll.valid_recovery() || !command_poll.recurring {
+            return Err(GameCommandError::InvalidCombatSnapshot);
+        }
+        let mining = MiningRun::restore_imported(world, order, &command_poll, state)?;
+        let selection = NativeCommandSelection::local(
+            NativeLocalCommandIdentity {
+                source: NativeLocalCommandSource::Scripted,
+                sequence,
+            },
+            LocalCommandKind::Mining,
+            shooting,
+        )?;
+        self.active.insert(order.owner, ActiveNativeCommand {
+            targeting: None,
+            selected_enemy: None,
+            preferred_weapon_enemy: None,
+            bombard_map_object: None,
+            selection,
+            timeout: None,
+            command_poll: Some(command_poll),
+            patrol: None,
+            following: None,
+            circle: None,
+            swipe: None,
+            in_and_out: None,
+            aggressive: None,
+            bombing: None,
+            charge: None,
+            mining: Some(mining),
             heal: None,
             scouting: None,
             full_retreat: None,

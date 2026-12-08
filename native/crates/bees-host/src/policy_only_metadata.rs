@@ -1617,6 +1617,30 @@ impl NativeLevelRewardMetadata for NativePolicyOnlyMetadata {
 }
 
 impl NativeLevelCommandContext for NativePolicyOnlyMetadata {
+    fn imported_mining_order(
+        &self, world: &CombatWorld, roster: &NativeSquadRoster,
+        owner: SquadLifetime,
+    ) -> Result<bees_gameplay::commands::NativeMiningImportOrder, GameCommandError> {
+        let own = roster.get(owner).ok_or(GameCommandError::InvalidSquad)?;
+        let mut members = Vec::with_capacity(own.members.len());
+        let (order_owner, squad_center, formation) = {
+            let order = bees_gameplay::level_inputs::native_squad_order_from_catalog(
+                world, own, &self.ship_catalog, self.player_formation_options(),
+                None, None,
+                |ship_id| self.player.ships.get(&ship_id).map(|source| source.offset),
+                |ship_id| self.player.ships.get(&ship_id).map(|source| source.clearance),
+                &mut members,
+            )?;
+            (order.owner, order.squad_center, order.formation)
+        };
+        Ok(bees_gameplay::commands::NativeMiningImportOrder {
+            owner: order_owner,
+            squad_center,
+            formation,
+            members,
+        })
+    }
+
     fn imported_aggressive_order(
         &self, world: &CombatWorld, roster: &NativeSquadRoster,
         owner: SquadLifetime, enemy_owner: SquadLifetime,

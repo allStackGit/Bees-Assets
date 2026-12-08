@@ -891,6 +891,24 @@ impl NativeLevelEventProcessor {
         Ok(())
     }
 
+    pub fn restore_imported_mining_command(
+        &mut self,
+        world: &CombatWorld,
+        order: crate::commands::NativeSquadOrder<'_>,
+        sequence: u64,
+        shooting: bees_hivemind::protocol::StrategyIdentity,
+        command_poll: bees_sim::timer::ScaledTimer,
+        state: crate::commands::NativeMiningInitialState,
+    ) -> Result<(), GameCommandError> {
+        self.commands.restore_imported_mining_command(
+            &self.roster, world, order, sequence, shooting, command_poll, state,
+        )?;
+        let next_sequence = sequence.checked_add(1)
+            .ok_or(GameCommandError::LocalCommandIdExhausted)?;
+        self.next_local_command_sequence = self.next_local_command_sequence.max(next_sequence);
+        Ok(())
+    }
+
     pub fn commands(&self) -> &NativeSquadCommandDirector { &self.commands }
 
     /// Source FinalizeUserCommand, retaining the real outcome/reservation

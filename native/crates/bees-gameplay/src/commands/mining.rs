@@ -27,6 +27,67 @@ pub(super) struct MiningRun {
 }
 
 impl MiningRun {
+    pub(super) fn restore_imported(
+        world: &CombatWorld,
+        order: NativeSquadOrder<'_>,
+        command_poll: &ScaledTimer,
+        state: NativeMiningInitialState,
+    ) -> Result<Self, GameCommandError> {
+        if !command_poll.valid_recovery() || !command_poll.recurring ||
+            !order.formation.valid() || order.members.is_empty() ||
+            state.target_id <= 0 || !state.destination_offset.is_finite() ||
+            state.mined_tsv < 0 ||
+            world.mining_asteroid_position(state.target_id).is_none() ||
+            state.mining_timer.is_some_and(|timer|
+                !timer.valid_recovery() || timer.canceled || !timer.recurring ||
+                (timer.length_seconds - MINING_RATE_SECONDS).abs() > 0.001
+            ) || state.stop_moving_timer.is_some_and(|timer|
+                !timer.valid_recovery() || timer.canceled || timer.recurring ||
+                (timer.length_seconds - MINING_RATE_SECONDS).abs() > 0.001
+            ) || (!state.currently_mining.is_empty() && state.mining_timer.is_none()) ||
+            (state.has_found_all && state.stop_moving_timer.is_none() &&
+                !command_poll.canceled)
+        {
+            return Err(GameCommandError::InvalidCombatSnapshot);
+        }
+        let members = order.members.iter().map(|member| member.ship_id)
+            .collect::<std::collections::HashSet<_>>();
+        let mut eligible_seen = std::collections::HashSet::with_capacity(state.eligible.len());
+        let mut mining_seen = std::collections::HashSet::with_capacity(state.currently_mining.len());
+        if state.eligible.iter().any(|&id|
+            !members.contains(&id) || !eligible_seen.insert(id) ||
+            world.ship(id).is_none_or(|ship|
+                ship.vitals.is_dead() || !is_mining_ship_type(ship.ship_type)
+            )
+        ) || state.currently_mining.iter().any(|&id|
+            !eligible_seen.contains(&id) || !mining_seen.insert(id)
+        ) || (state.has_found_all && state.eligible.iter().any(|id|
+            !state.currently_mining.contains(id)
+        )) {
+            return Err(GameCommandError::InvalidCombatSnapshot);
+        }
+        let animation_started = state.currently_mining.iter()
+            .map(|&id| (id, 0.0)).collect();
+        let registered = state.eligible.iter().map(|id|
+            state.currently_mining.contains(id)
+        ).collect();
+        Ok(Self {
+            target_id: state.target_id,
+            destination_offset: state.destination_offset,
+            formation: order.formation,
+            members: order.members.to_vec(),
+            eligible: state.eligible,
+            registered,
+            currently_mining: state.currently_mining,
+            animation_clock: 0.0,
+            animation_started,
+            mining_timer: state.mining_timer,
+            stop_moving_timer: state.stop_moving_timer,
+            has_found_all: state.has_found_all,
+            mined_tsv: state.mined_tsv,
+        })
+    }
+
     pub(super) fn valid_recovery(&self, original_members: &[i64]) -> bool {
         let mut eligible = std::collections::HashSet::with_capacity(self.eligible.len());
         let mut mining = std::collections::HashSet::with_capacity(self.currently_mining.len());
@@ -40,7 +101,7 @@ impl MiningRun {
                 eligible.contains(&id) && mining.insert(id) &&
                     self.eligible.iter().position(|&eligible_id| eligible_id == id)
                         .is_some_and(|index| self.registered[index])
-            ) && (self.currently_mining.is_empty() || self.mining_timer.is_some()) &&
+            ) &&
             self.valid_animation_clock() &&
             self.mining_timer.is_none_or(|timer| timer.valid_recovery()) &&
             self.stop_moving_timer.is_none_or(|timer| timer.valid_recovery())

@@ -16,6 +16,31 @@ namespace Assets.Scripts.Levels.Commands
         public List<Ship> ShipsCurrentlyMining = new List<Ship>();
         private Vector2 _miningDestinationOffset;
 
+        internal long NativeTargetAsteroidId => TargetAstroid != null && !TargetAstroid.IsDead
+            ? TargetAstroid.Id : 0;
+        internal Vector2 NativeDestinationOffset => _miningDestinationOffset;
+        internal bool NativeHasFoundAsteroid => HasFoundAsteroid;
+        internal long NativeMinedTsv => Tsv;
+        internal bool NativeHasMiningTimer => _miningTimer.Action != null && !_miningTimer.IsCanceled;
+        internal float NativeMiningTimerElapsed => _miningTimer.Elapsed;
+        internal bool NativeMiningTimerStartImmediate => _miningTimer.StartImmediate;
+        internal bool NativeHasStopMovingTimer => _stopMovingTowardsAsteroidTimer.Action != null &&
+            !_stopMovingTowardsAsteroidTimer.IsCanceled;
+        internal float NativeStopMovingTimerElapsed => _stopMovingTowardsAsteroidTimer.Elapsed;
+        internal bool NativeStopMovingTimerStartImmediate => _stopMovingTowardsAsteroidTimer.StartImmediate;
+
+        internal List<long> CopyNativeMiningShipIds(bool currentlyMining)
+        {
+            List<Ship> source = currentlyMining ? ShipsCurrentlyMining : MiningShips;
+            List<long> result = new List<long>(source.Count);
+            foreach (Ship ship in source)
+            {
+                if (ship != null && !ship.IsDead && ship.IsMiningShip)
+                    result.Add(ship.Id);
+            }
+            return result;
+        }
+
         public void Execute(ConfigData.ShootingStrategyTypes shootingStrategy, long commandOutcomeId, long shootingStrategyOutcomeId, MiningAsteroid asteroid)
         {
             if (asteroid == null)

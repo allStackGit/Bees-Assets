@@ -78,7 +78,7 @@ mod saved_squad_formation;
 mod native_squad_merge;
 pub use saved_squad_formation::{NativeSavedSquadFormation, NativeSquadFormationKind};
 
-const SNAPSHOT_VERSION: u32 = 51;
+const SNAPSHOT_VERSION: u32 = 54;
 
 /// Uranus II scripts six physical MiningAsteroids and then moves each
 /// source-owned collider to a particular location before play. Use the
@@ -1266,6 +1266,8 @@ struct UnitySquad {
     #[serde(default)]
     initial_bombing_command: Option<UnityInitialBombingCommand>,
     #[serde(default)]
+    initial_mining_command: Option<UnityInitialMiningCommand>,
+    #[serde(default)]
     initial_scripted_queue_repeat: bool,
     #[serde(default)]
     initial_scripted_queue: Vec<UnityScriptedCommand>,
@@ -1314,6 +1316,20 @@ struct UnityInitialBombingCommand {
     fast_poll: bool,
     timer_loops: i32,
     strikers: Vec<UnityBombingStrikerState>,
+}
+
+#[derive(Deserialize)]
+struct UnityInitialMiningCommand {
+    command_id: i64,
+    target_asteroid_id: i64,
+    mined_tsv: i64,
+    destination_offset: UnityVec2,
+    command_poll: bees_sim::timer::ScaledTimer,
+    mining_poll: Option<bees_sim::timer::ScaledTimer>,
+    stop_moving_poll: Option<bees_sim::timer::ScaledTimer>,
+    has_found_all: bool,
+    mining_ship_ids: Vec<i64>,
+    currently_mining_ship_ids: Vec<i64>,
 }
 
 #[derive(Deserialize)]
@@ -2302,6 +2318,7 @@ pub struct NativeSourceSquad {
     pub initial_aggressive_command: Option<NativeSourceAggressiveCommand>,
     pub initial_charge_command: Option<NativeSourceChargeCommand>,
     pub initial_bombing_command: Option<NativeSourceBombingCommand>,
+    pub initial_mining_command: Option<NativeSourceMiningCommand>,
 }
 
 #[derive(Clone)]
@@ -2331,6 +2348,14 @@ pub struct NativeSourceBombingCommand {
     pub fast_poll: bool,
     pub timer_loops: u64,
     pub strikers: Vec<(i64, bool, bool)>,
+}
+
+#[derive(Clone)]
+pub struct NativeSourceMiningCommand {
+    pub sequence: u64,
+    pub shooting: bees_hivemind::protocol::StrategyIdentity,
+    pub command_poll: bees_sim::timer::ScaledTimer,
+    pub state: bees_gameplay::commands::NativeMiningInitialState,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6674,6 +6699,14 @@ impl NativePhysicalScene {
                         strikers: command.strikers.clone(),
                     }
                 ),
+                initial_mining_command: source.initial_mining_command.as_ref().map(|command|
+                    crate::scene_builder::NativeAuthoredMiningCommand {
+                        sequence: command.sequence,
+                        shooting: command.shooting,
+                        command_poll: command.command_poll,
+                        state: command.state.clone(),
+                    }
+                ),
             }
         ).collect())
     }
@@ -8232,6 +8265,10 @@ impl NativePhysicalScene {
             NativeAuthoredEntity::Ship(ship) => Some((ship.entity_id, ship.ship_type)),
             _ => None,
         }).collect();
+        let mining_asteroid_ids: HashSet<i64> = entities.iter().filter_map(|entity| match entity {
+            NativeAuthoredEntity::MiningAsteroid { obstacle, .. } => Some(obstacle.entity_id),
+            _ => None,
+        }).collect();
         let mut source_squads = Vec::with_capacity(raw.squads.len());
         let mut imported_scripted_queues = Vec::new();
         let mut squad_ids = HashSet::with_capacity(raw.squads.len());
@@ -8718,6 +8755,75 @@ impl NativePhysicalScene {
                 None => None,
                 _ => return Err(NativeSnapshotError::InvalidSquad(squad.item_id)),
             };
+            let initial_mining_command = match squad.initial_mining_command {
+                Some(command) if raw.schema_version >= 54 &&
+                    command.command_id > 0 && command.target_asteroid_id > 0 &&
+                    mining_asteroid_ids.contains(&command.target_asteroid_id) &&
+                    command.mined_tsv >= 0 &&
+                    command.destination_offset.into_vec().is_finite() &&
+                    command.command_poll.valid_recovery() &&
+                    (!command.command_poll.canceled || command.has_found_all) &&
+                    command.command_poll.recurring &&
+                    (command.command_poll.length_seconds - 3.0).abs() <= 0.001 &&
+                    !squad.member_ids.is_empty() &&
+                    initial_move_command.is_none() && initial_aggressive_command.is_none() &&
+                    initial_charge_command.is_none() && initial_bombing_command.is_none() => {
+                    let mut eligible = HashSet::with_capacity(command.mining_ship_ids.len());
+                    if command.mining_ship_ids.iter().any(|id| *id <= 0 ||
+                        !squad.member_ids.contains(id) ||
+                        !ship_types.get(id).is_some_and(|kind|
+                            bees_sim::combat_world::is_mining_ship_type(*kind)
+                        ) || !eligible.insert(*id)
+                    ) || command.currently_mining_ship_ids.iter().any(|id| *id <= 0 ||
+                        !eligible.contains(id)
+                    ) || command.currently_mining_ship_ids.iter().collect::<HashSet<_>>().len() !=
+                        command.currently_mining_ship_ids.len() ||
+                        command.currently_mining_ship_ids.iter().any(|id|
+                            live_ships.get(id).is_none()
+                        ) || (command.has_found_all && command.mining_ship_ids.iter().any(|id|
+                            !command.currently_mining_ship_ids.contains(id)
+                        )) {
+                        return Err(NativeSnapshotError::InvalidSquad(squad.item_id));
+                    }
+                    if let Some(timer) = command.mining_poll {
+                        if !timer.valid_recovery() || timer.canceled || !timer.recurring ||
+                            (timer.length_seconds - 5.0).abs() > 0.001 {
+                            return Err(NativeSnapshotError::InvalidSquad(squad.item_id));
+                        }
+                    }
+                    if let Some(timer) = command.stop_moving_poll {
+                        if !timer.valid_recovery() || timer.canceled || timer.recurring ||
+                            (timer.length_seconds - 5.0).abs() > 0.001 ||
+                            !command.has_found_all {
+                            return Err(NativeSnapshotError::InvalidSquad(squad.item_id));
+                        }
+                    }
+                    if !command.currently_mining_ship_ids.is_empty() &&
+                        command.mining_poll.is_none() {
+                        return Err(NativeSnapshotError::InvalidSquad(squad.item_id));
+                    }
+                    Some(NativeSourceMiningCommand {
+                        sequence: command.command_id as u64,
+                        shooting: bees_hivemind::protocol::StrategyIdentity {
+                            id: (shooting_index + 1) as u8,
+                            name: bees_hivemind::protocol::SHOOTING_STRATEGIES[shooting_index],
+                        },
+                        command_poll: command.command_poll,
+                        state: bees_gameplay::commands::NativeMiningInitialState {
+                            target_id: command.target_asteroid_id,
+                            destination_offset: command.destination_offset.into_vec(),
+                            eligible: command.mining_ship_ids,
+                            currently_mining: command.currently_mining_ship_ids,
+                            has_found_all: command.has_found_all,
+                            mined_tsv: command.mined_tsv,
+                            mining_timer: command.mining_poll,
+                            stop_moving_timer: command.stop_moving_poll,
+                        },
+                    })
+                },
+                None => None,
+                _ => return Err(NativeSnapshotError::InvalidSquad(squad.item_id)),
+            };
             source_squads.push(NativeSourceSquad {
                 saved_squad_id,
                 custom_color_rgb,
@@ -8748,6 +8854,7 @@ impl NativePhysicalScene {
                 initial_aggressive_command,
                 initial_charge_command,
                 initial_bombing_command,
+                initial_mining_command,
             });
         }
         for squad in &source_squads {

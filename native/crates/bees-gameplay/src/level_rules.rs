@@ -481,6 +481,13 @@ pub trait NativeLevelCommandContext: NativePlayerAuthority {
         Err(GameCommandError::MissingCombatSnapshot)
     }
 
+    fn imported_mining_order(
+        &self, _world: &CombatWorld, _roster: &NativeSquadRoster,
+        _owner: SquadLifetime,
+    ) -> Result<crate::commands::NativeMiningImportOrder, GameCommandError> {
+        Err(GameCommandError::MissingCombatSnapshot)
+    }
+
     /// Stage the live squad settings for Ship.MoveToTargetCoordinates,
     /// which applies them after writing this tick's physical velocity.
     fn prepare_player_match_speeds(

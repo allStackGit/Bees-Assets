@@ -235,6 +235,7 @@ pub struct NativeAuthoredSquad {
     pub initial_aggressive_command: Option<NativeAuthoredAggressiveCommand>,
     pub initial_charge_command: Option<NativeAuthoredChargeCommand>,
     pub initial_bombing_command: Option<NativeAuthoredBombingCommand>,
+    pub initial_mining_command: Option<NativeAuthoredMiningCommand>,
 }
 
 #[derive(Clone, Copy)]
@@ -274,6 +275,14 @@ pub struct NativeAuthoredBombingCommand {
     pub fast_poll: bool,
     pub timer_loops: u64,
     pub strikers: Vec<(i64, bool, bool)>,
+}
+
+#[derive(Clone)]
+pub struct NativeAuthoredMiningCommand {
+    pub sequence: u64,
+    pub shooting: bees_hivemind::protocol::StrategyIdentity,
+    pub command_poll: bees_sim::timer::ScaledTimer,
+    pub state: bees_gameplay::commands::NativeMiningInitialState,
 }
 
 impl NativeAuthoredSquad {
@@ -927,12 +936,14 @@ impl NativeSceneAssets {
         let mut imported_aggressive_commands = Vec::new();
         let mut imported_charge_commands = Vec::new();
         let mut imported_bombing_commands = Vec::new();
+        let mut imported_mining_commands = Vec::new();
         for squad in squads {
             let owner = squad.owner;
             let initial_command = squad.initial_move_command;
             let initial_aggressive = squad.initial_aggressive_command.clone();
             let initial_charge = squad.initial_charge_command.clone();
             let initial_bombing = squad.initial_bombing_command.clone();
+            let initial_mining = squad.initial_mining_command.clone();
             squad.register(&combat, events.roster_mut()).map_err(NativeSceneBuildError::Squad)?;
             if let Some(command) = initial_command {
                 imported_move_commands.push((owner, command));
@@ -945,6 +956,9 @@ impl NativeSceneAssets {
             }
             if let Some(command) = initial_bombing {
                 imported_bombing_commands.push((owner, command));
+            }
+            if let Some(command) = initial_mining {
+                imported_mining_commands.push((owner, command));
             }
         }
         if !events.roster().covers_live_roster(&combat) {
@@ -1025,6 +1039,29 @@ impl NativeSceneAssets {
                 &combat, order, command.sequence, command.shooting,
                 command.command_poll, command.fast_poll, command.timer_loops,
                 &command.strikers,
+            ).map_err(NativeSceneBuildError::Command)?;
+        }
+        for (owner, command) in imported_mining_commands {
+            let setup = authored.metadata.imported_mining_order(
+                &combat, events.roster(), owner,
+            ).map_err(NativeSceneBuildError::Command)?;
+            if setup.owner != owner {
+                return Err(NativeSceneBuildError::Command(
+                    bees_gameplay::commands::GameCommandError::InvalidCombatSnapshot,
+                ));
+            }
+            let order = bees_gameplay::commands::NativeSquadOrder {
+                targeting: None,
+                owner: setup.owner,
+                members: &setup.members,
+                squad_center: setup.squad_center,
+                formation: setup.formation,
+                enemy: None,
+                scouting: None,
+            };
+            events.restore_imported_mining_command(
+                &combat, order, command.sequence, command.shooting,
+                command.command_poll, command.state,
             ).map_err(NativeSceneBuildError::Command)?;
         }
         let mut state = NativeLevelState::with_decision_period(

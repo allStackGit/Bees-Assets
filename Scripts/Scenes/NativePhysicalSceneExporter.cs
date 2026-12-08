@@ -498,6 +498,7 @@ internal static class NativePhysicalSceneExporter
         public SourceActiveAggressiveCommand initial_aggressive_command;
         public SourceActiveChargeCommand initial_charge_command;
         public SourceActiveBombingCommand initial_bombing_command;
+        public SourceActiveMiningCommand initial_mining_command;
         public bool initial_scripted_queue_repeat;
         public List<SourceScriptedCommand> initial_scripted_queue =
             new List<SourceScriptedCommand>();
@@ -542,6 +543,17 @@ internal static class NativePhysicalSceneExporter
         public bool fast_poll;
         public int timer_loops;
         public List<SourceStrikerBombingState> strikers = new List<SourceStrikerBombingState>();
+    }
+
+    [Serializable]
+    private sealed class SourceActiveMiningCommand
+    {
+        public long command_id, target_asteroid_id, mined_tsv;
+        public Vector2 destination_offset;
+        public SourceTimerState command_poll, mining_poll, stop_moving_poll;
+        public bool has_found_all;
+        public List<long> mining_ship_ids = new List<long>();
+        public List<long> currently_mining_ship_ids = new List<long>();
     }
 
     [Serializable]
@@ -652,7 +664,7 @@ internal static class NativePhysicalSceneExporter
     [Serializable]
     private sealed class PhysicalScene
     {
-        public int schema_version = 53;
+        public int schema_version = 54;
         public SourceTargetingContext targeting_context;
         public int source_frame_count = Time.frameCount;
         // Stage.Pool.ItemCount is the source's shared next-identity
@@ -1420,6 +1432,8 @@ internal static class NativePhysicalSceneExporter
                     active.CommandType == ConfigData.CommandTypes.Charge;
                 bool isBombingRun = active is BombingRun &&
                     active.CommandType == ConfigData.CommandTypes.BombingRun;
+                bool isMining = active is Mining &&
+                    active.CommandType == ConfigData.CommandTypes.Mining;
                 bool isUncreditedRandomMove = isRandomMove && active.OutcomeId == 0;
                 MoveToPoint honeybeeOpeningMove = active as MoveToPoint;
                 Vector2 honeybeeOpeningDestination = honeybeeOpeningMove != null
@@ -1442,9 +1456,9 @@ internal static class NativePhysicalSceneExporter
                 bool hasQueueState = squad.HasCommandQueue ||
                     squad.CommandQueue.Count > 0 || squad.CommandQueueEmptyAction != null;
                 if (!squad.HasCommand || active == null || active.IsDead || active.IsFinalized ||
-                    (!isPointMove && !isRandomMove && !isAggressive && !isCharge && !isBombingRun) || active.IsHiveMindCommand ||
+                    (!isPointMove && !isRandomMove && !isAggressive && !isCharge && !isBombingRun && !isMining) || active.IsHiveMindCommand ||
                     active.ItemId <= 0 || active.OutcomeId != 0 ||
-                    (!(isUncreditedRandomMove || isAggressive || isCharge || isBombingRun) &&
+                    (!(isUncreditedRandomMove || isAggressive || isCharge || isBombingRun || isMining) &&
                         (active.HasStoredOutcomeRecord || active.HasShootingStrategy)) ||
                     (isAggressive || isCharge || isBombingRun
                         ? (!active.HasEnemy || active.EnemySquad == null || active.EnemySquad.IsDead ||
@@ -1455,17 +1469,17 @@ internal static class NativePhysicalSceneExporter
                         (!squad.IsUserControlled || !squad.CanAcceptUserInput)) ||
                     (hasQueueState && !canContinueScriptedQueue) ||
                     active.CommandTimer == null || active.TimeoutTimer == null ||
-                    active.CommandTimer.Action == null || active.CommandTimer.IsCanceled ||
+                    active.CommandTimer.Action == null || (active.CommandTimer.IsCanceled && !isMining) ||
                     !IsFinite(active.CommandTimer.Length) || active.CommandTimer.Length <= 0f ||
                     !IsFinite(active.CommandTimer.Elapsed) || active.CommandTimer.Elapsed < 0f ||
                     !active.CommandTimer.IsRecurring ||
-                    (!isAggressive && !isBombingRun && (active.TimeoutTimer.Action == null ||
+                    (!isAggressive && !isBombingRun && !isMining && (active.TimeoutTimer.Action == null ||
                         active.TimeoutTimer.IsCanceled ||
                         !IsFinite(active.TimeoutTimer.Length) || active.TimeoutTimer.Length <= 0f ||
                         !IsFinite(active.TimeoutTimer.Elapsed) || active.TimeoutTimer.Elapsed < 0f ||
                         active.TimeoutTimer.IsRecurring)))
                     throw new InvalidOperationException(
-                        "Only active MoveToPoint, MoveToRandom, Aggressive, Charge, or BombingRun commands with representable state can be imported: " + squad.ItemId);
+                        "Only active MoveToPoint, MoveToRandom, Aggressive, Charge, BombingRun, or Mining commands with representable state can be imported: " + squad.ItemId);
                 if (isAggressive)
                 {
                     Aggressive aggressive = (Aggressive)active;
@@ -1596,6 +1610,61 @@ internal static class NativePhysicalSceneExporter
                         throw new InvalidOperationException(
                             "BombingRun completed-Striker set is inconsistent: " + squad.ItemId);
                     sourceSquad.initial_bombing_command = capture;
+                }
+                else if (isMining)
+                {
+                    Mining mining = (Mining)active;
+                    List<long> miningShipIds = mining.CopyNativeMiningShipIds(false);
+                    List<long> currentlyMiningIds = mining.CopyNativeMiningShipIds(true);
+                    bool hasMiningTimer = mining.NativeHasMiningTimer;
+                    bool hasStopMovingTimer = mining.NativeHasStopMovingTimer;
+                    long targetAsteroidId = mining.NativeTargetAsteroidId;
+                    Vector2 destinationOffset = mining.NativeDestinationOffset;
+                    if (targetAsteroidId <= 0 ||
+                        miningShipIds.Any(id => !members.Any(member => member.Id == id)) ||
+                        currentlyMiningIds.Any(id => !miningShipIds.Contains(id)) ||
+                        !IsFinite(destinationOffset.x) || !IsFinite(destinationOffset.y) ||
+                        mining.NativeMinedTsv < 0 ||
+                        (hasStopMovingTimer && !mining.NativeHasFoundAsteroid) ||
+                        (currentlyMiningIds.Count > 0 && !hasMiningTimer) ||
+                        (active.CommandTimer.IsCanceled && !mining.NativeHasFoundAsteroid))
+                        throw new InvalidOperationException(
+                            "Mining command has an unrepresentable active roster or timer: " + squad.ItemId);
+                    SourceActiveMiningCommand capture = new SourceActiveMiningCommand {
+                        command_id = active.ItemId,
+                        target_asteroid_id = targetAsteroidId,
+                        mined_tsv = mining.NativeMinedTsv,
+                        destination_offset = destinationOffset,
+                        has_found_all = mining.NativeHasFoundAsteroid,
+                        mining_ship_ids = miningShipIds,
+                        currently_mining_ship_ids = currentlyMiningIds,
+                        command_poll = new SourceTimerState {
+                            length_seconds = active.CommandTimer.Length,
+                            elapsed_seconds = active.CommandTimer.Elapsed,
+                            recurring = active.CommandTimer.IsRecurring,
+                            canceled = active.CommandTimer.IsCanceled,
+                            start_immediate = active.CommandTimer.StartImmediate,
+                        },
+                    };
+                    if (hasMiningTimer)
+                    {
+                        capture.mining_poll = new SourceTimerState {
+                            length_seconds = 5f,
+                            elapsed_seconds = mining.NativeMiningTimerElapsed,
+                            recurring = true,
+                            start_immediate = mining.NativeMiningTimerStartImmediate,
+                        };
+                    }
+                    if (hasStopMovingTimer)
+                    {
+                        capture.stop_moving_poll = new SourceTimerState {
+                            length_seconds = 5f,
+                            elapsed_seconds = mining.NativeStopMovingTimerElapsed,
+                            recurring = false,
+                            start_immediate = mining.NativeStopMovingTimerStartImmediate,
+                        };
+                    }
+                    sourceSquad.initial_mining_command = capture;
                 }
                 else
                 {
