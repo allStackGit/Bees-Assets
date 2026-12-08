@@ -3130,7 +3130,7 @@ impl NativeSoftwareRenderer {
     pub fn tactical_action_at(
         &self, view: &NativeRenderWorldView<'_>, x: f32, y: f32,
     ) -> Option<super::HudAction> {
-        if !self.squad_action_box_enabled || self.show_shooting_menu ||
+        if !self.squad_action_box_enabled_for(view) || self.show_shooting_menu ||
             self.opening_hud_locked || self.spectator_mode { return None; }
         let action = tactical_hud::hit(self.width, self.height, x, y)?;
         let available = match action {
@@ -3143,6 +3143,11 @@ impl NativeSoftwareRenderer {
 
     pub fn set_squad_action_box_enabled(&mut self, enabled: bool) {
         self.squad_action_box_enabled = enabled;
+    }
+
+    fn squad_action_box_enabled_for(&self, view: &NativeRenderWorldView<'_>) -> bool {
+        self.squad_action_box_enabled || view.campaign_dialogue.is_some_and(|(_, cue)|
+            cue == bees_gameplay::campaign_dialogue::CampaignCue::PlutoAnomalyGunshipBriefingComplete)
     }
 
     pub(crate) fn selection_has_beacon_enabled_scout(&self, view: &NativeRenderWorldView<'_>) -> bool {
@@ -4863,7 +4868,7 @@ impl NativeSoftwareRenderer {
                 view.player_authority.player_permissions(owner)
                     .is_some_and(|permission| permission.locked_on));
         if !self.opening_hud_locked && !self.spectator_mode {
-            if self.squad_action_box_enabled {
+            if self.squad_action_box_enabled_for(view) {
                 let show_beacon = self.selection_has_beacon_enabled_scout(view);
                 counts.tactical_buttons_drawn = self.draw_tactical_bar(
                     self.show_campaign_tooltips && gunship_attack_prompt == Some(true), show_beacon,
