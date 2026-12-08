@@ -7,11 +7,44 @@ missing stage, altered original identity or colliding player FleetShip
 class rather than silently granting progress for a different encounter.
 """
 import argparse
+from collections import Counter
 import json
 from pathlib import Path
 
 LEVEL_COUNT = 10
 SOURCE_LEVELS = Path(__file__).resolve().parents[2] / "Scripts/Data/challenge_levels.json"
+
+MAP_NAMES = ("Pluto", "Neptune", "Titania", "Uranus")
+SHIP_DISPLAY_NAMES = {
+    "CarpenterBee": "Carpenter Bee", "FireBarge": "Fire Barge",
+    "WarpGate": "Warp Gate", "YellowJacket": "Yellow Jacket",
+    "HumanTarget": "Human Target",
+}
+
+
+def source_level_details(level):
+    """Recreate Unity LevelOptions.GetLevelDetails for an original Challenge."""
+    asteroid = level["AsteroidOption"]
+    asteroid_label = "No" if asteroid == 0 else "Yes" if asteroid == 1 else "Tons"
+    counts = Counter(
+        ship["ShipType"]
+        for squad in level["EnemySquads"]
+        for ship in squad["Ships"]
+    )
+    rows = [
+        f"Map: {MAP_NAMES[level['MapIndex']]}",
+        f"Obstacles: {'No' if level['Obstacles'] == 'No' else 'Yes'}",
+        f"Asteroids: {asteroid_label}",
+        f"Fog of War: {'Yes' if level['FogOfWar'] == 1 else 'No'}",
+        f"Mining: {'Yes' if level['Mining'] == 1 else 'No'}",
+        "",
+        "Enemies:",
+    ]
+    rows.extend(
+        f"\t- {SHIP_DISPLAY_NAMES.get(name, name)}: {counts[name]}"
+        for name in sorted(counts)
+    )
+    return "\n".join(rows)
 
 def load(path, root):
     if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(root):
@@ -109,6 +142,7 @@ def assemble(root, gate, base_library, max_squad_ships):
         mission = {
             "id": ident,
             "player_side": 2,
+            "level_details": source_level_details(original_source_by_id[index]),
             "record_fleet_stats": True,
             "persist_fleet_losses": True,
             "score_on_victory_only": False,
