@@ -51,6 +51,8 @@ struct SourceLevel {
     #[serde(default)]
     enemy_reinforcement_delay: i32,
     #[serde(default)]
+    has_squad_action_box: Option<bool>,
+    #[serde(default)]
     enemy_squads: Vec<SourceSquad>,
     #[serde(default)]
     enemy_reinforcements: Vec<SourceSquad>,
@@ -4373,6 +4375,7 @@ fn prepare_generated_freeplay_run(
         obstacles: Some(settings.terrain.into()), obstacle_map_index: None, obstacle_list: Vec::new(),
         asteroid_option: settings.asteroid_option, fog_of_war: settings.fog_of_war,
         mining: settings.mining, supply_capacity: 1,
+        has_squad_action_box: None,
         enemy_squads: Vec::new(), enemy_existing_squads: Vec::new(),
         user_starting_position: Point::default(), ai_starting_position: Point::default(),
     };
@@ -4895,6 +4898,9 @@ fn prepare_freeplay(
         }
     }
     document["levels"][0]["scene"] = json!("scene.json");
+    if let Some(enabled) = level.has_squad_action_box {
+        document["levels"][0]["has_squad_action_box"] = json!(enabled);
+    }
     document["levels"][0]["supply_capacity"] = serde_json::to_value(SourceSupplyCapacity {
         player_side: 3 - level.side, max_tsv: level.supply_capacity as u64,
         basis: SupplyCapacityBasis::StartingFleet,
