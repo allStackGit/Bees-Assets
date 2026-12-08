@@ -24,7 +24,6 @@ internal static class RlOneVsOneArenaMapSizeState
     private static readonly Dictionary<Level, float> EpisodeMapSizes = new Dictionary<Level, float>();
     private static readonly Dictionary<Level, System.Random> MapSizeRandoms =
         new Dictionary<Level, System.Random>();
-    private static RlOneVsOneTrainingOptions _options;
 
     static RlOneVsOneArenaMapSizeState()
     {
@@ -36,19 +35,6 @@ internal static class RlOneVsOneArenaMapSizeState
     {
         EpisodeMapSizes.Clear();
         MapSizeRandoms.Clear();
-        _options = null;
-    }
-
-    private static RlOneVsOneTrainingOptions Options
-    {
-        get
-        {
-            if (_options == null)
-            {
-                _options = RlOneVsOneTrainingOptions.Parse(Environment.GetCommandLineArgs());
-            }
-            return _options;
-        }
     }
 
     internal static void ConfigureTrainingMap(Level level, Map map)
@@ -64,34 +50,17 @@ internal static class RlOneVsOneArenaMapSizeState
 
         if (!EpisodeMapSizes.TryGetValue(level, out float mapSize))
         {
-            float minimumSafeMapSize = GetMinimumSafeMapSizeForPreparedMatchup(level);
             if (RlPlayerDerivedTacticalGeometry.TryGetCurrent(
-                level,
-                out RlPlayerDerivedTacticalGeometry geometry))
+                level, out RlPlayerDerivedTacticalGeometry geometry))
             {
-                mapSize = Mathf.Max(geometry.MapSize, minimumSafeMapSize);
+                mapSize = geometry.MapSize;
             }
             else
             {
-                RlOneVsOneTrainingOptions options = RlOneVsOneTrainingBootstrap.HasCurriculum
-                    ? RlOneVsOneTrainingBootstrap.OptionsFor(level) : Options;
-                // A sampled pair may need more room than either ship alone. Rejecting
-                // that episode prevents Unity reset from completing and leaves the
-                // remote rollout actor stuck waiting for its first environment step.
-                // Preserve every matchup and requested map size when it fits; only
-                // enlarge the specific arena that needs more room. One map-size step
-                // of slack keeps random rotation-safe placement away from the exact
-                // two-hull geometric fit boundary.
-                float safeMapSize = Mathf.Ceil(
-                    (minimumSafeMapSize + MapSizeStep) / MapSizeStep) * MapSizeStep;
-                float requestedMapSize = options.HasMapSizeRange
-                    ? SampleMapSizeForLevel(
-                        level,
-                        options.MapSizeMinimum,
-                        options.MapSizeMaximum,
-                        minimumSafeMapSize + MapSizeStep)
+                var options = RlOneVsOneTrainingBootstrap.OptionsFor(level);
+                mapSize = options.HasMapSizeRange
+                    ? SampleMapSizeForLevel(level, options.MapSizeMinimum, options.MapSizeMaximum)
                     : options.MapSize;
-                mapSize = Mathf.Max(requestedMapSize, safeMapSize);
             }
             EpisodeMapSizes[level] = mapSize;
         }
@@ -142,84 +111,162 @@ internal static class RlOneVsOneArenaMapSizeState
         return 2f * GetRotationSafeShipRadius(shipType) + 0.01f;
     }
 
-    private static float GetMinimumSafeMapSizeForPreparedMatchup(Level level)
+    private const float FormationGap = 0.1f;
+
+    private sealed class FleetRows
     {
-        float required = 0f;
-        int shipCount = RlOneVsOneTrainingBootstrap.OptionsFor(level).ShipsPerSide;
-        int[] sides =
+        internal Vector2[] Positions;
+        internal float MinY;
+        internal float MaxY;
+    }
+
+    // Actual hull diameters determine spacing within a row; the largest
+    // hull in each row determines its clearance from adjacent rows.
+    private static FleetRows BuildFleetRows(float[] radii, int columns)
+    {
+        var positions = new Vector2[radii.Length];
+        float y = 0f, previousRadius = 0f;
+        Vector2 centroid = Vector2.zero;
+        for (int start = 0; start < radii.Length; start += columns)
         {
-            ConfigData.Configuration.BeeSide,
-            ConfigData.Configuration.HumanSide,
-        };
-        for (int sideIndex = 0; sideIndex < sides.Length; sideIndex++)
-        {
-            for (int shipIndex = 0; shipIndex < shipCount; shipIndex++)
+            int end = Math.Min(start + columns, radii.Length);
+            float rowRadius = 0f, width = 0f;
+            for (int i = start; i < end; i++)
             {
-                required = Mathf.Max(
-                    required,
-                    GetMinimumSafeMapSizeForShip(
-                        RlOneVsOneTrainingBootstrap.GetInitialRosterShipType(level, sides[sideIndex], shipIndex)));
+                rowRadius = Mathf.Max(rowRadius, radii[i]);
+                width += 2f * radii[i];
+            }
+            width += (end - start - 1) * FormationGap;
+            if (start > 0)
+                y += previousRadius + rowRadius + FormationGap;
+            previousRadius = rowRadius;
+            float x = -width * 0.5f;
+            for (int i = start; i < end; i++)
+            {
+                positions[i] = new Vector2(x + radii[i], y);
+                centroid += positions[i];
+                x += 2f * radii[i] + FormationGap;
             }
         }
-
-        if (shipCount == 1)
+        // Preserve the exact arithmetic mean of ship centers.
+        centroid /= radii.Length;
+        var layout = new FleetRows { Positions = positions, MinY = float.PositiveInfinity, MaxY = float.NegativeInfinity };
+        for (int i = 0; i < radii.Length; i++)
         {
-            // The two rotation-safe hull circles can occupy opposite corners of a
-            // square only when the diagonal separation is at least their summed
-            // radii. Individual-ship fit checks alone would accept impossible
-            // pairs and fail at every episode reset.
-            float beeRadius = GetRotationSafeShipRadius(
-                RlOneVsOneTrainingBootstrap.GetInitialRosterShipType(
-                    level, ConfigData.Configuration.BeeSide, 0));
-            float humanRadius = GetRotationSafeShipRadius(
-                RlOneVsOneTrainingBootstrap.GetInitialRosterShipType(
-                    level, ConfigData.Configuration.HumanSide, 0));
-            float pairMinimum = (beeRadius + humanRadius) *
-                                (1f + 1f / Mathf.Sqrt(2f)) + 0.01f;
-            required = Mathf.Max(required, pairMinimum);
+            positions[i] -= centroid;
+            layout.MinY = Mathf.Min(layout.MinY, positions[i].y - radii[i]);
+            layout.MaxY = Mathf.Max(layout.MaxY, positions[i].y + radii[i]);
         }
-
-        return required;
+        return layout;
     }
 
-    // Fixed-distance fleets use a hull-clearance grid perpendicular to the
-    // engagement axis. Small teams form a single rank; larger teams use
-    // additional centered ranks. The offsets' arithmetic mean is exactly zero.
-    internal static int FixedFleetColumns(int shipCount)
+    private static List<FleetRows> BuildFleetShapes(float[] radii)
     {
-        return Math.Min(shipCount, Math.Max(4, Mathf.CeilToInt(Mathf.Sqrt(shipCount))));
+        var shapes = new List<FleetRows>(radii.Length);
+        int preferred = Math.Min(radii.Length, Math.Max(4, Mathf.CeilToInt(Mathf.Sqrt(radii.Length))));
+        shapes.Add(BuildFleetRows(radii, preferred));
+        for (int columns = 1; columns <= radii.Length; columns++)
+            if (columns != preferred)
+                shapes.Add(BuildFleetRows(radii, columns));
+        return shapes;
     }
 
-    internal static float FixedFleetSpacing(float radius) => 2f * radius + 0.1f;
-
-    internal static Vector2 GetFixedFleetFormationOffset(
-        int shipCount, int shipIndex, int columns, float radius)
+    internal static Vector2 RotateFleetOffset(Vector2 offset, float angle)
     {
-        columns = Math.Min(columns, shipCount);
-        int rows = 1 + (shipCount - 1) / columns;
-        int row = shipIndex / columns;
-        int column = shipIndex % columns;
-        int lastRowCount = shipCount - (rows - 1) * columns;
-        int itemsInRow = row == rows - 1 ? lastRowCount : columns;
-        // Weight each row by its actual occupancy so an incomplete last
-        // rank does not shift the fleet's centre away from the requested one.
-        double meanRow = ((double)columns * (rows - 1) * (rows - 2) / 2d +
-                          (double)lastRowCount * (rows - 1)) / shipCount;
-        float spacing = FixedFleetSpacing(radius);
-        return new Vector2(
-            (column - (itemsInRow - 1) * 0.5f) * spacing,
-            (float)(row - meanRow) * spacing);
+        float c = Mathf.Cos(angle), s = Mathf.Sin(angle);
+        return new Vector2(c * offset.x - s * offset.y, s * offset.x + c * offset.y);
     }
 
-    internal static Vector2 GetFixedFleetFormationEnvelope(int shipCount, float radius)
+    internal static bool TryGetFleetTranslationBounds(
+        Vector2[] offsets, float[] firstRadii, float[] secondRadii,
+        float minX, float maxX, float minY, float maxY,
+        out Vector2 lower, out Vector2 upper)
     {
-        int columns = FixedFleetColumns(shipCount);
-        int rows = 1 + (shipCount - 1) / columns;
-        float spacing = FixedFleetSpacing(radius);
-        // Conservative longitudinal bound also covers smaller actual
-        // starting rosters when a Carrier reserves slots for children.
-        return new Vector2((columns - 1) * 0.5f * spacing + radius,
-            (rows - 1) * spacing + radius);
+        lower = new Vector2(float.NegativeInfinity, float.NegativeInfinity);
+        upper = new Vector2(float.PositiveInfinity, float.PositiveInfinity);
+        for (int i = 0; i < offsets.Length; i++)
+        {
+            float r = (i < firstRadii.Length ? firstRadii[i] : secondRadii[i - firstRadii.Length]) + 0.01f;
+            Vector2 p = offsets[i];
+            lower.x = Mathf.Max(lower.x, minX + r - p.x);
+            upper.x = Mathf.Min(upper.x, maxX - r - p.x);
+            lower.y = Mathf.Max(lower.y, minY + r - p.y);
+            upper.y = Mathf.Min(upper.y, maxY - r - p.y);
+        }
+        return lower.x < upper.x && lower.y < upper.y;
+    }
+
+    // Inputs and outputs retain descending radius order. Use the same
+    // constructive geometry for stage validation and actual fleet placement.
+    // Positive distance is exact; zero allows compact separated fleets.
+    internal static bool TryBuildFleetLayout(float[] firstRadii, float[] secondRadii,
+        float width, float height, float distance, out Vector2[] offsets)
+    {
+        offsets = null;
+        if (firstRadii.Length == 0 || secondRadii.Length == 0)
+            return false;
+        double area = 0d;
+        foreach (float r in firstRadii)
+            area += Math.PI * r * r;
+        foreach (float r in secondRadii)
+            area += Math.PI * r * r;
+        if (area >= (double)width * height)
+            return false;
+
+        var firstShapes = BuildFleetShapes(firstRadii);
+        var secondShapes = BuildFleetShapes(secondRadii);
+        var local = new Vector2[firstRadii.Length + secondRadii.Length];
+        var rotated = new Vector2[local.Length];
+        foreach (var first in firstShapes)
+        foreach (var second in secondShapes)
+        {
+            for (int flips = 0; flips < 4; flips++)
+            {
+                float firstSign = (flips & 1) == 0 ? 1f : -1f;
+                float secondSign = (flips & 2) == 0 ? -1f : 1f;
+                float firstFront = firstSign > 0 ? first.MaxY : -first.MinY;
+                float secondFront = secondSign > 0 ? -second.MinY : second.MaxY;
+                float separation = distance > 0f ? distance : firstFront + secondFront + FormationGap;
+                for (int i = 0; i < firstRadii.Length; i++)
+                    local[i] = new Vector2(first.Positions[i].x, firstSign * first.Positions[i].y - separation * 0.5f);
+                for (int i = 0; i < secondRadii.Length; i++)
+                    local[firstRadii.Length + i] = new Vector2(second.Positions[i].x, secondSign * second.Positions[i].y + separation * 0.5f);
+
+                bool clear = true;
+                if (separation <= firstFront + secondFront + 0.01f)
+                {
+                    for (int i = 0; i < firstRadii.Length && clear; i++)
+                    for (int j = 0; j < secondRadii.Length; j++)
+                    {
+                        float gap = firstRadii[i] + secondRadii[j] + 0.01f;
+                        if ((local[i] - local[firstRadii.Length + j]).sqrMagnitude <= gap * gap)
+                        {
+                            clear = false;
+                            break;
+                        }
+                    }
+                }
+                if (!clear)
+                    continue;
+
+                // Prefer cardinal and diagonal layouts, then intermediate
+                // orientations. Negative angles cover asymmetric formations.
+                for (int a = 0; a < 32; a++)
+                {
+                    int index = a == 0 ? 0 : a == 1 ? 8 : a <= 8 ? a - 1 : a;
+                    float angle = index * Mathf.PI / 32f;
+                    for (int i = 0; i < local.Length; i++)
+                        rotated[i] = RotateFleetOffset(local[i], angle);
+                    if (TryGetFleetTranslationBounds(rotated, firstRadii, secondRadii,
+                        0f, width, 0f, height, out _, out _))
+                    {
+                        offsets = rotated;
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     internal static Vector2 GetShipFormationOffset(Level level, int shipIndex)
@@ -397,6 +444,5 @@ internal static class RlOneVsOneArenaMapSizeState
     {
         EpisodeMapSizes.Clear();
         MapSizeRandoms.Clear();
-        _options = null;
     }
 }

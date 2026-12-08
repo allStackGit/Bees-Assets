@@ -506,52 +506,14 @@ internal sealed class RlOneVsOneTrainingOptions
         {
             throw new ArgumentException($"{InitialEngagementDistanceFlag} must be zero (random) or positive.");
         }
-        if (InitialEngagementDistance > 0f)
-        {
-            if (ShipsPerSide < 1)
-            {
-                throw new ArgumentException($"{ShipsPerSideFlag} must be a positive whole number.");
-            }
-            float beeRadius = 0f, humanRadius = 0f;
-            foreach (var type in _beeShipTypes)
-                beeRadius = Math.Max(beeRadius, RlOneVsOneArenaMapSizeState.GetRotationSafeShipRadius(type));
-            foreach (var type in _humanShipTypes)
-                humanRadius = Math.Max(humanRadius, RlOneVsOneArenaMapSizeState.GetRotationSafeShipRadius(type));
-            for (int count = ShipsPerSideMinimum; count <= ShipsPerSideMaximum; count++)
-            {
-                if (count == 1)
-                {
-                    // Preserve the original duel acceptance and spawn semantics.
-                    if (InitialEngagementDistance <= beeRadius + humanRadius ||
-                        InitialEngagementDistance >= MapSizeMinimum - 2f * Math.Max(beeRadius, humanRadius))
-                    {
-                        throw new ArgumentException($"{InitialEngagementDistanceFlag} must allow rotation-safe ship clearance on the smallest configured map.");
-                    }
-                }
-                else
-                {
-                    var bee = RlOneVsOneArenaMapSizeState.GetFixedFleetFormationEnvelope(count, beeRadius);
-                    var human = RlOneVsOneArenaMapSizeState.GetFixedFleetFormationEnvelope(count, humanRadius);
-                    // A cardinal-axis layout must fit even at the minimum map
-                    // size with the largest allowed hulls, without shrinking the
-                    // requested centre distance or changing the sampled map.
-                    if (InitialEngagementDistance <= bee.y + human.y ||
-                        InitialEngagementDistance + bee.y + human.y + 0.02f >= MapSizeMinimum ||
-                        2f * Math.Max(bee.x, human.x) + 0.02f >= MapSizeMinimum)
-                    {
-                        throw new ArgumentException($"{InitialEngagementDistanceFlag} must leave room for both rotation-safe fleet formations on the smallest configured map. Increase the map size, adjust the distance or reduce the fleet size.");
-                    }
-                }
-            }
-        }
-
+ 
         if (EpisodeTimeoutSeconds <= 0)
         {
             throw new ArgumentException($"{EpisodeTimeoutFlag} must be a positive whole number of seconds.");
         }
-        if (ShipsPerSide < 1)
+        if (ShipsPerSide < 1 || ShipsPerSideMaximum > 64)
         {
-            throw new ArgumentException($"{ShipsPerSideFlag} must be a positive whole number.");
+            throw new ArgumentException($"{ShipsPerSideFlag} must be a whole number between 1 and 64.");
         }
         if (DecisionPeriod <= 0)
         {
@@ -582,8 +544,7 @@ internal sealed class RlOneVsOneTrainingOptions
         {
             ValidateComposition(_beeShipTypes, BeeShipTypesFlag);
             ValidateComposition(_humanShipTypes, HumanShipTypesFlag);
-            ValidateMapCanContainCandidates(_beeShipTypes, BeeShipTypesFlag);
-            ValidateMapCanContainCandidates(_humanShipTypes, HumanShipTypesFlag);
+            ValidateFleetGeometry();
             return;
         }
 
@@ -594,25 +555,69 @@ internal sealed class RlOneVsOneTrainingOptions
 
         ValidateSampledCandidatePool(_beeShipTypes, ConfigData.Configuration.BeeSide, BeeShipTypesFlag);
         ValidateSampledCandidatePool(_humanShipTypes, ConfigData.Configuration.HumanSide, HumanShipTypesFlag);
-        ValidateMapCanContainCandidates(_beeShipTypes, BeeShipTypesFlag);
-        ValidateMapCanContainCandidates(_humanShipTypes, HumanShipTypesFlag);
+        ValidateFleetGeometry();
     }
 
-    private void ValidateMapCanContainCandidates(
-        IReadOnlyList<ConfigData.ShipTypes> shipTypes,
-        string flag)
+    // Sampled pools allow duplicates. This legal fleet's sorted radii
+    // dominate every other composition of this count. A weaponless hull
+    // can occupy all but one slot; at least one sampled ship must be armed.
+    internal float[] GetLargestAllowedFleetRadii(bool bee, int count)
     {
-        float maximum = MapSizeMaximum;
-        for (int i = 0; i < shipTypes.Count; i++)
+        var types = bee ? _beeShipTypes : _humanShipTypes;
+        var radii = new float[count];
+        if (MatchupMode == RlOneVsOneMatchupMode.Fixed)
         {
-            float required = RlOneVsOneArenaMapSizeState.GetMinimumSafeMapSizeForShip(shipTypes[i]);
-            if (maximum + 0.001f < required)
+            for (int i = 0; i < count; i++)
             {
-                throw new ArgumentException(
-                    $"{flag} contains {shipTypes[i]}, which requires an RL map of at least " +
-                    $"{required.ToString("0.###", CultureInfo.InvariantCulture)} for rotation-safe spawn clearance; " +
-                    $"configured maximum is {maximum.ToString("0.###", CultureInfo.InvariantCulture)}.");
+                var type = GetShipType(types, i);
+                if (i > 0 && types.Count == 1 &&
+                    (type == ConfigData.ShipTypes.Queen || type == ConfigData.ShipTypes.Scout ||
+                     type == ConfigData.ShipTypes.Carrier))
+                    type = bee ? ConfigData.ShipTypes.Wasp : ConfigData.ShipTypes.Gunship;
+                radii[i] = RlOneVsOneArenaMapSizeState.GetRotationSafeShipRadius(type);
             }
+        }
+        else
+        {
+            float largest = 0f, armed = 0f;
+            foreach (var type in types)
+            {
+                float r = RlOneVsOneArenaMapSizeState.GetRotationSafeShipRadius(type);
+                largest = Math.Max(largest, r);
+                if (!RlShipCombatCapability.IsWeaponless(type))
+                    armed = Math.Max(armed, r);
+            }
+            for (int i = 0; i < count; i++)
+                radii[i] = i == count - 1 ? armed : largest;
+        }
+        Array.Sort(radii);
+        Array.Reverse(radii);
+        return radii;
+    }
+
+    private void ValidateFleetGeometry()
+    {
+        // The smallest configured map must accommodate every allowed fleet
+        // size. Never narrow the range or enlarge an episode as a workaround.
+        for (int count = ShipsPerSideMinimum; count <= ShipsPerSideMaximum; count++)
+        {
+            float[] bees = GetLargestAllowedFleetRadii(true, count);
+            float[] humans = GetLargestAllowedFleetRadii(false, count);
+            double area = 0d;
+            foreach (float radius in bees)
+                area += Math.PI * radius * radius;
+            foreach (float radius in humans)
+                area += Math.PI * radius * radius;
+            double areaMinimum = Math.Sqrt(area);
+            if (areaMinimum >= MapSizeMinimum)
+                throw new ArgumentException(
+                    $"RL fleet of {count} ships per side can require at least {areaMinimum:0.##} units of map width by hull area alone; " +
+                    $"configured minimum is {MapSizeMinimum:0.##}. Increase the minimum map size or restrict the roster/count.");
+            if (!RlOneVsOneArenaMapSizeState.TryBuildFleetLayout(bees, humans,
+                MapSizeMinimum, MapSizeMinimum, InitialEngagementDistance, out _))
+                throw new ArgumentException(
+                    $"RL fleet of {count} ships per side cannot be guaranteed a safe formation on the {MapSizeMinimum:0.##}-unit minimum map " +
+                    $"at engagement distance {InitialEngagementDistance:0.##}. Increase the minimum map size, adjust the distance or restrict the roster/count.");
         }
     }
 
