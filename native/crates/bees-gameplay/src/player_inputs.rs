@@ -1128,6 +1128,20 @@ impl<'a> NativePlayerSupportCommandPlan<'a> {
         }
         let authority = NativePlayerSquadPlan::prepare(world, input.world_id,
             input.episode_revision, input.selected_ship)?;
+        let own_side = world.state.events.roster().get(authority.owner)
+            .ok_or(NativePlayerInputError::MissingSquad)?.side;
+        let human_side = world.state.metadata.player_human_side();
+        match input.action {
+            // Unity exposes FullRetreat only to the Human faction and
+            // Heal only to the Bee faction. Enforce this at the canonical
+            // input boundary too, so remote callers cannot bypass the
+            // same source ownership rule.
+            Action::FullRetreat { .. } if human_side != Some(own_side) =>
+                return Err(NativePlayerInputError::InvalidAction),
+            Action::Heal { .. } if human_side.is_none_or(|side| side == own_side) =>
+                return Err(NativePlayerInputError::InvalidAction),
+            _ => (),
+        }
         let mut action = input.action;
         let mut bombing = None;
         let target_enemy = match input.action {

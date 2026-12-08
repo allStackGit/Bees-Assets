@@ -3525,6 +3525,14 @@ impl NativeSoftwareRenderer {
             else { tactical_hud::SUPPORT_SHIP_TOLERANCE_PIXELS / self.camera.pixels_per_unit };
         let selected_side = self.selection.squads().first()
             .and_then(|owner| view.roster.get(*owner)).map(|squad| squad.side);
+        if matches!(mode, Mode::Heal | Mode::FullRetreat) {
+            let side = selected_side?;
+            let human_side = view.player_authority.player_human_side()?;
+            if (mode == Mode::Heal && side == human_side) ||
+                (mode == Mode::FullRetreat && side != human_side) {
+                return None;
+            }
+        }
         let id = view.combat.render_ships()
             .filter_map(|(ship, body)| {
                 if selected_side.is_none() ||
