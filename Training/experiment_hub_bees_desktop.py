@@ -221,6 +221,37 @@ def drive(work):
         env.close()
 
 
+# Unity rewrites these tracked files during editor import and observation.
+# Render settings may also contain intentional local edits: save their exact
+# contents in a named stash rather than deleting them or ignoring source drift.
+UNITY_REBUILD_LOCAL_FILES = frozenset((
+    "ML-Agents/Timers/RL 1v1 Training_timers.json",
+    "Settings/UniversalRP.asset",
+    "UniversalRenderPipelineGlobalSettings.asset",
+))
+
+
+def rebuild_local_changes(assets):
+    raw = command("git", "-C", assets, "status", "--porcelain=v1", "-z",
+                  "--untracked-files=no", "--no-renames",
+                  capture_output=True).stdout
+    generated = []
+    unexpected = []
+    for entry in raw.split(b"\0"):
+        if not entry:
+            continue
+        status = entry[:2]
+        name = os.fsdecode(entry[3:])
+        if status == b" M" and name in UNITY_REBUILD_LOCAL_FILES:
+            generated.append(name)
+        else:
+            unexpected.append(os.fsdecode(entry))
+    if unexpected:
+        raise RuntimeError("Unity checkout contains tracked changes requiring review:\n"
+                           + "\n".join(unexpected))
+    return generated
+
+
 def rebuild(branch, node):
     require_closed_editor()
     if not re.fullmatch(r"[A-Za-z0-9._/-]{1,128}", branch) or ".." in branch or branch.startswith("-"):
@@ -232,11 +263,22 @@ def rebuild(branch, node):
                      capture_output=True, text=True).stdout.strip()
     if not re.fullmatch(r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)allStackGit/Bees-Assets(?:\.git)?/?", remote, re.I):
         raise RuntimeError("Unity checkout origin is not the approved Bees-Assets repository.")
-    if command("git", "-C", assets, "status", "--porcelain", "--untracked-files=no",
-               capture_output=True, text=True).stdout.strip():
-        raise RuntimeError("Unity checkout contains tracked changes. Review them before rebuilding.")
+    rebuild_local_changes(assets)
     command("git", "-C", assets, "fetch", "origin", branch)
     require_closed_editor()
+    generated = rebuild_local_changes(assets)
+    if generated:
+        print("Saving local Unity-generated changes before rebuilding:\n"
+              + "\n".join(generated), flush=True)
+        command("git", "-C", assets, "stash", "push", "--message",
+                "Bees rebuild: local Unity import/observation changes", "--", *generated)
+        saved = command("git", "-C", assets, "rev-parse", "refs/stash",
+                        capture_output=True, text=True).stdout.strip()
+        print("Preserved local changes in Git stash " + saved
+              + " (git stash list). Building the fetched source without reapplying them.",
+              flush=True)
+    if rebuild_local_changes(assets):
+        raise RuntimeError("Unity changed tracked files again during preparation. Close the editor and retry.")
     command("git", "-C", assets, "switch", "--detach", "FETCH_HEAD")
     command(node, "Training/bees_build_workers.js", "--platform", "linux",
             "--unity-editor", EDITOR, "--install-root", INSTALL_ROOT, "--activate", cwd=assets)
