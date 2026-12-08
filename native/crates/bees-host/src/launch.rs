@@ -11184,9 +11184,17 @@ fn run_library_host(settings: &NativeSavedHost, save_root: &Path,
     let static_battle = library.games.iter().position(|entry|
         entry.id == settings.game_id && entry.kind == "battle");
     let imported = UnityLibraryProgress::load(save_root)?;
+    if let Some(index) = static_battle.or(campaign_index) {
+        let game = &library.games[index];
+        if is_original_bee_campaign(game) && !imported_career_unlocked(game, &imported) &&
+            game.unlock_after.is_none()
+        {
+            return Err(invalid("Bee campaign is locked by the imported Unity profile").into());
+        }
+    }
     if let Some(gate) = static_battle.or(campaign_index).and_then(|index| {
         let game = &library.games[index];
-        (!imported_challenge_unlocked(game, &imported)).then_some(game.unlock_after.as_ref()).flatten()
+        (!imported_career_unlocked(game, &imported)).then_some(game.unlock_after.as_ref()).flatten()
     })
     {
         // A saved multiplayer host selection must obey the same authored
@@ -12272,20 +12280,28 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                     })),
                 );
             }
-            Ok(imported_challenge_unlocked(game, &imported) ||
-                game.unlock_after.as_ref().is_none_or(|gate|
+            let imported_unlock = imported_career_unlocked(game, &imported);
+            let authored_unlock = game.unlock_after.as_ref().is_some_and(|gate|
                 completed_by_campaign.get(&gate.campaign_id)
                     .is_some_and(|missions| missions.contains(&gate.mission_id)) ||
                 imported_mode_milestones.get(&gate.campaign_id)
-                    .is_some_and(|missions| missions.contains(&gate.mission_id))))
+                    .is_some_and(|missions| missions.contains(&gate.mission_id)));
+            Ok(imported_unlock || authored_unlock ||
+                (!is_original_bee_campaign(game) && game.unlock_after.is_none()))
         }).collect::<io::Result<Vec<_>>>()?;
         let status = status.into_iter().enumerate().map(|(index, text)| {
             if !unlocked_games[index] {
                 if library.games[index].unlock_after_playtime.is_some() {
                     "  [Locked: Uranus finale or 30 min in Pluto]".to_owned()
+                } else if is_original_bee_campaign(&library.games[index]) &&
+                    library.games[index].unlock_after.is_none()
+                {
+                    "  [Locked: Bee Campaign is not unlocked in the imported Unity profile]".to_owned()
                 } else {
-                    format!("  [Locked until {}]", library.games[index].unlock_after
-                        .as_ref().expect("locked game has an authored prerequisite").mission_id)
+                    library.games[index].unlock_after.as_ref().map_or_else(
+                        || "  [Locked by imported progression]".to_owned(),
+                        |gate| format!("  [Locked until {}]", gate.mission_id),
+                    )
                 }
             } else { text }
         }).collect::<Vec<_>>();
@@ -14318,12 +14334,18 @@ fn imported_mode_milestone(mission: &battle_catalog::Mission, profile: &UnityLib
 }
 
 #[cfg(feature = "client")]
-fn imported_challenge_unlocked(game: &NativeLibraryGame, profile: &UnityLibraryProgress) -> bool {
-    game.kind == "challenge" && match game.id.as_str() {
-        "original-human-challenge" => profile.human_challenge_unlocked,
-        "original-bee-challenge" => profile.bee_challenge_unlocked,
+fn imported_career_unlocked(game: &NativeLibraryGame, profile: &UnityLibraryProgress) -> bool {
+    match (game.kind.as_str(), game.id.as_str()) {
+        ("campaign", "original-bee-campaign") => profile.bee_campaign_unlocked,
+        ("challenge", "original-human-challenge") => profile.human_challenge_unlocked,
+        ("challenge", "original-bee-challenge") => profile.bee_challenge_unlocked,
         _ => false,
     }
+}
+
+#[cfg(feature = "client")]
+fn is_original_bee_campaign(game: &NativeLibraryGame) -> bool {
+    game.kind == "campaign" && game.id == "original-bee-campaign"
 }
 
 #[cfg(feature = "client")]
