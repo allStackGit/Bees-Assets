@@ -6,6 +6,8 @@ namespace Assets.Scripts.Levels.Commands
     public class ClosestFriendly : Command
     {
         private Squad _closestFriendlySquad;
+        internal long NativeClosestFriendlySquadItemId => _closestFriendlySquad != null &&
+            !_closestFriendlySquad.IsDead ? _closestFriendlySquad.ItemId : 0;
 
         public void Execute(ConfigData.ShootingStrategyTypes shootingStrategy, long commandOutcomeId, long shootingStrategyOutcomeId)
         {

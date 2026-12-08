@@ -497,6 +497,7 @@ internal static class NativePhysicalSceneExporter
         public SourceActiveMoveCommand initial_move_command;
         public SourceActiveAggressiveCommand initial_aggressive_command;
         public SourceActiveCircleCommand initial_circle_command;
+        public SourceActiveFriendlyCommand initial_friendly_command;
         public SourceActiveChargeCommand initial_charge_command;
         public SourceActiveBombingCommand initial_bombing_command;
         public SourceActiveMiningCommand initial_mining_command;
@@ -537,6 +538,15 @@ internal static class NativePhysicalSceneExporter
         public bool reached_enemy, has_set_ideal_distance;
         public float ideal_distance;
         public Vector2 last_destination;
+    }
+
+    [Serializable]
+    private sealed class SourceActiveFriendlyCommand
+    {
+        public long command_id, target_squad_item_id;
+        public SourceTimerState command_poll, timeout;
+        public bool guard, has_timeout;
+        public int guard_position;
     }
 
     [Serializable]
@@ -675,7 +685,7 @@ internal static class NativePhysicalSceneExporter
     [Serializable]
     private sealed class PhysicalScene
     {
-        public int schema_version = 55;
+        public int schema_version = 56;
         public SourceTargetingContext targeting_context;
         public int source_frame_count = Time.frameCount;
         // Stage.Pool.ItemCount is the source's shared next-identity
@@ -1441,6 +1451,10 @@ internal static class NativePhysicalSceneExporter
                     active.CommandType == ConfigData.CommandTypes.Aggressive;
                 bool isCircle = active is CircleSquad &&
                     active.CommandType == ConfigData.CommandTypes.CircleSquad;
+                bool isClosestFriendly = active is ClosestFriendly &&
+                    active.CommandType == ConfigData.CommandTypes.ClosestFriendly;
+                bool isGuard = active is Guard &&
+                    active.CommandType == ConfigData.CommandTypes.Guard;
                 bool isCharge = active is Charge &&
                     active.CommandType == ConfigData.CommandTypes.Charge;
                 bool isBombingRun = active is BombingRun &&
@@ -1469,9 +1483,9 @@ internal static class NativePhysicalSceneExporter
                 bool hasQueueState = squad.HasCommandQueue ||
                     squad.CommandQueue.Count > 0 || squad.CommandQueueEmptyAction != null;
                 if (!squad.HasCommand || active == null || active.IsDead || active.IsFinalized ||
-                    (!isPointMove && !isRandomMove && !isAggressive && !isCharge && !isBombingRun && !isMining) || active.IsHiveMindCommand ||
+                    (!isPointMove && !isRandomMove && !isAggressive && !isCircle && !isClosestFriendly && !isGuard && !isCharge && !isBombingRun && !isMining) || active.IsHiveMindCommand ||
                     active.ItemId <= 0 || active.OutcomeId != 0 ||
-                    (!(isUncreditedRandomMove || isAggressive || isCircle || isCharge || isBombingRun || isMining) &&
+                    (!(isUncreditedRandomMove || isAggressive || isCircle || isClosestFriendly || isGuard || isCharge || isBombingRun || isMining) &&
                         (active.HasStoredOutcomeRecord || active.HasShootingStrategy)) ||
                     (isAggressive || isCircle || isCharge || isBombingRun
                         ? (!active.HasEnemy || active.EnemySquad == null || active.EnemySquad.IsDead ||
@@ -1486,13 +1500,13 @@ internal static class NativePhysicalSceneExporter
                     !IsFinite(active.CommandTimer.Length) || active.CommandTimer.Length <= 0f ||
                     !IsFinite(active.CommandTimer.Elapsed) || active.CommandTimer.Elapsed < 0f ||
                     !active.CommandTimer.IsRecurring ||
-                    (!isAggressive && !isCircle && !isBombingRun && !isMining && (active.TimeoutTimer.Action == null ||
+                    (!isAggressive && !isCircle && !isGuard && !isBombingRun && !isMining && (active.TimeoutTimer.Action == null ||
                         active.TimeoutTimer.IsCanceled ||
                         !IsFinite(active.TimeoutTimer.Length) || active.TimeoutTimer.Length <= 0f ||
                         !IsFinite(active.TimeoutTimer.Elapsed) || active.TimeoutTimer.Elapsed < 0f ||
                         active.TimeoutTimer.IsRecurring)))
                     throw new InvalidOperationException(
-                        "Only active MoveToPoint, MoveToRandom, Aggressive, CircleSquad, Charge, BombingRun, or Mining commands with representable state can be imported: " + squad.ItemId);
+                        "Only active MoveToPoint, MoveToRandom, Aggressive, CircleSquad, ClosestFriendly, Guard, Charge, BombingRun, or Mining commands with representable state can be imported: " + squad.ItemId);
                 if (isAggressive)
                 {
                     Aggressive aggressive = (Aggressive)active;
@@ -1578,6 +1592,49 @@ internal static class NativePhysicalSceneExporter
                         ideal_distance = circle.NativeIdealDistance,
                         last_destination = circle.NativeLastDestination,
                     };
+                }
+                else if (isClosestFriendly || isGuard)
+                {
+                    long targetSquadId = isGuard
+                        ? ((Guard)active).NativeGuardedSquadItemId
+                        : ((ClosestFriendly)active).NativeClosestFriendlySquadItemId;
+                    int guardPosition = isGuard ? ((Guard)active).GuardPosition : -1;
+                    if (targetSquadId <= 0 ||
+                        (isGuard && (guardPosition < 0 || guardPosition > 3)) ||
+                        Mathf.Abs(active.CommandTimer.Length - 3f) > 0.001f)
+                        throw new InvalidOperationException(
+                            "Friendly-follow command has an unrepresentable target or timer: " + squad.ItemId);
+                    SourceActiveFriendlyCommand capture = new SourceActiveFriendlyCommand {
+                        command_id = active.ItemId,
+                        target_squad_item_id = targetSquadId,
+                        guard = isGuard,
+                        has_timeout = isClosestFriendly,
+                        guard_position = guardPosition,
+                        command_poll = new SourceTimerState {
+                            length_seconds = active.CommandTimer.Length,
+                            elapsed_seconds = active.CommandTimer.Elapsed,
+                            recurring = active.CommandTimer.IsRecurring,
+                            canceled = active.CommandTimer.IsCanceled,
+                            start_immediate = active.CommandTimer.StartImmediate,
+                        },
+                        timeout = new SourceTimerState {
+                            length_seconds = active.TimeoutTimer.Length,
+                            elapsed_seconds = active.TimeoutTimer.Elapsed,
+                            recurring = active.TimeoutTimer.IsRecurring,
+                            canceled = active.TimeoutTimer.IsCanceled,
+                            start_immediate = active.TimeoutTimer.StartImmediate,
+                        },
+                    };
+                    if (isClosestFriendly)
+                    {
+                        if (active.TimeoutTimer.Action == null || active.TimeoutTimer.IsCanceled ||
+                            active.TimeoutTimer.IsRecurring ||
+                            !IsFinite(active.TimeoutTimer.Length) || active.TimeoutTimer.Length <= 0f ||
+                            !IsFinite(active.TimeoutTimer.Elapsed) || active.TimeoutTimer.Elapsed < 0f)
+                            throw new InvalidOperationException(
+                                "ClosestFriendly has an unrepresentable timeout: " + squad.ItemId);
+                    }
+                    sourceSquad.initial_friendly_command = capture;
                 }
                 else if (isCharge)
                 {

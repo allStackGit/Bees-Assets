@@ -481,10 +481,10 @@ pub trait NativeLevelCommandContext: NativePlayerAuthority {
         Err(GameCommandError::MissingCombatSnapshot)
     }
 
-    fn imported_mining_order(
+    fn imported_squad_order(
         &self, _world: &CombatWorld, _roster: &NativeSquadRoster,
         _owner: SquadLifetime,
-    ) -> Result<crate::commands::NativeMiningImportOrder, GameCommandError> {
+    ) -> Result<crate::commands::NativeSquadImportOrder, GameCommandError> {
         Err(GameCommandError::MissingCombatSnapshot)
     }
 

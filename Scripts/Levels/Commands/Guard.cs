@@ -8,6 +8,8 @@ namespace Assets.Scripts.Levels.Commands
     public class Guard : Command
     {
         private Squad _guardedSquad;
+        internal long NativeGuardedSquadItemId => _guardedSquad != null && !_guardedSquad.IsDead
+            ? _guardedSquad.ItemId : 0;
         public List<Squad> OtherGuardSquads = new List<Squad>();
         public int GuardPosition;
 

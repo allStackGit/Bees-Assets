@@ -870,6 +870,27 @@ impl NativeLevelEventProcessor {
         Ok(())
     }
 
+    pub fn restore_imported_friendly_command(
+        &mut self,
+        world: &CombatWorld,
+        order: crate::commands::NativeSquadOrder<'_>,
+        target: bees_hivemind::session::SquadLifetime,
+        sequence: u64,
+        shooting: bees_hivemind::protocol::StrategyIdentity,
+        command_poll: bees_sim::timer::ScaledTimer,
+        timeout: Option<bees_sim::timer::ScaledTimer>,
+        guard_slot: Option<usize>,
+    ) -> Result<(), GameCommandError> {
+        self.commands.restore_imported_friendly_command(
+            &self.roster, world, order, target, sequence, shooting,
+            command_poll, timeout, guard_slot,
+        )?;
+        let next_sequence = sequence.checked_add(1)
+            .ok_or(GameCommandError::LocalCommandIdExhausted)?;
+        self.next_local_command_sequence = self.next_local_command_sequence.max(next_sequence);
+        Ok(())
+    }
+
     pub fn restore_imported_charge_command(
         &mut self,
         world: &CombatWorld,

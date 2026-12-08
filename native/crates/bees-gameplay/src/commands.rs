@@ -144,7 +144,7 @@ pub struct NativeAggressiveImportOrder {
     pub members: Vec<SquadFormationMember>,
 }
 
-pub struct NativeMiningImportOrder {
+pub struct NativeSquadImportOrder {
     pub owner: SquadLifetime,
     pub squad_center: Vec2,
     pub formation: SquadFormationOptions,
@@ -1109,6 +1109,88 @@ impl NativeSquadCommandDirector {
             patrol: None,
             following: None,
             circle: Some(circle),
+            swipe: None,
+            in_and_out: None,
+            aggressive: None,
+            bombing: None,
+            charge: None,
+            mining: None,
+            heal: None,
+            scouting: None,
+            full_retreat: None,
+            member_ids: squad.members.clone(),
+            movement_route_unavailable: false,
+        });
+        self.measurements.activated += 1;
+        self.measurements.peak_active = self.measurements.peak_active.max(self.active.len());
+        Ok(())
+    }
+
+    pub(crate) fn restore_imported_friendly_command(
+        &mut self,
+        roster: &NativeSquadRoster,
+        world: &CombatWorld,
+        order: NativeSquadOrder<'_>,
+        target: SquadLifetime,
+        sequence: u64,
+        shooting: StrategyIdentity,
+        command_poll: ScaledTimer,
+        timeout: Option<ScaledTimer>,
+        guard_slot: Option<usize>,
+    ) -> Result<(), GameCommandError> {
+        let squad = roster.get(order.owner).ok_or(GameCommandError::InvalidSquad)?;
+        let protected = roster.get(target).ok_or(GameCommandError::InvalidFriendlies)?;
+        let kind = if guard_slot.is_some() {
+            LocalCommandKind::Guard
+        } else {
+            LocalCommandKind::ClosestFriendly
+        };
+        if self.active.contains_key(&order.owner) || sequence == u64::MAX ||
+            target == order.owner || protected.side != squad.side || protected.members.is_empty() ||
+            squad.members.is_empty() || order.members.len() != squad.members.len() ||
+            !order.members.iter().zip(&squad.members).all(|(member, &id)|
+                member.ship_id == id
+            ) || !command_poll.valid_recovery() || command_poll.canceled ||
+            !command_poll.recurring ||
+            (command_poll.length_seconds - 3.0).abs() > 0.001 ||
+            guard_slot.is_some_and(|slot| slot >= 4) ||
+            timeout.is_some_and(|timer| !timer.valid_recovery() || timer.canceled ||
+                timer.recurring || timer.length_seconds <= 0.0) ||
+            (kind == LocalCommandKind::ClosestFriendly) != timeout.is_some() ||
+            order.members.iter().any(|member|
+                world.validate_ship_game_order(member.ship_id).is_err()
+            ) || !protected.members.iter().any(|&ship_id|
+                world.ship(ship_id).is_some_and(|ship|
+                    !ship.vitals.is_dead() && ship.side == protected.side
+                )
+            ) {
+            return Err(GameCommandError::InvalidCombatSnapshot);
+        }
+        let selection = NativeCommandSelection::local(
+            NativeLocalCommandIdentity {
+                source: NativeLocalCommandSource::Scripted,
+                sequence,
+            },
+            kind,
+            shooting,
+        )?;
+        self.active.insert(order.owner, ActiveNativeCommand {
+            targeting: None,
+            selected_enemy: None,
+            preferred_weapon_enemy: None,
+            bombard_map_object: None,
+            selection,
+            timeout,
+            command_poll: Some(command_poll),
+            patrol: None,
+            following: Some(FollowingFriendly {
+                target,
+                side: squad.side,
+                members: order.members.to_vec(),
+                formation: order.formation,
+                guard_slot,
+            }),
+            circle: None,
             swipe: None,
             in_and_out: None,
             aggressive: None,
