@@ -846,9 +846,9 @@ class _InferenceGraphCache:
         _,total = torch.cuda.mem_get_info()
         lanes = min(4,max(1,total//(4*1024**3))) if concurrent and not overflow else 1
         self.max_entries = 24 if overflow else 64+32*(lanes-1)
-        # Concurrent lanes need separate static graph storage. Keep one
-        # aggregate cap (not a separate 4 GiB allowance per lane); retain
-        # at least three quarters of device memory for other allocations.
+        # Different graphs own independent static storage. Keep one
+        # aggregate cap for the cache; retain at least three quarters of
+        # device memory for other allocations.
         self.max_reserved = min((8192 if lanes>1 else 4096)*1024**2,
                                 int(total/(4 if lanes>1 else 8)))
         if overflow:
@@ -858,10 +858,10 @@ class _InferenceGraphCache:
             # the rest for model/input/workspace allocations.
             allocator_fraction = float(os.environ["BEES_INFERENCE_GPU_MEMORY_FRACTION"])
             self.max_reserved = min(1280*1024**2,int(total*allocator_fraction/2))
-        # Each lane owns independent graph input/output addresses. Replays
-        # of the same entry remain ordered on its lane; unrelated work may
-        # execute concurrently. Direct actors and learner borrowers keep
-        # one lane and their original device-ownership contract.
+        # A graph owns its static addresses, not its capture stream.
+        # PyTorch replay launches on the current stream. The dispatcher
+        # holds each graph exclusively through its output completion.
+        # Direct actors and learner borrowers retain one execution lane.
         self.streams = tuple(torch.cuda.Stream() for _ in range(lanes))
         self.lane = 0
         self.stream = self.streams[0]
@@ -902,67 +902,29 @@ class _InferenceGraphCache:
                     del mapping[key]
                     self.last_used.pop(key,None)
 
-    def select_stream(self, policy, prepared, available=None):
-        if len(self.streams) == 1:
-            return self.stream
-        host_plan = None if prepared is None else prepared[2]
-        if host_plan is None:
-            self.lane = 0 if available is None else min(available)
-            self.stream = self.streams[self.lane]
-            return self.stream
-        layout = host_plan.layout if hasattr(host_plan,"layout") else host_plan[-1]
+    def select_stream(self, available):
         order = [(self.next_lane+i)%len(self.streams) for i in range(len(self.streams))]
-        if available is not None:
-            order = [i for i in order if i in available]
-            if not order:
-                raise RuntimeError("Inference launch without an available execution slot.")
-        idle = order if available is not None else [i for i in order if self.streams[i].query()]
-        # Reuse a ready captured layout first. If busy, use another
-        # lane rather than serializing unrelated or same-shaped cohorts.
-        cached = [i for i in order if (id(policy),layout,i) in self.entries]
-        ready_cached = [i for i in cached if i in idle]
-        # Under saturation prefer an already captured lane to generating
-        # extra graph pools that cannot increase simultaneous execution.
-        # When a capture boundary has been admitted, select the lane
-        # whose repeated misses earned it. Round-robin would otherwise
-        # spread the candidate visits across unrelated static addresses.
-        hot = ([i for i in idle if self.candidates.get((id(policy),layout,i),0)>=7]
-               if self.capture_permitted and not ready_cached else [])
-        self.lane = (ready_cached or hot or idle or cached or order)[0]
+        self.lane = next(i for i in order if i in available)
         self.next_lane = (self.lane+1)%len(self.streams)
         self.stream = self.streams[self.lane]
         return self.stream
 
-    def prepared_layout(self, prepared):
+    def prepared_key(self, policy, prepared):
         if not self.enabled or prepared is None or not prepared[0]:
             return None
         plan=prepared[2]
         if plan is None:
             return None
-        return plan.layout if hasattr(plan,"layout") else plan[-1]
-
-    def cached_lanes(self, policy, prepared):
-        layout=self.prepared_layout(prepared)
-        if layout is None:
-            return set()
-        return {i for i in range(len(self.streams))
-                if (id(policy),layout,i) in self.entries}
+        layout=plan.layout if hasattr(plan,"layout") else plan[-1]
+        return None if layout is None else (id(policy),layout)
 
     def capture_due(self, policy, prepared):
         """A repeatedly used layout must not require an accidentally idle GPU."""
-        layout=self.prepared_layout(prepared)
-        if layout is None:
-            return False
-        keys=[(id(policy),layout,i) for i in range(len(self.streams))]
-        # Only missing, demonstrably hot layouts qualify. Do not query the
-        # allocator on the common graph hit or cold-layout path.
-        if (any(key in self.entries for key in keys)
-                or not any(self.candidates.get(key,0)>=7 for key in keys)
+        key=self.prepared_key(policy,prepared)
+        if (key is None or key in self.entries or self.candidates.get(key,0)<7
                 or len(self.entries)>=self.max_entries
                 or self.torch.cuda.memory_reserved()>self.max_reserved):
             return False
-        # Do not drain live work for a capture that the device's existing
-        # free-memory guard would immediately reject.
         free,_=self.torch.cuda.mem_get_info()
         return free>=(1024 if self.overflow else 512)*1024**2
 
@@ -972,7 +934,7 @@ class _InferenceGraphCache:
 
     def stage(self, policy, layout, indices, features, device):
         torch = self.torch
-        key = (id(policy),layout,self.lane)
+        key = (id(policy),layout)
         entry = self.entries.get(key)
         targets = (entry[1] if entry is not None else
                    (torch.empty(indices.shape,dtype=torch.int64,device=device),
@@ -1024,7 +986,7 @@ class _InferenceGraphCache:
             (device, _, _, _, _, graph_buckets, _, indices, features, layout) = host_plan
         if not graph_buckets or layout is None:
             return None
-        key = (id(policy), layout, self.lane)
+        key = (id(policy), layout)
         entry = self.entries.get(key)
         if entry is None:
             return None
@@ -1898,7 +1860,7 @@ def run_local_inference_owner(directory: Path) -> int:
         # Check each outstanding stream once; an unrelated slow stream
         # cannot prevent the release of a completed execution slot.
         while active:
-            for lane,(group,count,output,started,submitted,retained,input_slot) in tuple(active.items()):
+            for lane,(group,count,output,started,submitted,retained,input_slot,graph_key) in tuple(active.items()):
                 if not output.ready():
                     continue
                 del active[lane]
@@ -1942,7 +1904,7 @@ def run_local_inference_owner(directory: Path) -> int:
                         output={**info.outputs,"action":info.action,"env_action":info.env_action}
                     else:
                         available=set(range(len(graph_cache.streams)))-active.keys()
-                        stream=graph_cache.select_stream(policy,host_plan,available)
+                        stream=graph_cache.select_stream(available)
                         with torch.cuda.stream(stream):
                             output=_evaluate_structured_inference(
                                 policy,combined,ids,graph_cache,defer=True,
@@ -1952,8 +1914,11 @@ def run_local_inference_owner(directory: Path) -> int:
                 add_stage(device_launch_wall_seconds=submitted-lease_entered,
                           device_launch_count=1)
                 if callable(output) and hasattr(output,"ready"):
+                    graph_key=graph_cache.prepared_key(policy,host_plan)
+                    if graph_key not in graph_cache.entries:
+                        graph_key=None
                     active[graph_cache.lane]=(group,len(combined),output,
-                                              assembly_started,submitted,host_plan,input_slot)
+                                              assembly_started,submitted,host_plan,input_slot,graph_key)
                 else:
                     deliver(group,len(combined),output,assembly_started,submitted)
                 release_started=time.perf_counter()
@@ -2499,15 +2464,15 @@ def run_local_inference_owner(directory: Path) -> int:
                 # preparation or a slow policy in the same dispatch wave.
                 capture_waiting=False
                 while ready and len(active)<len(graph_cache.streams):
-                    available=set(range(len(graph_cache.streams)))-active.keys()
-                    # A busy captured lane is not a graph miss. Prefer
-                    # another runnable cohort; otherwise retire its short
-                    # outstanding replay instead of executing eager kernels
-                    # on an empty lane and saturating the CPU submitter.
+                    # Static inputs and outputs belong to the graph until
+                    # D2H completes. Distinct layouts may use any free
+                    # stream even if originally captured on the same one.
+                    busy_graphs={item[7] for item in active.values()
+                                 if item[7] is not None}
                     index=None
                     for i,(candidate,_,_,plan) in enumerate(ready):
-                        cached=graph_cache.cached_lanes(policies[candidate],plan[2])
-                        if not cached or cached.intersection(available):
+                        graph_key=graph_cache.prepared_key(policies[candidate],plan[2])
+                        if graph_key not in busy_graphs:
                             index=i
                             break
                     if index is None:
