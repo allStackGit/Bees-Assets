@@ -767,9 +767,11 @@ def write_launchers(output: Path, binary_name: str,
                 'if not "%BEES_RUN_CONFIG:~1,1%"==":" if not "%BEES_RUN_CONFIG:~0,2%"=="\\\\" set "BEES_RUN_CONFIG=%BEES_CALLER_DIR%\\%BEES_RUN_CONFIG%"\n' +
                 'if not exist "%BEES_RUN_CONFIG%" (echo Missing native run configuration 1>&2 & popd & exit /b 2)\n' +
                 'if not defined BEES_NATIVE_SERVER_OUTPUT_DIR set "BEES_NATIVE_SERVER_OUTPUT_DIR=%BEES_SAVE%\\servers\\hosted"\n' +
-                'if not exist "%BEES_NATIVE_SERVER_OUTPUT_DIR%" mkdir "%BEES_NATIVE_SERVER_OUTPUT_DIR%"\n' +
+                'set "BEES_SERVER_OUTPUT_DIR=%BEES_NATIVE_SERVER_OUTPUT_DIR%"\n' +
+                'if not "%BEES_SERVER_OUTPUT_DIR:~1,1%"==":" if not "%BEES_SERVER_OUTPUT_DIR:~0,2%"=="\\\\" set "BEES_SERVER_OUTPUT_DIR=%BEES_CALLER_DIR%\\%BEES_SERVER_OUTPUT_DIR%"\n' +
+                'if not exist "%BEES_SERVER_OUTPUT_DIR%" mkdir "%BEES_SERVER_OUTPUT_DIR%"\n' +
                 f'".\\{server_binary}" serve "%BEES_RUN_CONFIG%" ' +
-                '--output-dir "%BEES_NATIVE_SERVER_OUTPUT_DIR%"\n' + windows_finish,
+                '--output-dir "%BEES_SERVER_OUTPUT_DIR%"\n' + windows_finish,
                 encoding="utf-8", newline="\r\n",
             )
         else:
@@ -796,6 +798,7 @@ def write_launchers(output: Path, binary_name: str,
                 '  exit 2\n'
                 'fi\n'
                 'run="${BEES_NATIVE_SERVER_OUTPUT_DIR:-$save/servers/hosted}"\n'
+                'case "$run" in /*) ;; *) run="$caller_dir/$run" ;; esac\n'
                 'mkdir -p "$run"\n'
                 f'exec "./{server_binary}" serve "$run_config" ' +
                 '--output-dir "$run"\n',
@@ -820,9 +823,11 @@ def write_launchers(output: Path, binary_name: str,
                 'if not "%BEES_CATALOG:~1,1%"==":" if not "%BEES_CATALOG:~0,2%"=="\\\\" set "BEES_CATALOG=%BEES_CALLER_DIR%\\%BEES_CATALOG%"\n' +
                 'if not exist "%BEES_CATALOG%" (echo Native campaign catalog not found 1>&2 & popd & exit /b 2)\n' +
                 'if not defined BEES_NATIVE_SERVER_OUTPUT_DIR set "BEES_NATIVE_SERVER_OUTPUT_DIR=%BEES_SAVE%\\campaigns\\%~n1"\n' +
-                'if not exist "%BEES_NATIVE_SERVER_OUTPUT_DIR%" mkdir "%BEES_NATIVE_SERVER_OUTPUT_DIR%"\n' +
+                'set "BEES_SERVER_OUTPUT_DIR=%BEES_NATIVE_SERVER_OUTPUT_DIR%"\n' +
+                'if not "%BEES_SERVER_OUTPUT_DIR:~1,1%"==":" if not "%BEES_SERVER_OUTPUT_DIR:~0,2%"=="\\\\" set "BEES_SERVER_OUTPUT_DIR=%BEES_CALLER_DIR%\\%BEES_SERVER_OUTPUT_DIR%"\n' +
+                'if not exist "%BEES_SERVER_OUTPUT_DIR%" mkdir "%BEES_SERVER_OUTPUT_DIR%"\n' +
                 f'".\\{server_binary}" campaign "%BEES_CATALOG%" ' +
-                '--output-dir "%BEES_NATIVE_SERVER_OUTPUT_DIR%" --mission "%~2" --serve\n' +
+                '--output-dir "%BEES_SERVER_OUTPUT_DIR%" --mission "%~2" --serve\n' +
                 windows_finish,
                 encoding="utf-8", newline="\r\n",
             )
@@ -852,6 +857,7 @@ def write_launchers(output: Path, binary_name: str,
                 + linux_save_root +
                 'default="$save/campaigns/$(basename "$catalog" .json)"\n'
                 'run="${BEES_NATIVE_SERVER_OUTPUT_DIR:-$default}"\n'
+                'case "$run" in /*) ;; *) run="$caller_dir/$run" ;; esac\n'
                 'mkdir -p "$run"\n'
                 f'exec "./{server_binary}" campaign "$catalog" ' +
                 '--output-dir "$run" --mission "$mission" --serve\n',
