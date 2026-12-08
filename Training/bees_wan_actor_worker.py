@@ -881,8 +881,8 @@ class _InferenceGraphCache:
             self.max_reserved = min(1280*1024**2,int(total*allocator_fraction/2))
         # A graph owns its static addresses, not its capture stream.
         # PyTorch replay launches on the current stream. The dispatcher
-        # holds each graph exclusively through its output completion.
-        # Direct actors and learner borrowers retain one execution lane.
+        # orders each graph's input copies, replay and D2H on one stream
+        # while outstanding. Direct actors and borrowers retain one lane.
         self.streams = tuple(torch.cuda.Stream() for _ in range(lanes))
         self.lane = 0
         self.stream = self.streams[0]
@@ -1813,7 +1813,11 @@ def run_local_inference_owner(directory: Path) -> int:
     preparation_width = min(2,len(graph_cache.streams))
     prepare_executor = ThreadPoolExecutor(max_workers=preparation_width,
                                          thread_name_prefix="bees-infer-prepare")
-    input_slots = [{} for _ in range(len(graph_cache.streams)+preparation_width)]
+    # At most two ordered replays of one captured graph per primary
+    # stream. Each submission keeps independent host input/output buffers.
+    # Borrowers keep a single submission under their learner-priority lease.
+    execution_width = len(graph_cache.streams)*(1 if overflow else 2)
+    input_slots = [{} for _ in range(execution_width+preparation_width)]
     streams_need_weight_fence = True
     primary_lease = PrimaryInferenceLease()
 
@@ -1881,10 +1885,10 @@ def run_local_inference_owner(directory: Path) -> int:
         # Check each outstanding stream once; an unrelated slow stream
         # cannot prevent the release of a completed execution slot.
         while active:
-            for lane,(group,count,output,started,submitted,retained,input_slot,graph_key) in tuple(active.items()):
+            for ticket,(group,count,output,started,submitted,retained,input_slot,graph_key,lane) in tuple(active.items()):
                 if not output.ready():
                     continue
-                del active[lane]
+                del active[ticket]
                 add_stage(device_completion_wall_seconds=time.perf_counter()-submitted,
                           device_completion_count=1,
                           completion_queue_wait_wall_seconds=0.0,
@@ -1896,7 +1900,7 @@ def run_local_inference_owner(directory: Path) -> int:
             time.sleep(0.00005)
         return False
 
-    def launch_cohort(key,group,combined,ids,host_plan,assembly_started,prepared_at,input_slot):
+    def launch_cohort(key,group,combined,ids,host_plan,assembly_started,prepared_at,input_slot,lane):
         nonlocal streams_need_weight_fence
         lease_started=time.perf_counter()
         try:
@@ -1924,8 +1928,7 @@ def run_local_inference_owner(directory: Path) -> int:
                         info=policy.get_action(combined.dense() if isinstance(combined,CompactLocalDecisions) else combined,0)
                         output={**info.outputs,"action":info.action,"env_action":info.env_action}
                     else:
-                        available=set(range(len(graph_cache.streams)))-active.keys()
-                        stream=graph_cache.select_stream(available)
+                        stream=graph_cache.select_stream({lane})
                         with torch.cuda.stream(stream):
                             output=_evaluate_structured_inference(
                                 policy,combined,ids,graph_cache,defer=True,
@@ -1938,8 +1941,8 @@ def run_local_inference_owner(directory: Path) -> int:
                     graph_key=graph_cache.prepared_key(policy,host_plan)
                     if graph_key not in graph_cache.entries:
                         graph_key=None
-                    active[graph_cache.lane]=(group,len(combined),output,
-                                              assembly_started,submitted,host_plan,input_slot,graph_key)
+                    active[input_slot]=(group,len(combined),output,
+                                        assembly_started,submitted,host_plan,input_slot,graph_key,lane)
                 else:
                     deliver(group,len(combined),output,assembly_started,submitted)
                 release_started=time.perf_counter()
@@ -1951,9 +1954,9 @@ def run_local_inference_owner(directory: Path) -> int:
             graph_cache.synchronize()
             # If lease cleanup failed after registering a completion, that
             # cohort must not be delivered twice or retain its slot forever.
-            for lane,item in tuple(active.items()):
+            for ticket,item in tuple(active.items()):
                 if item[0] is group:
-                    del active[lane]
+                    del active[ticket]
                     try:
                         item[2]()  # return the pinned output slot
                     except Exception:
@@ -2066,18 +2069,34 @@ def run_local_inference_owner(directory: Path) -> int:
         # Launch any ready plan instead of waiting for the oldest
         # preparation or a slow policy in the same dispatch wave.
         capture_waiting=False
-        while ready and len(active)<len(graph_cache.streams):
-            # Static inputs and outputs belong to the graph until
-            # D2H completes. Distinct layouts may use any free
-            # stream even if originally captured on the same one.
-            busy_graphs={item[7] for item in active.values()
+        while ready and len(active)<execution_width:
+            # A graph's static device addresses may be reused before
+            # host completion only on the SAME stream: the preceding
+            # D2H is ordered before the next H2D/replay. Never allow
+            # simultaneous use of these addresses on different streams.
+            depths=collections.Counter(item[8] for item in active.values())
+            busy_graphs={item[7]:item[8] for item in active.values()
                          if item[7] is not None}
-            index=None
+            free=set(range(len(graph_cache.streams)))-depths.keys()
+            index=lane=None
+            # Prefer independent work on idle streams.
             for i,(candidate,_,_,plan) in enumerate(ready):
                 graph_key=graph_cache.prepared_key(policies[candidate],plan[2])
-                if graph_key not in busy_graphs:
+                if graph_key not in busy_graphs and free:
                     index=i
+                    lane=next(j for j in ((graph_cache.next_lane+k)%len(graph_cache.streams)
+                                          for k in range(len(graph_cache.streams))) if j in free)
                     break
+            # Otherwise enqueue an already captured graph behind its
+            # earlier D2H rather than waiting for the CPU to retire it.
+            # Do not queue eager work or extend learner GPU borrowing.
+            if index is None and not overflow:
+                for i,(candidate,_,_,plan) in enumerate(ready):
+                    graph_key=graph_cache.prepared_key(policies[candidate],plan[2])
+                    owner=busy_graphs.get(graph_key)
+                    if owner is not None and depths[owner]==1:
+                        index,lane=i,owner
+                        break
             if index is None:
                 break
             key,group,slot,prepared=ready[index]
@@ -2094,7 +2113,7 @@ def run_local_inference_owner(directory: Path) -> int:
                     pass
             del ready[index]
             graph_cache.capture_permitted=not active and not preparing
-            launch_cohort(key,group,combined,ids,host_plan,assembly_started,prepared_at,slot)
+            launch_cohort(key,group,combined,ids,host_plan,assembly_started,prepared_at,slot,lane)
             while retire_wave():
                 pass
         used_slots={item[6] for item in active.values()}
