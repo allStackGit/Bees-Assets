@@ -505,6 +505,7 @@ internal static class NativePhysicalSceneExporter
         public SourceActiveHoldCommand initial_hold_command;
         public SourceActiveScoutingCommand initial_scouting_command;
         public SourceActiveHealCommand initial_heal_command;
+        public SourceActiveFullRetreatCommand initial_full_retreat_command;
         public bool initial_scripted_queue_repeat;
         public List<SourceScriptedCommand> initial_scripted_queue =
             new List<SourceScriptedCommand>();
@@ -624,6 +625,17 @@ internal static class NativePhysicalSceneExporter
     }
 
     [Serializable]
+    private sealed class SourceActiveFullRetreatCommand
+    {
+        public long command_id, gate_id, earned_tsv;
+        public SourceTimerState command_poll, timeout, warp_poll;
+        public List<long> participant_ids = new List<long>();
+        public List<long> waiting_ids = new List<long>();
+        public float gate_opening_elapsed, gate_ready_loop_elapsed;
+        public bool gate_ready, wait_precedes_timeout;
+    }
+
+    [Serializable]
     private sealed class SourceStrikerBombingState
     {
         public long ship_id;
@@ -731,7 +743,7 @@ internal static class NativePhysicalSceneExporter
     [Serializable]
     private sealed class PhysicalScene
     {
-        public int schema_version = 60;
+        public int schema_version = 61;
         public SourceTargetingContext targeting_context;
         public int source_frame_count = Time.frameCount;
         // Stage.Pool.ItemCount is the source's shared next-identity
@@ -1515,6 +1527,8 @@ internal static class NativePhysicalSceneExporter
                     active.CommandType == ConfigData.CommandTypes.Scouting;
                 bool isHeal = active is Heal &&
                     active.CommandType == ConfigData.CommandTypes.Heal;
+                bool isFullRetreat = active is FullRetreat &&
+                    active.CommandType == ConfigData.CommandTypes.FullRetreat;
                 bool isUncreditedRandomMove = isRandomMove && active.OutcomeId == 0;
                 MoveToPoint honeybeeOpeningMove = active as MoveToPoint;
                 Vector2 honeybeeOpeningDestination = honeybeeOpeningMove != null
@@ -1537,9 +1551,9 @@ internal static class NativePhysicalSceneExporter
                 bool hasQueueState = squad.HasCommandQueue ||
                     squad.CommandQueue.Count > 0 || squad.CommandQueueEmptyAction != null;
                 if (!squad.HasCommand || active == null || active.IsDead || active.IsFinalized ||
-                    (!isPointMove && !isRandomMove && !isAggressive && !isCircle && !isClosestFriendly && !isGuard && !isCharge && !isBombingRun && !isMining && !isPatrol && !isHold && !isScouting && !isHeal) || active.IsHiveMindCommand ||
+                    (!isPointMove && !isRandomMove && !isAggressive && !isCircle && !isClosestFriendly && !isGuard && !isCharge && !isBombingRun && !isMining && !isPatrol && !isHold && !isScouting && !isHeal && !isFullRetreat) || active.IsHiveMindCommand ||
                     active.ItemId <= 0 || active.OutcomeId != 0 ||
-                    (!(isUncreditedRandomMove || isAggressive || isCircle || isClosestFriendly || isGuard || isCharge || isBombingRun || isMining || isPatrol || isHold || isScouting || isHeal) &&
+                    (!(isUncreditedRandomMove || isAggressive || isCircle || isClosestFriendly || isGuard || isCharge || isBombingRun || isMining || isPatrol || isHold || isScouting || isHeal || isFullRetreat) &&
                         (active.HasStoredOutcomeRecord || active.HasShootingStrategy)) ||
                     (isAggressive || isCircle || isCharge || isBombingRun
                         ? (!active.HasEnemy || active.EnemySquad == null || active.EnemySquad.IsDead ||
@@ -1561,7 +1575,7 @@ internal static class NativePhysicalSceneExporter
                         !IsFinite(active.TimeoutTimer.Elapsed) || active.TimeoutTimer.Elapsed < 0f ||
                         active.TimeoutTimer.IsRecurring)))
                     throw new InvalidOperationException(
-                        "Only active MoveToPoint, MoveToRandom, Aggressive, CircleSquad, ClosestFriendly, Guard, Charge, BombingRun, Mining, Patrol, Hold, Scouting, or Heal commands with representable state can be imported: " + squad.ItemId);
+                        "Only active MoveToPoint, MoveToRandom, Aggressive, CircleSquad, ClosestFriendly, Guard, Charge, BombingRun, Mining, Patrol, Hold, Scouting, Heal, or FullRetreat commands with representable state can be imported: " + squad.ItemId);
                 if (isAggressive)
                 {
                     Aggressive aggressive = (Aggressive)active;
@@ -1967,6 +1981,76 @@ internal static class NativePhysicalSceneExporter
                         };
                     }
                     sourceSquad.initial_heal_command = capture;
+                }
+                else if (isFullRetreat)
+                {
+                    FullRetreat retreat = (FullRetreat)active;
+                    WarpGate gate = retreat.TargetWarpGate;
+                    if (gate == null || gate.IsDead || gate.Level != level ||
+                        gate.Side != squad.Side || gate.Id <= 0 ||
+                        gate.ShipAnimationController == null ||
+                        gate.ShipAnimationController.Animator == null)
+                        throw new InvalidOperationException(
+                            "FullRetreat has no representable live Warp Gate: " + squad.ItemId);
+                    float animationElapsed = gate.NativeAnimationElapsedSeconds;
+                    if (!IsFinite(animationElapsed) || animationElapsed < 0f ||
+                        (gate.NativeAnimationReady && animationElapsed < 2.375f) ||
+                        (!gate.NativeAnimationReady && animationElapsed >= 2.375f))
+                        throw new InvalidOperationException(
+                            "Warp Gate animation phase cannot be represented: " + gate.Id);
+                    SourceActiveFullRetreatCommand capture = new SourceActiveFullRetreatCommand {
+                        command_id = active.ItemId,
+                        gate_id = gate.Id,
+                        earned_tsv = active.Tsv,
+                        gate_ready = gate.NativeAnimationReady,
+                        gate_opening_elapsed = gate.NativeAnimationReady
+                            ? 2.375f : animationElapsed,
+                        gate_ready_loop_elapsed = gate.NativeAnimationReady
+                            ? animationElapsed - 2.375f : 0f,
+                        wait_precedes_timeout = retreat.NativeWaitTimerPrecedesTimeout,
+                        command_poll = new SourceTimerState {
+                            length_seconds = active.CommandTimer.Length,
+                            elapsed_seconds = active.CommandTimer.Elapsed,
+                            recurring = active.CommandTimer.IsRecurring,
+                            canceled = active.CommandTimer.IsCanceled,
+                            start_immediate = active.CommandTimer.StartImmediate,
+                        },
+                        timeout = new SourceTimerState {
+                            length_seconds = active.TimeoutTimer.Length,
+                            elapsed_seconds = active.TimeoutTimer.Elapsed,
+                            recurring = active.TimeoutTimer.IsRecurring,
+                            canceled = active.TimeoutTimer.IsCanceled,
+                            start_immediate = active.TimeoutTimer.StartImmediate,
+                        },
+                    };
+                    foreach (Ship member in members)
+                        if (retreat.NativeIsWarpParticipant(member.Id))
+                            capture.participant_ids.Add(member.Id);
+                    foreach (Ship waiting in retreat.ShipsWaitingToWarp)
+                        if (waiting != null && !waiting.IsDead)
+                            capture.waiting_ids.Add(waiting.Id);
+                    if (retreat.NativeWaitTimerActive)
+                    {
+                        ScaledTimer timer = retreat.NativeWaitTimer;
+                        if (timer.Action == null || timer.IsCanceled || !timer.IsRecurring ||
+                            Mathf.Abs(timer.Length - 2f) > 0.001f)
+                            throw new InvalidOperationException(
+                                "FullRetreat wait timer is not representable: " + squad.ItemId);
+                        capture.warp_poll = new SourceTimerState {
+                            length_seconds = timer.Length,
+                            elapsed_seconds = timer.Elapsed,
+                            recurring = timer.IsRecurring,
+                            canceled = timer.IsCanceled,
+                            start_immediate = timer.StartImmediate,
+                        };
+                    }
+                    if (capture.participant_ids.Count == 0 ||
+                        capture.participant_ids.Distinct().Count() != capture.participant_ids.Count ||
+                        capture.waiting_ids.Any(id => !capture.participant_ids.Contains(id)) ||
+                        capture.waiting_ids.Distinct().Count() != capture.waiting_ids.Count)
+                        throw new InvalidOperationException(
+                            "FullRetreat participant state is inconsistent: " + squad.ItemId);
+                    sourceSquad.initial_full_retreat_command = capture;
                 }
                 else
                 {

@@ -173,6 +173,57 @@ impl CombatWorld {
         Ok(())
     }
 
+    /// Reconstruct a source FullRetreat gate session during scene import.
+    /// The source animator's opening phase and already accepted collider
+    /// contacts are authoritative; registering again from current geometry
+    /// could lose contacts after a ship drifted out of the WarpCollider.
+    pub fn restore_game_warp_gate_session(
+        &mut self,
+        gate_id: i64,
+        participants: &[i64],
+        waiting: &[i64],
+        opening_elapsed: f32,
+        ready_loop_elapsed: f32,
+    ) -> Result<(), CombatWorldError> {
+        let Some(gate_position) = self.game_warp_gate_position(gate_id) else {
+            return Err(CombatWorldError::InvalidPolicyWarp);
+        };
+        let gate_side = self.ship(gate_id)
+            .ok_or(CombatWorldError::InvalidPolicyWarp)?.side;
+        let mut participant_set = HashSet::with_capacity(participants.len());
+        let mut waiting_set = HashSet::with_capacity(waiting.len());
+        if participants.is_empty() || !gate_position.is_finite() ||
+            !opening_elapsed.is_finite() || opening_elapsed < 0.0 ||
+            opening_elapsed > WARP_GATE_OPENING_SECONDS ||
+            !ready_loop_elapsed.is_finite() || ready_loop_elapsed < 0.0 ||
+            (opening_elapsed < WARP_GATE_OPENING_SECONDS && ready_loop_elapsed != 0.0) ||
+            self.game_warp_gate_sessions.get(&gate_id).is_some_and(|session|
+                (session.elapsed - opening_elapsed).abs() > 0.001 ||
+                (session.ready_loop_elapsed - ready_loop_elapsed).abs() > 0.001
+            ) ||
+            participants.iter().any(|&id| {
+                !participant_set.insert(id) || id == gate_id ||
+                self.game_warp_participant_gate(id).is_some() ||
+                !self.ship(id).is_some_and(|ship| !ship.vitals.is_dead() &&
+                    ship.side == gate_side && ship.ship_type != WARP_GATE_TYPE &&
+                    self.ship_body(id).is_some_and(|body| body.active))
+            }) || waiting.iter().any(|&id|
+                !participant_set.contains(&id) || !waiting_set.insert(id)
+            ) {
+            return Err(CombatWorldError::InvalidPolicyWarp);
+        }
+        self.register_game_warp_participants(participants, gate_id, None)?;
+        let session = self.game_warp_gate_sessions.get_mut(&gate_id)
+            .ok_or(CombatWorldError::InvalidPolicyWarp)?;
+        // Several active squads may share a gate. They share its animator
+        // phase and participant session, while each command retains its own
+        // accepted waiting arrivals.
+        session.elapsed = opening_elapsed;
+        session.ready_loop_elapsed = ready_loop_elapsed;
+        session.waiting.extend(waiting_set);
+        Ok(())
+    }
+
     pub fn game_warp_participant_gate(&self, ship_id: i64) -> Option<i64> {
         self.game_warp_gate_by_ship.get(&ship_id).copied()
     }

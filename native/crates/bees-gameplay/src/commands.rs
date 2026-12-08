@@ -169,6 +169,18 @@ pub struct NativeHealInitialState {
     pub earned_tsv: i64,
 }
 
+#[derive(Clone)]
+pub struct NativeFullRetreatInitialState {
+    pub gate_id: i64,
+    pub participants: Vec<i64>,
+    pub waiting: Vec<i64>,
+    pub warp_poll: ScaledTimer,
+    pub wait_precedes_timeout: bool,
+    pub gate_opening_elapsed: f32,
+    pub gate_ready_loop_elapsed: f32,
+    pub earned_tsv: i64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NativeScoutingContext {
     pub max_sight: f32,
@@ -1629,6 +1641,66 @@ impl NativeSquadCommandDirector {
             member_ids: squad.members.clone(),
             movement_route_unavailable: false,
         });
+        self.measurements.activated += 1;
+        self.measurements.peak_active = self.measurements.peak_active.max(self.active.len());
+        Ok(())
+    }
+
+    pub(crate) fn restore_imported_full_retreat_command(
+        &mut self,
+        roster: &NativeSquadRoster,
+        world: &mut CombatWorld,
+        order: NativeSquadOrder<'_>,
+        sequence: u64,
+        shooting: StrategyIdentity,
+        command_poll: ScaledTimer,
+        timeout: ScaledTimer,
+        state: NativeFullRetreatInitialState,
+    ) -> Result<(), GameCommandError> {
+        let squad = roster.get(order.owner).ok_or(GameCommandError::InvalidSquad)?;
+        if self.active.contains_key(&order.owner) || sequence == u64::MAX ||
+            squad.members.is_empty() || order.members.len() != squad.members.len() ||
+            !order.members.iter().zip(&squad.members).all(|(member, &id)|
+                member.ship_id == id
+            ) || !command_poll.valid_recovery() || command_poll.canceled ||
+            !command_poll.recurring || (command_poll.length_seconds - 3.0).abs() > 0.001 ||
+            !timeout.valid_recovery() || timeout.canceled || timeout.recurring ||
+            timeout.length_seconds <= 0.0 {
+            return Err(GameCommandError::InvalidCombatSnapshot);
+        }
+        let selection = NativeCommandSelection::local(
+            NativeLocalCommandIdentity {
+                source: NativeLocalCommandSource::Scripted,
+                sequence,
+            },
+            LocalCommandKind::FullRetreat,
+            shooting,
+        )?;
+        let retreat = FullRetreatRun::restore_imported(world, order, state)?;
+        self.active.insert(order.owner, ActiveNativeCommand {
+            targeting: None,
+            selected_enemy: None,
+            preferred_weapon_enemy: None,
+            bombard_map_object: None,
+            selection,
+            timeout: Some(timeout),
+            command_poll: Some(command_poll),
+            patrol: None,
+            following: None,
+            circle: None,
+            swipe: None,
+            in_and_out: None,
+            aggressive: None,
+            bombing: None,
+            charge: None,
+            mining: None,
+            heal: None,
+            scouting: None,
+            full_retreat: Some(retreat),
+            member_ids: squad.members.clone(),
+            movement_route_unavailable: false,
+        });
+        self.measurements.active_full_retreat += 1;
         self.measurements.activated += 1;
         self.measurements.peak_active = self.measurements.peak_active.max(self.active.len());
         Ok(())

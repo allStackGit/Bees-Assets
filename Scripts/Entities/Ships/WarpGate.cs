@@ -14,6 +14,18 @@ namespace Assets.Scripts.Entities.Ships
         public Collider2D WarpCollider;
         public AudioSource EnteringWarpGateSound, WarpGateStartingSound, WarpGateLoopingSound;
         public bool IsAudioLoaded;
+        public bool NativeAnimationReady => ShipAnimationController != null &&
+            ShipAnimationController.IsReadyToWarp;
+        public float NativeAnimationElapsedSeconds
+        {
+            get
+            {
+                if (ShipAnimationController == null || ShipAnimationController.Animator == null)
+                    return 0f;
+                AnimatorStateInfo state = ShipAnimationController.Animator.GetCurrentAnimatorStateInfo(0);
+                return state.normalizedTime * state.length;
+            }
+        }
         public override void ClearData()
         {
             base.ClearData();

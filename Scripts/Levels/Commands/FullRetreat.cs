@@ -12,6 +12,13 @@ public class FullRetreat : Command
     private readonly List<long> _shipIdSnapshot = new List<long>();
     private readonly List<Ship> _participantShipsSnapshot = new List<Ship>();
     private readonly List<Ship> _waitingShipsSnapshot = new List<Ship>();
+    private bool _waitTimerPrecedesTimeout;
+
+    public bool NativeWaitTimerActive => _isWaitingToWarp &&
+        _waitToWarpTimer.Action != null && !_waitToWarpTimer.IsCanceled;
+    public bool NativeWaitTimerPrecedesTimeout => _waitTimerPrecedesTimeout;
+    public ScaledTimer NativeWaitTimer => _waitToWarpTimer;
+    public bool NativeIsWarpParticipant(long shipId) => _shipIdsWarping.Contains(shipId);
 
     public void Execute(ConfigData.ShootingStrategyTypes shootingStrategy, long commandOutcomeId, long shootingStrategyOutcomeId, WarpGate warpgate)
     {
@@ -79,6 +86,7 @@ public class FullRetreat : Command
         _participantShipsSnapshot.Clear();
         _waitingShipsSnapshot.Clear();
         _isWaitingToWarp = false;
+        _waitTimerPrecedesTimeout = false;
     }
 
     public void QueueShipForWarp(Ship ship)
@@ -187,6 +195,7 @@ public class FullRetreat : Command
         else if (!_isWaitingToWarp)
         {
             _isWaitingToWarp = true;
+            _waitTimerPrecedesTimeout = TimeoutTimer.Action == null || TimeoutTimer.IsCanceled;
             _waitToWarpTimer.Reuse(2, WaitToWarp, true);
             Level.AddTimer(_waitToWarpTimer);
         }

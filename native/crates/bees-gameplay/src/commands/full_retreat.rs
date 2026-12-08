@@ -5,7 +5,7 @@
 
 use super::*;
 use bees_sim::combat_world::{CombatEvent, GamePointOrder, WARP_GATE_TYPE};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 const WAIT_FOR_WARP_SECONDS: f32 = 2.0;
 // Unity ConfigData.ShipTypes: Drone=8, Striker=19. These two retreating
@@ -35,6 +35,73 @@ pub(super) struct FullRetreatRun {
 }
 
 impl FullRetreatRun {
+    pub(super) fn restore_imported(
+        world: &mut CombatWorld,
+        squad: NativeSquadOrder<'_>,
+        state: NativeFullRetreatInitialState,
+    ) -> Result<Self, GameCommandError> {
+        if state.gate_id <= 0 || !squad.formation.valid() ||
+            !state.warp_poll.valid_recovery() ||
+            (state.warp_poll.length_seconds - WAIT_FOR_WARP_SECONDS).abs() > 0.001 ||
+            !state.warp_poll.recurring {
+            return Err(GameCommandError::InvalidCombatSnapshot);
+        }
+        let mut member_by_id = HashMap::with_capacity(squad.members.len());
+        for &member in squad.members {
+            if member_by_id.insert(member.ship_id, member).is_some() {
+                return Err(GameCommandError::InvalidSquad);
+            }
+        }
+        let mut participants = HashSet::with_capacity(state.participants.len());
+        let mut members = Vec::with_capacity(state.participants.len());
+        let mut side = None;
+        for &id in &state.participants {
+            let Some(&member) = member_by_id.get(&id) else {
+                return Err(GameCommandError::InvalidCombatSnapshot);
+            };
+            let ship = world.ship(id).ok_or(GameCommandError::InvalidSquad)?;
+            if ship.vitals.is_dead() || ship.ship_type == WARP_GATE_TYPE ||
+                side.is_some_and(|current| current != ship.side) ||
+                !participants.insert(id) {
+                return Err(GameCommandError::InvalidCombatSnapshot);
+            }
+            side = Some(ship.side);
+            members.push(member);
+        }
+        let gate = world.ship(state.gate_id).ok_or(GameCommandError::InvalidEnemy)?;
+        if participants.is_empty() || gate.vitals.is_dead() ||
+            gate.ship_type != WARP_GATE_TYPE || side != Some(gate.side) ||
+            state.waiting.iter().any(|id| !participants.contains(id)) ||
+            state.gate_opening_elapsed < 0.0 ||
+            !state.gate_opening_elapsed.is_finite() ||
+            state.gate_opening_elapsed > bees_sim::combat_world::WARP_GATE_OPENING_SECONDS ||
+            !state.gate_ready_loop_elapsed.is_finite() ||
+            state.gate_ready_loop_elapsed < 0.0 ||
+            (state.gate_opening_elapsed < bees_sim::combat_world::WARP_GATE_OPENING_SECONDS &&
+                state.gate_ready_loop_elapsed != 0.0) {
+            return Err(GameCommandError::InvalidCombatSnapshot);
+        }
+        let mut waiting_seen = HashSet::with_capacity(state.waiting.len());
+        if state.waiting.iter().any(|id| !waiting_seen.insert(*id)) {
+            return Err(GameCommandError::InvalidCombatSnapshot);
+        }
+        world.restore_game_warp_gate_session(
+            state.gate_id, &state.participants, &state.waiting,
+            state.gate_opening_elapsed, state.gate_ready_loop_elapsed,
+        )?;
+        Ok(Self {
+            gate_id: state.gate_id,
+            members,
+            formation: squad.formation,
+            participants: state.participants,
+            waiting_arrivals: Some(state.waiting),
+            warp_poll: state.warp_poll,
+            wait_precedes_timeout: state.wait_precedes_timeout,
+            accounted_warps: HashSet::new(),
+            earned_tsv: state.earned_tsv,
+        })
+    }
+
     pub(super) fn start(
         world: &mut CombatWorld, random: &mut RandomStream,
         squad: NativeSquadOrder<'_>,
