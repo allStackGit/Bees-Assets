@@ -209,10 +209,13 @@ class _PackedArenaObservations:
         # from the exact same received blocks. Do not repack retained rows.
         backing = _BlockWireObservationBacking(self.WIDTH,self.offsets,self.positions,self.values)
         count = len(self.offsets)-1
-        padded = np.zeros((count,self.BLOCKS,32),dtype=np.float32)
+        dense = np.zeros((count,self.WIDTH),dtype=np.float32)
         owners = np.repeat(np.arange(count),np.diff(self.offsets))
-        padded[owners,self.positions] = self.values
-        dense = padded.reshape(count,-1)[:,:self.WIDTH].copy()
+        full,tail = divmod(self.WIDTH,32)
+        ordinary = self.positions < full
+        dense[:,:full*32].reshape(count,full,32)[owners[ordinary],self.positions[ordinary]] = self.values[ordinary]
+        if tail:
+            dense[owners[~ordinary],full*32:] = self.values[~ordinary,:tail]
         return dense, [CollectorBlockObservation(backing,i) for i in range(count)]
 
 
@@ -270,10 +273,11 @@ def _install_native_float_observations(shared_writer=None, *, tagged=False):
     from mlagents_envs.communicator_objects.observation_pb2 import ObservationProto
     from mlagents_envs.timers import hierarchical_timer
 
-    if api_implementation.Type() not in ("upb", "cpp"):
-        return
     field = ObservationProto.FloatData.DESCRIPTOR.fields_by_name.get("data")
-    if field is None or field.number != 1 or field.type != field.TYPE_FLOAT or field.label != field.LABEL_REPEATED:
+    native = (api_implementation.Type() in ("upb", "cpp") and field is not None
+              and field.number == 1 and field.type == field.TYPE_FLOAT
+              and field.label == field.LABEL_REPEATED)
+    if not native and not tagged:
         return
     original = rpc_utils._process_rank_one_or_two_observation
 
@@ -287,7 +291,7 @@ def _install_native_float_observations(shared_writer=None, *, tagged=False):
                 return _PackedArenaObservations.from_protos(observations)
         # Small or empty fields have little to gain. Native serialization
         # of FloatData uses one packed little-endian fixed32 field (tag 0x0a).
-        if not count or width < 256:
+        if not native or not count or width < 256:
             return original(obs_index, observation_spec, agent_info_list)
         length = width * 4
         prefix = bytearray(b"\x0a")
