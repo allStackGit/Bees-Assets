@@ -2756,6 +2756,7 @@ class BrokerClient:
         self._typed_trajectory_actions = False
         self._typed_trajectory_observations = False
         self._typed_trajectory_observation_fields = False
+        self._native_block_trajectory_observations = False
         self._demand_admission = False
         self._admission_pressure = False
         self._admission_lock = threading.Lock()
@@ -3053,6 +3054,10 @@ class BrokerClient:
         self._typed_trajectory_actions = value.get("typed_trajectory_actions") is True
         self._typed_trajectory_observations = value.get("typed_trajectory_observations") is True
         self._typed_trajectory_observation_fields = value.get("typed_trajectory_observation_fields") is True
+        self._native_block_trajectory_observations = (
+            self._external_trajectory_buffers and self._typed_trajectory_observations
+            and self._typed_trajectory_observation_fields
+            and value.get("native_block_trajectory_observations") is True)
         # Local uploaders face the same bounded broker queue as WAN actors.
         # Once congested, probe before retransmitting the multi-MiB body.
         # Healthy upload paths still incur no extra round trip.
@@ -3255,25 +3260,47 @@ class BrokerClient:
                     self._upload_sequence += 1
                     sequence=self._upload_sequence
                 wire=dict(wire,upload_lane=int(getattr(local,"lane",0)),upload_sequence=sequence)
-            if self._external_trajectory_buffers:
-                from bees_wan_transport import encode_trajectory_frame
-                serialized = encode_trajectory_frame(
-                    wire, typed_actions=self._typed_trajectory_actions,
-                    typed_observations=self._typed_trajectory_observations,
-                    typed_observation_fields=self._typed_trajectory_observation_fields,
-                    local_frame=self._local_shared_trajectory_upload)
-            else:
-                serialized = pickle.dumps(wire,protocol=pickle.HIGHEST_PROTOCOL)
-            # Prepared arrays and their source cohort need not coexist with
-            # the immutable serialized request for the whole HTTP round trip.
-            del wire
+            native_blocks = self._native_block_trajectory_observations
+
+            def serialize(blocks):
+                if self._external_trajectory_buffers:
+                    from bees_wan_transport import encode_trajectory_frame
+                    return encode_trajectory_frame(
+                        wire, typed_actions=self._typed_trajectory_actions,
+                        typed_observations=self._typed_trajectory_observations,
+                        typed_observation_fields=self._typed_trajectory_observation_fields,
+                        local_frame=self._local_shared_trajectory_upload,native_blocks=blocks)
+                return pickle.dumps(wire,protocol=pickle.HIGHEST_PROTOCOL)
+
+            # Both paths carry the same block ABI. Only a cohort that
+            # exceeds the established wire limits needs scalar fallback.
+            serialized = serialize(native_blocks)
+            if native_blocks and len(serialized)>wan.MAX_DECOMPRESSED_PAYLOAD_BYTES:
+                if self._local_shared_trajectory_upload:
+                    serialized.close()
+                del serialized
+                native_blocks = False
+                serialized = serialize(False)
             size = len(serialized)
             raw = self._local_shared_trajectory_upload or (
                 size<=wan.MAX_COMPRESSED_PAYLOAD_BYTES and (
                 self._raw_trajectory_upload or (self._adaptive_trajectory_upload and
                     local.encoding.choose_raw(size,wan.MAX_COMPRESSED_PAYLOAD_BYTES,self.timeout))))
-            body = serialized if raw else wan._compress_payload(serialized)
-            del serialized
+            if raw:
+                body = serialized
+            else:
+                try:
+                    body = wan._compress_payload(serialized)
+                except ValueError:
+                    if not native_blocks:
+                        raise
+                    del serialized
+                    serialized = serialize(False)
+                    size = len(serialized)
+                    body = wan._compress_payload(serialized)
+            # The immutable request is retained for retries, not the
+            # prepared trajectory arrays or the uncompressed copy.
+            del serialized,wire
             encode_seconds = time.perf_counter()-started
             profiler = getattr(self,"_rollout_profiler",None)
             if profiler is not None:
@@ -4789,10 +4816,7 @@ class ActorSession:
                     and self.session.get("external_trajectory_buffers") is True
                     and len(spec.observation_specs) == 1
                     and len(spec.observation_specs[0].shape) == 1),
-                block_observations=lambda: (
-                    self.client._local_shared_trajectory_upload
-                    and self.client._external_trajectory_buffers
-                    and self.client._typed_trajectory_observations),
+                block_observations=lambda: self.client._native_block_trajectory_observations,
                 **({
                     "versions": lambda: self.policy_versions,
                     "retain_training": hybrid_ratio is None or is_current_self_play_behavior(behavior_id),

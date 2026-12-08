@@ -1049,7 +1049,10 @@ class LocalTrajectoryFrame:
 
 
 def encode_trajectory_frame(payload, *, typed_actions=False, typed_observations=False,
-                            typed_observation_fields=False, local_frame=False):
+                            typed_observation_fields=False, local_frame=False,
+                            native_blocks=None):
+    if native_blocks is None:
+        native_blocks = local_frame
     chunks = []
 
     def externalize(buffer):
@@ -1064,7 +1067,7 @@ def encode_trajectory_frame(payload, *, typed_actions=False, typed_observations=
         reductions = _typed_action_reductions(payload) if typed_actions else {}
         if typed_observations:
             reductions.update(_typed_observation_reductions(
-                payload,typed_fields=typed_observation_fields,local_blocks=local_frame))
+                payload,typed_fields=typed_observation_fields,local_blocks=native_blocks))
 
         class TypedActionPickler(pickle.Pickler):
             def reducer_override(self, value):
