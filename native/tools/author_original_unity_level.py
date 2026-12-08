@@ -299,6 +299,11 @@ def native_game_run(
             dialogue = contract.setdefault("campaign_dialogue", {})
             if not isinstance(dialogue, dict):
                 raise ValueError("Native campaign dialogue contract must be an object")
+            unexpected_kinds = set(dialogue) - set(source_dialogue)
+            if unexpected_kinds:
+                raise ValueError(
+                    "Original campaign mission dialogue kind disagrees with its source mission"
+                )
             for mission_kind, source_fields in source_dialogue.items():
                 fields = dialogue.setdefault(mission_kind, {})
                 if not isinstance(fields, dict):
