@@ -270,10 +270,10 @@ def native_game_run(
             (source_mission == 3 and ("survival" not in contract or
                                       not contract.get("reinforcements"))) or
             (source_mission == 8 and "survival" not in contract) or
-            (source_mission in (0, 1, 2, 3, 5) and not contract.get("reinforcements")) or
+            (source_mission in (0, 1, 2, 3, 5, 10) and not contract.get("reinforcements")) or
             (source_mission == 0 and not contract.get("scripted_queues"))):
         for field, value in source_campaign_level_contract(scene, contract).items():
-            if (source_mission in (0, 1, 2, 3, 5) and field in ("reinforcements", "scripted_queues")
+            if (source_mission in (0, 1, 2, 3, 5, 10) and field in ("reinforcements", "scripted_queues")
                     and not contract.get(field)):
                 contract[field] = value
             else:
@@ -570,7 +570,7 @@ def _source_saved_squad_selection(
     candidates.sort(key=lambda row: row[0])
     if len({row[0] for row in candidates}) != len(candidates):
         raise ValueError("Original campaign saved squad order is ambiguous")
-    ship_types = {"Honeybee": 14, "Hornet": 15, "Leafcutter": 16,
+    ship_types = {"Bumblebee": 3, "Honeybee": 14, "Hornet": 15, "Leafcutter": 16,
                   "Wasp": 21, "YellowJacket": 22}
     selected = []
     selected_ids = set()
@@ -892,6 +892,125 @@ def _source_neptune_production_waves(scene: dict, player_side: int) -> list[dict
     return waves
 
 
+def _source_uranus_defensive_waves(scene: dict, player_side: int) -> list[dict]:
+    """Translate Uranus II's six timers into nine source-routed fleets."""
+    source_file = (Path(__file__).resolve().parents[2] /
+                   "Scripts/Levels/Level.Campaign.Uranus2.cs")
+    source = source_file.read_text(encoding="utf-8")
+    start = source.find("private void StartUranus2Waves(")
+    end = source.find("private void QueueUranus2FinalDialogue", start)
+    if start < 0 or end < 0:
+        raise ValueError("Unity Uranus II source wave method boundaries are unavailable")
+    method = source[start:end]
+    calls = []
+    cursor = 0
+    marker = "AddReinforcementSquads(new List<SavedSquad>()"
+    while (position := method.find(marker, cursor)) >= 0:
+        opening = method.find("{", position + len(marker))
+        depth = 0
+        closing = None
+        for offset in range(opening, len(method)):
+            depth += (method[offset] == "{") - (method[offset] == "}")
+            if depth == 0:
+                closing = offset
+                break
+        if closing is None:
+            raise ValueError("Unity Uranus II source squad list is malformed")
+        calls.append([(name, int(count), fewer == "true", more == "true")
+            for name, count, fewer, more in re.findall(
+                r"GetSquadByComposition\(this,\s*ConfigData\.ShipTypes\.(\w+),"
+                r"\s*(\d+)(?:,\s*(true|false))?(?:,\s*(true|false))?\)",
+                method[opening + 1:closing],
+            )])
+        cursor = closing + 1
+    expected = [
+        [("Leafcutter", 1, False, True), ("Honeybee", 2, True, True),
+         ("Wasp", 2, True, True), ("Hornet", 4, True, True),
+         ("Hornet", 4, True, True)],
+        [("Leafcutter", 1, False, True), ("Honeybee", 2, True, True),
+         ("Wasp", 2, True, True), ("Hornet", 4, True, True),
+         ("Hornet", 4, True, True)],
+        [("YellowJacket", 4, True, True), ("YellowJacket", 4, True, True),
+         ("Honeybee", 2, True, True), ("Wasp", 4, True, True),
+         ("Hornet", 4, True, True)],
+        [("YellowJacket", 6, True, True), ("YellowJacket", 6, True, True),
+         ("Honeybee", 2, True, True), ("Leafcutter", 4, True, True)],
+        [("Wasp", 4, True, True), ("Honeybee", 2, True, True),
+         ("Wasp", 4, True, True)],
+        [("Honeybee", 2, True, True), ("Wasp", 6, True, True),
+         ("Hornet", 8, True, True), ("Bumblebee", 2, True, True),
+         ("Leafcutter", 4, True, True)],
+        [("Honeybee", 2, True, True), ("Wasp", 6, True, True),
+         ("Hornet", 8, True, True), ("YellowJacket", 4, True, True),
+         ("YellowJacket", 4, True, True), ("Leafcutter", 4, True, True)],
+        [("Honeybee", 2, True, True), ("Wasp", 6, True, True),
+         ("Hornet", 8, True, True), ("Bumblebee", 2, True, True),
+         ("Leafcutter", 4, True, True)],
+        [("Honeybee", 2, True, True), ("Wasp", 6, True, True),
+         ("Hornet", 8, True, True), ("YellowJacket", 4, True, True),
+         ("YellowJacket", 4, True, True), ("Bumblebee", 2, True, True),
+         ("Leafcutter", 4, True, True)],
+    ]
+    upper5_start = method.find("reinforcementSquads.AddRange(new List<SavedSquad>()")
+    upper5_end = method.find("AddReinforcementSquads(reinforcementSquads, upperPositions[0]", upper5_start)
+    upper5_specs = [(name, int(count), fewer == "true", more == "true")
+        for name, count, fewer, more in re.findall(
+            r"GetSquadByComposition\(this,\s*ConfigData\.ShipTypes\.(\w+),"
+            r"\s*(\d+)(?:,\s*(true|false))?(?:,\s*(true|false))?\)",
+            method[upper5_start:upper5_end],
+        )]
+    timers = [int(value) for value in re.findall(
+        r"ScaledTimer\s+wave[1-6]\s*=\s*new ScaledTimer\(([0-9]+)f", method)]
+    if (upper5_specs != expected[5] or
+            calls != expected[:5] + expected[6:] or
+            timers != [120, 240, 360, 480, 540, 600]):
+        raise ValueError("Unity Uranus II source wave compositions or schedule changed")
+    homes = scene.get("starting_positions")
+    if not isinstance(homes, list) or len(homes) != 2:
+        raise ValueError("Original Uranus II needs its source Bee starting position")
+    home = homes[2 - player_side]
+    if isinstance(home, dict):
+        home = [home.get("x"), home.get("y")]
+    if (not isinstance(home, list) or len(home) != 2 or
+            any(type(value) not in (int, float) or not math.isfinite(value)
+                for value in home)):
+        raise ValueError("Original Uranus II needs a finite source Bee starting position")
+    used: set[int] = set()
+    waves = []
+    routes = [
+        (120, [(0, home, [home[0] + 100, home[1]])]),
+        (240, [(1, home, [home[0] + 100, home[1]])]),
+        (360, [(2, home, [home[0] + 100, home[1]])]),
+        (480, [(3, [450, -450], [600, -512]),
+               (4, [450, -450], [600, -512])]),
+        (540, [(5, home, [home[0] + 100, home[1]]),
+               (6, [450, -450], [600, -512])]),
+        (600, [(7, home, [home[0] + 100, home[1]]),
+               (8, [450, -450], [600, -512])]),
+    ]
+    enemy_side = 3 - player_side
+    for delay, deployments in routes:
+        for index, entry, spawn in deployments:
+            veterans = []
+            if delay == 540 and index == 5:
+                veterans = [squad["item_id"] for squad in sorted(scene.get("squads", []),
+                    key=lambda row: row.get("saved_squad_order", -1))
+                    if squad.get("side") == enemy_side and
+                    squad["item_id"] not in used and
+                    is_int(squad.get("saved_squad_id"), 1, (1 << 63) - 1) and
+                    is_int(squad.get("saved_squad_battles_fought"), 1, (1 << 31) - 1) and
+                    squad.get("member_ids")]
+            selected = _source_saved_squad_selection(
+                scene, enemy_side, expected[index], used | set(veterans),
+            )
+            used.update(veterans)
+            used.update(selected)
+            waves.append({"after_seconds": delay,
+                          "squad_item_ids": veterans + selected,
+                          "spawn": spawn, "entry": entry})
+    return waves
+
+
 def source_campaign_level_contract(scene: dict, level_contract: dict | None = None) -> dict:
     """Derive campaign fields fully identified by source Level data.
 
@@ -1117,6 +1236,9 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
             "met_scientists": False,
             "automatic_withdrawal": True,
         })
+        dialogue["reinforcements"] = _source_uranus_defensive_waves(
+            scene, player_side,
+        )
         kind = "uranus_defensive"
     else:
         kind = "titania_minesweeper"
