@@ -135,22 +135,21 @@ internal sealed class RlOneVsOneMultiArenaBootstrap : MonoBehaviour
                 int advanced = _scheduler.Pump(budget);
                 _exchange.Flush();
                 if (advanced == 0)
-                {
                     _exchange.WaitForProgress();
-                }
-                else
+
+                // A completed exchange is runnable work. Apply it in
+                // this Update rather than returning through the entire
+                // Unity player loop before resuming stalled arenas.
+                if (_exchange.PollReset())
+                    _scheduler.ResetBoundaries();
+                if (_exchange.Closed)
                 {
-                    if (_exchange.PollReset())
-                        _scheduler.ResetBoundaries();
-                    if (_exchange.Closed)
-                    {
-                        _scheduler = null;
-                        enabled = false;
-                        return;
-                    }
-                    _scheduler.Pump(budget);
-                    _exchange.Flush();
+                    _scheduler = null;
+                    enabled = false;
+                    return;
                 }
+                _scheduler.Pump(budget);
+                _exchange.Flush();
             }
             catch (Exception exception)
             {
