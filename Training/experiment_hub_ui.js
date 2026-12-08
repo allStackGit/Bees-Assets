@@ -1343,6 +1343,14 @@ function trialBatchLabel(job) {
     const batch=job.trial_batch;
     return batch?' · batch '+batch.id.slice(-8)+' · trial '+batch.index+'/'+batch.size:'';
 }
+function hubCsvCell(value) {
+    if(value==null)return '';
+    let str=String(value);
+    // Prevent user-supplied labels from becoming spreadsheet formulas.
+    if(typeof value==='string'&&str.trimStart().length&&
+        '=+-@'.includes(str.trimStart()[0]))str="'"+str;
+    return /[,\r\n"]/.test(str)?'"'+str.replaceAll('"','""')+'"':str;
+}
 function hubComparisonCsv(exported) {
     const fields=[
         'slot','job_id','project_id','configuration_name','run_name','configuration_sha256',
@@ -1367,19 +1375,6 @@ function hubComparisonCsv(exported) {
         fields.push('metric_'+key,'unit_'+key);
         if(weighted.has(key))fields.push('numerator_'+key,'denominator_'+key);
     }
-    const encode=value=>{
-        if(value==null)return '';
-        let str=String(value);
-        // Prevent spreadsheet software from interpreting user-supplied
-        // configuration labels as formulas.
-        if(typeof value==='string'&&str.trimStart().length&&
-            '=+-@'.includes(str.trimStart()[0]))
-            str="'"+str;
-        const quote=str.includes(',')||str.includes('"')||
-            str.includes(String.fromCharCode(10))||
-            str.includes(String.fromCharCode(13));
-        return quote?'"'+str.replaceAll('"','""')+'"':str;
-    };
     const rows=exported.runs.flatMap(run=>run.points.map(point=>({
         slot:run.slot,job_id:run.job_id,project_id:exported.project_id,
         configuration_name:run.configuration_name,
@@ -1427,7 +1422,7 @@ function hubComparisonCsv(exported) {
     })));
     const crlf=String.fromCharCode(13,10);
     return String.fromCharCode(0xFEFF)+fields.join(',')+crlf+
-        rows.map(row=>fields.map(f=>encode(row[f])).join(','))
+        rows.map(row=>fields.map(f=>hubCsvCell(row[f])).join(','))
             .join(crlf)+crlf;
 }
 
@@ -3739,6 +3734,146 @@ document.addEventListener('DOMContentLoaded', () => {
             ?'Selected receipts use different suites. Compare rates only within matching evaluation conditions.'
             :'Statuses compare the displayed receipts, not every archived evaluation.');
     }
+    function downloadChartBlob(blob,projectId,metricKey,extension) {
+        const url=URL.createObjectURL(blob);
+        const link=document.createElement('a');
+        const slug=value=>String(value).replace(/[^a-zA-Z0-9_-]+/g,'-').slice(0,120);
+        link.href=url;
+        link.download=slug(projectId)+'-'+slug(metricKey.slice(7))+'-'+
+            new Date().toISOString().replace(/[:.]/g,'-')+'.'+extension;
+        document.body.append(link);
+        try{link.click();}finally{
+            link.remove();
+            setTimeout(()=>URL.revokeObjectURL(url),1000);
+        }
+    }
+    function exportSingleChartCsv(section) {
+        const chart=section._hubChart;
+        const snapshot=chart.svg._hubChartExport;
+        if(!snapshot)throw Error('No visible recorded samples to export.');
+        const fields=['project_id','metric','slot','job_id','run_name','configuration_name',
+            'x_axis','x_value','steps_completed','source_modified_at','segment_id','break_before',
+            'value','unit','numerator','denominator','sample_mean','rolling_mean','rolling_samples',
+            'evaluation_suite_id','evaluation_suite_sha256','evaluation_runtime_sha256',
+            'evaluation_checkpoint_sha256','evaluation_trials','evaluation_successes'];
+        const rows=snapshot.rows();
+        if(!rows.length)throw Error('No visible recorded samples to export.');
+        const csv='\uFEFF'+fields.join(',')+'\r\n'+rows.map(row=>
+            fields.map(key=>hubCsvCell(row[key])).join(',')).join('\r\n')+'\r\n';
+        downloadChartBlob(new Blob([csv],{type:'text/csv;charset=utf-8'}),
+            section.dataset.project,chart.key,'csv');
+    }
+    async function exportSingleChartPng(section) {
+        const chart=section._hubChart,svg=chart.svg;
+        const {width,height}=svg.viewBox.baseVal;
+        if(!(width>0&&height>0))throw Error('No chart to export.');
+        const title=section.querySelector('.hub-plot-header h3').textContent;
+        const description=section.querySelector('.hub-plot-description').textContent;
+        const entries=[...chart.legend.querySelectorAll('.hub-plot-legend-entry')]
+            .filter(label=>label.querySelector('input')?.checked)
+            .map(label=>({text:label.textContent.trim(),color:getComputedStyle(
+                label.querySelector('.hub-plot-legend-swatch')).borderTopColor}));
+        const clone=svg.cloneNode(true);
+        // The SVG uses page CSS. Capture its actual computed appearance
+        // before serializing it into a standalone raster image.
+        const styleKeys=['fill','fill-opacity','stroke','stroke-width','stroke-opacity',
+            'stroke-dasharray','stroke-dashoffset','stroke-linecap','stroke-linejoin',
+            'opacity','font-family','font-size','font-weight','font-style',
+            'text-anchor','dominant-baseline','paint-order','visibility','display'];
+        const originals=[svg,...svg.querySelectorAll('*')];
+        const copies=[clone,...clone.querySelectorAll('*')];
+        for(let i=0;i<originals.length;i++) {
+            const style=getComputedStyle(originals[i]);
+            for(const key of styleKeys)
+                copies[i].style.setProperty(key,style.getPropertyValue(key));
+        }
+        // Hover markers and the interactive inspector are not chart data.
+        clone.querySelectorAll('.plot-hover-area,.plot-crosshair,[pointer-events="none"]')
+            .forEach(element=>element.remove());
+        clone.style.removeProperty('width');
+        clone.style.removeProperty('height');
+        clone.setAttribute('width',String(width));
+        clone.setAttribute('height',String(height));
+        const canvas=document.createElement('canvas');
+        const ctx=canvas.getContext('2d');
+        if(!ctx)throw Error('PNG export is unavailable in this browser.');
+        const fontFamily=getComputedStyle(section).fontFamily||'sans-serif';
+        const foreground=getComputedStyle(section.querySelector('h3')).color;
+        let background='white';
+        for(let element=section;element;element=element.parentElement) {
+            const color=getComputedStyle(element).backgroundColor;
+            if(color&&color!=='transparent'&&color!=='rgba(0, 0, 0, 0)') {
+                background=color;break;
+            }
+        }
+        const padding=16,contentWidth=width-2*padding;
+        const wrap=(text,font,maxWidth)=>{
+            ctx.font=font;
+            const lines=[];
+            let line='';
+            for(const word of text.split(/\s+/).filter(Boolean)) {
+                const candidate=line?line+' '+word:word;
+                if(line&&ctx.measureText(candidate).width>maxWidth) {
+                    lines.push(line);line=word;
+                }else line=candidate;
+                while(ctx.measureText(line).width>maxWidth&&line.length>1) {
+                    let n=line.length-1;
+                    while(n>1&&ctx.measureText(line.slice(0,n)).width>maxWidth)n--;
+                    lines.push(line.slice(0,n));line=line.slice(n);
+                }
+            }
+            if(line)lines.push(line);
+            return lines;
+        };
+        const titleFont='bold 17px '+fontFamily,bodyFont='12px '+fontFamily;
+        const legendFont='bold 12px '+fontFamily;
+        const titleLines=wrap(title,titleFont,contentWidth);
+        const descriptionLines=wrap(description,bodyFont,contentWidth);
+        const legends=entries.map(entry=>({...entry,
+            lines:wrap(entry.text,legendFont,contentWidth-30)}));
+        const headerHeight=padding+titleLines.length*23+descriptionLines.length*17+8;
+        const legendHeight=legends.reduce((sum,entry)=>sum+entry.lines.length*17+5,0);
+        const totalHeight=headerHeight+height+legendHeight+padding*2;
+        // Export at up to 2x resolution while bounding canvas allocation.
+        const scale=Math.min(2,8192/width,8192/totalHeight,
+            Math.sqrt(32_000_000/(width*totalHeight)));
+        canvas.width=Math.max(1,Math.ceil(width*scale));
+        canvas.height=Math.max(1,Math.ceil(totalHeight*scale));
+        ctx.scale(scale,scale);
+        ctx.fillStyle=background;
+        ctx.fillRect(0,0,width,totalHeight);
+        ctx.fillStyle=foreground;
+        ctx.textBaseline='top';
+        let top=padding;
+        ctx.font=titleFont;
+        for(const line of titleLines){ctx.fillText(line,padding,top);top+=23;}
+        ctx.font=bodyFont;
+        for(const line of descriptionLines){ctx.fillText(line,padding,top);top+=17;}
+        const source=new Blob([new XMLSerializer().serializeToString(clone)],
+            {type:'image/svg+xml;charset=utf-8'});
+        const sourceUrl=URL.createObjectURL(source);
+        try {
+            const image=new Image();
+            await new Promise((resolve,reject)=>{
+                image.onload=resolve;
+                image.onerror=()=>reject(Error('Could not rasterize the chart.'));
+                image.src=sourceUrl;
+            });
+            ctx.drawImage(image,0,headerHeight,width,height);
+        }finally{URL.revokeObjectURL(sourceUrl);}
+        top=headerHeight+height+padding;
+        ctx.font=legendFont;
+        for(const entry of legends) {
+            ctx.fillStyle=entry.color;
+            ctx.fillRect(padding,top+5,20,4);
+            ctx.fillStyle=foreground;
+            for(const line of entry.lines){ctx.fillText(line,padding+30,top);top+=17;}
+            top+=5;
+        }
+        const blob=await new Promise((resolve,reject)=>canvas.toBlob(value=>
+            value?resolve(value):reject(Error('Could not encode the chart PNG.')),'image/png'));
+        downloadChartBlob(blob,section.dataset.project,chart.key,'png');
+    }
     function drawComparisonCharts(runs,keys,xKey) {
         const container=$('hub-compare-plots');
         lastComparisonChart={runs,keys,xKey};
@@ -3811,7 +3946,26 @@ document.addEventListener('DOMContentLoaded', () => {
             const rollingControls=document.createElement('div');
             rollingControls.className='hub-plot-rolling-controls';
             rollingControls.append(rollingLabel,rollingSizeLabel);
-            toggles.append(averageLabel,rollingControls);
+            const csvButton=document.createElement('button');
+            const pngButton=document.createElement('button');
+            const exportMessage=document.createElement('small');
+            exportMessage.setAttribute('role','status');
+            for(const [button,format,exportChart] of [
+                [csvButton,'CSV',exportSingleChartCsv],
+                [pngButton,'PNG',exportSingleChartPng],
+            ]) {
+                button.type='button';
+                button.textContent='Export '+format;
+                button.title='Export this chart and its visible runs only';
+                button.addEventListener('click',async()=>{
+                    button.disabled=true;
+                    exportMessage.textContent='';
+                    try{await exportChart(section);}
+                    catch(error){exportMessage.textContent=String(error.message||error);}
+                    finally{button.disabled=false;}
+                });
+            }
+            toggles.append(averageLabel,rollingControls,csvButton,pngButton,exportMessage);
             header.append(title,toggles);
             const description=document.createElement('p');
             description.className='hub-plot-description';
@@ -3949,6 +4103,7 @@ document.addEventListener('DOMContentLoaded', () => {
             rate:units.length===1&&units[0]==='ratio',
         }:null;
         svg.replaceChildren();
+        svg._hubChartExport=null;
         if(!metric||!axisLabel)return;
         const ns='http://www.w3.org/2000/svg';
         const node=(tag,attrs={},content=null)=>{
@@ -4262,6 +4417,32 @@ document.addEventListener('DOMContentLoaded', () => {
                 axis:hubComparisonAxisValue(point,xKey),
             })),
         }));
+        // Export the same usable points and already-calculated overlays
+        // that produced this SVG. No duplicated smoothing or weighting logic.
+        const chartProject=project;
+        svg._hubChartExport={rows:()=>perRun.flatMap(({run,points})=>{
+            const summary=stats.get(run);
+            return points.map(({point,value,axis})=>{
+                const rolling=summary?.rollingByPoint.get(point);
+                const weight=weightedSample(point);
+                const evaluation=point.evaluation_identity;
+                return {project_id:chartProject,metric:genericKey,slot:run.slot,
+                    job_id:run.job.id,run_name:run.job.run_name,
+                    configuration_name:run.job.configuration_name,x_axis:xKey,x_value:axis,
+                    steps_completed:point.steps_completed,source_modified_at:point.source_modified_at,
+                    segment_id:point.segment_id,break_before:Boolean(point.break_before),
+                    value,unit:point.metrics?.[genericKey]?.unit,
+                    numerator:weight?.numerator,denominator:weight?.denominator,
+                    sample_mean:showAverage?summary?.mean:null,
+                    rolling_mean:showRolling?rolling?.value:null,
+                    rolling_samples:showRolling?rolling?.count:null,
+                    evaluation_suite_id:evaluation?.suite_id,
+                    evaluation_suite_sha256:evaluation?.suite_sha256,
+                    evaluation_runtime_sha256:evaluation?.runtime_sha256,
+                    evaluation_checkpoint_sha256:evaluation?.checkpoint_sha256,
+                    evaluation_trials:evaluation?.trials,evaluation_successes:evaluation?.successes};
+            });
+        })};
         // Whole plot is hoverable; select a separate nearest x-axis sample
         // for every run instead of showing only one run under the pointer.
         node('rect',{x:bounds.left,y:bounds.top,width:bounds.right-bounds.left,
