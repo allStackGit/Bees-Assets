@@ -80,9 +80,28 @@ const RPC=`
         // Exactly one outstanding unary exchange for the existing Python
         // protocol. The next output frame and ordered identity lists belong
         // exclusively to the Unity main thread while this call is in flight.
-        private AsyncUnaryCall<UnityMessageProto> m_BeesArenaCall;
-        private Dictionary<string, List<int>> m_BeesArenaSentIds;
-        private UnityRLInitializationOutputProto m_BeesArenaSentSpecs;
+        private sealed class BeesArenaFrame
+        {
+            internal readonly Dictionary<string, List<int>> Ids;
+            internal readonly UnityRLInitializationOutputProto Specs;
+            internal readonly AsyncUnaryCall<UnityMessageProto> Call;
+            internal readonly ulong Epoch, Boundary;
+
+            internal BeesArenaFrame(Dictionary<string, List<int>> ids,
+                UnityRLInitializationOutputProto specs, AsyncUnaryCall<UnityMessageProto> call,
+                ulong epoch, ulong boundary)
+            {
+                Ids = ids;
+                Specs = specs;
+                Call = call;
+                Epoch = epoch;
+                Boundary = boundary;
+            }
+        }
+
+        private BeesArenaFrame m_BeesArenaFrame;
+        private readonly Dictionary<int, BeesArenaFrame> m_BeesTaggedFrames =
+            new Dictionary<int, BeesArenaFrame>();
         private ulong m_BeesArenaSentSequence;
         private ulong m_BeesArenaCompletedSequence;
         private ulong m_BeesArenaResetSequence;
@@ -91,7 +110,7 @@ const RPC=`
         internal void BeesArenaEnable() { m_BeesArenaEnabled = true; }
 
         [UnityEngine.Scripting.Preserve]
-        public bool BeesArenaExchangePending => m_BeesArenaCall != null;
+        public bool BeesArenaExchangePending => m_BeesArenaFrame != null || m_BeesTaggedFrames.Count != 0;
         [UnityEngine.Scripting.Preserve]
         public bool BeesArenaClosed => !m_IsOpen;
         [UnityEngine.Scripting.Preserve]
@@ -106,11 +125,18 @@ const RPC=`
         [UnityEngine.Scripting.Preserve]
         public void BeesArenaWaitForProgress()
         {
-            if (m_BeesArenaCall == null)
+            if (m_BeesArenaFrame != null)
+                m_BeesArenaFrame.Call.ResponseAsync.GetAwaiter().GetResult();
+            else if (m_BeesTaggedFrames.Count != 0)
+            {
+                // The caller found no runnable arena. Wake for whichever
+                // exchange completes first, not a designated arena.
+                System.Threading.Tasks.Task.WhenAny(
+                    m_BeesTaggedFrames.Values.Select(frame => frame.Call.ResponseAsync))
+                    .GetAwaiter().GetResult();
+            }
+            else
                 throw new InvalidOperationException("No outstanding exchange for stalled arenas.");
-            // Only called after the scheduler has found no runnable arena.
-            // Do not touch Unity objects on the gRPC completion thread.
-            m_BeesArenaCall.ResponseAsync.GetAwaiter().GetResult();
         }
 
         [UnityEngine.Scripting.Preserve]
@@ -118,9 +144,44 @@ const RPC=`
         {
             if (!m_IsOpen)
                 throw new InvalidOperationException("Owned arena communicator closed.");
-            if (m_BeesArenaCall != null || !m_NeedCommunicateThisStep)
+            if (m_BeesTaggedFrames.Count != 0)
+                throw new InvalidOperationException("Cannot mix legacy and tagged arena exchanges.");
+            if (m_BeesArenaFrame != null || !m_NeedCommunicateThisStep)
                 return false;
+            ulong sequence = BeesArenaNextSequence;
+            m_BeesArenaFrame = BeesArenaDetachFrame(null, 0, sequence);
+            m_BeesArenaSentSequence = sequence;
+            return true;
+        }
 
+        // The caller must own the output and identity lists for exactly
+        // this arena. Scope isolation and protocol negotiation must be
+        // installed before this entry point is used by the scheduler.
+        [UnityEngine.Scripting.Preserve]
+        public bool BeesArenaBeginTaggedExchange(int arena, ulong epoch, ulong boundary)
+        {
+            if (!m_IsOpen || m_BeesArenaFrame != null)
+                throw new InvalidOperationException("Tagged arena transport is unavailable.");
+            if (arena < 0 || arena >= 16 || boundary == 0)
+                throw new ArgumentOutOfRangeException("arena or boundary");
+            if (m_BeesTaggedFrames.ContainsKey(arena))
+                throw new InvalidOperationException("Arena already has an outstanding RPC.");
+            if (!m_NeedCommunicateThisStep)
+                return false;
+            var culture = System.Globalization.CultureInfo.InvariantCulture;
+            var headers = new Metadata
+            {
+                { "bees-arena-protocol", "1" },
+                { "bees-arena-id", arena.ToString(culture) },
+                { "bees-arena-epoch", epoch.ToString(culture) },
+                { "bees-arena-boundary", boundary.ToString(culture) }
+            };
+            m_BeesTaggedFrames.Add(arena, BeesArenaDetachFrame(headers, epoch, boundary));
+            return true;
+        }
+
+        private BeesArenaFrame BeesArenaDetachFrame(Metadata headers, ulong epoch, ulong boundary)
+        {
             var output = m_CurrentUnityRlOutput;
             var specs = GetTempUnityRlInitializationOutput();
             output.SideChannel = ByteString.CopyFrom(SideChannelManager.GetSideChannelMessage());
@@ -132,30 +193,22 @@ const RPC=`
             var next = new UnityRLOutputProto();
             foreach (string name in m_BehaviorNames)
                 next.AgentInfos.Add(name, new UnityRLOutputProto.Types.ListAgentInfoProto());
-            m_BeesArenaSentIds = m_OrderedAgentsRequestingDecisions;
+            var ids = m_OrderedAgentsRequestingDecisions;
             m_OrderedAgentsRequestingDecisions = new Dictionary<string, List<int>>();
             m_CurrentUnityRlOutput = next;
-            m_BeesArenaSentSpecs = specs;
             m_NeedCommunicateThisStep = false;
-            m_BeesArenaSentSequence = BeesArenaNextSequence;
-            m_BeesArenaCall = m_Client.ExchangeAsync(WrapMessage(message, 200));
-            return true;
+            var call = m_Client.ExchangeAsync(WrapMessage(message, 200), headers);
+            return new BeesArenaFrame(ids, specs, call, epoch, boundary);
         }
 
         [UnityEngine.Scripting.Preserve]
         public bool BeesArenaPollExchange()
         {
-            if (m_BeesArenaCall == null || !m_BeesArenaCall.ResponseAsync.IsCompleted)
+            if (m_BeesArenaFrame == null || !m_BeesArenaFrame.Call.ResponseAsync.IsCompleted)
                 return false;
-            var call = m_BeesArenaCall;
-            m_BeesArenaCall = null;
-            UnityMessageProto response;
-            try { response = call.ResponseAsync.GetAwaiter().GetResult(); }
-            finally { call.Dispose(); }
-
-            if (response.Header.Status != 200 || response.UnityInput?.RlInput == null)
-                throw new InvalidOperationException("Owned arena RPC returned no valid input.");
-            var input = response.UnityInput.RlInput;
+            var frame = m_BeesArenaFrame;
+            m_BeesArenaFrame = null;
+            var input = BeesArenaReadReply(frame);
             if (input.Command == CommandProto.Reset)
             {
                 // RESET is a process-wide control boundary, not an action
@@ -176,31 +229,64 @@ const RPC=`
                 return false;
             }
 
-            UpdateSentActionSpec(m_BeesArenaSentSpecs);
+            UpdateSentActionSpec(frame.Specs);
             UpdateEnvironmentWithInput(input);
             if (input.Command != CommandProto.Reset)
-            {
-                foreach (var entry in m_BeesArenaSentIds)
-                {
-                    if (entry.Value.Count == 0)
-                        continue;
-                    if (!input.AgentActions.TryGetValue(entry.Key, out var actionList) ||
-                        actionList.Value.Count != entry.Value.Count)
-                        throw new InvalidOperationException("Owned arena RPC action count mismatch: " + entry.Key);
-                    var actions = actionList.ToAgentActionList();
-                    for (int i = 0; i < entry.Value.Count; i++)
-                    {
-                        int id = entry.Value[i];
-                        if (!m_LastActionsReceived[entry.Key].ContainsKey(id))
-                            throw new InvalidOperationException("Owned arena action identity expired.");
-                        m_LastActionsReceived[entry.Key][id] = actions[i];
-                    }
-                }
-            }
-            m_BeesArenaSentIds = null;
-            m_BeesArenaSentSpecs = null;
-            m_BeesArenaCompletedSequence = m_BeesArenaSentSequence;
+                BeesArenaApplyFrameActions(frame, input);
+            m_BeesArenaCompletedSequence = frame.Boundary;
             return true;
+        }
+
+        [UnityEngine.Scripting.Preserve]
+        public bool BeesArenaTryCompleteTaggedExchange(int arena, ulong epoch, ulong boundary)
+        {
+            if (!m_BeesTaggedFrames.TryGetValue(arena, out var frame) ||
+                frame.Epoch != epoch || frame.Boundary != boundary)
+                throw new InvalidOperationException("Missing matching tagged arena RPC.");
+            if (!frame.Call.ResponseAsync.IsCompleted)
+                return false;
+            m_BeesTaggedFrames.Remove(arena);
+            var input = BeesArenaReadReply(frame);
+            // Process-wide reset and quit require a separate control
+            // boundary. Do not mistake either for an arena action reply.
+            if (input.Command == CommandProto.Reset || input.Command == CommandProto.Quit)
+                throw new InvalidOperationException("Unexpected control command in tagged arena RPC.");
+            BeesArenaApplyFrameActions(frame, input);
+            UpdateSentActionSpec(frame.Specs);
+            UpdateEnvironmentWithInput(input);
+            return true;
+        }
+
+        private static UnityRLInputProto BeesArenaReadReply(BeesArenaFrame frame)
+        {
+            UnityMessageProto response;
+            try { response = frame.Call.ResponseAsync.GetAwaiter().GetResult(); }
+            finally { frame.Call.Dispose(); }
+            if (response.Header.Status != 200 || response.UnityInput?.RlInput == null)
+                throw new InvalidOperationException("Owned arena RPC returned no valid input.");
+            return response.UnityInput.RlInput;
+        }
+
+        private void BeesArenaApplyFrameActions(BeesArenaFrame frame, UnityRLInputProto input)
+        {
+            // Validate every identity before writing any action.
+            foreach (var entry in frame.Ids)
+            {
+                if (entry.Value.Count == 0) continue;
+                if (!input.AgentActions.TryGetValue(entry.Key, out var actionList) ||
+                    actionList.Value.Count != entry.Value.Count)
+                    throw new InvalidOperationException("Owned arena RPC action count mismatch: " + entry.Key);
+                if (!m_LastActionsReceived.TryGetValue(entry.Key, out var stored) ||
+                    entry.Value.Any(id => !stored.ContainsKey(id)))
+                    throw new InvalidOperationException("Owned arena action identity expired.");
+            }
+            foreach (var entry in frame.Ids)
+            {
+                if (entry.Value.Count == 0) continue;
+                var actions = input.AgentActions[entry.Key].ToAgentActionList();
+                for (int i = 0; i < entry.Value.Count; i++)
+                    m_LastActionsReceived[entry.Key][entry.Value[i]] = actions[i];
+            }
         }
 `;
 function patchSources(directory) {
@@ -215,7 +301,7 @@ function patchSources(directory) {
         'Runtime/Academy.cs':insert(original['Runtime/Academy.cs'],'        public void EnvironmentStep()\n',ACADEMY),
         'Runtime/Communicator/RpcCommunicator.cs':insert(original['Runtime/Communicator/RpcCommunicator.cs'],'        public void DecideBatch()\n',RPC)
             .replace('public void DecideBatch()\n        {','public void DecideBatch()\n        {\n            if (m_BeesArenaEnabled) return;')
-            .replace('public void Dispose()\n        {','public void Dispose()\n        {\n            if (m_BeesArenaCall != null)\n            {\n                m_BeesArenaCall.Dispose();\n                m_BeesArenaCall = null;\n                m_IsOpen = false;\n            }'),
+            .replace('public void Dispose()\n        {','public void Dispose()\n        {\n            if (BeesArenaExchangePending)\n            {\n                m_BeesArenaFrame?.Call.Dispose();\n                m_BeesArenaFrame = null;\n                foreach (var frame in m_BeesTaggedFrames.Values) frame.Call.Dispose();\n                m_BeesTaggedFrames.Clear();\n                m_IsOpen = false;\n            }'),
     };
 }
 function prepare(project) {
