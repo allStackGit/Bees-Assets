@@ -18,11 +18,23 @@ const COMMANDER_NAME_FILE: &str = "commander-name.json";
 #[serde(deny_unknown_fields)]
 pub(super) struct UnityLibraryProgress {
     schema_version: u8,
+    #[serde(default)]
+    pub bee_campaign_level: u32,
+    #[serde(default)]
+    pub bee_challenge_level: u32,
+    #[serde(default)]
+    pub bee_campaign_wins: u32,
+    #[serde(default)]
+    pub bee_challenge_wins: u32,
     pub freeplay_bee_wins: u32,
     pub freeplay_human_wins: u32,
     pub fish_tank_bee_wins: u32,
     pub fish_tank_human_wins: u32,
     pub bee_freeplay_unlocked: bool,
+    #[serde(default)]
+    pub bee_campaign_unlocked: bool,
+    #[serde(default)]
+    pub bee_challenge_unlocked: bool,
     pub fish_tank_unlocked: bool,
     pub human_challenge_unlocked: bool,
     pub queen_unlocked: bool,
@@ -59,6 +71,14 @@ struct SourceProfile {
     // arbitrary JSON and unrelated Bees data files out of the importer.
     #[serde(rename = "CurrentHumanCampaignLevel")]
     _human_campaign_level: u32,
+    #[serde(default, rename = "CurrentBeeCampaignLevel")]
+    bee_campaign_level: u32,
+    #[serde(default, rename = "CurrentBeeChallengeLevel")]
+    bee_challenge_level: u32,
+    #[serde(default)]
+    bee_campaign_wins: u32,
+    #[serde(default)]
+    bee_challenge_wins: u32,
     #[serde(default)]
     bee_free_play_wins: u32,
     #[serde(default)]
@@ -69,6 +89,10 @@ struct SourceProfile {
     human_fish_tank_wins: u32,
     #[serde(default)]
     is_bee_free_play_unlocked: bool,
+    #[serde(default)]
+    is_bee_campaign_unlocked: bool,
+    #[serde(default)]
+    is_bee_challenge_unlocked: bool,
     #[serde(default)]
     is_human_free_play_unlocked: bool,
     #[serde(default)]
@@ -271,11 +295,17 @@ impl UnityLibraryProgress {
         ];
         let profile = Self {
             schema_version: 1,
+            bee_campaign_level: input.bee_campaign_level,
+            bee_challenge_level: input.bee_challenge_level,
+            bee_campaign_wins: input.bee_campaign_wins,
+            bee_challenge_wins: input.bee_challenge_wins,
             freeplay_bee_wins: input.bee_free_play_wins,
             freeplay_human_wins: input.human_free_play_wins,
             fish_tank_bee_wins: input.bee_fish_tank_wins,
             fish_tank_human_wins: input.human_fish_tank_wins,
             bee_freeplay_unlocked: input.is_bee_free_play_unlocked,
+            bee_campaign_unlocked: input.is_bee_campaign_unlocked,
+            bee_challenge_unlocked: input.is_bee_challenge_unlocked,
             human_freeplay_unlocked: input.is_human_free_play_unlocked,
             codex_known,
             campaign_unlocked_ships: Some(campaign_unlocked_ships),
@@ -323,6 +353,16 @@ impl UnityLibraryProgress {
                 existing.has_seen_carrier_intro |= profile.has_seen_carrier_intro;
                 existing.has_seen_build_interface |= profile.has_seen_build_interface;
                 existing.has_played_before |= profile.has_played_before;
+                existing.bee_campaign_level = existing.bee_campaign_level
+                    .max(profile.bee_campaign_level);
+                existing.bee_challenge_level = existing.bee_challenge_level
+                    .max(profile.bee_challenge_level);
+                existing.bee_campaign_wins = existing.bee_campaign_wins
+                    .max(profile.bee_campaign_wins);
+                existing.bee_challenge_wins = existing.bee_challenge_wins
+                    .max(profile.bee_challenge_wins);
+                existing.bee_campaign_unlocked |= profile.bee_campaign_unlocked;
+                existing.bee_challenge_unlocked |= profile.bee_challenge_unlocked;
                 if existing.has_started_human_campaign.is_none() {
                     existing.has_started_human_campaign = profile.has_started_human_campaign;
                 }
@@ -335,6 +375,12 @@ impl UnityLibraryProgress {
                 expected.has_seen_carrier_intro = existing.has_seen_carrier_intro;
                 expected.has_seen_build_interface = existing.has_seen_build_interface;
                 expected.has_played_before = existing.has_played_before;
+                expected.bee_campaign_level = existing.bee_campaign_level;
+                expected.bee_challenge_level = existing.bee_challenge_level;
+                expected.bee_campaign_wins = existing.bee_campaign_wins;
+                expected.bee_challenge_wins = existing.bee_challenge_wins;
+                expected.bee_campaign_unlocked = existing.bee_campaign_unlocked;
+                expected.bee_challenge_unlocked = existing.bee_challenge_unlocked;
                 expected.has_started_human_campaign = existing.has_started_human_campaign;
                 if existing != expected {
                     return Err(io::Error::new(ErrorKind::AlreadyExists,
