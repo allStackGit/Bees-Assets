@@ -62,7 +62,22 @@ impl ScoutBeaconSpec {
 pub(super) struct PolicyScoutRuntime {
     pub(super) dropped: u8,
     pub(super) remaining_cooldown: f32,
+    #[serde(default)]
+    pub(super) cooldown_at_exact_boundary: bool,
     pub(super) enabled: bool,
+}
+
+fn advance_scout_cooldown(remaining: &mut f32, at_exact_boundary: &mut bool, dt: f32) {
+    if *remaining > dt {
+        *remaining -= dt;
+        *at_exact_boundary = false;
+    } else if *remaining == dt {
+        *remaining = 0.0;
+        *at_exact_boundary = true;
+    } else {
+        *remaining = 0.0;
+        *at_exact_boundary = false;
+    }
 }
 
 /// A single policy observation can use all three source channels:
@@ -104,7 +119,8 @@ impl CombatWorld {
         }
         self.scout_beacon_specs.insert(scout_id, spec);
         runtime.special = Some(PolicyShipSpecial::Scout(PolicyScoutRuntime {
-            dropped: 0, remaining_cooldown: 0.0, enabled: true,
+            dropped: 0, remaining_cooldown: 0.0,
+            cooldown_at_exact_boundary: false, enabled: true,
         }));
         Ok(())
     }
@@ -129,7 +145,8 @@ impl CombatWorld {
         }
         self.scout_beacon_specs.insert(scout_id, spec);
         self.game_scout_runtime.insert(scout_id, PolicyScoutRuntime {
-            dropped: 0, remaining_cooldown: 0.0, enabled: true,
+            dropped: 0, remaining_cooldown: 0.0,
+            cooldown_at_exact_boundary: false, enabled: true,
         });
         Ok(())
     }
@@ -161,6 +178,7 @@ impl CombatWorld {
         };
         runtime.dropped = dropped;
         runtime.remaining_cooldown = remaining_cooldown;
+        runtime.cooldown_at_exact_boundary = false;
         runtime.enabled = enabled;
         Ok(())
     }
@@ -200,12 +218,16 @@ impl CombatWorld {
     pub fn advance_realtime_game_scout_cooldowns(&mut self, dt: f32) {
         if !self.realtime_game_scout_clock || !dt.is_finite() || dt <= 0.0 { return; }
         for scout in self.game_scout_runtime.values_mut() {
-            scout.remaining_cooldown = (scout.remaining_cooldown - dt).max(0.0);
+            advance_scout_cooldown(
+                &mut scout.remaining_cooldown, &mut scout.cooldown_at_exact_boundary, dt,
+            );
         }
         for runtime in self.policy_ship_runtime.values_mut() {
             let Some(PolicyShipSpecial::Scout(scout)) = runtime.special.as_mut()
                 else { continue };
-            scout.remaining_cooldown = (scout.remaining_cooldown - dt).max(0.0);
+            advance_scout_cooldown(
+                &mut scout.remaining_cooldown, &mut scout.cooldown_at_exact_boundary, dt,
+            );
         }
     }
 
@@ -265,12 +287,12 @@ impl CombatWorld {
         self.scout_beacon_specs.keys().any(|id| {
             if let Some(runtime) = self.game_scout_runtime.get(id) {
                 return runtime.dropped < MAX_BEACONS &&
-                    runtime.remaining_cooldown <= dt_seconds;
+                    runtime.remaining_cooldown < dt_seconds;
             }
             if let Some(runtime) = self.policy_ship_runtime.get(id) {
                 if let Some(PolicyShipSpecial::Scout(scout)) = runtime.special {
                     return scout.dropped < MAX_BEACONS &&
-                        scout.remaining_cooldown <= dt_seconds;
+                        scout.remaining_cooldown < dt_seconds;
                 }
             }
             true
@@ -283,7 +305,7 @@ impl CombatWorld {
             return false;
         };
         if !runtime.enabled || runtime.dropped >= MAX_BEACONS ||
-            runtime.remaining_cooldown > 0.0 {
+            runtime.remaining_cooldown > 0.0 || runtime.cooldown_at_exact_boundary {
             return false;
         }
         let Some(ship) = self.ship(scout_id) else { return false; };
@@ -314,6 +336,7 @@ impl CombatWorld {
             .expect("prevalidated game Scout");
         scout.dropped += 1;
         scout.remaining_cooldown = COOLDOWN_SECONDS;
+        scout.cooldown_at_exact_boundary = false;
         if scout.dropped >= MAX_BEACONS { scout.enabled = false; }
         Ok(true)
     }
@@ -376,7 +399,7 @@ impl CombatWorld {
         &self, scout_id: i64, scout: PolicyScoutRuntime,
     ) -> bool {
         if !scout.enabled || scout.dropped >= MAX_BEACONS ||
-            scout.remaining_cooldown > 0.0 {
+            scout.remaining_cooldown > 0.0 || scout.cooldown_at_exact_boundary {
             return false;
         }
         let Some(spec) = self.scout_beacon_specs.get(&scout_id) else {
@@ -425,7 +448,7 @@ impl CombatWorld {
         if !self.physics.ships()[index].active ||
             self.ships[index].vitals.is_dead() ||
             !scout.enabled || scout.dropped >= MAX_BEACONS ||
-            scout.remaining_cooldown > 0.0 {
+            scout.remaining_cooldown > 0.0 || scout.cooldown_at_exact_boundary {
             return Ok(false);
         }
         if !self.spawn_registered_scout_beacon(scout_id)? {
@@ -441,6 +464,7 @@ impl CombatWorld {
         };
         scout.dropped += 1;
         scout.remaining_cooldown = COOLDOWN_SECONDS;
+        scout.cooldown_at_exact_boundary = false;
         if scout.dropped >= MAX_BEACONS { scout.enabled = false; }
         Ok(true)
     }
@@ -523,14 +547,18 @@ impl CombatWorld {
     pub(super) fn advance_scout_beacon_cooldowns(&mut self, dt: f32) {
         if !self.realtime_game_scout_clock {
             for runtime in self.game_scout_runtime.values_mut() {
-                runtime.remaining_cooldown =
-                    (runtime.remaining_cooldown - dt).max(0.0);
+                advance_scout_cooldown(
+                    &mut runtime.remaining_cooldown,
+                    &mut runtime.cooldown_at_exact_boundary, dt,
+                );
             }
             for runtime in self.policy_ship_runtime.values_mut() {
                 let Some(PolicyShipSpecial::Scout(scout)) =
                     runtime.special.as_mut() else { continue };
-                scout.remaining_cooldown =
-                    (scout.remaining_cooldown - dt).max(0.0);
+                advance_scout_cooldown(
+                    &mut scout.remaining_cooldown,
+                    &mut scout.cooldown_at_exact_boundary, dt,
+                );
             }
         }
     }
