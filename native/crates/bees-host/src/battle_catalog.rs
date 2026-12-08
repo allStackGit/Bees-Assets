@@ -2024,7 +2024,7 @@ impl BattleCatalog {
                 )));
             }
             earlier.insert(mission.id.as_str());
-            if matches!(mission.advance_on, AdvanceOn::Finished) {
+            if mission.advances_on_finished() {
                 advances_on_finish.insert(mission.id.as_str());
             }
         }
@@ -4200,7 +4200,7 @@ impl BattleCatalog {
                 "requires": mission.requires,
                 "waiting_for": mission.requires.iter().filter(|id|
                     !progress.completed(id)).collect::<Vec<_>>(),
-                "advance_on": if matches!(mission.advance_on, AdvanceOn::Finished) {
+                "advance_on": if mission.advances_on_finished() {
                     "finished"
                 } else { "victory" },
                 "unlocked": mission.unlocked(progress),
