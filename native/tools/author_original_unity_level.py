@@ -268,9 +268,15 @@ def native_game_run(
     source_mission = scene.get("source_level_options_id")
     if ("campaign_dialogue" not in contract or
             (source_mission == 8 and "survival" not in contract) or
-            (source_mission == 0 and "reinforcements" not in contract)):
+            (source_mission == 0 and
+             (not contract.get("reinforcements") or
+              not contract.get("scripted_queues")))):
         for field, value in source_campaign_level_contract(scene, contract).items():
-            contract.setdefault(field, value)
+            if (source_mission == 0 and field in ("reinforcements", "scripted_queues")
+                    and not contract.get(field)):
+                contract[field] = value
+            else:
+                contract.setdefault(field, value)
     forbidden = {"scene", "world_id", "level_id", "seed", "episode_seeds",
                  "model_slots", "policy_episode", "source"}
     if forbidden & set(contract):
@@ -399,7 +405,9 @@ def native_game_run(
     }
 
 
-def _source_pluto_anomaly_reinforcements(scene: dict, actors: dict) -> list[dict]:
+def _source_pluto_anomaly_reinforcements(
+    scene: dict, actors: dict,
+) -> tuple[list[dict], list[dict]]:
     """Translate Pluto I's two AddReinforcementSquads calls by saved fleet identity."""
     source_file = (Path(__file__).resolve().parents[2] /
                    "Scripts/Levels/Level.Campaign.Pluto.cs")
@@ -517,11 +525,21 @@ def _source_pluto_anomaly_reinforcements(scene: dict, actors: dict) -> list[dict
         if chosen is None and can_more:
             chosen = next((row for row in matches if row[3] >= requested), None)
         if chosen is None:
-            raise ValueError(
-                f"Original Pluto I lacks a captured saved {name} squad for its counterattack"
-            )
+            # The source list may contain null when no eligible SavedSquad
+            # remains; AddReinforcementSquads skips that missing selection.
+            continue
         selected.append(chosen[1]["item_id"])
         selected_ids.add(chosen[1]["item_id"])
+    bee_owners = [squad for squad in scene.get("squads", [])
+        if squad.get("side") == 3 - actors["player_side"] and
+        actors["Honeybee"] in squad.get("member_ids", [])]
+    scout_owners = [squad for squad in scene.get("squads", [])
+        if squad.get("side") == actors["player_side"] and
+        squad.get("member_ids") == [actors["Scout"]]]
+    if (len(bee_owners) != 1 or len(scout_owners) != 1 or
+            not is_int(bee_owners[0].get("item_id"), 1, (1 << 63) - 1) or
+            not is_int(scout_owners[0].get("item_id"), 1, (1 << 63) - 1)):
+        raise ValueError("Original Pluto I source actors lack unique owning squads")
     return [
         {
             "on_campaign_cue": "pluto_scout_report_complete",
@@ -534,6 +552,22 @@ def _source_pluto_anomaly_reinforcements(scene: dict, actors: dict) -> list[dict
             "squad_item_ids": selected,
             "spawn": [bee_home[0], bee_home[1] + 50],
             "entry": bee_home,
+        },
+    ], [
+        {
+            "squad_item_id": scout_owners[0]["item_id"],
+            "repeat": False,
+            "activation": {"kind": "on_campaign_cue", "cue": "pluto_honeybee_spotted"},
+            "orders": [{"kind": "move_to_point", "destination": [0, 0]}],
+        },
+        {
+            "squad_item_id": gunships[0]["item_id"],
+            "repeat": False,
+            "activation": {"kind": "on_campaign_cue", "cue": "pluto_gunship_arrived"},
+            "orders": [{
+                "kind": "aggressive",
+                "enemy_squad_item_id": bee_owners[0]["item_id"],
+            }],
         },
     ]
 
@@ -597,10 +631,15 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
             "gunship_contact_briefing": True,
         })
         reinforcements = (level_contract or {}).get("reinforcements")
-        if reinforcements is None:
-            dialogue["reinforcements"] = _source_pluto_anomaly_reinforcements(
+        scripted_queues = (level_contract or {}).get("scripted_queues")
+        if not reinforcements or not scripted_queues:
+            derived_waves, derived_queues = _source_pluto_anomaly_reinforcements(
                 scene, actors,
             )
+            if not reinforcements:
+                dialogue["reinforcements"] = derived_waves
+            if not scripted_queues:
+                dialogue["scripted_queues"] = derived_queues
         kind = "pluto_anomaly"
     elif mission_id == 1:
         # Pluto II constructs two one-ship Scout squads first and names the
@@ -749,9 +788,12 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
     else:
         kind = "titania_minesweeper"
     reinforcements = dialogue.pop("reinforcements", None)
+    scripted_queues = dialogue.pop("scripted_queues", None)
     derived = {"campaign_dialogue": {kind: dialogue}}
     if reinforcements is not None:
         derived["reinforcements"] = reinforcements
+    if scripted_queues is not None:
+        derived["scripted_queues"] = scripted_queues
     if mission_id == 8 and not (level_contract or {}).get("survival"):
         derived["survival"] = objective
     return derived
