@@ -46,12 +46,15 @@ class ActionMemory:
         if not 1 <= arena_count <= MAX_ARENAS:
             raise ValueError("Invalid shared action population.")
         fd, name = tempfile.mkstemp(prefix="arena-actions-", dir=directory)
+        mapping = None
         try:
             os.ftruncate(fd, FILE_BYTES)
             mapping = mmap.mmap(fd, FILE_BYTES, access=mmap.ACCESS_WRITE)
             struct.pack_into("<4sIII", mapping, 0, MAGIC, arena_count, CAPACITY, WIDTH)
             return cls(name, mapping, owned=True)
         except BaseException:
+            if mapping is not None:
+                mapping.close()
             os.unlink(name)
             raise
         finally:

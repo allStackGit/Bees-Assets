@@ -778,16 +778,22 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0):
             previous = self.shared.get(worker_id)
             if previous is not None:
                 self.release(worker_id, previous[0])
+            self.retire_action_memory(worker_id)
             # Replacements cannot receive notifications from retired
             # generations, including synthetic EOF shutdown messages.
             self.local = deque(row for row in self.local if row.worker_id != worker_id)
             generation = secrets.token_hex(8)
             shared = ctx.RawArray("B", _STEP_SHARED_BYTES)
             inference = os.environ.get("BEES_LOCAL_INFERENCE_DIRECTORY")
-            if arena_count and inference and sys.platform.startswith("linux"):
-                from bees_arena_shared_actions import ActionMemory
-                self.action_memory[worker_id] = ActionMemory.create(Path(inference).parent, arena_count)
             reader, writer = ctx.Pipe(duplex=False)
+            try:
+                if arena_count and inference and sys.platform.startswith("linux"):
+                    from bees_arena_shared_actions import ActionMemory
+                    self.action_memory[worker_id] = ActionMemory.create(Path(inference).parent, arena_count)
+            except BaseException:
+                reader.close()
+                writer.close()
+                raise
             self.shared[worker_id] = (generation, shared, reader)
             self.connections[reader] = (worker_id, generation)
             return generation, shared, writer
@@ -796,21 +802,26 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0):
             current = self.shared.get(worker_id)
             if current is not None and current[0] == generation:
                 del self.shared[worker_id]
-                memory = self.action_memory.pop(worker_id, None)
-                if memory is not None:
-                    memory.close()
                 reader = current[2]
                 self.connections.pop(reader, None)
                 self.failed.discard(reader)
                 reader.close()
 
+        def retire_action_memory(self, worker_id):
+            memory = self.action_memory.pop(worker_id, None)
+            if memory is not None:
+                memory.close()
+
         def drop_worker(self, worker_id):
+            # Called only after the process has stopped and inference has
+            # drained. EOF alone cannot revoke the outstanding GPU target.
             # Called only after the process has stopped. Its independent
             # pipe can be retired without draining other workers or waiting
             # for a quiet interval on a shared queue.
             current = self.shared.get(worker_id)
             if current is not None:
                 self.release(worker_id, current[0])
+            self.retire_action_memory(worker_id)
             self.local = deque(row for row in self.local if row.worker_id != worker_id)
 
         @property
@@ -914,6 +925,8 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0):
         def close(self):
             for worker_id, (generation, _, _) in tuple(self.shared.items()):
                 self.release(worker_id, generation)
+            for worker_id in tuple(self.action_memory):
+                self.retire_action_memory(worker_id)
             self.ready.clear()
             self.local.clear()
 
@@ -957,7 +970,10 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0):
             if memory is None:
                 return None
             memory.acknowledged()
+            from bees_arena_shared_actions import CAPACITY
             expected = self.previous_step.current_all_step_result
+            if sum(len(pair[0]) for pair in expected.values()) > CAPACITY:
+                raise UnityCommunicationException("Arena exceeds the shared action capacity.")
             first = 0
             for behavior in sorted(expected):
                 rows = expected[behavior][0]
@@ -1292,11 +1308,11 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0):
                 return Worker(process, worker_id, parent, analytics, generation, action_memory)
             except BaseException:
                 parent.close()
-                if generation is not None:
-                    step_queue.release(worker_id, generation)
                 if process is not None and process.pid is not None and process.is_alive():
                     process.terminate()
                     process.join()
+                if generation is not None:
+                    step_queue.drop_worker(worker_id)
                 raise
             finally:
                 child.close()

@@ -1086,6 +1086,8 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                         targets.append((*target, start, end))
                 if targets:
                     steps._bees_shared_action_targets = tuple(targets)
+                elif hasattr(steps, "_bees_shared_action_targets"):
+                    del steps._bees_shared_action_targets
                 shared_batches[behavior_name] = (steps,ids,ranges)
                 shared_clients.setdefault(client,[]).append((behavior_name,key,steps,ids))
             if shared_batches and profiler is not None:

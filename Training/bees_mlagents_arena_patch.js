@@ -145,7 +145,7 @@ const RPC=`
                 throw new InvalidOperationException("Missing shared arena action memory.");
             m_BeesActionMemory = System.IO.MemoryMappedFiles.MemoryMappedFile.CreateFromFile(
                 filename, System.IO.FileMode.Open, null, 0, System.IO.MemoryMappedFiles.MemoryMappedFileAccess.ReadWrite);
-            m_BeesActionView = m_BeesActionMemory.CreateViewAccessor();
+            m_BeesActionView = m_BeesActionMemory.CreateViewAccessor(0, BeesActionHeader + 16L * BeesActionSlotBytes);
             if (m_BeesActionView.Capacity != BeesActionHeader + 16L * BeesActionSlotBytes ||
                 m_BeesActionView.ReadUInt32(0) != 0x314D4142u ||
                 m_BeesActionView.ReadInt32(4) != arenaCount ||
@@ -693,7 +693,7 @@ function recoverOriginal(directory) {
     const dispose='public void Dispose()\n        {';
     const legacy=dispose+'\n            if (m_BeesArenaCall != null)\n            {\n                m_BeesArenaCall.Dispose();\n                m_BeesArenaCall = null;\n                m_IsOpen = false;\n            }';
     const tagged=dispose+'\n            if (BeesArenaExchangePending)\n            {\n                m_BeesArenaFrame?.Call.Dispose();\n                m_BeesArenaFrame = null;\n                foreach (var frame in m_BeesTaggedFrames.Values) frame.Call.Dispose();\n                m_BeesTaggedFrames.Clear();\n                m_IsOpen = false;\n            }';
-    const shared=tagged.replace('m_IsOpen = false;\\n            }','m_IsOpen = false;\\n            }\\n            m_BeesActionView?.Dispose();\\n            m_BeesActionMemory?.Dispose();');
+    const shared=tagged+'\n            m_BeesActionView?.Dispose();\n            m_BeesActionMemory?.Dispose();';
     undo(rpc,original[rpc].includes(legacy)?legacy:original[rpc].includes(shared)?shared:tagged,dispose);
     const compact='var obsProto = BeesArenaObservation(sensor);';
     if(original[rpc].includes(compact))

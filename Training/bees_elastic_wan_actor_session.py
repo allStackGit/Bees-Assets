@@ -548,6 +548,9 @@ class ElasticActorSession(worker.ActorSession):
             manager.step_queue.put(response)
 
         target.closed = True
+        drop = getattr(manager.step_queue, "drop_worker", None)
+        if drop is not None:
+            drop(local_worker_id)
         manager.workers_alive = max(0, int(manager.workers_alive) - 1)
         manager.env_workers.pop()
         manager.recent_restart_timestamps.pop()
