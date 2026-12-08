@@ -1,6 +1,7 @@
 {
   "worker": [
     "native/tools/policy_worker.py",
+    "native/tools/native_device_config.py",
     "native/tools/native_gpu_allocation.py",
     "native/tools/native_training_artifacts.py"
   ],
