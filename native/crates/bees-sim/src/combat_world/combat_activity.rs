@@ -20,6 +20,11 @@ impl CombatWorld {
         if !source.valid() || !self.ship_by_id.contains_key(&ship_id) {
             return Err(CombatWorldError::MissingAutomaticTargetingInputs);
         }
+        if source.elapsed_seconds.is_some() {
+            self.combat_activity_active.insert(ship_id);
+        } else {
+            self.combat_activity_active.remove(&ship_id);
+        }
         self.combat_activity.insert(ship_id, source);
         Ok(())
     }
@@ -33,13 +38,7 @@ impl CombatWorld {
 
     pub(super) fn advance_combat_activity(&mut self, dt: f32) {
         if self.rendered_game_clock { return; }
-        for state in self.combat_activity.values_mut() {
-            if let Some(elapsed) = &mut state.elapsed_seconds {
-                *elapsed += dt;
-                // ScaledTimer.Update uses strict >, not >=.
-                if *elapsed > state.window_seconds { state.elapsed_seconds = None; }
-            }
-        }
+        self.advance_active_combat_activity(dt);
     }
 
     /// Source CombatTimer is a scaled Level.Update timer in interactive
@@ -49,19 +48,39 @@ impl CombatWorld {
         if !self.rendered_game_clock || !dt.is_finite() || dt < 0.0 {
             return;
         }
-        for state in self.combat_activity.values_mut() {
-            if let Some(elapsed) = &mut state.elapsed_seconds {
-                *elapsed += dt;
-                if *elapsed > state.window_seconds {
-                    state.elapsed_seconds = None;
-                }
-            }
-        }
+        self.advance_active_combat_activity(dt);
     }
 
     pub(super) fn record_combat_activity(&mut self, ship_id: i64) {
         if let Some(state) = self.combat_activity.get_mut(&ship_id) {
-            if state.enabled { state.elapsed_seconds = Some(0.0); }
+            if state.enabled {
+                state.elapsed_seconds = Some(0.0);
+                self.combat_activity_active.insert(ship_id);
+            }
         }
+    }
+
+    fn advance_active_combat_activity(&mut self, dt: f32) {
+        let timers = &mut self.combat_activity;
+        self.combat_activity_active.retain(|ship_id| {
+            let Some(state) = timers.get_mut(ship_id) else { return false; };
+            let Some(elapsed) = state.elapsed_seconds.as_mut() else { return false; };
+            *elapsed += dt;
+            // ScaledTimer.Update uses strict >, not >=.
+            let expired = *elapsed > state.window_seconds;
+            if expired { state.elapsed_seconds = None; }
+            !expired
+        });
+    }
+
+    pub(super) fn retire_combat_activity(&mut self, ship_id: i64) {
+        self.combat_activity.remove(&ship_id);
+        self.combat_activity_active.remove(&ship_id);
+    }
+
+    pub(super) fn restore_combat_activity_index(&mut self) {
+        self.combat_activity_active = self.combat_activity.iter()
+            .filter_map(|(&ship_id, state)| state.elapsed_seconds.is_some().then_some(ship_id))
+            .collect();
     }
 }

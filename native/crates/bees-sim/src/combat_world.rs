@@ -1406,6 +1406,9 @@ pub struct CombatWorld {
     automatic_distance_keys: HashMap<i64, f32>,
     weapon_rank_history: weapon_rank_history::WeaponRankHistory,
     combat_activity: HashMap<i64, NativeCombatActivity>,
+    // Only active source combat timers need per-step advancement. Rebuilt
+    // from combat_activity on restore so checkpoints retain one authority.
+    combat_activity_active: BTreeSet<i64>,
     level_geometry: Option<NativeLevelGeometry>,
     /// Explicit authored rule: lethal MapBorder contact is a real combat
     /// consequence for game and training, not a renderer or agent clamp.
@@ -1690,6 +1693,7 @@ impl CombatWorld {
             automatic_rank_candidates: Vec::new(), automatic_distance_keys: HashMap::new(),
             weapon_rank_history: weapon_rank_history::WeaponRankHistory::default(),
             combat_activity: HashMap::new(),
+            combat_activity_active: BTreeSet::new(),
             level_geometry: None, lethal_map_borders: false,
             constrain_map_borders: false,
             ship_target_front_offsets: HashMap::new(),
@@ -2054,7 +2058,7 @@ impl CombatWorld {
         }
         self.ship_target_front_offsets.remove(&victim_id);
         self.ship_collision_profiles.remove(&victim_id);
-        self.combat_activity.remove(&victim_id);
+        self.retire_combat_activity(victim_id);
         let departed_policy = self.policy_ship_runtime.remove(&victim_id);
         if departed_policy.is_some() {
             self.policy_capability_owners.remove(&victim_id);
@@ -3137,6 +3141,7 @@ impl CombatWorld {
         self.policy_special_measurements = policy.special_measurements;
         self.weapon_rank_history = snapshot.weapon_rank_history;
         self.combat_activity = snapshot.combat_activity;
+        self.restore_combat_activity_index();
         self.automatic_weapon_measurements = snapshot.automatic_weapon_measurements;
         let pools = snapshot.asteroid_pools;
         self.active_full_asteroid_profiles = pools.active_full;
