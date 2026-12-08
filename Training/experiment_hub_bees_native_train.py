@@ -1047,6 +1047,7 @@ class EventProgress:
                     ("direct_action_dma_rows","count"),("direct_action_dma_bytes","bytes"),
                     ("staged_shared_action_rows","count"),
                     ("mapped_observation_rows","count"),("mapped_observation_bytes","bytes"),
+                    ("direct_mapped_plan_batches","count"),("direct_mapped_plan_agents","count"),
                 ):
                     value=inference.get(source)
                     if type(value) in (int,float) and 0<=value<=1e12 and (unit!="count" or type(value) is int):

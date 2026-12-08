@@ -250,6 +250,95 @@ void graph_fill(const int32_t *const *indices, const float *const *values,
     }
 }
 
+/* Dense mapped observations already contain explicit presence fields.
+ * Read only those fields and active weapon-presence values, then copy
+ * active rows directly into the final graph allocation. */
+int dense_graph_scan(const float *const *src, const int64_t *counts,
+                     int nparts, int64_t width, const int64_t *families,
+                     int nf, int64_t weapon_start, int64_t weapon_end,
+                     int64_t weapon_stride, int64_t *meta, uint64_t *masks) {
+    for (int f=0; f<nf; ++f) {
+        meta[2*f]=0;
+        meta[2*f+1]=1;
+    }
+    int64_t row=0;
+    for (int p=0; p<nparts; ++p) {
+        for (int64_t r=0; r<counts[p]; ++r,++row) {
+            const float *v=src[p]+r*width;
+            for (int f=0; f<nf; ++f) {
+                const int64_t *d=families+3*f;
+                uint64_t mask=0;
+                for (int64_t s=0; s<d[1]; ++s) {
+                    const float *entity=v+d[0]+s*d[2];
+                    if (!isfinite(entity[0])) return 0;
+                    if (!(entity[0]>0.0f)) continue;
+                    if (mask || entity[0]!=1.0f) meta[2*f+1]=0;
+                    if (f<3)
+                        for (int64_t k=weapon_start; k<weapon_end; k+=weapon_stride)
+                            if (!isfinite(entity[k])) return 0;
+                    mask|=UINT64_C(1)<<s;
+                    ++meta[2*f];
+                }
+                masks[row*nf+f]=mask;
+            }
+        }
+    }
+    return 1;
+}
+
+void dense_graph_fill(const float *const *src, const int64_t *counts,
+                      int nparts, int64_t width, const int64_t *families,
+                      int nf, int64_t batch, const uint64_t *masks,
+                      const int64_t *dest, const int64_t *ranges, int nr,
+                      int64_t weapon_start, int64_t faction_start,
+                      const int64_t *fixed_dest, int64_t *out_i,
+                      float *out_f, int64_t *cursors) {
+    for (int f=0; f<nf; ++f) {
+        const int64_t *t=dest+5*f;
+        cursors[f]=0;
+        if (t[3]>=0) out_i[t[3]]=0;
+    }
+    int64_t row=0;
+    for (int p=0; p<nparts; ++p) {
+        for (int64_t r=0; r<counts[p]; ++r,++row) {
+            const float *v=src[p]+r*width;
+            for (int f=0; f<nf; ++f) {
+                const int64_t *d=families+3*f, *t=dest+5*f;
+                uint64_t mask=masks[row*nf+f];
+                while (mask) {
+                    unsigned s=(unsigned)__builtin_ctzll(mask);
+                    int64_t k=cursors[f]++;
+                    out_i[t[0]+k]=row*d[1]+s;
+                    memcpy(out_f+t[2]+k*d[2],v+d[0]+s*d[2],
+                           (size_t)d[2]*sizeof(float));
+                    mask&=mask-1;
+                }
+                if (t[3]>=0) out_i[t[3]+row+1]=cursors[f];
+            }
+            float *fixed=out_f+fixed_dest[0]+row*fixed_dest[1];
+            for (int i=0; i<nr; ++i) {
+                memcpy(fixed,v+ranges[2*i],(size_t)ranges[2*i+1]*sizeof(float));
+                fixed+=ranges[2*i+1];
+            }
+            memcpy(out_f+fixed_dest[2]+row*fixed_dest[3],v+weapon_start,
+                   (size_t)fixed_dest[3]*sizeof(float));
+            memcpy(out_f+fixed_dest[4]+row,v+faction_start,sizeof(float));
+        }
+    }
+    for (int f=0; f<nf; ++f) {
+        const int64_t *t=dest+5*f;
+        int64_t used=cursors[f], tail=t[1]-used;
+        for (int64_t k=used; k<t[1]; ++k) out_i[t[0]+k]=-1;
+        if (tail) memset(out_f+t[2]+used*t[4],0,(size_t)(tail*t[4])*sizeof(float));
+        if (t[3]>=0)
+            for (int64_t r=row; r<batch; ++r) out_i[t[3]+r+1]=used;
+    }
+    for (int f=0; f<3; ++f) {
+        int64_t pos=fixed_dest[2*f], w=fixed_dest[2*f+1];
+        if (batch>row) memset(out_f+pos+row*w,0,(size_t)((batch-row)*w)*sizeof(float));
+    }
+}
+
 void graph_fixed(const float *const *src, const int64_t *desc, int nparts,
                  int nf, int64_t batch, const int64_t *dest, float *out) {
     for (int f=0; f<nf; ++f) {
@@ -299,6 +388,11 @@ def _library():
         native.graph_fill.restype=None
         native.graph_fixed.argtypes=[_PTR,_PTR,_INT,_INT,_I64,_PTR,_PTR]
         native.graph_fixed.restype=None
+        native.dense_graph_scan.argtypes=[_PTR,_PTR,_INT,_I64,_PTR,_INT,_I64,_I64,_I64,_PTR,_PTR]
+        native.dense_graph_scan.restype=_INT
+        native.dense_graph_fill.argtypes=[_PTR,_PTR,_INT,_I64,_PTR,_INT,_I64,_PTR,
+                                         _PTR,_PTR,_INT,_I64,_I64,_PTR,_PTR,_PTR,_PTR]
+        native.dense_graph_fill.restype=None
         native.scalar_blocks.argtypes=[_PTR,_PTR,_PTR,_I64,_I64,_I64,
                                        _PTR,_I64,_PTR,_PTR,_PTR,_I64,_PTR,_PTR]
         native.scalar_blocks.restype=_INT
@@ -457,6 +551,98 @@ def _graph_scratch(scratch,key,shape,dtype):
     return storage[:size].reshape(shape)
 
 
+def _graph_destinations(families,batch,quantum,attention,meta,fixed_shapes,
+                        action_mask,scratch):
+    nf=len(families)
+    dest=_graph_scratch(scratch,"dest",(nf,5),np.int64)
+    capacities=[]
+    singleton=[]
+    index_size=feature_size=0
+    for f,(_,_,slots,width) in enumerate(families):
+        active=int(meta[f,0])
+        capacity=0
+        if active:
+            capacity=min(batch*slots+1,quantum)
+            while capacity<=active:
+                capacity*=2
+            capacity=min(capacity,batch*slots+1)
+        capacities.append(capacity)
+        singleton.append(bool(meta[f,1]))
+        dest[f]=(index_size,capacity,feature_size,-1,width)
+        index_size+=capacity
+        feature_size+=capacity*width
+    segments=[]
+    for f,(name,_,slots,_) in enumerate(families):
+        if attention and name!="parent" and capacities[f]:
+            dest[f,3]=index_size
+            index_size+=batch+1
+            segments.append((f,1 << (min(slots,capacities[f])-1).bit_length()))
+    fixed_dest=_graph_scratch(scratch,"fixed_dest",(3,2),np.int64)
+    for f,shape in enumerate(fixed_shapes):
+        width=int(np.prod(shape))
+        fixed_dest[f]=(feature_size,width)
+        feature_size+=batch*width
+    mask_size=0
+    if action_mask is not None:
+        if (not isinstance(action_mask,np.ndarray) or action_mask.dtype!=np.float32
+                or action_mask.ndim!=2 or action_mask.shape[0]!=batch
+                or not action_mask.flags.c_contiguous or not action_mask.flags.aligned):
+            return None
+        mask_size=action_mask.size
+    return dest,fixed_dest,capacities,singleton,segments,index_size,feature_size,mask_size
+
+
+def prepare_dense_graph_parts(parts, *, width, families, ranges, batch, quantum,
+                              attention, weapon_start, weapon_end, weapon_stride,
+                              self_weapon_start, self_weapon_slots, self_weapon_width,
+                              faction_start, action_mask, pinned, scratch):
+    """Build the same graph layout directly from borrowed dense row spans."""
+    native=_library()
+    if native is None or not parts or weapon_stride<=0:
+        return None
+    if any(not isinstance(a,np.ndarray) or a.dtype!=np.float32 or a.ndim!=2
+           or a.shape[1]!=width or not a.flags.c_contiguous or not a.flags.aligned
+           or not len(a) for a in parts):
+        return None
+    n=sum(map(len,parts))
+    nf=len(families)
+    if (not 0<n<=batch or any(not 1<=slots<=64 or size<1 or start<0
+                             or start+slots*size>width
+                             or (f<3 and not 0<=weapon_start<=weapon_end<=size)
+                             for f,(_,start,slots,size) in enumerate(families))
+            or any(start<0 or size<0 or start+size>width for start,size in ranges)
+            or not 0<=faction_start<width
+            or not 0<=self_weapon_start<=width-self_weapon_slots*self_weapon_width):
+        return None
+    descriptors,fixed_ranges=_layout(tuple(families),tuple(ranges))
+    counts=_graph_scratch(scratch,"dense_counts",(len(parts),),np.int64)
+    counts[:]=tuple(map(len,parts))
+    sources=(_PTR*len(parts))(*(part.ctypes.data for part in parts))
+    meta=_graph_scratch(scratch,"meta",(nf,2),np.int64)
+    masks=_graph_scratch(scratch,"dense_masks",(n,nf),np.uint64)
+    if not native.dense_graph_scan(sources,counts.ctypes.data,len(parts),width,
+            descriptors.ctypes.data,nf,weapon_start,weapon_end,weapon_stride,
+            meta.ctypes.data,masks.ctypes.data):
+        return None
+    fixed_shapes=((sum(size for _,size in ranges),),
+                  (self_weapon_slots,self_weapon_width),(1,))
+    plan=_graph_destinations(families,batch,quantum,attention,meta,fixed_shapes,
+                             action_mask,scratch)
+    if plan is None:
+        return None
+    dest,fixed_dest,capacities,singleton,segments,index_size,feature_size,mask_size=plan
+    indices,features=pinned(index_size,feature_size+mask_size)
+    iv,fv=indices.numpy(),features.numpy()
+    cursors=_graph_scratch(scratch,"cursors",(nf,),np.int64)
+    native.dense_graph_fill(sources,counts.ctypes.data,len(parts),width,
+        descriptors.ctypes.data,nf,batch,masks.ctypes.data,dest.ctypes.data,
+        fixed_ranges.ctypes.data,len(ranges),self_weapon_start,faction_start,
+        fixed_dest.ctypes.data,iv.ctypes.data,fv.ctypes.data,cursors.ctypes.data)
+    if mask_size:
+        fv[feature_size:]=action_mask.reshape(-1)
+    return indices,features,tuple(capacities),tuple(singleton),tuple(segments),fixed_shapes
+
+
 def prepare_graph_parts(parts, *, families, batch, quantum, attention,
                         weapon_start, weapon_end, weapon_stride, action_mask,
                         pinned, scratch):
@@ -510,39 +696,11 @@ def prepare_graph_parts(parts, *, families, batch, quantum, attention,
     if not native.graph_scan(sources_i,sources_f,desc.ctypes.data,nparts,nf,batch,
                              weapon_start,weapon_end,weapon_stride,meta.ctypes.data):
         return None
-    dest=_graph_scratch(scratch,"dest",(nf,5),np.int64)
-    capacities=[]
-    singleton=[]
-    index_size=feature_size=0
-    for f,(_,_,slots,width) in enumerate(families):
-        active=int(meta[f,0])
-        capacity=0
-        if active:
-            capacity=min(batch*slots+1,quantum)
-            while capacity<=active:
-                capacity*=2
-            capacity=min(capacity,batch*slots+1)
-        capacities.append(capacity)
-        singleton.append(bool(meta[f,1]))
-        dest[f]=(index_size,capacity,feature_size,-1,width)
-        index_size+=capacity
-        feature_size+=capacity*width
-    segments=[]
-    for f,(name,_,slots,_) in enumerate(families):
-        if attention and name!="parent" and capacities[f]:
-            dest[f,3]=index_size
-            index_size+=batch+1
-            segments.append((f,1 << (min(slots,capacities[f])-1).bit_length()))
-    fixed_dest=_graph_scratch(scratch,"fixed_dest",(3,2),np.int64)
-    for f,shape in enumerate(fixed_shapes):
-        width=int(np.prod(shape))
-        fixed_dest[f]=(feature_size,width)
-        feature_size+=batch*width
-    mask_size=0
-    if action_mask is not None:
-        if not valid(action_mask,np.float32,(batch,action_mask.shape[1])):
-            return None
-        mask_size=action_mask.size
+    plan=_graph_destinations(families,batch,quantum,attention,meta,fixed_shapes,
+                             action_mask,scratch)
+    if plan is None:
+        return None
+    dest,fixed_dest,capacities,singleton,segments,index_size,feature_size,mask_size=plan
     indices,features=pinned(index_size,feature_size+mask_size)
     iv,fv=indices.numpy(),features.numpy()
     cursors=_graph_scratch(scratch,"cursors",(nf,),np.int64)

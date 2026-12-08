@@ -480,17 +480,21 @@ class MappedLocalDecisions:
         return cls(sources,field("reward"),field("agent_id"),masks,
                    field("group_id"),field("group_reward"))
 
-    def resolve(self, mappings, *, structured):
-        from bees_mlagents_structured_policy import CompactInferenceObservations, CompactLocalDecisions
-        from mlagents_envs.base_env import DecisionSteps
-
-        parts, protected = [], set()
+    def dense_parts(self,mappings,protected):
+        parts=[]
         for name, arena, references in self.sources:
             memory = mappings.get(name, protected)
             protected.add(memory)
             parts.extend(memory.dense_observation_parts(arena,references))
         if sum(map(len,parts)) != len(self):
             raise ValueError("Incomplete mapped inference observation rows.")
+        return tuple(parts)
+
+    def resolve(self, mappings, *, structured):
+        from bees_mlagents_structured_policy import CompactInferenceObservations, CompactLocalDecisions
+        from mlagents_envs.base_env import DecisionSteps
+
+        parts=self.dense_parts(mappings,set())
         # The native packer consumes the original mapped row spans. It
         # owns its compact result, so no map survives into graph execution.
         observations = CompactInferenceObservations.pack_native(tuple(parts)) if structured else None

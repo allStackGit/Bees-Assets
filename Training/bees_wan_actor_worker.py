@@ -1152,13 +1152,26 @@ class _CompactInferenceCohort:
         return _merge_local_decisions(self.group,self.action_spec,scratch=self.scratch)
 
 
+class _MappedInferenceCohort:
+    """Metadata only after preparation; never retain borrowed observation views."""
+    def __init__(self,group):
+        self.parts=tuple(steps for steps,_,_ in group)
+        self.count=sum(map(len,self.parts))
+
+    def __len__(self):
+        return self.count
+
+
 def _prepare_structured_inference(policy, decisions, graph_cache=None, *, allow_cpu=False,
-                                  host_buffers=None):
+                                  host_buffers=None,dense_parts=None):
     """Build the immutable host inputs before the inference-priority lock."""
     from bees_mlagents_structured_policy import prepare_packed_inference, CompactLocalDecisions
     if not _structured_graph_eligible(policy):
         return None
-    cohort=isinstance(decisions,_CompactInferenceCohort)
+    mapped=isinstance(decisions,_MappedInferenceCohort)
+    cohort=isinstance(decisions,_CompactInferenceCohort) or mapped
+    if mapped and dense_parts is None:
+        raise ValueError("Mapped preparation requires borrowed observation spans.")
     compact_rows = isinstance(decisions,CompactLocalDecisions)
     # A bounded power-of-two batch dimension improves graph reuse across
     # fluctuating readiness. Padding adds independent, discarded rows only.
@@ -1198,7 +1211,8 @@ def _prepare_structured_inference(policy, decisions, graph_cache=None, *, allow_
         compact_observations=decisions.observations if compact_rows else None,
         padded_batch_size=bucket,
         allow_cpu=allow_cpu,host_buffers=host_buffers,
-        compact_parts=tuple(part.observations for part in decisions.parts) if cohort else None)
+        compact_parts=tuple(part.observations for part in decisions.parts) if cohort and not mapped else None,
+        dense_parts=dense_parts)
     return (use_graph, allowed, prepared)
 
 
@@ -1229,7 +1243,14 @@ def _evaluate_structured_inference(policy, decisions, ids, graph_cache=None, *, 
     use_graph = graph_cache is not None and graph_cache.enabled
     # A capture failure in the first cohort can disable graphs before
     # a second already-prepared cohort enters the same execution wave.
-    if prepared is None or prepared[0] != use_graph:
+    mapped=isinstance(decisions,_MappedInferenceCohort)
+    if mapped:
+        # A graph capture on a preceding cohort may disable graph replay
+        # after this plan was prepared. The same padded inputs are valid
+        # for eager execution; do not borrow Unity's rows a second time.
+        if prepared is None or prepared[2] is None:
+            raise RuntimeError("Missing prepared mapped inference input.")
+    elif prepared is None or prepared[0] != use_graph:
         prepared = _prepare_structured_inference(
             policy, decisions, graph_cache, allow_cpu=allow_cpu)
     _, allowed, host_plan = prepared
@@ -1246,6 +1267,8 @@ def _evaluate_structured_inference(policy, decisions, ids, graph_cache=None, *, 
                               graph_staging=graph_cache.stage if use_graph else None,
                               prepared=host_plan) as packed:
         if packed is None:
+            if mapped:
+                raise RuntimeError("Prepared mapped inference input could not be bound.")
             if isinstance(decisions,_CompactInferenceCohort):
                 decisions=decisions.materialize()
                 compact_rows=isinstance(decisions,CompactLocalDecisions)
@@ -1462,7 +1485,8 @@ def run_local_inference_owner(directory: Path) -> int:
     stage_totals=collections.Counter(direct_action_dma_rows=0, direct_action_dma_bytes=0,
                                     staged_shared_action_rows=0,work_coalesced_requests=0,
                                     work_coalesced_agents=0,preparation_start_wait_count=0,
-                                    preparation_start_wait_wall_seconds=0.)
+                                    preparation_start_wait_wall_seconds=0.,
+                                    direct_mapped_plan_batches=0,direct_mapped_plan_agents=0)
     def add_stage(**values):
         with stage_lock:
             stage_totals.update(values)
@@ -2109,6 +2133,31 @@ def run_local_inference_owner(directory: Path) -> int:
                 with observation_cache_lock:
                     observation_caches.append(mappings)
             structured = _structured_graph_eligible(policy)
+            if (structured and graph_cache.enabled and all(
+                    isinstance(steps,MappedLocalDecisions) for steps,_,_ in group)):
+                combined=_MappedInferenceCohort(group)
+                protected=set()
+                spans=tuple(span for steps in combined.parts
+                            for span in steps.dense_parts(mappings,protected))
+                ids=[agent for _,local_ids,_ in group for agent in local_ids]
+                add_stage(merge_cpu_seconds=time.thread_time()-stage_cpu)
+                plan_cpu=time.thread_time()
+                host_plan=_prepare_structured_inference(policy,combined,graph_cache,
+                    host_buffers=input_slots[input_slot],dense_parts=spans)
+                # No exported mmap view is kept in the prepared result.
+                del spans
+                add_stage(host_plan_cpu_seconds=time.thread_time()-plan_cpu)
+                if host_plan is not None and host_plan[2] is not None:
+                    add_stage(mapped_observation_rows=len(combined),
+                              mapped_observation_bytes=len(combined)*BEES_OBSERVATION_SIZE*4,
+                              native_plan_batches=1,native_plan_agents=len(combined),
+                              direct_mapped_plan_batches=1,direct_mapped_plan_agents=len(combined),
+                              batch_assembly_wall_seconds=time.perf_counter()-assembly_started,
+                              batch_assembly_count=1)
+                    return combined,ids,host_plan,assembly_started,time.perf_counter()
+                # Unavailable native compiler/unsupported layout: retain
+                # the existing lossless compact preparation path.
+                stage_cpu=time.thread_time()
             resolved = []
             mapped_rows = 0
             for steps,ids,result in group:
