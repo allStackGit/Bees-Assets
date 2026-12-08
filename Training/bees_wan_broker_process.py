@@ -67,6 +67,7 @@ _BROKER_METHODS = (
     "policy_publication_epoch",
     "complete_policy_cycle",
     "observe_trainer_step",
+    "activate_curriculum_stage",
     "observe_optimizer_busy_seconds",
     "observe_pipeline",
     "observe_learner_advance",

@@ -11766,6 +11766,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         updated = future.result()
         trainer._bees_poca_update_future = None
         if updated:
+            boundary = getattr(trainer, "_bees_curriculum_completed_update", None)
+            if boundary is not None:
+                boundary(trainer)
             for policy_queue in trainer.policy_queues:
                 policy_queue.put(
                     trainer.get_policy(policy_queue.behavior_id)
@@ -11920,6 +11923,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 )
                 with hierarchical_timer("_update_policy"):
                     if self._update_policy():
+                        boundary = getattr(self, "_bees_curriculum_completed_update", None)
+                        if boundary is not None:
+                            boundary(self)
                         for policy_queue in self.policy_queues:
                             policy_queue.put(
                                 self.get_policy(policy_queue.behavior_id)

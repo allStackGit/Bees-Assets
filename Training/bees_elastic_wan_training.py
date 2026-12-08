@@ -541,6 +541,8 @@ class ElasticWanBroker(base.WanActorBroker):
         from bees_wan_transport import curriculum_from_options, supports_full_team_returns
         self._curriculum = curriculum_from_options(run_options)
         self._curriculum_stage = self._curriculum["initial_stage"] if self._curriculum else None
+        from bees_curriculum_opponents import ENV as CURRICULUM_OPPONENT_ENV
+        self._curriculum_boundary_managed = bool(os.environ.get(CURRICULUM_OPPONENT_ENV))
         if self._curriculum and (not self.threaded_mode or self.local_envs or
                 self._hybrid_self_play_ratio is None or not all(
                     supports_full_team_returns(settings) for settings in run_options.behaviors.values())):
@@ -2387,17 +2389,29 @@ class ElasticWanBroker(base.WanActorBroker):
         with self._condition:
             if step >= self._trainer_step:
                 self._trainer_step = int(step)
-                if self._curriculum:
+                if self._curriculum and not self._curriculum_boundary_managed:
                     from bees_wan_transport import curriculum_stage_at
-                    stage = max(self._curriculum_stage, curriculum_stage_at(self._curriculum, step))
-                    if stage != self._curriculum_stage:
-                        self._curriculum_stage = stage
-                        target = self._curriculum["stages"][stage - 1]["replay_fraction"]
-                        self._curriculum_replay_probability = min(0.999, max(0.001, target)) if target else 0.0
-                        self._curriculum_window.clear()
-                        self._curriculum_weighted_window.clear()
-                        self._condition.notify_all()
+                    self._activate_curriculum_stage_locked(curriculum_stage_at(self._curriculum, step))
         self.diagnostics.observe_trainer_step(step)
+
+    def _activate_curriculum_stage_locked(self, stage):
+        if stage <= self._curriculum_stage:
+            return
+        self._curriculum_stage = stage
+        target = self._curriculum["stages"][stage - 1]["replay_fraction"]
+        self._curriculum_replay_probability = min(0.999, max(0.001, target)) if target else 0.0
+        self._curriculum_window.clear()
+        self._curriculum_weighted_window.clear()
+        self._condition.notify_all()
+
+    def activate_curriculum_stage(self, stage, step):
+        from bees_wan_transport import curriculum_stage_at
+        with self._condition:
+            if (not self._curriculum_boundary_managed or not self._curriculum or
+                    type(stage) is not int or type(step) is not int or step < 0 or
+                    stage != curriculum_stage_at(self._curriculum, step)):
+                raise ValueError("Invalid learner-owned curriculum boundary.")
+            self._activate_curriculum_stage_locked(stage)
 
     def observe_learner_advance(self, starting_policy_epoch, step, busy_seconds,
                                 pipeline, learning_team=None):

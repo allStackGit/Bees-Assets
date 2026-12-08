@@ -201,6 +201,14 @@ class ZeroLocalElasticWanEnvManagerMixin(elastic.ElasticWanEnvManagerMixin):
         from bees_wan_transport import hybrid_self_play_ratio
         self._bees_hybrid_ratio = hybrid_self_play_ratio(run_options)
         self._bees_historical_models = self._load_historical_model_paths()
+        from bees_curriculum_opponents import ENV, CurriculumOpponentPool
+        auto = os.environ.get(ENV)
+        self._bees_curriculum_opponents = CurriculumOpponentPool(json.loads(auto)) if auto else None
+        self._bees_auto_history = bool(self._bees_curriculum_opponents and
+                                       self._bees_curriculum_opponents.limits["training"])
+        if self._bees_auto_history:
+            self._bees_historical_models = tuple(Path(row["path"]) for row in
+                                                 self._bees_curriculum_opponents.active("training"))
         self._bees_historical_validated = False
         if self._bees_historical_models and (self._bees_hybrid_ratio is None or n_env or not threaded_mode):
             raise RuntimeError("Pinned historical opponents require the isolated hybrid learner.")
@@ -804,6 +812,11 @@ def install_elastic_wan_env_manager(
             ghost_context.cohorts = {}
 
         trainer._next_summary_step = trainer.trainer._next_summary_step
+        pool = manager._bees_curriculum_opponents
+        if pool is not None and not getattr(trainer.trainer, "_bees_curriculum_pool_attached", False):
+            pool.capture_initial(trainer.trainer)
+            trainer.trainer._bees_curriculum_completed_update = pool.completed_update
+            trainer.trainer._bees_curriculum_pool_attached = True
         trainer.trainer.advance()
         published = False
         cohort = {}
@@ -839,19 +852,33 @@ def install_elastic_wan_env_manager(
         # a learner publication boundary, not by dropping or changing eligibility
         # for already collected current-role experiences. As with the original
         # snapshot pool, the first historical model is the initialization checkpoint.
-        if (hybrid_ratio is not None and hybrid_ratio < 1 and published
-                and trainer.ghost_step - trainer.last_swap >= trainer.steps_between_swap):
+        pool_changed = False
+        if pool is not None and published:
+            pool.refresh()
+            if manager._bees_auto_history:
+                active = tuple(Path(row["path"]) for row in pool.active("training"))
+                pool_changed = active != manager._bees_historical_models
+                manager._bees_historical_models = active
+        if (hybrid_ratio is not None and hybrid_ratio < 1 and published and
+                (pool_changed or (pool is not None and pool.pending_stage is not None) or
+                 trainer.ghost_step - trainer.last_swap >= trainer.steps_between_swap)):
             for team_id in (2, 3):
                 queues = trainer._team_to_name_to_policy_queue.get(team_id, {})
                 if not queues:
                     continue
-                rolling = trainer.policy_snapshots
+                rolling = [] if manager._bees_auto_history else trainer.policy_snapshots
                 permanent = manager._bees_historical_models
-                index = np.random.randint(len(rolling) + len(permanent))
+                total = len(rolling) + len(permanent)
+                index = np.random.randint(total) if total else -1
                 for brain_name, target_queue in queues.items():
                     behavior_id = create_name_behavior_id(brain_name, team_id)
                     target = trainer.get_policy(behavior_id)
-                    if index < len(rolling):
+                    if index < 0:
+                        # The administrator may trim the whole frozen pool.
+                        # Keep historical roles functional using current weights
+                        # until the next boundary adds a new legal opponent.
+                        target.load_weights(trainer.current_policy_snapshot[brain_name])
+                    elif index < len(rolling):
                         target.load_weights(rolling[index][brain_name])
                     else:
                         target = manager._historical_policy(target, permanent[index - len(rolling)])
@@ -862,6 +889,9 @@ def install_elastic_wan_env_manager(
             # from the trainer thread instead of racing independent role
             # queues drained by the controller thread.
             manager._bees_wan_broker.publish_policy_cohort(cohort)
+        if pool is not None and pool.pending_stage is not None and published:
+            manager._bees_wan_broker.activate_curriculum_stage(*pool.pending_stage)
+            pool.pending_stage = None
         # The global stock Elo is not attributable to one opponent in mixed
         # matches. Preserve its stored value without misleading rating updates.
 

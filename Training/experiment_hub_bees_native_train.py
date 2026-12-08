@@ -238,7 +238,7 @@ def inspect_job(filename: Path, *, evaluation_only=False) -> dict:
     }
     wan_keys = {"wan_actors", "wan_broker_port", "wan_key_file",
                 "wan_key_fingerprint", "wan_release_sha256"}
-    optional_keys = {"checkpoint_interval", "evaluation_schedule", "evaluation_seed", "evaluation_definition", "evaluation_opponent_environments", "evaluation_outcomes_only", "historical_opponents", "curriculum",
+    optional_keys = {"checkpoint_interval", "evaluation_schedule", "evaluation_seed", "evaluation_definition", "evaluation_opponent_environments", "evaluation_outcomes_only", "historical_opponents", "curriculum", "curriculum_training_opponents",
                      "game_payload_sha256", "game_identity_version", "local_collectors",
                      "inference_device", "max_policy_lag", "cpu_quota", "auto_envs", "wan_actor_slots", "wan_actor_capacity", "metric_logging_mask"}
     actual_keys = set(job) - optional_keys if isinstance(job, dict) else set()
@@ -422,6 +422,11 @@ def inspect_job(filename: Path, *, evaluation_only=False) -> dict:
                             not arg.lower().startswith("--rl-scenario-seed") for arg in args)
                         for args in environments.values())):
             raise ValueError("Invalid frozen opponent evaluation environments.")
+    auto_training = job.get("curriculum_training_opponents", 0)
+    if (type(auto_training) is not int or not 0 <= auto_training <= 64 or
+            auto_training and (not job.get("curriculum") or not job.get("local_collectors") or
+                               job.get("historical_opponents"))):
+        raise ValueError("Automatic training opponents require a curriculum, isolated collectors and no manual pool.")
     historical = job.get("historical_opponents", [])
     if not isinstance(historical, list) or len(historical) > 64:
         raise ValueError("Invalid frozen historical checkpoint pool.")
@@ -1707,6 +1712,8 @@ def main():
         if type(initial_step) is not int or initial_step<0 or initial_step>=job["max_steps"]:
             raise ValueError("Continuation maximum steps must exceed its verified parent checkpoint.")
     trainer=freeze_trainer(job,root)
+    from bees_curriculum_opponents import ENV as CURRICULUM_OPPONENT_ENV, enabled as auto_opponents_enabled, initialize as initialize_opponents, limits as opponent_limits
+    curriculum_opponents = initialize_opponents(root, job, initial_step) if auto_opponents_enabled(job) else None
     collectors = job.get("local_collectors", 0)
     native_wan = job["schema_version"] == 3
     actor_pipeline = collectors > 0
@@ -1754,6 +1761,8 @@ def main():
             ratio = float(self_play["play_against_latest_model_ratio"])
             if not math.isfinite(ratio) or not 0 <= ratio <= 1:
                 raise ValueError("Invalid self-play latest-opponent probability.")
+            if ratio == 1 and job.get("curriculum_training_opponents"):
+                raise ValueError("Automatic historical opponents require historical controller roles (base latest ratio below 1).")
             if ratio == 1 and any(stage.get("self_play", {}).get("latest_ratio", 1) < 1
                                   for stage in job.get("curriculum", {}).get("stages", [])):
                 raise ValueError("Reserve historical controller roles for the curriculum with a base latest-opponent probability below 1.")
@@ -1780,6 +1789,12 @@ def main():
         *(["--env-args",*environment_args] if environment_args else []),
     ]
     child_env = os.environ.copy()
+    child_env.pop(CURRICULUM_OPPONENT_ENV, None)
+    if curriculum_opponents is not None:
+        child_env[CURRICULUM_OPPONENT_ENV] = json.dumps({
+            "root": str(curriculum_opponents), "curriculum": job["curriculum"],
+            "limits": opponent_limits(job), "initial_step": initial_step,
+        })
     # A random abstract Unix address is private to this Linux job's
     # process namespace; authenticated local collectors pass sealed FDs.
     child_env.pop("BEES_LOCAL_UPLOAD_SOCKET",None)

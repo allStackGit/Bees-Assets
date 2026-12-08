@@ -5730,6 +5730,7 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         if(project==='bees_native') {
             readBeesCurriculumControls(parameters);
+            if(parameters.curriculum_training_opponents>0)delete parameters.historical_opponents;
             if(parameters.evaluation_profile!=='design-v1')delete parameters.evaluation_definition;
             const effective=Object.fromEntries(choice.entry.fields.filter(f=>
                 f.key.startsWith('hyperparameters.')).map(f=>[
@@ -7481,6 +7482,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     const parameters={...config.parameters};
                     if(opponents.length)parameters.historical_opponents=opponents;
                     else delete parameters.historical_opponents;
+                    delete parameters.curriculum_training_opponents;
                     const saved=await action('hub/configurations',{id:config.id,revision:config.revision,
                         project_id:'bees_native',name:config.name,parameters,
                         evaluation_stop:config.evaluation_stop??null,
@@ -7506,7 +7508,9 @@ document.addEventListener('DOMContentLoaded', () => {
                     for(const option of roster.options)option.selected=wanted.has(key(JSON.parse(option.value)));
                     loadedRevision=config.id+':'+config.revision;
                     save.disabled=false;
-                    message.textContent=choices.length?'Select checkpoints, then save a new Design revision.':
+                    message.textContent=config.parameters.curriculum_training_opponents>0
+                        ?'Automatic curriculum pool is enabled (limit '+config.parameters.curriculum_training_opponents+'). Saving here switches back to manual selection.'
+                        :choices.length?'Select checkpoints, then save a new Design revision.':
                         'No compatible verified checkpoints are available yet.';
                 }catch(error){if(id===serial)message.textContent=String(error.message||error);}
             };

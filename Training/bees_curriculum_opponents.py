@@ -1,0 +1,219 @@
+"""Immutable curriculum boundary models and independently managed opponent pools.
+
+Only the learner publishes model entries. A local administrator can atomically
+replace control.json; removal never deletes a model or a historical receipt.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import uuid
+
+ENV = "BEES_HUB_CURRICULUM_OPPONENTS"
+SHA = re.compile(r"^[a-f0-9]{64}$")
+POOL_KEYS = ("training", "evaluation")
+MAX_POOL = 64
+
+
+def enabled(job):
+    return any(job.get("curriculum_" + name + "_opponents", 0) for name in POOL_KEYS)
+
+
+def limits(job):
+    result = {name: job.get("curriculum_" + name + "_opponents", 0) for name in POOL_KEYS}
+    if any(type(value) is not int or not 0 <= value <= MAX_POOL for value in result.values()):
+        raise ValueError("Curriculum opponent limits must be whole numbers from 0 to 64.")
+    return result
+
+
+def digest(path):
+    result = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1048576), b""):
+            result.update(block)
+    return result.hexdigest()
+
+
+def regular(path, max_bytes=None):
+    if (path.is_symlink() or not path.is_file() or path.resolve() != path or
+            (max_bytes is not None and path.stat().st_size > max_bytes)):
+        raise ValueError("Invalid curriculum opponent file: " + str(path))
+    return path
+
+
+def read_json(path, max_bytes=65536):
+    return json.loads(regular(path, max_bytes).read_text(encoding="utf-8"))
+
+
+def atomic_json(path, value):
+    temporary = path.with_name("." + path.name + "-" + uuid.uuid4().hex)
+    try:
+        with temporary.open("x", encoding="utf-8") as stream:
+            json.dump(value, stream, sort_keys=True, separators=(",", ":"))
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def entries(root, verify=False):
+    if root.is_symlink() or not root.is_dir() or root.resolve() != root:
+        raise ValueError("Invalid curriculum opponent archive.")
+    rows = []
+    for directory in sorted(root.glob("stage-*")):
+        if (not re.fullmatch(r"stage-[0-9]{3}", directory.name) or
+                directory.is_symlink() or not directory.is_dir()):
+            raise ValueError("Invalid curriculum opponent stage directory.")
+        row = read_json(directory / "identity.json", 4096)
+        stage = int(directory.name[6:])
+        if (set(row) != {"completed_stage", "step", "model_sha256"} or
+                row["completed_stage"] != stage or not 0 <= stage <= MAX_POOL or
+                type(row["step"]) is not int or row["step"] < 0 or
+                not isinstance(row["model_sha256"], str) or not SHA.fullmatch(row["model_sha256"])):
+            raise ValueError("Invalid immutable curriculum opponent identity.")
+        model = regular(directory / "model.onnx")
+        if verify and digest(model) != row["model_sha256"]:
+            raise ValueError("Curriculum opponent model digest changed.")
+        rows.append({**row, "path": str(model)})
+    if any(b["step"] < a["step"] for a, b in zip(rows, rows[1:])):
+        raise ValueError("Curriculum opponent chronology changed.")
+    return rows
+
+
+def validate_control(value, expected_limits):
+    if not isinstance(value, dict) or set(value) != {"schema_version", *POOL_KEYS} or value["schema_version"] != 1:
+        raise ValueError("Invalid curriculum opponent control.")
+    for name in POOL_KEYS:
+        row = value[name]
+        if (not isinstance(row, dict) or set(row) != {"limit", "pinned", "excluded"} or
+                type(row["limit"]) is not int or not 0 <= row["limit"] <= MAX_POOL or
+                bool(row["limit"]) != bool(expected_limits[name])):
+            raise ValueError("Invalid curriculum opponent pool limit.")
+        for key in ("pinned", "excluded"):
+            values = row[key]
+            if (not isinstance(values, list) or len(values) > MAX_POOL or
+                    any(not isinstance(sha, str) or not SHA.fullmatch(sha) for sha in values) or
+                    len(set(values)) != len(values)):
+                raise ValueError("Invalid curriculum opponent selection.")
+        if len(row["pinned"]) > row["limit"] or set(row["pinned"]) & set(row["excluded"]):
+            raise ValueError("Pinned opponents must fit the limit and cannot be excluded.")
+    return value
+
+
+def selected(rows, control):
+    if not control["limit"]:
+        return []
+    # A skipped stage or identical export may have the same SHA. Treat it as
+    # one opponent, keeping its latest boundary identity.
+    unique = {row["model_sha256"]: row for row in rows if row["model_sha256"] not in control["excluded"]}
+    eligible = sorted(unique.values(), key=lambda row: row["completed_stage"])
+    pinned = set(control["pinned"])
+    retained = [row for row in eligible if row["model_sha256"] in pinned]
+    unpinned = [row for row in eligible if row["model_sha256"] not in pinned]
+    remaining = control["limit"] - len(retained)
+    if remaining > 0:
+        retained.extend(unpinned[-remaining:])
+    return sorted(retained, key=lambda row: row["completed_stage"])
+
+
+def initialize(root, job, initial_step):
+    """Copy only immutable, verified boundary models from the parent job."""
+    desired = limits(job)
+    archive = root / "curriculum-opponents"
+    archive.mkdir(mode=0o700)
+    control = {"schema_version": 1, **{
+        name: {"limit": desired[name], "pinned": [], "excluded": []} for name in POOL_KEYS}}
+    parent_id = job.get("continuation_of_job_id")
+    if parent_id:
+        parent = root.parent / parent_id
+        previous = parent / "curriculum-opponents"
+        if previous.exists():
+            parent_job = read_json(parent / "job.json", 4 * 1024 * 1024)
+            old_limits = limits(parent_job)
+            previous_control = validate_control(read_json(previous / "control.json"), old_limits)
+            for row in entries(previous, verify=True):
+                if row["step"] > initial_step:
+                    raise ValueError("Parent curriculum opponent is newer than its continuation checkpoint.")
+                directory = Path(row["path"]).parent
+                destination = archive / directory.name
+                shutil.copytree(directory, destination)
+                if digest(destination / "model.onnx") != row["model_sha256"]:
+                    raise ValueError("Curriculum opponent changed during continuation.")
+            for name in POOL_KEYS:
+                if desired[name] and old_limits[name]:
+                    old = previous_control[name]
+                    limit = old["limit"] if old_limits[name] == desired[name] else desired[name]
+                    control[name] = {**old, "limit": limit}
+    validate_control(control, desired)
+    atomic_json(archive / "control.json", control)
+    return archive
+
+
+class CurriculumOpponentPool:
+    def __init__(self, config):
+        self.root = Path(config["root"])
+        self.plan = config["curriculum"]
+        self.limits = config["limits"]
+        self.initial_step = config["initial_step"]
+        from bees_wan_transport import curriculum_stage_at
+        self.stage = curriculum_stage_at(self.plan, self.initial_step)
+        self.rows = entries(self.root, verify=True)
+        self.control = validate_control(read_json(self.root / "control.json"), self.limits)
+        self.pending_stage = None
+
+    def refresh(self):
+        self.control = validate_control(read_json(self.root / "control.json"), self.limits)
+
+    def active(self, name):
+        return selected(self.rows, self.control[name])
+
+    def _capture(self, trainer, stage, step):
+        directory = self.root / f"stage-{stage:03d}"
+        if directory.exists():
+            return
+        if getattr(trainer, "_bees_poca_update_future", None) is not None:
+            raise RuntimeError("Curriculum opponent export cannot race an active optimizer.")
+        temporary = self.root / (".stage-" + uuid.uuid4().hex)
+        temporary.mkdir(mode=0o700)
+        try:
+            trainer.model_saver.export(str(temporary / "model"), trainer.brain_name)
+            model = regular(temporary / "model.onnx")
+            if model.stat().st_size < 1:
+                raise RuntimeError("Empty curriculum opponent export.")
+            sha = digest(model)
+            row = {"completed_stage": stage, "step": step, "model_sha256": sha}
+            atomic_json(temporary / "identity.json", row)
+            temporary.rename(directory)
+            self.rows.append({**row, "path": str(directory / "model.onnx")})
+            self.rows.sort(key=lambda row: row["completed_stage"])
+            print(f"[Bees curriculum] Frozen stage {stage} opponent {sha[:12]} at step {step}.", flush=True)
+        finally:
+            if temporary.exists():
+                shutil.rmtree(temporary)
+
+    def capture_initial(self, trainer):
+        if not self.rows:
+            self._capture(trainer, 0, int(trainer.get_step))
+        # A parent may stop on the boundary after its final optimizer drain.
+        # Use that exact resumed policy for the missing boundary, not a future
+        # policy or a fabricated checkpoint from a skipped stage.
+        if self.stage > 1 and not any(row["completed_stage"] == self.stage - 1 for row in self.rows):
+            self._capture(trainer, self.stage - 1, int(trainer.get_step))
+
+    def completed_update(self, trainer):
+        from bees_wan_transport import curriculum_stage_at
+        step = int(trainer.get_step)
+        stage = curriculum_stage_at(self.plan, step)
+        if stage <= self.stage:
+            return
+        # The preceding active stage owns this completed update. If one update
+        # crosses several tiny stages, do not invent intermediate policies.
+        self._capture(trainer, self.stage, step)
+        self.stage = stage
+        self.pending_stage = (stage, step)
