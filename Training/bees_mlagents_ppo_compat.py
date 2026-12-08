@@ -4363,7 +4363,7 @@ def _prepare_poca_typed_cohort(policy,buffers,available):
             # including a task containing only one fleet trajectory. The
             # cache is owned by the wire table, never a global row cache.
             packed = getattr(table,"_bees_packed_upload",None)
-            table_rows = len(table.occupancy)
+            table_rows = len(table.offsets)-1
             if (packed is None and any(lookups.shape[1] for _,_,lookups in records)
                     and table_rows*BEES_OBSERVATION_SIZE*4<=4*bound
                     and getattr(table,"_bees_pack_rejected_bound",-1)<bound):
@@ -11293,7 +11293,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             return replacements
 
         def detach(row):
-            if type(row) is _WireObservationRow:
+            if isinstance(row,_WireObservationRow):
                 # Preserve sparse bits, including NaNs and signed zeros,
                 # without keeping the complete sealed upload alive.
                 return CollectorObservation(row.width,bytes(row.occupancy),bytes(row.values))
