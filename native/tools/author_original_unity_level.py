@@ -268,11 +268,10 @@ def native_game_run(
     source_mission = scene.get("source_level_options_id")
     if ("campaign_dialogue" not in contract or
             (source_mission == 8 and "survival" not in contract) or
-            (source_mission == 0 and
-             (not contract.get("reinforcements") or
-              not contract.get("scripted_queues")))):
+            (source_mission in (0, 1) and not contract.get("reinforcements")) or
+            (source_mission == 0 and not contract.get("scripted_queues"))):
         for field, value in source_campaign_level_contract(scene, contract).items():
-            if (source_mission == 0 and field in ("reinforcements", "scripted_queues")
+            if (source_mission in (0, 1) and field in ("reinforcements", "scripted_queues")
                     and not contract.get(field)):
                 contract[field] = value
             else:
@@ -293,12 +292,16 @@ def native_game_run(
                 not isinstance(row.get("orders"), list) or not row["orders"]):
             raise ValueError("Authored source AI queue has an unknown, repeated or empty squad owner")
         scripted.add(row["squad_item_id"])
+    mission_id = scene.get("source_level_options_id")
+    if (mission_id == 1 and scene.get("activate_hivemind") is False and
+            hivemind is not None):
+        deferred_hivemind = True
     if deferred_hivemind:
-        # These four source campaign episodes deliberately delay the
+        # These source campaign episodes deliberately delay the
         # first HiveMind command until their original narrative/event
         # release. The catalog's ID/map are source-authored, not inferred
         # from the Level name or a synthetic mission template.
-        deferred_original_missions = {4: 1, 9: 3, 10: 3, 11: 3}
+        deferred_original_missions = {1: 0, 4: 1, 9: 3, 10: 3, 11: 3}
         mission_id = scene.get("source_level_options_id")
         if (scene.get("activate_hivemind") is not False or
                 hivemind is None or
@@ -494,43 +497,9 @@ def _source_pluto_anomaly_reinforcements(
         actors["Honeybee"] in squad.get("member_ids", [])}
     if len(initial_bee_squads) != 1:
         raise ValueError("Original Pluto I needs one owning squad for its initial Honeybee")
-    selected = []
-    if derive_reinforcements:
-        candidates = []
-        for squad in scene.get("squads", []):
-            order = squad.get("saved_squad_order")
-            saved_id = squad.get("saved_squad_id")
-            members = [ships.get(ship_id) for ship_id in squad.get("member_ids", [])]
-            alive = [ship for ship in members if ship is not None and ship.get("health", 0) > 0]
-            types = {ship.get("ship_type") for ship in alive}
-            if (squad.get("side") != 3 - actors["player_side"] or
-                    squad.get("item_id") in initial_bee_squads or
-                    not is_int(saved_id, 1, (1 << 63) - 1) or
-                    not is_int(order, 0, (1 << 31) - 1) or
-                    not alive or len(types) != 1):
-                continue
-            candidates.append((order, squad, next(iter(types)), len(alive)))
-        candidates.sort(key=lambda row: row[0])
-        if len({row[0] for row in candidates}) != len(candidates):
-            raise ValueError("Original Pluto I saved squad order is ambiguous")
-        ship_types = {"Honeybee": 14, "Hornet": 15, "Wasp": 21}
-        selected_ids = set()
-        for name, requested, can_fewer, can_more in blocks[1][0]:
-            ship_type = ship_types.get(name)
-            matches = [row for row in candidates
-                if row[1]["item_id"] not in selected_ids and row[2] == ship_type]
-            exact = next((row for row in matches if row[3] == requested), None)
-            chosen = exact
-            if chosen is None and can_fewer:
-                chosen = next((row for row in matches if row[3] <= requested), None)
-            if chosen is None and can_more:
-                chosen = next((row for row in matches if row[3] >= requested), None)
-            if chosen is None:
-                # The source list may contain null when no eligible SavedSquad
-                # remains; AddReinforcementSquads skips that missing selection.
-                continue
-            selected.append(chosen[1]["item_id"])
-            selected_ids.add(chosen[1]["item_id"])
+    selected = (_source_saved_squad_selection(
+        scene, 3 - actors["player_side"], blocks[1][0], initial_bee_squads,
+    ) if derive_reinforcements else [])
     bee_owners = [squad for squad in scene.get("squads", [])
         if squad.get("side") == 3 - actors["player_side"] and
         actors["Honeybee"] in squad.get("member_ids", [])]
@@ -573,6 +542,112 @@ def _source_pluto_anomaly_reinforcements(
         },
     ]
     return (waves if derive_reinforcements else []), queues
+
+
+def _source_saved_squad_selection(
+    scene: dict, side: int, specs: list[tuple[str, int, bool, bool]],
+    excluded_item_ids: set[int] | None = None,
+) -> list[int]:
+    """Mirror Unity GetSquadByComposition over captured saved-squad order."""
+    ships = {ship.get("entity_id"): ship for ship in scene.get("ships", [])
+        if is_int(ship.get("entity_id"), 1, (1 << 63) - 1)}
+    candidates = []
+    for squad in scene.get("squads", []):
+        order = squad.get("saved_squad_order")
+        saved_id = squad.get("saved_squad_id")
+        members = [ships.get(ship_id) for ship_id in squad.get("member_ids", [])]
+        alive = [ship for ship in members if ship is not None and ship.get("health", 0) > 0]
+        types = {ship.get("ship_type") for ship in alive}
+        if (squad.get("side") != side or
+                squad.get("item_id") in (excluded_item_ids or set()) or
+                not is_int(saved_id, 1, (1 << 63) - 1) or
+                not is_int(order, 0, (1 << 31) - 1) or
+                not alive or len(types) != 1):
+            continue
+        candidates.append((order, squad, next(iter(types)), len(alive)))
+    candidates.sort(key=lambda row: row[0])
+    if len({row[0] for row in candidates}) != len(candidates):
+        raise ValueError("Original campaign saved squad order is ambiguous")
+    ship_types = {"Honeybee": 14, "Hornet": 15, "Wasp": 21}
+    selected = []
+    selected_ids = set()
+    for name, requested, can_fewer, can_more in specs:
+        ship_type = ship_types.get(name)
+        matches = [row for row in candidates
+            if row[1]["item_id"] not in selected_ids and row[2] == ship_type]
+        chosen = next((row for row in matches if row[3] == requested), None)
+        if chosen is None and can_fewer:
+            chosen = next((row for row in matches if row[3] <= requested), None)
+        if chosen is None and can_more:
+            chosen = next((row for row in matches if row[3] >= requested), None)
+        if chosen is None:
+            continue
+        selected.append(chosen[1]["item_id"])
+        selected_ids.add(chosen[1]["item_id"])
+    return selected
+
+
+def _source_pluto_reinforcements_wave(scene: dict, player_side: int) -> list[dict]:
+    """Translate Pluto II's post-tutorial Bee wave from its source call."""
+    source_file = (Path(__file__).resolve().parents[2] /
+                   "Scripts/Levels/Level.Campaign.Pluto.cs")
+    source = source_file.read_text(encoding="utf-8")
+    start = source.find("public void Pluto2Reinforcements()")
+    end = source.find("public void Pluto3Pushback()", start)
+    if start < 0 or end < 0:
+        raise ValueError("Unity Pluto II source method boundaries are unavailable")
+    method = source[start:end]
+    marker = "LevelConstructor.SpawnShipsAndSquads(new List<SavedSquad>()"
+    blocks = []
+    cursor = 0
+    while (position := method.find(marker, cursor)) >= 0:
+        opening = method.find("{", position + len(marker))
+        if opening < 0:
+            raise ValueError("Unity Pluto II source squad list is malformed")
+        depth = 0
+        closing = None
+        for offset in range(opening, len(method)):
+            depth += (method[offset] == "{") - (method[offset] == "}")
+            if depth == 0:
+                closing = offset
+                break
+        if closing is None:
+            raise ValueError("Unity Pluto II source squad list is malformed")
+        block = method[opening + 1:closing]
+        specs = [(name, int(count), fewer == "true", more == "true")
+            for name, count, fewer, more in re.findall(
+                r"GetSquadByComposition\(this,\s*ConfigData\.ShipTypes\.(\w+),"
+                r"\s*(\d+)(?:,\s*(true|false))?(?:,\s*(true|false))?\)",
+                block,
+            )]
+        blocks.append(specs)
+        cursor = closing + 1
+    expected = [[("Scout", 1, False, False), ("Scout", 1, False, False),
+                 ("Gunship", 2, True, False), ("Gunship", 2, True, False)],
+                [("Honeybee", 1, False, False),
+                 ("Hornet", 3, True, False), ("Hornet", 3, True, False)]]
+    if blocks != expected:
+        raise ValueError("Unity Pluto II source squad composition changed")
+    normalized = re.sub(r"\s+", " ", method)
+    if "new Vector2(0, 316), StartingPositions[ConfigData.Configuration.AISide - 1]" not in normalized:
+        raise ValueError("Unity Pluto II reinforcement approach changed")
+    homes = scene.get("starting_positions")
+    if not isinstance(homes, list) or len(homes) != 2:
+        raise ValueError("Original Pluto II needs the source Bee starting position")
+    home = homes[2 - player_side]
+    if isinstance(home, dict):
+        home = [home.get("x"), home.get("y")]
+    if (not isinstance(home, list) or len(home) != 2 or
+            any(type(value) not in (int, float) or not math.isfinite(value)
+                for value in home)):
+        raise ValueError("Original Pluto II needs a finite source Bee starting position")
+    selected = _source_saved_squad_selection(scene, 3 - player_side, blocks[1])
+    return [{
+        "on_campaign_cue": "pluto_reinforcements_combat_ready",
+        "squad_item_ids": selected,
+        "spawn": [0, 316],
+        "entry": home,
+    }]
 
 
 def source_campaign_level_contract(scene: dict, level_contract: dict | None = None) -> dict:
@@ -663,6 +738,10 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
             raise ValueError("Original Pluto II requires its two authored player Scout squads")
         scout_ids = sorted(scouts)
         dialogue["scout_id"] = scout_ids[0][1]
+        if not (level_contract or {}).get("reinforcements"):
+            dialogue["reinforcements"] = _source_pluto_reinforcements_wave(
+                scene, player_side,
+            )
         kind = "pluto_reinforcements"
     elif mission_id == 9:
         # The Uranus I source script keeps one named Bumblebee in its third

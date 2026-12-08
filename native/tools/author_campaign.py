@@ -1237,17 +1237,24 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
             honeybees_and_hornets = (
                 len(combat) == 1 and
                 isinstance(combat[0].get("squad_item_ids"), list) and
-                len(combat[0]["squad_item_ids"]) == 3 and
+                1 <= len(combat[0]["squad_item_ids"]) <= 3 and
                 all(squad_id in source_squads and
                     source_squads[squad_id].get("side") == ai_side and
                     all(ship_id in source_ships for ship_id in
                         squad_members(source_squads[squad_id]))
                     for squad_id in combat[0]["squad_item_ids"]) and
-                sorted(
-                    sorted(source_ships[ship_id]["ship_type"] for ship_id in
-                           squad_members(source_squads[squad_id]))
-                    for squad_id in combat[0]["squad_item_ids"]
-                ) == [[14], [15, 15, 15], [15, 15, 15]]
+                source_types_in_order(
+                    source_wave_types(combat[0], source_squads, source_ships, ai_side),
+                    [14, 15, 15],
+                ) and all(
+                    (group == [14]) or
+                    (1 <= len(group) <= 3 and set(group) == {15})
+                    for group in [
+                        sorted(source_ships[ship_id]["ship_type"] for ship_id in
+                               squad_members(source_squads[squad_id]))
+                        for squad_id in combat[0]["squad_item_ids"]
+                    ]
+                )
             )
             homes = scene.get("starting_positions")
             home = (homes[ai_side - 1] if isinstance(homes, list)
