@@ -18,7 +18,7 @@ const {evaluationPolicy,monitoringPolicy,compatibleMonitoringStop,activeEvaluati
 const {ProgressHistory}=require('./experiment_hub_history');
 const {EvaluationHistory}=require('./experiment_hub_evaluation_history');
 const {validateCatalog,supportsDesign}=require('./experiment_hub_design_fields');
-const {validateEnvironmentArgs,resolveCurriculum,stripMetricLoggingArgs,stripMetricLoggingCurriculum,curriculumExtends}=require('./experiment_hub_bees_environment');
+const {validateEnvironmentArgs,resolveCurriculum,stripMetricLoggingArgs,stripMetricLoggingCurriculum}=require('./experiment_hub_bees_environment');
 const {SUITES:BEES_EVALUATION_SUITES,validateDefinition:validateBeesEvaluation,
     validateHistoricalOpponents}=require('./experiment_hub_bees_evaluation');
 const beesTrainerSettings=require('./experiment_hub_bees_hyperparameters');
@@ -1282,16 +1282,13 @@ function validateBeesContinuation(parent,frozen,machines=[]) {
             !entry.compatible_opponent_runtimes.includes(previousPins.runtime_version))
             throw Error('Bees checkpoint upgrade requires the original connected learner and an installed compatible policy ABI.');
     }
-    if(parent.frozen_parameters?.curriculum||frozen.curriculum) {
-        const old=parent.frozen_parameters;
-        if(!old?.curriculum||!frozen.curriculum||
-            !curriculumExtends(
-                resolveCurriculum(stripMetricLoggingArgs(old.environment_args??[]),
-                    stripMetricLoggingCurriculum(old.curriculum)),
-                resolveCurriculum(stripMetricLoggingArgs(frozen.environment_args??[]),
-                    stripMetricLoggingCurriculum(frozen.curriculum))))
-            throw Error('Bees checkpoint continuation may extend the curriculum but cannot rewrite existing stages.');
-    }
+    // The coordinator can queue successors before their parent checkpoint
+    // exists, and final_progress is observational, not a checkpoint receipt.
+    // Keep curriculum mode stable here; the native adapter and trainer
+    // compare the experienced prefix using the verified checkpoint step
+    // before staging any resumed optimizer state.
+    if(Boolean(previousPins.curriculum)!==Boolean(frozen.curriculum))
+        throw Error('Bees checkpoint continuation must preserve curriculum mode.');
     if((parent.frozen_parameters?.wan_actors||0)>0||
         (frozen.wan_actors||0)>0) {
         if(!(parent.frozen_parameters?.wan_actors>0&&frozen.wan_actors>0)||
