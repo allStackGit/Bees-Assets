@@ -99,6 +99,90 @@ class _StepSharedWriter:
         return metadata,tuple(descriptors)
 
 
+class _ArenaStepSlabs:
+    """Partition the existing worker slab, not allocate a slab per arena.
+
+    A matching arena action reply acknowledges that the collector copied
+    that region. Other arenas can decode and publish while it is retained.
+    Large frames use the existing pipe fallback rather than overwrite a
+    neighboring region or wait for its actions.
+    """
+
+    def __init__(self, shared, arena_count):
+        from bees_arena_rpc import MAX_ARENAS
+
+        if type(arena_count) is not int or not 1 <= arena_count <= MAX_ARENAS:
+            raise ValueError("Invalid shared arena count.")
+        self.slot_bytes = (_STEP_SHARED_BYTES // arena_count) & ~7
+        self.storage = memoryview(shared).cast("B")
+        self.writers = [
+            _StepSharedWriter(self.storage[i*self.slot_bytes:(i+1)*self.slot_bytes])
+            for i in range(arena_count)
+        ]
+        self.current = None
+        self.pending = {}
+
+    def observations(self, count, width):
+        return (self.current.observations(count, width)
+                if self.current is not None else None)
+
+    def decode(self, codec, boundary, request):
+        if self.current is not None or boundary.arena in self.pending:
+            raise RuntimeError("Arena observation slab still owns a frame.")
+        writer = self.writers[boundary.arena]
+        self.current = writer
+        writer.begin()
+        try:
+            decoded = codec.decode(boundary, request)
+        finally:
+            writer.active = False
+            self.current = None
+        self.pending[boundary.arena] = boundary
+        return decoded
+
+    def encode(self, boundary, payload):
+        if self.pending.get(boundary.arena) != boundary:
+            raise RuntimeError("Arena observation slab identity changed.")
+        return self.writers[boundary.arena].encode(payload)
+
+    def retire(self, boundary):
+        if self.pending.get(boundary.arena) != boundary:
+            raise RuntimeError("Invalid arena observation acknowledgement.")
+        del self.pending[boundary.arena]
+
+
+def decode_arena_step_packet(name, payload, shared, generation, arena_count):
+    """Collector-side decode, retaining independent trajectory-owned arrays."""
+    from bees_arena_rpc import ArenaBoundary, MAX_ARENAS
+
+    if name not in ("ARENA_STEP", "ARENA_STEP_SHARED"):
+        raise ValueError("Not an arena step packet.")
+    token, boundary, *body = payload
+    if (token != generation or type(boundary) is not ArenaBoundary
+            or type(arena_count) is not int or not 1 <= arena_count <= MAX_ARENAS
+            or not 0 <= boundary.arena < arena_count
+            or boundary.sequence <= 0 or boundary.epoch < 0):
+        raise RuntimeError("Invalid or retired arena step identity.")
+    if name == "ARENA_STEP":
+        result, = body
+        return boundary, result
+
+    metadata, descriptors = body
+    slot_bytes = (_STEP_SHARED_BYTES // arena_count) & ~7
+    if (not isinstance(descriptors, tuple)
+            or any(not isinstance(pair, tuple) or len(pair) != 2
+                   or any(type(v) is not int for v in pair)
+                   or not 0 <= pair[0] <= pair[0]+pair[1] <= slot_bytes
+                   for pair in descriptors)
+            or not _STEP_SHARED_MIN_BYTES <= sum(size for _, size in descriptors) <= slot_bytes):
+        raise RuntimeError("Invalid arena shared step descriptors.")
+    start = boundary.arena * slot_bytes
+    with memoryview(shared).cast("B") as source:
+        buffers = [bytearray(source[start+offset:start+offset+size])
+                   for offset, size in descriptors]
+    return boundary, pickle.loads(metadata, buffers=buffers)
+
+
 def _install_native_float_observations(shared_writer=None):
     """Decode native packed protobuf float vectors without boxing every scalar."""
     import math
@@ -241,8 +325,71 @@ def _install_loopback_rpc_server():
     rpc_communicator.RpcCommunicator.create_server = create_server
 
 
+def _install_arena_rpc_server(arena_count):
+    from bees_arena_rpc import ArenaRpcServer
+    from mlagents_envs import rpc_communicator
+
+    def create_server(self):
+        self.check_port(self.port)
+        try:
+            server = ArenaRpcServer(self.port, arena_count)
+            self.server = server
+            self.unity_to_external = server
+            self.is_open = True
+        except Exception as exc:
+            raise rpc_communicator.UnityWorkerInUseException(self.worker_id) from exc
+
+    rpc_communicator.RpcCommunicator.create_server = create_server
+
+
+def _run_arena_frames(conn, steps, env, stats, frame, server, worker_id,
+                      generation, timer_interval):
+    """Service ready actions and received observations without env.step()."""
+    from bees_arena_rpc import ArenaFrameCodec
+    from mlagents_envs.timers import get_timer_root, reset_timers
+
+    codec = ArenaFrameCodec(env, stats, server.arena_count)
+    count = 0
+    while True:
+        ready = wait((conn, server.reader))
+        if conn in ready:
+            command, payload = conn.recv()
+            if command == "CLOSE":
+                return
+            if command == "ARENA_ACTION":
+                token, boundary, actions = payload
+                if token != generation or frame.pending.get(boundary.arena) != boundary:
+                    raise RuntimeError("Invalid arena action generation.")
+                response = codec.encode(boundary, actions)
+                frame.retire(boundary)
+                server.reply(boundary, response)
+            elif command == "BEHAVIOR_SPECS":
+                conn.send((command, worker_id, env.behavior_specs))
+            else:
+                # Process-wide reset, resize and parameter publication
+                # require a negotiated control barrier, not an arbitrary
+                # side-channel update on one concurrent action reply.
+                raise RuntimeError("Unsupported tagged arena control: " + command)
+        if server.reader in ready:
+            boundary, request = server.receive()
+            result, env_stats = frame.decode(codec, boundary, request)
+            count += 1
+            sampled = count % timer_interval == 0
+            payload = (result, get_timer_root() if sampled else None, env_stats)
+            encoded = frame.encode(boundary, payload)
+            if encoded is None:
+                steps.send(("ARENA_STEP", worker_id, (generation, boundary, payload)))
+            else:
+                metadata, descriptors = encoded
+                steps.send(("ARENA_STEP_SHARED", worker_id,
+                            (generation, boundary, metadata, descriptors)))
+            if sampled:
+                reset_timers()
+
+
 def communicator(conn, steps, factory_bytes, worker_id, engine_config,
-                 analytics_messages, log_level, timer_interval, shared, generation):
+                 analytics_messages, log_level, timer_interval, shared, generation,
+                 arena_count=0):
     # Halifax uses the patched native wheel. Hub remote actors supply
     # a separately provisioned official low-thread wheel, loaded only
     # in this process before any ML-Agents imports.
@@ -259,11 +406,15 @@ def communicator(conn, steps, factory_bytes, worker_id, engine_config,
     from mlagents_envs.timers import get_timer_root, reset_timers
 
     logging_util.set_log_level(log_level)
-    frame=_StepSharedWriter(shared)
+    frame=(_ArenaStepSlabs(shared, arena_count) if arena_count
+           else _StepSharedWriter(shared))
     _install_native_float_observations(frame)
-    _install_in_process_rpc_mailbox()
-    if private_grpc:
-        _install_loopback_rpc_server()
+    if arena_count:
+        _install_arena_rpc_server(arena_count)
+    else:
+        _install_in_process_rpc_mailbox()
+        if private_grpc:
+            _install_loopback_rpc_server()
     logger = logging_util.get_logger(__name__)
     env = None
     try:
@@ -292,6 +443,30 @@ def communicator(conn, steps, factory_bytes, worker_id, engine_config,
         count = 0
         while True:
             command, payload = conn.recv()
+            if arena_count and command == "START_TAGGED":
+                from mlagents_envs.communicator_objects.unity_message_pb2 import UnityMessageProto
+                from bees_arena_rpc import PROTOCOL_VERSION
+
+                if not env._is_first_message or env._env_state:
+                    raise RuntimeError("Tagged negotiation must precede the first Unity reset.")
+                server = env._communicator.server
+                parameters.set_float_parameter("bees_arena_protocol_version",
+                                               float(PROTOCOL_VERSION))
+                message = UnityMessageProto()
+                message.header.status = 200
+                message.unity_input.CopyFrom(env._generate_reset_input())
+                # The second vendor initialization RPC is already pending.
+                # Release it with the normal RESET and negotiated protocol;
+                # the first observations arrive as independent tagged RPCs.
+                server.enable_tagged()
+                server.parent_conn.send(message)
+                env._is_first_message = False
+                conn.send((command, worker_id, generation))
+                _run_arena_frames(conn, steps, env, stats, frame, server,
+                                  worker_id, generation, timer_interval)
+                break
+            if arena_count and command in ("STEP", "RESET"):
+                raise RuntimeError("Tagged Unity communicator requires START_TAGGED.")
             if command == "STEP":
                 for name, actions in payload.items():
                     env.set_actions(name, actions)
@@ -341,6 +516,14 @@ def communicator(conn, steps, factory_bytes, worker_id, engine_config,
     finally:
         try:
             if env is not None:
+                if arena_count:
+                    rpc = env._communicator
+                    if rpc.is_open:
+                        # Do not send an untagged quit on an active arena
+                        # transport. Close outstanding RPCs before the vendor
+                        # environment reaps the player.
+                        rpc.server.stop(0)
+                        rpc.is_open = False
                 env.close()
         finally:
             conn.close()
