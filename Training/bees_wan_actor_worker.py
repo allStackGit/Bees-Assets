@@ -4005,6 +4005,10 @@ def _drain_inflight_without_training(manager: Any, worker_offset: int, timeout_s
         finish()
     deadline = time.monotonic() + timeout_seconds
     responses = []
+    slots = getattr(manager, "_bees_scheduling_slots", None)
+    if slots is not None:
+        return manager._bees_drain_arena_steps(
+            worker_offset, timeout_seconds, retain_completed=retain_completed)
     while any(worker.waiting for worker in manager.env_workers):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -5527,6 +5531,11 @@ class ActorSession:
                 parameters[prefix + "high"] = ConstantSettings(value=float(high))
             # Publish only after the complete action policy cohort is installed.
             self.manager._bees_policy_telemetry_parameters = parameters
+            # Tagged players have one parameter channel per process, not
+            # per scheduling slot. Publish after all old actions drained.
+            publish = getattr(self.manager, "_bees_publish_policy_telemetry", None)
+            if publish is not None:
+                publish(parameters)
         self.policy_epoch = int(state.get("policy_epoch", self.policy_epoch))
         self._state_changed.clear()
         self._stale.clear()
