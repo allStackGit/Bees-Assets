@@ -763,10 +763,12 @@ def write_launchers(output: Path, binary_name: str,
                 'if not defined BEES_NATIVE_REMOTE_SIDE_TOKENS if not defined BEES_NATIVE_REMOTE_SIDE_TOKENS_FILE (echo Set commander token JSON or BEES_NATIVE_REMOTE_SIDE_TOKENS_FILE 1>&2 & popd & exit /b 2)\n' +
                 'if "%~1"=="" (echo Usage: %~nx0 PACKAGED-RUN-JSON 1>&2 & popd & exit /b 2)\n' +
                 'if not "%~2"=="" (echo Expected exactly one run JSON path 1>&2 & popd & exit /b 2)\n' +
-                'if not exist "%~1" (echo Missing native run configuration 1>&2 & popd & exit /b 2)\n' +
+                'set "BEES_RUN_CONFIG=%~1"\n' +
+                'if not "%BEES_RUN_CONFIG:~1,1%"==":" if not "%BEES_RUN_CONFIG:~0,2%"=="\\\\" set "BEES_RUN_CONFIG=%BEES_CALLER_DIR%\\%BEES_RUN_CONFIG%"\n' +
+                'if not exist "%BEES_RUN_CONFIG%" (echo Missing native run configuration 1>&2 & popd & exit /b 2)\n' +
                 'if not defined BEES_NATIVE_SERVER_OUTPUT_DIR set "BEES_NATIVE_SERVER_OUTPUT_DIR=%BEES_SAVE%\\servers\\hosted"\n' +
                 'if not exist "%BEES_NATIVE_SERVER_OUTPUT_DIR%" mkdir "%BEES_NATIVE_SERVER_OUTPUT_DIR%"\n' +
-                f'".\\{server_binary}" serve "%~1" ' +
+                f'".\\{server_binary}" serve "%BEES_RUN_CONFIG%" ' +
                 '--output-dir "%BEES_NATIVE_SERVER_OUTPUT_DIR%"\n' + windows_finish,
                 encoding="utf-8", newline="\r\n",
             )
@@ -775,20 +777,27 @@ def write_launchers(output: Path, binary_name: str,
             launcher.write_text(
                 "#!/bin/sh\n"
                 "set -eu\n"
+                'caller_dir="$PWD"\n'
                 'cd "$(dirname "$0")"\n'
                 ': "${BEES_NATIVE_REMOTE_LISTEN:?Set BEES_NATIVE_REMOTE_LISTEN to the host TCP address}"\n'
                 'if [ -z "${BEES_NATIVE_REMOTE_SIDE_TOKENS:-}" ] && [ -z "${BEES_NATIVE_REMOTE_SIDE_TOKENS_FILE:-}" ]; then\n'
                 '  echo "Set BEES_NATIVE_REMOTE_SIDE_TOKENS_FILE or BEES_NATIVE_REMOTE_SIDE_TOKENS" >&2\n'
                 '  exit 2\n'
                 'fi\n'
-                + linux_save_root +
-                'if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then\n'
+                'if [ "$#" -ne 1 ]; then\n'
                 '  printf "Usage: %s PACKAGED-RUN-JSON\\n" "$0" >&2\n'
+                '  exit 2\n'
+                'fi\n'
+                'run_config="$1"\n'
+                'case "$run_config" in /*) ;; *) run_config="$caller_dir/$run_config" ;; esac\n'
+                + linux_save_root +
+                'if [ ! -f "$run_config" ]; then\n'
+                '  echo "Missing native run configuration" >&2\n'
                 '  exit 2\n'
                 'fi\n'
                 'run="${BEES_NATIVE_SERVER_OUTPUT_DIR:-$save/servers/hosted}"\n'
                 'mkdir -p "$run"\n'
-                f'exec "./{server_binary}" serve "$1" ' +
+                f'exec "./{server_binary}" serve "$run_config" ' +
                 '--output-dir "$run"\n',
                 encoding="utf-8", newline="\n",
             )
@@ -807,10 +816,12 @@ def write_launchers(output: Path, binary_name: str,
                 'if "%~1"=="" (echo Usage: %~nx0 PACKAGED-CAMPAIGN-JSON MISSION-ID 1>&2 & popd & exit /b 2)\n' +
                 'if "%~2"=="" (echo A campaign mission ID is required 1>&2 & popd & exit /b 2)\n' +
                 'if not "%~3"=="" (echo Expected one catalog and mission ID 1>&2 & popd & exit /b 2)\n' +
-                'if not exist "%~1" (echo Native campaign catalog not found 1>&2 & popd & exit /b 2)\n' +
+                'set "BEES_CATALOG=%~1"\n' +
+                'if not "%BEES_CATALOG:~1,1%"==":" if not "%BEES_CATALOG:~0,2%"=="\\\\" set "BEES_CATALOG=%BEES_CALLER_DIR%\\%BEES_CATALOG%"\n' +
+                'if not exist "%BEES_CATALOG%" (echo Native campaign catalog not found 1>&2 & popd & exit /b 2)\n' +
                 'if not defined BEES_NATIVE_SERVER_OUTPUT_DIR set "BEES_NATIVE_SERVER_OUTPUT_DIR=%BEES_SAVE%\\campaigns\\%~n1"\n' +
                 'if not exist "%BEES_NATIVE_SERVER_OUTPUT_DIR%" mkdir "%BEES_NATIVE_SERVER_OUTPUT_DIR%"\n' +
-                f'".\\{server_binary}" campaign "%~1" ' +
+                f'".\\{server_binary}" campaign "%BEES_CATALOG%" ' +
                 '--output-dir "%BEES_NATIVE_SERVER_OUTPUT_DIR%" --mission "%~2" --serve\n' +
                 windows_finish,
                 encoding="utf-8", newline="\r\n",
@@ -820,17 +831,24 @@ def write_launchers(output: Path, binary_name: str,
             launcher.write_text(
                 "#!/bin/sh\n"
                 "set -eu\n"
+                'caller_dir="$PWD"\n'
                 'cd "$(dirname "$0")"\n'
                 ': "${BEES_NATIVE_REMOTE_LISTEN:?Set native LAN listen address}"\n'
                 'if [ -z "${BEES_NATIVE_REMOTE_SIDE_TOKENS:-}" ] && [ -z "${BEES_NATIVE_REMOTE_SIDE_TOKENS_FILE:-}" ]; then\n'
                 '  echo "Set native commander credential JSON or private token file" >&2\n'
                 '  exit 2\n'
                 'fi\n'
-                'if [ "$#" -ne 2 ] || [ ! -f "$1" ]; then\n'
+                'if [ "$#" -ne 2 ]; then\n'
                 '  echo "Usage: $0 PACKAGED-CAMPAIGN-JSON MISSION-ID" >&2\n'
                 '  exit 2\n'
                 'fi\n'
-                'catalog="$1"; mission="$2"\n'
+                'catalog="$1"\n'
+                'case "$catalog" in /*) ;; *) catalog="$caller_dir/$catalog" ;; esac\n'
+                'if [ ! -f "$catalog" ]; then\n'
+                '  echo "Native campaign catalog not found" >&2\n'
+                '  exit 2\n'
+                'fi\n'
+                'mission="$2"\n'
                 + linux_save_root +
                 'default="$save/campaigns/$(basename "$catalog" .json)"\n'
                 'run="${BEES_NATIVE_SERVER_OUTPUT_DIR:-$default}"\n'
