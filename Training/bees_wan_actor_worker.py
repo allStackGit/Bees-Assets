@@ -3974,16 +3974,22 @@ def _remap_manager_initial_steps(manager: Any, worker_offset: int) -> None:
     manager.first_step_infos = [
         _remap_step(step, worker_offset) for step in manager.first_step_infos
     ]
-    for worker in manager.env_workers:
+    slots = getattr(manager, "_bees_scheduling_slots", None)
+    for worker in manager.env_workers if slots is None else slots():
         worker.previous_step = _remap_step(worker.previous_step, worker_offset)
 
 
 def _remap_completed_steps(manager: Any, steps: Sequence[Any], worker_offset: int) -> List[Any]:
     mapped = []
+    arena_slot = getattr(manager, "_bees_step_slot", None)
     for step in steps:
         global_step = _remap_step(step, worker_offset)
         mapped.append(global_step)
-        manager.env_workers[int(step.worker_id)].previous_step = global_step
+        # Only the scheduling slot that produced this observation owns
+        # its previous action. Broker and global agent IDs remain player IDs.
+        slot = (manager.env_workers[int(step.worker_id)] if arena_slot is None
+                else arena_slot(step))
+        slot.previous_step = global_step
     return mapped
 
 
