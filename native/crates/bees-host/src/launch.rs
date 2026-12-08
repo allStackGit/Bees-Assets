@@ -13432,10 +13432,11 @@ fn run_menu(
     let catalog: battle_catalog::BattleCatalog = serde_json::from_slice(
         &fs::read(catalog_path)?
     )?;
-    if let Some(side) = catalog.battles.iter().find_map(|entry|
-        entry.mission.as_ref().map(|mission| mission.player_side)
-    ) {
-        let progress = catalog.load_progress(output_root)?;
+    let progress = catalog.load_progress(output_root)?;
+    if let Some(side) = catalog.battles.get(campaign_menu_focus(&catalog, &progress))
+        .and_then(|entry| entry.mission.as_ref())
+        .map(|mission| mission.player_side)
+    {
         let profile_root = career_saves::profile_root(output_root)
             .map(Path::to_owned)
             .unwrap_or_else(|| default_native_user_save_root(
