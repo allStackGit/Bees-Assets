@@ -543,10 +543,18 @@ internal sealed class RlMlAgentsArenaExchange : IRlOwnedArenaExchange
 
     internal bool PollReset()
     {
-        _poll();
+        bool completed = _poll();
         ulong reset = _resetFrame();
         if (reset == _seenReset)
+        {
+            // Another arena may already have published observations
+            // while the preceding exchange was outstanding. Send that
+            // frame immediately when the channel becomes free, before
+            // running the next sweep of local physics and scripts.
+            if (completed && !Closed)
+                Flush();
             return false;
+        }
         _seenReset = reset;
         foreach (var entry in _obligations.Values)
         {
