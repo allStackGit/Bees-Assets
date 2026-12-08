@@ -267,7 +267,7 @@ def native_game_run(
     contract = dict(contract)
     source_mission = scene.get("source_level_options_id")
     if ("campaign_dialogue" not in contract or
-            (source_mission == 8 and "survival" not in contract) or
+            (source_mission in (3, 8) and "survival" not in contract) or
             (source_mission in (0, 1, 2) and not contract.get("reinforcements")) or
             (source_mission == 0 and not contract.get("scripted_queues"))):
         for field, value in source_campaign_level_contract(scene, contract).items():
@@ -301,7 +301,7 @@ def native_game_run(
         # first HiveMind command until their original narrative/event
         # release. The catalog's ID/map are source-authored, not inferred
         # from the Level name or a synthetic mission template.
-        deferred_original_missions = {1: 0, 2: 0, 4: 1, 9: 3, 10: 3, 11: 3}
+        deferred_original_missions = {1: 0, 2: 0, 3: 0, 4: 1, 9: 3, 10: 3, 11: 3}
         mission_id = scene.get("source_level_options_id")
         if (scene.get("activate_hivemind") is not False or
                 hivemind is None or
@@ -838,6 +838,11 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
         if len(protected) != 1 or not is_int(protected[0], 1, (1 << 63) - 1):
             raise ValueError("Original Pluto IV needs one authored player HumanTarget")
         dialogue["protected_ship_id"] = protected[0]
+        officer_bits = {18: 1, 12: 2, 13: 4, 7: 8}
+        dialogue["speaker_mask"] = 0
+        for ship in scene.get("ships", []):
+            if ship.get("side") == player_side:
+                dialogue["speaker_mask"] |= officer_bits.get(ship.get("ship_type"), 0)
         kind = "pluto_evacuation"
     elif mission_id == 6:
         # The source ending checks persistent CurrentShips ownership. This
@@ -927,6 +932,21 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
         derived["scripted_queues"] = scripted_queues
     if mission_id == 8 and not (level_contract or {}).get("survival"):
         derived["survival"] = objective
+    if mission_id == 3 and not (level_contract or {}).get("survival"):
+        source_file = (Path(__file__).resolve().parents[2] /
+                       "Scripts/Levels/Level.Campaign.Pluto.cs")
+        source_text = source_file.read_text(encoding="utf-8")
+        durations = re.findall(
+            r"float\s+endTime\s*=\s*Time\.time\s*\+\s*([0-9]+(?:\.[0-9]+)?)f\s*;",
+            source_text,
+        )
+        if "public void Pluto4BluerPastures()" not in source_text or "300.49" not in durations:
+            raise ValueError("Unity Pluto IV source evacuation duration changed")
+        derived["survival"] = {
+            "defending_side": player_side,
+            "protected_ship_id": dialogue["protected_ship_id"],
+            "seconds": float(durations[durations.index("300.49")]),
+        }
     return derived
 
 
