@@ -503,6 +503,7 @@ internal static class NativePhysicalSceneExporter
         public SourceActiveMiningCommand initial_mining_command;
         public SourceActivePatrolCommand initial_patrol_command;
         public SourceActiveHoldCommand initial_hold_command;
+        public SourceActiveScoutingCommand initial_scouting_command;
         public bool initial_scripted_queue_repeat;
         public List<SourceScriptedCommand> initial_scripted_queue =
             new List<SourceScriptedCommand>();
@@ -592,6 +593,15 @@ internal static class NativePhysicalSceneExporter
     {
         public long command_id;
         public SourceTimerState timeout;
+    }
+
+    [Serializable]
+    private sealed class SourceActiveScoutingCommand
+    {
+        public long command_id;
+        public SourceTimerState command_poll, timeout, beacon_poll, after_sighting;
+        public bool found_ships, has_timeout;
+        public List<long> scout_ids = new List<long>();
     }
 
     [Serializable]
@@ -702,7 +712,7 @@ internal static class NativePhysicalSceneExporter
     [Serializable]
     private sealed class PhysicalScene
     {
-        public int schema_version = 58;
+        public int schema_version = 59;
         public SourceTargetingContext targeting_context;
         public int source_frame_count = Time.frameCount;
         // Stage.Pool.ItemCount is the source's shared next-identity
@@ -1482,6 +1492,8 @@ internal static class NativePhysicalSceneExporter
                     active.CommandType == ConfigData.CommandTypes.Patrol;
                 bool isHold = active is Hold &&
                     active.CommandType == ConfigData.CommandTypes.Hold;
+                bool isScouting = active is Scouting &&
+                    active.CommandType == ConfigData.CommandTypes.Scouting;
                 bool isUncreditedRandomMove = isRandomMove && active.OutcomeId == 0;
                 MoveToPoint honeybeeOpeningMove = active as MoveToPoint;
                 Vector2 honeybeeOpeningDestination = honeybeeOpeningMove != null
@@ -1504,9 +1516,9 @@ internal static class NativePhysicalSceneExporter
                 bool hasQueueState = squad.HasCommandQueue ||
                     squad.CommandQueue.Count > 0 || squad.CommandQueueEmptyAction != null;
                 if (!squad.HasCommand || active == null || active.IsDead || active.IsFinalized ||
-                    (!isPointMove && !isRandomMove && !isAggressive && !isCircle && !isClosestFriendly && !isGuard && !isCharge && !isBombingRun && !isMining && !isPatrol && !isHold) || active.IsHiveMindCommand ||
+                    (!isPointMove && !isRandomMove && !isAggressive && !isCircle && !isClosestFriendly && !isGuard && !isCharge && !isBombingRun && !isMining && !isPatrol && !isHold && !isScouting) || active.IsHiveMindCommand ||
                     active.ItemId <= 0 || active.OutcomeId != 0 ||
-                    (!(isUncreditedRandomMove || isAggressive || isCircle || isClosestFriendly || isGuard || isCharge || isBombingRun || isMining || isPatrol || isHold) &&
+                    (!(isUncreditedRandomMove || isAggressive || isCircle || isClosestFriendly || isGuard || isCharge || isBombingRun || isMining || isPatrol || isHold || isScouting) &&
                         (active.HasStoredOutcomeRecord || active.HasShootingStrategy)) ||
                     (isAggressive || isCircle || isCharge || isBombingRun
                         ? (!active.HasEnemy || active.EnemySquad == null || active.EnemySquad.IsDead ||
@@ -1517,18 +1529,18 @@ internal static class NativePhysicalSceneExporter
                         (!squad.IsUserControlled || !squad.CanAcceptUserInput)) ||
                     (hasQueueState && !canContinueScriptedQueue) ||
                     (active.CommandTimer == null && !isHold) || active.TimeoutTimer == null ||
-                    (!isHold && (active.CommandTimer == null || active.CommandTimer.Action == null ||
+                    (!(isHold || isScouting) && (active.CommandTimer == null || active.CommandTimer.Action == null ||
                     (active.CommandTimer.IsCanceled && !isMining) ||
                     !IsFinite(active.CommandTimer.Length) || active.CommandTimer.Length <= 0f ||
                     !IsFinite(active.CommandTimer.Elapsed) || active.CommandTimer.Elapsed < 0f ||
                     !active.CommandTimer.IsRecurring)) ||
-                    (!isAggressive && !isCircle && !isGuard && !isBombingRun && !isMining && !isPatrol && (active.TimeoutTimer.Action == null ||
+                    (!isAggressive && !isCircle && !isGuard && !isBombingRun && !isMining && !isPatrol && !isScouting && (active.TimeoutTimer.Action == null ||
                         active.TimeoutTimer.IsCanceled ||
                         !IsFinite(active.TimeoutTimer.Length) || active.TimeoutTimer.Length <= 0f ||
                         !IsFinite(active.TimeoutTimer.Elapsed) || active.TimeoutTimer.Elapsed < 0f ||
                         active.TimeoutTimer.IsRecurring)))
                     throw new InvalidOperationException(
-                        "Only active MoveToPoint, MoveToRandom, Aggressive, CircleSquad, ClosestFriendly, Guard, Charge, BombingRun, Mining, Patrol, or Hold commands with representable state can be imported: " + squad.ItemId);
+                        "Only active MoveToPoint, MoveToRandom, Aggressive, CircleSquad, ClosestFriendly, Guard, Charge, BombingRun, Mining, Patrol, Hold, or Scouting commands with representable state can be imported: " + squad.ItemId);
                 if (isAggressive)
                 {
                     Aggressive aggressive = (Aggressive)active;
@@ -1817,6 +1829,75 @@ internal static class NativePhysicalSceneExporter
                             start_immediate = active.TimeoutTimer.StartImmediate,
                         },
                     };
+                }
+                else if (isScouting)
+                {
+                    Scouting scouting = (Scouting)active;
+                    List<long> scoutIds = scouting.CopyNativeScoutIds();
+                    bool hasTimeout = !active.TimeoutTimer.IsCanceled;
+                    if (active.CommandTimer.IsCanceled || !active.CommandTimer.IsRecurring ||
+                        Mathf.Abs(active.CommandTimer.Length - 5f) > 0.001f ||
+                        (hasTimeout && (active.TimeoutTimer.Action == null ||
+                            active.TimeoutTimer.IsRecurring ||
+                            Mathf.Abs(active.TimeoutTimer.Length - 300f) > 0.001f)) ||
+                        (scouting.NativeFoundShips != !hasTimeout) ||
+                        ((scoutIds.Count > 0) != scouting.NativeHasBeaconTimer))
+                        throw new InvalidOperationException(
+                            "Scouting command has an unrepresentable timer or Scout roster: " + squad.ItemId);
+                    SourceActiveScoutingCommand capture = new SourceActiveScoutingCommand {
+                        command_id = active.ItemId,
+                        found_ships = scouting.NativeFoundShips,
+                        has_timeout = hasTimeout,
+                        scout_ids = scoutIds,
+                        command_poll = new SourceTimerState {
+                            length_seconds = active.CommandTimer.Length,
+                            elapsed_seconds = active.CommandTimer.Elapsed,
+                            recurring = active.CommandTimer.IsRecurring,
+                            canceled = active.CommandTimer.IsCanceled,
+                            start_immediate = active.CommandTimer.StartImmediate,
+                        },
+                    };
+                    if (hasTimeout)
+                    {
+                        capture.timeout = new SourceTimerState {
+                            length_seconds = active.TimeoutTimer.Length,
+                            elapsed_seconds = active.TimeoutTimer.Elapsed,
+                            recurring = active.TimeoutTimer.IsRecurring,
+                            canceled = active.TimeoutTimer.IsCanceled,
+                            start_immediate = active.TimeoutTimer.StartImmediate,
+                        };
+                    }
+                    if (scouting.NativeHasBeaconTimer)
+                    {
+                        ScaledTimer timer = scouting.NativeBeaconTimer;
+                        if (timer.Action == null || timer.IsCanceled || !timer.IsRecurring ||
+                            Mathf.Abs(timer.Length - ConfigData.MinimumDelayPerBeacon) > 0.001f)
+                            throw new InvalidOperationException(
+                                "Scouting beacon timer is not representable: " + squad.ItemId);
+                        capture.beacon_poll = new SourceTimerState {
+                            length_seconds = timer.Length,
+                            elapsed_seconds = timer.Elapsed,
+                            recurring = timer.IsRecurring,
+                            canceled = timer.IsCanceled,
+                            start_immediate = timer.StartImmediate,
+                        };
+                    }
+                    if (scouting.NativeFoundShips)
+                    {
+                        ScaledTimer timer = scouting.NativeEndCommandTimer;
+                        if (timer.Action == null || timer.IsCanceled || timer.IsRecurring ||
+                            Mathf.Abs(timer.Length - 5f) > 0.001f)
+                            throw new InvalidOperationException(
+                                "Scouting sighting timer is not representable: " + squad.ItemId);
+                        capture.after_sighting = new SourceTimerState {
+                            length_seconds = timer.Length,
+                            elapsed_seconds = timer.Elapsed,
+                            recurring = timer.IsRecurring,
+                            canceled = timer.IsCanceled,
+                            start_immediate = timer.StartImmediate,
+                        };
+                    }
+                    sourceSquad.initial_scouting_command = capture;
                 }
                 else
                 {

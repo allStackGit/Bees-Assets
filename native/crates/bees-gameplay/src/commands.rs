@@ -151,6 +151,13 @@ pub struct NativeSquadImportOrder {
     pub members: Vec<SquadFormationMember>,
 }
 
+#[derive(Clone)]
+pub struct NativeScoutingInitialState {
+    pub scout_ids: Vec<i64>,
+    pub beacon_timer: Option<ScaledTimer>,
+    pub after_sighting: Option<ScaledTimer>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NativeScoutingContext {
     pub max_sight: f32,
@@ -1488,6 +1495,69 @@ impl NativeSquadCommandDirector {
             mining: None,
             heal: None,
             scouting: None,
+            full_retreat: None,
+            member_ids: squad.members.clone(),
+            movement_route_unavailable: false,
+        });
+        self.measurements.activated += 1;
+        self.measurements.peak_active = self.measurements.peak_active.max(self.active.len());
+        Ok(())
+    }
+
+    pub(crate) fn restore_imported_scouting_command(
+        &mut self,
+        roster: &NativeSquadRoster,
+        world: &CombatWorld,
+        order: NativeSquadOrder<'_>,
+        sequence: u64,
+        shooting: StrategyIdentity,
+        command_poll: ScaledTimer,
+        timeout: Option<ScaledTimer>,
+        state: NativeScoutingInitialState,
+        max_random_distance: f32,
+    ) -> Result<(), GameCommandError> {
+        let squad = roster.get(order.owner).ok_or(GameCommandError::InvalidSquad)?;
+        if self.active.contains_key(&order.owner) || sequence == u64::MAX ||
+            squad.members.is_empty() || order.members.len() != squad.members.len() ||
+            !order.members.iter().zip(&squad.members).all(|(member, &id)|
+                member.ship_id == id
+            ) || !command_poll.valid_recovery() || command_poll.canceled ||
+            !command_poll.recurring || (command_poll.length_seconds - 5.0).abs() > 0.001 ||
+            timeout.is_some_and(|timer| !timer.valid_recovery() || timer.canceled ||
+                timer.recurring || (timer.length_seconds - 300.0).abs() > 0.001) ||
+            (timeout.is_some() == state.after_sighting.is_some()) {
+            return Err(GameCommandError::InvalidCombatSnapshot);
+        }
+        let scouting = ScoutingRun::restore_imported(
+            world, order, max_random_distance, state,
+        )?;
+        let selection = NativeCommandSelection::local(
+            NativeLocalCommandIdentity {
+                source: NativeLocalCommandSource::Scripted,
+                sequence,
+            },
+            LocalCommandKind::Scouting,
+            shooting,
+        )?;
+        self.active.insert(order.owner, ActiveNativeCommand {
+            targeting: None,
+            selected_enemy: None,
+            preferred_weapon_enemy: None,
+            bombard_map_object: None,
+            selection,
+            timeout,
+            command_poll: Some(command_poll),
+            patrol: None,
+            following: None,
+            circle: None,
+            swipe: None,
+            in_and_out: None,
+            aggressive: None,
+            bombing: None,
+            charge: None,
+            mining: None,
+            heal: None,
+            scouting: Some(scouting),
             full_retreat: None,
             member_ids: squad.members.clone(),
             movement_route_unavailable: false,

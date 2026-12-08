@@ -78,7 +78,7 @@ mod saved_squad_formation;
 mod native_squad_merge;
 pub use saved_squad_formation::{NativeSavedSquadFormation, NativeSquadFormationKind};
 
-const SNAPSHOT_VERSION: u32 = 58;
+const SNAPSHOT_VERSION: u32 = 59;
 
 /// Uranus II scripts six physical MiningAsteroids and then moves each
 /// source-owned collider to a particular location before play. Use the
@@ -1276,6 +1276,8 @@ struct UnitySquad {
     #[serde(default)]
     initial_hold_command: Option<UnityInitialHoldCommand>,
     #[serde(default)]
+    initial_scouting_command: Option<UnityInitialScoutingCommand>,
+    #[serde(default)]
     initial_scripted_queue_repeat: bool,
     #[serde(default)]
     initial_scripted_queue: Vec<UnityScriptedCommand>,
@@ -1373,6 +1375,18 @@ struct UnityInitialPatrolCommand {
 struct UnityInitialHoldCommand {
     command_id: i64,
     timeout: bees_sim::timer::ScaledTimer,
+}
+
+#[derive(Deserialize)]
+struct UnityInitialScoutingCommand {
+    command_id: i64,
+    command_poll: bees_sim::timer::ScaledTimer,
+    timeout: Option<bees_sim::timer::ScaledTimer>,
+    has_timeout: bool,
+    found_ships: bool,
+    beacon_poll: Option<bees_sim::timer::ScaledTimer>,
+    after_sighting: Option<bees_sim::timer::ScaledTimer>,
+    scout_ids: Vec<i64>,
 }
 
 #[derive(Deserialize)]
@@ -2366,6 +2380,7 @@ pub struct NativeSourceSquad {
     pub initial_mining_command: Option<NativeSourceMiningCommand>,
     pub initial_patrol_command: Option<NativeSourcePatrolCommand>,
     pub initial_hold_command: Option<NativeSourceHoldCommand>,
+    pub initial_scouting_command: Option<NativeSourceScoutingCommand>,
 }
 
 #[derive(Clone)]
@@ -2437,6 +2452,17 @@ pub struct NativeSourceHoldCommand {
     pub sequence: u64,
     pub shooting: bees_hivemind::protocol::StrategyIdentity,
     pub timeout: bees_sim::timer::ScaledTimer,
+}
+
+#[derive(Clone)]
+pub struct NativeSourceScoutingCommand {
+    pub sequence: u64,
+    pub shooting: bees_hivemind::protocol::StrategyIdentity,
+    pub command_poll: bees_sim::timer::ScaledTimer,
+    pub timeout: Option<bees_sim::timer::ScaledTimer>,
+    pub scout_ids: Vec<i64>,
+    pub beacon_timer: Option<bees_sim::timer::ScaledTimer>,
+    pub after_sighting: Option<bees_sim::timer::ScaledTimer>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6828,6 +6854,20 @@ impl NativePhysicalScene {
                         timeout: command.timeout,
                     }
                 ),
+                initial_scouting_command: source.initial_scouting_command.as_ref().map(|command|
+                    crate::scene_builder::NativeAuthoredScoutingCommand {
+                        sequence: command.sequence,
+                        shooting: command.shooting,
+                        command_poll: command.command_poll,
+                        timeout: command.timeout,
+                        state: bees_gameplay::commands::NativeScoutingInitialState {
+                            scout_ids: command.scout_ids.clone(),
+                            beacon_timer: command.beacon_timer,
+                            after_sighting: command.after_sighting,
+                        },
+                        max_random_distance: self.command_settings.ai_random_max_distance,
+                    }
+                ),
             }
         ).collect())
     }
@@ -9046,6 +9086,54 @@ impl NativePhysicalScene {
                 None => None,
                 _ => return Err(NativeSnapshotError::InvalidSquad(squad.item_id)),
             };
+            let initial_scouting_command = match squad.initial_scouting_command {
+                Some(command) if raw.schema_version >= 59 && command.command_id > 0 &&
+                    command.command_poll.valid_recovery() &&
+                    !command.command_poll.canceled && command.command_poll.recurring &&
+                    (command.command_poll.length_seconds - 5.0).abs() <= 0.001 &&
+                    command.has_timeout == command.timeout.is_some() &&
+                    command.found_ships == command.after_sighting.is_some() &&
+                    command.has_timeout != command.found_ships &&
+                    command.timeout.is_none_or(|timer| timer.valid_recovery() &&
+                        !timer.canceled && !timer.recurring &&
+                        (timer.length_seconds - 300.0).abs() <= 0.001) &&
+                    command.beacon_poll.is_some() == !command.scout_ids.is_empty() &&
+                    command.beacon_poll.is_none_or(|timer| timer.valid_recovery() &&
+                        !timer.canceled && timer.recurring &&
+                        (timer.length_seconds - 10.0).abs() <= 0.001) &&
+                    command.after_sighting.is_none_or(|timer| timer.valid_recovery() &&
+                        !timer.canceled && !timer.recurring &&
+                        (timer.length_seconds - 5.0).abs() <= 0.001) &&
+                    !squad.member_ids.is_empty() && initial_move_command.is_none() &&
+                    initial_aggressive_command.is_none() && initial_circle_command.is_none() &&
+                    initial_friendly_command.is_none() && initial_charge_command.is_none() &&
+                    initial_bombing_command.is_none() && initial_mining_command.is_none() &&
+                    initial_patrol_command.is_none() && initial_hold_command.is_none() => {
+                    let mut seen = HashSet::with_capacity(command.scout_ids.len());
+                    if command.scout_ids.iter().any(|id| *id <= 0 ||
+                        !squad.member_ids.contains(id) ||
+                        !ship_types.get(id).is_some_and(|kind|
+                            *kind == bees_sim::combat_world::SCOUT_TYPE
+                        ) || !seen.insert(*id)
+                    ) {
+                        return Err(NativeSnapshotError::InvalidSquad(squad.item_id));
+                    }
+                    Some(NativeSourceScoutingCommand {
+                        sequence: command.command_id as u64,
+                        shooting: bees_hivemind::protocol::StrategyIdentity {
+                            id: (shooting_index + 1) as u8,
+                            name: bees_hivemind::protocol::SHOOTING_STRATEGIES[shooting_index],
+                        },
+                        command_poll: command.command_poll,
+                        timeout: command.timeout,
+                        scout_ids: command.scout_ids,
+                        beacon_timer: command.beacon_poll,
+                        after_sighting: command.after_sighting,
+                    })
+                },
+                None => None,
+                _ => return Err(NativeSnapshotError::InvalidSquad(squad.item_id)),
+            };
             if initial_circle_command.is_some() &&
                 (initial_charge_command.is_some() || initial_bombing_command.is_some() ||
                     initial_mining_command.is_some()) {
@@ -9091,6 +9179,7 @@ impl NativePhysicalScene {
                 initial_mining_command,
                 initial_patrol_command,
                 initial_hold_command,
+                initial_scouting_command,
             });
         }
         for squad in &source_squads {

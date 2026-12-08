@@ -13,6 +13,17 @@ namespace Assets.Scripts.Levels.Commands
         private Vector2 _position, _randomPoint;
         private Vector2 _ten = Vector2.one * 10;
         private ScaledTimer _dropBeaconsTimer = new ScaledTimer();
+        public bool NativeFoundShips => _foundShips;
+        public bool NativeHasBeaconTimer => _dropBeaconsTimer.Action != null && !_dropBeaconsTimer.IsCanceled;
+        public ScaledTimer NativeBeaconTimer => _dropBeaconsTimer;
+        public ScaledTimer NativeEndCommandTimer => _endCommandTimer;
+        public List<long> CopyNativeScoutIds()
+        {
+            List<long> ids = new List<long>(Scouts.Count);
+            for (int i = 0; i < Scouts.Count; i++)
+                if (Scouts[i] != null && !Scouts[i].IsDead) ids.Add(Scouts[i].Id);
+            return ids;
+        }
 
         public void Execute(ConfigData.ShootingStrategyTypes shootingStrategy, long commandOutcomeId, long shootingStrategyOutcomeId)
         {

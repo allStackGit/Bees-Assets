@@ -86,6 +86,51 @@ impl ScoutingRun {
         })
     }
 
+    pub(super) fn restore_imported(
+        world: &CombatWorld,
+        squad: NativeSquadOrder<'_>,
+        max_random_distance: f32,
+        state: NativeScoutingInitialState,
+    ) -> Result<Self, GameCommandError> {
+        let mut side = None;
+        for member in squad.members {
+            let ship = world.ship(member.ship_id)
+                .ok_or(GameCommandError::InvalidSquad)?;
+            if ship.vitals.is_dead() || side.is_some_and(|current| current != ship.side) {
+                return Err(GameCommandError::InvalidSquad);
+            }
+            side = Some(ship.side);
+        }
+        let side = side.ok_or(GameCommandError::InvalidSquad)?;
+        let mut scouts = std::collections::HashSet::with_capacity(state.scout_ids.len());
+        if state.scout_ids.iter().any(|&id| {
+            !scouts.insert(id) || !squad.members.iter().any(|member| member.ship_id == id) ||
+            !world.ship(id).is_some_and(|ship|
+                ship.ship_type == SCOUT_TYPE && ship.side == side &&
+                    world.game_scout_configured(id)
+            )
+        }) || state.beacon_timer.is_some() != !state.scout_ids.is_empty() ||
+            state.beacon_timer.is_some_and(|timer| !timer.valid_recovery() ||
+                timer.canceled || !timer.recurring ||
+                (timer.length_seconds - BEACON_POLL_SECONDS).abs() > 0.001) ||
+            state.after_sighting.is_some_and(|timer| !timer.valid_recovery() ||
+                timer.canceled || timer.recurring ||
+                (timer.length_seconds - FINISH_AFTER_SIGHTING_SECONDS).abs() > 0.001) ||
+            !max_random_distance.is_finite() || max_random_distance <= 0.0 ||
+            !squad.formation.valid() {
+            return Err(GameCommandError::InvalidCombatSnapshot);
+        }
+        Ok(Self {
+            side,
+            members: squad.members.to_vec(),
+            formation: squad.formation,
+            max_random_distance,
+            scout_ids: state.scout_ids,
+            beacon_timer: state.beacon_timer,
+            after_sighting: state.after_sighting,
+        })
+    }
+
     /// Only invoke for Unity HivemindVision.RecordShipSighting's first
     /// side-wide enemy sighting, credited to the real reward Squad. A
     /// Beacon minion sighting must reference its MotherSquad lifetime.
