@@ -4135,9 +4135,12 @@ def _compact_observation_manager_type(base):
                     minimum = 2 if packer is CollectorBlockObservation else 4
                     for step_type, steps in ((DecisionStep, decision_steps),
                                              (TerminalStep, terminal_steps)):
-                        if len(steps) < minimum:
+                        received = (getattr(steps, "_bees_received_blocks", {})
+                                    if packer is CollectorBlockObservation else {})
+                        if not len(steps) or (len(steps) < minimum and not received):
                             continue
-                        columns = [pack_rows(matrix) for matrix in steps.obs]
+                        columns = [received[index] if index in received else pack_rows(matrix)
+                                   for index, matrix in enumerate(steps.obs)]
                         self._compact_step_rows.update(
                             ((step_type, int(agent)), list(obs))
                             for agent, obs in zip(steps.agent_id, zip(*columns)))
