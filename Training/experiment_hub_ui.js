@@ -5339,9 +5339,64 @@ document.addEventListener('DOMContentLoaded', () => {
             try{readDesignControls();feedback('hub-config-message','');}
             catch(error){feedback('hub-config-message',error.message);}
         }
-        function addStage(stage) {
-            if(stages.children.length>=64)return;
-            const index=stages.children.length+1;
+        function renderStageReplay(row,index,selected) {
+            row.querySelector('.hub-curriculum-replay')?.remove();
+            if(index>1) {
+                const replayTitle=document.createElement('div');
+                replayTitle.textContent='Earlier stages to sample';
+                const replayGroup=document.createElement('div');
+                replayGroup.className='hub-curriculum-replay';
+                const replayList=document.createElement('div');
+                replayList.className='hub-toggle-list hub-curriculum-replay-list';
+                replayList.setAttribute('role','group');
+                replayList.setAttribute('aria-label','Earlier stages to sample for stage '+index);
+                replayGroup.append(replayTitle,replayList);
+                row.querySelector('.hub-curriculum-fields').after(replayGroup);
+                for(let n=1;n<index;n++) {
+                    const label=document.createElement('label'),check=document.createElement('input');
+                    label.className='hub-toggle-row';
+                    check.type='checkbox';check.dataset.stageReplay='1';check.value=String(n);
+                    check.checked=selected.includes(n);
+                    label.append(check,document.createTextNode(' Stage '+n));
+                    replayList.append(label);check.addEventListener('change',changed);
+                }
+            }
+        }
+        function insertStageAfter(previous) {
+            if(stages.children.length>=64) {
+                feedback('hub-config-message','A curriculum can contain at most 64 stages.');
+                return;
+            }
+            const rows=[...stages.children];
+            const index=rows.indexOf(previous)+2;
+            if(index<2)return;
+            const names=new Set(rows.map(row=>row.querySelector('[data-stage-name]').value.trim()));
+            let name='Stage '+index;
+            for(let suffix=2;names.has(name);suffix++)name='Stage '+index+' (new '+suffix+')';
+            const inserted=addStage({name,
+                steps:Number(previous.querySelector('[data-stage-steps]').value)||100000,
+                environment_args:[],replay_stages:Array.from({length:index-1},(_,i)=>i+1),
+            },previous);
+            if(!inserted)return;
+            // Keep original rows and their unsaved field values. Shift only
+            // the numeric replay references that target stages moved by insertion.
+            for(let i=index-1;i<rows.length;i++) {
+                const row=rows[i];
+                const number=i+2;
+                const selected=[...row.querySelectorAll('[data-stage-replay]:checked')]
+                    .map(input=>Number(input.value))
+                    .map(n=>n>=index?n+1:n);
+                row.querySelector('legend').textContent='Stage '+number;
+                renderStageReplay(row,number,selected);
+                row.querySelector('[data-insert-stage]').setAttribute('aria-label',
+                    'Insert stage after stage '+number);
+            }
+            changed();
+            inserted.querySelector('[data-stage-name]').focus();
+        }
+        function addStage(stage,previous=null) {
+            if(stages.children.length>=64)return null;
+            const index=previous?[...stages.children].indexOf(previous)+2:stages.children.length+1;
             const row=document.createElement('fieldset');
             row.dataset.curriculumStage='1';
             const title=document.createElement('legend');
@@ -5368,31 +5423,22 @@ document.addEventListener('DOMContentLoaded', () => {
             args.rows=Math.max(8,Math.min(20,(stage.environment_args||[]).length+2));
             field('Environment overrides (only changed Unity options, one per line)',args,
                 'stageOverrides',(stage.environment_args||[]).join('\n'));
-            if(index>1) {
-                const replayTitle=document.createElement('div');
-                replayTitle.textContent='Earlier stages to sample';
-                const replayGroup=document.createElement('div');
-                replayGroup.className='hub-curriculum-replay';
-                const replayList=document.createElement('div');
-                replayList.className='hub-toggle-list hub-curriculum-replay-list';
-                replayList.setAttribute('role','group');
-                replayList.setAttribute('aria-label','Earlier stages to sample for stage '+index);
-                replayGroup.append(replayTitle,replayList);
-                row.append(replayGroup);
-                for(let n=1;n<index;n++) {
-                    const label=document.createElement('label'),check=document.createElement('input');
-                    label.className='hub-toggle-row';
-                    check.type='checkbox';check.dataset.stageReplay='1';check.value=String(n);
-                    check.checked=(stage.replay_stages||[]).includes(n);
-                    label.append(check,document.createTextNode(' Stage '+n));
-                    replayList.append(label);check.addEventListener('change',changed);
-                }
-            }
+            renderStageReplay(row,index,stage.replay_stages||[]);
             const details=document.createElement('details'),summary=document.createElement('summary');
             summary.textContent='Resolved environment and step range';
             const preview=document.createElement('pre');preview.dataset.stagePreview='1';
             preview.style.whiteSpace='pre-wrap';details.append(summary,preview);row.append(details);
-            stages.append(row);
+            const insert=button('Insert stage after',()=>insertStageAfter(row));
+            insert.dataset.insertStage='1';
+            insert.setAttribute('aria-label','Insert stage after stage '+index);
+            insert.title='Insert a new curriculum stage immediately after this one';
+            const stageActions=document.createElement('div');
+            stageActions.className='hub-controls';
+            stageActions.append(insert);
+            row.append(stageActions);
+            if(previous)previous.after(row);
+            else stages.append(row);
+            return row;
         }
         const initialEnvironment=['--rl-ships-per-side=1','--rl-bee-ship-types=Wasp',
             '--rl-human-ship-types=Gunship','--rl-matchup-mode=sampled','--rl-map-size=24',
@@ -5424,12 +5470,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 addStage({...stage,steps:20000000,replay_stages:Array.from({length:i},(_,j)=>j+1)});
             changed();
         });
-        const add=button('Add stage',()=>{
-            addStage({name:'Stage '+(stages.children.length+1),
-                steps:Number(stages.lastElementChild.querySelector('[data-stage-steps]').value)||100000,
-                environment_args:[],replay_stages:Array.from({length:stages.children.length},(_,i)=>i+1)});
-            changed();
-        });
+        const add=button('Add stage',()=>insertStageAfter(stages.lastElementChild));
         const remove=button('Remove last stage',()=>{
             if(stages.children.length>1){stages.lastElementChild.remove();changed();}
         });
