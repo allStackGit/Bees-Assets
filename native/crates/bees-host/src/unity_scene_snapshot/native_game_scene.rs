@@ -240,6 +240,8 @@ fn enabled() -> bool { true }
 #[serde(deny_unknown_fields)]
 struct GameSquad {
     item_id: i64,
+    #[serde(default)]
+    name: Option<String>,
     /// SavedSquad identity across missions; temporary pool ItemIds
     /// are intentionally not reused as persistent player identities.
     #[serde(default)]
@@ -1740,6 +1742,7 @@ impl NativePhysicalScene {
             destination.push(NativeSourceSquad {
                 saved_squad_id: squad.saved_squad_id,
                 custom_color_rgb: squad.custom_color_rgb,
+                name: squad.name,
                 item_id: squad.item_id, side: squad.side,
                 members: squad.members,
                 command_bans: Some(bans),

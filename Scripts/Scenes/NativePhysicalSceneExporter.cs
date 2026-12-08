@@ -483,6 +483,7 @@ internal static class NativePhysicalSceneExporter
         // exclude squads already loaded into the active Level.
         public bool saved_squad_is_loaded_into_level;
         public int side;
+        public string name;
         public int squad_number;
         public bool is_minion_squad;
         public long mother_squad_item_id;
@@ -863,7 +864,7 @@ internal static class NativePhysicalSceneExporter
     [Serializable]
     private sealed class PhysicalScene
     {
-        public int schema_version = 71;
+        public int schema_version = 72;
         public SourceTargetingContext targeting_context;
         public int source_frame_count = Time.frameCount;
         // Stage.Pool.ItemCount is the source's shared next-identity
@@ -1542,6 +1543,7 @@ internal static class NativePhysicalSceneExporter
                     ? squad.SavedSquad.Stats.BattlesFought : -1,
                 saved_squad_is_loaded_into_level = squad.SavedSquad != null &&
                     squad.SavedSquad.IsLoadedIntoLevel,
+                name = squad.Name,
                 squad_number = squad.SquadNumber,
                 is_minion_squad = squad.IsMinionSquad,
                 user_controlled = squad.IsUserControlled,

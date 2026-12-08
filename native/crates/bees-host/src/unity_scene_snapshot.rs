@@ -78,7 +78,7 @@ mod saved_squad_formation;
 mod native_squad_merge;
 pub use saved_squad_formation::{NativeSavedSquadFormation, NativeSquadFormationKind};
 
-const SNAPSHOT_VERSION: u32 = 71;
+const SNAPSHOT_VERSION: u32 = 72;
 
 /// Uranus II scripts six physical MiningAsteroids and then moves each
 /// source-owned collider to a particular location before play. Use the
@@ -643,6 +643,8 @@ struct UnitySavedSquadRoster {
     side: i32,
     saved_squad_order: i32,
     battles_fought: i32,
+    #[serde(default)]
+    name: Option<String>,
     #[serde(default)]
     shooting_strategy: Option<String>,
     #[serde(default)]
@@ -1275,6 +1277,8 @@ impl UnityColor {
 
 #[derive(Deserialize)]
 struct UnitySquad {
+    #[serde(default)]
+    name: Option<String>,
     saved_squad_id: Option<i64>,
     #[serde(default)]
     saved_squad_is_loaded_into_level: Option<bool>,
@@ -2481,6 +2485,8 @@ pub struct NativeSourceSquad {
     /// Source SavedSquad load state used to validate authored future waves.
     /// Historical Unity snapshots did not export this value.
     pub saved_squad_is_loaded_into_level: Option<bool>,
+    /// User-authored source squad label for native HUD and persistence.
+    pub name: Option<String>,
     /// Optional authored SavedSquad.Color. None preserves original art;
     /// neither simulator physics nor policy observation depends on color.
     pub custom_color_rgb: Option<[u8; 3]>,
@@ -2536,6 +2542,7 @@ pub struct NativeSavedSquadRoster {
     pub side: i32,
     pub order: usize,
     pub battles_fought: u32,
+    pub name: Option<String>,
     pub shooting: bees_hivemind::protocol::StrategyIdentity,
     pub cease_fire: bool,
     pub should_chase: bool,
@@ -4395,6 +4402,7 @@ impl NativePhysicalScene {
                 let mut owner = owner_template;
                 owner.saved_squad_id = Some(saved_id);
                 owner.saved_squad_is_loaded_into_level = Some(false);
+                owner.name = roster.name.clone();
                 owner.item_id = item_id;
                 owner.side = roster.side;
                 owner.members = ships.iter().map(|ship| ship.entity_id).collect();
@@ -7684,6 +7692,7 @@ impl NativePhysicalScene {
                 side: squad.side,
                 order: squad.saved_squad_order as usize,
                 battles_fought: squad.battles_fought as u32,
+                name: squad.name,
                 shooting,
                 cease_fire,
                 should_chase,
@@ -10140,6 +10149,7 @@ impl NativePhysicalScene {
             source_squads.push(NativeSourceSquad {
                 saved_squad_id,
                 saved_squad_is_loaded_into_level: squad.saved_squad_is_loaded_into_level,
+                name: squad.name,
                 custom_color_rgb,
                 command_bans,
                 hivemind,
