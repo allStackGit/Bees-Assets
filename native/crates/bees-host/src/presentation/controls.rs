@@ -1004,11 +1004,11 @@ impl NativeControls {
     }
 
     fn uses_camera_letter(&self, key: Key) -> bool {
-        if !self.wasd_camera() { return false; }
         [Key::D, Key::A, Key::W, Key::S].into_iter().zip(CAMERA_ACTIONS)
-            .any(|(letter, action)| key == letter &&
-                self.unity.binding(action).is_none_or(|chord|
-                    chord == [UnityInput::Key(letter)]))
+            .any(|(letter, action)| key == letter && match self.unity.binding(action) {
+                Some(chord) => chord == [UnityInput::Key(letter)],
+                None => self.wasd_camera(),
+            })
     }
 
     fn control_held(window: &Window) -> bool {
@@ -1032,8 +1032,9 @@ impl NativeControls {
             !Self::alt_held(window) && !Self::control_held(window);
         let down = |arrow, letter, action| {
             let native_arrow = window.is_key_down(arrow) && !self.unity.claimed;
-            native_arrow || (self.wasd_camera() && self.unity.down(action)
-                .unwrap_or_else(|| use_letters && window.is_key_down(letter)))
+            let bound_camera_key = self.unity.down(action)
+                .unwrap_or_else(|| use_letters && window.is_key_down(letter));
+            native_arrow || bound_camera_key
         };
         let axis = |positive, negative| f32::from(u8::from(positive)) - f32::from(u8::from(negative));
         Vec2::new(
@@ -1504,7 +1505,9 @@ impl NativeControls {
             }),
             format!("F7: camera keys [{}]   F8: campaign tips [{}]",
                 if !self.wasd_camera() { "Arrows" }
-                else if self.unity.binding(CAMERA_ACTIONS[0]).is_some() { "Unity shortcuts + arrows" }
+                else if CAMERA_ACTIONS.iter().any(|action| self.unity.binding(action).is_some()) {
+                    "Unity shortcuts + arrows"
+                }
                 else { "WASD + arrows" },
                 if self.show_campaign_tooltips() { "On" } else { "Off" }),
             format!("F9: native rendering [{}] (30 / 60 / 120 FPS)",
