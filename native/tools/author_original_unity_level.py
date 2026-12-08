@@ -270,10 +270,10 @@ def native_game_run(
             (source_mission == 3 and ("survival" not in contract or
                                       not contract.get("reinforcements"))) or
             (source_mission == 8 and "survival" not in contract) or
-            (source_mission in (0, 1, 2, 3, 5, 10) and not contract.get("reinforcements")) or
+            (source_mission in (0, 1, 2, 3, 5, 7, 10) and not contract.get("reinforcements")) or
             (source_mission == 0 and not contract.get("scripted_queues"))):
         for field, value in source_campaign_level_contract(scene, contract).items():
-            if (source_mission in (0, 1, 2, 3, 5, 10) and field in ("reinforcements", "scripted_queues")
+            if (source_mission in (0, 1, 2, 3, 5, 7, 10) and field in ("reinforcements", "scripted_queues")
                     and not contract.get(field)):
                 contract[field] = value
             else:
@@ -1011,6 +1011,39 @@ def _source_uranus_defensive_waves(scene: dict, player_side: int) -> list[dict]:
     return waves
 
 
+def _source_titania_minesweeper_wave(scene: dict, player_side: int) -> list[dict]:
+    """Translate Titania I's timed patrol reinforcement from Unity source."""
+    source_file = (Path(__file__).resolve().parents[2] /
+                   "Scripts/Levels/Titania1Minesweeper.cs")
+    source = source_file.read_text(encoding="utf-8")
+    start = source.find("public void Titania1MinesweeperCampaign()")
+    end = source.find("private bool IsShipOnSideNearPoint", start)
+    if start < 0 or end < 0:
+        raise ValueError("Unity Titania I source method boundaries are unavailable")
+    method = source[start:end]
+    match = re.search(
+        r"ScaledTimer\s+reinforcements\s*=\s*new ScaledTimer\(90f,\s*\(\)\s*=>\s*\{"
+        r"\s*AddReinforcementSquads\(new List<SavedSquad>\(\)\s*\{(.*?)\}\s*,\s*"
+        r"new Vector2\(325,\s*-225\),\s*new Vector2\(200,\s*-225\)\)",
+        method, re.S,
+    )
+    if not match:
+        raise ValueError("Unity Titania I reinforcement timer or route changed")
+    specs = [(name, int(count), fewer == "true", more == "true")
+        for name, count, fewer, more in re.findall(
+            r"GetSquadByComposition\(this,\s*ConfigData\.ShipTypes\.(\w+),"
+            r"\s*(\d+)(?:,\s*(true|false))?(?:,\s*(true|false))?\)",
+            match.group(1),
+        )]
+    expected = [("Hornet", 9, True, True), ("Wasp", 6, True, True),
+                ("Leafcutter", 3, True, True)]
+    if specs != expected:
+        raise ValueError("Unity Titania I source reinforcement composition changed")
+    selected = _source_saved_squad_selection(scene, 3 - player_side, specs)
+    return [{"after_seconds": 90, "squad_item_ids": selected,
+             "spawn": [325, -225], "entry": [200, -225]}]
+
+
 def source_campaign_level_contract(scene: dict, level_contract: dict | None = None) -> dict:
     """Derive campaign fields fully identified by source Level data.
 
@@ -1175,6 +1208,11 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
             scene, player_side,
         )
         kind = "neptune_production"
+    elif mission_id == 7:
+        dialogue["reinforcements"] = _source_titania_minesweeper_wave(
+            scene, player_side,
+        )
+        kind = "titania_minesweeper"
     elif mission_id == 8:
         objective = (level_contract or {}).get("survival")
         if objective is None:
