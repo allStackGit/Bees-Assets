@@ -110,7 +110,7 @@ struct ExternalFleetShip {
 
 #[derive(Clone, Copy)]
 pub(super) struct FleetFiles<'a> {
-    pub squads: &'a Path,
+    pub squads: Option<&'a Path>,
     pub fleet: &'a Path,
 }
 
@@ -204,7 +204,10 @@ fn resolve_saved_squads(
     ships: &bees_sim::ship_assets::ShipAssetCatalog,
 ) -> Result<usize, Box<dyn Error>> {
     let mut squads = HashMap::new();
-    for squad in super::unity_library_progress::read_json::<Vec<SourceSquad>>(files.squads, 16 * 1024 * 1024)? {
+    let squad_file = files.squads.ok_or_else(|| invalid(
+        "saved Unity opponent IDs require --enemy-squads",
+    ))?;
+    for squad in super::unity_library_progress::read_json::<Vec<SourceSquad>>(squad_file, 16 * 1024 * 1024)? {
         let id = squad.id.ok_or_else(|| invalid("external Unity SavedSquad has no Id"))?;
         if squads.insert(id, squad).is_some() {
             return Err(invalid("external Unity squad library contains duplicate IDs").into());
@@ -1913,8 +1916,11 @@ impl OwnedFreeplayFleet {
             .map_err(|error| contextual("original FreePlay ship catalog", error))?;
         let mut history = UnityFreeplayHistory::default();
         let fleet = history.read_fleet(files.fleet, &catalog)?;
+        let squad_file = files.squads.ok_or_else(|| invalid(
+            "Unity FreePlay fleet import requires --squads",
+        ))?;
         let original: Vec<UnitySquadWithHistory> =
-            super::unity_library_progress::read_json(files.squads, 16 * 1024 * 1024)?;
+            super::unity_library_progress::read_json(squad_file, 16 * 1024 * 1024)?;
         let mut imported = Self {
             schema_version: 1, squads: Vec::new(), reserve: Vec::new(),
             unity_history: None, unity_vacancies: None, unity_unrecorded_losses: Vec::new(),

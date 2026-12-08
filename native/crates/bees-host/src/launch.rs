@@ -2556,7 +2556,7 @@ fn extract_unity_campaign_checkpoint(
         #[cfg(feature = "client")]
         unity_freeplay::OwnedFreeplayFleet::import(unity_freeplay::FleetFiles {
             fleet: &output.join("fleet_data"),
-            squads: &output.join("saved_squads_data"),
+            squads: Some(&output.join("saved_squads_data")),
         }, output)?;
         for (path, expected_mode) in [
             (campaign_catalog, battle_catalog::UnityCareerMode::Campaign),
@@ -2927,7 +2927,7 @@ const USAGE: &str = "Usage: bees [play|run|serve] <run.json> [--output-dir <new-
        bees replay-campaign <campaign-replay-setup.json> --output-dir <new-dir> --replay-inputs <player-inputs.jsonl>
        bees import-unity-controls <user-settings.json> [--output-dir <library-saves>]
        bees import-unity-progress <user-progress.json> --output-dir <library-saves>
-       bees import-unity-freeplay <levels.json> (--level <id> | --all) --output-dir <library-saves> [--template <run.json>] [--campaign-catalog <catalog.json>] [--keep-template-obstacles] [--starting-settings <starting-settings.json>] [--enemy-squads <squads.json> --enemy-fleet <fleet.json>]
+       bees import-unity-freeplay <levels.json> (--level <id> | --all) --output-dir <library-saves> [--template <run.json>] [--campaign-catalog <catalog.json>] [--keep-template-obstacles] [--starting-settings <starting-settings.json>] [--enemy-fleet <fleet.json>] [--enemy-squads <squads.json>]
            [--unity-configuration <configuration.json>] [--collision-matrix <collision-matrix.json>]
            [--player-squads <squads.json> --player-fleet <fleet.json> --deploy <id,id,...>] [--hull-source <run.json>]...
        bees freeplay-fleet-status --output-dir <library-saves>
@@ -3766,7 +3766,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         let output = field("--output-dir")?;
         if args.next().is_some() { return Err(invalid(USAGE).into()); }
         unity_freeplay::OwnedFreeplayFleet::import(
-            unity_freeplay::FleetFiles { fleet: &fleet, squads: &squads }, &output,
+            unity_freeplay::FleetFiles { fleet: &fleet, squads: Some(&squads) }, &output,
         )?;
         return Ok(());
     }
@@ -3833,13 +3833,14 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             }
         }
         let external = match (enemy_squads.as_deref(), enemy_fleet.as_deref()) {
-            (Some(squads), Some(fleet)) => Some(unity_freeplay::FleetFiles { squads, fleet }),
+            (Some(squads), Some(fleet)) => Some(unity_freeplay::FleetFiles { squads: Some(squads), fleet }),
+            (None, Some(fleet)) => Some(unity_freeplay::FleetFiles { squads: None, fleet }),
             (None, None) => None,
-            _ => return Err(invalid("external Unity opposition needs both squad and fleet files").into()),
+            (Some(_), None) => return Err(invalid("external Unity squad data requires --enemy-fleet").into()),
         };
         let player = match (player_squads.as_deref(), player_fleet.as_deref(), deploy.as_deref()) {
             (Some(squads), Some(fleet), Some(squad_ids)) => Some(unity_freeplay::PlayerDeployment {
-                files: unity_freeplay::FleetFiles { squads, fleet }, squad_ids,
+                files: unity_freeplay::FleetFiles { squads: Some(squads), fleet }, squad_ids,
             }),
             (None, None, None) => None,
             _ => return Err(invalid("Unity player deployment needs --player-squads, --player-fleet and --deploy").into()),

@@ -250,7 +250,7 @@ pub(super) fn run(
                 }
                 3 => {
                     verify_export_files(expected_export.as_ref(), &[&fleet, &squads])?;
-                    unity_freeplay::OwnedFreeplayFleet::import(FleetFiles { fleet: &fleet, squads: &squads }, save_root)?;
+                    unity_freeplay::OwnedFreeplayFleet::import(FleetFiles { fleet: &fleet, squads: Some(&squads) }, save_root)?;
                     vec!["FreePlay fleet and squads imported.".into()]
                 }
                 4 => {
@@ -259,7 +259,7 @@ pub(super) fn run(
                     verify_export_files(expected_export.as_ref(), &inputs)?;
                     let report = unity_freeplay::import(
                         &levels, None, None, save_root, false,
-                        owned_fleet.then_some(FleetFiles { fleet: &fleet, squads: &squads }),
+                        owned_fleet.then_some(FleetFiles { fleet: &fleet, squads: Some(&squads) }),
                         None, &[], &campaign_catalogs,
                         OriginalSourceFiles {
                             configuration: stock.map(|paths| paths.configuration.as_path()),
