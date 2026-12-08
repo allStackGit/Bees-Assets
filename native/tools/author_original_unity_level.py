@@ -25,10 +25,9 @@ from native_training_artifacts import atomic_json, file_sha256, sync_directory
 # Keep aligned with NativePhysicalScene::SNAPSHOT_VERSION. Version 35 added
 # the complete physical source identity/capability contract; later schema
 # versions remain compatible because the native importer validates each
-# added field according to its source version, including Fire Tank debris
-# configuration in schema 45.
+# added field according to its source version, including current schema 66.
 FULL_PHYSICAL_SOURCE_SCHEMA_MIN = 35
-FULL_PHYSICAL_SOURCE_SCHEMA_MAX = 45
+FULL_PHYSICAL_SOURCE_SCHEMA_MAX = 66
 
 
 def has_supported_full_physical_schema(scene: dict) -> bool:
