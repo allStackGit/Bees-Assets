@@ -1050,6 +1050,7 @@ impl NativeCampaignPreparation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NativeCampaignIntermission {
     ChallengeCompleted,
+    LostCampaign,
     PlutoToNeptune,
     NeptuneToTitania,
     TitaniaToUranus { ami_survived: bool },
@@ -1058,6 +1059,10 @@ pub enum NativeCampaignIntermission {
 
 const CHALLENGE_COMPLETED: &[(&str, &str)] = &[
     ("Challenge", "Congratulations! You've finished the Challenge Mode!"),
+];
+
+const LOST_CAMPAIGN: &[(&str, &str)] = &[
+    ("Samuel", "Commander! We have no ships left that can fight!"),
 ];
 
 const PLUTO_TO_NEPTUNE: &[(&str, &str)] = &[
@@ -1161,6 +1166,7 @@ impl NativeCampaignIntermission {
     pub fn title(self) -> &'static str {
         match self {
             Self::ChallengeCompleted => "Challenge Mode Completed!",
+            Self::LostCampaign => "Campaign Lost",
             Self::PlutoToNeptune => "Pluto to Neptune",
             Self::NeptuneToTitania => "Neptune to Titania",
             Self::TitaniaToUranus { .. } => "Titania to Uranus",
@@ -1171,6 +1177,7 @@ impl NativeCampaignIntermission {
     pub(crate) fn lines(self) -> impl Iterator<Item = (&'static str, &'static str)> {
         let (first, middle, last) = match self {
             Self::ChallengeCompleted => (CHALLENGE_COMPLETED, &[][..], &[][..]),
+            Self::LostCampaign => (LOST_CAMPAIGN, &[][..], &[][..]),
             Self::PlutoToNeptune => (PLUTO_TO_NEPTUNE, &[][..], &[][..]),
             Self::NeptuneToTitania => (NEPTUNE_TO_TITANIA, &[][..], &[][..]),
             Self::Preparation(preparation) => (preparation.lines(), &[][..], &[][..]),

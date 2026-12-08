@@ -14261,6 +14261,17 @@ fn run_campaign_game_menu(
             controls.mark_human_campaign_started();
         }
         if let Some(mission) = &entry.mission {
+            if progress.has_living_fleet(mission.player_side) == Some(false) {
+                // Unity's LevelIntro routes a lost career back to the game
+                // library before loading another Level. Use the committed
+                // FleetShip ledger (including reserve hulls), never the
+                // current mission's deployed squad count.
+                let _ = show_campaign_intermission(
+                    &[NativeCampaignIntermission::LostCampaign],
+                    &audio_preferences,
+                )?;
+                return Ok(None);
+            }
             if !progress.attempted(&mission.id) &&
                 !seen_intermission.contains(&mission.id)
             {

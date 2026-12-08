@@ -1021,6 +1021,32 @@ impl CampaignProgress<'_> {
             (ship.side == side && ship.is_dead).then_some(id)).collect())
     }
 
+    /// Source LevelIntro checks the complete owned FleetShip inventory,
+    /// including reserve purchases. Return None when imported/current fleet
+    /// identity or loss history is incomplete; never mistake absent history
+    /// for a defeated career.
+    pub fn has_living_fleet(&self, side: i32) -> Option<bool> {
+        if !matches!(side, 1 | 2) || self.battles_without_fleet_data != 0 ||
+            self.fleet.values().any(|ship|
+                ship.side == side && !ship.loss_history_complete)
+        {
+            return None;
+        }
+        let mut owned = self.authored_roster.iter().filter_map(|(&id, owner)|
+            (owner.side == side).then_some(id)
+        ).collect::<HashSet<_>>();
+        owned.extend(self.purchase_indices_for_side(side).map(|index|
+            self.purchases[index].1.fleet_ship_id
+        ));
+        owned.extend(self.fleet.iter().filter_map(|(&id, ship)|
+            (ship.side == side).then_some(id)
+        ));
+        if owned.is_empty() { return None; }
+        Some(owned.iter().any(|id|
+            !self.fleet.get(id).is_some_and(|ship| ship.is_dead)
+        ))
+    }
+
     pub fn unspent_minerals(&self) -> io::Result<u64> {
         self.banked_minerals.checked_sub(self.spent_minerals)
             .ok_or_else(|| invalid("campaign purchases exceed banked minerals"))
