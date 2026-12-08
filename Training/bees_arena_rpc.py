@@ -159,3 +159,130 @@ class ArenaRpcRouter:
         self._pending.clear()
         self._ready.clear()
         self._changed.set()
+
+
+class ArenaRpcServicer:
+    """The existing Unity Exchange method, routed by metadata on an aio server.
+
+    The supplied legacy exchange handles only negotiation and process
+    controls. Its caller must forbid untagged rollout after negotiation.
+    The generated vendor registration function can register this servicer
+    unchanged; the asyncio handlers do not occupy one thread per arena.
+    """
+
+    def __init__(self, router, legacy_exchange):
+        self.router = router
+        self.legacy_exchange = legacy_exchange
+
+    async def Exchange(self, request, context):
+        import grpc
+
+        metadata = tuple(context.invocation_metadata())
+        if not any(key in _HEADERS for key, _ in metadata):
+            return await self.legacy_exchange(request, context)
+        try:
+            if request.header.status != 200 or not request.HasField("unity_output"):
+                raise ArenaProtocolError("Invalid arena RPC request.")
+            return await self.router.exchange(request, metadata)
+        except ArenaProtocolError as exc:
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
+        except ArenaTransportClosed as exc:
+            await context.abort(grpc.StatusCode.UNAVAILABLE, str(exc))
+
+
+class ArenaFrameCodec:
+    """Decode one arena's vendor protobufs and validate its matching actions.
+
+    Use the environment's existing behavior-spec and side-channel registries,
+    but never mutate its process-wide _env_state or _env_actions. Retain only
+    action identities per outstanding boundary; observations and terminal
+    statistics belong to the collector after decode.
+    """
+
+    def __init__(self, env, stats, arena_count):
+        if type(arena_count) is not int or not 1 <= arena_count <= MAX_ARENAS:
+            raise ValueError("Invalid arena count.")
+        self.env = env
+        self.stats = stats
+        self.arena_count = arena_count
+        self._expected = {}
+
+    def decode(self, boundary, request):
+        from mlagents_envs.rpc_utils import behavior_spec_from_proto, steps_from_proto
+
+        if (not 0 <= boundary.arena < self.arena_count
+                or boundary.arena in self._expected
+                or request.header.status != 200
+                or not request.HasField("unity_output")
+                or not request.unity_output.HasField("rl_output")):
+            raise ArenaProtocolError("Invalid or overlapping arena observation frame.")
+        output = request.unity_output
+        infos = output.rl_output.agentInfos
+        specs = self.env._env_specs
+        for brain in output.rl_initialization_output.brain_parameters:
+            name = brain.brain_name
+            if name not in infos or not infos[name].value:
+                raise ArenaProtocolError("Arena behavior registration has no observation.")
+            spec = behavior_spec_from_proto(brain, infos[name].value[0])
+            if name in specs and spec != specs[name]:
+                raise ArenaProtocolError("Arena behavior specification changed within a player.")
+            specs[name] = spec
+
+        result = {}
+        expected = {}
+        for name, agents in infos.items():
+            if not agents.value:
+                continue
+            if name not in specs:
+                raise ArenaProtocolError("Unregistered arena behavior: " + name)
+            decision, terminal = steps_from_proto(agents.value, specs[name])
+            result[name] = (decision, terminal)
+            if len(decision):
+                ids = tuple(map(int, decision.agent_id))
+                if len(set(ids)) != len(ids):
+                    raise ArenaProtocolError("Duplicate decision agent identity.")
+                expected[name] = ids
+
+        # Group-completion side-channel records and terminal rows are
+        # delivered in the same frame. Do not aggregate stats across RPCs.
+        self.env._side_channel_manager.process_side_channel_message(
+            output.rl_output.side_channel
+        )
+        stats = self.stats.get_and_reset_stats()
+        self._expected[boundary.arena] = (boundary, expected)
+        return result, stats
+
+    def encode(self, boundary, actions):
+        from mlagents_envs.communicator_objects.command_pb2 import STEP
+        from mlagents_envs.communicator_objects.unity_message_pb2 import UnityMessageProto
+
+        record = self._expected.get(boundary.arena)
+        if record is None or record[0] != boundary:
+            raise ArenaProtocolError("Missing matching arena action obligation.")
+        expected = record[1]
+        if set(actions) != set(expected):
+            raise ArenaProtocolError("Incomplete or extra arena action behaviors.")
+
+        response = UnityMessageProto()
+        response.header.status = 200
+        rl = response.unity_input.rl_input
+        rl.command = STEP
+        for name, ids in expected.items():
+            supplied_ids, action = actions[name]
+            if tuple(map(int, supplied_ids)) != ids:
+                raise ArenaProtocolError("Arena action identities or order changed.")
+            self.env._env_specs[name].action_spec._validate_action(action, len(ids), name)
+            rows = rl.agent_actions[name].value
+            for index in range(len(ids)):
+                row = rows.add()
+                # Preserve the pinned UnityEnvironment action wire format.
+                row.continuous_actions.extend(action.continuous[index])
+                row.discrete_actions.extend(action.discrete[index])
+                row.vector_actions_deprecated.extend(action.continuous[index])
+                row.vector_actions_deprecated.extend(action.discrete[index])
+        del self._expected[boundary.arena]
+        return response
+
+    def require_drained(self):
+        if self._expected:
+            raise ArenaProtocolError("Arena codec still owns action obligations.")
