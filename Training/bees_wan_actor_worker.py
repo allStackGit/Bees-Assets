@@ -1460,7 +1460,9 @@ def run_local_inference_owner(directory: Path) -> int:
     # Thread CPU clocks exclude socket blocking and GPU synchronization.
     stage_lock=threading.Lock()
     stage_totals=collections.Counter(direct_action_dma_rows=0, direct_action_dma_bytes=0,
-                                    staged_shared_action_rows=0)
+                                    staged_shared_action_rows=0,work_coalesced_requests=0,
+                                    work_coalesced_agents=0,preparation_start_wait_count=0,
+                                    preparation_start_wait_wall_seconds=0.)
     def add_stage(**values):
         with stage_lock:
             stage_totals.update(values)
@@ -2089,6 +2091,13 @@ def run_local_inference_owner(directory: Path) -> int:
         # retired. Host plans read immutable policy shape information and
         # use exclusively leased scratch and pinned buffers.
         assembly_started=time.perf_counter()
+        # Admission-time queue metrics alone omit the work deque and
+        # executor wait. Measure the full time before host preparation.
+        queued=[result.queued_at for _,_,result in group if isinstance(result,AsyncReply)]
+        if queued:
+            add_stage(preparation_start_wait_wall_seconds=sum(
+                assembly_started-at for at in queued),
+                preparation_start_wait_count=len(queued))
         policy=policies[key]
         stage_cpu=time.thread_time()
         from bees_mlagents_structured_policy import CompactLocalDecisions, BEES_OBSERVATION_SIZE
@@ -2179,13 +2188,65 @@ def run_local_inference_owner(directory: Path) -> int:
                 candidates.append(key)
             representatives[key] = representative
 
-    # A rolling bounded staging window, independent of the arrival wave.
-    # The queue holds at most one newly gathered wave plus the existing
-    # preparation and execution slots. Control messages retain FIFO order
-    # and cannot mutate policy storage while an older plan is unsubmitted.
+    # Bound unprepared work separately from execution and preparation.
+    # While preparation is occupied, new arrivals may fill compatible
+    # unprepared cohorts instead of being trapped behind a frozen wave.
+    # A control message still closes the admission window immediately.
+    target_agents = 32 if overflow else 128
+    wave_target = target_agents if overflow else target_agents*len(graph_cache.streams)
     work=collections.deque()
     preparing={}
     ready=collections.deque()
+
+    def work_population():
+        return (sum(len(group) for _,group in work),
+                sum(len(steps) for _,group in work for steps,_,_ in group))
+
+    def queue_cohorts(execution):
+        # Only not-yet-prepared work can grow. Never mutate an input
+        # plan, a submitted graph, or the ordering of a policy's requests.
+        # Independent keys retain their original round-robin ordering.
+        chunks=[]
+        appended_requests=appended_agents=0
+        for key,group in execution.items():
+            parts=[]
+            current=[]
+            rows=0
+            if not overflow:
+                previous=next((members for other,members in reversed(work)
+                               if other==key),None)
+                if previous is not None:
+                    used=sum(len(steps) for steps,_,_ in previous)
+                    prefix=0
+                    for item in group:
+                        count=len(item[0])
+                        if used+count>target_agents:
+                            break
+                        previous.append(item)
+                        used+=count
+                        prefix+=1
+                        appended_requests+=1
+                        appended_agents+=count
+                    group=group[prefix:]
+            for item in group:
+                count=len(item[0])
+                if current and rows+count>target_agents:
+                    parts.append((key,current))
+                    current=[]
+                    rows=0
+                current.append(item)
+                rows+=count
+            if current:
+                parts.append((key,current))
+            if parts:
+                chunks.append(collections.deque(parts))
+        while chunks:
+            for parts in chunks:
+                work.append(parts.popleft())
+            chunks=[parts for parts in chunks if parts]
+        if appended_requests:
+            add_stage(work_coalesced_requests=appended_requests,
+                      work_coalesced_agents=appended_agents)
 
     def dispatch_once():
         while retire_wave():
@@ -2304,9 +2365,11 @@ def run_local_inference_owner(directory: Path) -> int:
             # Prepare the next compatible cohort while the previous GPU
             # work is still executing. Never wait for all execution lanes
             # to free before beginning host preparation.
-            if staged and (capture_waiting or work
-                           or len(preparing)+len(ready)>=preparation_width
-                           or carried_item is not None):
+            queued_requests,queued_agents=work_population()
+            if staged and (capture_waiting or carried_item is not None
+                           or queued_requests>=64 or queued_agents>=wave_target
+                           or (overflow and (work or
+                               len(preparing)+len(ready)>=preparation_width))):
                 wait_dispatch(capture_waiting)
                 continue
             try:
@@ -2389,8 +2452,6 @@ def run_local_inference_owner(directory: Path) -> int:
             # the ready queue immediately; a busy GPU can gather during the
             # measured completion interval of prior work. Bound the total
             # wave and latency, not the number of agents in the simulation.
-            target_agents = 32 if overflow else 128
-            wave_target = target_agents if overflow else target_agents*len(graph_cache.streams)
             # Do not delay a few agents just because one other lane has
             # work in flight. Only coalesce briefly while the device has
             # at least one outstanding wave per lane.
@@ -2401,8 +2462,8 @@ def run_local_inference_owner(directory: Path) -> int:
             # sleep would leave that lane idle, even if a different lane
             # is executing. Consume only already-ready requests; when
             # all credits are busy their completion wait already batches.
-            while (first_key is not None and len(items)<64
-                    and wave_agents<wave_target
+            while (first_key is not None and queued_requests+len(items)<64
+                    and queued_agents+wave_agents<wave_target
                     and (not overflow or max(cohort_agents.values())<target_agents)):
                 try:
                     item = take_pending()
@@ -2698,30 +2759,7 @@ def run_local_inference_owner(directory: Path) -> int:
             for key,group in grouped.items():
                 execution.setdefault(representatives.get(key,key),[]).extend(group)
 
-            # Bound compatible cohorts at whole-request boundaries.
-            # A large policy cohort must not monopolize all submission
-            # time ahead of a small independent policy. Preserve order
-            # within each request and interleave the resulting cohorts.
-            chunks=[]
-            for key,group in execution.items():
-                parts=[]
-                current=[]
-                rows=0
-                for item in group:
-                    count=len(item[0])
-                    if current and rows+count>target_agents:
-                        parts.append((key,current))
-                        current=[]
-                        rows=0
-                    current.append(item)
-                    rows+=count
-                if current:
-                    parts.append((key,current))
-                chunks.append(collections.deque(parts))
-            while chunks:
-                for parts in chunks:
-                    work.append(parts.popleft())
-                chunks=[parts for parts in chunks if parts]
+            queue_cohorts(execution)
             now = time.monotonic()
             publish_statistics(now,memory_changed=shared_primary or overflow)
             if now - window_start >= 30:
