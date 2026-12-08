@@ -4626,14 +4626,21 @@ fn prepare_freeplay(
     // source roster so the native Level can stage them through its normal
     // timed reinforcement scheduler rather than deploying them at time zero.
     let active_reinforcements = level.enemy_reinforcements_option == 1 &&
-        !level.enemy_reinforcements.is_empty();
+        (!level.enemy_reinforcements.is_empty() || !level.enemy_squads.is_empty());
     if active_reinforcements {
-        if level.enemy_reinforcements.iter().any(|squad|
+        // Unity uses the initial enemy roster as the reinforcement roster
+        // when the option is enabled without an explicitly saved reserve.
+        let reinforcements = if level.enemy_reinforcements.is_empty() {
+            level.enemy_squads.clone()
+        } else {
+            level.enemy_reinforcements.clone()
+        };
+        if reinforcements.iter().any(|squad|
             squad.side != level.side || squad.ships.is_empty())
         {
             return Err(invalid("Unity enemy reinforcements must be nonempty squads of the saved enemy faction").into());
         }
-        level.enemy_squads.extend(level.enemy_reinforcements.iter().cloned());
+        level.enemy_squads.extend(reinforcements);
     }
     let mut player_squads = player.map(|selection| {
         let mut squads = Vec::new();
