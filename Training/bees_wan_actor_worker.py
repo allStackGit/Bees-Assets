@@ -2191,7 +2191,7 @@ def run_local_inference_owner(directory: Path) -> int:
                         total_snapshot_fetch_seconds += seconds
                         if status == "ready" and error is None:
                             total_snapshot_fetches += 1
-                        if remote_group and status == "ready" and error is None and payload is not None:
+                        if not overflow and status == "ready" and error is None and payload is not None:
                             prefetched_snapshots[identity] = payload
                             prefetched_snapshots.move_to_end(identity)
                             while len(prefetched_snapshots) > 8:
@@ -2221,8 +2221,8 @@ def run_local_inference_owner(directory: Path) -> int:
                     if command == "prefetch":
                         _, generation, broker_address = message
                         session_id, behavior, version = generation
-                        if not remote_group or broker_address[0] not in ("127.0.0.1", "localhost", "::1"):
-                            raise RuntimeError("Remote policy prefetch requires the private inference owner.")
+                        if overflow or broker_address[0] not in ("127.0.0.1", "localhost", "::1"):
+                            raise RuntimeError("Policy prefetch requires the private primary inference owner.")
                         identity = (tuple(broker_address), session_id, behavior)
                         cached = prefetched_snapshots.get(identity)
                         if (any(key[:3] == generation for key in policies)
@@ -2292,7 +2292,7 @@ def run_local_inference_owner(directory: Path) -> int:
                                     total_snapshot_reuses += 1
                                     respond(result, {"status": "ready", "key": key, **metadata[key]})
                                     continue
-                            if not fetched and remote_group:
+                            if not fetched and not overflow:
                                 identity = (tuple(broker_address), session_id, behavior)
                                 prefetched = prefetched_snapshots.get(identity)
                                 if prefetched is not None and prefetched.get("_bees_wire_version") == version:
@@ -5201,7 +5201,6 @@ class ActorSession:
     def _prefetch_policy_cohort(self, state):
         """Watcher-owned network work; never mutate the live inference model."""
         if (self._stale.is_set()
-                or (self._local_inference is not None and os.environ.get("BEES_HUB_REMOTE_LEASE") != "1")
                 or self.session.get("max_policy_lag",0)<=0
                 or state.get("control_epoch")!=self.control_epoch):
             return
@@ -5365,11 +5364,10 @@ class ActorSession:
         return True
 
     def _synchronize_state(self, *, require_policy: bool = False) -> bool:
-        # This also protects topology/learning-team-only synchronization
-        # in the elastic subclass, which can use the same inference sockets.
-        finish = getattr(self.manager,"_bees_finish_inference",None)
-        if finish is not None:
-            finish()
+        # Fetch authoritative state before discarding any outstanding
+        # inference replies. A duplicate notification is not a policy
+        # boundary. Actual policy/control/learning-team transitions still
+        # drain through _drain_inflight_without_training.
         state = self.client.state(
             self.session_id,
             self.policy_epoch,
