@@ -4301,12 +4301,24 @@ def _prepare_poca_typed_cohort(policy,buffers,available):
             require_savings=False)
         if backing is None:
             return None
-        lookup = backing.cpu_lookup(workspace=workspace)
-        presence,flags,movement,faction = _poca_compact_features(
-            lambda rows,columns:backing.cpu_gather(rows,columns,lookup),
-            [len(backing)],[len(backing)],raw=True)
-        weapons = WeaponSetIndex.build([(backing,None)],presence,
-            max_bytes=min(bound,32*1024**2),retain_keys=True,compact_lookup=lookup)
+        metadata = getattr(table,"static_metadata",None)
+        # A whole-upload selection shares the canonical backing and can
+        # borrow all metadata. Subset recovery must not keep the larger
+        # upload alive solely through its metadata arrays.
+        if metadata is not None and len(ids)==table.row_count:
+            presence,flags,movement,faction,weapon_data = metadata
+            weapons = None
+            if weapon_data is not None:
+                weapon_ids,active,keys = weapon_data
+                weapons = WeaponSetIndex(weapon_ids,active)
+                weapons.keys = keys
+        else:
+            lookup = backing.cpu_lookup(workspace=workspace)
+            presence,flags,movement,faction = _poca_compact_features(
+                lambda rows,columns:backing.cpu_gather(rows,columns,lookup),
+                [len(backing)],[len(backing)],raw=True)
+            weapons = WeaponSetIndex.build([(backing,None)],presence,
+                max_bytes=min(bound,32*1024**2),retain_keys=True,compact_lookup=lookup)
         return backing,presence,flags,movement,faction,weapons
 
     def finish(table,records,packed,selections):

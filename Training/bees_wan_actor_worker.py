@@ -2757,6 +2757,7 @@ class BrokerClient:
         self._typed_trajectory_observations = False
         self._typed_trajectory_observation_fields = False
         self._native_block_trajectory_observations = False
+        self._native_block_observation_metadata = False
         self._demand_admission = False
         self._admission_pressure = False
         self._admission_lock = threading.Lock()
@@ -3058,6 +3059,9 @@ class BrokerClient:
             self._external_trajectory_buffers and self._typed_trajectory_observations
             and self._typed_trajectory_observation_fields
             and value.get("native_block_trajectory_observations") is True)
+        self._native_block_observation_metadata = (
+            self._native_block_trajectory_observations
+            and value.get("native_block_observation_metadata") is True)
         # Local uploaders face the same bounded broker queue as WAN actors.
         # Once congested, probe before retransmitting the multi-MiB body.
         # Healthy upload paths still incur no extra round trip.
@@ -3269,7 +3273,8 @@ class BrokerClient:
                         wire, typed_actions=self._typed_trajectory_actions,
                         typed_observations=self._typed_trajectory_observations,
                         typed_observation_fields=self._typed_trajectory_observation_fields,
-                        local_frame=self._local_shared_trajectory_upload,native_blocks=blocks)
+                        local_frame=self._local_shared_trajectory_upload,native_blocks=blocks,
+                        native_metadata=blocks and self._native_block_observation_metadata)
                 return pickle.dumps(wire,protocol=pickle.HIGHEST_PROTOCOL)
 
             # Both paths carry the same block ABI. Only a cohort that

@@ -548,10 +548,10 @@ class _TypedObservationTable:
 
 
 class _BlockObservationTable(_TypedObservationTable):
-    """Sealed local storage in the exact learner compact-pool ABI."""
+    """Immutable transport storage in the exact learner compact-pool ABI."""
     _bees_block_table = True
 
-    def __init__(self,width,offsets,positions,values):
+    def __init__(self,width,offsets,positions,values,metadata=None):
         import numpy as np
 
         if type(width) is not int or not 0 < width <= 1_000_000:
@@ -578,9 +578,15 @@ class _BlockObservationTable(_TypedObservationTable):
         if width%32 and np.any(values[:-1][positions==blocks-1, width%32:].view(np.uint32)):
             raise ValueError("Nonzero padding in block observation table.")
         self.width,self.offsets,self.positions,self.values = width,offsets,positions,values
+        if metadata is not None:
+            _validate_block_observation_metadata(width,self.row_count,metadata)
+        self.static_metadata = metadata
 
     def __reduce_ex__(self,protocol):
-        return (type(self),(self.width,self.offsets,self.positions,self.values))
+        args = (self.width,self.offsets,self.positions,self.values)
+        if self.static_metadata is not None:
+            args += (self.static_metadata,)
+        return (type(self),args)
 
     def _row_storage(self):
         rows = getattr(self,"_rows",None)
@@ -594,10 +600,91 @@ class _BlockObservationTable(_TypedObservationTable):
         return _BlockWireObservationRow(self._row_backing,index)
 
 
-def _restore_verified_block_observation_table(width,offsets,positions,values):
+def _restore_verified_block_observation_table(width,offsets,positions,values,metadata=None):
     table = _BlockObservationTable.__new__(_BlockObservationTable)
     table.width,table.offsets,table.positions,table.values = width,offsets,positions,values
+    table.static_metadata = metadata
     return table
+
+
+def _validate_block_observation_metadata(width,rows,metadata):
+    """Validate sidecar layout at admission, never materialize observations."""
+    import numpy as np
+    from bees_mlagents_ppo_compat import BEES_OBSERVATION_SIZE
+    from bees_mlagents_structured_policy import (
+        ALLY_COUNT,ENEMY_COUNT,MINING_COUNT,MAP_OBJECT_COUNT,COLLISION_COUNT,
+        ENTITY_WEAPON_COUNT,ENEMY_SIZE,ENTITY_BASE_SIZE)
+    if width!=BEES_OBSERVATION_SIZE or type(metadata) is not tuple or len(metadata)!=5:
+        raise ValueError("Invalid block observation metadata.")
+    presence,flags,movement,faction,weapons = metadata
+    slots = {"parent":1,"allies":ALLY_COUNT,"enemies":ENEMY_COUNT,
+             "mining":MINING_COUNT,"map_objects":MAP_OBJECT_COUNT,
+             "collisions":COLLISION_COUNT}
+
+    def valid(value,dtype,shape):
+        return (type(value) is np.ndarray and value.dtype==dtype
+                and value.shape==shape and value.flags.c_contiguous)
+
+    if (type(presence) is not dict or set(presence)!=set(slots)
+            or any(not valid(presence[name],np.bool_,(rows,count))
+                   for name,count in slots.items())
+            or not valid(flags,np.bool_,(rows,ENTITY_WEAPON_COUNT))
+            or not valid(movement,np.float32,(rows,))
+            or not valid(faction,np.float32,(rows,))):
+        raise ValueError("Malformed block feature metadata.")
+    if weapons is None:
+        return
+    if type(weapons) is not tuple or len(weapons)!=3:
+        raise ValueError("Malformed block weapon metadata.")
+    ids,active,keys = weapons
+    families = ("parent","allies","enemies")
+    if (type(keys) is not np.ndarray or keys.dtype!=np.dtype((np.void,(ENEMY_SIZE-ENTITY_BASE_SIZE)*4))
+            or keys.ndim!=1 or not keys.flags.c_contiguous
+            or not valid(active,np.bool_,(len(keys),ENTITY_WEAPON_COUNT))
+            or type(ids) is not dict or set(ids)!=set(families)):
+        raise ValueError("Malformed block weapon index.")
+    for name in families:
+        values = ids[name]
+        if (not valid(values,np.int32,(rows,slots[name]))
+                or (values.size and (values.min() < -1 or values.max()>=len(keys)))
+                or not np.array_equal(values>=0,presence[name])):
+            raise ValueError("Invalid block weapon reference.")
+
+
+def _prepare_block_observation_metadata(table):
+    """Compute model-independent PPO metadata once, on the uploader."""
+    import numpy as np
+    from bees_mlagents_ppo_compat import BEES_OBSERVATION_SIZE,_poca_compact_features
+    if table.width!=BEES_OBSERVATION_SIZE:
+        return None
+    bound = 64*1024**2
+    if (table.offsets.nbytes+table.positions.nbytes+table.values.nbytes>bound
+            or table.row_count*((table.width+31)//32)*4>bound):
+        return None
+    from mlagents.torch_utils import torch
+    from bees_poca_compact_observations import CompactObservationPool,WeaponSetIndex
+    try:
+        pool = CompactObservationPool(table.width,table.offsets,table.positions,
+                                      torch.from_numpy(table.values))
+        lookup = pool.cpu_lookup()
+        parts = []
+        for first in range(0,len(pool),1024):
+            count = min(1024,len(pool)-first)
+            parts.append(_poca_compact_features(
+                lambda rows,columns:pool.cpu_gather(rows+first,columns,lookup),
+                [count],[count],raw=True))
+        presence = {name:np.concatenate([part[0][name] for part in parts])
+                    for name in parts[0][0]}
+        flags,movement,faction = (np.concatenate([part[index] for part in parts])
+                                 for index in (1,2,3))
+        weapons = WeaponSetIndex.build([(pool,None)],presence,max_bytes=32*1024**2,
+                                       retain_keys=True,compact_lookup=lookup)
+        weapon_data = None if weapons is None else (
+            weapons.ids,np.ascontiguousarray(weapons.active),weapons.keys)
+        return presence,flags,movement,faction,weapon_data
+    except MemoryError:
+        # The receiver already has the bounded exact derivation path.
+        return None
 
 
 def _local_block_observation_table(width,rows):
@@ -863,7 +950,8 @@ def _restore_verified_compact_observation_field(field_type,state,table,indices,l
     return _restore_owned_compact_observation_field(field_type,state,table,indices,lengths,verified=True)
 
 
-def _typed_observation_reductions(payload, *, typed_fields=False, local_blocks=False):
+def _typed_observation_reductions(payload, *, typed_fields=False, local_blocks=False,
+                                  native_metadata=False):
     """Discover each shared observation and its field index in one pass."""
     import numpy as np
     from mlagents.trainers.trajectory import ObsUtil, GroupObsUtil
@@ -941,6 +1029,8 @@ def _typed_observation_reductions(payload, *, typed_fields=False, local_blocks=F
             continue
         if local_blocks:
             table = _local_block_observation_table(width,rows)
+            if native_metadata:
+                table.static_metadata = _prepare_block_observation_metadata(table)
         else:
             occupancy = np.frombuffer(b"".join(row.occupancy for row in rows),dtype=np.uint8).reshape(len(rows),-1)
             values = np.frombuffer(b"".join(row.values for row in rows),dtype=np.uint8)
@@ -1050,7 +1140,7 @@ class LocalTrajectoryFrame:
 
 def encode_trajectory_frame(payload, *, typed_actions=False, typed_observations=False,
                             typed_observation_fields=False, local_frame=False,
-                            native_blocks=None):
+                            native_blocks=None,native_metadata=False):
     if native_blocks is None:
         native_blocks = local_frame
     chunks = []
@@ -1067,7 +1157,8 @@ def encode_trajectory_frame(payload, *, typed_actions=False, typed_observations=
         reductions = _typed_action_reductions(payload) if typed_actions else {}
         if typed_observations:
             reductions.update(_typed_observation_reductions(
-                payload,typed_fields=typed_observation_fields,local_blocks=native_blocks))
+                payload,typed_fields=typed_observation_fields,local_blocks=native_blocks,
+                native_metadata=native_metadata))
 
         class TypedActionPickler(pickle.Pickler):
             def reducer_override(self, value):
