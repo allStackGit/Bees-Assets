@@ -12409,6 +12409,14 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
             if let Some((stock, _, _)) = &stock_freeplay {
                 original_fighters.supply_missing_from(stock);
             }
+            match fleet_builder::supply_missing_campaign_baseline_hulls(&mut original_fighters) {
+                Ok(true) => println!("{}", json!({
+                    "kind": "native_campaign_baseline_hulls_supplied",
+                    "ship_types": [21, 13],
+                })),
+                Ok(false) => {},
+                Err(error) => eprintln!("Original baseline campaign hulls unavailable: {error}"),
+            }
         }
         // The same source traversal collected production hulls, fighter
         // classes, genuine specialist abilities, and Carrier children.

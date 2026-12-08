@@ -254,6 +254,73 @@ pub(super) fn original_campaign_hulls(
     Ok(result)
 }
 
+/// Fill the two source classes required by post-campaign FreePlay when no
+/// campaign mission deploys them. Hull contracts come from the importer-checked
+/// Unity hull catalog; turn rates use the campaign's own configured source
+/// ships so a player's RotationMultiplier is preserved.
+pub(super) fn supply_missing_campaign_baseline_hulls(
+    sources: &mut OriginalGameSources,
+) -> io::Result<bool> {
+    let mut rotation_multiplier = None;
+    for hull in sources.ships.iter().flatten() {
+        if hull["ship_type"] == 17 { continue; }
+        let speed = hull["base_speed"].as_f64();
+        let rotation = hull["rotation_speed_degrees_per_second"].as_f64();
+        let (Some(speed), Some(rotation)) = (speed, rotation) else { continue };
+        if !speed.is_finite() || speed <= 0.0 || !rotation.is_finite() || rotation <= 0.0 {
+            continue;
+        }
+        let multiplier = rotation / speed;
+        if !multiplier.is_finite() || multiplier <= 0.0 {
+            return Err(invalid("original campaign has an invalid Unity turn multiplier"));
+        }
+        if rotation_multiplier.is_some_and(|known: f64| (known - multiplier).abs() > 0.01) {
+            return Err(invalid("original campaign ships disagree on their Unity turn multiplier"));
+        }
+        rotation_multiplier = Some(multiplier);
+    }
+    let Some(rotation_multiplier) = rotation_multiplier else { return Ok(false); };
+    let turning_radius = 360.0 / (rotation_multiplier * std::f64::consts::TAU);
+    if !turning_radius.is_finite() || turning_radius <= 0.0 {
+        return Err(invalid("original campaign has an invalid Unity turning radius"));
+    }
+    let catalog: Value = serde_json::from_str(include_str!(
+        "../../../assets/unity-freeplay-hulls.json"
+    )).map_err(io::Error::other)?;
+    let hulls = catalog["ships"].as_array()
+        .ok_or_else(|| invalid("Unity hull catalog has no source ships"))?;
+    let mut added = false;
+    for (ship_type, expected_side) in [(21_u64, 1_usize), (13_u64, 2_usize)] {
+        if sources.ships[expected_side - 1].iter()
+            .any(|ship| ship["ship_type"].as_u64() == Some(ship_type))
+        {
+            continue;
+        }
+        let mut matches = hulls.iter().filter(|ship|
+            ship["ship_type"].as_u64() == Some(ship_type) &&
+            ship["side"].as_u64() == Some(expected_side as u64));
+        let mut hull = matches.next().cloned()
+            .ok_or_else(|| invalid("Unity source hull catalog lacks a required campaign class"))?;
+        if matches.next().is_some() {
+            return Err(invalid("Unity source hull catalog duplicates a required campaign class"));
+        }
+        let speed = hull["base_speed"].as_f64()
+            .filter(|speed| speed.is_finite() && *speed > 0.0)
+            .ok_or_else(|| invalid("Unity source hull has an invalid base speed"))?;
+        let rotation_speed = speed * rotation_multiplier;
+        if !rotation_speed.is_finite() {
+            return Err(invalid("Unity source hull has an invalid rotation speed"));
+        }
+        hull["rotation_speed_degrees_per_second"] = json!(rotation_speed);
+        hull["turning_radius"] = json!(turning_radius);
+        hull["persistent_fleet"] = json!(true);
+        hull["user_controlled"] = json!(true);
+        sources.ships[expected_side - 1].push(hull);
+        added = true;
+    }
+    Ok(added)
+}
+
 /// A native example's Queen is a small synthetic training fixture (4000 HP,
 /// 4000 TSV), not the original 7000 HP / 770 TSV boss. Only a complete
 /// source-authored Challenge may provide the original FreePlay Queen.
