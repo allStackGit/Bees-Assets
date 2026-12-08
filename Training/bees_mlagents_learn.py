@@ -947,6 +947,11 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                                     profiler.observe("action_prepare_dispatch_worker",
                                                      time.perf_counter()-action_started)
                         except UnityCommunicationException as exc:
+                            # A failed send may have delivered some bytes. Do not
+                            # dispatch these boundaries again before recovery
+                            # retires the entire player generation.
+                            for slot in members:
+                                slot.waiting = True
                             self.step_queue.put(EnvironmentResponse(
                                 EnvironmentCommand.ENV_EXITED, player.worker_id, exc))
                     return
