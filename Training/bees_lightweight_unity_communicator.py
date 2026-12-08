@@ -907,12 +907,14 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0):
             self.recent_restart_timestamps = [[] for _ in range(count)]
             self.restart_counts = [0] * count
             self._tagged_started = False
+            self._candidate_responses = {}
             if arena_count:
                 self._bees_scheduling_slots = self._arena_slots
                 self._bees_response_slot = self._arena_response_slot
                 self._bees_step_slot = self._arena_step_slot
                 self._bees_drain_arena_steps = self._drain_arena_steps
                 self._bees_publish_policy_telemetry = self._publish_policy_telemetry
+                self._bees_accept_candidate_response = self._accept_candidate_response
             try:
                 for worker_id in range(count):
                     self.env_workers.append(self.create_worker(
@@ -924,6 +926,32 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0):
 
         def _arena_slots(self):
             return [slot for worker in self.env_workers for slot in worker.arena_slots]
+
+        def _accept_candidate_response(self, response):
+            if response.worker_id in getattr(self, "_bees_resize_candidate_ids", ()):
+                self._candidate_responses.setdefault(response.worker_id, deque()).append(response)
+
+        def candidate_steps(self, candidate):
+            """Accept private startup frames without scheduling the player."""
+            frames = self._candidate_responses.pop(candidate.worker_id, ())
+            for response in frames:
+                if response.cmd == EnvironmentCommand.ENV_EXITED:
+                    raise response.payload
+                if (not isinstance(response, ArenaStepResponse)
+                        or response.generation != candidate.generation):
+                    raise UnityCommunicationException("Invalid candidate arena response.")
+                candidate.arena_slots[response.boundary.arena].accept(response)
+            if any(slot.waiting for slot in candidate.arena_slots):
+                return None
+            return [slot.previous_step for slot in candidate.arena_slots]
+
+        def discard_candidate_steps(self, worker_id):
+            self._candidate_responses.pop(worker_id, None)
+
+        def player_parked(self, worker):
+            pending = getattr(self, "_bees_inference_workers", ())
+            return all(not slot.waiting and slot._bees_schedule_key not in pending
+                       for slot in worker.arena_slots)
 
         def _arena_response_slot(self, response):
             worker = self.env_workers[response.worker_id]
@@ -958,6 +986,7 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0):
                     raise TimeoutError("Timed out draining tagged arena actions.") from exc
                 if (response.worker_id == getattr(self, "_bees_resize_candidate_id", None)
                         or response.worker_id in getattr(self, "_bees_resize_candidate_ids", ())):
+                    self._accept_candidate_response(response)
                     continue
                 if response.cmd == EnvironmentCommand.ENV_EXITED:
                     raise response.payload
@@ -1005,6 +1034,10 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0):
                     response = self.step_queue.get(timeout=remaining)
                 except Empty as exc:
                     raise TimeoutError("Timed out collecting initial tagged arena observations.") from exc
+                if (response.worker_id == getattr(self, "_bees_resize_candidate_id", None)
+                        or response.worker_id in getattr(self, "_bees_resize_candidate_ids", ())):
+                    self._accept_candidate_response(response)
+                    continue
                 if response.cmd == EnvironmentCommand.ENV_EXITED:
                     raise response.payload
                 slot = self._arena_response_slot(response)
