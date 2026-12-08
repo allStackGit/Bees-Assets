@@ -2099,10 +2099,14 @@ def run_local_inference_owner(directory: Path) -> int:
                 # A local bind is either a reference-only cache hit or
                 # an asynchronous snapshot request. Actual weight loading
                 # happens at bind-ready, which still owns the GPU fence.
-                _,generation,_,_,_,_,digest=first[1]
+                _,generation,_,_,_,broker_address,digest=first[1]
                 cached=any(key[:3]==generation and (digest is None or key[3]==digest)
                            for key in policies)
-                if cached or (not remote_group and not overflow):
+                session_id,behavior,version=generation
+                prefetched=prefetched_snapshots.get((tuple(broker_address),session_id,behavior))
+                ready_to_load=(prefetched is not None
+                               and prefetched.get("_bees_wire_version")==version)
+                if cached or (not remote_group and not overflow and not ready_to_load):
                     mutates=False
             if mutates:
                 fence_started=time.perf_counter()
