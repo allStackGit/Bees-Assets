@@ -125,18 +125,6 @@ const TACTICAL_SHIFTED: &[(&str,Key)] = &[
     ("Tactic: Beacon", Key::P),
 ];
 
-// Unity defaults direct shortcuts for the first sixteen strategies. Keep
-// the remaining ship-type priorities editable through source-compatible
-// chords without inventing colliding native Shift-key defaults.
-const EXTRA_SHOOTING_ACTIONS: &[&str] = &[
-    "Shooting: Type A", "Shooting: Type B", "Shooting: Type C", "Shooting: Type D",
-    "Shooting: Type E", "Shooting: Type F", "Shooting: Type G", "Shooting: Type H",
-    "Shooting: Type I", "Shooting: Type J", "Shooting: Type K", "Shooting: Type L",
-    "Shooting: Type M", "Shooting: Type N", "Shooting: Type O", "Shooting: Type P",
-    "Shooting: Type Q", "Shooting: Type R", "Shooting: Type S", "Shooting: Type T",
-    "Shooting: Type U", "Shooting: Type V", "Shooting: Type W", "Shooting: Type X",
-];
-
 const LETTERS: &[Key] = &[
     Key::A, Key::B, Key::C, Key::D, Key::E, Key::F, Key::G,
     Key::H, Key::I, Key::J, Key::K, Key::L, Key::M, Key::N,
@@ -1229,7 +1217,7 @@ impl NativeControls {
 
     fn source_only_actions() -> impl Iterator<Item = &'static str> {
         std::iter::once("Open Menu").chain(CAMERA_ACTIONS).chain((0..10).map(squad_action))
-            .chain(EXTRA_SHOOTING_ACTIONS.iter().copied())
+            .chain(bees_hivemind::protocol::SHOOTING_STRATEGIES[SHIFTED.len()..].iter().copied())
     }
 
     fn binding_count(&self) -> usize {
@@ -1255,7 +1243,8 @@ impl NativeControls {
             }).collect::<Vec<_>>().join("+");
         }
         let Some(&key) = self.keys.get(index) else {
-            if EXTRA_SHOOTING_ACTIONS.contains(&action) { return "Unbound".to_owned(); }
+            if bees_hivemind::protocol::SHOOTING_STRATEGIES[SHIFTED.len()..]
+                .contains(&action) { return "Unbound".to_owned(); }
             return match action {
                 "Open Menu" => "Escape".into(),
                 "Move Camera Right" => "D / Right".into(),
@@ -1551,7 +1540,6 @@ impl NativeControls {
 }
 
 fn shooting_action(index: usize) -> &'static str {
-    SHIFTED.get(index).map(|(action, _)| *action)
-        .or_else(|| EXTRA_SHOOTING_ACTIONS.get(index.saturating_sub(SHIFTED.len())).copied())
-        .expect("native shooting strategy registry and shortcut list must stay aligned")
+    bees_hivemind::protocol::SHOOTING_STRATEGIES.get(index).copied()
+        .expect("native shooting strategy ID must exist in the protocol registry")
 }
