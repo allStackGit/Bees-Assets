@@ -39,7 +39,7 @@ REQUEST_BYTES = 8 * 1024 * 1024
 REPLY_BYTES = 256 * 1024
 CONTROL_SLOT_BYTES = CONTROL_HEADER + REQUEST_BYTES + REPLY_BYTES
 FILE_BYTES = CONTROL_BASE + MAX_ARENAS * CONTROL_SLOT_BYTES
-MAGIC = b"BAM5"
+MAGIC = b"BAM6"
 OBSERVATION_REFERENCE = b"BSO1"
 OBSERVATION_WIDTH = 7743
 OBSERVATION_ROW_BYTES = OBSERVATION_WIDTH * 4
@@ -246,7 +246,56 @@ class ActionMemory:
     def close(self):
         self.mapping.close()
         if self.owned:
+            Path(str(self.path)+".notify").unlink(missing_ok=True)
             self.path.unlink(missing_ok=True)
+
+
+# The request contains fixed 40-byte agent records, a behavior name
+# table, raw side channels, and (only when necessary) vendor registration
+# or exceptional sensor rows. The record order is the original agent order.
+MAPPED_AGENT = np.dtype([
+    ("behavior","<i4"), ("id","<i4"), ("group","<i4"),
+    ("reward","<f4"), ("group_reward","<f4"), ("flags","<u4"),
+    ("reference","<u4"), ("mask_count","<u4"), ("mask","<u8")])
+MAPPED_HEADER = struct.Struct("<IIII")
+
+
+class MappedArenaRequest:
+    def __init__(self, data):
+        from bees_arena_rpc import ArenaProtocolError
+        from mlagents_envs.communicator_objects.unity_message_pb2 import UnityMessageProto
+        if len(data) < MAPPED_HEADER.size:
+            raise ArenaProtocolError("Truncated mapped arena metadata.")
+        count, names, side_bytes, vendor_bytes = MAPPED_HEADER.unpack_from(data)
+        cursor = MAPPED_HEADER.size + count*MAPPED_AGENT.itemsize
+        if cursor > len(data) or names > 256 or side_bytes+vendor_bytes > len(data)-cursor:
+            raise ArenaProtocolError("Invalid mapped arena metadata extent.")
+        self.rows = np.frombuffer(data, MAPPED_AGENT, count=count, offset=MAPPED_HEADER.size)
+        self.names = []
+        stop = len(data)-side_bytes-vendor_bytes
+        for _ in range(names):
+            if cursor+4 > stop:
+                raise ArenaProtocolError("Truncated mapped behavior name.")
+            size = struct.unpack_from("<I",data,cursor)[0]
+            cursor += 4
+            if not 0 < size <= stop-cursor:
+                raise ArenaProtocolError("Invalid mapped behavior name.")
+            self.names.append(data[cursor:cursor+size].decode("utf-8"))
+            cursor += size
+        if (cursor != stop or len(set(self.names)) != names or
+                np.any(self.rows["behavior"] < 0) or np.any(self.rows["behavior"] >= names)
+                or np.any(self.rows["flags"] & ~np.uint32(7))
+                or np.any(self.rows["mask_count"] > 64)):
+            raise ArenaProtocolError("Invalid mapped arena agent records.")
+        self.side_channel = data[cursor:cursor+side_bytes]
+        self.vendor = None
+        if vendor_bytes:
+            self.vendor = UnityMessageProto()
+            self.vendor.ParseFromString(data[-vendor_bytes:])
+            if (self.vendor.header.status != 200 or
+                    not self.vendor.HasField("unity_output") or
+                    not self.vendor.unity_output.HasField("rl_output")):
+                raise ArenaProtocolError("Invalid mapped vendor registration frame.")
 
 
 class MappedArenaServer:
@@ -279,7 +328,6 @@ class MappedArenaServer:
 
     def receive_ready(self):
         from bees_arena_rpc import ArenaBoundary, ArenaProtocolError
-        from mlagents_envs.communicator_objects.unity_message_pb2 import UnityMessageProto
         try:
             notified = os.read(self.reader,MAX_ARENAS)
         except BlockingIOError:
@@ -290,9 +338,8 @@ class MappedArenaServer:
             if (epoch != self.epoch or sequence <= self.last[arena]
                     or arena in self.pending or not 0 < size <= REQUEST_BYTES):
                 raise ArenaProtocolError("Invalid mapped arena request boundary.")
-            request = UnityMessageProto()
             start = offset+CONTROL_HEADER
-            request.ParseFromString(self.memory.mapping[start:start+size])
+            request = MappedArenaRequest(self.memory.mapping[start:start+size])
             boundary = ArenaBoundary(arena,epoch,sequence)
             self.pending[arena] = boundary
             self.last[arena] = sequence

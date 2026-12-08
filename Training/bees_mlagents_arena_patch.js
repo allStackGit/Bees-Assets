@@ -113,6 +113,8 @@ const RPC=`
             internal bool PublishedObservations;
             internal System.IO.MemoryStream SideChannels;
             internal int SharedObservationCursor;
+            internal int MappedRowCount;
+            internal int MappedVendorRows;
         }
 
         private readonly Dictionary<int, BeesArenaOutput> m_BeesArenaOutputs =
@@ -154,7 +156,11 @@ const RPC=`
         private bool m_BeesMappedControl;
         private int m_BeesNotifyFd = -1;
         private System.IO.MemoryMappedFiles.MemoryMappedViewStream[] m_BeesMappedRequests;
+        private System.IO.BinaryWriter[] m_BeesMappedWriters;
+        private readonly Dictionary<string, byte[]> m_BeesBehaviorBytes = new Dictionary<string, byte[]>();
         private byte[] m_BeesMappedReplyBytes;
+        private const int BeesMappedHeader = 16;
+        private const int BeesMappedRowBytes = 40;
 
         [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "open", SetLastError = true)]
         private static extern int BeesOpenNotify(string filename, int flags);
@@ -172,24 +178,105 @@ const RPC=`
             if (m_BeesNotifyFd < 0)
                 throw new InvalidOperationException("Cannot open mapped arena readiness pipe.");
             m_BeesMappedRequests = new System.IO.MemoryMappedFiles.MemoryMappedViewStream[arenaCount];
+            m_BeesMappedWriters = new System.IO.BinaryWriter[arenaCount];
             for (int arena = 0; arena < arenaCount; arena++)
+            {
                 m_BeesMappedRequests[arena] = m_BeesActionMemory.CreateViewStream(
                     BeesControlOffset(arena) + BeesControlHeader, BeesRequestBytes,
                     System.IO.MemoryMappedFiles.MemoryMappedFileAccess.Write);
+                m_BeesMappedWriters[arena] = new System.IO.BinaryWriter(m_BeesMappedRequests[arena]);
+            }
             m_BeesMappedReplyBytes = new byte[BeesReplyBytes];
             m_BeesMappedControl = true;
         }
 
+        private void BeesWriteMappedRow(string behavior, int id, int group, float reward,
+            float groupReward, uint flags, uint reference, uint maskCount, ulong mask)
+        {
+            var output = m_BeesArenaOutputs[m_BeesCaptureArena];
+            int behaviorIndex = m_BehaviorNames.IndexOf(behavior);
+            if (behaviorIndex < 0 || BeesMappedHeader + (long)(output.MappedRowCount + 1) *
+                BeesMappedRowBytes > BeesRequestBytes)
+                throw new InvalidOperationException("Mapped agent metadata capacity exceeded.");
+            var stream = m_BeesMappedRequests[m_BeesCaptureArena];
+            var writer = m_BeesMappedWriters[m_BeesCaptureArena];
+            stream.Position = BeesMappedHeader + (long)output.MappedRowCount++ * BeesMappedRowBytes;
+            writer.Write(behaviorIndex);
+            writer.Write(id);
+            writer.Write(group);
+            writer.Write(reward);
+            writer.Write(groupReward);
+            writer.Write(flags);
+            writer.Write(reference);
+            writer.Write(maskCount);
+            writer.Write(mask);
+        }
+
+        // Capture ordinary agent metadata at its source, directly in the
+        // mapped request slot. Do not build AgentInfoProto/ObservationProto
+        // objects merely to serialize their fields again at publication.
+        private bool BeesCaptureMappedAgent(string behavior, AgentInfo info, List<ISensor> sensors)
+        {
+            if (!m_BeesMappedControl || m_BeesCaptureArena < 0 ||
+                !m_SentBrainKeys.Contains(behavior) || sensors.Count != 1 ||
+                !(sensors[0] is VectorSensor vector) || vector.GetType() != typeof(VectorSensor))
+                return false;
+            var spec = vector.GetObservationSpec();
+            var values = vector.GetObservations();
+            int maskCount = info.discreteActionMasks == null ? 0 : info.discreteActionMasks.Length;
+            if (spec.Shape.Length != 1 || spec.Shape[0] != BeesObservationWidth ||
+                values.Count != BeesObservationWidth || maskCount > 64)
+                return false;
+            int first = BeesWriteObservation(null, BeesObservationWidth * 4, values);
+            if (first < 0) return false;
+            ulong mask = 0;
+            for (int i = 0; i < maskCount; i++)
+                if (info.discreteActionMasks[i]) mask |= 1UL << i;
+            uint flags = (info.done ? 1u : 0u) | (info.maxStepReached ? 2u : 0u);
+            BeesWriteMappedRow(behavior, info.episodeId, info.groupId, info.reward,
+                info.groupReward, flags, (uint)first, (uint)maskCount, mask);
+            return true;
+        }
+
+        private void BeesCaptureVendorAgent(string behavior)
+        {
+            if (!m_BeesMappedControl || m_BeesCaptureArena < 0) return;
+            var output = m_BeesArenaOutputs[m_BeesCaptureArena];
+            int index = m_CurrentUnityRlOutput.AgentInfos[behavior].Value.Count - 1;
+            BeesWriteMappedRow(behavior, 0, 0, 0f, 0f, 4u, (uint)index, 0u, 0UL);
+            output.MappedVendorRows++;
+        }
+
         private void BeesPublishMappedRequest(int arena, ulong epoch, ulong boundary, UnityMessageProto request)
         {
-            int size = request.CalculateSize();
-            if (size <= 0 || size > BeesRequestBytes)
-                throw new InvalidOperationException("Mapped arena metadata exceeds its reserved extent.");
+            var output = m_BeesArenaOutputs[arena];
             var stream = m_BeesMappedRequests[arena];
+            var writer = m_BeesMappedWriters[arena];
+            var side = request.UnityOutput.RlOutput.SideChannel;
+            request.UnityOutput.RlOutput.SideChannel = ByteString.Empty;
+            int vendorSize = output.MappedVendorRows != 0 ||
+                request.UnityOutput.RlInitializationOutput != null ? request.CalculateSize() : 0;
+            stream.Position = BeesMappedHeader + (long)output.MappedRowCount * BeesMappedRowBytes;
+            foreach (string name in m_BehaviorNames)
+            {
+                if (!m_BeesBehaviorBytes.TryGetValue(name, out var bytes))
+                {
+                    bytes = System.Text.Encoding.UTF8.GetBytes(name);
+                    m_BeesBehaviorBytes.Add(name,bytes);
+                }
+                writer.Write(bytes.Length);
+                writer.Write(bytes);
+            }
+            side.WriteTo(stream);
+            if (vendorSize != 0) request.WriteTo(stream);
+            int size = checked((int)stream.Position);
             stream.Position = 0;
-            request.WriteTo(stream);
-            if (stream.Position != size)
-                throw new InvalidOperationException("Incomplete mapped arena metadata.");
+            writer.Write(output.MappedRowCount);
+            writer.Write(m_BehaviorNames.Count);
+            writer.Write(side.Length);
+            writer.Write(vendorSize);
+            output.MappedRowCount = 0;
+            output.MappedVendorRows = 0;
             long offset = BeesControlOffset(arena);
             m_BeesActionView.Write(offset + 32, 0UL);
             m_BeesActionView.Write(offset, epoch);
@@ -242,6 +329,8 @@ const RPC=`
                 BeesCloseNotify(m_BeesNotifyFd);
                 m_BeesNotifyFd = -1;
             }
+            if (m_BeesMappedWriters != null)
+                foreach (var writer in m_BeesMappedWriters) writer?.Dispose();
             if (m_BeesMappedRequests != null)
                 foreach (var stream in m_BeesMappedRequests) stream?.Dispose();
         }
@@ -255,7 +344,7 @@ const RPC=`
                 filename, System.IO.FileMode.Open, null, 0, System.IO.MemoryMappedFiles.MemoryMappedFileAccess.ReadWrite);
             m_BeesActionView = m_BeesActionMemory.CreateViewAccessor(0, BeesSharedFileBytes);
             if (m_BeesActionView.Capacity != BeesSharedFileBytes ||
-                m_BeesActionView.ReadUInt32(0) != 0x354D4142u ||
+                m_BeesActionView.ReadUInt32(0) != 0x364D4142u ||
                 m_BeesActionView.ReadInt32(4) != arenaCount ||
                 m_BeesActionView.ReadInt32(8) != BeesActionCapacity ||
                 m_BeesActionView.ReadInt32(12) != BeesActionWidth)
@@ -359,14 +448,14 @@ const RPC=`
 
         // A descriptor replaces the numeric protobuf payload. The mapped
         // bytes are written once and stay owned by this arena until STEP.
-        private ByteString BeesStoreObservation(byte[] compact, int size, IList<float> dense = null)
+        private int BeesWriteObservation(byte[] compact, int size, IList<float> dense = null)
         {
             if (m_BeesActionView == null || m_BeesTaggedFrames.ContainsKey(m_BeesCaptureArena))
-                return null;
+                return -1;
             var output = m_BeesArenaOutputs[m_BeesCaptureArena];
             int first = (output.SharedObservationCursor + 3) & ~3;
             if (size > BeesObservationSlotBytes - first)
-                return null;
+                return -1;
             long address = BeesObservationBase + (long)m_BeesCaptureArena * BeesObservationSlotBytes + first;
             if (dense == null)
                 m_BeesActionView.WriteArray(address, compact, 0, size);
@@ -377,6 +466,13 @@ const RPC=`
                 m_BeesActionView.WriteArray(address, m_BeesDenseObservation, 0, BeesObservationWidth);
             }
             output.SharedObservationCursor = first + size;
+            return first;
+        }
+
+        private ByteString BeesStoreObservation(byte[] compact, int size, IList<float> dense = null)
+        {
+            int first = BeesWriteObservation(compact,size,dense);
+            if (first < 0) return null;
             var reference = m_BeesObservationReference;
             reference[0] = 66; reference[1] = 83; reference[2] = 79; reference[3] = 49; // BSO1
             for (int i = 0; i < 4; i++)
@@ -970,6 +1066,11 @@ function recoverOriginal(directory) {
     const shared=tagged+'\n            m_BeesActionView?.Dispose();\n            m_BeesActionMemory?.Dispose();';
     const mapped=shared.replace('frame.Call.Dispose();','frame.Call?.Dispose();').replace('m_BeesActionView?.Dispose();','BeesCloseMappedControl();\n            m_BeesActionView?.Dispose();');
     undo(rpc,original[rpc].includes(legacy)?legacy:original[rpc].includes(mapped)?mapped:original[rpc].includes(shared)?shared:tagged,dispose);
+    const capture='if (!BeesCaptureMappedAgent(behaviorName, info, sensors))\n            using (TimerStack.Instance.Scoped("AgentInfo.ToProto"))';
+    if(original[rpc].includes(capture)) {
+        undo(rpc,capture,'using (TimerStack.Instance.Scoped("AgentInfo.ToProto"))');
+        undo(rpc,'m_CurrentUnityRlOutput.AgentInfos[behaviorName].Value.Add(agentInfoProto);\n                BeesCaptureVendorAgent(behaviorName);','m_CurrentUnityRlOutput.AgentInfos[behaviorName].Value.Add(agentInfoProto);');
+    }
     const compact='var obsProto = BeesArenaObservation(sensor);';
     if(original[rpc].includes(compact))
         undo(rpc,compact,'var obsProto = sensor.GetObservationProto(m_ObservationWriter);');
@@ -989,7 +1090,9 @@ function patchOriginal(original) {
     return {
         'Runtime/Agent.cs':insert(original['Runtime/Agent.cs'],'        void SendInfo()\n',AGENT),
         'Runtime/Academy.cs':insert(original['Runtime/Academy.cs'],'        public void EnvironmentStep()\n',ACADEMY),
-        'Runtime/Communicator/RpcCommunicator.cs':insert(rpc.replace(observationAnchor,'var obsProto = BeesArenaObservation(sensor);'),'        public void DecideBatch()\n',RPC)
+        'Runtime/Communicator/RpcCommunicator.cs':insert(rpc.replace(observationAnchor,'var obsProto = BeesArenaObservation(sensor);')
+            .replace('using (TimerStack.Instance.Scoped("AgentInfo.ToProto"))','if (!BeesCaptureMappedAgent(behaviorName, info, sensors))\n            using (TimerStack.Instance.Scoped("AgentInfo.ToProto"))')
+            .replace('m_CurrentUnityRlOutput.AgentInfos[behaviorName].Value.Add(agentInfoProto);','m_CurrentUnityRlOutput.AgentInfos[behaviorName].Value.Add(agentInfoProto);\n                BeesCaptureVendorAgent(behaviorName);'),'        public void DecideBatch()\n',RPC)
             .replace('public void DecideBatch()\n        {','public void DecideBatch()\n        {\n            if (m_BeesArenaEnabled) return;')
             .replace('public void Dispose()\n        {','public void Dispose()\n        {\n            if (BeesArenaExchangePending)\n            {\n                m_BeesArenaFrame?.Call.Dispose();\n                m_BeesArenaFrame = null;\n                foreach (var frame in m_BeesTaggedFrames.Values) frame.Call?.Dispose();\n                m_BeesTaggedFrames.Clear();\n                m_IsOpen = false;\n            }\n            BeesCloseMappedControl();\n            m_BeesActionView?.Dispose();\n            m_BeesActionMemory?.Dispose();'),
     };

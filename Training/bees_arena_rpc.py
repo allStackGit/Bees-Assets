@@ -240,6 +240,9 @@ class ArenaFrameCodec:
         from mlagents_envs.base_env import DecisionSteps, TerminalSteps
         from mlagents_envs.rpc_utils import behavior_spec_from_proto, steps_from_proto
 
+        from bees_arena_shared_actions import MappedArenaRequest
+        if isinstance(request, MappedArenaRequest):
+            return self.decode_mapped(boundary,request)
         if (not 0 <= boundary.arena < self.arena_count
                 or boundary.arena in self._expected
                 or request.header.status != 200
@@ -285,6 +288,121 @@ class ArenaFrameCodec:
         stats = self.stats.get_and_reset_stats()
         self._expected[boundary.arena] = (boundary, expected)
         return result, stats
+
+    def decode_mapped(self, boundary, request):
+        """Consume original fixed metadata; vendor conversion is exceptional."""
+        import struct
+        import numpy as np
+        from mlagents_envs.base_env import DecisionSteps, TerminalSteps
+        from mlagents_envs.rpc_utils import behavior_spec_from_proto, steps_from_proto
+        from bees_lightweight_unity_communicator import _SharedArenaObservations
+        from bees_arena_shared_actions import OBSERVATION_ROW_BYTES, OBSERVATION_SLOT_BYTES
+
+        if not 0 <= boundary.arena < self.arena_count or boundary.arena in self._expected:
+            raise ArenaProtocolError("Invalid mapped arena boundary.")
+        specs = self.env._env_specs
+        infos = {}
+        if request.vendor is not None:
+            output = request.vendor.unity_output
+            infos = output.rl_output.agentInfos
+            for brain in output.rl_initialization_output.brain_parameters:
+                name = brain.brain_name
+                if name not in infos or not infos[name].value:
+                    raise ArenaProtocolError("Mapped behavior registration has no observation.")
+                spec = behavior_spec_from_proto(brain,infos[name].value[0])
+                if name in specs and specs[name] != spec:
+                    raise ArenaProtocolError("Arena behavior specification changed within a player.")
+                specs[name] = spec
+
+        def reference(row):
+            offset = int(row["reference"])
+            if offset % 4 or offset+OBSERVATION_ROW_BYTES > OBSERVATION_SLOT_BYTES:
+                raise ArenaProtocolError("Mapped observation outside its arena slot.")
+            return struct.pack("<4sII",b"BSO1",offset,OBSERVATION_ROW_BYTES)
+
+        def direct_steps(rows,spec):
+            if (len(spec.observation_specs)!=1 or
+                    tuple(spec.observation_specs[0].shape)!=(7743,)):
+                raise ArenaProtocolError("Incompatible direct observation specification.")
+            done = (rows["flags"] & 1)!=0
+            decision,terminal = rows[~done],rows[done]
+            def observations(part):
+                return ([_SharedArenaObservations(tuple(("shared",reference(row)) for row in part))]
+                        if len(part) else [np.empty((0,7743),dtype=np.float32)])
+            masks = None
+            branches = spec.action_spec.discrete_branches
+            width = int(sum(branches))
+            if len(decision) and width:
+                bits = np.zeros((len(decision),width),dtype=bool)
+                if width<=64:
+                    valid = decision["mask_count"]==width
+                    bits[valid] = ((decision["mask"][valid,None] >>
+                                    np.arange(width,dtype=np.uint64)) & 1)!=0
+                masks = np.split(bits,np.cumsum(branches)[:-1],axis=1)
+            if not (np.isfinite(rows["reward"]).all() and np.isfinite(rows["group_reward"]).all()):
+                raise ArenaProtocolError("Nonfinite mapped arena reward.")
+            return (DecisionSteps(observations(decision),decision["reward"].copy(),
+                        decision["id"].copy(),masks,decision["group"].copy(),decision["group_reward"].copy()),
+                    TerminalSteps(observations(terminal),terminal["reward"].copy(),
+                        (terminal["flags"]&2)!=0,terminal["id"].copy(),
+                        terminal["group"].copy(),terminal["group_reward"].copy()))
+
+        def mixed_steps(rows,name,spec):
+            # New registrations and exceptional sensors use the pinned
+            # vendor decoder. Reconstruct mapped rows only in a mixed
+            # behavior, retaining their original order relative to terminals.
+            from mlagents_envs.communicator_objects.agent_info_pb2 import AgentInfoProto
+            vendor = infos[name].value if name in infos else ()
+            records, cursor = [],0
+            for row in rows:
+                if row["flags"]&4:
+                    if int(row["reference"])!=cursor or cursor>=len(vendor):
+                        raise ArenaProtocolError("Invalid vendor row reference.")
+                    records.append(vendor[cursor])
+                    cursor += 1
+                    continue
+                agent = AgentInfoProto(id=int(row["id"]),group_id=int(row["group"]),
+                    reward=float(row["reward"]),group_reward=float(row["group_reward"]),
+                    done=bool(row["flags"]&1),max_step_reached=bool(row["flags"]&2))
+                agent.action_mask.extend(bool(int(row["mask"])>>i&1)
+                                         for i in range(int(row["mask_count"])))
+                observation = agent.observations.add()
+                observation.shape.append(7743)
+                observation.compressed_data = reference(row)
+                records.append(agent)
+            if cursor!=len(vendor):
+                raise ArenaProtocolError("Unreferenced vendor observation rows.")
+            return steps_from_proto(records,spec)
+
+        result = {name:(DecisionSteps.empty(spec),TerminalSteps.empty(spec))
+                  for name,spec in specs.items()}
+        expected = {}
+        for index,name in enumerate(request.names):
+            rows = request.rows[request.rows["behavior"]==index]
+            if not len(rows):
+                if name in infos and infos[name].value:
+                    raise ArenaProtocolError("Unreferenced vendor behavior.")
+                continue
+            if name not in specs:
+                raise ArenaProtocolError("Unregistered mapped arena behavior: "+name)
+            if np.any(rows["flags"]&4):
+                decision,terminal = mixed_steps(rows,name,specs[name])
+            else:
+                if name in infos and infos[name].value:
+                    raise ArenaProtocolError("Unreferenced vendor behavior.")
+                decision,terminal = direct_steps(rows,specs[name])
+            result[name] = (decision,terminal)
+            if len(decision):
+                ids = tuple(map(int,decision.agent_id))
+                if len(set(ids)) != len(ids):
+                    raise ArenaProtocolError("Duplicate mapped decision identity.")
+                expected[name] = ids
+        if any(name not in request.names and agents.value for name,agents in infos.items()):
+            raise ArenaProtocolError("Unreferenced mapped vendor behavior.")
+        self.env._side_channel_manager.process_side_channel_message(request.side_channel)
+        stats = self.stats.get_and_reset_stats()
+        self._expected[boundary.arena] = (boundary,expected)
+        return result,stats
 
     def encode(self, boundary, actions):
         from mlagents_envs.communicator_objects.command_pb2 import STEP
