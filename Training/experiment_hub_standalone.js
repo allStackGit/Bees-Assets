@@ -440,8 +440,20 @@ function launchBeesDesktop(operation,body,releases) {
         throw Error('Bees desktop operations require the configured Halifax Linux/Konsole installation.');
     const graphical=beesLocalDesktopEnvironment();
     const home=os.homedir();
-    const args=['/usr/bin/konsole','--nofork','--hold','-e','/usr/bin/python3',
-        path.join(__dirname,'experiment_hub_bees_desktop.py'),operation];
+    const args=['/usr/bin/konsole','--nofork'];
+    if(operation==='observe')args.push('--hold');
+    args.push('-e');
+    if(operation==='rebuild') {
+        // Konsole closes normally when its child exits. Keep failed rebuilds
+        // visible until acknowledged, passing the command as positional
+        // arguments rather than interpolating paths or branch names in shell code.
+        args.push('/bin/bash','-c',
+            '"$@"; status=$?; if [ "$status" -ne 0 ]; then '+
+            'printf "\\nRebuild failed (exit %s). Press Enter to close. " "$status"; '+
+            'read -r ignored; fi; exit "$status"',
+            'bees-rebuild');
+    }
+    args.push('/usr/bin/python3',path.join(__dirname,'experiment_hub_bees_desktop.py'),operation);
     if(operation==='observe')args.push('--root',
         path.join(home,'ai/experiments/experiment-hub-native-halifax'));
     else {
@@ -463,7 +475,10 @@ function launchBeesDesktop(operation,body,releases) {
             String(result.stderr||result.error?.message||'').trim().slice(0,500));
     return {requested:true,operation,
         message:'Terminal launch requested for local '+graphical.type+' session '+
-            graphical.session+' ('+graphical.display+'). Follow its output; close it when finished.'};
+            graphical.session+' ('+graphical.display+'). '+
+            (operation==='rebuild'
+                ?'The terminal closes automatically on success and stays open on failure.'
+                :'Follow its output; close it when finished.')};
 }
 
 function createAdminServer(hub,{frontend,dataRoot,releases=null,runtime=null,
