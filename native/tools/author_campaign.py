@@ -32,18 +32,18 @@ from carrier_family import (
 # A fully original campaign must retain every scenario in this order. The
 # existing native Level/story adapters remain the only gameplay path.
 ORIGINAL_CAMPAIGN_LEVELS = (
-    ("Anomaly", "pluto_anomaly"),
-    ("Reinforcements", "pluto_reinforcements"),
-    ("Pushback", "pluto_pushback"),
-    ("Bluer Pastures", "pluto_bluer_pastures"),
-    ("Seize the Means", "neptune_seize_means"),
-    ("Of Production", "neptune_of_production"),
-    ("Pressing Forward", "neptune_pressing_forward"),
-    ("Minesweeper", "titania_minesweeper"),
-    ("Beenoculars", "titania_beenoculars"),
-    ("On the Offensive", "uranus_on_the_offensive"),
-    ("On the Defensive", "uranus_on_the_defensive"),
-    ("A New Threat", "uranus_new_threat"),
+    ("Anomaly", "pluto_anomaly", 0),
+    ("Reinforcements", "pluto_reinforcements", 0),
+    ("Pushback", "pluto_pushback", 0),
+    ("Bluer Pastures", "pluto_bluer_pastures", 0),
+    ("Seize the Means", "neptune_seize_means", 1),
+    ("Of Production", "neptune_of_production", 1),
+    ("Pressing Forward", "neptune_pressing_forward", 1),
+    ("Minesweeper", "titania_minesweeper", 2),
+    ("Beenoculars", "titania_beenoculars", 2),
+    ("On the Offensive", "uranus_on_the_offensive", 3),
+    ("On the Defensive", "uranus_on_the_defensive", 3),
+    ("A New Threat", "uranus_new_threat", 3),
 )
 
 
@@ -58,20 +58,33 @@ def bind_original_campaign(args):
         "Scripts/Levels/CampaignMissionCatalog.cs"
     )
     definitions = [
-        (int(index), name) for index, name in re.findall(
-            r'new MissionDefinition\(\s*(\d+)\s*,\s*"([^"]+)"',
+        (int(index), name, int(map_index), setup_method) for index, name, map_index, setup_method in re.findall(
+            r'new MissionDefinition\(\s*(\d+)\s*,\s*"([^"]+)"\s*,\s*(\d+)\s*,\s*nameof\(Level\.([A-Za-z0-9_]+)\)',
             source.read_text(encoding="utf-8"),
         )
     ]
-    expected = list(enumerate(name for name, _ in ORIGINAL_CAMPAIGN_LEVELS))
-    if definitions != expected:
-        raise ValueError("the original persisted CampaignMissionCatalog changed")
+    expected = [
+        (index, name, map_index) for index, (name, _, map_index)
+        in enumerate(ORIGINAL_CAMPAIGN_LEVELS)
+    ]
+    actual = [(index, name, map_index) for index, name, map_index, _ in definitions]
+    if actual != expected or len(definitions) != len(ORIGINAL_CAMPAIGN_LEVELS):
+        raise ValueError("the original persisted campaign IDs, maps, or order changed")
+    expected_setups = [
+        "Pluto1Anomaly", "Pluto2Reinforcements", "Pluto3Pushback",
+        "Pluto4BluerPasturesCampaign", "Neptune1SeizeTheMeans",
+        "Neptune2OfProduction", "Neptune3PressingForwardCampaign",
+        "Titania1MinesweeperCampaign", "Titania2BeenocularsCampaign",
+        "Uranus1OnTheOffensive", "Uranus2OnTheDefensive", "Uranus3ANewThreat",
+    ]
+    if [setup for _, _, _, setup in definitions] != expected_setups:
+        raise ValueError("the original campaign setup methods changed")
     if len(args.mission) != len(ORIGINAL_CAMPAIGN_LEVELS) or args.player_side != 2:
         raise ValueError(
             "the complete original campaign requires exactly twelve real "
             "native Human-side mission runs, in source level order"
         )
-    expected_stories = [(index, story) for index, (_, story)
+    expected_stories = [(index, story) for index, (_, story, _)
                         in enumerate(ORIGINAL_CAMPAIGN_LEVELS, 1)]
     if args.mission_story and args.mission_story != expected_stories:
         raise ValueError(
