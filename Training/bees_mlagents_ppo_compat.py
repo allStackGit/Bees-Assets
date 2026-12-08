@@ -4209,6 +4209,10 @@ def _prepare_poca_compact_chunk(policy,pool,count,lookups,bound, *, table=None, 
                    max_bytes=min(bound,32*1024**2),retain_keys=True,compact_lookup=lookup)
     moments = (prepared_moments if moments_prepared else
                pool.focal_moments(count) if policy.network_settings.normalize else None)
+    # A decoded group plan may borrow the entire sealed frame. Keep only
+    # its narrow lookup matrix once the trajectory is staged.
+    if not lookups.flags.owndata:
+        lookups = lookups.copy()
     return {"pool":pool,"rows":count,"groups":lookups,"limits":limits,
             "presence":presence,"weapons":weapons,"movement":movement,
             "normalization_moments":moments,"faction":faction,
@@ -4344,7 +4348,8 @@ def _prepare_poca_typed_cohort(policy,buffers,available):
                     max_bytes=min(bound,32*1024**2),retain_keys=True,
                     compact_lookup=fallback_lookup)
             result[index] = {
-                "pool":pool,"rows":n,"groups":np.array(lookups,dtype=np.int32,copy=True),"limits":limits,
+                "pool":pool,"rows":n,"groups":(lookups if lookups.flags.owndata
+                                                else lookups.copy()),"limits":limits,
                 "presence":masks,"weapons":part_weapons,
                 "movement":movement[selected[:n]],"faction":faction[selected[:n]],
                 "normalization_moments":(pool.focal_moments(n)
