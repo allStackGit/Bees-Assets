@@ -4,7 +4,7 @@
 
 use super::*;
 use std::collections::{HashMap, HashSet, VecDeque};
-use bees_sim::combat_world::GamePointOrder;
+use bees_sim::combat_world::{BEEHIVE_TYPE, GamePointOrder};
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct HealRun {
@@ -167,6 +167,111 @@ impl HealRun {
             return Err(err);
         }
         Ok(Some(run))
+    }
+
+    pub(super) fn restore_imported(
+        world: &mut CombatWorld,
+        squad: NativeSquadOrder<'_>,
+        state: NativeHealInitialState,
+    ) -> Result<Self, GameCommandError> {
+        if !squad.formation.valid() {
+            return Err(GameCommandError::InvalidCombatSnapshot);
+        }
+        let mut side = None;
+        let mut members = HashMap::with_capacity(squad.members.len());
+        for &member in squad.members {
+            let ship = world.ship(member.ship_id)
+                .ok_or(GameCommandError::InvalidSquad)?;
+            if ship.vitals.is_dead() || side.is_some_and(|current| current != ship.side) {
+                return Err(GameCommandError::InvalidSquad);
+            }
+            side = Some(ship.side);
+            if ship.vitals.health() < ship.vitals.max_health() {
+                members.insert(member.ship_id, member);
+            }
+        }
+        let side = side.ok_or(GameCommandError::InvalidSquad)?;
+        let live_hives: HashSet<_> = world.live_beehive_ids_for_side(side).collect();
+        let mut hives_seen = HashSet::with_capacity(state.hives.len());
+        if state.hives.is_empty() || state.hives.iter().any(|&id|
+            id <= 0 || !live_hives.contains(&id) || !hives_seen.insert(id)
+        ) || state.earned_tsv < 0 ||
+            state.healing_timer.is_some_and(|timer| !timer.valid_recovery() ||
+                timer.canceled || !timer.recurring ||
+                (timer.length_seconds - 1.0).abs() > 0.001) {
+            return Err(GameCommandError::InvalidCombatSnapshot);
+        }
+        let mut pending = VecDeque::with_capacity(state.pending.len());
+        let mut all_candidates = HashSet::with_capacity(members.len());
+        for id in state.pending {
+            if !members.contains_key(&id) || !all_candidates.insert(id) {
+                return Err(GameCommandError::InvalidCombatSnapshot);
+            }
+            pending.push_back(id);
+        }
+        let mut assigned = HashMap::with_capacity(state.assigned.len());
+        for (ship_id, hive_id) in state.assigned {
+            if !members.contains_key(&ship_id) || !hives_seen.contains(&hive_id) ||
+                !all_candidates.insert(ship_id) || ship_id == hive_id ||
+                assigned.insert(ship_id, hive_id).is_some() {
+                return Err(GameCommandError::InvalidCombatSnapshot);
+            }
+        }
+        if all_candidates.is_empty() {
+            return Err(GameCommandError::InvalidCombatSnapshot);
+        }
+        members.retain(|id, _| all_candidates.contains(id));
+        let mut queue_members = HashSet::with_capacity(assigned.len());
+        if state.waiting.iter().chain(&state.healing).any(|id|
+            !assigned.contains_key(id) || !queue_members.insert(*id)
+        ) || queue_members.len() != assigned.len() ||
+            (!state.healing.is_empty() && state.healing_timer.is_none()) {
+            return Err(GameCommandError::InvalidCombatSnapshot);
+        }
+        for (&ship_id, &hive_id) in &assigned {
+            let ship = world.ship(ship_id).ok_or(GameCommandError::InvalidSquad)?;
+            let hive = world.ship(hive_id).ok_or(GameCommandError::InvalidSquad)?;
+            if ship.side != side || hive.side != side || hive.ship_type != BEEHIVE_TYPE ||
+                ship.vitals.is_dead() || ship.vitals.health() >= ship.vitals.max_health() ||
+                world.reserved_healing_beehive(ship_id).is_some() {
+                return Err(GameCommandError::InvalidCombatSnapshot);
+            }
+        }
+        let mut reserved = Vec::with_capacity(assigned.len());
+        for (&ship_id, &hive_id) in &assigned {
+            match world.try_reserve_beehive_healing_slot(ship_id, hive_id) {
+                Ok(true) => reserved.push(ship_id),
+                Ok(false) => {
+                    for id in reserved { world.release_beehive_healing_slot(id); }
+                    return Err(GameCommandError::InvalidCombatSnapshot);
+                }
+                Err(error) => {
+                    for id in reserved { world.release_beehive_healing_slot(id); }
+                    return Err(error.into());
+                }
+            }
+        }
+        for &ship_id in &state.healing {
+            if !world.set_command_healing_active(ship_id, assigned[&ship_id], true) {
+                for id in reserved { world.release_beehive_healing_slot(id); }
+                return Err(GameCommandError::InvalidCombatSnapshot);
+            }
+        }
+        Ok(Self {
+            hives: state.hives,
+            pending,
+            assigned,
+            blocked_hives: HashSet::new(),
+            borrowed_at_start: HashSet::new(),
+            waiting: state.waiting,
+            healing: state.healing,
+            members,
+            formation: squad.formation,
+            healing_timer: state.healing_timer,
+            cleanup_scratch: Vec::new(),
+            released_scratch: HashSet::new(),
+            earned_tsv: state.earned_tsv,
+        })
     }
 
     /// The only reservation allocator. World owns capacity shared across

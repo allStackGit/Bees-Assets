@@ -78,7 +78,7 @@ mod saved_squad_formation;
 mod native_squad_merge;
 pub use saved_squad_formation::{NativeSavedSquadFormation, NativeSquadFormationKind};
 
-const SNAPSHOT_VERSION: u32 = 59;
+const SNAPSHOT_VERSION: u32 = 60;
 
 /// Uranus II scripts six physical MiningAsteroids and then moves each
 /// source-owned collider to a particular location before play. Use the
@@ -1278,6 +1278,8 @@ struct UnitySquad {
     #[serde(default)]
     initial_scouting_command: Option<UnityInitialScoutingCommand>,
     #[serde(default)]
+    initial_heal_command: Option<UnityInitialHealCommand>,
+    #[serde(default)]
     initial_scripted_queue_repeat: bool,
     #[serde(default)]
     initial_scripted_queue: Vec<UnityScriptedCommand>,
@@ -1387,6 +1389,25 @@ struct UnityInitialScoutingCommand {
     beacon_poll: Option<bees_sim::timer::ScaledTimer>,
     after_sighting: Option<bees_sim::timer::ScaledTimer>,
     scout_ids: Vec<i64>,
+}
+
+#[derive(Deserialize)]
+struct UnityInitialHealCommand {
+    command_id: i64,
+    earned_tsv: i64,
+    command_poll: bees_sim::timer::ScaledTimer,
+    healing_poll: Option<bees_sim::timer::ScaledTimer>,
+    beehive_ids: Vec<i64>,
+    pending_ship_ids: Vec<i64>,
+    waiting_ship_ids: Vec<i64>,
+    healing_ship_ids: Vec<i64>,
+    assignments: Vec<UnityHealAssignment>,
+}
+
+#[derive(Deserialize)]
+struct UnityHealAssignment {
+    ship_id: i64,
+    beehive_id: i64,
 }
 
 #[derive(Deserialize)]
@@ -2381,6 +2402,7 @@ pub struct NativeSourceSquad {
     pub initial_patrol_command: Option<NativeSourcePatrolCommand>,
     pub initial_hold_command: Option<NativeSourceHoldCommand>,
     pub initial_scouting_command: Option<NativeSourceScoutingCommand>,
+    pub initial_heal_command: Option<NativeSourceHealCommand>,
 }
 
 #[derive(Clone)]
@@ -2463,6 +2485,14 @@ pub struct NativeSourceScoutingCommand {
     pub scout_ids: Vec<i64>,
     pub beacon_timer: Option<bees_sim::timer::ScaledTimer>,
     pub after_sighting: Option<bees_sim::timer::ScaledTimer>,
+}
+
+#[derive(Clone)]
+pub struct NativeSourceHealCommand {
+    pub sequence: u64,
+    pub shooting: bees_hivemind::protocol::StrategyIdentity,
+    pub command_poll: bees_sim::timer::ScaledTimer,
+    pub state: bees_gameplay::commands::NativeHealInitialState,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6868,6 +6898,14 @@ impl NativePhysicalScene {
                         max_random_distance: self.command_settings.ai_random_max_distance,
                     }
                 ),
+                initial_heal_command: source.initial_heal_command.as_ref().map(|command|
+                    crate::scene_builder::NativeAuthoredHealCommand {
+                        sequence: command.sequence,
+                        shooting: command.shooting,
+                        command_poll: command.command_poll,
+                        state: command.state.clone(),
+                    }
+                ),
             }
         ).collect())
     }
@@ -9134,6 +9172,83 @@ impl NativePhysicalScene {
                 None => None,
                 _ => return Err(NativeSnapshotError::InvalidSquad(squad.item_id)),
             };
+            let initial_heal_command = match squad.initial_heal_command {
+                Some(command) if raw.schema_version >= 60 && command.command_id > 0 &&
+                    command.earned_tsv >= 0 && command.command_poll.valid_recovery() &&
+                    !command.command_poll.canceled && command.command_poll.recurring &&
+                    (command.command_poll.length_seconds - 3.0).abs() <= 0.001 &&
+                    !command.beehive_ids.is_empty() && !squad.member_ids.is_empty() &&
+                    command.healing_poll.is_none_or(|timer| timer.valid_recovery() &&
+                        !timer.canceled && timer.recurring &&
+                        (timer.length_seconds - 1.0).abs() <= 0.001) &&
+                    (command.healing_ship_ids.is_empty() || command.healing_poll.is_some()) &&
+                    initial_move_command.is_none() && initial_aggressive_command.is_none() &&
+                    initial_circle_command.is_none() && initial_friendly_command.is_none() &&
+                    initial_charge_command.is_none() && initial_bombing_command.is_none() &&
+                    initial_mining_command.is_none() && initial_patrol_command.is_none() &&
+                    initial_hold_command.is_none() && initial_scouting_command.is_none() => {
+                    let mut hive_set = HashSet::with_capacity(command.beehive_ids.len());
+                    if command.beehive_ids.iter().any(|id| *id <= 0 ||
+                        live_ships.get(id) != Some(&squad.side) ||
+                        ship_types.get(id) != Some(&2) || !hive_set.insert(*id)
+                    ) {
+                        return Err(NativeSnapshotError::InvalidSquad(squad.item_id));
+                    }
+                    let mut assigned = Vec::with_capacity(command.assignments.len());
+                    let mut assignment_by_ship = HashMap::with_capacity(command.assignments.len());
+                    let mut per_hive = HashMap::<i64, usize>::new();
+                    for assignment in command.assignments {
+                        if assignment.ship_id <= 0 || assignment.beehive_id <= 0 ||
+                            !squad.member_ids.contains(&assignment.ship_id) ||
+                            !hive_set.contains(&assignment.beehive_id) ||
+                            assignment_by_ship.insert(assignment.ship_id, assignment.beehive_id).is_some()
+                        {
+                            return Err(NativeSnapshotError::InvalidSquad(squad.item_id));
+                        }
+                        *per_hive.entry(assignment.beehive_id).or_default() += 1;
+                        assigned.push((assignment.ship_id, assignment.beehive_id));
+                    }
+                    if per_hive.values().any(|&count| count > 4) {
+                        return Err(NativeSnapshotError::InvalidSquad(squad.item_id));
+                    }
+                    let mut queued = HashSet::with_capacity(
+                        command.pending_ship_ids.len() + assignment_by_ship.len(),
+                    );
+                    if command.pending_ship_ids.iter().any(|id| *id <= 0 ||
+                        !squad.member_ids.contains(id) || !queued.insert(*id)
+                    ) || assignment_by_ship.keys().any(|id| !queued.insert(*id)) ||
+                        queued.len() != command.pending_ship_ids.len() + assignment_by_ship.len() {
+                        return Err(NativeSnapshotError::InvalidSquad(squad.item_id));
+                    }
+                    let mut active = HashSet::with_capacity(
+                        command.waiting_ship_ids.len() + command.healing_ship_ids.len(),
+                    );
+                    if command.waiting_ship_ids.iter().chain(&command.healing_ship_ids).any(|id|
+                        !assignment_by_ship.contains_key(id) || !active.insert(*id)
+                    ) || active.len() != assignment_by_ship.len() {
+                        return Err(NativeSnapshotError::InvalidSquad(squad.item_id));
+                    }
+                    Some(NativeSourceHealCommand {
+                        sequence: command.command_id as u64,
+                        shooting: bees_hivemind::protocol::StrategyIdentity {
+                            id: (shooting_index + 1) as u8,
+                            name: bees_hivemind::protocol::SHOOTING_STRATEGIES[shooting_index],
+                        },
+                        command_poll: command.command_poll,
+                        state: bees_gameplay::commands::NativeHealInitialState {
+                            hives: command.beehive_ids,
+                            pending: command.pending_ship_ids,
+                            assigned,
+                            waiting: command.waiting_ship_ids,
+                            healing: command.healing_ship_ids,
+                            healing_timer: command.healing_poll,
+                            earned_tsv: command.earned_tsv,
+                        },
+                    })
+                },
+                None => None,
+                _ => return Err(NativeSnapshotError::InvalidSquad(squad.item_id)),
+            };
             if initial_circle_command.is_some() &&
                 (initial_charge_command.is_some() || initial_bombing_command.is_some() ||
                     initial_mining_command.is_some()) {
@@ -9180,6 +9295,7 @@ impl NativePhysicalScene {
                 initial_patrol_command,
                 initial_hold_command,
                 initial_scouting_command,
+                initial_heal_command,
             });
         }
         for squad in &source_squads {

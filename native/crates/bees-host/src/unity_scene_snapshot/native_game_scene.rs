@@ -1774,6 +1774,7 @@ impl NativePhysicalScene {
                 initial_patrol_command: None,
                 initial_hold_command: None,
                 initial_scouting_command: None,
+                initial_heal_command: None,
             });
         }
         if assigned.len() + template_ids.len() != ship_sides.len() ||

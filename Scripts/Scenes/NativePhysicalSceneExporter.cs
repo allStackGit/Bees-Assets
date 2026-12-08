@@ -504,6 +504,7 @@ internal static class NativePhysicalSceneExporter
         public SourceActivePatrolCommand initial_patrol_command;
         public SourceActiveHoldCommand initial_hold_command;
         public SourceActiveScoutingCommand initial_scouting_command;
+        public SourceActiveHealCommand initial_heal_command;
         public bool initial_scripted_queue_repeat;
         public List<SourceScriptedCommand> initial_scripted_queue =
             new List<SourceScriptedCommand>();
@@ -602,6 +603,24 @@ internal static class NativePhysicalSceneExporter
         public SourceTimerState command_poll, timeout, beacon_poll, after_sighting;
         public bool found_ships, has_timeout;
         public List<long> scout_ids = new List<long>();
+    }
+
+    [Serializable]
+    private sealed class SourceActiveHealCommand
+    {
+        public long command_id, earned_tsv;
+        public SourceTimerState command_poll, healing_poll;
+        public List<long> beehive_ids = new List<long>();
+        public List<long> pending_ship_ids = new List<long>();
+        public List<long> waiting_ship_ids = new List<long>();
+        public List<long> healing_ship_ids = new List<long>();
+        public List<SourceHealAssignment> assignments = new List<SourceHealAssignment>();
+    }
+
+    [Serializable]
+    private sealed class SourceHealAssignment
+    {
+        public long ship_id, beehive_id;
     }
 
     [Serializable]
@@ -712,7 +731,7 @@ internal static class NativePhysicalSceneExporter
     [Serializable]
     private sealed class PhysicalScene
     {
-        public int schema_version = 59;
+        public int schema_version = 60;
         public SourceTargetingContext targeting_context;
         public int source_frame_count = Time.frameCount;
         // Stage.Pool.ItemCount is the source's shared next-identity
@@ -1494,6 +1513,8 @@ internal static class NativePhysicalSceneExporter
                     active.CommandType == ConfigData.CommandTypes.Hold;
                 bool isScouting = active is Scouting &&
                     active.CommandType == ConfigData.CommandTypes.Scouting;
+                bool isHeal = active is Heal &&
+                    active.CommandType == ConfigData.CommandTypes.Heal;
                 bool isUncreditedRandomMove = isRandomMove && active.OutcomeId == 0;
                 MoveToPoint honeybeeOpeningMove = active as MoveToPoint;
                 Vector2 honeybeeOpeningDestination = honeybeeOpeningMove != null
@@ -1516,9 +1537,9 @@ internal static class NativePhysicalSceneExporter
                 bool hasQueueState = squad.HasCommandQueue ||
                     squad.CommandQueue.Count > 0 || squad.CommandQueueEmptyAction != null;
                 if (!squad.HasCommand || active == null || active.IsDead || active.IsFinalized ||
-                    (!isPointMove && !isRandomMove && !isAggressive && !isCircle && !isClosestFriendly && !isGuard && !isCharge && !isBombingRun && !isMining && !isPatrol && !isHold && !isScouting) || active.IsHiveMindCommand ||
+                    (!isPointMove && !isRandomMove && !isAggressive && !isCircle && !isClosestFriendly && !isGuard && !isCharge && !isBombingRun && !isMining && !isPatrol && !isHold && !isScouting && !isHeal) || active.IsHiveMindCommand ||
                     active.ItemId <= 0 || active.OutcomeId != 0 ||
-                    (!(isUncreditedRandomMove || isAggressive || isCircle || isClosestFriendly || isGuard || isCharge || isBombingRun || isMining || isPatrol || isHold || isScouting) &&
+                    (!(isUncreditedRandomMove || isAggressive || isCircle || isClosestFriendly || isGuard || isCharge || isBombingRun || isMining || isPatrol || isHold || isScouting || isHeal) &&
                         (active.HasStoredOutcomeRecord || active.HasShootingStrategy)) ||
                     (isAggressive || isCircle || isCharge || isBombingRun
                         ? (!active.HasEnemy || active.EnemySquad == null || active.EnemySquad.IsDead ||
@@ -1534,13 +1555,13 @@ internal static class NativePhysicalSceneExporter
                     !IsFinite(active.CommandTimer.Length) || active.CommandTimer.Length <= 0f ||
                     !IsFinite(active.CommandTimer.Elapsed) || active.CommandTimer.Elapsed < 0f ||
                     !active.CommandTimer.IsRecurring)) ||
-                    (!isAggressive && !isCircle && !isGuard && !isBombingRun && !isMining && !isPatrol && !isScouting && (active.TimeoutTimer.Action == null ||
+                    (!isAggressive && !isCircle && !isGuard && !isBombingRun && !isMining && !isPatrol && !isScouting && !isHeal && (active.TimeoutTimer.Action == null ||
                         active.TimeoutTimer.IsCanceled ||
                         !IsFinite(active.TimeoutTimer.Length) || active.TimeoutTimer.Length <= 0f ||
                         !IsFinite(active.TimeoutTimer.Elapsed) || active.TimeoutTimer.Elapsed < 0f ||
                         active.TimeoutTimer.IsRecurring)))
                     throw new InvalidOperationException(
-                        "Only active MoveToPoint, MoveToRandom, Aggressive, CircleSquad, ClosestFriendly, Guard, Charge, BombingRun, Mining, Patrol, Hold, or Scouting commands with representable state can be imported: " + squad.ItemId);
+                        "Only active MoveToPoint, MoveToRandom, Aggressive, CircleSquad, ClosestFriendly, Guard, Charge, BombingRun, Mining, Patrol, Hold, Scouting, or Heal commands with representable state can be imported: " + squad.ItemId);
                 if (isAggressive)
                 {
                     Aggressive aggressive = (Aggressive)active;
@@ -1898,6 +1919,54 @@ internal static class NativePhysicalSceneExporter
                         };
                     }
                     sourceSquad.initial_scouting_command = capture;
+                }
+                else if (isHeal)
+                {
+                    Heal heal = (Heal)active;
+                    Dictionary<long, long> assignments = heal.CopyNativeHealingAssignments();
+                    SourceActiveHealCommand capture = new SourceActiveHealCommand {
+                        command_id = active.ItemId,
+                        earned_tsv = active.Tsv,
+                        beehive_ids = heal.CopyNativeTargetBeehiveIds(),
+                        pending_ship_ids = heal.CopyNativePendingShipIds(),
+                        waiting_ship_ids = heal.CopyNativeWaitingShipIds(),
+                        healing_ship_ids = heal.CopyNativeHealingShipIds(),
+                        command_poll = new SourceTimerState {
+                            length_seconds = active.CommandTimer.Length,
+                            elapsed_seconds = active.CommandTimer.Elapsed,
+                            recurring = active.CommandTimer.IsRecurring,
+                            canceled = active.CommandTimer.IsCanceled,
+                            start_immediate = active.CommandTimer.StartImmediate,
+                        },
+                    };
+                    if (active.CommandTimer.Action == null || active.CommandTimer.IsCanceled ||
+                        !active.CommandTimer.IsRecurring ||
+                        Mathf.Abs(active.CommandTimer.Length - 3f) > 0.001f ||
+                        capture.earned_tsv < 0 || capture.beehive_ids.Count == 0 ||
+                        heal.NativeHasHealingTimer != heal.IsHealing)
+                        throw new InvalidOperationException(
+                            "Heal command has an unrepresentable timer or value: " + squad.ItemId);
+                    foreach (KeyValuePair<long, long> assignment in assignments.OrderBy(pair => pair.Key))
+                        capture.assignments.Add(new SourceHealAssignment {
+                            ship_id = assignment.Key,
+                            beehive_id = assignment.Value,
+                        });
+                    if (heal.IsHealing)
+                    {
+                        ScaledTimer timer = heal.NativeHealingTimer;
+                        if (timer.Action == null || timer.IsCanceled || !timer.IsRecurring ||
+                            Mathf.Abs(timer.Length - 1f) > 0.001f)
+                            throw new InvalidOperationException(
+                                "Heal interval timer is not representable: " + squad.ItemId);
+                        capture.healing_poll = new SourceTimerState {
+                            length_seconds = timer.Length,
+                            elapsed_seconds = timer.Elapsed,
+                            recurring = timer.IsRecurring,
+                            canceled = timer.IsCanceled,
+                            start_immediate = timer.StartImmediate,
+                        };
+                    }
+                    sourceSquad.initial_heal_command = capture;
                 }
                 else
                 {

@@ -241,6 +241,7 @@ pub struct NativeAuthoredSquad {
     pub initial_patrol_command: Option<NativeAuthoredPatrolCommand>,
     pub initial_hold_command: Option<NativeAuthoredHoldCommand>,
     pub initial_scouting_command: Option<NativeAuthoredScoutingCommand>,
+    pub initial_heal_command: Option<NativeAuthoredHealCommand>,
 }
 
 #[derive(Clone, Copy)]
@@ -332,6 +333,14 @@ pub struct NativeAuthoredScoutingCommand {
     pub timeout: Option<bees_sim::timer::ScaledTimer>,
     pub state: bees_gameplay::commands::NativeScoutingInitialState,
     pub max_random_distance: f32,
+}
+
+#[derive(Clone)]
+pub struct NativeAuthoredHealCommand {
+    pub sequence: u64,
+    pub shooting: bees_hivemind::protocol::StrategyIdentity,
+    pub command_poll: bees_sim::timer::ScaledTimer,
+    pub state: bees_gameplay::commands::NativeHealInitialState,
 }
 
 impl NativeAuthoredSquad {
@@ -991,6 +1000,7 @@ impl NativeSceneAssets {
         let mut imported_patrol_commands = Vec::new();
         let mut imported_hold_commands = Vec::new();
         let mut imported_scouting_commands = Vec::new();
+        let mut imported_heal_commands = Vec::new();
         for squad in squads {
             let owner = squad.owner;
             let initial_command = squad.initial_move_command;
@@ -1003,6 +1013,7 @@ impl NativeSceneAssets {
             let initial_patrol = squad.initial_patrol_command.clone();
             let initial_hold = squad.initial_hold_command;
             let initial_scouting = squad.initial_scouting_command.clone();
+            let initial_heal = squad.initial_heal_command.clone();
             squad.register(&combat, events.roster_mut()).map_err(NativeSceneBuildError::Squad)?;
             if let Some(command) = initial_command {
                 imported_move_commands.push((owner, command));
@@ -1033,6 +1044,9 @@ impl NativeSceneAssets {
             }
             if let Some(command) = initial_scouting {
                 imported_scouting_commands.push((owner, command));
+            }
+            if let Some(command) = initial_heal {
+                imported_heal_commands.push((owner, command));
             }
         }
         if !events.roster().covers_live_roster(&combat) {
@@ -1234,6 +1248,29 @@ impl NativeSceneAssets {
                 &combat, order, command.sequence, command.shooting,
                 command.command_poll, command.timeout, command.state,
                 command.max_random_distance,
+            ).map_err(NativeSceneBuildError::Command)?;
+        }
+        for (owner, command) in imported_heal_commands {
+            let setup = authored.metadata.imported_squad_order(
+                &combat, events.roster(), owner,
+            ).map_err(NativeSceneBuildError::Command)?;
+            if setup.owner != owner {
+                return Err(NativeSceneBuildError::Command(
+                    bees_gameplay::commands::GameCommandError::InvalidCombatSnapshot,
+                ));
+            }
+            let order = bees_gameplay::commands::NativeSquadOrder {
+                targeting: None,
+                owner: setup.owner,
+                members: &setup.members,
+                squad_center: setup.squad_center,
+                formation: setup.formation,
+                enemy: None,
+                scouting: None,
+            };
+            events.restore_imported_heal_command(
+                &mut combat, order, command.sequence, command.shooting,
+                command.command_poll, command.state,
             ).map_err(NativeSceneBuildError::Command)?;
         }
         let mut state = NativeLevelState::with_decision_period(

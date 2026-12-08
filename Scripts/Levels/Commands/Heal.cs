@@ -22,6 +22,32 @@ namespace Assets.Scripts.Levels.Commands
         private readonly HashSet<Ship> _reservedShipsToRelease = new HashSet<Ship>();
         private int _healingTimerCount;
 
+        public bool NativeHasHealingTimer => IsHealing &&
+            _healingTimer.Action != null && !_healingTimer.IsCanceled;
+        public ScaledTimer NativeHealingTimer => _healingTimer;
+        public List<long> CopyNativeTargetBeehiveIds()
+        {
+            List<long> ids = new List<long>(TargetBeehives.Count);
+            for (int i = 0; i < TargetBeehives.Count; i++)
+                if (TargetBeehives[i] != null && !TargetBeehives[i].IsDead)
+                    ids.Add(TargetBeehives[i].Id);
+            return ids;
+        }
+        public List<long> CopyNativePendingShipIds() =>
+            new List<long>(_shipsThatNeedBeehive).ConvertAll(ship => ship.Id);
+        public List<long> CopyNativeWaitingShipIds() =>
+            ShipsWaitingToHeal.ConvertAll(ship => ship.Id);
+        public List<long> CopyNativeHealingShipIds() =>
+            ShipsHealing.ConvertAll(ship => ship.Id);
+        public Dictionary<long, long> CopyNativeHealingAssignments()
+        {
+            Dictionary<long, long> assignments = new Dictionary<long, long>(_shipsAndBeehives.Count);
+            foreach (KeyValuePair<long, Beehive> assignment in _shipsAndBeehives)
+                if (assignment.Value != null && !assignment.Value.IsDead)
+                    assignments.Add(assignment.Key, assignment.Value.Id);
+            return assignments;
+        }
+
         private static int CompareHealingNeed(Ship a, Ship b)
         {
             return (a.Health - a.OriginalHealth).CompareTo(b.Health - b.OriginalHealth);
