@@ -15,6 +15,7 @@ import tempfile
 from pathlib import Path
 import sys
 
+from native_device_config import TORCH_DEVICE_CHOICES
 from evaluate_native_champion import document, gate, pinned_model
 from native_training_artifacts import atomic_json, file_sha256, native_input_dependencies, sync_directory
 from package_policy_manifest import export_model
@@ -428,7 +429,7 @@ def main():
     evaluate.add_argument("--rollout-binary", type=Path, required=True)
     evaluate.add_argument("--policy-seed", type=int, default=0)
     evaluate.add_argument("--physics-workers", type=int, default=1)
-    evaluate.add_argument("--inference-device", choices=("cpu", "cuda:0"), default="cpu")
+    evaluate.add_argument("--inference-device", choices=TORCH_DEVICE_CHOICES, default="cpu")
     args = parser.parse_args()
     config_path = args.config.resolve(strict=True)
     store = ContinualLearningStore(args.registry, load_config(config_path))

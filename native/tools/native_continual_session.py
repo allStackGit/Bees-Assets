@@ -15,6 +15,7 @@ import tempfile
 from contextlib import nullcontext
 from pathlib import Path
 
+from native_device_config import TORCH_DEVICE_CHOICES
 from native_continual_release import (
     competency_contract, document, immutable_json, load_config, native_model,
     physical_suite, publish_champion, register, release, ContinualLearningStore,
@@ -50,7 +51,7 @@ def load_plan(path, initial_checkpoint, self_play, *, standalone_round=False):
             not 0 <= source["evaluation_seed"] < (1 << 63) or
             type(source["evaluation_physics_workers"]) is not int or
             not 1 <= source["evaluation_physics_workers"] <= 128 or
-            source["evaluation_device"] not in ("cpu", "cuda:0") or
+            source["evaluation_device"] not in TORCH_DEVICE_CHOICES or
             not isinstance(source["game_build_version"], str) or
             not source["game_build_version"].strip()):
         raise ValueError("invalid native continual generation or evaluation allocation")
