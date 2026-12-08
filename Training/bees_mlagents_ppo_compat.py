@@ -11812,6 +11812,52 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         )
         return True
 
+    def _wait_poca_activity(trainer):
+        # The stock ML-Agents AgentManagerQueue is backed by queue.Queue.
+        # When the only possible progress is a new trajectory or a
+        # completed future, wait on its existing producer condition.
+        # No extra receiver thread or periodic 100us idle polling.
+        from queue import Queue
+
+        queues = trainer.trajectory_queues
+        update = getattr(trainer, "_bees_poca_update_future", None)
+        preparing = getattr(trainer, "_bees_poca_preparation", None)
+        if len(queues) != 1 or (update is None and trainer._bees_poca_staged_trajectories):
+            time.sleep(0.0001)
+            return
+        source = getattr(queues[0], "_queue", None)
+        if type(source) is not Queue:
+            time.sleep(0.0001)
+            return
+        futures = ([update] if update is not None else [])
+        if preparing:
+            # Preparation retires in FIFO order; later futures cannot
+            # make progress until the first one completes.
+            futures.append(preparing[0][0])
+        with source.not_empty:
+            already_queued = bool(source._qsize())
+        if already_queued:
+            # Admission can be temporarily limited by staging capacity.
+            # Keep the existing bounded poll for that non-idle case.
+            time.sleep(0.0001)
+            return
+
+        def completed(_):
+            with source.not_empty:
+                source.not_empty.notify_all()
+
+        for future in futures:
+            if getattr(future, "_bees_idle_notify_queue", None) is not source:
+                future._bees_idle_notify_queue = source
+                # Register outside the queue lock: add_done_callback can
+                # invoke synchronously if the future just completed.
+                future.add_done_callback(completed)
+        with source.not_empty:
+            source.not_empty.wait_for(
+                lambda: bool(source._qsize()) or any(future.done() for future in futures),
+                timeout=0.005,
+            )
+
     def batched_poca_advance(self):
         """Pipeline WAN trajectory CPU staging with a frozen-buffer PPO update."""
 
@@ -11851,7 +11897,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             # normalization, stats, checkpoints, or model state until it finishes.
             if getattr(self, "_bees_poca_update_future", None) is not None:
                 if self.threaded and not queried:
-                    time.sleep(0.0001)
+                    _wait_poca_activity(self)
                 return
 
             if self.threaded:
@@ -11888,7 +11934,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                                 self.get_policy(policy_queue.behavior_id)
                             )
         elif self.threaded and not queried:
-            time.sleep(0.0001)
+            _wait_poca_activity(self)
 
 
     def pipelined_poca_save_model(self):
