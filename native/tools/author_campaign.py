@@ -1254,6 +1254,20 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                 same_point(combat[0].get("spawn"), [0, 316]) and
                 same_point(combat[0].get("entry"), home)
             )
+            authored_dialogue = level.get("campaign_dialogue")
+            source_dialogue_matches = authored_dialogue is None or (
+                isinstance(authored_dialogue, dict) and
+                set(authored_dialogue) == {"uranus_defensive"} and
+                isinstance(authored_dialogue["uranus_defensive"], dict) and
+                set(authored_dialogue["uranus_defensive"]) == {
+                    "player_side", "has_cruiser", "met_scientists",
+                    "automatic_withdrawal",
+                } and
+                authored_dialogue["uranus_defensive"].get("player_side") == args.player_side and
+                type(authored_dialogue["uranus_defensive"].get("has_cruiser")) is bool and
+                type(authored_dialogue["uranus_defensive"].get("met_scientists")) is bool and
+                authored_dialogue["uranus_defensive"].get("automatic_withdrawal") is True
+            )
             if (scene.get("human_side") != args.player_side or
                     scene.get("activate_hivemind") is not False or
                     not isinstance(run.get("hivemind"), dict) or
@@ -1764,7 +1778,7 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                     zone.get("half_extents") != [25, 128] or
                     zone.get("layer") != 20 or
                     not valid_waves or
-                    level.get("campaign_dialogue") is not None or
+                    not source_dialogue_matches or
                     any(level.get(name) is not None for name in
                         ("survival", "demolition", "escort", "groups"))):
                 raise ValueError(

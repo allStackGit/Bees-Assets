@@ -428,13 +428,11 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
         raise ValueError(
             f"Original campaign mission {mission_id} lacks its source-authored map/player identity"
         )
-    if mission_id in (0, 10):
-        missing = ("the delayed Gunship actor identity and encounter commands"
-                   if mission_id == 0 else
-                   "the persisted scientist-contact campaign state")
+    if mission_id == 0:
         raise ValueError(
             f"Original campaign mission {mission_id} requires an explicit "
-            f"campaign_dialogue contract for {missing}"
+            "campaign_dialogue contract for the delayed Gunship actor identity "
+            "and encounter commands"
         )
     dialogue = {"player_side": player_side}
     if mission_id == 1:
@@ -571,6 +569,16 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
             )
         dialogue["under_heavy_fire"] = duration == 480
         kind = "titania_beenoculars"
+    elif mission_id == 10:
+        # Source Uranus II reads HasMetAlejandraAndEmilia from campaign
+        # persistence at launch. The campaign author replaces this default
+        # with its completed-mission ledger; standalone runs begin unacquainted.
+        dialogue.update({
+            "has_cruiser": False,
+            "met_scientists": False,
+            "automatic_withdrawal": True,
+        })
+        kind = "uranus_defensive"
     else:
         kind = "titania_minesweeper"
     derived = {"campaign_dialogue": {kind: dialogue}}
