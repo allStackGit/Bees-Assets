@@ -1032,6 +1032,20 @@ impl CampaignProgress<'_> {
             (shop.ship_type == 5 && self.titania_carrier_unlocked))
     }
 
+    /// Source Titania II checks the persistent visible/unlocked class before
+    /// awarding its Carrier. Reconstruct that identity from the same career
+    /// sources used by the fleet editor, including migrated and reserve ships.
+    pub fn has_ship_class(&self, side: i32, ship_type: u8) -> bool {
+        self.imported_unlocked_ships.contains(&ship_type) ||
+            (ship_type == 5 && self.titania_carrier_unlocked) ||
+            self.purchases_for_side(side).iter().any(|ship|
+                ship.ship_type == ship_type) ||
+            self.fleet.values().any(|ship|
+                ship.side == side && ship.ship_type == Some(ship_type)) ||
+            self.authored_roster.values().any(|ship|
+                ship.side == side && ship.ship_type == Some(ship_type))
+    }
+
     fn owns_living_factory(&self, side: i32) -> bool {
         use bees_sim::combat_world::MINING_FACTORY_TYPE;
         let living = |fleet: &FleetProgress| {
@@ -3312,12 +3326,17 @@ impl BattleCatalog {
                         state.grants_claimed {
                         return Err(invalid("campaign victory ships were granted on an ineligible or repeated result"));
                     }
+                    let carrier_suppression_authorized =
+                        mission.preparation == Some(
+                            bees_host::presentation::NativeCampaignPreparation::NeptunePressingForward,
+                        ) || (mission.preparation == Some(
+                            bees_host::presentation::NativeCampaignPreparation::TitaniaBeenoculars,
+                        ) && progress.has_ship_class(mission.player_side, 5));
                     if outcome.carrier_reward_suppressed &&
-                        (!state.latest_victory || !mission.victory_grants.iter().any(|grant|
-                            grant.ship_type == 5
-                        ))
+                        (!state.latest_victory || !carrier_suppression_authorized ||
+                            !mission.victory_grants.iter().any(|grant| grant.ship_type == 5))
                     {
-                        return Err(invalid("Carrier reward suppression requires a winning mission with an authored Carrier grant"));
+                        return Err(invalid("Carrier reward suppression requires an authorized winning source ending with an authored Carrier grant"));
                     }
                     let suppressed_carrier_squads = if outcome.carrier_reward_suppressed {
                         mission.victory_grants.iter().filter(|grant| grant.ship_type == 5)

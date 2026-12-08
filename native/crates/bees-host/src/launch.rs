@@ -3255,9 +3255,9 @@ struct CampaignOutcome {
     /// supplied mission terminal state, not a separate campaign timer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     evacuated_personnel: Option<u32>,
-    /// Neptune III's source ending explicitly withholds the Carrier until
-    /// the Titania sequence. This records that authored reward adjustment
-    /// so career reconstruction verifies the same effective reward set.
+    /// Source endings can withhold a Carrier grant: Neptune III defers it,
+    /// while Titania II skips a duplicate when the career already has one.
+    /// Career reconstruction validates the exact source-specific adjustment.
     #[serde(default, skip_serializing_if = "is_false")]
     carrier_reward_suppressed: bool,
 }
@@ -5772,14 +5772,20 @@ fn launch_catalog_battle(
     let suppress_neptune_carrier = campaign_objective == Some(
         bees_gameplay::campaign_dialogue::CampaignObjectiveKind::NeptunePressingForward,
     );
+    let suppress_existing_titania_carrier = campaign_objective == Some(
+        bees_gameplay::campaign_dialogue::CampaignObjectiveKind::TitaniaBeenoculars,
+    ) && entry.mission.as_ref().is_some_and(|mission|
+        progress.has_ship_class(mission.player_side, 5));
+    let suppress_carrier_grant = suppress_neptune_carrier ||
+        suppress_existing_titania_carrier;
     let suppressed_carrier_squads = entry.mission.as_ref().map(|mission|
         mission.victory_grants.iter().filter(|grant|
-            suppress_neptune_carrier && grant.ship_type == 5
+            suppress_carrier_grant && grant.ship_type == 5
         ).map(|grant| grant.saved_squad_id).collect::<HashSet<_>>()
     ).unwrap_or_default();
     let victory_grant_specs = entry.mission.as_ref().map(|mission|
         mission.victory_grants.iter().copied().filter(|grant|
-            !(suppress_neptune_carrier && grant.ship_type == 5)
+            !(suppress_carrier_grant && grant.ship_type == 5)
         ).collect::<Vec<_>>()
     ).unwrap_or_default();
     let victory_squad_specs = entry.mission.as_ref().map(|mission|
@@ -5871,7 +5877,7 @@ fn launch_catalog_battle(
             fish_tank_unlock_path: fish_tank_unlock_path.as_deref(),
             campaign_id, mission_id: &mission.id, player_side: mission.player_side,
             campaign_objective,
-            carrier_reward_suppression: suppress_neptune_carrier && mission.victory_grants
+            carrier_reward_suppression: suppress_carrier_grant && mission.victory_grants
                 .iter().any(|grant| grant.ship_type == 5),
             deployed_squads: None,
             fleet_inspection: fleet_inspection.as_ref(),
