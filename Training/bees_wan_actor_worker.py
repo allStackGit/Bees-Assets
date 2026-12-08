@@ -2070,6 +2070,10 @@ def run_local_inference_owner(directory: Path) -> int:
                         for _,binding,_ in snapshot_waiters.get(first[1][1],())))
             mutates=(command not in ("infer","stats","prefetch","snapshot-ready")
                      or snapshot_mutates)
+            # A snapshot-only connection owns no model references. Its
+            # closure cannot invalidate any graph or in-flight action.
+            if command=="disconnect" and first[0] not in references:
+                mutates=False
             if command=="bind":
                 # A local bind is either a reference-only cache hit or
                 # an asynchronous snapshot request. Actual weight loading
@@ -2151,13 +2155,15 @@ def run_local_inference_owner(directory: Path) -> int:
                     break
 
             grouped = {}
+            queue_wait_seconds=0.0
+            queue_wait_samples=0
             for owner, message, result in items:
                 command = message[0]
                 control_started = time.perf_counter() if command!="infer" else None
                 try:
                     if command=="infer" and isinstance(result,AsyncReply):
-                        add_stage(request_queue_wait_wall_seconds=time.perf_counter()-result.queued_at,
-                                  async_request_samples=1)
+                        queue_wait_seconds+=time.perf_counter()-result.queued_at
+                        queue_wait_samples+=1
                     if command == "snapshot-ready":
                         _, identity, status, payload, error, seconds = message
                         waiters = snapshot_waiters.pop(identity, ())
@@ -2216,8 +2222,8 @@ def run_local_inference_owner(directory: Path) -> int:
                         respond(result, statistics(time.monotonic()))
                         continue
                     if command == "disconnect":
-                        references.pop(owner, None)
-                        collect_unused()
+                        if references.pop(owner, None) is not None:
+                            collect_unused()
                         respond(result)
                         continue
                     if command in ("register", "bind", "bind-ready"):
@@ -2414,6 +2420,9 @@ def run_local_inference_owner(directory: Path) -> int:
                         add_stage(control_dispatch_wall_seconds=time.perf_counter()-control_started,
                                   control_dispatch_calls=1)
 
+            if queue_wait_samples:
+                add_stage(request_queue_wait_wall_seconds=queue_wait_seconds,
+                          async_request_samples=queue_wait_samples)
             # Keep exact per-role/version authorization. Use a stable
             # installed representative for identical weights, even when
             # request arrival order changes or only one role has decisions.
@@ -2517,11 +2526,17 @@ def run_local_inference_owner(directory: Path) -> int:
                         preparing[future]=(key,group,slot)
                     used_slots.add(slot)
                 if preparing or ready or work:
-                    # Poll completed actions even when all remaining
-                    # host plans are expensive. Do not block on a future
-                    # while a different stream has finished its D2H.
-                    if not retire_wave():
-                        time.sleep(0.00005)
+                    # On an idle device the only possible progress is
+                    # host preparation. Wait for its first completion
+                    # rather than repeatedly polling an empty GPU.
+                    if preparing and not active and not ready:
+                        from concurrent.futures import wait, FIRST_COMPLETED
+                        wait(preparing,return_when=FIRST_COMPLETED)
+                    elif not retire_wave():
+                        # A ready plan and an idle device can immediately
+                        # launch on the next pass, including inline plans.
+                        if active or not ready:
+                            time.sleep(0.00005)
 
             if grouped_keys:
                 used = {key for mapping in references.values() for key in mapping.values()}
