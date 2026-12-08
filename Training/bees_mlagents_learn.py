@@ -915,14 +915,29 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
         streaming = False
         action_started = time.perf_counter() if profiler is not None else 0.0
         action_workers = {worker_id for worker_id, count in remaining.items() if count} if profiler is not None else set()
+        ready_workers = [worker for worker in idle_workers if remaining[slot_key(worker)] == 0]
+
+        def complete_worker(worker):
+            key = slot_key(worker)
+            count = remaining[key] - 1
+            if count < 0:
+                raise RuntimeError("Duplicate inference completion for a Unity boundary.")
+            remaining[key] = count
+            if count == 0:
+                ready_workers.append(worker)
 
         def send_ready(force=False):
             if not force and not streaming:
                 return
-            ready = [worker for worker in idle_workers
-                     if slot_key(worker) not in sent and remaining[slot_key(worker)]==0]
+            # A wave can contain hundreds of independent arena slots.
+            # Retire only the slots made runnable by this completion,
+            # rather than scanning every original slot on every reply.
+            ready = ready_workers[:]
             if force and len(sent)+len(ready)!=len(idle_workers):
                 raise RuntimeError("Incomplete actions for a ready Unity worker.")
+            ready_workers.clear()
+            if not ready:
+                return
             sent.update(slot_key(worker) for worker in ready)
             pending.difference_update(slot_key(worker) for worker in ready)
             with hierarchical_timer("BeesBatch.send"):
@@ -1007,7 +1022,7 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                         env_action=local_outputs.get("env_action",ActionTuple()),
                         outputs={"action":local_outputs["action"]} if frozen else local_outputs,
                         agent_ids=list(decisions.agent_id))
-                    remaining[slot_key(worker)] -= 1
+                    complete_worker(worker)
             send_ready()
 
         # Shared GPU Torch policies have immutable per-behavior keys.
@@ -1175,7 +1190,7 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                             decision_steps, worker.worker_id
                         )
                 for worker,_ in entries:
-                    remaining[slot_key(worker)] -= 1
+                    complete_worker(worker)
                 send_ready()
                 continue
 
@@ -1248,7 +1263,7 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                         outputs=local_outputs,
                         agent_ids=list(decision_steps.agent_id),
                     )
-                    remaining[slot_key(worker)] -= 1
+                    complete_worker(worker)
             send_ready()
 
         # Shared replies will dispatch their workers on completion. For
