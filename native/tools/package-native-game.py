@@ -650,7 +650,7 @@ def write_launchers(output: Path, binary_name: str,
         # lifetime of the launcher, including relative game/tool paths.
         'pushd "%~dp0" || exit /b 1\n'
         'if defined LOCALAPPDATA (set "BEES_SAVE=%LOCALAPPDATA%\\BeesNative") '
-        'else if defined USERPROFILE (set "BEES_SAVE=%USERPROFILE%\\BeesNative")\n'
+        'else if defined USERPROFILE (set "BEES_SAVE=%USERPROFILE%\\AppData\\Local\\BeesNative")\n'
         'if not defined LOCALAPPDATA if not defined USERPROFILE '
         '(set "BEES_SAVE=%CD%\\BeesNative")\n'
     )
