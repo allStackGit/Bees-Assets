@@ -862,15 +862,22 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
         pending = getattr(self,"_bees_inference_workers",set())
         retiring = getattr(self,"_bees_retiring_worker_id",None)
         blocked = getattr(self,"_bees_upload_blocked_workers",lambda: ())()
-        idle_workers = [worker for worker in self.env_workers
-                        if not worker.waiting and worker.worker_id not in pending
+        slots = getattr(self, "_bees_scheduling_slots", None)
+        scheduling_workers = self.env_workers if slots is None else slots()
+        # Scheduling identity is distinct from the registered player ID
+        # used by policy memories, trajectory IDs and broker admission.
+        def slot_key(worker):
+            return getattr(worker, "_bees_schedule_key", worker.worker_id)
+
+        idle_workers = [worker for worker in scheduling_workers
+                        if not worker.waiting and slot_key(worker) not in pending
                         and worker.worker_id != retiring and worker.worker_id not in blocked]
         if not idle_workers:
             return
 
         with hierarchical_timer("BeesBatch.collect"):
             worker_actions: Dict[int, Dict[str, ActionInfo]] = {
-                worker.worker_id: {} for worker in idle_workers
+                slot_key(worker): {} for worker in idle_workers
             }
             behavior_entries = {}
             for worker in idle_workers:
@@ -879,16 +886,16 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                         continue
                     decision_steps = step_tuple[0]
                     if len(decision_steps) == 0:
-                        worker_actions[worker.worker_id][behavior_name] = ActionInfo.empty()
+                        worker_actions[slot_key(worker)][behavior_name] = ActionInfo.empty()
                         continue
                     behavior_entries.setdefault(behavior_name, []).append(
                         (worker, decision_steps)
                     )
 
-        remaining = {worker.worker_id:0 for worker in idle_workers}
+        remaining = {slot_key(worker):0 for worker in idle_workers}
         for entries in behavior_entries.values():
             for worker,_ in entries:
-                remaining[worker.worker_id] += 1
+                remaining[slot_key(worker)] += 1
         if submit_before_processing:
             # The completed transition must still be processed on the
             # rollout thread before any new action is applied. Only submit
@@ -913,14 +920,14 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
             if not force and not streaming:
                 return
             ready = [worker for worker in idle_workers
-                     if worker.worker_id not in sent and remaining[worker.worker_id]==0]
+                     if slot_key(worker) not in sent and remaining[slot_key(worker)]==0]
             if force and len(sent)+len(ready)!=len(idle_workers):
                 raise RuntimeError("Incomplete actions for a ready Unity worker.")
-            sent.update(worker.worker_id for worker in ready)
-            pending.difference_update(worker.worker_id for worker in ready)
+            sent.update(slot_key(worker) for worker in ready)
+            pending.difference_update(slot_key(worker) for worker in ready)
             with hierarchical_timer("BeesBatch.send"):
                 for worker in ready:
-                    all_action_info = worker_actions[worker.worker_id]
+                    all_action_info = worker_actions[slot_key(worker)]
                     # This full object never leaves the trainer process and remains
                     # the source of PPO trajectory action/log-prob/entropy data.
                     worker.previous_all_action_info = all_action_info
@@ -939,7 +946,7 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                             worker._bees_policy_telemetry_parameters = parameters
                         worker.send(EnvironmentCommand.STEP, ipc_action_info)
                         worker.waiting = True
-                        if worker.worker_id in action_workers:
+                        if slot_key(worker) in action_workers:
                             profiler.observe("action_prepare_dispatch_worker",
                                              time.perf_counter()-action_started)
                     except UnityCommunicationException as exc:
@@ -966,12 +973,12 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
             with hierarchical_timer("BeesBatch.split"):
                 for worker,decisions,start,end in ranges:
                     local_outputs = split_outputs(run_out,start,end)
-                    worker_actions[worker.worker_id][name] = ActionInfo(
+                    worker_actions[slot_key(worker)][name] = ActionInfo(
                         action=local_outputs.get("action",ActionTuple()),
                         env_action=local_outputs.get("env_action",ActionTuple()),
                         outputs={"action":local_outputs["action"]} if frozen else local_outputs,
                         agent_ids=list(decisions.agent_id))
-                    remaining[worker.worker_id] -= 1
+                    remaining[slot_key(worker)] -= 1
             send_ready()
 
         # Shared GPU Torch policies have immutable per-behavior keys.
@@ -1126,7 +1133,7 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                     start = 0
                     for worker, decision_steps in entries:
                         end = start + len(decision_steps)
-                        worker_actions[worker.worker_id][behavior_name] = ActionInfo(
+                        worker_actions[slot_key(worker)][behavior_name] = ActionInfo(
                             action=slice_output(info.action, start, end),
                             env_action=slice_output(info.env_action, start, end),
                             outputs=split_outputs(info.outputs, start, end),
@@ -1135,11 +1142,11 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                         start = end
                 else:
                     for worker, decision_steps in entries:
-                        worker_actions[worker.worker_id][behavior_name] = policy.get_action(
+                        worker_actions[slot_key(worker)][behavior_name] = policy.get_action(
                             decision_steps, worker.worker_id
                         )
                 for worker,_ in entries:
-                    remaining[worker.worker_id] -= 1
+                    remaining[slot_key(worker)] -= 1
                 send_ready()
                 continue
 
@@ -1206,13 +1213,13 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
             with hierarchical_timer("BeesBatch.split"):
                 for role, worker, decision_steps, start, end in ranges:
                     local_outputs = split_outputs(run_out, start, end)
-                    worker_actions[worker.worker_id][role] = ActionInfo(
+                    worker_actions[slot_key(worker)][role] = ActionInfo(
                         action=local_outputs.get("action", ActionTuple()),
                         env_action=local_outputs.get("env_action", ActionTuple()),
                         outputs=local_outputs,
                         agent_ids=list(decision_steps.agent_id),
                     )
-                    remaining[worker.worker_id] -= 1
+                    remaining[slot_key(worker)] -= 1
             send_ready()
 
         # Shared replies will dispatch their workers on completion. For
