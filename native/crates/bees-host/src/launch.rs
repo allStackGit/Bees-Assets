@@ -4819,7 +4819,7 @@ fn run_session_with_freeplay_access(
             let fleets = available.iter().collect::<Vec<_>>();
             let selection = choose_saved_freeplay_deployment(
                 &config_path, &level, &fleets, freeplay, unlocked_factions, restart.preferred_player_side,
-                None,
+                None, None,
             )?;
             let (source, output) = match selection {
                 SavedFreeplaySelection::Cancelled => break,
@@ -9571,6 +9571,7 @@ struct FreeplayRosterAccess<'a> {
     starting: Option<&'a unity_freeplay::StockStartingSettings>,
     queen: Option<&'a Value>,
     unlocked: [bool; 2],
+    visible_ship_types: &'a [Option<Vec<u8>>; 2],
 }
 
 #[cfg(feature = "client")]
@@ -9697,6 +9698,8 @@ fn choose_saved_freeplay_deployment(
         return Err(invalid("saved FreePlay setup changed since it was recorded").into());
     }
     let level = &run.levels[0];
+    let visible_ship_types = visible_ship_types.or_else(||
+        access.map(|access| access.visible_ship_types));
     let root = source.parent().ok_or_else(|| invalid("saved level has no asset directory"))?;
     let mut draft = SavedFreeplayVariant {
         run: serde_json::from_slice(&bytes)?,
@@ -12364,6 +12367,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
             .map(|(stock, _, stock_hulls)| FreeplayRosterAccess {
                 save_root, stock, stock_hulls, starting: stock_starting.as_ref(),
                 queen: original_queen.as_ref(), unlocked: random_freeplay_factions,
+                visible_ship_types: &freeplay_visible_ships,
             });
         // The original Factory is a real persistent Human fleet asset,
         // never the zero-movement, 100-HP policy demonstration hull.
