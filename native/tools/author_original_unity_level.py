@@ -282,7 +282,11 @@ def native_game_run(
         raise ValueError("Native authored mission Level contract must be an object")
     contract = dict(contract)
     source_mission = scene.get("source_level_options_id")
-    if ("campaign_dialogue" not in contract or
+    is_original_campaign_mission = (
+        type(source_mission) is int and 0 <= source_mission < 12
+    )
+    if (is_original_campaign_mission or
+            "campaign_dialogue" not in contract or
             (source_mission == 3 and ("survival" not in contract or
                                       not contract.get("reinforcements"))) or
             (source_mission == 8 and "survival" not in contract) or
