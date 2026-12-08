@@ -421,13 +421,14 @@ class ArenaRpcServer:
     def __init__(self, port, arena_count):
         from concurrent.futures import Future
         from multiprocessing import Pipe
-        from queue import SimpleQueue
-        from threading import Thread
+        from threading import Lock, Thread
 
         self.port = port
         self.arena_count = arena_count
         self.reader, self._writer = Pipe(duplex=False)
-        self._incoming = SimpleQueue()
+        self._incoming = deque()
+        self._incoming_lock = Lock()
+        self._received = deque()
         self._started = Future()
         self._thread = Thread(target=self._run, name="bees-arena-rpc", daemon=True)
         self._thread.start()
@@ -449,8 +450,14 @@ class ArenaRpcServer:
                 self._notify(exc)
 
     def _notify(self, item):
-        self._incoming.put(item)
-        self._writer.send_bytes(b"1")
+        # One readiness byte per nonempty mailbox, not per arena.
+        # The lock covers the transition and byte consumption together:
+        # a publisher cannot race an emptying reader and lose a wakeup.
+        with self._incoming_lock:
+            wake = not self._incoming
+            self._incoming.append(item)
+            if wake:
+                self._writer.send_bytes(b"1")
 
     async def _serve(self):
         import grpc
@@ -491,12 +498,24 @@ class ArenaRpcServer:
             if not self._stop.is_set():
                 self._notify(exc)
 
+    def receive_ready(self):
+        """Drain only frames already queued; never wait for more arenas."""
+        if not self._received:
+            self.reader.recv_bytes()
+            with self._incoming_lock:
+                self._received, self._incoming = self._incoming, self._received
+        while self._received:
+            item = self._received.popleft()
+            if isinstance(item, BaseException):
+                raise item
+            yield item
+
     def receive(self):
-        self.reader.recv_bytes()
-        item = self._incoming.get_nowait()
-        if isinstance(item, BaseException):
-            raise item
-        return item
+        return next(self.receive_ready())
+
+    @property
+    def has_buffered(self):
+        return bool(self._received)
 
     def _on_loop(self, function, *args):
         async def call():
@@ -517,13 +536,16 @@ class ArenaRpcServer:
         self._on_loop(enable)
 
     def reply(self, boundary, response):
-        # The communicator already validated the codec and slab ownership.
-        # Do not block it on another future while the server resumes Unity.
+        self.reply_ready(((boundary, response),))
+
+    def reply_ready(self, replies):
+        # One event-loop notification for an already available action
+        # cohort. Futures are still individually owned by their arenas.
         def complete():
             try:
-                self.router.reply(boundary, response)
+                for boundary, response in replies:
+                    self.router.reply(boundary, response)
             except ArenaProtocolError:
-                # Fail the player generation, not just one ambiguous frame.
                 self.router.close()
 
         if not self._thread.is_alive():
