@@ -50,6 +50,10 @@ internal sealed class RlOneVsOneMultiArenaBootstrap : MonoBehaviour
             "bees_arena_protocol_version", 0f);
         if (protocol != 0f && protocol != 1f)
             throw new InvalidOperationException("Unsupported Bees arena transport version.");
+        if (protocol == 1f &&
+            Unity.MLAgents.Academy.Instance.EnvironmentParameters.GetWithDefault(
+                "bees_arena_protocol_count", 0f) != stage.Levels.Count)
+            throw new InvalidOperationException("Tagged arena transport population mismatch.");
         bootstrap._exchange = new RlMlAgentsArenaExchange(protocol == 1f ? (ulong?)0 : null);
         bootstrap._scheduler = new RlOwnedArenaScheduler(stage.Levels, bootstrap._exchange);
         Debug.Log(protocol == 1f
