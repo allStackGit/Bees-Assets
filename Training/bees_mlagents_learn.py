@@ -1292,9 +1292,16 @@ def _install_fast_env_manager(stage_profiler=None):
                 return False
             if step.cmd == EnvironmentCommand.ENV_EXITED:
                 if response_slot is not None:
-                    # The legacy restart drains by player ID and cannot
-                    # recover multiple outstanding arena boundaries.
-                    raise step.payload
+                    recover = getattr(self, "_bees_recover_tagged_player", None)
+                    if recover is None:
+                        # Session owner must reclaim the failed player;
+                        # never run the legacy process-level drain here.
+                        raise step.payload
+                    recover(step, worker_steps)
+                    step_workers.clear()
+                    step_workers.update(response_slot(row)._bees_schedule_key
+                                        for row in worker_steps)
+                    return False
                 finish = getattr(self,"_bees_finish_inference",None)
                 if finish is not None:
                     finish()
