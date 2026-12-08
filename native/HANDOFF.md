@@ -433,10 +433,17 @@ real model training and distributed performance gains remain unverified.
 
 ## Continue here
 
-Finish ordinary-game targeting request cadence, authored bans and source-correct
-retargeting through the existing connection owner. Qualify earned targeting credit
-and schema25 activity from real exports. Then close asteroid/MapObject targeting,
-authored dynamic factories and scripted Carrier/Drone lifecycle.
+The source-authored ordinary-game HiveMind request cadence, dynamic strategy
+bans, out-of-bounds return-home orders, and accepted-targeting continuation are
+implemented in the current native host through the existing connection owner.
+The scheduler advances on the source quarter-second timer and admits requests
+only for ready Levels. Treat these paths as implemented but still needing
+qualification against authentic Unity exports; the receipts below do not cover
+the current cadence integration.
+
+Next qualify earned targeting credit and schema25 activity from real exports.
+Then close asteroid/MapObject targeting, authored dynamic factories and scripted
+Carrier/Drone lifecycle.
 
 The shared playable/headless/policy Level already uses canonical CombatWorld,
 roster, commands, navigation, physical weapons and episode outcomes. All5 ranged
