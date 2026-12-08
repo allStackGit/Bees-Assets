@@ -4012,7 +4012,8 @@ impl BattleCatalog {
             .any(|mission| {
                 mission.preparation == Some(
                     bees_host::presentation::NativeCampaignPreparation::TitaniaBeenoculars,
-                ) && progress.latest_victory(&mission.id)
+                ) && progress.missions.get(mission.id.as_str())
+                    .is_some_and(|result| result.ever_victorious)
             });
         Ok(progress)
     }
