@@ -100,6 +100,40 @@ pub(super) struct SwipeRun {
 }
 
 impl SwipeRun {
+    pub(super) fn restore_imported(
+        world: &CombatWorld,
+        squad: NativeSquadOrder<'_>,
+        kind: LocalCommandKind,
+        reached_enemy: bool,
+        destination: Vec2,
+        target_original_queue: Vec<i64>,
+        target_pending_queue: Vec<i64>,
+        retained_targets: Vec<(i64, i64)>,
+    ) -> Result<Self, GameCommandError> {
+        if !matches!(kind, LocalCommandKind::RightSwipe | LocalCommandKind::LeftSwipe) ||
+            !destination.is_finite() || (!reached_enemy && destination != Vec2::ZERO) ||
+            !squad.formation.valid() {
+            return Err(GameCommandError::InvalidCombatSnapshot);
+        }
+        let enemy = squad.enemy.filter(|enemy| enemy.is_alive)
+            .ok_or(GameCommandError::InvalidEnemy)?;
+        for member in squad.members {
+            world.validate_ship_game_order(member.ship_id)?;
+        }
+        Ok(Self {
+            target: NativeAttackTarget::new(enemy.owner),
+            kind,
+            members: squad.members.to_vec(),
+            formation: squad.formation,
+            reached_enemy,
+            swipe_destination: destination,
+            swipe_order_rejected: false,
+            approach: NativeTargetApproach::from_source_state(
+                target_original_queue, target_pending_queue, retained_targets,
+            )?,
+        })
+    }
+
     pub(super) fn valid_recovery(&self, expected: LocalCommandKind) -> bool {
         self.kind == expected && self.formation.valid() &&
             self.swipe_destination.is_finite()

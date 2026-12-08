@@ -181,6 +181,15 @@ pub struct NativeFullRetreatInitialState {
     pub earned_tsv: i64,
 }
 
+#[derive(Clone)]
+pub struct NativeSwipeInitialState {
+    pub reached_enemy: bool,
+    pub destination: Vec2,
+    pub target_original_queue: Vec<i64>,
+    pub target_pending_queue: Vec<i64>,
+    pub retained_targets: Vec<(i64, i64)>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NativeScoutingContext {
     pub max_sight: f32,
@@ -1701,6 +1710,64 @@ impl NativeSquadCommandDirector {
             movement_route_unavailable: false,
         });
         self.measurements.active_full_retreat += 1;
+        self.measurements.activated += 1;
+        self.measurements.peak_active = self.measurements.peak_active.max(self.active.len());
+        Ok(())
+    }
+
+    pub(crate) fn restore_imported_swipe_command(
+        &mut self,
+        roster: &NativeSquadRoster,
+        world: &CombatWorld,
+        order: NativeSquadOrder<'_>,
+        sequence: u64,
+        kind: LocalCommandKind,
+        shooting: StrategyIdentity,
+        command_poll: ScaledTimer,
+        state: NativeSwipeInitialState,
+    ) -> Result<(), GameCommandError> {
+        let squad = roster.get(order.owner).ok_or(GameCommandError::InvalidSquad)?;
+        if self.active.contains_key(&order.owner) || sequence == u64::MAX ||
+            squad.members.is_empty() || order.members.len() != squad.members.len() ||
+            !order.members.iter().zip(&squad.members).all(|(member, &id)| member.ship_id == id) ||
+            !command_poll.valid_recovery() || command_poll.canceled || !command_poll.recurring ||
+            (command_poll.length_seconds - COMMAND_FREQUENCY_SECONDS).abs() > 0.001 {
+            return Err(GameCommandError::InvalidCombatSnapshot);
+        }
+        let enemy = order.enemy.filter(|enemy| enemy.is_alive)
+            .ok_or(GameCommandError::InvalidEnemy)?;
+        let swipe = SwipeRun::restore_imported(
+            world, order, kind, state.reached_enemy, state.destination,
+            state.target_original_queue, state.target_pending_queue,
+            state.retained_targets,
+        )?;
+        let selection = NativeCommandSelection::local(
+            NativeLocalCommandIdentity { source: NativeLocalCommandSource::Scripted, sequence },
+            kind, shooting,
+        )?;
+        self.active.insert(order.owner, ActiveNativeCommand {
+            targeting: None,
+            selected_enemy: Some(enemy.owner),
+            preferred_weapon_enemy: Some(enemy.owner),
+            bombard_map_object: None,
+            selection,
+            timeout: None,
+            command_poll: Some(command_poll),
+            patrol: None,
+            following: None,
+            circle: None,
+            swipe: Some(swipe),
+            in_and_out: None,
+            aggressive: None,
+            bombing: None,
+            charge: None,
+            mining: None,
+            heal: None,
+            scouting: None,
+            full_retreat: None,
+            member_ids: squad.members.clone(),
+            movement_route_unavailable: false,
+        });
         self.measurements.activated += 1;
         self.measurements.peak_active = self.measurements.peak_active.max(self.active.len());
         Ok(())

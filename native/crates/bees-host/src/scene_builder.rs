@@ -243,6 +243,7 @@ pub struct NativeAuthoredSquad {
     pub initial_scouting_command: Option<NativeAuthoredScoutingCommand>,
     pub initial_heal_command: Option<NativeAuthoredHealCommand>,
     pub initial_full_retreat_command: Option<NativeAuthoredFullRetreatCommand>,
+    pub initial_swipe_command: Option<NativeAuthoredSwipeCommand>,
 }
 
 #[derive(Clone, Copy)]
@@ -352,6 +353,16 @@ pub struct NativeAuthoredFullRetreatCommand {
     pub command_poll: bees_sim::timer::ScaledTimer,
     pub timeout: bees_sim::timer::ScaledTimer,
     pub state: bees_gameplay::commands::NativeFullRetreatInitialState,
+}
+
+#[derive(Clone)]
+pub struct NativeAuthoredSwipeCommand {
+    pub sequence: u64,
+    pub enemy: bees_hivemind::session::SquadLifetime,
+    pub kind: bees_hivemind::dispatch::LocalCommandKind,
+    pub shooting: bees_hivemind::protocol::StrategyIdentity,
+    pub command_poll: bees_sim::timer::ScaledTimer,
+    pub state: bees_gameplay::commands::NativeSwipeInitialState,
 }
 
 impl NativeAuthoredSquad {
@@ -1013,6 +1024,7 @@ impl NativeSceneAssets {
         let mut imported_scouting_commands = Vec::new();
         let mut imported_heal_commands = Vec::new();
         let mut imported_full_retreat_commands = Vec::new();
+        let mut imported_swipe_commands = Vec::new();
         for squad in squads {
             let owner = squad.owner;
             let initial_command = squad.initial_move_command;
@@ -1027,6 +1039,7 @@ impl NativeSceneAssets {
             let initial_scouting = squad.initial_scouting_command.clone();
             let initial_heal = squad.initial_heal_command.clone();
             let initial_full_retreat = squad.initial_full_retreat_command.clone();
+            let initial_swipe = squad.initial_swipe_command.clone();
             squad.register(&combat, events.roster_mut()).map_err(NativeSceneBuildError::Squad)?;
             if let Some(command) = initial_command {
                 imported_move_commands.push((owner, command));
@@ -1063,6 +1076,9 @@ impl NativeSceneAssets {
             }
             if let Some(command) = initial_full_retreat {
                 imported_full_retreat_commands.push((owner, command));
+            }
+            if let Some(command) = initial_swipe {
+                imported_swipe_commands.push((owner, command));
             }
         }
         if !events.roster().covers_live_roster(&combat) {
@@ -1310,6 +1326,29 @@ impl NativeSceneAssets {
             events.restore_imported_full_retreat_command(
                 &mut combat, order, command.sequence, command.shooting,
                 command.command_poll, command.timeout, command.state,
+            ).map_err(NativeSceneBuildError::Command)?;
+        }
+        for (owner, command) in imported_swipe_commands {
+            let setup = authored.metadata.imported_aggressive_order(
+                &combat, events.roster(), owner, command.enemy,
+            ).map_err(NativeSceneBuildError::Command)?;
+            if setup.owner != owner || setup.enemy.owner != command.enemy {
+                return Err(NativeSceneBuildError::Command(
+                    bees_gameplay::commands::GameCommandError::InvalidCombatSnapshot,
+                ));
+            }
+            let order = bees_gameplay::commands::NativeSquadOrder {
+                targeting: setup.targeting,
+                owner: setup.owner,
+                members: &setup.members,
+                squad_center: setup.squad_center,
+                formation: setup.formation,
+                enemy: Some(setup.enemy),
+                scouting: None,
+            };
+            events.restore_imported_swipe_command(
+                &combat, order, command.sequence, command.kind, command.shooting,
+                command.command_poll, command.state,
             ).map_err(NativeSceneBuildError::Command)?;
         }
         let mut state = NativeLevelState::with_decision_period(

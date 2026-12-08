@@ -9,6 +9,8 @@ namespace Assets.Scripts.Levels.Commands
     {
         private bool _gotToEnemy;
         private Vector2 _swipeDestination = Vector2.zero;
+        public bool NativeHasReachedEnemy => _gotToEnemy;
+        public Vector2 NativeSwipeDestination => _swipeDestination;
 
         public void Execute(ConfigData.CommandTypes commandType, ConfigData.ShootingStrategyTypes shootingStrategy, long commandOutcomeId, long shootingStrategyOutcomeId)
         {
