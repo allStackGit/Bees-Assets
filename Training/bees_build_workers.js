@@ -294,6 +294,19 @@ async function build(argv = process.argv.slice(2)) {
         '-executeMethod','BeesCommandLineBuild.ValidateIndependentArenaPackage','-logFile',log],
         {cwd:paths.beesRoot,stdio:'inherit'});
 
+    return buildPreparedWorkers(arg,{version,settings,editor,python});
+}
+
+// Unity can serialize its render-pipeline assets when the build target is
+// first imported. These are tracked inputs, not ignorable output: if they
+// change, discard that candidate and compile every requested target again
+// from the resulting source snapshot. Never publish a mixed-source release.
+const UNITY_RENDER_SERIALIZATION_PATHS=new Set([
+    'Assets/Settings/UniversalRP.asset',
+    'Assets/UniversalRenderPipelineGlobalSettings.asset',
+]);
+
+async function buildPreparedWorkers(arg,{version,settings,editor,python},normalized=null) {
     const targets = arg.platform === 'both'
         ? [TARGETS.linux, TARGETS.windows]
         : [TARGETS[arg.platform]];
@@ -316,6 +329,11 @@ async function build(argv = process.argv.slice(2)) {
     const sourceFingerprint=initialSource.sha256;
     const packagesManifest = path.join(paths.beesRoot, 'Packages', 'manifest.json');
     const packagesSha = await sha256(packagesManifest);
+    if(normalized&&(commit!==normalized.commit||
+        sourceFingerprint!==normalized.sha256||
+        packagesSha!==normalized.packagesSha||
+        sourceDirty!==normalized.dirty))
+        throw Error('Unity source changed after render-pipeline normalization; no release was published.');
     const timestamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d{3}Z$/, 'Z');
     const buildId = 'offline-unity-' + timestamp + '-' + commit + '-' +
         crypto.randomBytes(3).toString('hex');
@@ -389,15 +407,32 @@ async function build(argv = process.argv.slice(2)) {
 
     const finalSource=await sourceSnapshot(ignoredMeta);
     const changes=[];
-    if(getGitShortSha()!==commit)changes.push('Git HEAD changed');
-    if((await sha256(packagesManifest))!==packagesSha)changes.push('Packages/manifest.json changed');
-    if(dirtySource(ignoredMeta)!==sourceDirty)changes.push('Git dirty status changed');
+    const headUnchanged=getGitShortSha()===commit;
+    const packagesUnchanged=(await sha256(packagesManifest))===packagesSha;
+    const finalDirty=dirtySource(ignoredMeta);
+    if(!headUnchanged)changes.push('Git HEAD changed');
+    if(!packagesUnchanged)changes.push('Packages/manifest.json changed');
+    if(finalDirty!==sourceDirty)changes.push('Git dirty status changed');
+    const changedPaths=[];
     if(finalSource.sha256!==sourceFingerprint) {
         const names=new Set([...initialSource.files.keys(),...finalSource.files.keys()]);
         for(const name of [...names].sort())
             if(initialSource.files.get(name)!==finalSource.files.get(name))
-                changes.push(name);
-        if(!changes.length)changes.push('Source fingerprint changed');
+                changedPaths.push(name);
+        changes.push(...changedPaths);
+        if(!changedPaths.length)changes.push('Source fingerprint changed');
+    }
+    if(!normalized&&headUnchanged&&packagesUnchanged&&finalDirty!==null&&
+        changedPaths.length&&changedPaths.every(name=>
+            UNITY_RENDER_SERIALIZATION_PATHS.has(name)&&
+            finalSource.files.get(name)!==JSON.stringify(['deleted'])&&
+            fs.lstatSync(path.join(paths.beesRoot,name)).isFile())) {
+        console.log('Unity serialized render-pipeline settings during the first build:\n'+
+            changedPaths.map(name=>'  '+name).join('\n')+
+            '\nFirst candidate remains unpublished. Rebuilding all requested targets from the normalized source.');
+        return buildPreparedWorkers(arg,{version,settings,editor,python},{
+            commit,sha256:finalSource.sha256,packagesSha,dirty:finalDirty,
+        });
     }
     if(changes.length) {
         throw Error('Unity source or project packages changed during the worker build; artifacts were not published.\n'+
