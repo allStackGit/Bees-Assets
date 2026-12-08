@@ -3649,7 +3649,11 @@ impl NativeSoftwareRenderer {
                     direct = Some((direct_key, ship));
                 }
             }
-            if nearby && nearby_enemy.is_none_or(|best| key < best) {
+            // Source CheckForAttackAISquad walks Level.State.GetShips and
+            // keeps replacing its candidate; the last in-range ship wins.
+            // render_ships preserves physical registration order, so retain
+            // that source ordering instead of re-ranking by distance/ID.
+            if nearby {
                 nearby_enemy = Some(key);
             }
         }
