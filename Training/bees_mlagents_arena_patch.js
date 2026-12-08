@@ -107,6 +107,7 @@ const RPC=`
             internal UnityRLOutputProto Output = new UnityRLOutputProto();
             internal Dictionary<string, List<int>> Ids = new Dictionary<string, List<int>>();
             internal bool Pending;
+            internal bool PublishedObservations;
             internal System.IO.MemoryStream SideChannels;
         }
 
@@ -260,8 +261,14 @@ const RPC=`
             var output = m_BeesArenaOutputs[arena];
             BeesArenaCaptureSideChannels(output);
             if (!m_NeedCommunicateThisStep &&
-                (output.SideChannels == null || output.SideChannels.Length == 0))
+                (!output.PublishedObservations ||
+                 output.SideChannels == null || output.SideChannels.Length == 0))
                 return false;
+            // Startup and reset admission require an actual agent frame.
+            // Retain any early stats in this scope until that first frame;
+            // after admission, terminal stats may travel without decisions.
+            if (m_NeedCommunicateThisStep)
+                output.PublishedObservations = true;
             var culture = System.Globalization.CultureInfo.InvariantCulture;
             var headers = new Metadata
             {
@@ -430,6 +437,9 @@ const RPC=`
             {
                 if (response.Header.Message.Length != 0)
                     throw new InvalidOperationException("Empty tagged control publication.");
+                // Stock ML-Agents flushes messages cached before their
+                // receiving channel was registered even on an empty reply.
+                SideChannelManager.ProcessSideChannelData(Array.Empty<byte>());
                 return;
             }
             var descriptor = response.Header.Message.Split(':');
