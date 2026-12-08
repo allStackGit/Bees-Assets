@@ -145,6 +145,10 @@ pub struct Mission {
     /// Original Unity LevelOptions details shown while preparing a mission.
     #[serde(default)]
     pub level_details: Option<String>,
+    /// Original Challenge enemy counts before filtering through the
+    /// profile's source VisibleBeeShipTypes list.
+    #[serde(default)]
+    pub enemy_ship_counts: Vec<EnemyShipCount>,
     /// Source Codex entries awarded at mission ending, independent of
     /// whether this battle advances the campaign or grants FleetShips.
     #[serde(default)]
@@ -231,6 +235,13 @@ pub struct Mission {
     pub evacuation_rewards: bool,
     on_victory: Option<MissionRoute>,
     on_defeat: Option<MissionRoute>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnemyShipCount {
+    pub ship_type: u8,
+    pub count: u32,
 }
 
 #[derive(Deserialize)]
@@ -1937,6 +1948,13 @@ impl BattleCatalog {
         let mut advances_on_finish = HashSet::new();
         let mut awarded_squad_ids = HashSet::new();
         for mission in self.battles.iter().filter_map(|entry| entry.mission.as_ref()) {
+            let mut enemy_ship_types = HashSet::new();
+            if mission.enemy_ship_counts.iter().any(|row|
+                row.ship_type >= bees_sim::ship_assets::SHIP_TYPE_COUNT as u8 ||
+                    row.count == 0 || !enemy_ship_types.insert(row.ship_type)
+            ) {
+                return Err(invalid("campaign enemy detail counts have invalid or repeated ship types"));
+            }
             if self.campaign_id.is_none() || mission.id.trim().is_empty() ||
                 !matches!(mission.player_side, 1 | 2) ||
                 ((mission.persist_fleet_losses || mission.bank_player_minerals) &&

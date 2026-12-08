@@ -143,6 +143,10 @@ def validate_existing_challenge(output, max_squad_size):
     catalog, library, _, _ = assembler.assemble(
         output.resolve(), None, None, max_squad_size,
     )
+    original_source_by_id = {
+        level["Id"]: level for level in
+        json.loads(SOURCE.read_text(encoding="utf-8"))["Levels"]
+    }
     catalog_upgrade = False
     for name, expected in (
         ("challenge.catalog.json", catalog),
@@ -159,7 +163,19 @@ def validate_existing_challenge(output, max_squad_size):
             previous_catalog = json.loads(json.dumps(expected))
             for battle in previous_catalog["battles"]:
                 battle["mission"].pop("level_details", None)
+                battle["mission"].pop("enemy_ship_counts", None)
             if actual == previous_catalog:
+                catalog_upgrade = True
+                continue
+            previous_detail_catalog = json.loads(json.dumps(expected))
+            for index, battle in enumerate(previous_detail_catalog["battles"]):
+                source_level = original_source_by_id[index]
+                details, _ = assembler.source_level_details(
+                    source_level, include_enemy_list=True,
+                )
+                battle["mission"]["level_details"] = details
+                battle["mission"].pop("enemy_ship_counts", None)
+            if actual == previous_detail_catalog:
                 catalog_upgrade = True
                 continue
         raise ValueError(

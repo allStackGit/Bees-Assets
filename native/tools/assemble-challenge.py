@@ -20,10 +20,18 @@ SHIP_DISPLAY_NAMES = {
     "WarpGate": "Warp Gate", "YellowJacket": "Yellow Jacket",
     "HumanTarget": "Human Target",
 }
+SHIP_TYPE_IDS = {
+    "Barge": 0, "Beacon": 1, "Beehive": 2, "Bumblebee": 3,
+    "CarpenterBee": 4, "Carrier": 5, "Cruiser": 6, "Dreadnought": 7,
+    "Drone": 8, "Factory": 9, "FireBarge": 10, "Flagship": 11,
+    "Frigate": 12, "Gunship": 13, "Honeybee": 14, "Hornet": 15,
+    "Leafcutter": 16, "Queen": 17, "Scout": 18, "Striker": 19,
+    "WarpGate": 20, "Wasp": 21, "YellowJacket": 22, "HumanTarget": 23,
+}
 
 
-def source_level_details(level):
-    """Recreate Unity LevelOptions.GetLevelDetails for an original Challenge."""
+def source_level_details(level, include_enemy_list=False):
+    """Recreate Unity's fixed level details and optionally its old static list."""
     asteroid = level["AsteroidOption"]
     asteroid_label = "No" if asteroid == 0 else "Yes" if asteroid == 1 else "Tons"
     counts = Counter(
@@ -37,14 +45,14 @@ def source_level_details(level):
         f"Asteroids: {asteroid_label}",
         f"Fog of War: {'Yes' if level['FogOfWar'] == 1 else 'No'}",
         f"Mining: {'Yes' if level['Mining'] == 1 else 'No'}",
-        "",
-        "Enemies:",
     ]
-    rows.extend(
-        f"\t- {SHIP_DISPLAY_NAMES.get(name, name)}: {counts[name]}"
-        for name in sorted(counts)
-    )
-    return "\n".join(rows)
+    if include_enemy_list:
+        rows.extend(("", "Enemies:"))
+        rows.extend(
+            f"\t- {SHIP_DISPLAY_NAMES.get(name, name)}: {counts[name]}"
+            for name in sorted(counts)
+        )
+    return "\n".join(rows), counts
 
 def load(path, root):
     if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(root):
@@ -139,10 +147,15 @@ def assemble(root, gate, base_library, max_squad_ships):
                     f"{persistent[identity]} to {kind}")
             persistent[identity] = kind
         ident = f"challenge-{index:02d}"
+        details, enemy_counts = source_level_details(original_source_by_id[index])
         mission = {
             "id": ident,
             "player_side": 2,
-            "level_details": source_level_details(original_source_by_id[index]),
+            "level_details": details,
+            "enemy_ship_counts": [
+                {"ship_type": SHIP_TYPE_IDS["".join(name.split())], "count": amount}
+                for name, amount in sorted(enemy_counts.items())
+            ],
             "record_fleet_stats": True,
             "persist_fleet_losses": True,
             "score_on_victory_only": False,

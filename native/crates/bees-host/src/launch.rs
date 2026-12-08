@@ -14336,13 +14336,35 @@ fn run_campaign_game_menu(
             }
         }
         if !hosted {
-            if let Some(details) = entry.mission.as_ref()
-                .and_then(|mission| mission.level_details.as_deref())
-            {
-                if !bees_host::presentation::show_campaign_level_details(
-                    entry.title.trim(), details,
-                )? {
-                    continue;
+            if let Some(mission) = entry.mission.as_ref() {
+                if let Some(details) = mission.level_details.as_deref() {
+                    let mut details = details.to_owned();
+                    if !mission.enemy_ship_counts.is_empty() {
+                        let profile = catalog.campaign_id.as_deref().map_or_else(
+                            || Ok(UnityLibraryProgress::default()),
+                            |identity| UnityLibraryProgress::for_career(output_root, identity),
+                        ).unwrap_or_else(|error| {
+                            eprintln!("Could not load Challenge enemy visibility: {error}");
+                            UnityLibraryProgress::default()
+                        });
+                        let default_visible = [14_u8];
+                        let visible = profile.freeplay_visible_ships[0].as_deref()
+                            .unwrap_or(&default_visible);
+                        details.push_str("\n\nEnemies:");
+                        for &ship_type in visible {
+                            let name = ship_classes.by_type(ship_type)
+                                .map_or("Unknown", |ship| ship.name.as_str());
+                            let count = mission.enemy_ship_counts.iter()
+                                .find(|row| row.ship_type == ship_type)
+                                .map_or(0, |row| row.count);
+                            details.push_str(&format!("\n\t- {name}: {count}"));
+                        }
+                    }
+                    if !bees_host::presentation::show_campaign_level_details(
+                        entry.title.trim(), &details,
+                    )? {
+                        continue;
+                    }
                 }
             }
         }
