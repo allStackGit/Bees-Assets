@@ -54,7 +54,7 @@ internal sealed class RlOneVsOneMultiArenaBootstrap : MonoBehaviour
             Unity.MLAgents.Academy.Instance.EnvironmentParameters.GetWithDefault(
                 "bees_arena_protocol_count", 0f) != stage.Levels.Count)
             throw new InvalidOperationException("Tagged arena transport population mismatch.");
-        bootstrap._exchange = new RlMlAgentsArenaExchange(protocol == 1f ? (ulong?)0 : null);
+        bootstrap._exchange = new RlMlAgentsArenaExchange(protocol == 1f ? stage.Levels.Count : 0);
         bootstrap._scheduler = new RlOwnedArenaScheduler(stage.Levels, bootstrap._exchange);
         Debug.Log(protocol == 1f
             ? "Bees independent tagged arena transport enabled."
@@ -541,7 +541,7 @@ internal sealed class RlMlAgentsArenaExchange : IRlOwnedArenaExchange, IRlOwnedA
         new Dictionary<Level, Obligation>();
     private readonly Func<bool> _poll, _begin, _closed;
     private readonly Action _wait;
-    private readonly ulong? _taggedEpoch;
+    private ulong? _taggedEpoch;
     private readonly Action<int> _enterScope;
     private readonly Action _leaveScope;
     private readonly Func<int, ulong, ulong, bool> _beginTagged, _completeTagged;
@@ -567,11 +567,11 @@ internal sealed class RlMlAgentsArenaExchange : IRlOwnedArenaExchange, IRlOwnedA
         return (Action<Unity.MLAgents.Agent>)method.CreateDelegate(typeof(Action<Unity.MLAgents.Agent>));
     }
 
-    // The default remains the existing transport. A tagged epoch can only
+    // Zero retains the existing transport. A tagged population can only
     // be supplied after both peers complete process-wide negotiation.
-    internal RlMlAgentsArenaExchange(ulong? taggedEpoch = null)
+    internal RlMlAgentsArenaExchange(int taggedArenaCount = 0)
     {
-        _taggedEpoch = taggedEpoch;
+        _taggedEpoch = taggedArenaCount == 0 ? null : (ulong?)0;
         var academy = Unity.MLAgents.Academy.Instance;
         var communicatorMethod = academy.GetType().GetMethod("BeesArenaCommunicator");
         if (communicatorMethod == null)
@@ -586,6 +586,7 @@ internal sealed class RlMlAgentsArenaExchange : IRlOwnedArenaExchange, IRlOwnedA
         _resetFrame = Bind<Func<ulong>>(communicator, "get_BeesArenaResetSequence");
         if (_taggedEpoch.HasValue)
         {
+            Bind<Action<int>>(communicator, "BeesArenaConfigureTagged")(taggedArenaCount);
             _enterScope = Bind<Action<int>>(communicator, "BeesArenaEnterScope");
             _leaveScope = Bind<Action>(communicator, "BeesArenaLeaveScope");
             _beginTagged = Bind<Func<int, ulong, ulong, bool>>(communicator, "BeesArenaBeginTaggedExchange");
@@ -616,8 +617,6 @@ internal sealed class RlMlAgentsArenaExchange : IRlOwnedArenaExchange, IRlOwnedA
 
     internal bool PollReset()
     {
-        if (UsesCaptureScopes)
-            return false; // Tagged process control is negotiated separately.
         bool completed = _poll();
         ulong reset = _resetFrame();
         if (reset == _seenReset)
@@ -626,11 +625,13 @@ internal sealed class RlMlAgentsArenaExchange : IRlOwnedArenaExchange, IRlOwnedA
             // while the preceding exchange was outstanding. Send that
             // frame immediately when the channel becomes free, before
             // running the next sweep of local physics and scripts.
-            if (completed && !Closed)
+            if (completed && !Closed && !UsesCaptureScopes)
                 Flush();
             return false;
         }
         _seenReset = reset;
+        if (UsesCaptureScopes)
+            _taggedEpoch = reset;
         foreach (var entry in _obligations.Values)
         {
             foreach (var agent in entry.Agents)
