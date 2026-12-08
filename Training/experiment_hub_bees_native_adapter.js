@@ -380,8 +380,11 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
     const runner=trustedFile(pinned.runner,'Frozen Bees native Hub runner');
     // An installed player may still carry an earlier frozen runner. Keep its
     // historical artifacts readable, but never dispatch a newer job schema to it.
-    const protocol=Number(/^HUB_NATIVE_JOB_PROTOCOL = (\d+)\r?$/m.exec(
-        fs.readFileSync(runner,'utf8'))?.[1]||0);
+    const runnerSource=fs.readFileSync(runner,'utf8');
+    const protocol=Number(/^HUB_NATIVE_JOB_PROTOCOL = (\d+)\r?$/m.exec(runnerSource)?.[1]||0);
+    // Older immutable runtime releases still enforce the previous bound.
+    const runnerJobLimit=/^MAX_NATIVE_JOB_BYTES = 4 \* 1024 \* 1024\r?$/m.test(runnerSource)
+        ?MAX_NATIVE_JOB_BYTES:65536;
     const gameplaySource=path.join(pinned.root,'bees_hub_episode_metrics.py');
     const gameplay=fs.readFileSync(runner,'utf8').includes('from bees_hub_episode_metrics import EpisodeMetrics')&&
         fs.existsSync(gameplaySource)&&fs.readFileSync(gameplaySource,'utf8').includes('bees_raw_epoch');
@@ -488,6 +491,8 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
         const source=path.join(artifacts,parentId,'job.json');
         if(fs.realpathSync(source)!==source||fs.statSync(source).size>MAX_NATIVE_JOB_BYTES)
             throw Error('Bees parent frozen job definition is missing or redirected.');
+        if(fs.statSync(source).size>runnerJobLimit)
+            throw Error('The selected immutable Bees runner cannot read this large parent job definition. Activate a current runtime release.');
         const parent=JSON.parse(fs.readFileSync(source,'utf8'));
         if(parent.job_id!==parentId||
             (parent.lineage_root_id||parent.job_id)!==context.artifact_lineage_root_id||
@@ -1099,8 +1104,10 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
             };
             const input=path.join(root,'job.json');
             const serialized=JSON.stringify(job,null,2)+'\n';
-            if(Buffer.byteLength(serialized)>MAX_NATIVE_JOB_BYTES)
-                throw Error('Frozen Bees job definition exceeds the 4 MiB reader limit.');
+            if(Buffer.byteLength(serialized)>runnerJobLimit)
+                throw Error(runnerJobLimit<MAX_NATIVE_JOB_BYTES
+                    ?'The selected immutable Bees runner cannot read this large job definition. Activate a current runtime release.'
+                    :'Frozen Bees job definition exceeds the 4 MiB reader limit.');
             fs.writeFileSync(input,serialized,{flag:'wx',mode:0o600});
             return ['-B',runner,'--job',input];
         },

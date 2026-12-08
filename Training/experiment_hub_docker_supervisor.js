@@ -530,12 +530,19 @@ class DockerSupervisor {
             throw Error('Docker owner requires successful preflight and no unresolved GPU proof.');
         if(this.state.some(x=>x.job_id===job?.id))
             throw Error('Docker job already has an ownership record; reconcile instead.');
-        const invocation=validateLocalInput(job,lease,this.machineId,
-            this.adapters,os,this.gpuEnabled);
         try {
+            const invocation=validateLocalInput(job,lease,this.machineId,
+                this.adapters,os,this.gpuEnabled);
             return await this.launchValidated(job,lease,invocation);
         }catch(error) {
-            appendLaunchDiagnostic(this.adapters[job.project_id],job.id,launchErrorDetail(error));
+            // Adapter argument construction can fail after creating the
+            // artifact directory. Preserve that error as well, but never
+            // use an unrelated or unacknowledged lease to write a job log.
+            if(job?.id&&lease?.job_id===job.id&&lease.id===job.lease_id&&
+                lease.project_id===job.project_id&&lease.machine_id===this.machineId&&
+                lease.issued_by==='experiment-hub'&&lease.status==='acknowledged'&&
+                lease.receipt_fresh===true)
+                appendLaunchDiagnostic(this.adapters[job.project_id],job.id,launchErrorDetail(error.cause||error));
             throw error;
         }
     }
@@ -649,8 +656,7 @@ class DockerSupervisor {
             await this.call(['start',name],30000);
         }catch(error) {
             const detail=launchErrorDetail(error);
-            appendLaunchDiagnostic(this.adapters[job.project_id],job.id,detail);
-            throw Error('Docker launch ambiguous; ownership retained for reconciliation: '+detail.slice(0,140));
+            throw Error('Docker launch ambiguous; ownership retained for reconciliation: '+detail.slice(0,140),{cause:error});
         }
         return this.reconcile(job.id);
     }
@@ -694,7 +700,7 @@ class DockerSupervisor {
         }catch(error) {
             return launchErrorDetail(error);
         }finally {
-            if(fd!==null)fs.closeSync(fd);
+            if(fd!==null)try{fs.closeSync(fd);}catch{}
             if(temporary!==null)try{fs.unlinkSync(temporary);}catch{}
         }
     }
