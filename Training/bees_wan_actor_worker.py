@@ -1163,14 +1163,14 @@ class _MappedInferenceCohort:
 
 
 def _prepare_structured_inference(policy, decisions, graph_cache=None, *, allow_cpu=False,
-                                  host_buffers=None,dense_parts=None):
+                                  host_buffers=None,mapped_parts=None):
     """Build the immutable host inputs before the inference-priority lock."""
     from bees_mlagents_structured_policy import prepare_packed_inference, CompactLocalDecisions
     if not _structured_graph_eligible(policy):
         return None
     mapped=isinstance(decisions,_MappedInferenceCohort)
     cohort=isinstance(decisions,_CompactInferenceCohort) or mapped
-    if mapped and dense_parts is None:
+    if mapped and mapped_parts is None:
         raise ValueError("Mapped preparation requires borrowed observation spans.")
     compact_rows = isinstance(decisions,CompactLocalDecisions)
     # A bounded power-of-two batch dimension improves graph reuse across
@@ -1212,7 +1212,7 @@ def _prepare_structured_inference(policy, decisions, graph_cache=None, *, allow_
         padded_batch_size=bucket,
         allow_cpu=allow_cpu,host_buffers=host_buffers,
         compact_parts=tuple(part.observations for part in decisions.parts) if cohort and not mapped else None,
-        dense_parts=dense_parts)
+        mapped_parts=mapped_parts)
     return (use_graph, allowed, prepared)
 
 
@@ -2144,7 +2144,7 @@ def run_local_inference_owner(directory: Path) -> int:
                 add_stage(merge_cpu_seconds=time.thread_time()-stage_cpu)
                 plan_cpu=time.thread_time()
                 host_plan=_prepare_structured_inference(policy,combined,graph_cache,
-                    host_buffers=input_slots[input_slot],dense_parts=spans)
+                    host_buffers=input_slots[input_slot],mapped_parts=spans)
                 # No exported mmap view is kept in the prepared result.
                 sparse_rows=sum(part.ndim==1 for part in spans)
                 source_bytes=sum(part.nbytes for part in spans)

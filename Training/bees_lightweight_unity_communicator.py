@@ -331,7 +331,7 @@ class _SharedArenaObservations:
                 rows.append(("compact", view))
         packed=_PackedArenaObservations.from_rows(rows)
         references=self.mapped_references()
-        if references and all(kind=="compact" and bytes(data[:4])==b"BBO2"
+        if references and all((kind=="compact" and bytes(data[:4])==b"BBO2")
                               or kind=="dense" for kind,data in rows):
             retained=packed.retained()
             return _RetainedObservationBatch(retained),retained
@@ -348,7 +348,7 @@ def _restore_arena_observations(payload, memory=None, boundary=None):
                     steps.obs[index], packed[index] = matrix.unpack(memory, boundary)
                     references = matrix.mapped_references()
                     if steps is decision and len(steps.obs)==1 and references:
-                        steps._bees_mapped_dense_observations = (
+                        steps._bees_mapped_observations = (
                             memory.path.name,boundary.arena,references)
                 elif isinstance(matrix,_PackedArenaObservations):
                     steps.obs[index], packed[index] = matrix.unpack()

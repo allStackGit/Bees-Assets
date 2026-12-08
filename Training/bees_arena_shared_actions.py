@@ -274,6 +274,9 @@ class ActionMemory:
                      for first,count in spans)
 
     def observation_parts(self,arena,references):
+        _offset(arena)
+        if arena >= struct.unpack_from("<I",self.mapping,4)[0]:
+            raise ValueError("Invalid observation arena population.")
         # Keep dense spans contiguous; each sparse source is an aligned
         # byte record in the original arena mapping.
         parts=[]
@@ -339,6 +342,7 @@ class MappedArenaRequest:
         if (cursor != stop or len(set(self.names)) != names or
                 np.any(self.rows["behavior"] < 0) or np.any(self.rows["behavior"] >= names)
                 or np.any(self.rows["flags"] & ~np.uint32(15))
+                or np.any((self.rows["flags"] & 12)==12)
                 or np.any(self.rows["mask_count"] > 64)):
             raise ArenaProtocolError("Invalid mapped arena agent records.")
         self.side_channel = data[cursor:cursor+side_bytes]
@@ -488,7 +492,7 @@ class MappedLocalDecisions:
     @classmethod
     def from_entries(cls, entries, action_spec):
         steps = tuple(steps for _,steps in entries)
-        sources = tuple(getattr(row,"_bees_mapped_dense_observations",None) for row in steps)
+        sources = tuple(getattr(row,"_bees_mapped_observations",None) for row in steps)
         if not sources or any(source is None or len(source[2]) != len(row)
                               for source,row in zip(sources,steps)):
             return None

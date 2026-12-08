@@ -337,6 +337,7 @@ const RPC=`
         private bool BeesCaptureMappedAgent(string behavior, AgentInfo info, List<ISensor> sensors)
         {
             if (!m_BeesMappedControl || m_BeesCaptureArena < 0 ||
+                m_BeesTaggedFrames.ContainsKey(m_BeesCaptureArena) ||
                 !m_SentBrainKeys.Contains(behavior) || sensors.Count != 1 ||
                 !(sensors[0] is VectorSensor vector) || vector.GetType() != typeof(VectorSensor))
                 return false;
@@ -494,6 +495,7 @@ const RPC=`
 
         private void BeesCloseMappedControl()
         {
+            if (m_BeesMappedControl) VectorSensor.BeesSparseEnabled = false;
             if (m_BeesNotifyFd >= 0)
             {
                 BeesCloseNotify(m_BeesNotifyFd);

@@ -1538,7 +1538,7 @@ def _native_compact_graph_plan(device,parts,batch_size,action_mask,host_buffers,
 def prepare_packed_inference(policy, observations, *, compact=False, graph_buckets=False,
                              action_mask=None, compact_observations=None,
                              padded_batch_size=None, allow_cpu=False, host_buffers=None,
-                             compact_parts=None, dense_parts=None):
+                             compact_parts=None, mapped_parts=None):
     """Construct the host plan; optional caller-owned storage survives until D2H."""
     def pinned(name, size, dtype):
         if host_buffers is None:
@@ -1555,13 +1555,13 @@ def prepare_packed_inference(policy, observations, *, compact=False, graph_bucke
     encoder = getattr(body, "observation_encoder", None)
     if (not isinstance(encoder, BeesStructuredObservationEncoder)
             or not encoder._bees or getattr(policy, "use_recurrent", False)
-            or (compact_observations is None and compact_parts is None and dense_parts is None
+            or (compact_observations is None and compact_parts is None and mapped_parts is None
                 and (observations is None or len(observations) != 1))
             or ((compact_observations is not None or compact_parts is not None
-                or dense_parts is not None) and not compact)):
+                or mapped_parts is not None) and not compact)):
         return None
     parameter = next(actor.parameters(), None)
-    values = (None if compact_observations is not None or compact_parts is not None or dense_parts is not None
+    values = (None if compact_observations is not None or compact_parts is not None or mapped_parts is not None
               else np.asarray(observations[0]))
     if (parameter is None or (parameter.device.type != "cuda" and
                               not (allow_cpu and parameter.device.type == "cpu"))
@@ -1569,7 +1569,7 @@ def prepare_packed_inference(policy, observations, *, compact=False, graph_bucke
                 or values.shape[1] != BEES_OBSERVATION_SIZE or not len(values)))):
         return None
     device = parameter.device
-    real_count = (sum(len(part) if part.ndim==2 else 1 for part in dense_parts) if dense_parts is not None
+    real_count = (sum(len(part) if part.ndim==2 else 1 for part in mapped_parts) if mapped_parts is not None
                   else sum(part.count for part in compact_parts) if compact_parts is not None
                   else compact_observations.count if compact_observations is not None else len(values))
     batch_size = real_count if padded_batch_size is None else padded_batch_size
@@ -1582,10 +1582,10 @@ def prepare_packed_inference(policy, observations, *, compact=False, graph_bucke
     # capacity for absent and lightly occupied families; a zero-presence
     # sentinel contributes nothing to an inference-only encoder.
     graph_buckets = bool(graph_buckets and compact and device.type == "cuda")
-    if dense_parts is not None:
+    if mapped_parts is not None:
         if not graph_buckets or host_buffers is None:
             return None
-        return _native_compact_graph_plan(device,dense_parts,batch_size,action_mask,
+        return _native_compact_graph_plan(device,mapped_parts,batch_size,action_mask,
                                           host_buffers,pinned,dense=True)
     if graph_buckets and host_buffers is not None and (
             compact_parts is not None or compact_observations is not None):
