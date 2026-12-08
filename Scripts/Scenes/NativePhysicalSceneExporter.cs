@@ -7,6 +7,7 @@ using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
 using Assets.Scripts;
+using Assets.Scripts.Data;
 using Assets.Scripts.Entities;
 using Assets.Scripts.Entities.Ships;
 using Assets.Scripts.Entities.Ships.Weapons;
@@ -472,6 +473,9 @@ internal static class NativePhysicalSceneExporter
         public long item_id;
         // Durable campaign identity; zero denotes a transient or minion squad.
         public long saved_squad_id;
+        // Position in the original CurrentShips.GetSavedSquads() list. The
+        // campaign Level code selects reinforcement squads by first match.
+        public int saved_squad_order = -1;
         public int side;
         public int squad_number;
         public bool is_minion_squad;
@@ -788,7 +792,7 @@ internal static class NativePhysicalSceneExporter
     [Serializable]
     private sealed class PhysicalScene
     {
-        public int schema_version = 66;
+        public int schema_version = 67;
         public SourceTargetingContext targeting_context;
         public int source_frame_count = Time.frameCount;
         // Stage.Pool.ItemCount is the source's shared next-identity
@@ -1421,6 +1425,14 @@ internal static class NativePhysicalSceneExporter
                     (queen.Id, identity.waveSequence));
             }
         }
+        var savedSquadOrderById = new Dictionary<long, int>();
+        var savedSquads = ConfigData.CurrentShips.GetSavedSquads();
+        for (int i = 0; i < savedSquads.Count; i++)
+        {
+            SavedSquad saved = savedSquads[i];
+            if (saved != null && saved.Id > 0 && !savedSquadOrderById.ContainsKey(saved.Id))
+                savedSquadOrderById.Add(saved.Id, i);
+        }
         foreach (Squad squad in level.State.Squads)
         {
             if (squad == null || squad.IsDead) continue;
@@ -1440,11 +1452,16 @@ internal static class NativePhysicalSceneExporter
             if (members == null || members.Count == 0)
                 throw new InvalidOperationException(
                     "Cannot export an empty living Squad " + squad.ItemId);
+            long savedSquadId = !squad.IsMinionSquad && squad.SavedSquad != null &&
+                squad.SavedSquad.HasBeenSavedToStorage && squad.SavedSquad.Id > 0
+                ? squad.SavedSquad.Id : 0;
+            int savedSquadOrder = savedSquadId > 0 &&
+                savedSquadOrderById.TryGetValue(savedSquadId, out int savedOrder)
+                ? savedOrder : -1;
             var sourceSquad = new SourceSquad {
                 item_id = squad.ItemId, side = squad.Side,
-                saved_squad_id = !squad.IsMinionSquad && squad.SavedSquad != null &&
-                    squad.SavedSquad.HasBeenSavedToStorage && squad.SavedSquad.Id > 0
-                    ? squad.SavedSquad.Id : 0,
+                saved_squad_id = savedSquadId,
+                saved_squad_order = savedSquadOrder,
                 squad_number = squad.SquadNumber,
                 is_minion_squad = squad.IsMinionSquad,
                 user_controlled = squad.IsUserControlled,
