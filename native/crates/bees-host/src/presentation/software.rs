@@ -400,6 +400,11 @@ pub struct NativeSoftwareRenderer {
     /// Campaign LevelOptions.HasSquadActionBox controls the clickable
     /// tactical panel; keyboard bindings remain available independently.
     squad_action_box_enabled: bool,
+    /// Unity turns Pluto's panel on during its opening mission and leaves
+    /// it on for that mission's remaining dialogue and combat. Scope the
+    /// runtime unlock to one world episode so a restart gets the authored
+    /// initial setting again.
+    squad_action_box_unlock: Option<(WorldId, u64)>,
     /// UI lifecycle only: Unity FogOfWarVision remains after a ship death,
     /// shrinking its mask by 0.8 every 0.1 simulation seconds.
     fog_sight_frame: Option<FogVisibilityFrame>,
@@ -1880,6 +1885,7 @@ impl NativeSoftwareRenderer {
             cached_map_key: None, last_drawn_map_key: None,
             fog_coverage: Vec::new(), fog_override_off: false,
             squad_action_box_enabled: true,
+            squad_action_box_unlock: None,
             fog_sight_frame: None, fog_sight: FogSight::default(),
             fog_visibility: RefCell::new(None),
             fog_visibility_measurements: Cell::default(),
@@ -3128,7 +3134,7 @@ impl NativeSoftwareRenderer {
     /// UI-only action hit-test; the client converts intent into the exact
     /// same typed player inputs used by keyboard shortcuts and replay.
     pub fn tactical_action_at(
-        &self, view: &NativeRenderWorldView<'_>, x: f32, y: f32,
+        &mut self, view: &NativeRenderWorldView<'_>, x: f32, y: f32,
     ) -> Option<super::HudAction> {
         if !self.squad_action_box_enabled_for(view) || self.show_shooting_menu ||
             self.opening_hud_locked || self.spectator_mode { return None; }
@@ -3145,9 +3151,14 @@ impl NativeSoftwareRenderer {
         self.squad_action_box_enabled = enabled;
     }
 
-    fn squad_action_box_enabled_for(&self, view: &NativeRenderWorldView<'_>) -> bool {
-        self.squad_action_box_enabled || view.campaign_dialogue.is_some_and(|(_, cue)|
+    fn squad_action_box_enabled_for(&mut self, view: &NativeRenderWorldView<'_>) -> bool {
+        if view.campaign_dialogue.is_some_and(|(_, cue)|
             cue == bees_gameplay::campaign_dialogue::CampaignCue::PlutoAnomalyGunshipBriefingComplete)
+        {
+            self.squad_action_box_unlock = Some((view.world_id, view.episode_revision));
+        }
+        self.squad_action_box_enabled || self.squad_action_box_unlock ==
+            Some((view.world_id, view.episode_revision))
     }
 
     pub(crate) fn selection_has_beacon_enabled_scout(&self, view: &NativeRenderWorldView<'_>) -> bool {
