@@ -219,6 +219,67 @@ class ArenaRpcServicer:
             await context.abort(grpc.StatusCode.UNAVAILABLE, str(exc))
 
 
+def mapped_observation_reference(row):
+    import struct
+    from bees_arena_shared_actions import OBSERVATION_ROW_BYTES, OBSERVATION_SLOT_BYTES
+    offset = int(row["reference"])
+    if offset % 4 or offset+OBSERVATION_ROW_BYTES > OBSERVATION_SLOT_BYTES:
+        raise ArenaProtocolError("Mapped observation outside its arena slot.")
+    return struct.pack("<4sII",b"BSO1",offset,OBSERVATION_ROW_BYTES)
+
+def mapped_direct_steps(rows,spec):
+    import numpy as np
+    from mlagents_envs.base_env import DecisionSteps, TerminalSteps
+    from bees_lightweight_unity_communicator import _SharedArenaObservations
+    if (len(spec.observation_specs)!=1 or
+            tuple(spec.observation_specs[0].shape)!=(7743,)):
+        raise ArenaProtocolError("Incompatible direct observation specification.")
+    done = (rows["flags"] & 1)!=0
+    decision,terminal = rows[~done],rows[done]
+    def observations(part):
+        return ([_SharedArenaObservations(tuple(("shared",reference(row)) for row in part))]
+                if len(part) else [np.empty((0,7743),dtype=np.float32)])
+    masks = None
+    branches = spec.action_spec.discrete_branches
+    width = int(sum(branches))
+    if len(decision) and width:
+        bits = np.zeros((len(decision),width),dtype=bool)
+        if width<=64:
+            valid = decision["mask_count"]==width
+            bits[valid] = ((decision["mask"][valid,None] >>
+                            np.arange(width,dtype=np.uint64)) & 1)!=0
+        masks = np.split(bits,np.cumsum(branches)[:-1],axis=1)
+    if not (np.isfinite(rows["reward"]).all() and np.isfinite(rows["group_reward"]).all()):
+        raise ArenaProtocolError("Nonfinite mapped arena reward.")
+    return (DecisionSteps(observations(decision),decision["reward"].copy(),
+                decision["id"].copy(),masks,decision["group"].copy(),decision["group_reward"].copy()),
+            TerminalSteps(observations(terminal),terminal["reward"].copy(),
+                (terminal["flags"]&2)!=0,terminal["id"].copy(),
+                terminal["group"].copy(),terminal["group_reward"].copy()))
+
+def decode_direct_arena_rows(request,specs):
+    """The collector alone materializes ordinary mapped decision metadata."""
+    import numpy as np
+    from mlagents_envs.base_env import DecisionSteps, TerminalSteps
+    if request.vendor is not None or np.any(request.rows["flags"]&4):
+        raise ArenaProtocolError("Direct mapped frame contains vendor rows.")
+    result = {}
+    for name,spec in specs.items():
+        rows = (request.rows[request.rows["behavior"]==request.names.index(name)]
+                if name in request.names else request.rows[:0])
+        if not len(rows):
+            result[name] = DecisionSteps.empty(spec),TerminalSteps.empty(spec)
+            continue
+        decision,terminal = mapped_direct_steps(rows,spec)
+        if len(set(map(int,decision.agent_id)))!=len(decision):
+            raise ArenaProtocolError("Duplicate mapped decision identity.")
+        result[name] = decision,terminal
+    for index,name in enumerate(request.names):
+        if name not in specs and np.any(request.rows["behavior"]==index):
+            raise ArenaProtocolError("Unregistered mapped arena behavior: "+name)
+    return result
+
+
 class ArenaFrameCodec:
     """Decode one arena's vendor protobufs and validate its matching actions.
 
@@ -289,14 +350,22 @@ class ArenaFrameCodec:
         self._expected[boundary.arena] = (boundary, expected)
         return result, stats
 
+    def accept_direct(self,boundary,request):
+        """Record only the control obligation, without constructing steps."""
+        import numpy as np
+        if (not 0 <= boundary.arena < self.arena_count or boundary.arena in self._expected
+                or request.vendor is not None or np.any(request.rows["flags"]&4)):
+            raise ArenaProtocolError("Invalid direct arena observation obligation.")
+        self._expected[boundary.arena] = (
+            boundary,int(np.count_nonzero((request.rows["flags"]&1)==0)))
+        self.env._side_channel_manager.process_side_channel_message(request.side_channel)
+        return self.stats.get_and_reset_stats()
+
     def decode_mapped(self, boundary, request):
         """Consume original fixed metadata; vendor conversion is exceptional."""
-        import struct
         import numpy as np
         from mlagents_envs.base_env import DecisionSteps, TerminalSteps
         from mlagents_envs.rpc_utils import behavior_spec_from_proto, steps_from_proto
-        from bees_lightweight_unity_communicator import _SharedArenaObservations
-        from bees_arena_shared_actions import OBSERVATION_ROW_BYTES, OBSERVATION_SLOT_BYTES
 
         if not 0 <= boundary.arena < self.arena_count or boundary.arena in self._expected:
             raise ArenaProtocolError("Invalid mapped arena boundary.")
@@ -313,39 +382,6 @@ class ArenaFrameCodec:
                 if name in specs and specs[name] != spec:
                     raise ArenaProtocolError("Arena behavior specification changed within a player.")
                 specs[name] = spec
-
-        def reference(row):
-            offset = int(row["reference"])
-            if offset % 4 or offset+OBSERVATION_ROW_BYTES > OBSERVATION_SLOT_BYTES:
-                raise ArenaProtocolError("Mapped observation outside its arena slot.")
-            return struct.pack("<4sII",b"BSO1",offset,OBSERVATION_ROW_BYTES)
-
-        def direct_steps(rows,spec):
-            if (len(spec.observation_specs)!=1 or
-                    tuple(spec.observation_specs[0].shape)!=(7743,)):
-                raise ArenaProtocolError("Incompatible direct observation specification.")
-            done = (rows["flags"] & 1)!=0
-            decision,terminal = rows[~done],rows[done]
-            def observations(part):
-                return ([_SharedArenaObservations(tuple(("shared",reference(row)) for row in part))]
-                        if len(part) else [np.empty((0,7743),dtype=np.float32)])
-            masks = None
-            branches = spec.action_spec.discrete_branches
-            width = int(sum(branches))
-            if len(decision) and width:
-                bits = np.zeros((len(decision),width),dtype=bool)
-                if width<=64:
-                    valid = decision["mask_count"]==width
-                    bits[valid] = ((decision["mask"][valid,None] >>
-                                    np.arange(width,dtype=np.uint64)) & 1)!=0
-                masks = np.split(bits,np.cumsum(branches)[:-1],axis=1)
-            if not (np.isfinite(rows["reward"]).all() and np.isfinite(rows["group_reward"]).all()):
-                raise ArenaProtocolError("Nonfinite mapped arena reward.")
-            return (DecisionSteps(observations(decision),decision["reward"].copy(),
-                        decision["id"].copy(),masks,decision["group"].copy(),decision["group_reward"].copy()),
-                    TerminalSteps(observations(terminal),terminal["reward"].copy(),
-                        (terminal["flags"]&2)!=0,terminal["id"].copy(),
-                        terminal["group"].copy(),terminal["group_reward"].copy()))
 
         def mixed_steps(rows,name,spec):
             # New registrations and exceptional sensors use the pinned
@@ -368,7 +404,7 @@ class ArenaFrameCodec:
                                          for i in range(int(row["mask_count"])))
                 observation = agent.observations.add()
                 observation.shape.append(7743)
-                observation.compressed_data = reference(row)
+                observation.compressed_data = mapped_observation_reference(row)
                 records.append(agent)
             if cursor!=len(vendor):
                 raise ArenaProtocolError("Unreferenced vendor observation rows.")
@@ -390,7 +426,7 @@ class ArenaFrameCodec:
             else:
                 if name in infos and infos[name].value:
                     raise ArenaProtocolError("Unreferenced vendor behavior.")
-                decision,terminal = direct_steps(rows,specs[name])
+                decision,terminal = mapped_direct_steps(rows,specs[name])
             result[name] = (decision,terminal)
             if len(decision):
                 ids = tuple(map(int,decision.agent_id))
@@ -441,7 +477,8 @@ class ArenaFrameCodec:
 
         record = self._expected.get(boundary.arena)
         if (record is None or record[0] != boundary
-                or count != sum(map(len, record[1].values()))):
+                or count != (record[1] if type(record[1]) is int
+                             else sum(map(len, record[1].values())))):
             raise ArenaProtocolError("Missing matching shared arena actions.")
         response = UnityMessageProto()
         response.header.status = 200

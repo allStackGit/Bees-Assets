@@ -515,6 +515,7 @@ def _run_arena_frames(conn, steps, env, stats, frame, server, worker_id,
                       generation, timer_interval, parameters, analytics):
     """Service ready actions and received observations without env.step()."""
     from bees_arena_rpc import ArenaFrameCodec, ArenaTransportClosed
+    from bees_arena_shared_actions import MappedArenaRequest
     from mlagents_envs.exception import UnityCommunicationException
     from mlagents_envs.timers import get_timer_root, reset_timers
 
@@ -527,11 +528,14 @@ def _run_arena_frames(conn, steps, env, stats, frame, server, worker_id,
     instrument = getattr(env, "_bees_profile_communicator", None)
     wait_ready = wait
     decode_frame = frame.decode
+    accept_direct = codec.accept_direct
+    sent_specs = None
     encode_action = codec.encode
     send_packet = steps.send
     if instrument is not None:
         wait_ready = instrument("arena_wait", wait_ready)
         decode_frame = instrument("arena_decode", decode_frame)
+        accept_direct = instrument("arena_decode", accept_direct)
         encode_action = instrument("arena_action_encode", encode_action)
         send_packet = instrument("arena_ipc_send", send_packet)
     # Ordered, unacknowledged side-channel publications. Each reply carries
@@ -623,20 +627,39 @@ def _run_arena_frames(conn, steps, env, stats, frame, server, worker_id,
                             raise RuntimeError("Arena control acknowledgement did not advance.")
                         while controls and controls[0][0] <= serial:
                             controls.popleft()
-                    result, env_stats = decode_frame(codec, boundary, request)
+                    direct = isinstance(request,MappedArenaRequest) and request.vendor is None
+                    if direct:
+                        if boundary.arena in frame.pending:
+                            raise RuntimeError("Mapped arena still owns a previous frame.")
+                        env_stats = accept_direct(boundary,request)
+                        frame.pending[boundary.arena] = boundary
+                    else:
+                        result, env_stats = decode_frame(codec, boundary, request)
                     startup_arenas.add(boundary.arena)
                     complete = len(startup_arenas) == server.arena_count
                     for validate in validators:
                         validate(env_stats, complete=complete)
                     count += 1
                     sampled = count % timer_interval == 0
-                    payload = (result, get_timer_root() if sampled else None, env_stats)
-                    encoded = frame.encode(boundary, payload)
-                    if encoded is None:
-                        packets.append(("ARENA_STEP", (generation, boundary, payload)))
+                    tree = get_timer_root() if sampled else None
+                    if direct:
+                        # Only publish the boundary and infrequent schema
+                        # changes. The collector reads the original agent
+                        # records in the Unity mapping, not a pickled copy.
+                        current_specs = dict(env._env_specs)
+                        updated_specs = current_specs if sent_specs != current_specs else None
+                        if updated_specs is not None:
+                            sent_specs = current_specs
+                        packets.append(("ARENA_STEP_MAPPED",
+                            (generation,boundary,updated_specs,tree,env_stats)))
                     else:
-                        metadata, descriptors = encoded
-                        packets.append(("ARENA_STEP_SHARED", (generation, boundary, metadata, descriptors)))
+                        payload = (result,tree,env_stats)
+                        encoded = frame.encode(boundary, payload)
+                        if encoded is None:
+                            packets.append(("ARENA_STEP", (generation, boundary, payload)))
+                        else:
+                            metadata, descriptors = encoded
+                            packets.append(("ARENA_STEP_SHARED", (generation, boundary, metadata, descriptors)))
                     if sampled:
                         reset_timers()
             except ArenaTransportClosed as exc:
@@ -854,6 +877,7 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0):
         def __init__(self):
             self.shared = {}
             self.action_memory = {}
+            self.mapped_specs = {}
             self.connections = {}
             self.ready = deque()
             self.local = deque()
@@ -893,6 +917,7 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0):
                 reader.close()
 
         def retire_action_memory(self, worker_id):
+            self.mapped_specs.pop(worker_id,None)
             memory = self.action_memory.pop(worker_id, None)
             if memory is not None:
                 memory.close()
@@ -950,7 +975,7 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0):
                 name, sender, payload = response
                 if sender != worker_id:
                     raise UnityCommunicationException("Mismatched Unity response pipe identity.")
-                if name in ("ARENA_STEP", "ARENA_STEP_SHARED", "ARENA_STEPS"):
+                if name in ("ARENA_STEP", "ARENA_STEP_SHARED", "ARENA_STEP_MAPPED", "ARENA_STEPS"):
                     if not arena_count:
                         raise UnityCommunicationException("Unexpected tagged Unity step.")
                     current = self.shared.get(worker_id)
@@ -961,9 +986,24 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0):
                         raise UnityCommunicationException("Invalid ready arena observation batch.")
                     decoded = []
                     for kind, packet in packets:
-                        boundary, frame = decode_arena_step_packet(
-                            kind, packet, current[1], generation, arena_count,
-                            self.action_memory.get(worker_id))
+                        memory = self.action_memory.get(worker_id)
+                        if kind == "ARENA_STEP_MAPPED":
+                            from bees_arena_rpc import ArenaBoundary, decode_direct_arena_rows
+                            token,boundary,specs,tree,stats = packet
+                            if (token != generation or type(boundary) is not ArenaBoundary
+                                    or not 0<=boundary.arena<arena_count or boundary.sequence<=0
+                                    or boundary.epoch<0 or memory is None):
+                                raise UnityCommunicationException("Invalid mapped arena step identity.")
+                            if specs is not None:
+                                self.mapped_specs[worker_id] = specs
+                            if worker_id not in self.mapped_specs:
+                                raise UnityCommunicationException("Mapped arena behavior schema is absent.")
+                            request = memory.read_mapped_request(boundary)
+                            result = decode_direct_arena_rows(request,self.mapped_specs[worker_id])
+                            frame = _restore_arena_observations((result,tree,stats),memory,boundary)
+                        else:
+                            boundary, frame = decode_arena_step_packet(
+                                kind, packet, current[1], generation, arena_count,memory)
                         decoded.append(ArenaStepResponse(EnvironmentCommand.STEP, worker_id,
                                            StepResponse(*frame), boundary, generation))
                     self.local.extend(decoded[1:])

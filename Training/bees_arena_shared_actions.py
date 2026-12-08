@@ -220,6 +220,17 @@ class ActionMemory:
         # boundary. The consumer must retain independent trajectory storage.
         return memoryview(self.mapping)[start:start + size]
 
+    def read_mapped_request(self,boundary):
+        if not 0 <= boundary.arena < struct.unpack_from("<I",self.mapping,4)[0]:
+            raise ValueError("Invalid mapped metadata arena.")
+        offset = CONTROL_BASE+boundary.arena*CONTROL_SLOT_BYTES
+        epoch,sequence,size = struct.unpack_from("<QQI",self.mapping,offset)
+        if (epoch!=boundary.epoch or sequence!=boundary.sequence or
+                not MAPPED_HEADER.size<=size<=REQUEST_BYTES):
+            raise RuntimeError("Mapped metadata ownership changed before collection.")
+        start = offset+CONTROL_HEADER
+        return MappedArenaRequest(self.mapping[start:start+size])
+
     def dense_observation_parts(self, arena, references):
         """Borrow contiguous original vector rows, with no gather or decode."""
         _offset(arena)
