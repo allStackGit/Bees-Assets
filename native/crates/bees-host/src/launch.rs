@@ -53,6 +53,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+const DEFAULT_BEE_VISIBLE_TYPES: &[u8] = &[14];
+
 #[path = "battle_catalog.rs"]
 mod battle_catalog;
 #[path = "career_saves.rs"]
@@ -4582,7 +4584,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?),
             )?;
             if args.next().is_some() { return Err(invalid(USAGE).into()); }
-            return run_menu(&catalog, &output, false, None, None);
+            return run_menu(
+                &catalog, &output, false, DEFAULT_BEE_VISIBLE_TYPES, None, None,
+            );
         }
         #[cfg(not(feature = "client"))]
         return Err(invalid("The battle menu requires building with --features client").into());
@@ -11421,7 +11425,10 @@ fn run_library_host(settings: &NativeSavedHost, save_root: &Path,
         // unlocks and interrupted-World recovery. It returns a mission ID,
         // never starts another physics simulation in the parent window.
         let Some((mission_id, side)) =
-            run_campaign_game_menu(&games[index], &career_root, true, false, None, None)?
+            run_campaign_game_menu(
+                &games[index], &career_root, true, false, None, None,
+                DEFAULT_BEE_VISIBLE_TYPES,
+            )?
         else { return Ok(()) };
         if !tokens.contains_key(&side.to_string()) {
             return Err(invalid("multiplayer host has no token for the campaign player side").into());
@@ -13312,7 +13319,12 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                 });
             let base = career_saves::library_base(save_root, game_kind, game_id);
             career_saves::active(&base).map_err(Box::<dyn Error>::from).and_then(|career|
-                run_menu(&games[index], &career, bee_queen_unlocked, fish_tank_target, practice))
+                run_menu(
+                    &games[index], &career, bee_queen_unlocked,
+                    freeplay_visible_ships[0].as_deref()
+                        .unwrap_or(DEFAULT_BEE_VISIBLE_TYPES),
+                    fish_tank_target, practice,
+                ))
         } else {
             run_library_quick_battle(
                 save_root, game_id, &games[index],
@@ -13434,6 +13446,7 @@ fn run_campaign_practice(
 #[cfg(feature = "client")]
 fn run_menu(
     catalog_path: &Path, output_root: &Path, bee_queen_unlocked: bool,
+    visible_bee_ship_types: &[u8],
     fish_tank_target: Option<FishTankLibraryTarget<'_>>,
     practice: Option<CampaignPracticeAccess<'_>>,
 ) -> Result<(), Box<dyn Error>> {
@@ -13456,7 +13469,10 @@ fn run_menu(
             return Ok(());
         }
     }
-    run_campaign_game_menu(catalog_path, output_root, false, bee_queen_unlocked, fish_tank_target, practice)?;
+    run_campaign_game_menu(
+        catalog_path, output_root, false, bee_queen_unlocked,
+        fish_tank_target, practice, visible_bee_ship_types,
+    )?;
     Ok(())
 }
 
@@ -13569,6 +13585,7 @@ fn run_campaign_game_menu(
     bee_queen_unlocked: bool,
     fish_tank_target: Option<FishTankLibraryTarget<'_>>,
     practice: Option<CampaignPracticeAccess<'_>>,
+    visible_bee_ship_types: &[u8],
 ) -> Result<Option<(String, i32)>, Box<dyn Error>> {
     use bees_host::game_audio::NativeUiFeedback;
     use bees_host::presentation::{
@@ -14340,18 +14357,8 @@ fn run_campaign_game_menu(
                 if let Some(details) = mission.level_details.as_deref() {
                     let mut details = details.to_owned();
                     if !mission.enemy_ship_counts.is_empty() {
-                        let profile = catalog.campaign_id.as_deref().map_or_else(
-                            || Ok(UnityLibraryProgress::default()),
-                            |identity| UnityLibraryProgress::for_career(output_root, identity),
-                        ).unwrap_or_else(|error| {
-                            eprintln!("Could not load Challenge enemy visibility: {error}");
-                            UnityLibraryProgress::default()
-                        });
-                        let default_visible = [14_u8];
-                        let visible = profile.freeplay_visible_ships[0].as_deref()
-                            .unwrap_or(&default_visible);
                         details.push_str("\n\nEnemies:");
-                        for &ship_type in visible {
+                        for &ship_type in visible_bee_ship_types {
                             let name = ship_classes.by_type(ship_type)
                                 .map_or("Unknown", |ship| ship.name.as_str());
                             let count = mission.enemy_ship_counts.iter()
