@@ -153,8 +153,8 @@ pub(super) fn original_campaign_hulls(
         "../../../assets/ship-codex.json"
     ))?;
     // Original support and special classes retain their authored weapon,
-    // vision, carrier and economy contracts. Only ordinary combat hulls
-    // are eligible for generic native roster cloning.
+    // vision, carrier and economy contracts. Their exact source records are
+    // kept for the native roster's capability-aware clone paths.
     let mut result = OriginalGameSources::default();
     for stage in stages {
         let mut configs = Vec::new();
@@ -254,13 +254,12 @@ pub(super) fn original_campaign_hulls(
     Ok(result)
 }
 
-/// Fill the two source classes required by post-campaign FreePlay when no
-/// campaign mission deploys them. Hull contracts come from the importer-checked
-/// Unity hull catalog; turn rates use the campaign's own configured source
-/// ships so a player's RotationMultiplier is preserved.
-pub(super) fn supply_missing_campaign_baseline_hulls(
+/// Fill FreePlay classes absent from campaign encounters. Hull contracts come
+/// from the importer-checked Unity catalog; turn rates use the campaign's own
+/// configured source ships so a player's RotationMultiplier is preserved.
+pub(super) fn supply_missing_campaign_hulls(
     sources: &mut OriginalGameSources,
-) -> io::Result<bool> {
+) -> io::Result<Vec<u8>> {
     let mut rotation_multiplier = None;
     for hull in sources.ships.iter().flatten() {
         if hull["ship_type"] == 17 { continue; }
@@ -279,7 +278,7 @@ pub(super) fn supply_missing_campaign_baseline_hulls(
         }
         rotation_multiplier = Some(multiplier);
     }
-    let Some(rotation_multiplier) = rotation_multiplier else { return Ok(false); };
+    let Some(rotation_multiplier) = rotation_multiplier else { return Ok(Vec::new()); };
     let turning_radius = 360.0 / (rotation_multiplier * std::f64::consts::TAU);
     if !turning_radius.is_finite() || turning_radius <= 0.0 {
         return Err(invalid("original campaign has an invalid Unity turning radius"));
@@ -289,23 +288,26 @@ pub(super) fn supply_missing_campaign_baseline_hulls(
     )).map_err(io::Error::other)?;
     let hulls = catalog["ships"].as_array()
         .ok_or_else(|| invalid("Unity hull catalog has no source ships"))?;
-    let mut added = false;
-    for (ship_type, expected_side) in [(21_u64, 1_usize), (13_u64, 2_usize)] {
-        if sources.ships[expected_side - 1].iter()
-            .any(|ship| ship["ship_type"].as_u64() == Some(ship_type))
+    let mut added = Vec::new();
+    for source in hulls {
+        let Some(ship_type) = source["ship_type"].as_u64()
+            .and_then(|kind| u8::try_from(kind).ok())
+        else { continue };
+        let Some(side) = source["side"].as_u64()
+            .and_then(|side| side.checked_sub(1))
+            .and_then(|side| usize::try_from(side).ok())
+            .filter(|&side| side < 2)
+        else { continue };
+        if !(original_regular_class(side, ship_type) ||
+             original_special_class(side, ship_type)) ||
+            sources.ships[side].iter()
+                .any(|ship| ship["ship_type"].as_u64() == Some(u64::from(ship_type)))
         {
             continue;
         }
-        let mut matches = hulls.iter().filter(|ship|
-            ship["ship_type"].as_u64() == Some(ship_type) &&
-            ship["side"].as_u64() == Some(expected_side as u64));
-        let mut hull = matches.next().cloned()
-            .ok_or_else(|| invalid("Unity source hull catalog lacks a required campaign class"))?;
-        if matches.next().is_some() {
-            return Err(invalid("Unity source hull catalog duplicates a required campaign class"));
-        }
+        let mut hull = source.clone();
         let speed = hull["base_speed"].as_f64()
-            .filter(|speed| speed.is_finite() && *speed > 0.0)
+            .filter(|speed| speed.is_finite() && *speed >= 0.0)
             .ok_or_else(|| invalid("Unity source hull has an invalid base speed"))?;
         let rotation_speed = speed * rotation_multiplier;
         if !rotation_speed.is_finite() {
@@ -315,8 +317,11 @@ pub(super) fn supply_missing_campaign_baseline_hulls(
         hull["turning_radius"] = json!(turning_radius);
         hull["persistent_fleet"] = json!(true);
         hull["user_controlled"] = json!(true);
-        sources.ships[expected_side - 1].push(hull);
-        added = true;
+        sources.ships[side].push(hull);
+        added.push(ship_type);
+    }
+    for classes in &mut sources.ships {
+        classes.sort_unstable_by_key(|ship| ship["ship_type"].as_u64().unwrap_or(255));
     }
     Ok(added)
 }
