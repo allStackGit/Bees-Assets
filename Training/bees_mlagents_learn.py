@@ -845,6 +845,11 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
             return _evaluate_structured_inference(policy, decisions, ids)
 
     def batched_queue_steps(self, *, submit_before_processing=False) -> None:
+        interrupted = getattr(self, "_bees_rollout_interrupted", None)
+        if interrupted is not None and interrupted():
+            # Leave existing obligations to the session owner's explicit
+            # control drain. Do not start another old-policy action wave.
+            return
         profiler = batched_queue_steps._bees_stage_profiler
         allowed = getattr(self,"_bees_async_inference_allowed",None)
         async_enabled = callable(allowed) and allowed()
@@ -1372,6 +1377,12 @@ def _install_fast_env_manager(stage_profiler=None):
             return False
 
         while not worker_steps:
+            interrupted = getattr(self, "_bees_rollout_interrupted", None)
+            if interrupted is not None and interrupted():
+                # A parked collector must return to its session owner even
+                # if there are no Unity or inference responses to wake it.
+                # The owner drains in-flight actions at the control boundary.
+                return []
             wait_started = time.perf_counter() if profiler is not None else 0.0
             inference_pending = bool(getattr(self,"_bees_inference_waves",None))
             inference_only = inference_pending and not any(worker.waiting for worker in scheduling_workers())
