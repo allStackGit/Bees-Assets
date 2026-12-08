@@ -356,12 +356,24 @@ def _run_arena_frames(conn, steps, env, stats, frame, server, worker_id,
 
     codec = ArenaFrameCodec(env, stats, server.arena_count)
     count = 0
-    # A control batch travels on every eligible reply until an observation
-    # proves that Unity has consumed it. The player applies the batch once
-    # by serial, regardless of which arena's RPC completes first.
+    # Ordered, unacknowledged side-channel publications. Each reply carries
+    # the outstanding suffix. Unity consumes each serial once, even when
+    # newer replies overtake older ones, without re-seeding samplers.
     control_serial = 0
-    control_bytes = b""
+    controls = deque()
     control_sent = {}
+
+    def attach_controls(response, boundary):
+        nonlocal control_serial
+        data = bytes(env._side_channel_manager.generate_side_channel_messages())
+        if data:
+            control_serial += 1
+            controls.append((control_serial, data))
+        if controls:
+            response.header.message = str(controls[0][0]) + ":" + ",".join(
+                str(len(data)) for _, data in controls)
+            response.unity_input.rl_input.side_channel = b"".join(data for _, data in controls)
+            control_sent[boundary.arena] = (boundary.sequence, controls[-1][0])
     while True:
         ready = wait((conn, server.reader))
         if conn in ready:
@@ -373,16 +385,7 @@ def _run_arena_frames(conn, steps, env, stats, frame, server, worker_id,
                 if token != generation or frame.pending.get(boundary.arena) != boundary:
                     raise RuntimeError("Invalid arena action generation.")
                 response = codec.encode(boundary, actions)
-                new_controls = bytes(env._side_channel_manager.generate_side_channel_messages())
-                if new_controls:
-                    if control_bytes and control_sent:
-                        raise RuntimeError("New arena controls require the previous publication to drain.")
-                    control_serial += 1
-                    control_bytes += new_controls
-                if control_bytes:
-                    response.header.message = str(control_serial)
-                    response.unity_input.rl_input.side_channel = control_bytes
-                    control_sent[boundary.arena] = boundary.sequence
+                attach_controls(response, boundary)
                 frame.retire(boundary)
                 server.reply(boundary, response)
             elif command == "ENVIRONMENT_PARAMETERS":
@@ -399,9 +402,13 @@ def _run_arena_frames(conn, steps, env, stats, frame, server, worker_id,
                 raise RuntimeError("Unsupported tagged arena control: " + command)
         if server.reader in ready:
             boundary, request = server.receive()
-            if boundary.sequence > control_sent.get(boundary.arena, boundary.sequence):
-                control_bytes = b""
-                control_sent.clear()
+            delivered = control_sent.pop(boundary.arena, None)
+            if delivered is not None:
+                sequence, serial = delivered
+                if boundary.sequence <= sequence:
+                    raise RuntimeError("Arena control acknowledgement did not advance.")
+                while controls and controls[0][0] <= serial:
+                    controls.popleft()
             result, env_stats = frame.decode(codec, boundary, request)
             count += 1
             sampled = count % timer_interval == 0
