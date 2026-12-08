@@ -2847,7 +2847,7 @@ impl NativeClient {
             .and_then(|side| view.pluto_scout_tutorial_for(side));
         let scout_hint = self.pluto_scout_tutorial.update(
             (view.world_id.0, view.episode_revision), scout_moved, self.renderer.camera.center,
-            now, self.controls.wasd_camera(),
+            now, self.controls.wasd_camera(), self.controls.has_custom_camera_bindings(),
         );
         if let Some(hint) = scout_hint.filter(|_| !briefing && self.controls.show_campaign_tooltips()) {
             self.renderer.draw_pluto_scout_hint(hint);

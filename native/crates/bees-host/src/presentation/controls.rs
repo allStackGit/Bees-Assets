@@ -905,6 +905,10 @@ impl NativeControls {
         self.camera.wasd_camera.unwrap_or(true)
     }
 
+    pub(crate) fn has_custom_camera_bindings(&self) -> bool {
+        CAMERA_ACTIONS.iter().any(|action| self.unity.binding(action).is_some())
+    }
+
     pub(crate) fn show_campaign_tooltips(&self) -> bool {
         self.camera.campaign_tooltips.or(self.imported_view.campaign_tooltips).unwrap_or(true)
     }
@@ -1504,10 +1508,8 @@ impl NativeControls {
                 Some(false) => "Off",
             }),
             format!("F7: camera keys [{}]   F8: campaign tips [{}]",
-                if !self.wasd_camera() { "Arrows" }
-                else if CAMERA_ACTIONS.iter().any(|action| self.unity.binding(action).is_some()) {
-                    "Unity shortcuts + arrows"
-                }
+                if self.has_custom_camera_bindings() { "Custom shortcuts + arrows" }
+                else if !self.wasd_camera() { "Arrows" }
                 else { "WASD + arrows" },
                 if self.show_campaign_tooltips() { "On" } else { "Off" }),
             format!("F9: native rendering [{}] (30 / 60 / 120 FPS)",

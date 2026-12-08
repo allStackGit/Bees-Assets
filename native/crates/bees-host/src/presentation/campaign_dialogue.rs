@@ -80,7 +80,8 @@ enum ScoutCameraLesson {
 impl PlutoScoutTutorial {
     pub(crate) fn update(
         &mut self, scope: (u64, u64), scout_moved: Option<bool>,
-        center: bees_sim::geometry::Vec2, now: std::time::Instant, wasd_camera: bool,
+        center: bees_sim::geometry::Vec2, now: std::time::Instant,
+        wasd_camera: bool, custom_camera_bindings: bool,
     ) -> Option<&'static str> {
         let Some(scout_moved) = scout_moved else {
             self.opening = None;
@@ -105,7 +106,8 @@ impl PlutoScoutTutorial {
                     opening.camera = ScoutCameraLesson::Complete;
                     None
                 } else {
-                    Some(if wasd_camera { "Use WASD to move the camera." }
+                    Some(if custom_camera_bindings { "Use your configured keys to move the camera." }
+                        else if wasd_camera { "Use WASD to move the camera." }
                         else { "Use the arrow keys to move the camera." })
                 }
             }

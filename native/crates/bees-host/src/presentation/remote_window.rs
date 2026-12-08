@@ -6490,7 +6490,8 @@ pub fn connect_remote_with_trust(
             }
             let scout_moved = dialogue["scout_moved_from_start"].as_bool();
             if let Some(hint) = pluto_scout_tutorial
-                .update(scope, scout_moved, cam.center, now, controls.wasd_camera())
+                .update(scope, scout_moved, cam.center, now, controls.wasd_camera(),
+                    controls.has_custom_camera_bindings())
                 .filter(|_| controls.show_campaign_tooltips() && !briefing &&
                     peer.connected && peer.authenticated && !peer.spectator)
             {
