@@ -353,7 +353,7 @@ function launchBeesDesktop(operation,body,releases) {
         if(typeof branch!=='string'||!/^[A-Za-z0-9._/-]{1,128}$/.test(branch)||
             branch.includes('..')||branch.startsWith('-'))
             throw Error('No approved worker release branch is configured.');
-        args.push('--branch',branch);
+        args.push('--branch',branch,'--node',process.execPath);
     }
     // One independent transient user service prevents overlapping desktop
     // operations and keeps the terminal outside the coordinator lifecycle.
@@ -366,7 +366,7 @@ function launchBeesDesktop(operation,body,releases) {
         throw Error('Could not launch desktop operation. Close any previous Bees operation terminal. '+
             String(result.stderr||result.error?.message||'').trim().slice(0,500));
     return {requested:true,operation,
-        message:'Opened a local operation terminal. Follow its output; close it when finished.'};
+        message:'Local terminal launch requested. Follow its output; close it when finished.'};
 }
 
 function createAdminServer(hub,{frontend,dataRoot,releases=null,runtime=null,
