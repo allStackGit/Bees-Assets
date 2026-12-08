@@ -332,17 +332,108 @@ function beesDesktopAvailable() {
         fs.existsSync(path.join(home,'ai/experiments/experiment-hub-native-halifax'))&&
         fs.existsSync(path.join(__dirname,'experiment_hub_bees_desktop.py'));
 }
+// A user systemd manager is shared by local and remote login sessions.
+// Its imported DISPLAY/XAUTHORITY may belong to the last remote login.
+// Resolve the physical seat's active session for every desktop launch.
+function beesLocalDesktopEnvironment() {
+    const uid=process.getuid();
+    function loginctl(args) {
+        const result=spawnSync('/usr/bin/loginctl',args,{
+            encoding:'utf8',timeout:5000,maxBuffer:16384,
+        });
+        if(result.error||result.status!==0)
+            throw Error('Unable to inspect the active local graphical session.');
+        return result.stdout.trim();
+    }
+    const session=loginctl(['show-seat','seat0','--property=ActiveSession','--value']);
+    if(!/^[A-Za-z0-9_-]+$/.test(session))
+        throw Error('No active local seat0 session. Sign in to the Halifax desktop first.');
+    const properties=Object.fromEntries(loginctl(['show-session',session,
+        '--property=User,Active,Remote,Seat,Type,Display']).split('\n')
+        .filter(line=>line.includes('='))
+        .map(line=>[line.slice(0,line.indexOf('=')),line.slice(line.indexOf('=')+1)]));
+    if(properties.User!==String(uid)||properties.Active!=='yes'||
+        properties.Remote!=='no'||properties.Seat!=='seat0'||
+        !['wayland','x11'].includes(properties.Type))
+        throw Error('The active physical seat is not this user’s graphical session. Unlock or sign in to KDE first.');
+
+    const runtime='/run/user/'+uid;
+    const keys=['DISPLAY','WAYLAND_DISPLAY','XAUTHORITY','XDG_SESSION_TYPE',
+        'XDG_SESSION_ID','XDG_RUNTIME_DIR','DBUS_SESSION_BUS_ADDRESS','QT_QPA_PLATFORM'];
+    function ownedSocket(file) {
+        try {
+            const stat=fs.statSync(file);
+            return stat.uid===uid&&stat.isSocket();
+        }catch{return false;}
+    }
+    // Plasma's shell is a long-lived client that has already connected to
+    // the actual display. Unlike the compositor's initial /proc environment,
+    // its inherited environment includes the Wayland socket name and Xauthority.
+    const candidates=new Map();
+    for(const pid of fs.readdirSync('/proc')) {
+        if(!/^\d+$/.test(pid))continue;
+        try {
+            const proc='/proc/'+pid;
+            if(fs.statSync(proc).uid!==uid||
+                fs.readFileSync(proc+'/comm','utf8').trim()!=='plasmashell')
+                continue;
+            const env=Object.fromEntries(fs.readFileSync(proc+'/environ','utf8')
+                .split('\0').filter(item=>item.includes('='))
+                .map(item=>[item.slice(0,item.indexOf('=')),item.slice(item.indexOf('=')+1)]));
+            if(env.XDG_SESSION_TYPE!==properties.Type||
+                (env.XDG_SESSION_ID&&env.XDG_SESSION_ID!==session)||
+                env.XDG_RUNTIME_DIR!==runtime)continue;
+            if(properties.Type==='wayland') {
+                if(!/^wayland-[0-9]+$/.test(env.WAYLAND_DISPLAY||'')||
+                    !ownedSocket(path.join(runtime,env.WAYLAND_DISPLAY)))continue;
+            }else {
+                if(!/^:\d+(?:\.\d+)?$/.test(env.DISPLAY||'')||
+                    !properties.Display||
+                    env.DISPLAY.replace(/\.\d+$/,'')!==properties.Display.replace(/\.\d+$/,''))continue;
+            }
+            if(env.DISPLAY&&!/^:\d+(?:\.\d+)?$/.test(env.DISPLAY))continue;
+            // If Xwayland/X11 is available, Unity may need the current
+            // session's actual authorization file, not ~/.Xauthority.
+            if(env.XAUTHORITY) {
+                if(!path.isAbsolute(env.XAUTHORITY))continue;
+                const auth=fs.statSync(env.XAUTHORITY);
+                if(!auth.isFile()||auth.uid!==uid)continue;
+                fs.accessSync(env.XAUTHORITY,fs.constants.R_OK);
+            }
+            if(properties.Type==='x11'&&!env.XAUTHORITY)continue;
+            const selected={};
+            for(const key of ['DISPLAY','WAYLAND_DISPLAY','XAUTHORITY','QT_QPA_PLATFORM'])
+                if(env[key]&& !/[\r\n\0]/.test(env[key]))selected[key]=env[key];
+            if(properties.Type==='x11')delete selected.WAYLAND_DISPLAY;
+            selected.XDG_SESSION_TYPE=properties.Type;
+            selected.XDG_SESSION_ID=session;
+            selected.XDG_RUNTIME_DIR=runtime;
+            selected.DBUS_SESSION_BUS_ADDRESS='unix:path='+runtime+'/bus';
+            // Do not accept an arbitrary remote session when more than one
+            // distinct display environment matches. Equal candidates are OK.
+            candidates.set(JSON.stringify(selected),selected);
+        }catch{
+            // A process can exit while /proc is being inspected.
+        }
+    }
+    if(candidates.size!==1||!ownedSocket(runtime+'/bus'))
+        throw Error('Cannot identify one usable KDE display for active local session '+session+
+            '. Ensure Plasma is running on the physical desktop.');
+    const selected=candidates.values().next().value;
+    // Clear absent variables too: otherwise the transient unit would inherit
+    // stale X11 or Wayland values from the global user manager.
+    const args=keys.flatMap(key=>['-u',key]);
+    for(const [key,value] of Object.entries(selected))args.push(key+'='+value);
+    return {args,session,type:properties.Type,display:selected.WAYLAND_DISPLAY||selected.DISPLAY};
+}
+
 function launchBeesDesktop(operation,body,releases) {
     if(!body||body.confirm_action!==true||Object.keys(body).length!==1||
         !['observe','rebuild'].includes(operation))
         throw Error('Confirm the requested local desktop operation.');
     if(!beesDesktopAvailable())
         throw Error('Bees desktop operations require the configured Halifax Linux/Konsole installation.');
-    const graphical=spawnSync('/usr/bin/systemctl',['--user','show-environment'],{
-        encoding:'utf8',timeout:5000,maxBuffer:65536,
-    });
-    if(graphical.status!==0||!/(?:^|\n)(?:DISPLAY|WAYLAND_DISPLAY)=\S+/m.test(graphical.stdout||''))
-        throw Error('No graphical desktop environment is available in the user systemd session. Sign in to KDE first.');
+    const graphical=beesLocalDesktopEnvironment();
     const home=os.homedir();
     const args=['/usr/bin/konsole','--nofork','--hold','-e','/usr/bin/python3',
         path.join(__dirname,'experiment_hub_bees_desktop.py'),operation];
@@ -360,13 +451,14 @@ function launchBeesDesktop(operation,body,releases) {
     // The terminal can prompt for sudo without storing credentials in the Hub.
     const result=spawnSync('/usr/bin/systemd-run',[
         '--user','--collect','--unit=bees-experiment-hub-desktop',
-        '--service-type=exec','--quiet','--',...args,
+        '--service-type=exec','--quiet','--','/usr/bin/env',...graphical.args,...args,
     ],{encoding:'utf8',timeout:10000,maxBuffer:8192});
     if(result.error||result.status!==0)
         throw Error('Could not launch desktop operation. Close any previous Bees operation terminal. '+
             String(result.stderr||result.error?.message||'').trim().slice(0,500));
     return {requested:true,operation,
-        message:'Local terminal launch requested. Follow its output; close it when finished.'};
+        message:'Terminal launch requested for local '+graphical.type+' session '+
+            graphical.session+' ('+graphical.display+'). Follow its output; close it when finished.'};
 }
 
 function createAdminServer(hub,{frontend,dataRoot,releases=null,runtime=null,
