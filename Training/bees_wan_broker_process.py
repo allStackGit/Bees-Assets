@@ -166,8 +166,9 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
                         if new:
                             send_handle(conn,frame.slab.fd,0)
                             announced.add(identity)
-                        if not conn.poll(120):
-                            raise TimeoutError("Unpublished experience slab reservation.")
+                        # Only the publisher's completed write or closed
+                        # connection retires its write lease. A wall-clock
+                        # timeout cannot prove that pwritev has stopped.
                         if conn.recv()!=("publish",identity,frame.offset):
                             raise ValueError("Invalid experience slab publication.")
                     except BaseException:
@@ -206,10 +207,14 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
                             outcome=("backpressure",reason)
                         else:
                             direct = getattr(self,"retain_decoded_trajectories",False)
+                            decode_started = time.perf_counter()
                             mapping = frame.borrow() if slab_request else frame.map(private=direct)
                             payload=decode_trajectory_frame(
                                 mapping,preserve_compact=True,admission_only=not direct,
                                 borrow_local=direct)
+                            if direct:
+                                self.observe_direct_ingress(time.perf_counter()-decode_started,
+                                                            local=True)
                             if not isinstance(payload,dict) or payload.get("session_id")!=session:
                                 raise ValueError("Local trajectory session identity differs.")
                             count=self.submit_trajectory_batch(payload,serialized_payload=frame,
@@ -622,6 +627,53 @@ class _DirectExperienceWanBroker(_SharedMemoryWanBroker):
         from bees_wan_transport import LocalExperienceSlabPool
         self._experience_slabs = (LocalExperienceSlabPool()
             if self._pool_memory is not None and LocalExperienceSlabPool.supported() else None)
+        self._direct_ingress_lock = threading.Lock()
+        self._direct_ingress = {"local_calls":0,"remote_calls":0,"decode_seconds":0.0}
+        self._direct_ingress_started = time.perf_counter()
+
+    def store_direct_experience(self,raw):
+        # Remote receive uses the identical canonical storage and lease
+        # lifecycle. The network/decompression destination may still
+        # require one copy; oversized bodies use one owned allocation.
+        from bees_wan_transport import LOCAL_EXPERIENCE_SLAB_BYTES
+        pool = self._experience_slabs
+        if pool is not None and 0<len(raw)<=LOCAL_EXPERIENCE_SLAB_BYTES:
+            try:
+                lease = pool.reserve(len(raw))
+            except OSError:
+                return bytearray(raw)
+            try:
+                view = lease.borrow()
+                view[:] = raw
+                return view
+            finally:
+                lease.cancel()
+        return bytearray(raw)
+
+    def observe_direct_ingress(self,seconds,*,local):
+        with self._direct_ingress_lock:
+            metrics = self._direct_ingress
+            metrics["local_calls" if local else "remote_calls"] += 1
+            metrics["decode_seconds"] += seconds
+            now = time.perf_counter()
+            if now-self._direct_ingress_started>=30:
+                slabs = (self._experience_slabs.snapshot()
+                         if self._experience_slabs is not None else {})
+                log_category("wan-pipeline",
+                    "[Bees direct experience ingress] "
+                    f"window={now-self._direct_ingress_started:.3f}s "
+                    f"local_calls={metrics['local_calls']} remote_calls={metrics['remote_calls']} "
+                    f"decode_worker_seconds={metrics['decode_seconds']:.3f} "
+                    + " ".join(f"{key}={value}" for key,value in slabs.items()),flush=True)
+                self._direct_ingress = {"local_calls":0,"remote_calls":0,"decode_seconds":0.0}
+                self._direct_ingress_started = now
+
+    def _pool_metrics_locked(self):
+        metrics = super()._pool_metrics_locked()
+        pool = self._experience_slabs
+        if pool is not None:
+            metrics.update(pool.snapshot())
+        return metrics
 
     def close(self):
         try:

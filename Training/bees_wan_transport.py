@@ -1263,6 +1263,7 @@ class LocalExperienceSlabPool:
         self.slabs = []
         self.lock = threading.Lock()
         self.closed = False
+        self.reservations = self.releases = self.reused = self.active_bytes = 0
 
     @staticmethod
     def supported():
@@ -1284,12 +1285,28 @@ class LocalExperienceSlabPool:
                             del slab.free[index]
                         else:
                             slab.free[index] = (offset+extent,length-extent)
+                        self.reservations += 1
+                        self.reused += 1
+                        self.active_bytes += extent
                         return _ExperienceSlabLease(self,slab,offset,size,extent)
             slab = _ExperienceSlab(len(self.slabs))
             self.slabs.append(slab)
             slab.free = ([(extent,LOCAL_EXPERIENCE_SLAB_BYTES-extent)]
                          if extent<LOCAL_EXPERIENCE_SLAB_BYTES else [])
+            self.reservations += 1
+            self.active_bytes += extent
             return _ExperienceSlabLease(self,slab,0,size,extent)
+
+    def snapshot(self):
+        with self.lock:
+            return {
+                "experience_pool_shared_slabs":len(self.slabs),
+                "experience_pool_slab_virtual_bytes":len(self.slabs)*LOCAL_EXPERIENCE_SLAB_BYTES,
+                "experience_pool_slab_live_bytes":self.active_bytes,
+                "experience_pool_slab_reservations_total":self.reservations,
+                "experience_pool_slab_releases_total":self.releases,
+                "experience_pool_slab_reuses_total":self.reused,
+            }
 
     def release(self,slab,offset,extent):
         import mmap
@@ -1311,6 +1328,8 @@ class LocalExperienceSlabPool:
                 else:
                     merged.append((start,length))
             slab.free = merged
+            self.releases += 1
+            self.active_bytes -= extent
 
     def close(self):
         import os

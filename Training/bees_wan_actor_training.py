@@ -248,7 +248,7 @@ def encode_trajectory_upload(value: Any, *, allow_raw: bool) -> Tuple[bytes, boo
 
 def decode_payload(data: bytes, *, return_serialized: bool = False,
                    preserve_compact: bool = False, admission_only: bool = False,
-                   direct_ingress: bool = False) -> Any:
+                   direct_storage=None) -> Any:
     if not isinstance(data, (bytes, bytearray)) or len(data) > MAX_COMPRESSED_PAYLOAD_BYTES:
         raise ValueError("WAN actor payload exceeds compressed size limit")
     decompressor = zlib.decompressobj()
@@ -262,12 +262,11 @@ def decode_payload(data: bytes, *, return_serialized: bool = False,
         raise ValueError("WAN actor payload exceeds decompressed size limit")
     if return_serialized:
         from bees_wan_transport import decode_trajectory_frame
-        if direct_ingress:
-            # Remote receive owns one writable canonical allocation.
-            raw = bytearray(raw)
+        if direct_storage is not None:
+            raw = direct_storage(raw)
         return decode_trajectory_frame(raw, preserve_compact=preserve_compact,
                                        admission_only=admission_only,
-                                       borrow_local=direct_ingress), raw
+                                       borrow_local=direct_storage is not None), raw
     return pickle.loads(raw)
 
 
@@ -602,15 +601,16 @@ class WanActorBroker:
             ) -> Any:
                 # Both wire formats use the same authenticated pickle contract
                 # and the same bounded Content-Length and decoder admission.
-                decode_started = time.perf_counter() if timings is not None else 0.0
+                decode_started = time.perf_counter()
                 compact_admission = (return_serialized
                     and getattr(broker, "preserve_compact_admission", False)
                     and getattr(broker, "threaded_mode", False))
                 direct = compact_admission and getattr(broker,"retain_decoded_trajectories",False)
+                storage = broker.store_direct_experience if direct else None
                 if raw_trajectory:
                     from bees_wan_transport import decode_trajectory_frame
-                    if direct:
-                        data = bytearray(data)
+                    if storage is not None:
+                        data = storage(data)
                     value = decode_trajectory_frame(
                         data, preserve_compact=compact_admission,
                         admission_only=compact_admission and not direct,borrow_local=direct)
@@ -619,7 +619,9 @@ class WanActorBroker:
                     payload = decode_payload(data, return_serialized=return_serialized,
                                              preserve_compact=compact_admission,
                                              admission_only=compact_admission and not direct,
-                                             direct_ingress=direct)
+                                             direct_storage=storage)
+                if direct:
+                    broker.observe_direct_ingress(time.perf_counter()-decode_started,local=False)
                 if timings is not None:
                     timings["decode"] = time.perf_counter() - decode_started
                 return payload
