@@ -35,6 +35,15 @@ internal sealed class RlOneVsOneMultiArenaBootstrap : MonoBehaviour
         var bootstrap = stage.GetComponent<RlOneVsOneMultiArenaBootstrap>();
         if (bootstrap == null || bootstrap._scheduler != null)
             throw new InvalidOperationException("Independent arena bootstrap is missing or already active.");
+        // Parallelism comes from independent player processes. Their one
+        // job worker otherwise wakes for tiny jobs throughout each owned
+        // tick. Execute those jobs inline in headless multi-arena players.
+        // Leave editor, realtime observation and single-arena jobs alone.
+        if (!Application.isEditor && Application.isBatchMode && stage.Levels.Count > 1)
+        {
+            Unity.Jobs.LowLevel.Unsafe.JobsUtility.JobWorkerCount = 0;
+            Debug.Log("Bees headless owned arenas: inline Unity jobs.");
+        }
         bootstrap._exchange = new RlMlAgentsArenaExchange();
         bootstrap._scheduler = new RlOwnedArenaScheduler(stage.Levels, bootstrap._exchange);
         Debug.Log("Bees independent arena scheduler enabled.");
