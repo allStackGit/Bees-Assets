@@ -446,19 +446,37 @@ internal sealed class RlOneVsOneTrainingOptions
         }
         if (InitialEngagementDistance > 0f)
         {
-            if (ShipsPerSide != 1)
+            if (ShipsPerSide < 1)
             {
-                throw new ArgumentException($"{InitialEngagementDistanceFlag} is defined only for one ship per faction.");
+                throw new ArgumentException($"{ShipsPerSideFlag} must be a positive whole number.");
             }
             float beeRadius = 0f, humanRadius = 0f;
             foreach (var type in _beeShipTypes)
                 beeRadius = Math.Max(beeRadius, RlOneVsOneArenaMapSizeState.GetRotationSafeShipRadius(type));
             foreach (var type in _humanShipTypes)
                 humanRadius = Math.Max(humanRadius, RlOneVsOneArenaMapSizeState.GetRotationSafeShipRadius(type));
-            if (InitialEngagementDistance <= beeRadius + humanRadius ||
-                InitialEngagementDistance >= MapSizeMinimum - 2f * Math.Max(beeRadius, humanRadius))
+            if (ShipsPerSide == 1)
             {
-                throw new ArgumentException($"{InitialEngagementDistanceFlag} must allow rotation-safe ship clearance on the smallest configured map.");
+                // Preserve the original duel acceptance and spawn semantics.
+                if (InitialEngagementDistance <= beeRadius + humanRadius ||
+                    InitialEngagementDistance >= MapSizeMinimum - 2f * Math.Max(beeRadius, humanRadius))
+                {
+                    throw new ArgumentException($"{InitialEngagementDistanceFlag} must allow rotation-safe ship clearance on the smallest configured map.");
+                }
+            }
+            else
+            {
+                var bee = RlOneVsOneArenaMapSizeState.GetFixedFleetFormationEnvelope(ShipsPerSide, beeRadius);
+                var human = RlOneVsOneArenaMapSizeState.GetFixedFleetFormationEnvelope(ShipsPerSide, humanRadius);
+                // A cardinal-axis layout must fit even at the minimum map
+                // size with the largest allowed hulls, without shrinking the
+                // requested centre distance or changing the sampled map.
+                if (InitialEngagementDistance <= bee.y + human.y ||
+                    InitialEngagementDistance + bee.y + human.y + 0.02f >= MapSizeMinimum ||
+                    2f * Math.Max(bee.x, human.x) + 0.02f >= MapSizeMinimum)
+                {
+                    throw new ArgumentException($"{InitialEngagementDistanceFlag} must leave room for both rotation-safe fleet formations on the smallest configured map. Increase the map size, adjust the distance or reduce the fleet size.");
+                }
             }
         }
 

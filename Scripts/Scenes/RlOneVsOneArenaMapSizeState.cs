@@ -182,6 +182,46 @@ internal static class RlOneVsOneArenaMapSizeState
         return required;
     }
 
+    // Fixed-distance fleets use a hull-clearance grid perpendicular to the
+    // engagement axis. Small teams form a single rank; larger teams use
+    // additional centered ranks. The offsets' arithmetic mean is exactly zero.
+    internal static int FixedFleetColumns(int shipCount)
+    {
+        return Math.Min(shipCount, Math.Max(4, Mathf.CeilToInt(Mathf.Sqrt(shipCount))));
+    }
+
+    internal static float FixedFleetSpacing(float radius) => 2f * radius + 0.1f;
+
+    internal static Vector2 GetFixedFleetFormationOffset(
+        int shipCount, int shipIndex, int columns, float radius)
+    {
+        columns = Math.Min(columns, shipCount);
+        int rows = 1 + (shipCount - 1) / columns;
+        int row = shipIndex / columns;
+        int column = shipIndex % columns;
+        int lastRowCount = shipCount - (rows - 1) * columns;
+        int itemsInRow = row == rows - 1 ? lastRowCount : columns;
+        // Weight each row by its actual occupancy so an incomplete last
+        // rank does not shift the fleet's centre away from the requested one.
+        double meanRow = ((double)columns * (rows - 1) * (rows - 2) / 2d +
+                          (double)lastRowCount * (rows - 1)) / shipCount;
+        float spacing = FixedFleetSpacing(radius);
+        return new Vector2(
+            (column - (itemsInRow - 1) * 0.5f) * spacing,
+            (float)(row - meanRow) * spacing);
+    }
+
+    internal static Vector2 GetFixedFleetFormationEnvelope(int shipCount, float radius)
+    {
+        int columns = FixedFleetColumns(shipCount);
+        int rows = 1 + (shipCount - 1) / columns;
+        float spacing = FixedFleetSpacing(radius);
+        // Conservative longitudinal bound also covers smaller actual
+        // starting rosters when a Carrier reserves slots for children.
+        return new Vector2((columns - 1) * 0.5f * spacing + radius,
+            (rows - 1) * spacing + radius);
+    }
+
     internal static Vector2 GetShipFormationOffset(Level level, int shipIndex)
     {
         int shipCount = RlOneVsOneTrainingBootstrap.OptionsFor(level).ShipsPerSide;

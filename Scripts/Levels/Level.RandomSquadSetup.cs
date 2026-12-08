@@ -133,12 +133,17 @@ namespace Assets.Scripts.Levels
                 _rlSpawnShips[otherIndex] = temporary;
             }
 
-            float engagementDistance = global::RlOneVsOneTrainingBootstrap.OptionsFor(this).InitialEngagementDistance;
-            if (engagementDistance > 0f && _rlSpawnShips.Count != 2)
-                throw new System.InvalidOperationException("Configured RL engagement distance requires exactly two starting ships.");
+            var options = global::RlOneVsOneTrainingBootstrap.OptionsFor(this);
+            float engagementDistance = options.InitialEngagementDistance;
+            bool fixedFleet = engagementDistance > 0f && options.ShipsPerSide > 1;
+            if (engagementDistance > 0f && !fixedFleet && _rlSpawnShips.Count != 2)
+                throw new System.InvalidOperationException("Configured RL duel engagement distance requires exactly two starting ships.");
 
-            bool layoutFound = false;
-            for (int layoutAttempt = 0; layoutAttempt < 128 && !layoutFound; layoutAttempt++)
+            bool layoutFound = fixedFleet &&
+                TryPlaceRlFixedDistanceFleets(aiShips, options.ShipsPerSide, engagementDistance);
+            // A configured fleet layout must not silently fall back to
+            // unrestricted random positions if the requested geometry fails.
+            for (int layoutAttempt = 0; !fixedFleet && layoutAttempt < 128 && !layoutFound; layoutAttempt++)
             {
                 _rlSpawnPositions.Clear();
                 bool layoutValid = true;
@@ -190,7 +195,8 @@ namespace Assets.Scripts.Levels
                 float mapSize = global::RlOneVsOneArenaMapSizeState.GetMapSize(this);
                 throw new System.InvalidOperationException(
                     $"RL training could not fit {_rlSpawnShips.Count} ships together on a " +
-                    $"{mapSize:0.###}-unit map.");
+                    $"{mapSize:0.###}-unit map." +
+                    (fixedFleet ? $" Requested fleet-centre separation: {engagementDistance:0.###}." : ""));
             }
 
             _rlSpawnSquads.Clear();
@@ -207,6 +213,81 @@ namespace Assets.Scripts.Levels
             {
                 squad.SetOffsets();
             }
+        }
+
+        private readonly List<Vector2> _rlFleetSpawnOffsets = new List<Vector2>();
+
+        private bool TryPlaceRlFixedDistanceFleets(
+            List<Ship> aiShips, int configuredCount, float distance)
+        {
+            int aiCount = 0, userCount = 0;
+            float aiRadius = 0f, userRadius = 0f;
+            foreach (Ship ship in _rlSpawnShips)
+            {
+                float radius = GetRlShipClearanceRadius(ship);
+                if (aiShips.Contains(ship))
+                {
+                    aiCount++;
+                    aiRadius = Mathf.Max(aiRadius, radius);
+                }
+                else
+                {
+                    userCount++;
+                    userRadius = Mathf.Max(userRadius, radius);
+                }
+            }
+            if (aiCount == 0 || userCount == 0)
+                return false;
+
+            int columns = global::RlOneVsOneArenaMapSizeState.FixedFleetColumns(configuredCount);
+            for (int attempt = 0; attempt < 128; attempt++)
+            {
+                // Sample freely, with a randomised cardinal-axis fallback
+                // near the geometric fit limit. No preference for either side.
+                float angle = attempt < 120
+                    ? Random.Range(0f, Mathf.PI * 2f)
+                    : Random.Range(0, 4) * Mathf.PI * 0.5f;
+                Vector2 axis = new Vector2(Mathf.Cos(angle), Mathf.Sin(angle));
+                Vector2 lateral = new Vector2(-axis.y, axis.x);
+                float minX = float.NegativeInfinity, maxX = float.PositiveInfinity;
+                float minY = float.NegativeInfinity, maxY = float.PositiveInfinity;
+                int aiIndex = 0, userIndex = 0;
+                _rlFleetSpawnOffsets.Clear();
+                foreach (Ship ship in _rlSpawnShips)
+                {
+                    bool ai = aiShips.Contains(ship);
+                    Vector2 local = global::RlOneVsOneArenaMapSizeState.GetFixedFleetFormationOffset(
+                        ai ? aiCount : userCount, ai ? aiIndex++ : userIndex++, columns,
+                        ai ? aiRadius : userRadius);
+                    Vector2 offset = axis * ((ai ? -0.5f : 0.5f) * distance + local.y) +
+                                     lateral * local.x;
+                    _rlFleetSpawnOffsets.Add(offset);
+                    float clearance = GetRlShipClearanceRadius(ship) + 0.01f;
+                    minX = Mathf.Max(minX, MinX + clearance - offset.x);
+                    maxX = Mathf.Min(maxX, MaxX - clearance - offset.x);
+                    minY = Mathf.Max(minY, MinY + clearance - offset.y);
+                    maxY = Mathf.Min(maxY, MaxY - clearance - offset.y);
+                }
+                if (minX >= maxX || minY >= maxY)
+                    continue;
+
+                Vector2 translation = new Vector2(Random.Range(minX, maxX), Random.Range(minY, maxY));
+                _rlSpawnPositions.Clear();
+                bool valid = true;
+                for (int i = 0; i < _rlSpawnShips.Count; i++)
+                {
+                    Vector2 candidate = translation + _rlFleetSpawnOffsets[i];
+                    if (!IsRlShipPositionHazardClear(candidate, GetRlShipClearanceRadius(_rlSpawnShips[i])))
+                    {
+                        valid = false;
+                        break;
+                    }
+                    _rlSpawnPositions.Add(candidate);
+                }
+                if (valid)
+                    return true;
+            }
+            return false;
         }
 
         private bool IsRlShipPositionHazardClear(Vector2 shipPosition, float shipExtent)
