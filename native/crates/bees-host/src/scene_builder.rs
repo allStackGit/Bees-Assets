@@ -222,6 +222,7 @@ impl NativeAuthoredEntity {
 #[derive(Clone)]
 pub struct NativeAuthoredSquad {
     pub command_bans: Option<Vec<bees_hivemind::dispatch::LocalCommandKind>>,
+    pub name: Option<String>,
     pub hotkey_number: Option<u32>,
     pub original_squad_count: Option<u32>,
     pub owner: SquadLifetime,
@@ -417,6 +418,7 @@ impl NativeAuthoredSquad {
         } else {
             roster.register_squad(combat, self.owner, self.side, &self.members)?;
         }
+        roster.set_source_name(self.owner, self.name.clone())?;
         if let Some(count) = self.original_squad_count {
             roster.set_source_hotkey(self.owner, self.hotkey_number, count)?;
         }

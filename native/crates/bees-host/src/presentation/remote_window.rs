@@ -3918,8 +3918,10 @@ fn draw(pixels: &mut [u32], state: Option<&Value>, camera: Option<NativeCamera>,
                 .and_then(|kind|u8::try_from(kind).ok())
                 .and_then(|kind|source_ship_catalog().by_type(kind))
                 .map_or("Unknown",|ship|ship.name.as_str());
+            let label_name=squad["source_name"].as_str()
+                .filter(|name| !name.trim().is_empty()).unwrap_or(class);
             let label=format!("{} {} {} ({}){}",if selected.contains(&id) {">"} else {" "},
-                number,class,squad["members"].as_array().map_or(0,Vec::len),
+                number,label_name,squad["members"].as_array().map_or(0,Vec::len),
                 if squad["controllable"]==true {""} else {" [orders off]"});
             let rect = remote_squad_tab_rect(index);
             if pluto_tip_focus == Some(PlutoControlTipFocus::Squads) &&

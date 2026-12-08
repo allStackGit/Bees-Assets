@@ -3964,6 +3964,7 @@ fn current_state(
                     view.combat.ship(id).map(|ship| ship.ship_type))
             } else { None },
             "source_number": if owned { squad.source_hotkey_number } else { None },
+            "source_name": if owned { squad.source_name.as_deref() } else { None },
             // Source LevelInputManager wraps 1..0 against the original
             // squad count, not the number of survivors visible today.
             "original_squad_count": if owned { squad.original_squad_count } else { None },

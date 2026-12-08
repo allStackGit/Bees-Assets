@@ -108,6 +108,8 @@ pub struct NativeSquadEntry {
     pub command_bans: Option<Vec<bees_hivemind::dispatch::LocalCommandKind>>,
     pub targeting: Option<crate::squad_targeting::NativeInstalledTargeting>,
     pub owner: SquadLifetime,
+    /// Source SavedSquad label used only by native presentation.
+    pub source_name: Option<String>,
     pub side: i32,
     pub members: Vec<i64>,
     pub mother_squad: Option<SquadLifetime>,
@@ -133,6 +135,8 @@ pub struct NativeSquadRosterCheckpoint {
 #[serde(deny_unknown_fields)]
 struct NativeSquadEntryCheckpoint {
     owner: SquadLifetime,
+    #[serde(default)]
+    source_name: Option<String>,
     side: i32,
     members: Vec<i64>,
     mother_squad: Option<SquadLifetime>,
@@ -191,6 +195,7 @@ impl NativeSquadRoster {
                 .expect("canonical source order contains each live squad");
             NativeSquadEntryCheckpoint {
                 owner: entry.owner,
+                source_name: entry.source_name.clone(),
                 side: entry.side,
                 members: entry.members.clone(),
                 mother_squad: entry.mother_squad,
@@ -206,7 +211,7 @@ impl NativeSquadRoster {
             }
         }).collect();
         NativeSquadRosterCheckpoint {
-            schema_version: 1,
+            schema_version: 2,
             squads,
             measurements: self.measurements,
             failed: self.failed,
@@ -223,7 +228,7 @@ impl NativeSquadRoster {
         world: &impl CombatRecoveryView,
     ) -> Result<Self, SquadRosterRestoreError> {
         use SquadRosterRestoreError as Error;
-        if checkpoint.schema_version != 1 {
+        if !matches!(checkpoint.schema_version, 1 | 2) {
             return Err(Error::InvalidVersion);
         }
         if checkpoint.failed {
@@ -329,6 +334,7 @@ impl NativeSquadRoster {
                 command_bans: saved.command_bans,
                 targeting,
                 owner: saved.owner,
+                source_name: saved.source_name,
                 side: saved.side,
                 members: saved.members,
                 mother_squad: saved.mother_squad,
@@ -395,6 +401,16 @@ impl NativeSquadRoster {
     }
 
     pub fn source_order(&self) -> &[SquadLifetime] { &self.source_order }
+
+    /// Attach the original display name to an already registered squad.
+    /// The name never participates in simulation or policy observations.
+    pub fn set_source_name(
+        &mut self, owner: SquadLifetime, name: Option<String>,
+    ) -> Result<(), SquadRosterError> {
+        self.active.get_mut(&owner)
+            .ok_or(SquadRosterError::MissingSquad)?.source_name = name;
+        Ok(())
+    }
 
     /// Install source-initial shortcut metadata once at construction.
     /// The original count never changes when a ship/squad dies; minions
@@ -489,7 +505,7 @@ impl NativeSquadRoster {
         let entry = NativeSquadEntry {
             command_bans: None,
             targeting: None,
-            owner, side, members: members.to_vec(), mother_squad: None,
+            owner, source_name: None, side, members: members.to_vec(), mother_squad: None,
             queen_wave: None,
             source_hotkey_number: None, original_squad_count: None,
         };
@@ -657,6 +673,7 @@ impl NativeSquadRoster {
             command_bans: None,
             targeting: None,
             owner: minion_owner,
+            source_name: None,
             side: beacon.side,
             members: vec![*beacon_id],
             mother_squad: Some(mother_squad),
@@ -730,7 +747,7 @@ impl NativeSquadRoster {
             .and_then(|parent| parent.command_bans.clone());
         self.active.insert(owner, NativeSquadEntry {
             command_bans: inherited_bans, targeting: None,
-            owner, side: minion.side, members: vec![*minion_id],
+            owner, source_name: None, side: minion.side, members: vec![*minion_id],
             mother_squad: Some(mother), queen_wave: Some(key),
             source_hotkey_number: None, original_squad_count: None,
         });

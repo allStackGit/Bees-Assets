@@ -7317,6 +7317,7 @@ impl NativePhysicalScene {
             !source.members.is_empty()).map(|source|
             NativeAuthoredSquad {
                 command_bans: source.command_bans.clone(),
+                name: source.name.clone(),
                 hotkey_number: source.hotkey_number,
                 original_squad_count: source.original_squad_count,
                 owner: SquadLifetime {

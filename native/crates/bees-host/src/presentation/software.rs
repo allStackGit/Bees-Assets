@@ -3141,11 +3141,16 @@ impl NativeSoftwareRenderer {
             view.is_local_player_squad(owner) && view.squad_has_beacon_enabled_scout(owner))
     }
 
-    fn squad_tab_label(number: u32, ship_type: u8, ships: usize) -> String {
+    fn squad_tab_label(
+        number: u32, ship_type: u8, ships: usize, source_name: Option<&str>,
+    ) -> String {
         let key = if number == 10 { 0 } else { number };
-        let name = Self::source_ship_catalog().by_type(ship_type)
+        let class_name = Self::source_ship_catalog().by_type(ship_type)
             .map_or("Unknown", |asset| asset.name.as_str());
-        format!("{key}: {name} / {ships} ships")
+        let name = source_name.filter(|name| !name.trim().is_empty())
+            .unwrap_or(class_name);
+        let label = format!("{key}: {name} / {ships} ships");
+        text::fit(&label, 212).to_owned()
     }
 
     /// The original 1..0 shortcuts remain physical keyboard bindings,
@@ -3243,7 +3248,8 @@ impl NativeSoftwareRenderer {
                 continue;
             }
             let label = Self::squad_tab_label(
-                number, ship.ship_type, squad.members.len());
+                number, ship.ship_type, squad.members.len(),
+                squad.source_name.as_deref());
             let rect = tactical_hud::squad_tab_rect(
                 self.width, self.height, row, text::HEIGHT,
                 text::width(&label, 1))?;
@@ -5181,7 +5187,8 @@ impl NativeSoftwareRenderer {
                 self.selection.squads().contains(&owner)
             };
             let label = Self::squad_tab_label(
-                number, ship.ship_type, squad.members.len());
+                number, ship.ship_type, squad.members.len(),
+                squad.source_name.as_deref());
             let Some(rect) = tactical_hud::squad_tab_rect(
                 self.width, self.height, row, text::HEIGHT,
                 text::width(&label, 1)) else { break };
@@ -5403,6 +5410,12 @@ impl NativeSoftwareRenderer {
             let mut label = squad.source_hotkey_number
                 .map_or_else(|| "Squad".to_owned(),
                     |number| format!("Squad {number}"));
+            if let Some(name) = squad.source_name.as_deref()
+                .filter(|name| !name.trim().is_empty())
+            {
+                label.push_str(": ");
+                label.push_str(name);
+            }
             if let Some(parent) = view.carrier_squad_parent(owner) {
                 match parent {
                     Some(id) if view.combat.ship(id).is_some_and(|ship|
@@ -5427,7 +5440,7 @@ impl NativeSoftwareRenderer {
                 self.pixels[pixel_y * self.width + left
                     ..pixel_y * self.width + left + 306].fill(0x17283e);
             }
-            let status = if status.len() > 44 { &status[..44] } else { &status };
+            let status = text::fit(&status, 290);
             text::draw_at(&mut self.pixels, self.width,
                 left + 8, y, status, 1, [221, 236, 249]);
             row += 1;
