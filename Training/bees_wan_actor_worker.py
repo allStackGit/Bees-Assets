@@ -1302,18 +1302,28 @@ def _finish_structured_inference(policy, count, output, host, *, defer, independ
         if not (defer and independent_output and raw_rows and c == 11 and d == 11):
             raise ValueError("Direct shared DMA requires the packed Bees action ABI.")
         stream = torch.cuda.current_stream(output.device)
-        direct_transfer.copy(output, stream)
-        event = torch.cuda.Event(blocking=True)
-        event.record(stream)
-        def complete_direct():
-            _wait_inference_event(event)
-            # Retain the eager source tensor until the event completes.
-            if output.shape[0] < count:
-                raise RuntimeError("Incomplete direct inference output.")
-            return ("direct-shared-action-rows", c, d)
-        complete_direct.ready = event.query
-        complete_direct.release = direct_transfer.release
-        return complete_direct
+        from bees_arena_shared_actions import HipActionCopyError
+        try:
+            direct_transfer.copy(output, stream)
+        except HipActionCopyError as exc:
+            # If this driver rejects the registered destination, preserve
+            # the exact sampled decisions. Finish any issued copies, then
+            # use the ordinary pinned staging path without resampling.
+            stream.synchronize()
+            direct_transfer.disable()
+            print(f"[Bees local inference] {exc}; direct DMA disabled for this owner.", flush=True)
+        else:
+            event = torch.cuda.Event(blocking=True)
+            event.record(stream)
+            def complete_direct():
+                _wait_inference_event(event)
+                # Retain eager source storage until the event completes.
+                if output.shape[0] < count:
+                    raise RuntimeError("Incomplete direct inference output.")
+                return ("direct-shared-action-rows", c, d)
+            complete_direct.ready = event.query
+            complete_direct.release = direct_transfer.release
+            return complete_direct
     if defer or host is not None:
         slot = None
         if independent_output and graph_cache is not None:
@@ -1445,7 +1455,8 @@ def run_local_inference_owner(directory: Path) -> int:
     # IPC threads and the GPU execution thread have different ownership.
     # Thread CPU clocks exclude socket blocking and GPU synchronization.
     stage_lock=threading.Lock()
-    stage_totals=collections.Counter()
+    stage_totals=collections.Counter(direct_action_dma_rows=0, direct_action_dma_bytes=0,
+                                    staged_shared_action_rows=0)
     def add_stage(**values):
         with stage_lock:
             stage_totals.update(values)
@@ -1914,6 +1925,7 @@ def run_local_inference_owner(directory: Path) -> int:
                             raise ValueError("Shared arena action ABI differs.")
                         shared = action_mappings.write_packed(steps, rows)
                     if shared:
+                        add_stage(staged_shared_action_rows=len(steps))
                         # The numerical policy result is already in the
                         # arena's final mapping. Return completion only.
                         value = ("shared-action-rows", c, d)
@@ -2692,8 +2704,10 @@ def run_local_inference_owner(directory: Path) -> int:
                 pass
             close_primary_lease()
         finally:
-            action_mappings.close()
-            listener.close()
+            try:
+                action_mappings.close()
+            finally:
+                listener.close()
     return 0
 
 

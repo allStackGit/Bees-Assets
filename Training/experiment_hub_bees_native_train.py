@@ -1042,6 +1042,8 @@ class EventProgress:
                     ("completion_queue_wait_wall_seconds","seconds"),("completion_queue_wait_count","count"),
                     ("output_wait_wall_seconds","seconds"),
                     ("output_wait_cpu_seconds","seconds"),("reply_split_cpu_seconds","seconds"),
+                    ("direct_action_dma_rows","count"),("direct_action_dma_bytes","bytes"),
+                    ("staged_shared_action_rows","count"),
                 ):
                     value=inference.get(source)
                     if type(value) in (int,float) and 0<=value<=1e12 and (unit!="count" or type(value) is int):

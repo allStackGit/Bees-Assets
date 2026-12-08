@@ -158,14 +158,15 @@ class ActionMappings:
         self.mappings = OrderedDict()
         self.dma = None
 
-    def get(self, name):
+    def get(self, name, protected=()):
         memory = self.mappings.pop(name, None)
         if memory is None:
             memory = ActionMemory.open(self.directory, name)
         self.mappings[name] = memory
         if len(self.mappings) > 256:
             candidate = next((key for key, item in self.mappings.items()
-                              if key != name and (self.dma is None or not self.dma.busy(item))), None)
+                              if key != name and item not in protected
+                              and (self.dma is None or not self.dma.busy(item))), None)
             if candidate is not None:
                 retired = self.mappings.pop(candidate)
                 if self.dma is not None:
@@ -181,6 +182,7 @@ class ActionMappings:
         if not self.dma.available:
             return None
         destinations = []
+        protected = set()
         base_row = 0
         for steps, _, _ in group:
             cursor = 0
@@ -189,7 +191,8 @@ class ActionMappings:
                     return None
                 if type(first) is not int or not 0 <= first <= first+end-start <= CAPACITY:
                     raise ValueError("Invalid direct action destination.")
-                memory = self.get(name)
+                memory = self.get(name, protected)
+                protected.add(memory)
                 if arena >= struct.unpack_from("<I", memory.mapping, 4)[0]:
                     raise ValueError("Invalid direct action arena.")
                 offset = _offset(arena) + SLOT_HEADER + first * ROW_BYTES
@@ -332,6 +335,10 @@ class _HipActionDMA:
             self.unregister(memory)
 
 
+class HipActionCopyError(RuntimeError):
+    pass
+
+
 class _HipActionTransfer:
     def __init__(self, owner, destinations, held, count):
         self.owner, self.destinations, self.held, self.count = owner, destinations, held, count
@@ -350,7 +357,11 @@ class _HipActionTransfer:
             if status:
                 # The owner must synchronize before releasing destinations
                 # after any partially submitted set of copies.
-                raise RuntimeError(f"HIP shared action copy failed ({status}).")
+                raise HipActionCopyError(f"HIP shared action copy failed ({status}).")
+
+    def disable(self):
+        self.owner.available = False
+        self.release()
 
     def release(self):
         self.owner.release(self.held)
