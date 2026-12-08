@@ -228,6 +228,10 @@ def main(argv: list[str] | None = None) -> None:
     target = (
         args.target_dir or Path(os.environ.get("CARGO_TARGET_DIR", WORKSPACE / "target"))
     ).resolve()
+    if target == output or output in target.parents or (
+        args.archive and (target == archive or archive in target.parents)
+    ):
+        parser.error("Cargo target cache must be outside release output paths")
     target.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(
