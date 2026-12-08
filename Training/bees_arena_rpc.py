@@ -134,28 +134,35 @@ class ArenaRpcRouter:
         return obligation.boundary, request
 
     def reply(self, boundary, response):
-        obligation = self._pending.get(boundary.arena)
-        if (self._closed or obligation is None or obligation.boundary != boundary
-                or not obligation.delivered or obligation.reply.done()):
-            raise ArenaProtocolError("No matching delivered arena RPC obligation.")
-        del self._pending[boundary.arena]
-        obligation.reply.set_result(response)
+        self.reply_ready(((boundary, response),))
+
+    def reply_ready(self, replies):
+        """Validate a ready subset before publishing any of its replies."""
+        if self._closed or not 1 <= len(replies) <= self.arena_count:
+            raise ArenaProtocolError("Invalid arena reply batch.")
+        obligations = []
+        seen = set()
+        for boundary, response in replies:
+            obligation = self._pending.get(boundary.arena)
+            if (boundary.arena in seen or obligation is None
+                    or obligation.boundary != boundary
+                    or not obligation.delivered or obligation.reply.done()):
+                raise ArenaProtocolError("No matching delivered arena RPC obligation.")
+            seen.add(boundary.arena)
+            obligations.append((obligation, response))
+        for obligation, response in obligations:
+            del self._pending[obligation.boundary.arena]
+            obligation.reply.set_result(response)
 
     def reset(self, replies, epoch):
         """Release every parked arena in one event-loop turn, then advance."""
         if (self._closed or len(self._pending) != self.arena_count
                 or len(replies) != self.arena_count or self._ready
-                or epoch != self.epoch + 1 or epoch > _MAX_SEQUENCE):
+                or type(epoch) is not int or epoch != self.epoch + 1
+                or epoch > _MAX_SEQUENCE):
             raise ArenaProtocolError("Arena reset requires all players' boundaries.")
-        for boundary, _ in replies:
-            pending = self._pending.get(boundary.arena)
-            if (pending is None or pending.boundary != boundary
-                    or not pending.delivered or pending.reply.done()):
-                raise ArenaProtocolError("Invalid arena reset obligation.")
-        if len({boundary.arena for boundary, _ in replies}) != self.arena_count:
-            raise ArenaProtocolError("Duplicate arena reset obligation.")
-        for boundary, response in replies:
-            self.reply(boundary, response)
+        # A malformed batch must not partially release a reset epoch.
+        self.reply_ready(replies)
         self.advance_epoch(epoch)
 
     def advance_epoch(self, epoch):
@@ -510,13 +517,6 @@ class ArenaRpcServer:
                 raise item
             yield item
 
-    def receive(self):
-        return next(self.receive_ready())
-
-    @property
-    def has_buffered(self):
-        return bool(self._received)
-
     def _on_loop(self, function, *args):
         async def call():
             return function(*args)
@@ -543,8 +543,7 @@ class ArenaRpcServer:
         # cohort. Futures are still individually owned by their arenas.
         def complete():
             try:
-                for boundary, response in replies:
-                    self.router.reply(boundary, response)
+                self.router.reply_ready(replies)
             except ArenaProtocolError:
                 self.router.close()
 
