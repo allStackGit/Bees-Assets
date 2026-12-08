@@ -121,6 +121,7 @@ const RPC=`
         private ulong m_BeesArenaSentSequence;
         private ulong m_BeesArenaCompletedSequence;
         private ulong m_BeesArenaResetSequence;
+        private ulong m_BeesControlSerial;
         private bool m_BeesArenaEnabled;
 
         internal void BeesArenaEnable() { m_BeesArenaEnabled = true; }
@@ -311,7 +312,7 @@ const RPC=`
                 return false;
             var frame = m_BeesArenaFrame;
             m_BeesArenaFrame = null;
-            var input = BeesArenaReadReply(frame);
+            var input = BeesArenaReadReply(frame).UnityInput.RlInput;
             if (input.Command == CommandProto.Reset)
             {
                 // RESET is a process-wide control boundary, not an action
@@ -350,25 +351,66 @@ const RPC=`
             if (!frame.Call.ResponseAsync.IsCompleted)
                 return false;
             m_BeesTaggedFrames.Remove(arena);
-            var input = BeesArenaReadReply(frame);
+            var response = BeesArenaReadReply(frame);
+            var input = response.UnityInput.RlInput;
             // Process-wide reset and quit require a separate control
             // boundary. Do not mistake either for an arena action reply.
             if (input.Command == CommandProto.Reset || input.Command == CommandProto.Quit)
                 throw new InvalidOperationException("Unexpected control command in tagged arena RPC.");
+            BeesArenaApplyControls(response);
             BeesArenaApplyFrameActions(frame, input);
             UpdateSentActionSpec(frame.Specs);
-            UpdateEnvironmentWithInput(input);
             return true;
         }
 
-        private static UnityRLInputProto BeesArenaReadReply(BeesArenaFrame frame)
+        // The reply carries the unacknowledged control suffix. Apply each
+        // serial exactly once, including sampler initialization, even if a
+        // newer arena reply completes before an older one.
+        private void BeesArenaApplyControls(UnityMessageProto response)
+        {
+            var input = response.UnityInput.RlInput;
+            if (input.SideChannel.Length == 0)
+            {
+                if (response.Header.Message.Length != 0)
+                    throw new InvalidOperationException("Empty tagged control publication.");
+                return;
+            }
+            var descriptor = response.Header.Message.Split(':');
+            var culture = System.Globalization.CultureInfo.InvariantCulture;
+            if (descriptor.Length != 2 || !ulong.TryParse(descriptor[0],
+                System.Globalization.NumberStyles.None, culture, out ulong serial) || serial == 0)
+                throw new InvalidOperationException("Invalid tagged control serial.");
+            var bytes = input.SideChannel.ToByteArray();
+            int offset = 0;
+            foreach (string field in descriptor[1].Split(','))
+            {
+                if (!int.TryParse(field, System.Globalization.NumberStyles.None,
+                    culture, out int length) || length <= 0 || length > bytes.Length - offset)
+                    throw new InvalidOperationException("Invalid tagged control payload length.");
+                if (serial > m_BeesControlSerial)
+                {
+                    if (serial != checked(m_BeesControlSerial + 1))
+                        throw new InvalidOperationException("Missing tagged control publication.");
+                    var message = new byte[length];
+                    Array.Copy(bytes, offset, message, 0, length);
+                    SideChannelManager.ProcessSideChannelData(message);
+                    m_BeesControlSerial = serial;
+                }
+                offset += length;
+                serial = checked(serial + 1);
+            }
+            if (offset != bytes.Length)
+                throw new InvalidOperationException("Trailing tagged control bytes.");
+        }
+
+        private static UnityMessageProto BeesArenaReadReply(BeesArenaFrame frame)
         {
             UnityMessageProto response;
             try { response = frame.Call.ResponseAsync.GetAwaiter().GetResult(); }
             finally { frame.Call.Dispose(); }
             if (response.Header.Status != 200 || response.UnityInput?.RlInput == null)
                 throw new InvalidOperationException("Owned arena RPC returned no valid input.");
-            return response.UnityInput.RlInput;
+            return response;
         }
 
         private void BeesArenaApplyFrameActions(BeesArenaFrame frame, UnityRLInputProto input)
