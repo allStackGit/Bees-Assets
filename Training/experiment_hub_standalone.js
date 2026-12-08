@@ -348,14 +348,19 @@ function beesLocalDesktopEnvironment() {
     const session=loginctl(['show-seat','seat0','--property=ActiveSession','--value']);
     if(!/^[A-Za-z0-9_-]+$/.test(session))
         throw Error('No active local seat0 session. Sign in to the Halifax desktop first.');
-    const properties=Object.fromEntries(loginctl(['show-session',session,
-        '--property=User,Active,Remote,Seat,Type,Display']).split('\n')
+    // loginctl documents repeated --property arguments, not a single
+    // comma-separated property name. Read empty values explicitly as well.
+    const fields=['User','Active','Remote','Seat','Type','Display'];
+    const properties=Object.fromEntries(loginctl(['show-session',session,'--all',
+        ...fields.map(key=>'--property='+key)]).split('\n')
         .filter(line=>line.includes('='))
         .map(line=>[line.slice(0,line.indexOf('=')),line.slice(line.indexOf('=')+1)]));
     if(properties.User!==String(uid)||properties.Active!=='yes'||
         properties.Remote!=='no'||properties.Seat!=='seat0'||
         !['wayland','x11'].includes(properties.Type))
-        throw Error('The active physical seat is not this user’s graphical session. Unlock or sign in to KDE first.');
+        throw Error('Local desktop session '+session+' rejected (expected UID '+uid+
+            '; '+fields.map(key=>key+'='+JSON.stringify(properties[key]??'(missing)')).join(', ')+
+            '). The active local session must belong to this user.');
 
     const runtime='/run/user/'+uid;
     const keys=['DISPLAY','WAYLAND_DISPLAY','XAUTHORITY','XDG_SESSION_TYPE',
