@@ -502,6 +502,7 @@ internal static class NativePhysicalSceneExporter
         public SourceActiveBombingCommand initial_bombing_command;
         public SourceActiveMiningCommand initial_mining_command;
         public SourceActivePatrolCommand initial_patrol_command;
+        public SourceActiveHoldCommand initial_hold_command;
         public bool initial_scripted_queue_repeat;
         public List<SourceScriptedCommand> initial_scripted_queue =
             new List<SourceScriptedCommand>();
@@ -584,6 +585,13 @@ internal static class NativePhysicalSceneExporter
         public long command_id;
         public Vector2[] corners = new Vector2[4];
         public SourceTimerState command_poll;
+    }
+
+    [Serializable]
+    private sealed class SourceActiveHoldCommand
+    {
+        public long command_id;
+        public SourceTimerState timeout;
     }
 
     [Serializable]
@@ -694,7 +702,7 @@ internal static class NativePhysicalSceneExporter
     [Serializable]
     private sealed class PhysicalScene
     {
-        public int schema_version = 57;
+        public int schema_version = 58;
         public SourceTargetingContext targeting_context;
         public int source_frame_count = Time.frameCount;
         // Stage.Pool.ItemCount is the source's shared next-identity
@@ -1472,6 +1480,8 @@ internal static class NativePhysicalSceneExporter
                     active.CommandType == ConfigData.CommandTypes.Mining;
                 bool isPatrol = active is Patrol &&
                     active.CommandType == ConfigData.CommandTypes.Patrol;
+                bool isHold = active is Hold &&
+                    active.CommandType == ConfigData.CommandTypes.Hold;
                 bool isUncreditedRandomMove = isRandomMove && active.OutcomeId == 0;
                 MoveToPoint honeybeeOpeningMove = active as MoveToPoint;
                 Vector2 honeybeeOpeningDestination = honeybeeOpeningMove != null
@@ -1494,9 +1504,9 @@ internal static class NativePhysicalSceneExporter
                 bool hasQueueState = squad.HasCommandQueue ||
                     squad.CommandQueue.Count > 0 || squad.CommandQueueEmptyAction != null;
                 if (!squad.HasCommand || active == null || active.IsDead || active.IsFinalized ||
-                    (!isPointMove && !isRandomMove && !isAggressive && !isCircle && !isClosestFriendly && !isGuard && !isCharge && !isBombingRun && !isMining && !isPatrol) || active.IsHiveMindCommand ||
+                    (!isPointMove && !isRandomMove && !isAggressive && !isCircle && !isClosestFriendly && !isGuard && !isCharge && !isBombingRun && !isMining && !isPatrol && !isHold) || active.IsHiveMindCommand ||
                     active.ItemId <= 0 || active.OutcomeId != 0 ||
-                    (!(isUncreditedRandomMove || isAggressive || isCircle || isClosestFriendly || isGuard || isCharge || isBombingRun || isMining || isPatrol) &&
+                    (!(isUncreditedRandomMove || isAggressive || isCircle || isClosestFriendly || isGuard || isCharge || isBombingRun || isMining || isPatrol || isHold) &&
                         (active.HasStoredOutcomeRecord || active.HasShootingStrategy)) ||
                     (isAggressive || isCircle || isCharge || isBombingRun
                         ? (!active.HasEnemy || active.EnemySquad == null || active.EnemySquad.IsDead ||
@@ -1506,18 +1516,19 @@ internal static class NativePhysicalSceneExporter
                     (isPointMove && !canContinueScriptedQueue &&
                         (!squad.IsUserControlled || !squad.CanAcceptUserInput)) ||
                     (hasQueueState && !canContinueScriptedQueue) ||
-                    active.CommandTimer == null || active.TimeoutTimer == null ||
-                    active.CommandTimer.Action == null || (active.CommandTimer.IsCanceled && !isMining) ||
+                    (active.CommandTimer == null && !isHold) || active.TimeoutTimer == null ||
+                    (!isHold && (active.CommandTimer == null || active.CommandTimer.Action == null ||
+                    (active.CommandTimer.IsCanceled && !isMining) ||
                     !IsFinite(active.CommandTimer.Length) || active.CommandTimer.Length <= 0f ||
                     !IsFinite(active.CommandTimer.Elapsed) || active.CommandTimer.Elapsed < 0f ||
-                    !active.CommandTimer.IsRecurring ||
+                    !active.CommandTimer.IsRecurring)) ||
                     (!isAggressive && !isCircle && !isGuard && !isBombingRun && !isMining && !isPatrol && (active.TimeoutTimer.Action == null ||
                         active.TimeoutTimer.IsCanceled ||
                         !IsFinite(active.TimeoutTimer.Length) || active.TimeoutTimer.Length <= 0f ||
                         !IsFinite(active.TimeoutTimer.Elapsed) || active.TimeoutTimer.Elapsed < 0f ||
                         active.TimeoutTimer.IsRecurring)))
                     throw new InvalidOperationException(
-                        "Only active MoveToPoint, MoveToRandom, Aggressive, CircleSquad, ClosestFriendly, Guard, Charge, BombingRun, Mining, or Patrol commands with representable state can be imported: " + squad.ItemId);
+                        "Only active MoveToPoint, MoveToRandom, Aggressive, CircleSquad, ClosestFriendly, Guard, Charge, BombingRun, Mining, Patrol, or Hold commands with representable state can be imported: " + squad.ItemId);
                 if (isAggressive)
                 {
                     Aggressive aggressive = (Aggressive)active;
@@ -1793,6 +1804,19 @@ internal static class NativePhysicalSceneExporter
                     if (capture.corners.Any(point => !IsFinite(point.x) || !IsFinite(point.y)))
                         throw new InvalidOperationException("Patrol route is not finite: " + squad.ItemId);
                     sourceSquad.initial_patrol_command = capture;
+                }
+                else if (isHold)
+                {
+                    sourceSquad.initial_hold_command = new SourceActiveHoldCommand {
+                        command_id = active.ItemId,
+                        timeout = new SourceTimerState {
+                            length_seconds = active.TimeoutTimer.Length,
+                            elapsed_seconds = active.TimeoutTimer.Elapsed,
+                            recurring = active.TimeoutTimer.IsRecurring,
+                            canceled = active.TimeoutTimer.IsCanceled,
+                            start_immediate = active.TimeoutTimer.StartImmediate,
+                        },
+                    };
                 }
                 else
                 {

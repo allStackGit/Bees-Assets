@@ -78,7 +78,7 @@ mod saved_squad_formation;
 mod native_squad_merge;
 pub use saved_squad_formation::{NativeSavedSquadFormation, NativeSquadFormationKind};
 
-const SNAPSHOT_VERSION: u32 = 57;
+const SNAPSHOT_VERSION: u32 = 58;
 
 /// Uranus II scripts six physical MiningAsteroids and then moves each
 /// source-owned collider to a particular location before play. Use the
@@ -1274,6 +1274,8 @@ struct UnitySquad {
     #[serde(default)]
     initial_patrol_command: Option<UnityInitialPatrolCommand>,
     #[serde(default)]
+    initial_hold_command: Option<UnityInitialHoldCommand>,
+    #[serde(default)]
     initial_scripted_queue_repeat: bool,
     #[serde(default)]
     initial_scripted_queue: Vec<UnityScriptedCommand>,
@@ -1365,6 +1367,12 @@ struct UnityInitialPatrolCommand {
     command_id: i64,
     corners: [UnityVec2; 4],
     command_poll: bees_sim::timer::ScaledTimer,
+}
+
+#[derive(Deserialize)]
+struct UnityInitialHoldCommand {
+    command_id: i64,
+    timeout: bees_sim::timer::ScaledTimer,
 }
 
 #[derive(Deserialize)]
@@ -2357,6 +2365,7 @@ pub struct NativeSourceSquad {
     pub initial_bombing_command: Option<NativeSourceBombingCommand>,
     pub initial_mining_command: Option<NativeSourceMiningCommand>,
     pub initial_patrol_command: Option<NativeSourcePatrolCommand>,
+    pub initial_hold_command: Option<NativeSourceHoldCommand>,
 }
 
 #[derive(Clone)]
@@ -2421,6 +2430,13 @@ pub struct NativeSourcePatrolCommand {
     pub shooting: bees_hivemind::protocol::StrategyIdentity,
     pub command_poll: bees_sim::timer::ScaledTimer,
     pub corners: [Vec2; 4],
+}
+
+#[derive(Clone)]
+pub struct NativeSourceHoldCommand {
+    pub sequence: u64,
+    pub shooting: bees_hivemind::protocol::StrategyIdentity,
+    pub timeout: bees_sim::timer::ScaledTimer,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6805,6 +6821,13 @@ impl NativePhysicalScene {
                         corners: command.corners,
                     }
                 ),
+                initial_hold_command: source.initial_hold_command.as_ref().map(|command|
+                    crate::scene_builder::NativeAuthoredHoldCommand {
+                        sequence: command.sequence,
+                        shooting: command.shooting,
+                        timeout: command.timeout,
+                    }
+                ),
             }
         ).collect())
     }
@@ -9003,6 +9026,26 @@ impl NativePhysicalScene {
                 None => None,
                 _ => return Err(NativeSnapshotError::InvalidSquad(squad.item_id)),
             };
+            let initial_hold_command = match squad.initial_hold_command {
+                Some(command) if raw.schema_version >= 58 && command.command_id > 0 &&
+                    command.timeout.valid_recovery() && !command.timeout.canceled &&
+                    !command.timeout.recurring && command.timeout.length_seconds > 0.0 &&
+                    !squad.member_ids.is_empty() && initial_move_command.is_none() &&
+                    initial_aggressive_command.is_none() && initial_circle_command.is_none() &&
+                    initial_friendly_command.is_none() && initial_charge_command.is_none() &&
+                    initial_bombing_command.is_none() && initial_mining_command.is_none() &&
+                    initial_patrol_command.is_none() =>
+                    Some(NativeSourceHoldCommand {
+                        sequence: command.command_id as u64,
+                        shooting: bees_hivemind::protocol::StrategyIdentity {
+                            id: (shooting_index + 1) as u8,
+                            name: bees_hivemind::protocol::SHOOTING_STRATEGIES[shooting_index],
+                        },
+                        timeout: command.timeout,
+                    }),
+                None => None,
+                _ => return Err(NativeSnapshotError::InvalidSquad(squad.item_id)),
+            };
             if initial_circle_command.is_some() &&
                 (initial_charge_command.is_some() || initial_bombing_command.is_some() ||
                     initial_mining_command.is_some()) {
@@ -9047,6 +9090,7 @@ impl NativePhysicalScene {
                 initial_bombing_command,
                 initial_mining_command,
                 initial_patrol_command,
+                initial_hold_command,
             });
         }
         for squad in &source_squads {

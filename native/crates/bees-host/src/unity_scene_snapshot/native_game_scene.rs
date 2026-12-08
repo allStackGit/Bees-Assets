@@ -1772,6 +1772,7 @@ impl NativePhysicalScene {
                 initial_bombing_command: None,
                 initial_mining_command: None,
                 initial_patrol_command: None,
+                initial_hold_command: None,
             });
         }
         if assigned.len() + template_ids.len() != ship_sides.len() ||

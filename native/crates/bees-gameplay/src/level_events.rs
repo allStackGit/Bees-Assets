@@ -965,6 +965,22 @@ impl NativeLevelEventProcessor {
         Ok(())
     }
 
+    pub fn restore_imported_hold_command(
+        &mut self,
+        owner: SquadLifetime,
+        sequence: u64,
+        shooting: StrategyIdentity,
+        timeout: bees_sim::timer::ScaledTimer,
+    ) -> Result<(), GameCommandError> {
+        self.commands.restore_imported_hold_command(
+            &self.roster, owner, sequence, shooting, timeout,
+        )?;
+        let next_sequence = sequence.checked_add(1)
+            .ok_or(GameCommandError::LocalCommandIdExhausted)?;
+        self.next_local_command_sequence = self.next_local_command_sequence.max(next_sequence);
+        Ok(())
+    }
+
     pub fn commands(&self) -> &NativeSquadCommandDirector { &self.commands }
 
     /// Source FinalizeUserCommand, retaining the real outcome/reservation
