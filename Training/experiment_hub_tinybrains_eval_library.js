@@ -154,7 +154,7 @@ function availableOpponents(o) {
     }).sort((a,b)=>a.label.localeCompare(b.label));
 }
 function candidates(hub) {
-    return hub.snapshot().configurations.filter(c=>c.project_id==='tinybrains')
+    return hub.snapshot().configurations.filter(c=>c.active!==false&&c.project_id==='tinybrains')
         .map(c=>{
             // Explain the actual saved training environment without treating
             // concurrency/transport settings as match gameplay rules.
@@ -285,8 +285,8 @@ function saveEvaluation(o,hub,value) {
         throw Error('Invalid saved evaluation configuration, map sampling or opponent set.');
     const config=hub.snapshot().configurations.find(c=>
         c.id===value.configuration_id&&c.revision===value.configuration_revision&&
-        c.project_id==='tinybrains');
-    if(!config)throw Error('Selected saved TinyBrains Design revision is not available.');
+        c.project_id==='tinybrains'&&c.active!==false);
+    if(!config)throw Error('Selected active TinyBrains Design revision is not available.');
     const environment=sourceDefaults(hub,config);
     const turns=value.max_turns??environment.max_turns;
     if(!Number.isSafeInteger(turns)||turns<1||turns>1000)

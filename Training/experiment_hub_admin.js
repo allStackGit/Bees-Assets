@@ -12,6 +12,7 @@ const POST_ACTIONS={
     '/api/hub/evaluation/historical':[201,'importHistoricalEvaluation'],
     '/api/hub/configurations':[200,'saveConfiguration'],
     '/api/hub/configurations/delete':[200,'deleteConfiguration'],
+    '/api/hub/configurations/active':[200,'setConfigurationActive'],
     '/api/hub/machines':[201,'addMachine'],
     '/api/hub/machines/budget':[200,'updateMachineBudget'],
     '/api/hub/machines/gpu-budget':[200,'updateMachineGpuBudget'],

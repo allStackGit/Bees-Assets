@@ -575,7 +575,11 @@ function config(value) {
 // A duplicate refers to a server-owned frozen job, not an editable Design.
 function queueSelection(snapshot,value) {
     const reference=/^frozen-job:([0-9a-f-]{36}):([0-9a-f]{64})$/.exec(value?.configuration_id||'');
-    if(!reference)return snapshot.configurations.find(c=>c.id===value?.configuration_id);
+    if(!reference) {
+        const selected=snapshot.configurations.find(c=>c.id===value?.configuration_id);
+        if(selected?.active===false)throw Error('This configuration is inactive. Reactivate it before using it for new work.');
+        return selected;
+    }
     const source=snapshot.jobs.find(j=>j.id===reference[1]);
     if(!source||!['bees_native','tinybrains','courier'].includes(source.project_id)||
         source.configuration_sha256!==reference[2]||
@@ -583,6 +587,8 @@ function queueSelection(snapshot,value) {
         !object(source.frozen_parameters)||
         (source.project_id==='bees_native'&&(source.frozen_parameters.wan_actors||0)>0))
         throw Error('The original frozen job is unavailable or changed. Reopen Duplicate Job.');
+    if(snapshot.configurations.some(c=>c.id===source.configuration_id&&c.active===false))
+        throw Error('The original configuration is inactive. Reactivate it before duplicating this job.');
     const parameters=config(source.frozen_parameters);
     // Rebuild placement from the newly selected resource plan.
     delete parameters.rollout_endpoints;
@@ -7443,6 +7449,7 @@ class ExperimentHub {
         if (value.id) {
             item = next.configurations.find(c=>c.id===value.id && c.project_id===project.id);
             if (!item) throw Error('Configuration not found.');
+            if(item.active===false)throw Error('Reactivate this configuration before editing it.');
             if (item.revision !== value.revision) throw Error('Configuration changed; reopen it before saving.');
             item.name = name(value.name,'Configuration name');
             item.parameters = params;
@@ -7469,6 +7476,20 @@ class ExperimentHub {
                     crypto.createHash('sha256').update(JSON.stringify(params)).digest('hex'))
                 delete item.environment_snapshot;
         }
+        this.commit(next);
+        return copy(item);
+    }
+    setConfigurationActive(value) {
+        if(!object(value)||!UUID.test(String(value.configuration_id||''))||
+            !Number.isSafeInteger(value.expected_revision)||typeof value.active!=='boolean'||
+            Object.keys(value).some(key=>!['configuration_id','expected_revision','active'].includes(key)))
+            throw Error('Select the exact saved configuration revision and desired active state.');
+        const next=copy(this.state);
+        const item=next.configurations.find(c=>c.id===value.configuration_id);
+        if(!item||item.revision!==value.expected_revision)
+            throw Error('Configuration changed or no longer exists; reload Design.');
+        if(value.active)delete item.active;
+        else item.active=false;
         this.commit(next);
         return copy(item);
     }
@@ -7612,7 +7633,7 @@ class ExperimentHub {
             throw Error('This job belongs to a linked sequence, trial, bundle or pending plan. Edit its design and requeue the linked workload instead.');
         const selected=next.configurations.find(config=>config.id===value.configuration_id&&
             config.project_id===original.project_id);
-        if(!selected)throw Error('Choose a saved configuration from the same project.');
+        if(!selected||selected.active===false)throw Error('Choose an active saved configuration from the same project.');
         const grouped=original.distributed_rollout_managed===true;
         if(original.distributed_courier_managed)
             throw Error('Courier distributed topology requires requeueing the complete group.');
@@ -7714,7 +7735,7 @@ class ExperimentHub {
             const selected=next.configurations.find(row=>row.id===value.learner?.configuration_id);
             const parameters=selected?.parameters;
             const owner=snapshot.machines.find(machine=>machine.id===value.learner?.machine_id);
-            if(selected?.project_id!=='bees_native'||!owner||
+            if(selected?.project_id!=='bees_native'||selected.active===false||!owner||
                 !Number.isSafeInteger(parameters?.wan_actors)||parameters.wan_actors<1||
                 parameters.wan_actors>64)
                 throw Error('Select an enrolled Bees WAN learner configuration and machine.');
@@ -7922,7 +7943,7 @@ class ExperimentHub {
                 owner.id+' (job '+existingWan.id+'). Reconcile and release its capacity before reserving another WAN group.');
         const configRow=next.configurations.find(item=>
             item.id===value.learner.configuration_id);
-        if(!configRow||configRow.project_id!=='bees_native'||
+        if(!configRow||configRow.active===false||configRow.project_id!=='bees_native'||
             (configRow.parameters?.wan_actors??0)!==value.actors.length)
             throw Error('Saved Bees native learner must request exactly the selected number of WAN actor machines.');
         const learnerBudget=resourceRequest(value.learner.resources);
@@ -9309,7 +9330,7 @@ class ExperimentHub {
             throw Error('A candidate already has a queued successor.');
         const selected=this.state.configurations.find(c=>c.id===value.configuration_id&&
             c.revision===value.expected_revision&&c.project_id===jobs[0].project_id);
-        if(!selected)throw Error('Select a current saved continuation configuration in the same project.');
+        if(!selected||selected.active===false)throw Error('Select an active saved continuation configuration in the same project.');
         if(jobs[0].project_id==='tinybrains'&&
             (Object.hasOwn(selected.parameters,'import_checkpoint')||
                 Object.hasOwn(selected.parameters,'import_checkpoint_sha256')))

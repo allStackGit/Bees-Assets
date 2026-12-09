@@ -1904,9 +1904,9 @@ document.addEventListener('DOMContentLoaded', () => {
         const rows=[...$('hub-pipeline-rows').children];
         const checkpointPipeline=['tinybrains','courier','bees_native'].includes(project)&&
             $('hub-pipeline-kind').value==='continuation';
-        const configs=(state?.configurations||[]).filter(c=>
+        const configs=(state?.configurations||[]).filter(c=>c.active!==false&&(
             checkpointPipeline?c.project_id===project:
-                isExperimentProject(c.project_id)&&!['bees','ants'].includes(c.project_id));
+                isExperimentProject(c.project_id)&&!['bees','ants'].includes(c.project_id)));
         const relationship=$('hub-pipeline-kind').value;
         const sameSelection=pipelineStageProject===project&&
             pipelineStageKind===relationship;
@@ -1976,7 +1976,7 @@ document.addEventListener('DOMContentLoaded', () => {
         });
         $('hub-bees-wan-auto').addEventListener('click',async()=>{
             try {
-                const config=state.configurations.find(c=>c.id===$('hub-bees-wan-config').value);
+                const config=state.configurations.find(c=>c.active!==false&&c.id===$('hub-bees-wan-config').value);
                 const machine_id=$('hub-bees-wan-learner').value;
                 if(!config||!machine_id)throw Error('Select a saved WAN learner and machine.');
                 if(!confirm('Automatically select and reserve '+config.parameters.wan_actors+
@@ -2000,7 +2000,7 @@ document.addEventListener('DOMContentLoaded', () => {
         $('hub-bees-wan-learner').addEventListener('change',renderBeesWanGroup);
         $('hub-bees-wan-reserve').addEventListener('click',async()=>{
             try {
-                const config=state.configurations.find(c=>c.id===$('hub-bees-wan-config').value);
+                const config=state.configurations.find(c=>c.active!==false&&c.id===$('hub-bees-wan-config').value);
                 const learnerMachine=$('hub-bees-wan-learner').value;
                 const rows=[...$('hub-bees-wan-actors').children];
                 if(!config||!learnerMachine||!rows.length||rows.length>8||
@@ -2081,7 +2081,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const panel=$('hub-bees-wan-group');
         panel.hidden=project!=='bees_native';
         if(panel.hidden)return;
-        const configs=(state?.configurations||[]).filter(c=>
+        const configs=(state?.configurations||[]).filter(c=>c.active!==false&&
             c.project_id==='bees_native'&&Number.isSafeInteger(c.parameters?.wan_actors)&&
             c.parameters.wan_actors>=1&&c.parameters.wan_actors<=64);
         const selected=$('hub-bees-wan-config'),previous=selected.value;
@@ -2168,7 +2168,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     function renderResourceBundleMembers() {
         const rows=[...$('hub-resource-bundle-rows').children];
-        const configs=(state?.configurations||[]).filter(c=>
+        const configs=(state?.configurations||[]).filter(c=>c.active!==false&&
             isExperimentProject(c.project_id)&&!['bees','ants'].includes(c.project_id));
         const machines=state?.machines||[];
         for(const [i,row] of rows.entries()) {
@@ -2900,7 +2900,7 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         if(chooseDefaults)comparisonDefaultsApplied=true;
         saveComparisonRuns();
-        const configs=(state.configurations||[]).filter(c=>c.project_id===project);
+        const configs=(state.configurations||[]).filter(c=>c.active!==false&&c.project_id===project);
         const configSelect=$('hub-compare-selection-config'),previousConfig=configSelect.value;
         refreshSelectOptions(configSelect, [...configs.map(c=>
             new Option(c.name+' · revision '+c.revision,c.id))]);
@@ -7163,7 +7163,7 @@ document.addEventListener('DOMContentLoaded', () => {
             'collector_'+i+'_engine_steps_per_second',
         ]).flat()];
     function frozenTrainConfiguration(job) {
-        if(!job||!['bees_native','tinybrains','courier'].includes(job.project_id)||
+        if(!job||state?.configurations?.some(c=>c.id===job.configuration_id&&c.active===false)||!['bees_native','tinybrains','courier'].includes(job.project_id)||
             !/^[a-f0-9]{64}$/.test(job.configuration_sha256||'')||
             !job.frozen_parameters||typeof job.frozen_parameters!=='object'||
             (job.project_id==='bees_native'&&(job.frozen_parameters.wan_actors||0)>0))return null;
@@ -7183,7 +7183,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const source=frozenTrainConfiguration(state.jobs.find(j=>j.id===id.split(':')[1]));
             return source?.id===id&&source.project_id===wanted?source:null;
         }
-        return state.configurations.find(c=>c.project_id===wanted&&c.id===id)||null;
+        return state.configurations.find(c=>c.active!==false&&c.project_id===wanted&&c.id===id)||null;
     }
     function renderJobMetricSelection(force=false) {
         const select=$('hub-job-metrics');
@@ -7483,7 +7483,7 @@ document.addEventListener('DOMContentLoaded', () => {
             let loadedRevision=null;
             const save=button('Save historical opponent pool',async()=>{
                 try {
-                    const config=state.configurations.find(c=>c.project_id==='bees_native'&&c.id===target.value);
+                    const config=state.configurations.find(c=>c.active!==false&&c.project_id==='bees_native'&&c.id===target.value);
                     if(!config||loadedRevision!==config.id+':'+config.revision)
                         throw Error('Refresh the historical opponent selection for the current Design revision.');
                     const opponents=[...roster.selectedOptions].map(o=>JSON.parse(o.value));
@@ -7505,7 +7505,7 @@ document.addEventListener('DOMContentLoaded', () => {
             });
             const refresh=async()=>{
                 const id=++serial;
-                const config=state.configurations.find(c=>c.project_id==='bees_native'&&c.id===target.value);
+                const config=state.configurations.find(c=>c.active!==false&&c.project_id==='bees_native'&&c.id===target.value);
                 loadedRevision=null;save.disabled=true;
                 if(!config){roster.replaceChildren();message.textContent='Save a Bees Design first.';return;}
                 try {
@@ -7615,7 +7615,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const refresh=async()=>{
                 const serial=++refreshSerial;
                 try {
-                    const parameters=state.configurations.find(c=>c.id===target.value)?.parameters;
+                    const parameters=state.configurations.find(c=>c.active!==false&&c.id===target.value)?.parameters;
                     const frozen=await beesFrozenCheckpointChoices(parameters);
                     if(serial!==refreshSerial)return;
                     const selected=new Set([...roster.selectedOptions].map(o=>o.value));
@@ -7629,7 +7629,7 @@ document.addEventListener('DOMContentLoaded', () => {
             };
             editor.beesRefresh=refresh;
             const loadMode=()=>{
-                const config=state.configurations.find(c=>c.id===target.value);
+                const config=state.configurations.find(c=>c.active!==false&&c.id===target.value);
                 const automatic=config?.parameters?.curriculum_evaluation_opponents||0;
                 // Record the loaded revision here, including user-driven target changes.
                 // A subsequent state poll must not reset the unsaved mode/limit.
@@ -7643,7 +7643,7 @@ document.addEventListener('DOMContentLoaded', () => {
             editor.append(button('Refresh available checkpoints',refresh),inventoryMessage);
             editor.append(button('Save evaluation on selected Design',async()=>{
                 try {
-                    const latest=state.configurations.filter(c=>c.project_id==='bees_native');
+                    const latest=state.configurations.filter(c=>c.active!==false&&c.project_id==='bees_native');
                     const config=latest.find(c=>c.id===target.value);
                     const source=latest.find(c=>c.id===environment.value);
                     const previous=latest.find(c=>c.id===reuse.value&&c.parameters?.evaluation_profile==='design-v1');
@@ -7955,16 +7955,27 @@ document.addEventListener('DOMContentLoaded', () => {
         displayTinyBrainsProfiles();
         renderDesignEditor();
         $('hub-config-rows').replaceChildren();
-        const configs=state.configurations.filter(c=>c.project_id===project);
+        const allConfigs=state.configurations.filter(c=>c.project_id===project);
+        const configs=allConfigs.filter(c=>c.active!==false);
         renderBeesEvaluationLibrary(configs);
         renderBeesHistoricalPoolEditor(configs);
-        for(const c of configs.slice().reverse()) {
+        for(const c of allConfigs.slice().reverse()) {
             const tr=document.createElement('tr');
-            cell(tr,c.name);cell(tr,projectName(project));cell(tr,c.revision);
+            cell(tr,c.name+(c.active===false?' · Inactive':''));cell(tr,projectName(project));cell(tr,c.revision);
             cell(tr,c.updated_at?.replace('T',' ').slice(0,19)||'');
             const actions=cell(tr,'');
             $('hub-config-rows').append(tr);
-            actions.append(button('Edit draft',()=>editSavedConfiguration(c)));
+            if(c.active!==false)actions.append(button('Edit draft',()=>editSavedConfiguration(c)));
+            actions.append(button(c.active===false?'Reactivate':'Deactivate',async()=>{
+                const active=c.active===false;
+                if(!active&&!confirm('Deactivate "'+c.name+'"? Existing jobs remain intact; new work cannot use this Design until reactivated.'))return;
+                try {
+                    await action('hub/configurations/active',{configuration_id:c.id,expected_revision:c.revision,active});
+                    if(!active&&editing?.id===c.id)resetEditor();
+                    feedback('hub-config-message',(active?'Reactivated ':'Deactivated ')+c.name+'.');
+                    await reload();
+                }catch(error){feedback('hub-config-message',error.message);}
+            }));
             actions.append(button('Export design',()=>{
                 const content=JSON.stringify(c,null,2)+'\n';
                 const url=URL.createObjectURL(new Blob([content],{
@@ -7982,7 +7993,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     setTimeout(()=>URL.revokeObjectURL(url),1000);
                 }
             }));
-            actions.append(button('Duplicate',()=>{
+            if(c.active!==false)actions.append(button('Duplicate',()=>{
                 if(!resetEditor())return;
                 $('hub-config-name').value=(c.name+' copy').slice(0,100);
                 $('hub-config-json').value=JSON.stringify(c.parameters,null,2);
@@ -8011,7 +8022,7 @@ document.addEventListener('DOMContentLoaded', () => {
             configurationDelete.className='danger';
             configurationDelete.title='Removes only this saved configuration, never a training job.';
             actions.append(configurationDelete);
-            if(project==='bees') {
+            if(project==='bees'&&c.active!==false) {
                 actions.append(button('Queue for Bees',async()=>{
                     if(!confirm('Freeze and queue "'+c.name+'"? Training will not start until the queue is armed.'))return;
                     try {
@@ -8027,7 +8038,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 }));
             }
         }
-        if(!configs.length) {
+        if(!allConfigs.length) {
             const tr=document.createElement('tr');
             cell(tr,'No saved configurations.').colSpan=5;
             $('hub-config-rows').append(tr);
@@ -9969,7 +9980,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 display();
                 if(seeded)syncTinyBrainsEditor(JSON.parse($('hub-config-json').value));
                 if(initial&&restoreDesign&&!editing&&!designSaving) {
-                    const saved=state.configurations.find(c=>c.id===restoreDesign.id&&
+                    const saved=state.configurations.find(c=>c.active!==false&&c.id===restoreDesign.id&&
                         c.project_id===project&&restoreDesign.project===project);
                     restoreDesign=null;
                     if(saved)editSavedConfiguration(saved);
@@ -10144,7 +10155,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if(candidateIds.length<2||new Set(candidateIds).size!==candidateIds.length)
                 throw Error('Choose at least two distinct candidate runs.');
             const configuration=(state.configurations||[])
-                .find(c=>c.project_id===project&&
+                .find(c=>c.active!==false&&c.project_id===project&&
                     c.id===$('hub-compare-selection-config').value);
             if(!configuration)throw Error('Select a saved configuration for the next stage.');
             const resources=JSON.parse($('hub-compare-selection-resources').value);
@@ -10261,7 +10272,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const selection=event.detail||{};
         if(project!=='tinybrains')return;
         const c=state?.configurations?.find(item=>
-            item.project_id==='tinybrains'&&
+            item.active!==false&&item.project_id==='tinybrains'&&
             item.id===selection.configuration_id&&
             item.revision===selection.configuration_revision);
         if(!c) {
@@ -10675,7 +10686,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if(rows.length<2||rows.length>16)
                 throw Error('Select 2–16 members.');
             const members=rows.map(row=>{
-                const cfg=state.configurations.find(c=>isExperimentProject(c.project_id)&&
+                const cfg=state.configurations.find(c=>c.active!==false&&isExperimentProject(c.project_id)&&
                     !['bees','ants'].includes(c.project_id)&&c.id===
                     row.querySelector('.hub-bundle-config').value);
                 const machine=row.querySelector('.hub-bundle-machine').value;
@@ -10710,9 +10721,9 @@ document.addEventListener('DOMContentLoaded', () => {
             const checkpointPipeline=['tinybrains','courier','bees_native'].includes(project)&&
                 $('hub-pipeline-kind').value==='continuation';
             const trialBatch=$('hub-pipeline-kind').value==='batch';
-            const configs=state.configurations.filter(c=>checkpointPipeline
+            const configs=state.configurations.filter(c=>c.active!==false&&(checkpointPipeline
                 ?c.project_id===project:isExperimentProject(c.project_id)&&
-                    !['bees','ants'].includes(c.project_id));
+                    !['bees','ants'].includes(c.project_id)));
             const rows=[...$('hub-pipeline-rows').children];
             if(rows.length<2||rows.length>16)
                 throw Error('Choose 2–16 jobs for this sequence.');
@@ -11401,7 +11412,7 @@ document.addEventListener('DOMContentLoaded', () => {
             control.style.width='100%';
             return label;
         };
-        const configs=state.configurations.filter(c=>c.project_id===job.project_id);
+        const configs=state.configurations.filter(c=>c.active!==false&&c.project_id===job.project_id);
         const configuration=document.createElement('select');
         const original=configs.find(c=>c.id===job.configuration_id&&c.revision===job.configuration_revision);
         configuration.append(new Option('Choose a saved Design revision',''));
