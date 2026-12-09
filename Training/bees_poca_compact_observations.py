@@ -1008,6 +1008,57 @@ class SegmentedCompactObservationPool(CompactObservationPool):
         self.offsets[0] = 0
         np.cumsum(counts,out=self.offsets[1:])
 
+    @classmethod
+    def from_selections(cls,pools,selections,offsets):
+        """Build the final physical row map directly from ordered source spans.
+
+        The caller has already computed the final block offsets. Do not
+        construct a trajectory-owner column, sort it, flatten it into
+        physical owners and then recompute the same offsets.
+        """
+        pools = tuple(pools)
+        physical,identities,plans = [],{},{}
+        def register(pool):
+            key = id(pool)
+            if key not in identities:
+                identities[key] = len(physical)
+                physical.append(pool)
+            return identities[key]
+
+        # Match the constructor's source-order interning and share the
+        # same physical backing when trajectories reference one upload.
+        for i in sorted({i for i,rows,_ in selections if len(rows)}):
+            pool = pools[i]
+            plans[i] = (np.asarray([register(p) for p in pool.pools],dtype=np.int32)
+                        if isinstance(pool,cls) else register(pool))
+
+        result = cls.__new__(cls)
+        result.source = np.empty(len(offsets)-1,dtype=np.int32)
+        result.rows = np.empty(len(offsets)-1,dtype=np.int32)
+        for i,rows,start in selections:
+            if not len(rows):
+                continue
+            stop = start+len(rows)
+            pool,plan = pools[i],plans[i]
+            if isinstance(pool,cls):
+                # Focal prefixes and consecutive extras can borrow a
+                # slice rather than first gathering another index array.
+                selected = (slice(int(rows[0]),int(rows[-1])+1)
+                            if rows[-1]-rows[0]==len(rows)-1 else rows)
+                result.source[start:stop] = plan[pool.source[selected]]
+                result.rows[start:stop] = pool.rows[selected]
+            else:
+                result.source[start:stop] = plan
+                result.rows[start:stop] = rows
+        result.pools = tuple(physical)
+        result.width = pools[0].width
+        result.blocks = pools[0].blocks
+        result.offsets = offsets
+        result.weapon_index = None
+        result.feature_counts = None
+        result._row_owner_ref = None
+        return result
+
     @property
     def device(self):
         return torch.device("cpu")
@@ -1735,9 +1786,9 @@ class PreparedObservationChunks:
             return None
         pools = [part["pool"] for part in parts]
         total = sum(map(len,pools))
-        source = np.empty(total,dtype=np.int32)
-        rows = np.empty(total,dtype=np.int32)
-        counts = np.empty(total,dtype=np.int64)
+        offsets = np.empty(total+1,dtype=np.int64)
+        offsets[0] = 0
+        selections = []
         limits = (limits if limits is not None else
                   {name:max(part["limits"][name] for part in parts)
                    for name in parts[0]["limits"]})
@@ -1753,9 +1804,11 @@ class PreparedObservationChunks:
             tail = len(pool)-count
             for first,last,lo,hi in ((focal,focal+count,0,count),
                                      (extra,extra+tail,count,len(pool))):
-                source[first:last] = index
-                rows[first:last] = np.arange(lo,hi,dtype=np.int32)
-                counts[first:last] = np.diff(pool.offsets[lo:hi+1])
+                if last>first:
+                    selections.append((index,np.arange(lo,hi,dtype=np.int32),first))
+                    # Store the local cumulative offsets. Their absolute
+                    # bases are established in final row order below.
+                    offsets[first+1:last+1] = pool.offsets[lo+1:hi+1]-pool.offsets[lo]
                 for name,mask in presence.items():
                     mask[first:last] = part["presence"][name][lo:hi,:mask.shape[1]]
             local = part["groups"]
@@ -1765,7 +1818,10 @@ class PreparedObservationChunks:
             dest[valid] = np.where(ids<count,ids+focal,ids-count+extra)
             focal += count
             extra += tail
-        pool = SegmentedCompactObservationPool(pools,source,rows,counts)
+        selections.sort(key=lambda selection:selection[2])
+        for _,rows,first in selections:
+            offsets[first+1:first+len(rows)+1] += offsets[first]
+        pool = SegmentedCompactObservationPool.from_selections(pools,selections,offsets)
         pool.prepare_feature_counts(presence)
         return {"pool":pool,"presence":presence,"groups":groups,"limits":limits,
                 "movement":np.concatenate([part["movement"] for part in parts]),
@@ -1823,10 +1879,7 @@ class PreparedObservationChunks:
                 np.cumsum(counts,out=offsets[row_cursor+1:end+1])
                 offsets[row_cursor+1:end+1] += offsets[row_cursor]
             row_cursor = end
-        if segmented:
-            owners = np.empty(next_row,dtype=np.int32)
-            local_rows = np.empty(next_row,dtype=np.int32)
-        else:
+        if not segmented:
             positions = np.empty(int(offsets[-1]),dtype=np.uint16)
             values = np.empty((len(positions)+1,BLOCK),dtype=np.float32)
             values[-1].fill(0)
@@ -1857,10 +1910,7 @@ class PreparedObservationChunks:
                 row_end = row_cursor+len(rows)
                 row_selection = (slice(int(rows[0]),int(rows[-1])+1)
                                  if contiguous(rows) else rows)
-                if segmented:
-                    owners[row_cursor:row_end] = i
-                    local_rows[row_cursor:row_end] = rows
-                else:
+                if not segmented:
                     cursor,end = int(offsets[row_cursor]),int(offsets[row_end])
                     if isinstance(row_selection,slice):
                         selected = slice(int(pool.offsets[row_selection.start]),
@@ -1896,8 +1946,8 @@ class PreparedObservationChunks:
         else:
             copy_rows(direct_copies)
         copy_rows(scattered_copies)
-        pool = (SegmentedCompactObservationPool([part["pool"] for part in self.chunks],
-                                               owners,local_rows,np.diff(offsets))
+        pool = (SegmentedCompactObservationPool.from_selections(
+                    [part["pool"] for part in self.chunks],copies,offsets)
                 if segmented else
                 CompactObservationPool(width,offsets,positions,torch.from_numpy(values)))
         pool.prepare_feature_counts(presence)
