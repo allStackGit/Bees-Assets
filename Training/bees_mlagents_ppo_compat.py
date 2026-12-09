@@ -3460,7 +3460,7 @@ def _try_complete_prepared_mc_cohort(trainer, trajectories, buffers, values,
     from bees_poca_compact_observations import PreparedObservationChunks
 
     provider = trainer.optimizer.reward_signals.get("extrinsic")
-    if (len(buffers) < 2 or not trainer.should_still_train
+    if (not buffers or not trainer.should_still_train
             or _ORIGINAL_POCA_APPEND_UPDATE_BUFFER is not RLTrainer._append_to_update_buffer
             or getattr(trainer._append_to_update_buffer, "__func__", None)
                is not POCATrainer._append_to_update_buffer
@@ -3493,8 +3493,10 @@ def _try_complete_prepared_mc_cohort(trainer, trajectories, buffers, values,
     before = target.num_experiences
     actions = getattr(target, "_bees_action_chunks", None) if before else []
     observations = getattr(target, "_bees_observation_chunks", None) if before else PreparedObservationChunks()
-    if actions is None or observations is None or observations.rows != before:
+    if actions is None:
         return False
+    if observations is not None and observations.rows != before:
+        observations = None
 
     value_key = RewardSignalUtil.value_estimates_key("extrinsic")
     baseline_key = RewardSignalUtil.baseline_estimates_key("extrinsic")
@@ -3577,22 +3579,48 @@ def _try_complete_prepared_mc_cohort(trainer, trajectories, buffers, values,
         target._bees_policy_segments = []
     target._bees_compact_buffer_rows = True
 
-    # Retain the prepared ragged action/observation chunks, not reconstructed
-    # per-trajectory target fields. All fixed target slices share the cohort.
+    # Register the complete indexed observation cohort once. A failed
+    # compact registration is recoverable from the exact compatibility rows.
+    if observations is not None:
+        try:
+            observations.append_many(observation_parts)
+        except (MemoryError, RuntimeError):
+            observations = None
+            target._bees_observation_suffix = {}
+    else:
+        suffix = getattr(target, "_bees_observation_suffix", None)
+        if suffix is None:
+            suffix = target._bees_observation_suffix = {}
+        suffix.update((before + int(lo), part)
+                      for lo, part in zip(starts, observation_parts))
+
+    # The stock writers' per-sample callback is a no-op. Extend the exact
+    # per-trajectory sample lists once, retaining weighting and histograms.
+    # Any custom writer/reporter or episode hook retains the ordered API.
+    from mlagents.trainers.stats import StatsReporter, StatsWriter
+    reporter = trainer._stats_reporter
+    bulk_stats = (type(reporter) is StatsReporter
+                  and trainer.stats_reporter is reporter
+                  and getattr(reporter.add_stat, "__func__", None) is StatsReporter.add_stat
+                  and getattr(trainer._update_end_episode_stats, "__func__", None)
+                      is RLTrainer._update_end_episode_stats
+                  and all(getattr(writer.on_add_stat, "__func__", None) is StatsWriter.on_add_stat
+                          for writer in StatsReporter.writers))
+    stat_prefix = "Policy/" + provider.name.capitalize()
+    baseline_stat, value_stat = stat_prefix + " Baseline Estimate", stat_prefix + " Value Estimate"
+    reward_stat = stat_prefix + " Reward"
+    environment_stat = "Environment/Cumulative Reward"
+    group_stat = "Environment/Group Cumulative Reward"
+    environment_samples, reward_samples, group_samples = [], [], []
+    # The stock episode operation maintains per-agent totals and the
+    # trainer's reward/checkpoint history; do not reorder those mutations.
     segments = getattr(target, "_bees_policy_segments", None)
-    for index, (trajectory, buffer, part, action, item) in enumerate(zip(
-            trajectories, buffers, observation_parts, action_parts, prepared_mc)):
+    for index, (trajectory, buffer, action, item) in enumerate(zip(
+            trajectories, buffers, action_parts, prepared_mc)):
         lo, hi = int(starts[index]), int(ends[index])
         for key in (return_key, value_key, baseline_key, BufferKey.ADVANTAGES):
             action[1][key] = columns[key][lo:hi]
         actions.append(action)
-        try:
-            if observations is not None:
-                observations.append(part)
-            else:
-                target._bees_observation_suffix[before + lo] = part
-        except (MemoryError, RuntimeError):
-            observations = None
         collected = getattr(trajectory, "collection_learner_update", None)
         if type(collected) is int and segments is not None:
             segments.append((before + lo, before + hi, collected))
@@ -3603,23 +3631,51 @@ def _try_complete_prepared_mc_cohort(trainer, trajectories, buffers, values,
 
         agent_id = trajectory.agent_id
         environment_total, group_total, evaluated_totals = item[2]
-        trainer._stats_reporter.add_stat("Policy/" + provider.name.capitalize() + " Baseline Estimate",
-                                         baseline_means[index])
-        trainer._stats_reporter.add_stat("Policy/" + provider.name.capitalize() + " Value Estimate",
-                                         value_means[index])
+        if not bulk_stats:
+            reporter.add_stat(baseline_stat, baseline_means[index])
+            reporter.add_stat(value_stat, value_means[index])
         trainer.collected_rewards["environment"][agent_id] += environment_total
         trainer.collected_group_rewards[agent_id] += group_total
         trainer.collected_rewards["extrinsic"][agent_id] += evaluated_totals["extrinsic"]
         if trajectory.done_reached:
-            trainer._update_end_episode_stats(agent_id, trainer.optimizer)
+            if bulk_stats:
+                # Match RLTrainer._update_end_episode_stats for the
+                # admitted single stock extrinsic reward provider.
+                environment_rewards = trainer.collected_rewards["environment"]
+                extrinsic_rewards = trainer.collected_rewards["extrinsic"]
+                environment_reward = environment_rewards.get(agent_id, 0)
+                environment_samples.append(environment_reward)
+                reward_samples.append(extrinsic_rewards.get(agent_id, 0))
+                trainer.cumulative_returns_since_policy_update.append(environment_reward)
+                trainer.reward_buffer.appendleft(environment_reward)
+                environment_rewards[agent_id] = 0
+                extrinsic_rewards[agent_id] = 0
+            else:
+                trainer._update_end_episode_stats(agent_id, trainer.optimizer)
             if not trajectory.all_group_dones_reached:
                 trainer.collected_group_rewards.pop(agent_id)
-        if trajectory.all_group_dones_reached and trajectory.done_reached:
-            trainer.stats_reporter.add_stat(
-                "Environment/Group Cumulative Reward",
-                trainer.collected_group_rewards.get(agent_id, 0),
-                aggregation=StatsAggregationMethod.HISTOGRAM)
-            trainer.collected_group_rewards.pop(agent_id)
+            else:
+                group_reward = trainer.collected_group_rewards.get(agent_id, 0)
+                if bulk_stats:
+                    group_samples.append(group_reward)
+                else:
+                    reporter.add_stat(group_stat, group_reward,
+                                      aggregation=StatsAggregationMethod.HISTOGRAM)
+                trainer.collected_group_rewards.pop(agent_id)
+
+    if bulk_stats:
+        with StatsReporter.lock:
+            stats = StatsReporter.stats_dict[reporter.category]
+            aggregation = StatsReporter.stats_aggregation[reporter.category]
+            for key, samples, method in (
+                    (baseline_stat, baseline_means, StatsAggregationMethod.AVERAGE),
+                    (value_stat, value_means, StatsAggregationMethod.AVERAGE),
+                    (environment_stat, environment_samples, StatsAggregationMethod.HISTOGRAM),
+                    (reward_stat, reward_samples, StatsAggregationMethod.AVERAGE),
+                    (group_stat, group_samples, StatsAggregationMethod.HISTOGRAM)):
+                if len(samples):
+                    stats[key].extend(samples)
+                    aggregation[key] = method
 
     target._bees_action_chunks = actions
     target._bees_observation_chunks = observations
