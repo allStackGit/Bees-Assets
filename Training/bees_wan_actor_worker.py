@@ -3617,7 +3617,8 @@ class BrokerClient:
             from bees_wan_transport import CollectorSharedStorage
             self._collector_shared_storage = CollectorSharedStorage(
                 reusable=value.get("local_reusable_scatter_storage") is True,
-                numeric_rewards=value.get("local_numeric_rewards") is True)
+                numeric_rewards=value.get("local_numeric_rewards") is True,
+                small_scatter_extents=value.get("local_small_scatter_extents") is True)
         elif not scatter and self._collector_shared_storage is not None:
             self._collector_shared_storage.close()
             self._collector_shared_storage = None

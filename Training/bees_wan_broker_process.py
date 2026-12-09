@@ -124,6 +124,7 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
                     local_reusable_scatter_storage=scatter,
                     local_segmented_observations=scatter,
                     local_numeric_rewards=scatter,
+                    local_small_scatter_extents=scatter,
                     local_scatter_mailbox=scatter and LocalExperienceMailbox.supported())
 
     def _accept_local_uploads(self):

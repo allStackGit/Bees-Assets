@@ -250,6 +250,8 @@ _ALIGNED_FRAME_MAGIC = b"BEESBUF2"
 _FRAME_HEADER = struct.Struct("!8sQQ")
 _FRAME_LENGTH = struct.Struct("!Q")
 _MIN_EXTERNAL_BUFFER = 4096
+_MIN_SCATTER_BUFFER = 512
+_MAX_SCATTER_EXTENTS = 65536
 
 
 def _validate_typed_group_lengths(array, lengths):
@@ -1773,7 +1775,7 @@ class CollectorSharedStorage:
     SLAB_BYTES = 8 * 1024**2
     SLOT_COUNT = 32
 
-    def __init__(self,reusable=False,numeric_rewards=False):
+    def __init__(self,reusable=False,numeric_rewards=False,small_scatter_extents=False):
         import threading,os,mmap
         self.lock = threading.RLock()
         self.registry = {}
@@ -1791,6 +1793,7 @@ class CollectorSharedStorage:
         self.quarantined = set()
         self.reusable = reusable
         self.numeric_rewards = numeric_rewards
+        self.small_scatter_extents = small_scatter_extents
         # Reserve the fixed backing files once at session startup. Linux
         # memfd pages are committed on first write, not all at ftruncate.
         for _ in range(self.SLOT_COUNT if reusable else 0):
@@ -1964,6 +1967,8 @@ class LocalScatterUpload:
     def create(cls,metadata,chunks,storage):
         import os
         import numpy as np
+        if len(chunks)>_MAX_SCATTER_EXTENTS:
+            return None
         fds,files,descriptors,indices = [],[],[],{}
         # Source views pin the original descriptors and bytes. No dup
         # or per-request descriptor lifetime is necessary on the sender.
@@ -2018,12 +2023,12 @@ class LocalScatterFrame:
                 or any(type(length) is not int or not 0<length<=maximum+CollectorSharedStorage.SLAB_BYTES
                        for length in files)
                 or not isinstance(descriptors,tuple) or not descriptors
-                or len(descriptors)>maximum//_MIN_EXTERNAL_BUFFER
+                or len(descriptors)>min(_MAX_SCATTER_EXTENTS,maximum//_MIN_SCATTER_BUFFER)
                 or any(type(part) is not tuple or len(part)!=3
                        or any(type(value) is not int for value in part)
                        or not 0<=part[0]<len(files)
                        or not 0<=part[1]<=part[1]+part[2]<=files[part[0]]
-                       or part[2]<_MIN_EXTERNAL_BUFFER for part in descriptors)
+                       or part[2]<_MIN_SCATTER_BUFFER for part in descriptors)
                 or len(metadata)+sum(part[2] for part in descriptors)!=size
                 or set(part[0] for part in descriptors)!=set(range(len(files)))):
             raise ValueError("Invalid local scatter trajectory extent.")
@@ -2542,15 +2547,7 @@ def encode_trajectory_frame(payload, *, typed_actions=False, typed_observations=
                             local_slab=False,shared_storage=None,indexed_group_actions=False):
     if native_blocks is None:
         native_blocks = local_frame
-    chunks = []
-
-    def externalize(buffer):
-        view = buffer.raw()
-        if view.nbytes < _MIN_EXTERNAL_BUFFER:
-            return True
-        chunks.append(view)
-        return False
-
+    reductions = {}
     if typed_actions or typed_observations:
         import io
         reductions = (_typed_action_reductions(payload,indexed_groups=indexed_group_actions,
@@ -2560,19 +2557,42 @@ def encode_trajectory_frame(payload, *, typed_actions=False, typed_observations=
                 payload,typed_fields=typed_observation_fields,local_blocks=native_blocks,
                 native_metadata=native_metadata,storage=shared_storage))
 
-        class TypedActionPickler(pickle.Pickler):
-            def reducer_override(self, value):
-                return reductions.get(id(value), NotImplemented)
+    def pack_metadata(small_extents):
+        chunks = []
+        def externalize(buffer):
+            view = buffer.raw()
+            if view.nbytes < _MIN_EXTERNAL_BUFFER:
+                # Only use small extents if they already reside in the
+                # persistent pool. Copying them into a new extent would
+                # cost more than leaving them in the metadata stream.
+                if (not small_extents or view.nbytes<_MIN_SCATTER_BUFFER
+                        or shared_storage.describe(view) is None):
+                    return True
+            chunks.append(view)
+            return False
 
-        stream = io.BytesIO()
-        TypedActionPickler(stream, protocol=5, buffer_callback=externalize).dump(payload)
-        metadata = stream.getvalue()
-    else:
-        metadata = pickle.dumps(payload, protocol=5, buffer_callback=externalize)
+        if typed_actions or typed_observations:
+            class TypedActionPickler(pickle.Pickler):
+                def reducer_override(self, value):
+                    return reductions.get(id(value), NotImplemented)
+            stream = io.BytesIO()
+            TypedActionPickler(stream, protocol=5, buffer_callback=externalize).dump(payload)
+            metadata = stream.getvalue()
+        else:
+            metadata = pickle.dumps(payload, protocol=5, buffer_callback=externalize)
+        return metadata,chunks
+
+    small_extents = (local_frame and shared_storage is not None
+                     and shared_storage.small_scatter_extents)
+    metadata,chunks = pack_metadata(small_extents)
     if local_frame and shared_storage is not None and chunks:
         scatter = LocalScatterUpload.create(metadata,chunks,shared_storage)
         if scatter is not None:
             return scatter
+    if small_extents and any(chunk.nbytes<_MIN_EXTERNAL_BUFFER for chunk in chunks):
+        # Ordinary sealed/slab frames preserve the existing wire ABI.
+        # Reuse the original reductions, not another observation scan.
+        metadata,chunks = pack_metadata(False)
     if not chunks:
         parts = (metadata,)
     else:
