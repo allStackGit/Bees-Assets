@@ -2353,7 +2353,7 @@ def _poca_compact_group_action_cache(chunks,size,counts):
     from mlagents.torch_utils import torch
     from mlagents.trainers.buffer import BufferKey
     from bees_wan_transport import _IndexedActionRows,_SegmentedActionTable
-    from bees_native_observation_pack import pad_indexed_action_rows
+    from bees_native_observation_pack import pad_action_jobs, pad_indexed_action_rows
 
     if not chunks or sum(part[0] for part in chunks)!=size:
         return None
@@ -2432,12 +2432,17 @@ def _poca_compact_group_action_cache(chunks,size,counts):
     if total*row_bytes+size*maximum*4>=size*maximum*row_bytes:
         return None
     lookup = np.empty((maximum,size),dtype=np.int32)
+    lookup_rows = lookup.reshape(maximum,size,1)
+    jobs = []
     for start,end,mapping,indices,lengths in plans:
         if mapping is None:
             lookup[:,start:end].fill(0)
         else:
-            pad_indexed_action_rows(mapping[:,None],indices,lengths,
-                                    lookup.reshape(maximum,size,1)[:,start:end])
+            jobs.append((_IndexedActionRows(mapping[:,None],indices),
+                         lengths,lookup_rows[:,start:end]))
+    if jobs and not pad_action_jobs(jobs):
+        for source,lengths,destination in jobs:
+            pad_indexed_action_rows(source.table,source.indices,lengths,destination)
     continuous = np.empty((total,11),dtype=dtypes[0])
     discrete = np.empty((total,11),dtype=dtypes[1])
     continuous[0].fill(0)
