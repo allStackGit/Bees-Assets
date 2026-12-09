@@ -5523,7 +5523,8 @@ def _build_poca_update_tensor_cache(optimizer, buffer, *, normalized_advantages=
         from bees_native_observation_pack import available as native_gather_available
         if default_device().type=="cuda" and native_gather_available():
             cpus,available = _poca_cpu_resources()
-            if cpus>=8 and available is not None and available>=1024**3:
+            if (cpus>=8 and available is not None
+                    and available>=POCA_PACKED_GROUP_CACHE_MIN_RAM_RESERVE_BYTES+1024**3):
                 from bees_runtime_capacity import PocaExecutor
                 observation_executor = PocaExecutor()
                 def finish_observations():
@@ -12155,6 +12156,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         if source is not None:
             from mlagents.torch_utils import torch
             from bees_poca_device_exchange import secondary_row_count
+            from bees_poca_compact_observations import SegmentedCompactObservationPool
             indices = np.arange(len(counts),dtype=np.int64)
             primary = torch.device("cuda",0)
             rows = secondary_row_count(counts,share)
@@ -12174,7 +12176,12 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 # gather here instead; the forward consumes it unchanged.
                 # Avoid speculative copies for legacy/non-direct plans.
                 dedup = plan["dedup"]
-                if (staging_budget > 0 and plan["actor"] is not None
+                # A borrowed GPU can reject placement at consumption time.
+                # Leave those plans metadata-only, and avoid an extra gather
+                # when an already contiguous pool can transfer directly.
+                if (not share and staging_budget > 0
+                        and isinstance(source["current_obs"][0],SegmentedCompactObservationPool)
+                        and plan["actor"] is not None
                         and (not counts[ids].any() or
                              (snapshot[10] and dedup is not None
                               and dedup["packed_entity_plan"] is not None))):
@@ -12279,7 +12286,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                       for key in parts[0]["limits"]}
             # At most two plans are retained. Bound their combined pinned
             # staging to 128 MiB, and leave the existing memory reserve intact.
-            staging_budget = min(64*1024**2, max(0,available-1024**3)//2)
+            staging_budget = min(64*1024**2, max(
+                0,available-POCA_PACKED_GROUP_CACHE_MIN_RAM_RESERVE_BYTES)//2)
             future = executor.submit(_prepare_poca_value_input,trajectories,buffers,parts,limits,
                                      critic_only,share,staging_budget)
             pending.append((tuple(id(buffer) for buffer in buffers),future))
