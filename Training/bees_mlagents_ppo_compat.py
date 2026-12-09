@@ -198,6 +198,7 @@ _POCA_TRAJECTORY_TIMING = {
     "trajectories": 0,
     "experiences": 0,
     "cohort_experiences": 0,
+    "cohort_rejections": {},
     "prepare": 0.0,
     "evaluate": 0.0,
     "complete": 0.0,
@@ -2202,6 +2203,7 @@ def _record_poca_trajectory_batch_timing(
     complete_seconds: float,
     total_seconds: float,
     cohort_completed: bool = False,
+    cohort_rejection: str | None = None,
 ) -> None:
     # These elapsed times are already measured by the learner. Always
     # aggregate them independently of optional expensive PPO profiling.
@@ -2216,6 +2218,9 @@ def _record_poca_trajectory_batch_timing(
         state["experiences"] += int(experiences)
         if cohort_completed:
             state["cohort_experiences"] += int(experiences)
+        elif cohort_rejection is not None:
+            rejected = state["cohort_rejections"]
+            rejected[cohort_rejection] = rejected.get(cohort_rejection, 0) + int(experiences)
         state["prepare"] += float(prepare_seconds)
         state["evaluate"] += float(evaluate_seconds)
         state["complete"] += float(complete_seconds)
@@ -2229,6 +2234,7 @@ def _record_poca_trajectory_batch_timing(
                     "trajectories": 0,
                     "experiences": 0,
                     "cohort_experiences": 0,
+                    "cohort_rejections": {},
                     "prepare": 0.0,
                     "evaluate": 0.0,
                     "complete": 0.0,
@@ -2250,7 +2256,8 @@ def _record_poca_trajectory_batch_timing(
         f"avg_evaluate={report['evaluate'] / batches:.6f} "
         f"avg_complete={report['complete'] / batches:.6f} "
         f"avg_total={report['total'] / batches:.6f} "
-        f"cohort_experiences={report['cohort_experiences']}",
+        f"cohort_experiences={report['cohort_experiences']} "
+        f"cohort_rejections={json.dumps(report['cohort_rejections'], separators=(',', ':'))}",
         flush=True,
     )
 
@@ -3461,6 +3468,7 @@ def _try_complete_prepared_mc_cohort(trainer, trajectories, buffers, values,
 
     provider = trainer.optimizer.reward_signals.get("extrinsic")
     if (not buffers or not trainer.should_still_train
+            or getattr(trainer._increment_step, "__func__", None) is not RLTrainer._increment_step
             or _ORIGINAL_POCA_APPEND_UPDATE_BUFFER is not RLTrainer._append_to_update_buffer
             or getattr(trainer._append_to_update_buffer, "__func__", None)
                is not POCATrainer._append_to_update_buffer
@@ -3472,29 +3480,34 @@ def _try_complete_prepared_mc_cohort(trainer, trajectories, buffers, values,
             or provider.gamma != 1.0 or trainer.hyperparameters.lambd != 1.0
             or not all(item is not None for item in prepared_mc)
             or set(values) != {"extrinsic"} or set(baselines) != {"extrinsic"}):
-        return False
+        return "contract"
 
     lengths = [buffer.num_experiences for buffer in buffers]
     rows = sum(lengths)
     behavior = trajectories[0].behavior_id
+    # GhostTrainer forwards team-qualified behavior IDs unchanged, while
+    # POCA exposes the same trainable policy for each learning team. Batch
+    # the step update only when all IDs resolve to the identical policy.
+    policy = trainer.get_policy(behavior)
     if (not all(length > 0 and length == len(trajectory.steps)
-                and trajectory.behavior_id == behavior
                 and getattr(trajectory, "observed_team_tail", None) is not None
-                for trajectory, length in zip(trajectories, lengths))):
-        return False
+                for trajectory, length in zip(trajectories, lengths))
+            or any(trainer.get_policy(name) is not policy
+                   for name in {trajectory.behavior_id for trajectory in trajectories})):
+        return "trajectory_policy"
     end_step = trainer.get_step + rows
     summary = trainer._next_summary_step or trainer._get_next_interval_step(trainer.summary_freq)
     save = trainer._next_save_step or trainer._get_next_interval_step(
         trainer.trainer_settings.checkpoint_interval)
     if end_step >= min(summary, save) or end_step > trainer.get_max_steps:
-        return False
+        return "boundary"
 
     target = trainer.update_buffer
     before = target.num_experiences
     actions = getattr(target, "_bees_action_chunks", None) if before else []
     observations = getattr(target, "_bees_observation_chunks", None) if before else PreparedObservationChunks()
     if actions is None:
-        return False
+        return "action_cache"
     if observations is not None and observations.rows != before:
         observations = None
 
@@ -3509,7 +3522,7 @@ def _try_complete_prepared_mc_cohort(trainer, trajectories, buffers, values,
     base_keys = set(keys)
     expected_keys = base_keys.union(target_keys)
     if before and set(target.keys()) - excluded != expected_keys:
-        return False
+        return "schema"
 
     action_parts = []
     observation_parts = []
@@ -3526,12 +3539,12 @@ def _try_complete_prepared_mc_cohort(trainer, trajectories, buffers, values,
                 or any(key in buffer and len(buffer[key]) for key in target_keys)
                 or any(len(buffer[key]) != length for key in keys)
                 or any(len(field) != length for key, field in replacement.items() if key in base_keys)):
-            return False
+            return "staging"
         reward, ret = item[0]["extrinsic"], item[1]["extrinsic"]
         if (not isinstance(reward, np.ndarray) or reward.shape != (length,)
                 or reward.dtype != np.float32 or not isinstance(ret, np.ndarray)
                 or ret.shape != (length,) or ret.dtype != np.float32):
-            return False
+            return "reward_dtype"
         action_parts.append(action)
         observation_parts.append(part)
         replacements.append(replacement)
@@ -3543,11 +3556,11 @@ def _try_complete_prepared_mc_cohort(trainer, trajectories, buffers, values,
     if (value.shape != (rows,) or baseline.shape != (rows,)
             or value.dtype != np.float32 or baseline.dtype != np.float32
             or not np.isfinite(value).all() or not np.isfinite(baseline).all()):
-        return False
+        return "critic_values"
     returns = np.concatenate(return_parts)
     rewards = np.concatenate(reward_parts)
     if not np.isfinite(returns).all() or not np.isfinite(rewards).all():
-        return False
+        return "reward_nonfinite"
     value = np.ascontiguousarray(value)
     baseline = np.ascontiguousarray(baseline)
     advantages = returns - baseline
@@ -3687,7 +3700,7 @@ def _try_complete_prepared_mc_cohort(trainer, trajectories, buffers, values,
     else:
         spans = None
     target._bees_device_value_spans = spans
-    return True
+    return None
 
 
 def _poca_staged_focal_tensor(parts, size):
@@ -3971,8 +3984,9 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers, *, p
         batch_rewards = {name:provider.evaluate(merged)*provider.strength
                          for name,provider in trainer.optimizer.reward_signals.items()}
     with learner_stage("trajectory.complete_bookkeeping"):
-        cohort_completed = _try_complete_prepared_mc_cohort(
+        cohort_rejection = _try_complete_prepared_mc_cohort(
             trainer, trajectories, buffers, values, baselines, prepared_mc, device_values)
+        cohort_completed = cohort_rejection is None
         if not cohort_completed:
             offset = 0
             for trajectory_index, (trajectory, buffer) in enumerate(
@@ -4040,6 +4054,7 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers, *, p
         complete_seconds=complete_seconds,
         total_seconds=time.perf_counter() - batch_started,
         cohort_completed=cohort_completed,
+        cohort_rejection=cohort_rejection,
     )
 
 
