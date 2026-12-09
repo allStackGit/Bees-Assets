@@ -804,7 +804,7 @@ def _segmented_team_action_tables(teams,count,storage):
         for column in (0,1))
 
 
-def _shared_team_column_reductions(trajectories,storage,*,segmented=False):
+def _shared_team_column_reductions(trajectories,storage,*,segmented=False,team_plan=None):
     """One index plan for all four columns of the same team snapshot."""
     import numpy as np
     from mlagents.trainers.buffer import BufferKey,AgentBufferField
@@ -851,6 +851,8 @@ def _shared_team_column_reductions(trajectories,storage,*,segmented=False):
         return {}
     if count>np.iinfo(np.int32).max:
         raise ValueError("Shared team action table exceeds int32 addressing.")
+    if team_plan is not None:
+        team_plan.update(teams=teams,count=count,fields={})
     sample = next(iter(teams)).rows[0]
     borrowed = _segmented_team_action_tables(teams,count,storage) if segmented else None
     scalar_specs = specs[2:] if borrowed is not None else specs
@@ -875,6 +877,10 @@ def _shared_team_column_reductions(trajectories,storage,*,segmented=False):
             cursor += left
             indices[cursor:cursor+right] = ordinal[cut+1:stop]
             cursor += right
+        if team_plan is not None and type(fields[0]) is TeamColumnField:
+            # The observation field refers to the same boundary/exclusion
+            # stream. Publish its membership plan once for all five columns.
+            team_plan["fields"][id(references)] = (references,indices,lengths)
         for field,table in zip(fields,tables):
             restore = (_restore_segmented_group_action_field
                        if type(table) is _SegmentedActionTable else _restore_indexed_group_action_field)
@@ -883,7 +889,8 @@ def _shared_team_column_reductions(trajectories,storage,*,segmented=False):
     return reductions
 
 
-def _typed_action_reductions(payload,*,indexed_groups=False,storage=None,segmented=False):
+def _typed_action_reductions(payload,*,indexed_groups=False,storage=None,segmented=False,
+                             team_plan=None):
     import numpy as np
     from mlagents.trainers.buffer import BufferKey, AgentBufferField
 
@@ -893,7 +900,8 @@ def _typed_action_reductions(payload,*,indexed_groups=False,storage=None,segment
     numeric = storage is not None and storage.numeric_rewards
     if indexed_groups:
         if numeric:
-            reductions.update(_shared_team_column_reductions(trajectories,storage,segmented=segmented))
+            reductions.update(_shared_team_column_reductions(
+                trajectories,storage,segmented=segmented,team_plan=team_plan))
         for key,column,dtype in ((BufferKey.GROUP_CONTINUOUS_ACTION,2,np.float32),
                                  (BufferKey.GROUP_DISCRETE_ACTION,3,np.int64)):
             # The common local path already built both action maps and
@@ -1742,7 +1750,7 @@ def _restore_verified_compact_observation_field(field_type,state,table,indices,l
 
 
 def _typed_observation_reductions(payload, *, typed_fields=False, local_blocks=False,
-                                  native_metadata=False,storage=None):
+                                  native_metadata=False,storage=None,team_plan=None):
     """Discover each shared observation and its field index in one pass."""
     import numpy as np
     from mlagents.trainers.trajectory import ObsUtil, GroupObsUtil
@@ -1755,6 +1763,7 @@ def _typed_observation_reductions(payload, *, typed_fields=False, local_blocks=F
     identities = {}
     field_specs = []
     team_observation_ids = {}
+    common_team_rows = None
     empty = storage.empty if local_blocks and storage is not None else np.empty
 
     def register(row):
@@ -1771,7 +1780,39 @@ def _typed_observation_reductions(payload, *, typed_fields=False, local_blocks=F
         return identity
 
     def visit_field(field, grouped):
+        nonlocal common_team_rows
         shared = grouped and type(field) is TeamColumnField and field.column==0
+        if typed_fields and shared and team_plan:
+            common = team_plan["fields"].get(id(field.references))
+            if common is not None and common[0] is field.references:
+                if common_team_rows is None:
+                    # Translate the action table's canonical member IDs
+                    # to observation IDs once. A member can have the same
+                    # observation as another boundary; register preserves
+                    # the existing observation-identity deduplication.
+                    member_ids = np.empty(team_plan["count"],dtype=np.int32)
+                    width = None
+                    valid = True
+                    for team,start in team_plan["teams"].items():
+                        identities = [register(row[0]) for row in team.rows]
+                        for index,identity in enumerate(identities,start):
+                            if identity is None:
+                                valid = False
+                                member_ids[index] = -1
+                                continue
+                            row_width,row_index = identity
+                            if width is None:
+                                width = row_width
+                            valid = valid and row_width==width
+                            member_ids[index] = row_index
+                    common_team_rows = member_ids,width,valid
+                member_ids,width,valid = common_team_rows
+                if valid:
+                    _,indices,lengths = common
+                    refs = empty(len(indices),dtype=np.int32)
+                    np.take(member_ids,indices,out=refs)
+                    field_specs.append((field,width,refs,lengths))
+                    return
         eligible = (typed_fields and field and (shared or
                     (isinstance(field,list) and hasattr(field,"__dict__")
                      and (not grouped or all(type(group) in (list,TeamGroupRow) for group in field)))))
@@ -3414,13 +3455,15 @@ def encode_trajectory_frame(payload, *, typed_actions=False, typed_observations=
     reductions = {}
     if typed_actions or typed_observations:
         import io
+        team_plan = {} if typed_actions and typed_observation_fields and indexed_group_actions else None
         reductions = (_typed_action_reductions(payload,indexed_groups=indexed_group_actions,
-                                                storage=shared_storage,segmented=segmented)
+                                                storage=shared_storage,segmented=segmented,
+                                                team_plan=team_plan)
                       if typed_actions else {})
         if typed_observations:
             reductions.update(_typed_observation_reductions(
                 payload,typed_fields=typed_observation_fields,local_blocks=native_blocks,
-                native_metadata=native_metadata,storage=shared_storage))
+                native_metadata=native_metadata,storage=shared_storage,team_plan=team_plan))
 
     if numeric_enabled:
         numeric = _encode_local_numeric_publication(payload,reductions,shared_storage)
