@@ -1482,7 +1482,15 @@ def _poca_join_staged_column(chunks,key,*,dtype=None):
         return np.ascontiguousarray(arrays[0],dtype=dtype)
     result = np.empty((sum(map(len,arrays)),*arrays[0].shape[1:]),
                       dtype=np.result_type(*(array.dtype for array in arrays)) if dtype is None else dtype)
-    np.concatenate(arrays,axis=0,out=result,casting="unsafe")
+    from bees_native_observation_pack import copy_column_spans
+    def spans():
+        start = 0
+        for array in arrays:
+            end = start+len(array)
+            yield array,result[start:end]
+            start = end
+    if not copy_column_spans(spans()):
+        np.concatenate(arrays,axis=0,out=result,casting="unsafe")
     return result
 
 
@@ -2447,12 +2455,17 @@ def _poca_compact_group_action_cache(chunks,size,counts):
     discrete = np.empty((total,11),dtype=dtypes[1])
     continuous[0].fill(0)
     discrete[0].fill(0)
-    cursor = 1
-    for left,right in parts:
-        end = cursor+len(left)
-        continuous[cursor:end] = left
-        discrete[cursor:end] = right
-        cursor = end
+    def table_spans():
+        cursor = 1
+        for left,right in parts:
+            end = cursor+len(left)
+            yield left,continuous[cursor:end]
+            yield right,discrete[cursor:end]
+            cursor = end
+    from bees_native_observation_pack import copy_column_spans
+    if not copy_column_spans(table_spans()):
+        for array,destination in table_spans():
+            destination[:] = array
     return {"lookup":torch.from_numpy(lookup),
             "continuous":torch.from_numpy(continuous),
             "discrete":torch.from_numpy(discrete)}
@@ -5060,20 +5073,27 @@ def _build_poca_update_tensor_cache(optimizer, buffer, *, normalized_advantages=
                         for array in _poca_column_parts(part[1][key]))):
             widths = [_poca_column_parts(chunks[0][1][key])[0].shape[1] for key in log_keys]
             joined = np.empty((size,sum(widths)),dtype=np.float32)
-            start = 0
-            for count,fields,_ in chunks:
-                end = start+count
-                offset = 0
-                for key,width in zip(log_keys,widths):
-                    row = start
-                    for array in _poca_column_parts(fields[key]):
-                        stop = row+len(array)
-                        joined[row:stop,offset:offset+width] = array
-                        row = stop
-                    if row!=end:
-                        raise RuntimeError("Staged log probability column length changed.")
-                    offset += width
-                start = end
+            def log_probability_spans():
+                start = 0
+                for count,fields,_ in chunks:
+                    end = start+count
+                    offset = 0
+                    for key,width in zip(log_keys,widths):
+                        row = start
+                        for array in _poca_column_parts(fields[key]):
+                            stop = row+len(array)
+                            if stop>end:
+                                raise RuntimeError("Staged log probability column length changed.")
+                            yield array,joined[row:stop,offset:offset+width]
+                            row = stop
+                        if row!=end:
+                            raise RuntimeError("Staged log probability column length changed.")
+                        offset += width
+                    start = end
+            from bees_native_observation_pack import copy_column_spans
+            if not copy_column_spans(log_probability_spans()):
+                for array,destination in log_probability_spans():
+                    destination[:] = array
             old_log_probs = torch.from_numpy(joined)
         else:
             parts = [field_tensor(key,torch.float32) for key in log_keys]
