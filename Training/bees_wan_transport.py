@@ -4006,6 +4006,20 @@ class CollectorObservationChunk:
             self.used = used
             return [CollectorStoredObservation(self,i) for i in range(first,self.count)]
 
+    def append_dense(self,matrix):
+        from bees_native_observation_pack import retain_mapped_dense_rows
+        with self.lock:
+            if self.table is not None or self.count==self.ROWS:
+                return []
+            first = self.count
+            b = self.backing
+            rows = matrix[:self.ROWS-first]
+            end = retain_mapped_dense_rows(rows,b.offsets[first:first+len(rows)+1],
+                                           b.positions,b.values)
+            self.count += end
+            self.used = int(b.offsets[self.count])
+            return [CollectorStoredObservation(self,i) for i in range(first,self.count)]
+
     def seal(self):
         with self.lock:
             if self.table is None:
@@ -4037,6 +4051,27 @@ class CollectorObservationStore:
         for key in tuple(self.chunks):
             if key[0]==worker:
                 del self.chunks[key]
+
+    def retain_dense(self,identity,width,parts):
+        result = []
+        for matrix in parts:
+            if matrix.ndim!=2 or matrix.shape[1]!=width:
+                raise ValueError("Invalid dense observation width.")
+            first = 0
+            while first<len(matrix):
+                chunk = self.chunks.get(identity)
+                if chunk is None:
+                    chunk = self.chunks[identity] = CollectorObservationChunk(width,self.storage)
+                appended = chunk.append_dense(matrix[first:])
+                result.extend(appended)
+                first += len(appended)
+                if first<len(matrix):
+                    self.chunks.pop(identity,None)
+                    if not appended and chunk.count==0:
+                        raise ValueError("Dense observation exceeds fixed chunk capacity.")
+        with self.storage.lock:
+            self.storage.observation_retained_rows += len(result)
+        return result
 
     def retain(self,identity,width,records):
         counts = []
