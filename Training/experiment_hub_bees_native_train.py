@@ -2068,7 +2068,7 @@ def main():
     local_arenas_per_process=1
     adaptive_state={"baseline":None,"best_rate":None,"best_count":None,
                     "settled":False,"deadline":0.0,"last_resize":0.0,
-                    "memory_samples":{},"peak_ratio":0.0,"peak_vram":0.0,
+                    "peak_ratio":0.0,"peak_vram":0.0,
                     "vram_warning":False,"retry_at":0.0,
                     "direction":1,"start_count":None,"planned_targets":None,
                     "transition_started":None,"transition_seconds":0.0,
@@ -2384,7 +2384,31 @@ def main():
             log("[Bees adaptive collectors] GPU memory telemetry restored.",flush=True)
         stable=all(sample.get("env_count")==target and sample.get("local_env_count")==target
                    and sample.get("resize_in_progress") is False for sample,target in zip(samples,targets))
+        # Use actual collector/player footprints, not learner memory divided
+        # by the population. Keep a conservative fallback until a fresh,
+        # sufficiently complete process sample is available.
         estimated_cost=max(1,working_ratio*memory_limit/max(1,count))
+        if stable:
+            try:
+                report=json.loads((root/"memory-live.json").read_text())
+                roles=report["roles"]
+                players=roles["unity_player"]
+                actor_roles=[roles["collector"],players]
+                if "collector_child" in roles:
+                    actor_roles.append(roles["collector_child"])
+                if (report["job_id"]==job["job_id"]
+                        and 0<=now-report["sampled_monotonic"]<=45
+                        and report["sampled_monotonic"]>=state["last_resize"]
+                        and players["processes"]>=count
+                        and roles["collector"]["processes"]==collectors
+                        and all(row["pss_processes"]==row["processes"] and row["pss_bytes"]>0
+                                for row in actor_roles)):
+                    # Include all collector overhead and a launch allowance;
+                    # the separate cgroup check still protects actual RAM.
+                    estimated_cost=max(1,1.25*sum(row["pss_bytes"] for row in actor_roles)/count)
+            except (OSError,ValueError,KeyError,TypeError):
+                pass
+        state["estimated_player_bytes"]=int(estimated_cost)
 
         def memory_retry_ready():
             wanted=state.get("memory_retry_count")
@@ -2657,13 +2681,7 @@ def main():
             best=best_population(rates)
             peak=state["peak_ratio"]
             peak_vram=state["peak_vram"]
-            memory_samples=state["memory_samples"]
-            memory_samples[count]=max(memory_samples.get(count,0.0),peak*memory_limit)
-            slopes=[(memory_samples[count]-value)/(count-other)
-                    for other,value in memory_samples.items()
-                    if other<count and memory_samples[count]>value]
-            marginal=max(slopes,default=memory_samples[count]/count)
-            room=int(max(0,min(ram_room,ram_budget-memory_samples[count]))/max(marginal,1))
+            room=int(max(0,min(ram_room,ram_budget-peak*memory_limit))/estimated_cost)
             upper=min(64*collectors,count+room)
             log(f"[Bees adaptive bootstrap] envs={count} experience_supply_rows_per_second={rate:.2f} "
                   f"peak_ram={peak:.1%} peak_vram={peak_vram:.1%}",flush=True)
@@ -2766,15 +2784,10 @@ def main():
         state.update(baseline=None,peak_ratio=0.0,peak_vram=0.0)
         if rate<=0 or utilization<0 or update_rate<0:
             return
-        # Measure peak memory at each stable topology; estimate marginal RAM
-        # cost from actual observations instead of assuming linear scaling.
-        memory_samples=state["memory_samples"]
-        memory_samples[count]=max(memory_samples.get(count,0.0),peak*memory_limit)
-        slopes=[(memory_samples[count]-value)/(count-other)
-                for other,value in memory_samples.items() if other<count and memory_samples[count]>value]
-        marginal=max(slopes,default=memory_samples[count]/count)
-        headroom=max(0,min(ram_room,ram_budget-memory_samples[count]))
-        room=int(headroom/max(marginal,1))
+        # Bound growth by both current headroom and this trial's observed
+        # non-reservoir peak. Historical learner peaks are not player costs.
+        headroom=max(0,min(ram_room,ram_budget-peak*memory_limit))
+        room=int(headroom/estimated_cost)
         log(f"[Bees adaptive sample] envs={count} completed_minibatches_per_second={completed_rate:.2f} "
               f"sustainable_minibatches_per_second={rate:.2f} fresh_experience_sps={supply_rate:.2f} "
               f"updates_per_hour={update_rate*3600:.2f} cpu={utilization:.1%} "
@@ -3194,6 +3207,8 @@ def main():
                 seen.add(proc.pid)
                 row=roles.setdefault(role,{"processes":0,"rss_bytes":0,
                     "pss_bytes":0,"pss_processes":0,"threads":0,
+                    "anon_pss_bytes":0,"shmem_pss_bytes":0,"file_pss_bytes":0,
+                    "pss_breakdown_processes":0,
                     "thread_sample_processes":0,"cpu_sample_processes":0,
                     "cpu_delta_seconds":0.0,"user_delta_seconds":0.0,
                     "system_delta_seconds":0.0,"voluntary_switch_delta":0,
@@ -3318,14 +3333,32 @@ def main():
                     except (OSError,ValueError,TypeError,KeyError,psutil.Error):
                         pass
                 try:
-                    info=proc.memory_full_info()
-                    row["rss_bytes"]+=int(info.rss)
-                    pss=getattr(info,"pss",None)
-                    if pss is not None:
-                        row["pss_bytes"]+=int(pss)
-                        row["pss_processes"]+=1
-                except (psutil.Error,OSError):
-                    pass
+                    # Linux already provides a single rollup for proportional
+                    # memory. Report its categories without a second smaps scan.
+                    fields={}
+                    for line in Path(f"/proc/{proc.pid}/smaps_rollup").read_text().splitlines():
+                        key,_,value=line.partition(":")
+                        if key in ("Rss","Pss","Pss_Anon","Pss_Shmem","Pss_File"):
+                            fields[key]=int(value.split()[0])*1024
+                    rss,pss=fields["Rss"],fields["Pss"]
+                    row["rss_bytes"]+=rss
+                    row["pss_bytes"]+=pss
+                    row["pss_processes"]+=1
+                    if all(key in fields for key in ("Pss_Anon","Pss_Shmem","Pss_File")):
+                        row["anon_pss_bytes"]+=fields["Pss_Anon"]
+                        row["shmem_pss_bytes"]+=fields["Pss_Shmem"]
+                        row["file_pss_bytes"]+=fields["Pss_File"]
+                        row["pss_breakdown_processes"]+=1
+                except (OSError,ValueError,KeyError,IndexError):
+                    try:
+                        info=proc.memory_full_info()
+                        row["rss_bytes"]+=int(info.rss)
+                        pss=getattr(info,"pss",None)
+                        if pss is not None:
+                            row["pss_bytes"]+=int(pss)
+                            row["pss_processes"]+=1
+                    except (psutil.Error,OSError):
+                        pass
 
             # Sample owned roots first; then group descendants by executable
             # identity without recording command lines or credentials.
@@ -3388,6 +3421,7 @@ def main():
                 "bootstrap_complete":adaptive_state["bootstrap_done"],
                 "measured_route":adaptive_state["measured_route"],
                 "transition_seconds":adaptive_state["transition_seconds"],
+                "estimated_player_bytes":adaptive_state.get("estimated_player_bytes"),
                 "memory":adaptive_state.get("memory")}
             share,overflow_count=decode_gpu_route(gpu_trial["count"])
             gpu={"enabled":overflow_route is not None,
