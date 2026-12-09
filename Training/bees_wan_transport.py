@@ -4163,15 +4163,27 @@ class CollectorObservationStore:
             chunk.seal()
             self.previous_producers[identity] = self.producers.pop(identity)
             chunk = None
-        if chunk is None and identity not in self.producer_disabled:
-            self.producer_serial += 1
-            try:
-                chunk = CollectorObservationChunk(7743,self.storage,producer_token=self.producer_serial)
-            except (OSError,MemoryError):
-                self.producer_disabled.add(identity)
-            else:
-                self.producers[identity] = chunk
-        memory.set_observation_chunk(identity[1],None if chunk is None else chunk.producer_descriptor)
+        if chunk is None:
+            self.offer_chunk(identity,memory)
+
+    def offer_chunk(self,identity,memory):
+        # A new player has not started producing observations yet; an
+        # existing player is parked at its boundary. Both can receive
+        # their next writable chunk without a temporary bitmap record.
+        if identity in self.producers:
+            return
+        if identity in self.producer_disabled:
+            memory.set_observation_chunk(identity[1],None)
+            return
+        self.producer_serial += 1
+        try:
+            chunk = CollectorObservationChunk(7743,self.storage,producer_token=self.producer_serial)
+        except (OSError,MemoryError):
+            self.producer_disabled.add(identity)
+            memory.set_observation_chunk(identity[1],None)
+            return
+        self.producers[identity] = chunk
+        memory.set_observation_chunk(identity[1],chunk.producer_descriptor)
 
     def retain_dense(self,identity,width,parts):
         result = []

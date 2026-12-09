@@ -5908,9 +5908,18 @@ class ActorSession:
             raise RuntimeError("Tagged arena transport requires a headless lightweight communicator.")
         if lightweight:
             from bees_lightweight_unity_communicator import create_manager
+            storage = self.client._collector_shared_storage
+            observation_store = None
+            if (tagged == "1" and self._local_inference is not None
+                    and storage is not None and storage.reusable
+                    and self.session.get("local_segmented_observations") is True
+                    and self.client._native_block_trajectory_observations):
+                from bees_wan_transport import CollectorObservationStore
+                observation_store = CollectorObservationStore(storage)
             self.manager = create_manager(factory, options, self.env_count,
                                           WORKER_TIMER_SAMPLE_STEPS,
-                                          arena_count=self.arenas_per_process if tagged == "1" else 0)
+                                          arena_count=self.arenas_per_process if tagged == "1" else 0,
+                                          observation_store=observation_store)
             print("[Bees WAN actor] Using " + ("tagged arena" if tagged == "1" else "lightweight")
                   + " spawned Unity communicators.", flush=True)
         else:
@@ -6043,13 +6052,7 @@ class ActorSession:
             self.manager.step_queue.inference_only_behaviors = frozenset(
                 behavior for behavior,manager in self.manager.agent_managers.items()
                 if getattr(manager,"_direct_prepared",False) and not manager._retain_training)
-        storage = self.client._collector_shared_storage
-        if (self._local_inference is not None and storage is not None and storage.reusable
-                and self.session.get("local_segmented_observations") is True
-                and self.client._native_block_trajectory_observations
-                and hasattr(self.manager.step_queue,"observation_store")):
-            from bees_wan_transport import CollectorObservationStore
-            self.manager.step_queue.observation_store = CollectorObservationStore(storage)
+        if getattr(self.manager.step_queue,"observation_store",None) is not None:
             self.manager.step_queue.stored_behaviors = frozenset(
                 behavior for behavior,manager in self.manager.agent_managers.items()
                 if getattr(manager,"_direct_prepared",False) and manager._retain_training)

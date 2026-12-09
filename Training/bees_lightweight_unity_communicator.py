@@ -1006,7 +1006,7 @@ def communicator(conn, steps, factory_bytes, worker_id, engine_config,
                 steps.close()
 
 
-def create_manager(factory, options, count, timer_interval, *, arena_count=0):
+def create_manager(factory, options, count, timer_interval, *, arena_count=0, observation_store=None):
     # This function runs only in the collector. Do not move these imports
     # to module scope: spawn imports this module in the communicator too.
     from typing import NamedTuple
@@ -1058,7 +1058,7 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0):
             self.action_memory = {}
             self.mapped_specs = {}
             self.inference_only_behaviors = frozenset()
-            self.observation_store = None
+            self.observation_store = observation_store
             self.stored_behaviors = frozenset()
             self.connections = {}
             self.ready = deque()
@@ -1080,8 +1080,12 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0):
             try:
                 if arena_count and inference and sys.platform.startswith("linux"):
                     from bees_arena_shared_actions import ActionMemory
-                    self.action_memory[worker_id] = ActionMemory.create(Path(inference).parent, arena_count)
+                    memory = self.action_memory[worker_id] = ActionMemory.create(Path(inference).parent, arena_count)
+                    if self.observation_store is not None:
+                        for arena in range(arena_count):
+                            self.observation_store.offer_chunk((worker_id,arena),memory)
             except BaseException:
+                self.retire_action_memory(worker_id)
                 reader.close()
                 writer.close()
                 raise
