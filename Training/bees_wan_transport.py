@@ -1471,6 +1471,16 @@ class CollectorSharedStorage:
         with self.lock:
             self.quarantined.update(self.fixed[slot] for slot in slots)
 
+    def quarantine_frame(self,frame):
+        import os
+        slots = []
+        for fd in frame.fds:
+            info = os.fstat(fd)
+            slot = self.identities.get((info.st_dev,info.st_ino))
+            if slot is not None:
+                slots.append(slot)
+        self.quarantine(slots)
+
     @staticmethod
     def _file(size):
         import os,fcntl

@@ -3719,7 +3719,15 @@ class BrokerClient:
 
     def encoding_snapshot(self):
         with self._encoding_lock:
-            return dict(self._encoding_totals)
+            result = dict(self._encoding_totals)
+        storage = self._collector_shared_storage
+        if storage is not None:
+            with storage.lock:
+                result.update(collector_storage_pool_slots=len(storage.fixed),
+                              collector_storage_pool_reuses_total=storage.reuses,
+                              collector_storage_spills_total=storage.spills,
+                              collector_storage_quarantined_slots=len(storage.quarantined))
+        return result
 
     def _check_upload_demand(self, payload):
         # A separate RTT on every upload penalizes a healthy WAN. Use the
@@ -3847,7 +3855,13 @@ class BrokerClient:
                 if not conn.poll(self.timeout):
                     raise TimeoutError("Local trajectory acknowledgment timed out.")
                 status,detail=conn.recv()
-        except (EOFError,OSError) as exc:
+        except (EOFError,OSError,ValueError) as exc:
+            # A socket scatter request can fail after its descriptor
+            # transfer but before the receiver has mapped every extent.
+            # A subsequent successful retry cannot retire that earlier
+            # uncertain publication. Never recycle its pooled slots.
+            if route=="scatter" and storage is not None:
+                storage.quarantine_frame(frame)
             self._close_upload_connection()
             raise BrokerUnavailable("Local trajectory broker unavailable.") from exc
         finally:

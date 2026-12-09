@@ -1176,7 +1176,11 @@ class EventProgress:
                     ("upload_inflight_requests","count"),
                     ("raw_upload_requests_total","count"),("compressed_upload_requests_total","count"),
                     ("upload_serialized_bytes_total","count"),("upload_wire_bytes_total","count"),
-                    ("local_shared_upload_requests_total","count"),("local_shared_upload_bytes_total","count"),
+                    ("local_shared_upload_requests_total","count"),("local_shared_upload_bytes_total","bytes"),
+                    ("local_scatter_upload_requests_total","count"),("local_mailbox_upload_requests_total","count"),
+                    ("local_slab_upload_requests_total","count"),
+                    ("collector_storage_pool_slots","count"),("collector_storage_pool_reuses_total","count"),
+                    ("collector_storage_spills_total","count"),("collector_storage_quarantined_slots","count"),
                     ("upload_deferred_batches","count"),("upload_deferred_batches_total","count"),
                     ("upload_blocked_workers","count"),
                 ):
