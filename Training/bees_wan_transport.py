@@ -615,6 +615,48 @@ def _restore_learner_indexed_group_action_field(field_type,state,table,indices,l
     return _restore_learner_typed_action_field(field_type,state,table[indices],lengths)
 
 
+# Limit the number of independently addressed spans per publication.
+# Highly fragmented/legacy cohorts still use the contiguous team table.
+_MAX_SEGMENTED_ACTION_PARTS = 2048
+
+
+class _SegmentedActionTable:
+    """Logical team rows referencing immutable, already retained action spans."""
+    def __init__(self,parts,owners,local):
+        import numpy as np
+        if (type(parts) is not tuple or not 0<len(parts)<=_MAX_SEGMENTED_ACTION_PARTS
+                or any(type(p) is not np.ndarray or p.ndim!=2 or not len(p)
+                       or p.shape[1]!=11 or not p.flags.c_contiguous
+                       or p.dtype not in (np.dtype(np.float32),np.dtype(np.int64))
+                       or p.dtype!=parts[0].dtype for p in parts)
+                or any(type(a) is not np.ndarray or a.ndim!=1 or a.dtype!=np.int32
+                       or not a.flags.c_contiguous or not a.flags.aligned
+                       for a in (owners,local))
+                or not len(owners) or owners.shape!=local.shape
+                or owners.min()<0 or owners.max()>=len(parts) or local.min()<0):
+            raise ValueError("Invalid segmented action table.")
+        sizes = np.asarray([len(p) for p in parts],dtype=np.int64)
+        if np.any(local>=sizes[owners]):
+            raise ValueError("Invalid segmented action row.")
+        self.parts,self.owners,self.local = parts,owners,local
+        self.shape = (len(owners),11)
+        self.dtype = parts[0].dtype
+
+    def __len__(self):
+        return len(self.owners)
+
+    def __getitem__(self,index):
+        import numpy as np
+        owners,local = self.owners[index],self.local[index]
+        if np.ndim(owners)==0:
+            return self.parts[int(owners)][int(local)]
+        result = np.empty((*owners.shape,11),dtype=self.dtype)
+        for owner in np.unique(owners):
+            selected = owners==owner
+            result[selected] = self.parts[int(owner)][local[selected]]
+        return result
+
+
 class _IndexedActionRows:
     """Read-only logical group action rows over the shared team table."""
     def __init__(self,table,indices):
@@ -634,12 +676,30 @@ class _IndexedActionRows:
         return np.asarray(value,dtype=dtype)
 
     def write_padded(self,lengths,destination):
-        from bees_native_observation_pack import pad_indexed_action_rows
-        pad_indexed_action_rows(self.table,self.indices,lengths,destination)
+        if isinstance(self.table,_SegmentedActionTable):
+            from bees_native_observation_pack import pad_segmented_action_rows
+            pad_segmented_action_rows(self.table.parts,self.table.owners,self.table.local,
+                                      self.indices,lengths,destination)
+        else:
+            from bees_native_observation_pack import pad_indexed_action_rows
+            pad_indexed_action_rows(self.table,self.indices,lengths,destination)
 
 
 def _restore_local_indexed_group_action_field(field_type,state,table,indices,lengths):
     _validate_indexed_group_action(field_type,state,table,indices,lengths)
+    return TypedActionField(_IndexedActionRows(table,indices),lengths,
+                            padding_value=state.get("padding_value",0))
+
+
+def _restore_segmented_group_action_field(field_type,state,table,indices,lengths):
+    import numpy as np
+    if (type(table) is not _SegmentedActionTable
+            or type(indices) is not np.ndarray or indices.ndim!=1
+            or indices.dtype!=np.int32 or not indices.flags.c_contiguous
+            or not indices.flags.aligned or lengths is None
+            or (len(indices) and (indices.min()<0 or indices.max()>=len(table)))):
+        raise ValueError("Invalid segmented group action references.")
+    _admit_typed_action_field(field_type,state,indices,lengths)
     return TypedActionField(_IndexedActionRows(table,indices),lengths,
                             padding_value=state.get("padding_value",0))
 
@@ -697,7 +757,44 @@ def _indexed_group_action_reductions(trajectories,key,column,dtype,storage):
     return reductions
 
 
-def _shared_team_column_reductions(trajectories,storage):
+def _segmented_team_action_tables(teams,count,storage):
+    """Borrow only initialized ranges from original focal action banks.
+
+    A bank is append-only. Its retained row references pin the allocation;
+    the inclusive range between referenced rows has already been written.
+    Do not publish unused capacity or reconstruct action values.
+    """
+    import numpy as np
+    spans = {}
+    owners = storage.empty(count,dtype=np.int32)
+    local = storage.empty(count,dtype=np.int32)
+    for team,start in teams.items():
+        for index,status in enumerate(team.rows,start):
+            ref = status[5] if len(status)>5 else None
+            if ref is None:
+                return None
+            arrays,row = ref
+            key = id(arrays)
+            span = spans.get(key)
+            if span is None:
+                if len(spans)>=_MAX_SEGMENTED_ACTION_PARTS:
+                    return None
+                span = spans[key] = [arrays,row,row+1,len(spans)]
+            elif row<span[1]:
+                span[1] = row
+            elif row>=span[2]:
+                span[2] = row+1
+            owners[index],local[index] = span[3],row
+    if sum(hi-lo for _,lo,hi,_ in spans.values())>max(128,4*count):
+        return None
+    starts = np.asarray([span[1] for span in spans.values()],dtype=np.int32)
+    local -= starts[owners]
+    return tuple(_SegmentedActionTable(
+        tuple(arrays[column][lo:hi] for arrays,lo,hi,_ in spans.values()),owners,local)
+        for column in (0,1))
+
+
+def _shared_team_column_reductions(trajectories,storage,*,segmented=False):
     """One index plan for all four columns of the same team snapshot."""
     import numpy as np
     from mlagents.trainers.buffer import BufferKey,AgentBufferField
@@ -745,12 +842,15 @@ def _shared_team_column_reductions(trajectories,storage):
     if count>np.iinfo(np.int32).max:
         raise ValueError("Shared team action table exceeds int32 addressing.")
     sample = next(iter(teams)).rows[0]
-    tables = tuple(storage.empty((count,*np.shape(sample[column])),dtype=dtype)
-                   for _,column,dtype in specs)
+    borrowed = _segmented_team_action_tables(teams,count,storage) if segmented else None
+    scalar_specs = specs[2:] if borrowed is not None else specs
+    copied = tuple(storage.empty((count,*np.shape(sample[column])),dtype=dtype)
+                   for _,column,dtype in scalar_specs)
     for team,start in teams.items():
         stop = start+len(team.rows)
-        for table,(_,column,_) in zip(tables,specs):
+        for table,(_,column,_) in zip(copied,scalar_specs):
             table[start:stop] = [row[column] for row in team.rows]
+    tables = (*borrowed,*copied) if borrowed is not None else copied
     ordinal = np.arange(count,dtype=np.int32)
     reductions = {}
     for fields,references,lengths,total in selected:
@@ -766,12 +866,14 @@ def _shared_team_column_reductions(trajectories,storage):
             indices[cursor:cursor+right] = ordinal[cut+1:stop]
             cursor += right
         for field,table in zip(fields,tables):
-            reductions[id(field)] = (_restore_indexed_group_action_field,
+            restore = (_restore_segmented_group_action_field
+                       if type(table) is _SegmentedActionTable else _restore_indexed_group_action_field)
+            reductions[id(field)] = (restore,
                 (AgentBufferField,{"padding_value":field.padding_value},table,indices,lengths))
     return reductions
 
 
-def _typed_action_reductions(payload,*,indexed_groups=False,storage=None):
+def _typed_action_reductions(payload,*,indexed_groups=False,storage=None,segmented=False):
     import numpy as np
     from mlagents.trainers.buffer import BufferKey, AgentBufferField
 
@@ -781,7 +883,7 @@ def _typed_action_reductions(payload,*,indexed_groups=False,storage=None):
     numeric = storage is not None and storage.numeric_rewards
     if indexed_groups:
         if numeric:
-            reductions.update(_shared_team_column_reductions(trajectories,storage))
+            reductions.update(_shared_team_column_reductions(trajectories,storage,segmented=segmented))
         for key,column,dtype in ((BufferKey.GROUP_CONTINUOUS_ACTION,2,np.float32),
                                  (BufferKey.GROUP_DISCRETE_ACTION,3,np.int64)):
             # The common local path already built both action maps and
@@ -2760,7 +2862,8 @@ def _local_prepared_field_keys():
 
 _LOCAL_FIELD_CODES = {_restore_typed_action_field:1,_restore_chunked_action_field:2,
                       _restore_indexed_group_action_field:3,
-                      _restore_typed_observation_field:4}
+                      _restore_typed_observation_field:4,
+                      _restore_segmented_group_action_field:6}
 
 
 class _LocalPublicationWriter:
@@ -2773,6 +2876,7 @@ class _LocalPublicationWriter:
         self.chunks = []
         self.arrays = {}
         self.tables = {}
+        self.action_tables = {}
 
     def u8(self,value):
         self.data.append(value)
@@ -2908,6 +3012,20 @@ class _LocalPublicationWriter:
         else:
             raise _UnsupportedLocalPublication()
 
+    def action_table(self,value):
+        entry = self.action_tables.get(id(value))
+        if entry is not None:
+            self.u32(entry[0])
+            return
+        index = len(self.action_tables)
+        self.action_tables[id(value)] = index,value
+        self.u32(index)
+        self.u32(len(value.parts))
+        for part in value.parts:
+            self.array(part)
+        self.array(value.owners)
+        self.array(value.local)
+
     def row(self,row,reductions):
         if row is None:
             self.u8(0)
@@ -2947,6 +3065,10 @@ class _LocalPublicationWriter:
             self.u32(len(values[0]))
             for array in values[0]:
                 self.array(array)
+        elif code==6:
+            self.action_table(values[0])
+            self.array(values[1])
+            self.array(values[2])
         elif code==4:
             self.table(values[0])
             self.array(values[1])
@@ -3006,6 +3128,7 @@ class _LocalPublicationReader:
         self.external = iter(data.buffers)
         self.arrays = [None]
         self.tables = []
+        self.action_tables = []
 
     def take(self,count):
         end = self.pos+count
@@ -3139,6 +3262,17 @@ class _LocalPublicationReader:
         self.tables[index] = value
         return value
 
+    def action_table(self):
+        index = self.u32()
+        if index<len(self.action_tables):
+            return self.action_tables[index]
+        if index!=len(self.action_tables) or index>=_MAX_SCATTER_EXTENTS:
+            raise ValueError("Invalid segmented action table reference.")
+        parts = tuple(self.array() for _ in range(self.count(_MAX_SEGMENTED_ACTION_PARTS)))
+        value = _SegmentedActionTable(parts,self.array(),self.array())
+        self.action_tables.append(value)
+        return value
+
     def row(self):
         if not self.flag():
             return None
@@ -3155,6 +3289,12 @@ class _LocalPublicationReader:
         if code==3:
             return _restore_local_indexed_group_action_field(
                 field_type,state,self.array(),self.array(),self.array())
+        if code==6 and key in (keys[11],keys[12]):
+            table,indices,lengths = self.action_table(),self.array(),self.array()
+            expected = self.np.dtype(self.np.float32 if key==keys[11] else self.np.int64)
+            if table.dtype!=expected:
+                raise ValueError("Segmented group action dtype differs from field.")
+            return _restore_segmented_group_action_field(field_type,state,table,indices,lengths)
         if code==4:
             table,indices,lengths = self.table(),self.array(),self.array()
             if self.flag():
@@ -3240,24 +3380,40 @@ def encode_trajectory_frame(payload, *, typed_actions=False, typed_observations=
                             typed_observation_fields=False, local_frame=False,
                             native_blocks=None,native_metadata=False,aligned_buffers=False,
                             local_slab=False,shared_storage=None,indexed_group_actions=False,
-                            local_numeric=False):
+                            local_numeric=False,segmented_group_actions=False):
     if native_blocks is None:
         native_blocks = local_frame
+    numeric_enabled = (local_numeric and local_frame and shared_storage is not None
+                       and typed_actions and typed_observations and typed_observation_fields)
+    segmented = (numeric_enabled and segmented_group_actions and indexed_group_actions
+                 and shared_storage.reusable and shared_storage.numeric_rewards)
     reductions = {}
     if typed_actions or typed_observations:
         import io
         reductions = (_typed_action_reductions(payload,indexed_groups=indexed_group_actions,
-                                                storage=shared_storage) if typed_actions else {})
+                                                storage=shared_storage,segmented=segmented)
+                      if typed_actions else {})
         if typed_observations:
             reductions.update(_typed_observation_reductions(
                 payload,typed_fields=typed_observation_fields,local_blocks=native_blocks,
                 native_metadata=native_metadata,storage=shared_storage))
 
-    if (local_numeric and local_frame and shared_storage is not None
-            and typed_actions and typed_observations and typed_observation_fields):
+    if numeric_enabled:
         numeric = _encode_local_numeric_publication(payload,reductions,shared_storage)
         if numeric is not None:
             return numeric
+        if segmented and any(fn is _restore_segmented_group_action_field
+                             for fn,_ in reductions.values()):
+            # The numeric manifest has independent descriptor/size limits.
+            # Fall back to the original team-table format and try numeric
+            # publication again before resorting to pickle. Never leak a
+            # numeric-only field into a stock or older wire decoder.
+            trajectories = [t for t in payload.get("trajectories",())
+                            if isinstance(t,PreparedPocaTrajectory)]
+            reductions.update(_shared_team_column_reductions(trajectories,shared_storage))
+            numeric = _encode_local_numeric_publication(payload,reductions,shared_storage)
+            if numeric is not None:
+                return numeric
 
     def pack_metadata(small_extents):
         chunks = []
