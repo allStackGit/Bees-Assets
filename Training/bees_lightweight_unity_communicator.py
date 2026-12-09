@@ -333,7 +333,7 @@ class _SharedArenaObservations:
             return tuple(data for _,data in self.rows)
         return None
 
-    def unpack(self, memory, boundary):
+    def unpack(self, memory, boundary, store=None, identity=None):
         import numpy as np
         if memory is None:
             raise RuntimeError("Shared observation arrived without its player mapping.")
@@ -361,8 +361,10 @@ class _SharedArenaObservations:
         if references and all(kind=="compact" and bytes(data[:4])==b"BBO2"
                               for kind,data in rows):
             from bees_wan_transport import CollectorBitmapObservation
-            retained = [CollectorBitmapObservation(_PackedArenaObservations.WIDTH,data)
-                        for _,data in rows]
+            retained = (store.retain(identity,_PackedArenaObservations.WIDTH,
+                                     [data for _,data in rows]) if store is not None
+                        else [CollectorBitmapObservation(_PackedArenaObservations.WIDTH,data)
+                              for _,data in rows])
             return _RetainedObservationBatch(retained),retained
         packed=_PackedArenaObservations.from_rows(rows)
         if references and all((kind=="compact" and bytes(data[:4])==b"BBO2")
@@ -372,7 +374,8 @@ class _SharedArenaObservations:
         return packed.unpack()
 
 
-def _restore_arena_observations(payload, memory=None, boundary=None, inference_only=()):
+def _restore_arena_observations(payload, memory=None, boundary=None, inference_only=(),
+                                store=None, worker=None, stored_behaviors=()):
     result, _, _ = payload
     for behavior,(decision,terminal) in result.items():
         for steps in (decision,terminal):
@@ -383,7 +386,9 @@ def _restore_arena_observations(payload, memory=None, boundary=None, inference_o
                     if behavior in inference_only and references and memory is not None:
                         steps.obs[index] = _InferenceOnlyObservationBatch(matrix,memory,boundary,len(steps))
                     else:
-                        steps.obs[index], packed[index] = matrix.unpack(memory, boundary)
+                        steps.obs[index], packed[index] = matrix.unpack(
+                            memory,boundary,store if behavior in stored_behaviors else None,
+                            (worker,boundary.arena))
                     if steps is decision and len(steps.obs)==1 and references:
                         steps._bees_mapped_observations = (
                             memory.path.name,boundary.arena,references)
@@ -1007,6 +1012,8 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0):
             self.action_memory = {}
             self.mapped_specs = {}
             self.inference_only_behaviors = frozenset()
+            self.observation_store = None
+            self.stored_behaviors = frozenset()
             self.connections = {}
             self.ready = deque()
             self.local = deque()
@@ -1047,6 +1054,8 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0):
 
         def retire_action_memory(self, worker_id):
             self.mapped_specs.pop(worker_id,None)
+            if self.observation_store is not None:
+                self.observation_store.retire(worker_id)
             memory = self.action_memory.pop(worker_id, None)
             if memory is not None:
                 memory.close()
@@ -1130,7 +1139,8 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0):
                             request = memory.read_mapped_request(boundary)
                             result = decode_direct_arena_rows(request,self.mapped_specs[worker_id])
                             frame = _restore_arena_observations((result,tree,stats),memory,boundary,
-                                                               self.inference_only_behaviors)
+                                self.inference_only_behaviors,self.observation_store,
+                                worker_id,self.stored_behaviors)
                         else:
                             boundary, frame = decode_arena_step_packet(
                                 kind, packet, current[1], generation, arena_count,memory)

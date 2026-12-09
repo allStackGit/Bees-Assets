@@ -834,6 +834,74 @@ class _BlockObservationTable(_TypedObservationTable):
         return _BlockWireObservationRow(self._row_backing,index)
 
 
+class _SegmentedObservationTable(_TypedObservationTable):
+    """Logical upload row IDs over immutable, collector-written block chunks."""
+    _bees_segmented_table = True
+
+    def __init__(self,width,parts,owners,rows):
+        import numpy as np
+        if (type(parts) is not tuple or not parts
+                or any(type(p) is not _BlockObservationTable or p.width!=width for p in parts)
+                or type(owners) is not np.ndarray or owners.dtype!=np.int32
+                or owners.ndim!=1 or not owners.flags.c_contiguous
+                or type(rows) is not np.ndarray or rows.dtype!=np.int32
+                or rows.shape!=owners.shape or not rows.flags.c_contiguous
+                or not len(rows) or owners.min()<0 or owners.max()>=len(parts)):
+            raise ValueError("Invalid segmented observation table.")
+        counts = np.empty(len(rows),dtype=np.int64)
+        for owner,part in enumerate(parts):
+            selected = np.flatnonzero(owners==owner)
+            ids = rows[selected]
+            if not len(ids) or ids.min()<0 or ids.max()>=part.row_count:
+                raise ValueError("Invalid segmented observation row.")
+            counts[selected] = part.offsets[ids+1]-part.offsets[ids]
+        self.width,self.parts,self.owners,self.rows = width,parts,owners,rows
+        self.offsets = np.empty(len(rows)+1,dtype=np.int64)
+        self.offsets[0] = 0
+        np.cumsum(counts,out=self.offsets[1:])
+        self.static_metadata = None
+
+    @property
+    def nbytes(self):
+        return (sum(p.offsets.nbytes+p.positions.nbytes+p.values.nbytes for p in self.parts)
+                +self.owners.nbytes+self.rows.nbytes+self.offsets.nbytes)
+
+    def __reduce_ex__(self,protocol):
+        return type(self),(self.width,self.parts,self.owners,self.rows)
+
+    def row(self,index):
+        if type(index) is not int or not 0<=index<self.row_count:
+            raise ValueError("Invalid segmented observation reference.")
+        return self.parts[int(self.owners[index])].row(int(self.rows[index]))
+
+    def compact_rows(self,indices):
+        return [self.row(index) for index in indices.tolist()]
+
+    def pool(self,ids,max_bytes,require_savings=False):
+        import numpy as np
+        from mlagents.torch_utils import torch
+        from bees_poca_compact_observations import CompactObservationPool,SegmentedCompactObservationPool
+        ids = np.asarray(ids,dtype=np.int64)
+        counts = self.offsets[ids+1]-self.offsets[ids]
+        size = (len(ids)+1)*8+int(counts.sum())*130+128
+        if size>max_bytes or (require_savings and size*4>len(ids)*self.width*12):
+            return None
+        owners,local = np.unique(self.owners[ids],return_inverse=True)
+        pools = []
+        for owner in owners:
+            part = self.parts[int(owner)]
+            # Arrays are backed by private receiver mappings. Cache the
+            # physical pool on its table, not on the logical selection.
+            pool = getattr(part,"_bees_physical_pool",None)
+            if pool is None:
+                candidate = CompactObservationPool(part.width,part.offsets,part.positions,
+                    torch.from_numpy(part.values if part.values.flags.writeable else part.values.copy()))
+                pool = part.__dict__.setdefault("_bees_physical_pool",candidate)
+            pools.append(pool)
+        return SegmentedCompactObservationPool(pools,local.astype(np.int32,copy=False),
+                                               self.rows[ids],counts)
+
+
 def _restore_verified_block_observation_table(width,offsets,positions,values,metadata=None):
     table = _BlockObservationTable.__new__(_BlockObservationTable)
     table.width,table.offsets,table.positions,table.values = width,offsets,positions,values
@@ -1053,7 +1121,7 @@ def _admit_typed_observation(table, index):
     # Construction of the table already validates every bitmap and value
     # extent. Check each reference without creating a row object or two
     # memoryviews which admission would immediately discard.
-    if type(table) not in (_TypedObservationTable,_BlockObservationTable) or type(index) is not int or not 0 <= index < table.row_count:
+    if type(table) not in (_TypedObservationTable,_BlockObservationTable,_SegmentedObservationTable) or type(index) is not int or not 0 <= index < table.row_count:
         raise ValueError("Invalid typed observation row index.")
     return None
 
@@ -1122,7 +1190,7 @@ def _validate_observation_field(field_type, state, table, indices, lengths):
     from mlagents.trainers.buffer import AgentBufferField
 
     if (not isinstance(field_type, type) or not issubclass(field_type, AgentBufferField)
-            or not isinstance(state, dict) or type(table) not in (_TypedObservationTable,_BlockObservationTable)
+            or not isinstance(state, dict) or type(table) not in (_TypedObservationTable,_BlockObservationTable,_SegmentedObservationTable)
             or type(indices) is not np.ndarray or indices.dtype != np.int32
             or indices.ndim != 1 or not len(indices)
             or indices.min() < 0 or indices.max() >= table.row_count):
@@ -1321,7 +1389,8 @@ def _typed_observation_reductions(payload, *, typed_fields=False, local_blocks=F
     team_observation_ids = {}
 
     def register(row):
-        if type(row) not in (CollectorObservation,CollectorBlockObservation,CollectorBitmapObservation):
+        if type(row) not in (CollectorObservation,CollectorBlockObservation,CollectorBitmapObservation,
+                             CollectorStoredObservation):
             return None
         key = id(row)
         identity = identities.get(key)
@@ -1409,7 +1478,32 @@ def _typed_observation_reductions(payload, *, typed_fields=False, local_blocks=F
     for width,rows in by_width.items():
         if len(rows)<2:
             continue
-        if local_blocks:
+        if (local_blocks and storage is not None and storage.reusable
+                and all(type(row) is CollectorStoredObservation for row in rows)):
+            # Freeze only the chunks referenced by this upload. Their
+            # original block arrays are authoritative; the wire holds a
+            # narrow logical-row map, never a consolidated value table.
+            parts,owners_by_chunk = [],{}
+            owners = storage.empty(len(rows),dtype=np.int32)
+            indices = storage.empty(len(rows),dtype=np.int32)
+            for i,row in enumerate(rows):
+                owner = owners_by_chunk.get(row.chunk)
+                if owner is None:
+                    owner = owners_by_chunk[row.chunk] = len(parts)
+                    parts.append(row.chunk.seal())
+                owners[i],indices[i] = owner,row._index
+            # Small or scattered cohorts can reference considerably more
+            # unfinished rows than they use. Bound retention amplification
+            # and keep the existing exact consolidated path for those.
+            physical = sum(p.values.nbytes+p.positions.nbytes+p.offsets.nbytes for p in parts)
+            logical = sum(row.nbytes+8 for row in rows)
+            if physical<=max(2*1024**2,4*logical) and physical<=64*1024**2:
+                table = _SegmentedObservationTable(width,tuple(parts),owners,indices)
+            else:
+                table = _local_block_observation_table(width,rows,storage)
+                if native_metadata:
+                    table.static_metadata = _prepare_block_observation_metadata(table)
+        elif local_blocks:
             table = _local_block_observation_table(width,rows,storage)
             if native_metadata:
                 table.static_metadata = _prepare_block_observation_metadata(table)
@@ -2683,6 +2777,108 @@ class CollectorBlockObservation(_BlockWireObservationRow):
             backing = _BlockWireObservationBacking(width,offsets,
                 positions.astype(np.uint16),source[owners,positions].view(np.float32))
             result.extend(cls(backing,i) for i in range(len(source)))
+        return result
+
+
+class CollectorStoredObservation(CollectorBlockObservation):
+    """Reference to a row in a collector-owned immutable block chunk."""
+    __slots__ = ("chunk",)
+
+    def __init__(self,chunk,index):
+        super().__init__(chunk.backing,index)
+        self.chunk = chunk
+
+
+class CollectorObservationChunk:
+    """Fixed-capacity final block storage; never grows or relocates rows."""
+    ROWS = 512
+    BLOCKS = 8192
+
+    def __init__(self,width,storage):
+        import threading
+        import numpy as np
+        self.lock = threading.Lock()
+        self.table = None
+        self.count = self.used = 0
+        offsets = storage.empty(self.ROWS+1,dtype=np.int64)
+        positions = storage.empty(self.BLOCKS,dtype=np.uint16)
+        values = storage.empty((self.BLOCKS+1,32),dtype=np.float32)
+        offsets[0] = 0
+        self.backing = _BlockWireObservationBacking(width,offsets,positions,values)
+
+    def append(self,records,counts):
+        from bees_native_observation_pack import retain_mapped_bitmap_rows
+        with self.lock:
+            if self.table is not None:
+                return []
+            end = 0
+            used = self.used
+            while (end<len(records) and self.count+end<self.ROWS
+                    and used+counts[end]<=self.BLOCKS):
+                used += counts[end]
+                end += 1
+            if not end:
+                return []
+            first = self.count
+            b = self.backing
+            retain_mapped_bitmap_rows(b.width,records[:end],counts[:end],
+                                      b.offsets[first:first+end+1],
+                                      b.positions[self.used:used],
+                                      b.values[self.used:used+1])
+            # Offsets in the native destination are local; convert the
+            # narrow index column once without moving any observation.
+            b.offsets[first:first+end+1] += self.used
+            self.count += end
+            self.used = used
+            return [CollectorStoredObservation(self,i) for i in range(first,self.count)]
+
+    def seal(self):
+        with self.lock:
+            if self.table is None:
+                b = self.backing
+                b.values[self.used].fill(0)
+                self.table = _restore_verified_block_observation_table(
+                    b.width,b.offsets[:self.count+1],b.positions[:self.used],
+                    b.values[:self.used+1])
+            return self.table
+
+
+class CollectorObservationStore:
+    """Keep one current chunk per arena, then publish immutable references."""
+    def __init__(self,storage):
+        self.storage = storage
+        self.chunks = {}
+
+    def retire(self,worker):
+        for key in tuple(self.chunks):
+            if key[0]==worker:
+                del self.chunks[key]
+
+    def retain(self,identity,width,records):
+        counts = []
+        blocks = (width+31)//32
+        for record in records:
+            if len(record)<36 or record[:4]!=b"BBO2":
+                raise ValueError("Invalid mapped bitmap record.")
+            bitmap = int.from_bytes(record[4:36],"little")
+            count = bitmap.bit_count()
+            if bitmap>>blocks or len(record)!=36+count*128:
+                raise ValueError("Invalid mapped bitmap extent.")
+            counts.append(count)
+        result = []
+        while len(result)<len(records):
+            chunk = self.chunks.get(identity)
+            if chunk is None:
+                chunk = self.chunks[identity] = CollectorObservationChunk(width,self.storage)
+            first = len(result)
+            appended = chunk.append(records[first:],counts[first:])
+            if appended:
+                result.extend(appended)
+            if len(result)<len(records):
+                # A sealed or full chunk belongs to retained rows now.
+                self.chunks.pop(identity,None)
+                if not appended and chunk.count==0:
+                    raise ValueError("Observation exceeds fixed chunk capacity.")
         return result
 
 

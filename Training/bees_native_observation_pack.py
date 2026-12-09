@@ -441,6 +441,42 @@ int bitmap_block_fill(const uint8_t *const *records, int64_t n,
     memset(values+offsets[n]*32,0,128);
     return 1;
 }
+
+/* Directly retain a Unity decision wave in an append-only block chunk.
+ * offsets[0] is the preceding published boundary: never modify it. */
+int retain_mapped_blocks(const uint8_t *const *records, int64_t n,
+                         int64_t width, const int64_t *counts,
+                         int64_t capacity, int64_t *offsets,
+                         uint16_t *positions,float *values) {
+    int64_t cursor=offsets[0], blocks=(width+31)/32;
+    if (cursor<0 || cursor>capacity) return 0;
+    for (int64_t r=0; r<n; ++r) {
+        const uint8_t *record=records[r];
+        const int64_t start=cursor, expected=counts[r];
+        if (expected<0 || expected>capacity-cursor) return 0;
+        for (int b=0; b<32; ++b) {
+            unsigned mask=record[4+b];
+            while (mask) {
+                const int64_t position=8*b+__builtin_ctz(mask);
+                if (position>=blocks || cursor-start>=expected) return 0;
+                positions[cursor++]=(uint16_t)position;
+                mask &= mask-1;
+            }
+        }
+        if (cursor-start!=expected) return 0;
+        const uint8_t *source=record+36;
+        for (int64_t i=0; i<expected*32; ++i) {
+            uint32_t u;
+            memcpy(&u,source+i*4,4);
+            if ((u&UINT32_C(0x7f800000))==UINT32_C(0x7f800000)) return 0;
+            if (width%32 && positions[start+i/32]==blocks-1 &&
+                    i%32>=width%32 && u!=0) return 0;
+        }
+        memcpy(values+start*32,source,(size_t)expected*128);
+        offsets[r+1]=cursor;
+    }
+    return 1;
+}
 """
 
 _PTR = ct.c_void_p
@@ -494,6 +530,8 @@ def _library():
         native.bitmap_block_offsets.restype=_INT
         native.bitmap_block_fill.argtypes=[_PTR,_I64,_PTR,_PTR,_PTR]
         native.bitmap_block_fill.restype=_INT
+        native.retain_mapped_blocks.argtypes=[_PTR,_I64,_I64,_PTR,_I64,_PTR,_PTR,_PTR]
+        native.retain_mapped_blocks.restype=_INT
         print("[Bees native packing] C observation packer enabled.",flush=True)
         return native
     except (OSError,subprocess.SubprocessError) as exc:
@@ -541,6 +579,42 @@ def bitmap_block_table(width,rows,empty):
                                     positions.ctypes.data,values.ctypes.data):
         raise ValueError("Invalid retained bitmap table.")
     return offsets,positions,values
+
+
+def retain_mapped_bitmap_rows(width,records,counts,offsets,positions,values):
+    """Copy one validated mapped wave into existing learner block columns."""
+    native = _library()
+    count = len(records)
+    if native is not None:
+        workspace = getattr(_BITMAP_TABLE_WORKSPACE,"retain",None)
+        if workspace is None or len(workspace[0])<count:
+            size = max(256,1<<(max(1,count)-1).bit_length())
+            workspace = _BITMAP_TABLE_WORKSPACE.retain = (
+                np.empty(size,dtype=np.uintp),np.empty(size,dtype=np.int64))
+        pointers,sizes = workspace
+        # A frombuffer view neither copies nor owns the Unity payload.
+        for i,record in enumerate(records):
+            pointers[i] = np.frombuffer(record,dtype=np.uint8).ctypes.data
+            sizes[i] = counts[i]
+        if not native.retain_mapped_blocks(pointers.ctypes.data,count,width,sizes.ctypes.data,
+                    len(positions),offsets.ctypes.data,positions.ctypes.data,values.ctypes.data):
+            raise ValueError("Invalid mapped observation block values.")
+        return
+    cursor = int(offsets[0])
+    blocks = (width+31)//32
+    for i,record in enumerate(records):
+        local = np.flatnonzero(np.unpackbits(np.frombuffer(record,dtype=np.uint8,
+                                  count=32,offset=4),bitorder="little"))
+        source = np.frombuffer(record,dtype="<f4",offset=36).reshape(-1,32)
+        stop = cursor+counts[i]
+        if (len(local)!=counts[i] or stop>len(positions)
+                or (len(local) and local[-1]>=blocks) or not np.isfinite(source).all()
+                or (width%32 and len(local) and local[-1]==blocks-1
+                    and source[-1,width%32:].view(np.uint32).any())):
+            raise ValueError("Invalid mapped observation block values.")
+        positions[cursor:stop] = local
+        values[cursor:stop] = source
+        offsets[i+1] = cursor = stop
 
 
 @lru_cache(maxsize=8)

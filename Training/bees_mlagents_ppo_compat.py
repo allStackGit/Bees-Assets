@@ -4390,7 +4390,10 @@ def _prepare_poca_typed_cohort(policy,buffers,available):
             packed = getattr(table,"_bees_packed_upload",None)
             table_rows = len(table.offsets)-1
             native_blocks = getattr(table,"_bees_block_table",False)
-            if native_blocks:
+            if getattr(table,"_bees_segmented_table",False):
+                share_upload = (table.nbytes<=bound and
+                                table_rows*((BEES_OBSERVATION_SIZE+31)//32)*4<=bound)
+            elif native_blocks:
                 share_upload = (table.offsets.nbytes+table.positions.nbytes+
                                 table.values.nbytes<=bound)
                 # Metadata gathering also needs a bounded row lookup.

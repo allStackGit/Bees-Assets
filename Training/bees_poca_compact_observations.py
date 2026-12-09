@@ -292,6 +292,32 @@ class CompactObservationPool:
             return None
         if table is not None and table.width != width:
             raise ValueError("Typed observation width differs from the training ABI.")
+        if table is not None and getattr(table,"_bees_segmented_table",False):
+            if segment_ends is None:
+                return table.pool(rows,max_bytes,require_savings)
+            # Unusual vendor recovery callers require independent,
+            # contiguous segments. Preserve that contract explicitly.
+            pool = table.pool(rows,max_bytes,require_savings)
+            if pool is None:
+                return None
+            # A single shared allocation with one sentinel per segment
+            # is only required by the contiguous segment ABI.
+            ends = [0,*segment_ends.tolist()]
+            if return_backing:
+                counts = np.diff(pool.offsets)
+                backing = np.empty((int(counts.sum())+len(segment_ends),BLOCK),dtype=np.float32)
+                result = []
+                cursor = 0
+                for start,stop in zip(ends,ends[1:]):
+                    selected = pool.subset(np.arange(start,stop,dtype=np.int64))
+                    length = len(selected.positions)+1
+                    view = backing[cursor:cursor+length]
+                    view[:] = selected.values.numpy()
+                    result.append(cls(width,selected.offsets,selected.positions,torch.from_numpy(view)))
+                    cursor += length
+                return result,backing
+            return [pool.subset(np.arange(start,stop,dtype=np.int64))
+                    for start,stop in zip(ends,ends[1:])]
         if table is not None and getattr(table,"_bees_block_table",False):
             # The collector wrote the learner block ABI. A complete upload
             # borrows its private mapping directly; other selections gather
@@ -1085,6 +1111,26 @@ class SegmentedCompactObservationPool(CompactObservationPool):
             if self.feature_counts is not None:
                 result.feature_counts = self.feature_counts[ids]
             result._prepare_resident_index()
+        return result
+
+    def cpu_lookup(self,*,workspace=None):
+        # Each child owns its own zero sentinel. Borrow its lookup
+        # independently; a shared workspace cannot hold simultaneous maps.
+        return tuple(pool.cpu_lookup() for pool in self.pools)
+
+    def cpu_gather(self,rows,columns,lookup=None):
+        if lookup is None:
+            lookup = self.cpu_lookup()
+        rows,columns = np.broadcast_arrays(np.asarray(rows,dtype=np.int64),
+                                          np.asarray(columns,dtype=np.int64))
+        result = np.empty(rows.shape,dtype=np.float32)
+        # Avoid expanding observations. Only the requested feature
+        # columns are gathered from their original physical blocks.
+        owners = self.source[rows]
+        for owner in np.unique(owners):
+            mask = owners==owner
+            result[mask] = self.pools[int(owner)].cpu_gather(
+                self.rows[rows[mask]],columns[mask],lookup[int(owner)])
         return result
 
     def copy_prefix_into(self,destination):

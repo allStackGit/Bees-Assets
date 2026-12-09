@@ -5835,6 +5835,15 @@ class ActorSession:
             self.manager.step_queue.inference_only_behaviors = frozenset(
                 behavior for behavior,manager in self.manager.agent_managers.items()
                 if getattr(manager,"_direct_prepared",False) and not manager._retain_training)
+        storage = self.client._collector_shared_storage
+        if (self._local_inference is not None and storage is not None and storage.reusable
+                and self.client._native_block_trajectory_observations
+                and hasattr(self.manager.step_queue,"observation_store")):
+            from bees_wan_transport import CollectorObservationStore
+            self.manager.step_queue.observation_store = CollectorObservationStore(storage)
+            self.manager.step_queue.stored_behaviors = frozenset(
+                behavior for behavior,manager in self.manager.agent_managers.items()
+                if getattr(manager,"_direct_prepared",False) and manager._retain_training)
         self.client._prepared_poca_behaviors = frozenset(prepared_behaviors)
         self._report_startup_phase("registering-session")
         registration = {
