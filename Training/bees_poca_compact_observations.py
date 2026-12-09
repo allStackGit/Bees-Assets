@@ -964,10 +964,24 @@ class SegmentedCompactObservationPool(CompactObservationPool):
                 identities[key] = len(physical)
                 physical.append(pool)
             return identities[key]
-        if any(isinstance(pool,SegmentedCompactObservationPool) for pool in pools):
+        if (len(pools)==1 and isinstance(pools[0],SegmentedCompactObservationPool)
+                and len(source) and not source.any()):
+            # The staging path selects one existing logical upload table.
+            # Its physical row order is already indexed; do not sort the
+            # identical source column or construct a second owner remap.
+            parent = pools[0]
+            self.source,self.rows = parent.source[rows],parent.rows[rows]
+            physical = list(parent.pools)
+        elif any(isinstance(pool,SegmentedCompactObservationPool) for pool in pools):
             owners = np.empty(len(source),dtype=np.int32)
             local = np.empty(len(rows),dtype=np.int32)
-            order = np.argsort(source,kind="stable")
+            # Final PPO construction supplies contiguous source spans
+            # whenever possible. Use them directly, retaining the stable
+            # sort for mixed focal/extra selections.
+            if len(source) and np.all(source[1:]>=source[:-1]):
+                order = np.arange(len(source),dtype=np.int64)
+            else:
+                order = np.argsort(source,kind="stable")
             for group in np.split(order,np.flatnonzero(np.diff(source[order]))+1):
                 if not len(group):
                     continue
@@ -1328,6 +1342,17 @@ def prepare_completed_observation_rows(source, part, *, typed=False):
                                  np.zeros(count,dtype=np.int32))
                 group_indices = np.ascontiguousarray(
                     part["groups"][part["groups"]>=0],dtype=np.int32)
+                plans = {focal_key:(focal_indices,None),
+                         group_key:(group_indices,lengths_group)}
+                # Observed full-team returns use the lean feed-forward ABI,
+                # which has no shifted observation fields. The current
+                # focal/group map is already authoritative; there is no
+                # next-row identity remapping to perform.
+                if not next_fields:
+                    completed = _CompletedObservationTable(pool,[])
+                    return {key:TypedObservationField(completed,indices,lengths,
+                                   padding_value=source[key].padding_value)
+                            for key,(indices,lengths) in plans.items()}
                 wire_ids = focal_ids
                 mapped = focal_indices
                 if len(group_indices):
@@ -1355,8 +1380,6 @@ def prepare_completed_observation_rows(source, part, *, typed=False):
                         result[ids==identity] = index
                     return result
 
-                plans = {focal_key:(focal_indices,None),
-                         group_key:(group_indices,lengths_group)}
                 for key,grouped,field in next_fields:
                     if isinstance(field,TypedObservationField):
                         _,indices,lengths = field.references
@@ -1511,7 +1534,11 @@ def indexed_wire_observation_union(parts):
              if part.get("wire_identities") is not None]
     focal_ends = np.cumsum([0,*[part["rows"] for part in parts]],dtype=np.int64)
     size = int(focal_ends[-1])
-    if not typed:
+    if not typed or all(parts[i]["groups"].shape[1]==0 and
+                        len(parts[i]["pool"])==parts[i]["rows"] for i in typed):
+        # Focal samples must remain distinct. With no typed group rows,
+        # sorting the complete update's wire identities cannot remove
+        # anything, and no group lookup needs a cross-trajectory remap.
         return {},[],size
     arrays = [parts[i]["wire_identities"] for i in typed]
     ends = np.cumsum([0,*map(len,arrays)],dtype=np.int64)
