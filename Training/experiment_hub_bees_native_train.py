@@ -106,7 +106,7 @@ def require_file(filename: Path, expected: str, executable: bool = False) -> Pat
         raise ValueError("Unity worker entrypoint is not executable: " + str(filename))
     return filename
 
-def verify_pinned_runtime(job: dict) -> None:
+def verify_pinned_runtime(job: dict, *, historical_only: bool = False) -> None:
     source_root=Path(job["training_script"]).parent
     if not source_root.is_absolute() or source_root.is_symlink():
         raise ValueError("Bees runtime installation must be an absolute real directory.")
@@ -158,7 +158,11 @@ def verify_pinned_runtime(job: dict) -> None:
             raise ValueError("Pinned Bees runtime file differs from captured bytes: "+name)
     allowed=names|{"bees-runtime-version.txt","bees-runtime-manifest.json"}
     installed={item.name for item in source_root.iterdir() if item.is_file()}
-    if installed!=allowed:
+    # Historical runtimes supply verified ABI metadata only. They are
+    # never imported or executed during an upgrade. A crash dump from the
+    # old player must not prevent recovery when every manifest member is
+    # still intact. Executable runtime installs retain exact inventory checks.
+    if installed!=allowed and (not historical_only or not allowed.issubset(installed)):
         raise ValueError(
             "Pinned Bees runtime directory contains unapproved file additions or omissions: "
             f"extra={sorted(installed-allowed)!r}, missing={sorted(allowed-installed)!r}"
@@ -534,7 +538,7 @@ def stage_parent_checkpoint(root: Path, job: dict) -> bool:
         if (previous_root.parent != current_root.parent or
                 previous_root.resolve() != previous_root):
             raise ValueError("Parent Bees runtime escaped the installed runtime store.")
-        verify_pinned_runtime(previous)
+        verify_pinned_runtime(previous, historical_only=True)
         require_file(Path(previous["trainer_source"]), previous["trainer_sha256"])
         def policy_abi(runtime_root):
             config = json.loads((runtime_root / "continual_learning_config.json").read_text(encoding="utf-8"))
