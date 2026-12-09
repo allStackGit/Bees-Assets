@@ -499,6 +499,28 @@ int pad_indexed_actions(const uint8_t *table,int64_t table_rows,
     return cursor==index_count;
 }
 
+/* Retain the packed GPU action ABI in the existing per-agent column banks.
+ * Addresses refer only to live, caller-owned, validated numerical columns. */
+int retain_packed_action_rows(const float *packed,int64_t count,
+        const uintptr_t *addresses,const int32_t *rows,int64_t capacity) {
+    for (int64_t i=0;i<count;++i) {
+        const float *record=packed+i*56;
+        const int64_t row=rows[i];
+        if (row<0 || row>=capacity) return 0;
+        for (int j=0;j<11;++j) {
+            const double value=record[22+j];
+            if (!(value>=-9223372036854775808.0 && value<9223372036854775808.0)) return 0;
+        }
+        for (int col=0;col<4;++col) if (!addresses[i*4+col]) return 0;
+        memcpy((void *)(addresses[i*4]+row*44),record,44);
+        int64_t *discrete=(int64_t *)(addresses[i*4+1]+row*88);
+        for (int j=0;j<11;++j) discrete[j]=(int64_t)record[22+j];
+        memcpy((void *)(addresses[i*4+2]+row*44),record+33,44);
+        memcpy((void *)(addresses[i*4+3]+row*44),record+44,44);
+    }
+    return 1;
+}
+
 /* Build a focal-first group lookup directly, preserving the last focal
  * identity and first occurrence of each extra. No repeated owner/slot arrays. */
 int64_t group_observation_plan(const int32_t *focal,int64_t count,
@@ -621,6 +643,8 @@ def _library():
         native.retain_mapped_blocks.restype=_INT
         native.pad_indexed_actions.argtypes=[_PTR,_I64,_PTR,_I64,_PTR,_I64,_I64,_I64,_I64,_PTR]
         native.pad_indexed_actions.restype=_INT
+        native.retain_packed_action_rows.argtypes=[_PTR,_I64,_PTR,_PTR,_I64]
+        native.retain_packed_action_rows.restype=_INT
         native.group_observation_plan.argtypes=[_PTR,_I64,_PTR,_I64,_PTR,
                                                 _I64,_PTR,_I64,_PTR,_PTR]
         native.group_observation_plan.restype=_I64
@@ -743,6 +767,24 @@ def pad_indexed_action_rows(table,indices,lengths,destination):
     for pos in range(maximum):
         valid = np.flatnonzero(lengths>pos)
         destination[pos,valid] = table[indices[starts[valid]+pos]]
+
+
+def retain_packed_action_rows(packed,addresses,rows,capacity):
+    """Batch-copy training fields into already reserved per-agent columns.
+
+    The collector owns all destination arrays until this call returns.
+    False preserves the original NumPy assignment fallback, including
+    unusual discrete values for which a native integer cast is unsafe.
+    """
+    count = len(packed)
+    if (packed.shape!=(count,56) or packed.dtype!=np.float32
+            or addresses.shape!=(count,4) or addresses.dtype!=np.uintp
+            or rows.shape!=(count,) or rows.dtype!=np.int32
+            or not all(a.flags.c_contiguous for a in (packed,addresses,rows))):
+        return False
+    native = _library()
+    return bool(native is not None and native.retain_packed_action_rows(
+        packed.ctypes.data,count,addresses.ctypes.data,rows.ctypes.data,capacity))
 
 
 def group_observation_plan(focal_ids,group_ids,lengths,domain,maximum,empty):
