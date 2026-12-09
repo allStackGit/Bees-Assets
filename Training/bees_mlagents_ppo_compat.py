@@ -1470,6 +1470,22 @@ def _poca_inverse_group_size_weights(
     return None if weights is None else reference.new_tensor(weights)
 
 
+def _poca_column_parts(column):
+    """A staged fixed field is either an array or immutable array chunks."""
+    return column if isinstance(column,tuple) else (column,)
+
+
+def _poca_join_staged_column(chunks,key,*,dtype=None):
+    import numpy as np
+    arrays = [array for part in chunks for array in _poca_column_parts(part[1][key])]
+    if len(arrays)==1:
+        return np.ascontiguousarray(arrays[0],dtype=dtype)
+    result = np.empty((sum(map(len,arrays)),*arrays[0].shape[1:]),
+                      dtype=arrays[0].dtype if dtype is None else dtype)
+    np.concatenate(arrays,axis=0,out=result,casting="unsafe")
+    return result
+
+
 def _normalize_poca_advantages(policy, batch, *, write_back=True,
                                groupmate_counts=None, loss_masks=None):
     """Standardize advantages with the same 1/N team-timestep weighting as the loss."""
@@ -1481,7 +1497,7 @@ def _normalize_poca_advantages(policy, batch, *, write_back=True,
     def staged(key):
         if (chunks and sum(part[0] for part in chunks)==batch.num_experiences
                 and all(key in part[1] for part in chunks)):
-            return np.concatenate([part[1][key] for part in chunks])
+            return _poca_join_staged_column(chunks,key)
         return None
     advantages = staged(BufferKey.ADVANTAGES)
     if advantages is None:
@@ -4642,6 +4658,15 @@ def _prepare_poca_action_chunk(buffer):
         if key not in buffer or len(buffer[key]) != rows:
             continue
         field = buffer[key]
+        if (isinstance(field,TypedActionField) and field.parts
+                and all(lengths is None and array.dtype==np.dtype(dtype)
+                        and array.flags.c_contiguous for array,lengths in field.parts)):
+            arrays = tuple(array for array,_ in field.parts)
+            if sum(map(len,arrays))==rows:
+                # The receiver already owns valid final-dtype numerical
+                # chunks. Retain their leases until the single final join.
+                fixed[key] = arrays[0] if len(arrays)==1 else arrays
+                continue
         array = getattr(field, "_bees_typed_array", None)
         if array is None or len(array) != rows:
             array = field
@@ -4758,16 +4783,9 @@ def _build_poca_update_tensor_cache(optimizer, buffer, *, normalized_advantages=
 
     def field_tensor(key, dtype):
         if chunks and all(key in part[1] for part in chunks):
-            arrays = [part[1][key] for part in chunks]
             numpy_dtype = {torch.float32:np.float32,torch.long:np.int64,
                            torch.bool:np.bool_}[dtype]
-            if len(arrays)==1:
-                return _poca_cpu_tensor(arrays[0],dtype)
-            # Concatenate directly into the final dtype rather than
-            # allocating a wire-dtype batch and converting it afterwards.
-            merged = np.empty((size,*arrays[0].shape[1:]),dtype=numpy_dtype)
-            np.concatenate(arrays,axis=0,out=merged,casting="unsafe")
-            return torch.from_numpy(merged)
+            return torch.from_numpy(_poca_join_staged_column(chunks,key,dtype=numpy_dtype))
         # This cache only supports sequence_length=1 and consumes the whole
         # frozen field. Vendor get_batch() would copy the complete list
         # (including another AgentBufferField wrapper) without padding.
@@ -4799,15 +4817,22 @@ def _build_poca_update_tensor_cache(optimizer, buffer, *, normalized_advantages=
             return None
         if (len(log_keys)==2 and chunks
                 and all(all(key in part[1] for key in log_keys) for part in chunks)
-                and all(part[1][key].ndim==2 for part in chunks for key in log_keys)):
-            widths = [chunks[0][1][key].shape[1] for key in log_keys]
+                and all(array.ndim==2 for part in chunks for key in log_keys
+                        for array in _poca_column_parts(part[1][key]))):
+            widths = [_poca_column_parts(chunks[0][1][key])[0].shape[1] for key in log_keys]
             joined = np.empty((size,sum(widths)),dtype=np.float32)
             start = 0
             for count,fields,_ in chunks:
                 end = start+count
                 offset = 0
                 for key,width in zip(log_keys,widths):
-                    joined[start:end,offset:offset+width] = fields[key]
+                    row = start
+                    for array in _poca_column_parts(fields[key]):
+                        stop = row+len(array)
+                        joined[row:stop,offset:offset+width] = array
+                        row = stop
+                    if row!=end:
+                        raise RuntimeError("Staged log probability column length changed.")
                     offset += width
                 start = end
             old_log_probs = torch.from_numpy(joined)
@@ -12146,7 +12171,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             loss_masks = None
             if (chunks and sum(part[0] for part in chunks)==buffer_length
                     and all(BufferKey.MASKS in part[1] for part in chunks)):
-                loss_masks = np.concatenate([part[1][BufferKey.MASKS] for part in chunks])
+                loss_masks = _poca_join_staged_column(chunks,BufferKey.MASKS,dtype=np.bool_)
             del chunks
             normalized_advantages = _normalize_poca_advantages(
                 self.policy, update_buffer, write_back=False,
