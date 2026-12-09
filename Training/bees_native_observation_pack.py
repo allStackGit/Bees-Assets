@@ -713,11 +713,16 @@ def compact_focal_moments(pools,count,owners=None,rows=None):
             np.empty(capacity,dtype=np.uintp),np.empty(capacity,dtype=np.int64))
     offsets,positions,values,sizes = workspace
     width,blocks = pools[0].width,pools[0].blocks
+    from mlagents.torch_utils import torch
     for i,pool in enumerate(pools):
         if (pool.width!=width or pool.device.type!="cpu"
                 or pool.offsets.dtype!=np.int64 or pool.positions.dtype!=np.uint16
+                or pool.offsets.ndim!=1 or pool.positions.ndim!=1
                 or not pool.offsets.flags.c_contiguous or not pool.positions.flags.c_contiguous
-                or not pool.values.is_contiguous() or pool.values.dtype!=pools[0].values.dtype):
+                or not len(pool.offsets) or pool.offsets[0]!=0
+                or pool.offsets[-1]!=len(pool.positions)
+                or tuple(pool.values.shape)!=(len(pool.positions)+1,32)
+                or not pool.values.is_contiguous() or pool.values.dtype!=torch.float32):
             return None
         offsets[i],positions[i] = pool.offsets.ctypes.data,pool.positions.ctypes.data
         values[i],sizes[i] = pool.values.data_ptr(),len(pool)
