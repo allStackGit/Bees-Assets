@@ -4569,40 +4569,64 @@ def _full_team_agent_manager_type():
     from mlagents.trainers.torch_entities.action_log_probs import LogProbsTuple
 
     class GrowingColumn:
-        """Fixed numerical chunks on the local path, legacy contiguous WAN columns."""
-        CHUNK_ROWS = 128
-
-        def __init__(self, dtype,storage):
+        """Legacy contiguous WAN column."""
+        def __init__(self,dtype,storage):
             self.dtype = dtype
             self.empty = np.empty if storage is None else storage.empty
-            self.chunked = storage is not None and storage.reusable
-            self.chunks = []
             self.array = None
             self.count = 0
 
-        def append(self, value):
-            if self.chunked:
-                index = self.count%self.CHUNK_ROWS
-                if index==0:
-                    self.array = self.empty((self.CHUNK_ROWS,*np.shape(value)),dtype=self.dtype)
-                    self.chunks.append(self.array)
-                self.array[index] = value
-            else:
-                if self.array is None:
-                    self.array = self.empty((16,*np.shape(value)),dtype=self.dtype)
-                elif self.count==len(self.array):
-                    grown = self.empty((2*len(self.array),*self.array.shape[1:]),dtype=self.dtype)
-                    grown[:self.count] = self.array
-                    self.array = grown
-                self.array[self.count] = value
+        def append(self,value):
+            if self.array is None:
+                self.array = self.empty((16,*np.shape(value)),dtype=self.dtype)
+            elif self.count==len(self.array):
+                grown = self.empty((2*len(self.array),*self.array.shape[1:]),dtype=self.dtype)
+                grown[:self.count] = self.array
+                self.array = grown
+            self.array[self.count] = value
             self.count += 1
 
         def seal(self,padding_value):
-            if not self.chunked:
-                return TypedActionField(self.array[:self.count],padding_value=padding_value)
+            return TypedActionField(self.array[:self.count],padding_value=padding_value)
+
+    class FixedColumnBank:
+        """All final-dtype columns in one aligned shared allocation per chunk."""
+        CHUNK_ROWS = 128
+
+        def __init__(self,dtypes,storage):
+            self.dtypes = tuple(np.dtype(dtype) for dtype in dtypes)
+            self.storage = storage
+            self.banks = []
+            self.current = ()
+            self.layout = None
+            self.count = 0
+
+        def append(self,values):
+            index = self.count%self.CHUNK_ROWS
+            if index==0:
+                if self.layout is None:
+                    layout = []
+                    end = 0
+                    for dtype,value in zip(self.dtypes,values):
+                        shape = (self.CHUNK_ROWS,*np.shape(value))
+                        start = (end+63)&~63
+                        end = start+math.prod(shape)*dtype.itemsize
+                        layout.append((start,end,shape,dtype))
+                    self.layout = tuple(layout),end
+                layout,size = self.layout
+                backing = self.storage.empty(size,dtype=np.uint8)
+                self.current = tuple(backing[start:end].view(dtype).reshape(shape)
+                                     for start,end,shape,dtype in layout)
+                self.banks.append(self.current)
+            for column,value in zip(self.current,values):
+                column[index] = value
+            self.count += 1
+
+        def seal(self,column,padding_value):
             result = TypedActionField(padding_value=padding_value)
-            result.parts = [(array[:min(self.CHUNK_ROWS,self.count-index*self.CHUNK_ROWS)],None)
-                            for index,array in enumerate(self.chunks)]
+            result.parts = [(bank[column][:min(self.CHUNK_ROWS,
+                                self.count-index*self.CHUNK_ROWS)],None)
+                            for index,bank in enumerate(self.banks)]
             result.count = self.count
             return result
 
@@ -4629,7 +4653,10 @@ def _full_team_agent_manager_type():
                 dtypes = (np.float32,np.int64,np.float32,np.float32,np.float32)
                 if self.numeric:
                     dtypes += (np.float32,np.float32,np.bool_)
-                self.fixed = tuple(GrowingColumn(dtype,storage) for dtype in dtypes)
+                self.bank = (FixedColumnBank(dtypes,storage)
+                             if storage is not None and storage.reusable else None)
+                self.fixed = (None if self.bank is not None else
+                              tuple(GrowingColumn(dtype,storage) for dtype in dtypes))
                 # Group columns reference a single team snapshot; only
                 # focal actions need independently owned numerical arrays.
 
@@ -4647,17 +4674,22 @@ def _full_team_agent_manager_type():
             for column,value in zip(self.lists,(obs,*(TeamGroupRow(team,excluded,i)
                     for i in range(5)),group_reward,reward,done)):
                 column.append(value)
-            for column,value in zip(self.fixed,
-                    (continuous,discrete,probs.continuous[index],probs.discrete[index],mask,
-                     group_reward,reward,done)):
-                column.append(value)
+            values = (continuous,discrete,probs.continuous[index],probs.discrete[index],mask,
+                      group_reward,reward,done)
+            if self.bank is not None:
+                self.bank.append(values)
+            else:
+                for column,value in zip(self.fixed,values):
+                    column.append(value)
             self.terminal = TerminalExperience(reward,group_reward,done,interrupted)
 
         def seal(self, agent, behavior, next_obs, next_group_obs, loss_mask):
             # Seal views of the original chunks. No reallocation or
             # copying of previously collected numerical rows.
-            for key,column in zip(self.fixed_keys,self.fixed):
-                self.buffer[key] = column.seal(1 if key==BufferKey.ACTION_MASK else 0)
+            for index,key in enumerate(self.fixed_keys):
+                padding = 1 if key==BufferKey.ACTION_MASK else 0
+                self.buffer[key] = (self.bank.seal(index,padding) if self.bank is not None
+                                    else self.fixed[index].seal(padding))
             self.buffer[BufferKey.MASKS] = TypedActionField(loss_mask[:self.count])
             return PreparedPocaTrajectory(
                 agent,behavior,TrajectoryExtent(self.count,self.terminal),
