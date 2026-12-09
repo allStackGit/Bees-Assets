@@ -333,7 +333,8 @@ function hubComparisonCurriculumChanges(points,xKey) {
         const stage=point.metrics?.curriculum_stage?.value;
         if(!Number.isSafeInteger(stage)||stage<1)continue;
         const coordinate=hubComparisonAxisValue(point,xKey);
-        if(previous!==null&&stage!==previous&&coordinate!==null)
+        if(coordinate===null)continue;
+        if(previous!==null&&stage!==previous)
             changes.push({stage,coordinate});
         previous=stage;
     }
