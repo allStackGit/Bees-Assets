@@ -570,6 +570,26 @@ int pad_segmented_actions(const uint8_t *const *parts,const int64_t *sizes,
     return cursor==total;
 }
 
+/* One dispatcher call for the entire frozen action column. Each job
+ * describes validated source arrays and a disjoint final destination. */
+int pad_action_jobs(const uintptr_t *jobs,int64_t count) {
+    for (int64_t i=0;i<count;++i) {
+        const uintptr_t *d=jobs+15*i;
+        int ok;
+        if (d[0])
+            ok=pad_segmented_actions((const uint8_t *const *)d[1],(const int64_t *)d[2],
+                d[3],(const int32_t *)d[4],(const int32_t *)d[5],d[6],
+                (const int32_t *)d[7],d[8],(const int32_t *)d[9],
+                d[10],d[11],d[12],d[13],(uint8_t *)d[14]);
+        else
+            ok=pad_indexed_actions((const uint8_t *)d[1],d[6],
+                (const int32_t *)d[7],d[8],(const int32_t *)d[9],
+                d[10],d[11],d[12],d[13],(uint8_t *)d[14]);
+        if (!ok) return 0;
+    }
+    return 1;
+}
+
 /* Retain the packed GPU action ABI in the existing per-agent column banks.
  * Addresses refer only to live, caller-owned, validated numerical columns. */
 int retain_packed_action_rows(const float *packed,int64_t count,
@@ -719,6 +739,8 @@ def _library():
         native.pad_segmented_actions.argtypes=[_PTR,_PTR,_I64,_PTR,_PTR,_I64,
                                                _PTR,_I64,_PTR,_I64,_I64,_I64,_I64,_PTR]
         native.pad_segmented_actions.restype=_INT
+        native.pad_action_jobs.argtypes=[_PTR,_I64]
+        native.pad_action_jobs.restype=_INT
         native.retain_packed_action_rows.argtypes=[_PTR,_I64,_PTR,_PTR,_I64]
         native.retain_packed_action_rows.restype=_INT
         native.group_observation_plan.argtypes=[_PTR,_I64,_PTR,_I64,_PTR,
@@ -928,6 +950,53 @@ def pad_segmented_action_rows(table,indices,lengths,destination):
         for owner in np.unique(source):
             select = source==owner
             destination[pos,valid[select]] = parts[owner][local[logical[select]]]
+
+
+def pad_action_jobs(jobs):
+    """Gather an entire indexed action column with one native call."""
+    from bees_wan_transport import _IndexedActionRows, _SegmentedActionTable
+    native = _library()
+    if native is None:
+        return False
+    descriptors = []
+    for source,lengths,destination in jobs:
+        if type(source) is not _IndexedActionRows:
+            return False
+        table,indices = source.table,source.indices
+        rows,maximum = len(lengths),destination.shape[0]
+        segmented = type(table) is _SegmentedActionTable
+        if not segmented and type(table) is not np.ndarray:
+            return False
+        if (indices.ndim!=1 or lengths.ndim!=1
+                or indices.dtype!=np.int32 or lengths.dtype!=np.int32
+                or not all(a.flags.c_contiguous and a.flags.aligned for a in (indices,lengths))
+                or destination.shape!=(maximum,rows,table.shape[1])
+                or destination.dtype!=table.dtype or not destination.flags.writeable):
+            raise ValueError("Invalid batched action gather layout.")
+        if not rows or not maximum:
+            if len(indices):
+                raise ValueError("Invalid empty batched action gather.")
+            continue
+        row_bytes = table.shape[1]*table.dtype.itemsize
+        if (destination.strides[2]!=table.dtype.itemsize
+                or destination.strides[1]!=row_bytes
+                or destination.strides[0]<rows*row_bytes):
+            raise ValueError("Invalid batched action destination strides.")
+        if segmented:
+            head = (1,table.addresses.ctypes.data,table.sizes.ctypes.data,
+                    len(table.parts),table.owners.ctypes.data,table.local.ctypes.data)
+        else:
+            if table.ndim!=2 or not table.flags.c_contiguous:
+                raise ValueError("Invalid batched action table.")
+            head = (0,table.ctypes.data,0,0,0,0)
+        descriptors.append((*head,len(table),indices.ctypes.data,len(indices),
+                            lengths.ctypes.data,rows,maximum,row_bytes,
+                            destination.strides[0],destination.ctypes.data))
+    if descriptors:
+        packed = np.asarray(descriptors,dtype=np.uintp)
+        if not native.pad_action_jobs(packed.ctypes.data,len(packed)):
+            raise ValueError("Invalid batched action gather extent.")
+    return True
 
 
 def retain_packed_action_rows(packed,addresses,rows,capacity):
