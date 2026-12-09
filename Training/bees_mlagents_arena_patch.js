@@ -9,7 +9,9 @@ const crypto=require('crypto');
 const PACKAGE='com.unity.ml-agents';
 const VERSION='4.2.0';
 const VECTOR_PATH='Runtime/Sensors/VectorSensor.cs';
+const ASSEMBLY_PATH='Runtime/Unity.ML-Agents.asmdef';
 const SOURCES={
+    [ASSEMBLY_PATH]:'1b12cebb5674f2a0eebd4cc4989ec9b8348bfb343160d313412d7cc908b844e3',
     [VECTOR_PATH]:'8b1ea625ba0190dbbf3a6ea23137c3ed1950340e62463c869535006354ce70e2',
     'Runtime/Agent.cs':'b26c141250e0f6cbee24920498c0da61feca200e5e4e5a2dbc6a50bd6bc02c6d',
     'Runtime/Academy.cs':'04a381e44a9e86255f55fcc3e895e8eb6ea2fc8c0af6ea81666661705ad64cc1',
@@ -53,6 +55,20 @@ const AGENT=`
             m_RequestDecision = false;
             m_RequestAction = false;
         }
+
+        // Only the synchronous remote-policy submission owns a mapped
+        // reservation. Demonstrations and stacked/local sensors keep the
+        // original dense contract, including subsequent sensor reads.
+        private void BeesCollectMappedObservations()
+        {
+            var previous = VectorSensor.BeesEligibleSensor;
+            VectorSensor.BeesEligibleSensor = m_Brain is RemotePolicy &&
+                DemonstrationWriters.Count == 0 && sensors.Count == 1 &&
+                object.ReferenceEquals(sensors[0], collectObservationsSensor)
+                ? collectObservationsSensor : null;
+            try { CollectObservations(collectObservationsSensor); }
+            finally { VectorSensor.BeesEligibleSensor = previous; }
+        }
 `;
 const ACADEMY=`
 #if UNITY_EDITOR || UNITY_STANDALONE
@@ -82,26 +98,29 @@ const VECTOR=`
         // Only the explicitly opted-in Bees 7743-float sensor uses this
         // representation. Logical zero runs advance the cursor without
         // writing data. Keep original float bits, including negative zero.
-        internal static bool BeesSparseEnabled;
+        internal delegate System.IntPtr BeesReserve(out int capacity);
+        internal static BeesReserve BeesReserveMapped;
+        internal static System.Action<System.IntPtr,int,int> BeesReleaseMapped;
+        internal static VectorSensor BeesEligibleSensor;
         private bool m_BeesSparse;
-        private int m_BeesCursor, m_BeesBlocks, m_BeesLastBlock;
-        private byte[] m_BeesBitmap;
-        private float[] m_BeesValues;
+        private int m_BeesCursor, m_BeesBlocks, m_BeesLastBlock, m_BeesCapacity;
+        private System.IntPtr m_BeesMapped;
 
         [UnityEngine.Scripting.Preserve]
-        public void BeesBeginSparseObservation()
+        public unsafe void BeesBeginSparseObservation()
         {
-            if (!BeesSparseEnabled || GetType() != typeof(VectorSensor) ||
-                m_ObservationSpec.Shape[0] != 7743 || m_Observations.Count != 0)
+            if (BeesReserveMapped == null || BeesEligibleSensor != this ||
+                GetType() != typeof(VectorSensor) ||
+                m_ObservationSpec.Shape[0] != 7743 || m_Observations.Count != 0 ||
+                m_BeesSparse)
                 return;
-            if (m_BeesBitmap == null)
-            {
-                m_BeesBitmap = new byte[36];
-                m_BeesValues = new float[8 * 32];
-                m_BeesBitmap[0] = 66; m_BeesBitmap[1] = 66;
-                m_BeesBitmap[2] = 79; m_BeesBitmap[3] = 50;
-            }
-            System.Array.Clear(m_BeesBitmap, 4, 32);
+            var address = BeesReserveMapped(out int capacity);
+            if (address == System.IntPtr.Zero) return;
+            m_BeesMapped = address;
+            m_BeesCapacity = capacity;
+            uint* header = (uint*)address.ToPointer();
+            header[0] = 0x324f4242u; // BBO2
+            for (int i = 1; i < 9; ++i) header[i] = 0;
             m_BeesSparse = true;
             m_BeesCursor = m_BeesBlocks = 0;
             m_BeesLastBlock = -1;
@@ -129,50 +148,77 @@ const VECTOR=`
                 BeesMaterialize();
                 return false;
             }
-            foreach (float value in values) BeesAddSparse(value);
+            foreach (float value in values)
+            {
+                if (m_BeesSparse) BeesAddSparse(value);
+                else m_Observations.Add(value);
+            }
             return true;
         }
 
-        private void BeesAddSparse(float value)
+        private unsafe void BeesAddSparse(float value)
         {
-            int position = m_BeesCursor++;
-            if (System.BitConverter.SingleToInt32Bits(value) == 0) return;
+            int position = m_BeesCursor;
+            int bits = System.BitConverter.SingleToInt32Bits(value);
+            if (bits == 0) { ++m_BeesCursor; return; }
             int block = position >> 5;
+            byte* header = (byte*)m_BeesMapped.ToPointer();
+            int* values = (int*)(header + 36);
             if (block != m_BeesLastBlock)
             {
+                // A nearly dense row or a full arena slot takes the
+                // existing dense/vendor fallback. Never overrun the map.
+                if (m_BeesBlocks == m_BeesCapacity)
+                {
+                    BeesMaterialize();
+                    m_Observations.Add(value);
+                    return;
+                }
                 m_BeesLastBlock = block;
-                m_BeesBitmap[4 + (block >> 3)] |= (byte)(1 << (block & 7));
+                header[4 + (block >> 3)] |= (byte)(1 << (block & 7));
                 int start = m_BeesBlocks++ * 32;
-                if (start == m_BeesValues.Length)
-                    System.Array.Resize(ref m_BeesValues, System.Math.Min(7744, m_BeesValues.Length * 2));
-                System.Array.Clear(m_BeesValues, start, 32);
+                for (int i = 0; i < 32; ++i) values[start+i] = 0;
             }
-            m_BeesValues[(m_BeesBlocks - 1) * 32 + (position & 31)] = value;
+            values[(m_BeesBlocks - 1) * 32 + (position & 31)] = bits;
+            ++m_BeesCursor;
         }
 
-        internal bool BeesTryGetBlocks(out byte[] bitmap, out float[] values, out int count)
+        internal bool BeesTryGetMappedBlocks(out System.IntPtr address, out int count, out int capacity)
         {
-            bitmap = m_BeesBitmap;
-            values = m_BeesValues;
+            address = m_BeesMapped;
             count = m_BeesBlocks;
+            capacity = m_BeesCapacity;
             return m_BeesSparse && m_BeesCursor == 7743;
         }
 
-        private void BeesMaterialize()
+        internal void BeesCommitMapped()
+        {
+            // The remote request has consumed this sensor. No subsequent
+            // reader may borrow a published arena's overwriteable memory.
+            m_BeesSparse = false;
+            m_BeesMapped = System.IntPtr.Zero;
+        }
+
+        private unsafe void BeesMaterialize()
         {
             if (!m_BeesSparse) return;
-            m_BeesSparse = false;
+            if (BeesReleaseMapped == null)
+                throw new System.InvalidOperationException("Mapped observation owner has closed.");
+            byte* header = (byte*)m_BeesMapped.ToPointer();
+            float* values = (float*)(header + 36);
             m_Observations.Clear();
             for (int i = 0; i < m_BeesCursor; i++) m_Observations.Add(0f);
             int source = 0;
             for (int block = 0; block < (m_BeesCursor + 31) / 32; block++)
             {
-                if ((m_BeesBitmap[4 + (block >> 3)] & (1 << (block & 7))) == 0) continue;
+                if ((header[4 + (block >> 3)] & (1 << (block & 7))) == 0) continue;
                 int stop = System.Math.Min(m_BeesCursor, block * 32 + 32);
                 for (int i = block * 32; i < stop; i++)
-                    m_Observations[i] = m_BeesValues[source++];
+                    m_Observations[i] = values[source++];
                 source += 32 - (stop - block * 32);
             }
+            BeesReleaseMapped(m_BeesMapped,m_BeesCapacity,0);
+            BeesCommitMapped();
         }
 `;
 const VECTOR_EDITS=[
@@ -305,8 +351,55 @@ const RPC=`
             }
             m_BeesMappedReplyBytes = new byte[BeesReplyBytes];
             m_BeesMappedControl = true;
-            VectorSensor.BeesSparseEnabled = true;
+            VectorSensor.BeesReserveMapped = BeesReserveObservation;
+            VectorSensor.BeesReleaseMapped = (address, capacity, used) => BeesFinishObservation(address, capacity, used);
             m_BeesActionView.Write(20,1);
+        }
+
+        private IntPtr BeesObservationAddress(int arena, int offset)
+        {
+            return new IntPtr(m_BeesActionView.SafeMemoryMappedViewHandle
+                .DangerousGetHandle().ToInt64() + m_BeesActionView.PointerOffset +
+                BeesObservationBase + (long)arena * BeesObservationSlotBytes + offset);
+        }
+
+        private IntPtr BeesReserveObservation(out int capacity)
+        {
+            capacity = 0;
+            if (!m_BeesMappedControl || m_BeesCaptureArena < 0 ||
+                m_BeesTaggedFrames.ContainsKey(m_BeesCaptureArena))
+                return IntPtr.Zero;
+            var output = m_BeesArenaOutputs[m_BeesCaptureArena];
+            int first = (output.SharedObservationCursor + 3) & ~3;
+            int available = BeesObservationSlotBytes - first;
+            if (available < 36) return IntPtr.Zero;
+            // Reserve at most the largest strictly smaller-than-dense
+            // BBO2 record. Nested captures cannot overwrite its extent.
+            capacity = Math.Min((BeesObservationWidth * 4 - 37) / 128,
+                                (available - 36) / 128);
+            output.SharedObservationCursor = first + 36 + capacity * 128;
+            return BeesObservationAddress(m_BeesCaptureArena, first);
+        }
+
+        private int BeesFinishObservation(IntPtr address, int capacity, int used)
+        {
+            if (m_BeesCaptureArena < 0 ||
+                m_BeesTaggedFrames.ContainsKey(m_BeesCaptureArena) ||
+                capacity < 0 || used < 0 || used > 36 + capacity * 128)
+                throw new InvalidOperationException("Invalid mapped observation reservation.");
+            long offset = address.ToInt64() -
+                BeesObservationAddress(m_BeesCaptureArena, 0).ToInt64();
+            var output = m_BeesArenaOutputs[m_BeesCaptureArena];
+            long end = offset + 36 + capacity * 128;
+            if (offset < 0 || (offset & 3) != 0 ||
+                end > output.SharedObservationCursor || end > BeesObservationSlotBytes)
+                throw new InvalidOperationException("Mapped observation escaped its arena.");
+            // Ordinary synchronous submission reclaims the unused tail.
+            // If a nested capture followed this reservation, leave its
+            // committed bytes untouched; any gap dies with the frame.
+            if (end == output.SharedObservationCursor)
+                output.SharedObservationCursor = checked((int)offset + used);
+            return checked((int)offset);
         }
 
         private void BeesWriteMappedRow(string behavior, int id, int group, float reward,
@@ -347,20 +440,12 @@ const RPC=`
                 return false;
             uint reference;
             uint encoding = 0;
-            if (vector.BeesTryGetBlocks(out var bitmap, out var blocks, out int count) &&
-                36 + count * 128 < BeesObservationWidth * 4)
+            if (vector.BeesTryGetMappedBlocks(out var address, out int count, out int capacity))
             {
-                var output = m_BeesArenaOutputs[m_BeesCaptureArena];
-                int first = (output.SharedObservationCursor + 3) & ~3;
-                int size = 36 + count * 128;
-                if (size > BeesObservationSlotBytes - first) return false;
-                long address = BeesObservationBase + (long)m_BeesCaptureArena * BeesObservationSlotBytes + first;
-                m_BeesActionView.WriteArray(address, bitmap, 0, 36);
-                if (count != 0)
-                    m_BeesActionView.WriteArray(address + 36, blocks, 0, count * 32);
-                output.SharedObservationCursor = first + size;
+                int first = BeesFinishObservation(address, capacity, 36 + count * 128);
                 reference = (uint)first | ((uint)count << 22);
                 encoding = 8u;
+                vector.BeesCommitMapped();
             }
             else
             {
@@ -495,7 +580,12 @@ const RPC=`
 
         private void BeesCloseMappedControl()
         {
-            if (m_BeesMappedControl) VectorSensor.BeesSparseEnabled = false;
+            if (m_BeesMappedControl)
+            {
+                VectorSensor.BeesReserveMapped = null;
+                VectorSensor.BeesReleaseMapped = null;
+                VectorSensor.BeesEligibleSensor = null;
+            }
             if (m_BeesNotifyFd >= 0)
             {
                 BeesCloseNotify(m_BeesNotifyFd);
@@ -1230,11 +1320,31 @@ function recoverOriginal(directory) {
             throw Error('Cannot recover embedded ML-Agents source: '+name);
         original[name]=original[name].replace(added,prior);
     }
-    if(original[VECTOR_PATH].includes(VECTOR)) {
-        undo(VECTOR_PATH,VECTOR+'\n');
+    function removeBlock(name,begin,end) {
+        const source=original[name];
+        const first=source.indexOf(begin);
+        if(first<0||source.split(begin).length!==2||source.split(end).length!==2)
+            throw Error('Cannot recover embedded source block: '+name);
+        const last=source.indexOf(end,first);
+        if(last<0)throw Error('Invalid embedded source block boundary: '+name);
+        original[name]=source.slice(0,first)+source.slice(last);
+    }
+    const vectorStart='\n        // Only the explicitly opted-in Bees 7743-float sensor uses this\n';
+    if(original[VECTOR_PATH].includes(vectorStart)) {
+        removeBlock(VECTOR_PATH,vectorStart,'        void Clear()\n');
         for(const [before,after] of VECTOR_EDITS)undo(VECTOR_PATH,after,before);
     }
-    undo(agent,AGENT+'\n');
+    const unsafeAssembly='"allowUnsafeCode": true';
+    if(original[ASSEMBLY_PATH].includes(unsafeAssembly))
+        undo(ASSEMBLY_PATH,unsafeAssembly,'"allowUnsafeCode": false');
+    removeBlock(agent,'\n        // Bees: use the existing Agent lifecycle, including reward reset,\n',
+                '        void SendInfo()\n');
+    const mappedCollect='BeesCollectMappedObservations();';
+    if(original[agent].includes(mappedCollect)) {
+        if(original[agent].split(mappedCollect).length!==3)
+            throw Error('Cannot recover remote observation call sites.');
+        original[agent]=original[agent].replaceAll(mappedCollect,'CollectObservations(collectObservationsSensor);');
+    }
     undo(academy,ACADEMY+'\n');
     const starts=[
         '\n        // Exactly one outstanding unary exchange for the existing Python\n',
@@ -1277,9 +1387,16 @@ function patchOriginal(original) {
     const observationAnchor='var obsProto = sensor.GetObservationProto(m_ObservationWriter);';
     if(rpc.split(observationAnchor).length!==2)
         throw Error('ML-Agents sensor serialization anchor changed.');
+    const agent=original['Runtime/Agent.cs'];
+    const collect='CollectObservations(collectObservationsSensor);';
+    if(agent.split(collect).length!==3)throw Error('ML-Agents observation call sites changed.');
+    const asm=original[ASSEMBLY_PATH];
+    if(asm.split('"allowUnsafeCode": false').length!==2)
+        throw Error('ML-Agents assembly unsafe-code setting changed.');
     return {
+        [ASSEMBLY_PATH]:asm.replace('"allowUnsafeCode": false','"allowUnsafeCode": true'),
         [VECTOR_PATH]:patchVector(original[VECTOR_PATH]),
-        'Runtime/Agent.cs':insert(original['Runtime/Agent.cs'],'        void SendInfo()\n',AGENT),
+        'Runtime/Agent.cs':insert(agent.replaceAll(collect,'BeesCollectMappedObservations();'),'        void SendInfo()\n',AGENT),
         'Runtime/Academy.cs':insert(original['Runtime/Academy.cs'],'        public void EnvironmentStep()\n',ACADEMY),
         'Runtime/Communicator/RpcCommunicator.cs':insert(rpc.replace(observationAnchor,'var obsProto = BeesArenaObservation(sensor);')
             .replace('using (TimerStack.Instance.Scoped("AgentInfo.ToProto"))','if (!BeesCaptureMappedAgent(behaviorName, info, sensors))\n            using (TimerStack.Instance.Scoped("AgentInfo.ToProto"))')
@@ -1302,7 +1419,7 @@ function prepare(project) {
             throw Error('Embedded Bees ML-Agents package ownership/version differs.');
         for(const name of Object.keys(SOURCES)) {
             // Older owned embeddings left VectorSensor untouched.
-            const expected=record.files[name] || (name===VECTOR_PATH?SOURCES[name]:null);
+            const expected=record.files[name] || ([VECTOR_PATH,ASSEMBLY_PATH].includes(name)?SOURCES[name]:null);
             if(sha(fs.readFileSync(path.join(destination,name)))!==expected)
                 throw Error('Embedded ML-Agents source changed: '+name);
         }
@@ -1314,7 +1431,8 @@ function prepare(project) {
         // Keep the original source files in our ownership record
         // so future updates are independent of Unity's transient cache.
         original=record.original?verifyOriginal({...record.original,
-            [VECTOR_PATH]:record.original[VECTOR_PATH] ?? fs.readFileSync(path.join(destination,VECTOR_PATH),'utf8')
+            [VECTOR_PATH]:record.original[VECTOR_PATH] ?? fs.readFileSync(path.join(destination,VECTOR_PATH),'utf8'),
+            [ASSEMBLY_PATH]:record.original[ASSEMBLY_PATH] ?? fs.readFileSync(path.join(destination,ASSEMBLY_PATH),'utf8')
         }):recoverOriginal(destination);
     } else {
         const cache=path.join(project,'Library','PackageCache');
