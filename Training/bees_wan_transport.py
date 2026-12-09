@@ -1764,12 +1764,13 @@ class CollectorSharedStorage:
     SLOT_COUNT = 32
 
     def __init__(self,reusable=False,numeric_rewards=False):
-        import threading
+        import threading,os,mmap
         self.lock = threading.RLock()
         self.registry = {}
         self.mapping = None
         self.cursor = 0
         self.idle = []
+        self.fixed_mappings = {}
         self.closed = [False]
         self.reuses = 0
         self.spills = 0
@@ -1783,10 +1784,16 @@ class CollectorSharedStorage:
         # Reserve the fixed backing files once at session startup. Linux
         # memfd pages are committed on first write, not all at ftruncate.
         for _ in range(self.SLOT_COUNT if reusable else 0):
+            fd = None
             try:
-                self.idle.append(self._file(self.SLAB_BYTES))
+                fd = self._file(self.SLAB_BYTES)
+                mapping = mmap.mmap(fd,self.SLAB_BYTES,access=mmap.ACCESS_WRITE)
             except OSError:
+                if fd is not None:
+                    os.close(fd)
                 break
+            self.fixed_mappings[fd] = mapping
+            self.idle.append(fd)
         self.fixed = tuple(self.idle)
         self.slot_by_fd = {fd:index for index,fd in enumerate(self.fixed)}
 
@@ -1854,7 +1861,14 @@ class CollectorSharedStorage:
             fd = self._file(size)
             self.spills += 1
         try:
-            mapping = mmap.mmap(fd,size,access=mmap.ACCESS_WRITE)
+            if pooled:
+                # Persistent mmap owns the reserved address range.
+                # The ephemeral buffer exporter is the allocation lease:
+                # ndarray.base and all derived views keep it alive. The
+                # exporter pins the mapping even after storage.close().
+                mapping = (ctypes.c_ubyte*size).from_buffer(self.fixed_mappings[fd])
+            else:
+                mapping = mmap.mmap(fd,size,access=mmap.ACCESS_WRITE)
             address = ctypes.addressof(ctypes.c_char.from_buffer(mapping))
             key = id(mapping)
             self.registry[key] = (weakref.ref(mapping),fd,size,address)
@@ -1917,6 +1931,9 @@ class CollectorSharedStorage:
             for fd in self.idle:
                 os.close(fd)
             self.idle.clear()
+            # Live exporters own their mmap references independently.
+            # Do not forcibly close any mapping still visible to NumPy.
+            self.fixed_mappings.clear()
 
 
 class LocalScatterUpload:
