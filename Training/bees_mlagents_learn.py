@@ -877,7 +877,9 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
         retiring = getattr(self,"_bees_retiring_worker_id",None)
         blocked = getattr(self,"_bees_upload_blocked_workers",lambda: ())()
         slots = getattr(self, "_bees_scheduling_slots", None)
-        scheduling_workers = self.env_workers if slots is None else slots()
+        ready_slots = getattr(self,"_bees_ready_scheduling_slots",None)
+        scheduling_workers = (ready_slots() if ready_slots is not None else
+                              self.env_workers if slots is None else slots())
         # Scheduling identity is distinct from the registered player ID
         # used by policy memories, trajectory IDs and broker admission.
         def slot_key(worker):
@@ -1507,7 +1509,10 @@ def _install_fast_env_manager(stage_profiler=None):
                 return []
             wait_started = time.perf_counter() if profiler is not None else 0.0
             inference_pending = bool(getattr(self,"_bees_inference_waves",None))
-            inference_only = inference_pending and not any(worker.waiting for worker in scheduling_workers())
+            any_waiting = getattr(self,"_bees_any_waiting",None)
+            inference_only = inference_pending and not (
+                any_waiting() if any_waiting is not None else
+                any(worker.waiting for worker in scheduling_workers()))
             # Sample mutually exclusive worker states at the start of each
             # collector wait. Upload wakeups terminate the interval early;
             # these weighted estimates are not exact per-worker lifetimes.
@@ -1517,10 +1522,18 @@ def _install_fast_env_manager(stage_profiler=None):
                 blocked = blocked_snapshot() if blocked_snapshot is not None else ()
                 pending = getattr(self, "_bees_inference_workers", ())
                 retiring = getattr(self, "_bees_retiring_worker_id", None)
-                for worker in scheduling_workers():
+                ready_provider = getattr(self,"_bees_ready_scheduling_slots",None)
+                active_count = getattr(self,"_bees_active_slot_count",None)
+                if ready_provider is not None and active_count is not None:
+                    active_workers = active_count(retiring)
+                    sampled = ready_provider()
+                else:
+                    sampled = scheduling_workers()
+                for worker in sampled:
                     if worker.worker_id == retiring:
                         continue
-                    active_workers += 1
+                    if active_count is None:
+                        active_workers += 1
                     if worker.waiting:
                         continue
                     if getattr(worker, "_bees_schedule_key", worker.worker_id) in pending:

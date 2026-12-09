@@ -1200,6 +1200,20 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0):
             self.direct_behaviors = set()
             self.early_pending = False
 
+        @property
+        def waiting(self):
+            return self._waiting
+
+        @waiting.setter
+        def waiting(self,value):
+            self._waiting = value
+            # One owner of readiness: the slot's existing state change.
+            # Candidate players maintain private ready sets until activation.
+            if value:
+                self.worker.ready_slots.pop(self.arena,None)
+            else:
+                self.worker.ready_slots[self.arena] = self
+
         def accept(self, response):
             boundary = response.boundary
             previous = self.boundary
@@ -1279,6 +1293,7 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0):
             self.generation = generation
             self.action_memory = action_memory
             self.mapped_control = False
+            self.ready_slots = {}
             self.arena_slots = ([ArenaSlot(self, arena) for arena in range(arena_count)]
                                 if arena_count else None)
 
@@ -1397,6 +1412,9 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0):
             self._candidate_responses = {}
             if arena_count:
                 self._bees_scheduling_slots = self._arena_slots
+                self._bees_ready_scheduling_slots = self._ready_arena_slots
+                self._bees_any_waiting = self._any_arena_waiting
+                self._bees_active_slot_count = self._active_arena_count
                 self._bees_response_slot = self._arena_response_slot
                 self._bees_step_slot = self._arena_step_slot
                 self._bees_drain_arena_steps = self._drain_arena_steps
@@ -1413,6 +1431,20 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0):
 
         def _arena_slots(self):
             return [slot for worker in self.env_workers for slot in worker.arena_slots]
+
+        def _ready_arena_slots(self):
+            # Preserve deterministic player/arena order without walking
+            # every running simulator on every inference submission.
+            return [worker.ready_slots[arena] for worker in self.env_workers
+                    for arena in sorted(worker.ready_slots)]
+
+        def _any_arena_waiting(self):
+            return any(len(worker.ready_slots)!=len(worker.arena_slots)
+                       for worker in self.env_workers)
+
+        def _active_arena_count(self,retiring):
+            return sum(len(worker.arena_slots) for worker in self.env_workers
+                       if worker.worker_id!=retiring)
 
         def _accept_candidate_response(self, response):
             if (response.worker_id == getattr(self, "_bees_resize_candidate_id", None)

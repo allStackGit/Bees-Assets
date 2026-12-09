@@ -4541,6 +4541,7 @@ def _full_team_agent_manager_type():
                      direct_prepared=False, shared_storage=None, **kwargs):
             super().__init__(*args, **kwargs)
             self._versions = versions
+            self._sealed_versions = None
             self._retain_training = retain_training
             self._direct_prepared = direct_prepared
             self._shared_storage = shared_storage
@@ -4562,8 +4563,13 @@ def _full_team_agent_manager_type():
                 self._historical_steps += len(trajectory.steps)
                 return
             worker, group, total = endpoint
+            current = self._versions()
+            if self._sealed_versions != current:
+                self._sealed_versions = dict(current)
+            # All segments from the same policy cohort share one immutable
+            # provenance snapshot instead of allocating a dictionary each.
             self._pending_team_segments.setdefault((worker, group), []).append(
-                (trajectory, total, dict(self._versions()))
+                (trajectory, total, self._sealed_versions)
             )
 
         def take_historical_steps(self):
@@ -6529,12 +6535,21 @@ class ActorSession:
         cohorts = {}
         current_versions = dict(self.policy_versions)
         max_lag = int(self.session.get("max_policy_lag", 0))
+        cohort_keys = {}
+        expired = []
         for trajectory in trajectories:
             versions = getattr(trajectory, "collection_policy_versions", current_versions)
-            if not _policy_versions_within_lag(current_versions, versions, max_lag):
-                self._record_discarded_trajectories('completed_expired', (trajectory,))
+            identity = id(versions)
+            if identity not in cohort_keys:
+                cohort_keys[identity] = (tuple(sorted(versions.items()))
+                    if _policy_versions_within_lag(current_versions,versions,max_lag) else None)
+            key = cohort_keys[identity]
+            if key is None:
+                expired.append(trajectory)
                 continue
-            cohorts.setdefault(tuple(sorted(versions.items())), []).append(trajectory)
+            cohorts.setdefault(key, []).append(trajectory)
+        if expired:
+            self._record_discarded_trajectories('completed_expired',expired)
         # Frozen controllers discard observations at segmentation time, but
         # retain cheap opponent-decision accounting for the snapshot scheduler.
         historical_steps = 0
