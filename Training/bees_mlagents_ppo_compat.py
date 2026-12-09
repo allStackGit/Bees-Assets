@@ -2430,7 +2430,7 @@ def _poca_compact_group_action_cache(chunks,size,counts):
             lookup[:,start:end].fill(0)
         else:
             pad_indexed_action_rows(mapping[:,None],indices,lengths,
-                                    lookup[:,start:end,None])
+                                    lookup.reshape(maximum,size,1)[:,start:end])
     continuous = np.empty((total,11),dtype=dtypes[0])
     discrete = np.empty((total,11),dtype=dtypes[1])
     continuous[0].fill(0)
