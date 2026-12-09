@@ -3487,11 +3487,13 @@ class _PocaPreparedUpdateBuffer:
 
     @staticmethod
     def record(buffer, part, action, replacements, keys):
-        from mlagents.trainers.buffer import BufferKey
+        from mlagents.trainers.buffer import BufferKey, RewardSignalUtil
         from mlagents.trainers.trajectory import ObsUtil, GroupObsUtil
 
         if (part is None or action is None or replacements is None
-                or part["rows"] != action[0] or not action[0]):
+                or part["rows"] != action[0] or not action[0]
+                or len(part["groups"]) != action[0]
+                or len(part["pool"]) < action[0]):
             return None
         focal, group = ObsUtil.get_name_at(0), GroupObsUtil.get_name_at(0)
         if not all(key in replacements and len(replacements[key]) == action[0]
@@ -3501,7 +3503,12 @@ class _PocaPreparedUpdateBuffer:
         if not all(key in fixed for key in (
                 BufferKey.CONTINUOUS_ACTION, BufferKey.DISCRETE_ACTION,
                 BufferKey.ACTION_MASK, BufferKey.MASKS, BufferKey.ADVANTAGES,
-                BufferKey.CONTINUOUS_LOG_PROBS, BufferKey.DISCRETE_LOG_PROBS)):
+                BufferKey.CONTINUOUS_LOG_PROBS, BufferKey.DISCRETE_LOG_PROBS,
+                RewardSignalUtil.returns_key("extrinsic"),
+                RewardSignalUtil.value_estimates_key("extrinsic"),
+                RewardSignalUtil.baseline_estimates_key("extrinsic"))):
+            return None
+        if not keys.issuperset(fixed):
             return None
         if not all(key in grouped for key in (
                 BufferKey.GROUP_CONTINUOUS_ACTION, BufferKey.GROUP_DISCRETE_ACTION)):
@@ -3522,6 +3529,8 @@ class _PocaPreparedUpdateBuffer:
         """Build the stock representation only at a compatibility boundary."""
         if self._stock is not None:
             return self._stock
+        if self.num_experiences and not self._records:
+            raise RuntimeError("PPO source fields already released to the numerical optimizer cache.")
         import numpy as np
         from mlagents.trainers.buffer import AgentBuffer
         from mlagents.trainers.trajectory import ObsUtil, GroupObsUtil
@@ -3556,6 +3565,8 @@ class _PocaPreparedUpdateBuffer:
                      "_bees_observation_suffix", "_bees_policy_segments",
                      "_bees_device_value_spans", "_bees_compact_buffer_rows"):
             setattr(stock, name, getattr(self, name))
+        if stock.num_experiences != self.num_experiences:
+            raise RuntimeError("Materialized PPO buffer row count differs from its numerical source.")
         self._stock = stock
         return stock
 
@@ -13020,6 +13031,10 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 groupmate_counts=counts,prepared_loss_masks=loss_masks,
             )
         if isinstance(update_buffer, _PocaPreparedUpdateBuffer):
+            print("[Bees PPO prepared buffer] "
+                  f"rows={buffer_length} "
+                  f"stock_materialized={int(update_buffer._stock is not None or tensor_cache is None)} "
+                  f"cached={int(tensor_cache is not None)}", flush=True)
             if tensor_cache is None:
                 stock = update_buffer.materialize()
                 if self.update_buffer is update_buffer:
