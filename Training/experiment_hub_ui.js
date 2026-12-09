@@ -7557,7 +7557,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if(editor.hidden)return;
         if(!editor.children.length) {
             const title=document.createElement('h3');
-            title.textContent='Create or reuse a fixed evaluation';
+            title.textContent='Create or reuse a checkpoint evaluation';
             const note=document.createElement('p');
             note.textContent='Choose the Design to attach this evaluation to and the saved environment to benchmark. Freeze one or more checkpoint models by their exact SHA-256. Each opponent is evaluated against both candidate factions, with equal match counts per faction. Frozen opponents currently need to be on the same learner machine.';
             const field=(label,input)=>{
@@ -7585,6 +7585,8 @@ document.addEventListener('DOMContentLoaded', () => {
             const mode=select('hub-bees-suite-mode');
             mode.append(new Option('Manual frozen opponents','manual'),new Option('Automatic curriculum checkpoints','automatic'));
             const limit=numeric('hub-bees-suite-limit',20,1,64);
+            const inventoryMessage=document.createElement('p');
+            inventoryMessage.className='muted';
             field('Attach to saved Design',target);
             field('Evaluation opponent mode',mode);
             field('Automatic opponent limit',limit);
@@ -7594,6 +7596,10 @@ document.addEventListener('DOMContentLoaded', () => {
                 environment.disabled=automatic;
                 roster.disabled=automatic;
                 reuse.disabled=automatic;
+                inventoryMessage.hidden=automatic;
+                note.textContent=automatic
+                    ?'Evaluate against the preceding curriculum stages’ frozen checkpoints, using the current stage environment. The opponent pool grows at curriculum transitions up to the selected limit. No manual opponents are required.'
+                    :'Choose the Design to attach this evaluation to and the saved environment to benchmark. Freeze one or more checkpoint models by their exact SHA-256. Each opponent is evaluated against both candidate factions, with equal match counts per faction. Frozen opponents currently need to be on the same learner machine.';
             };
             mode.addEventListener('change',updateMode);
             updateMode();
@@ -7616,22 +7622,25 @@ document.addEventListener('DOMContentLoaded', () => {
                     const choices=[...['pursuit','strafe','stationary'].map(name=>new Option('Scripted '+name,'scripted:'+name)),...frozen];
                     roster.replaceChildren(...choices);
                     for(const option of roster.options)option.selected=selected.has(option.value);
-                    message.textContent=frozen.length
+                    inventoryMessage.textContent=frozen.length
                         ?'Available checkpoint models are listed by run, original step and digest. Checkpoint 0 is an initialized, untrained policy.'
                         :'No compatible verified checkpoint models are available. Enable a baseline evaluation on a fresh Bees run to publish its untrained checkpoint 0.';
-                }catch(error){message.textContent=String(error.message||error);}
+                }catch(error){if(serial===refreshSerial)inventoryMessage.textContent=String(error.message||error);}
             };
             editor.beesRefresh=refresh;
             const loadMode=()=>{
                 const config=state.configurations.find(c=>c.id===target.value);
                 const automatic=config?.parameters?.curriculum_evaluation_opponents||0;
+                // Record the loaded revision here, including user-driven target changes.
+                // A subsequent state poll must not reset the unsaved mode/limit.
+                editor.beesModeKey=config?config.id+':'+config.revision:'';
                 mode.value=automatic?'automatic':'manual';
                 limit.value=String(automatic||20);
                 updateMode();
             };
             editor.beesLoadMode=loadMode;
-            target.addEventListener('change',()=>{loadMode();void refresh();});
-            editor.append(button('Refresh available checkpoints',refresh));
+            target.addEventListener('change',()=>{message.textContent='';loadMode();void refresh();});
+            editor.append(button('Refresh available checkpoints',refresh),inventoryMessage);
             editor.append(button('Save evaluation on selected Design',async()=>{
                 try {
                     const latest=state.configurations.filter(c=>c.project_id==='bees_native');
@@ -7654,10 +7663,12 @@ document.addEventListener('DOMContentLoaded', () => {
                     const n=!automatic&&previous?previous.parameters.evaluation_matches:Number(matches.value);
                     const evaluationSeed=!automatic&&previous?previous.parameters.evaluation_seed:Number(seed.value);
                     const every=Number(frequency.value);
-                    if((!automatic&&(!definition?.opponents?.length||definition.opponents.length>8))||!Number.isSafeInteger(n)||n<1||n>100||
+                    if(!automatic&&(!definition?.opponents?.length||definition.opponents.length>8))
+                        throw Error('Manual evaluation requires 1–8 opponents.');
+                    if(!Number.isSafeInteger(n)||n<1||n>100||
                         !Number.isSafeInteger(evaluationSeed)||evaluationSeed<0||evaluationSeed>2147483647||
                         !Number.isSafeInteger(every)||every<1||every>1000000)
-                        throw Error('Select 1–8 opponents and valid match, seed and cadence values.');
+                        throw Error('Enter valid match, seed and cadence values.');
                     const parameters={...config.parameters,evaluation_profile:'design-v1',
                         evaluation_definition:definition,evaluation_matches:n,evaluation_seed:evaluationSeed};
                     if(automatic)parameters.curriculum_evaluation_opponents=maxOpponents;
@@ -7685,7 +7696,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if([...reuse.options].some(o=>o.value===prior))reuse.value=prior;
         const selectedConfig=configs.find(c=>c.id===$('hub-bees-suite-target').value);
         const modeKey=selectedConfig?selectedConfig.id+':'+selectedConfig.revision:'';
-        if(editor.beesModeKey!==modeKey){editor.beesModeKey=modeKey;editor.beesLoadMode();}
+        if(editor.beesModeKey!==modeKey)editor.beesLoadMode();
         const parameters=selectedConfig?.parameters;
         const capabilities=state.machines.map(machine=>[machine.id,machine.status,
             machine.design_catalog?.bees_native?.runtime_version,
