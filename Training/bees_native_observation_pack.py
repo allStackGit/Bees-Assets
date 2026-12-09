@@ -780,7 +780,8 @@ def retain_packed_action_rows(packed,addresses,rows,capacity):
     if (packed.shape!=(count,56) or packed.dtype!=np.float32
             or addresses.shape!=(count,4) or addresses.dtype!=np.uintp
             or rows.shape!=(count,) or rows.dtype!=np.int32
-            or not all(a.flags.c_contiguous for a in (packed,addresses,rows))):
+            or not all(a.flags.c_contiguous and a.flags.aligned
+                       for a in (packed,addresses,rows))):
         return False
     native = _library()
     return bool(native is not None and native.retain_packed_action_rows(
@@ -791,7 +792,8 @@ def group_observation_plan(focal_ids,group_ids,lengths,domain,maximum,empty):
     """Build the exact direct-domain group plan without NumPy repeat/sort passes."""
     arrays = (focal_ids,group_ids,lengths)
     if (not all(isinstance(a,np.ndarray) and a.dtype==np.int32
-                and a.ndim==1 and a.flags.c_contiguous for a in arrays)
+                and a.ndim==1 and a.flags.c_contiguous and a.flags.aligned
+                for a in arrays)
             or len(focal_ids)!=len(lengths) or domain<=0 or maximum<=0
             or len(focal_ids)+len(group_ids)>np.iinfo(np.int32).max):
         return None
