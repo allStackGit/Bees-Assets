@@ -3293,6 +3293,7 @@ class BrokerClient:
         self._local_shared_slab_upload = False
         self._collector_shared_storage = None
         self._local_scatter_mailbox = False
+        self._local_numeric_publication = False
         self._adaptive_trajectory_upload = False
         self._upload_receipts_enabled = False
         self._prepared_poca_behaviors = frozenset()
@@ -3316,6 +3317,7 @@ class BrokerClient:
                                  "local_shared_upload_bytes_total":0,
                                  "local_scatter_upload_requests_total":0,
                                  "local_mailbox_upload_requests_total":0,
+                                 "local_numeric_upload_requests_total":0,
                                  "local_slab_upload_requests_total":0,
                                  "upload_serialized_bytes_total":0,
                                  "upload_wire_bytes_total":0,
@@ -3625,6 +3627,7 @@ class BrokerClient:
         from bees_wan_transport import LocalExperienceMailbox
         self._local_scatter_mailbox = (scatter and value.get("local_scatter_mailbox") is True
                                        and LocalExperienceMailbox.supported())
+        self._local_numeric_publication = scatter and value.get("local_numeric_publication") is True
         self._external_trajectory_buffers = value.get("external_trajectory_buffers") is True
         self._typed_trajectory_actions = value.get("typed_trajectory_actions") is True
         self._indexed_group_actions = (self._typed_trajectory_actions
@@ -3951,7 +3954,8 @@ class BrokerClient:
                         aligned_buffers=self._aligned_trajectory_buffers,
                         local_slab=self._local_shared_slab_upload,
                         shared_storage=self._collector_shared_storage,
-                        indexed_group_actions=self._indexed_group_actions)
+                        indexed_group_actions=self._indexed_group_actions,
+                        local_numeric=self._local_numeric_publication)
                 return pickle.dumps(wire,protocol=pickle.HIGHEST_PROTOCOL)
 
             # Both paths carry the same block ABI. Only a cohort that
@@ -4018,6 +4022,9 @@ class BrokerClient:
                         self._encoding_totals["local_scatter_upload_requests_total"] += 1
                     if local_route=="mailbox":
                         self._encoding_totals["local_mailbox_upload_requests_total"] += 1
+                    from bees_wan_transport import _LOCAL_NUMERIC_MAGIC
+                    if getattr(body,"metadata",b"").startswith(_LOCAL_NUMERIC_MAGIC):
+                        self._encoding_totals["local_numeric_upload_requests_total"] += 1
                     if local_route=="slab":
                         self._encoding_totals["local_slab_upload_requests_total"] += 1
                 else:

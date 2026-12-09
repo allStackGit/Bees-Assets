@@ -2629,10 +2629,498 @@ class LocalTrajectoryFrame:
         return f"/proc/{os.getpid()}/fd/{self.fd}"
 
 
+# Local prepared publications contain only the fixed Bees numerical ABI.
+# No Python class names, constructors, object reducers or array pickles
+# cross the process boundary. The existing WAN ABI remains independent.
+_LOCAL_NUMERIC_MAGIC = b"BEESNUM1"
+_LOCAL_MANIFEST_LIMIT = 8*1024**2
+_LOCAL_U32 = struct.Struct("<I")
+_LOCAL_I64 = struct.Struct("<q")
+_LOCAL_F64 = struct.Struct("<d")
+
+
+class _UnsupportedLocalPublication(Exception):
+    pass
+
+
+def _local_prepared_field_keys():
+    from mlagents.trainers.buffer import BufferKey
+    from mlagents.trainers.trajectory import ObsUtil,GroupObsUtil
+    # This order is part of BEESNUM1. Do not depend on enum ordering.
+    return (ObsUtil.get_name_at(0),GroupObsUtil.get_name_at(0),
+            BufferKey.CONTINUOUS_ACTION,BufferKey.DISCRETE_ACTION,
+            BufferKey.CONTINUOUS_LOG_PROBS,BufferKey.DISCRETE_LOG_PROBS,
+            BufferKey.ACTION_MASK,BufferKey.MASKS,BufferKey.GROUP_REWARD,
+            BufferKey.ENVIRONMENT_REWARDS,BufferKey.DONE,
+            BufferKey.GROUP_CONTINUOUS_ACTION,BufferKey.GROUP_DISCRETE_ACTION,
+            BufferKey.GROUPMATE_REWARDS,BufferKey.GROUP_DONES)
+
+
+class _LocalPublicationWriter:
+    def __init__(self,storage):
+        self.storage = storage
+        self.data = bytearray(_LOCAL_NUMERIC_MAGIC)
+        self.chunks = []
+        self.arrays = {}
+        self.tables = {}
+
+    def u8(self,value):
+        self.data.append(value)
+
+    def u32(self,value):
+        self.data.extend(_LOCAL_U32.pack(value))
+
+    def text(self,value):
+        if type(value) is not str:
+            raise _UnsupportedLocalPublication()
+        encoded = value.encode("utf-8")
+        if len(encoded)>65536:
+            raise _UnsupportedLocalPublication()
+        self.u32(len(encoded))
+        self.data.extend(encoded)
+
+    def scalar(self,value):
+        import numpy as np
+        if isinstance(value,np.generic):
+            value = value.item()
+        if value is None:
+            self.u8(0)
+        elif type(value) is bool:
+            self.u8(2 if value else 1)
+        elif type(value) is int and -(2**63)<=value<2**63:
+            self.u8(3)
+            self.data.extend(_LOCAL_I64.pack(value))
+        elif type(value) is float:
+            self.u8(4)
+            self.data.extend(_LOCAL_F64.pack(value))
+        elif type(value) is str:
+            self.u8(5)
+            self.text(value)
+        else:
+            raise _UnsupportedLocalPublication()
+
+    def mapping(self,value,*,nested=True):
+        if not isinstance(value,dict) or len(value)>256:
+            raise _UnsupportedLocalPublication()
+        self.u32(len(value))
+        for key,item in value.items():
+            self.text(key)
+            if nested and isinstance(item,dict):
+                self.u8(6)
+                self.mapping(item,nested=False)
+            else:
+                self.scalar(item)
+
+    def array(self,value):
+        import numpy as np
+        if value is None:
+            self.u32(0)
+            return
+        if (type(value) is not np.ndarray or not value.flags.c_contiguous
+                or not value.dtype.isnative or value.dtype.kind not in "biufV"
+                or value.dtype.itemsize>65536 or not 1<=value.ndim<=4
+                or any(n>100000000 for n in value.shape)):
+            raise _UnsupportedLocalPublication()
+        known = self.arrays.get(id(value))
+        if known is not None:
+            self.u32(known[0])
+            return
+        index = len(self.arrays)+1
+        if index>_MAX_SCATTER_EXTENTS:
+            raise _UnsupportedLocalPublication()
+        self.arrays[id(value)] = index,value
+        self.u32(index)
+        self.text(value.dtype.str)
+        self.u8(value.ndim)
+        for n in value.shape:
+            self.u32(n)
+        view = memoryview(value).cast("B") if value.nbytes else None
+        external = (value.nbytes>=_MIN_EXTERNAL_BUFFER or
+                    (value.nbytes>=_MIN_SCATTER_BUFFER
+                     and self.storage.describe(view) is not None))
+        self.u8(int(external))
+        if external:
+            self.chunks.append(view)
+        elif view is not None:
+            self.data.extend(view)
+        if len(self.data)>_LOCAL_MANIFEST_LIMIT:
+            raise _UnsupportedLocalPublication()
+
+    def array_map(self,mapping):
+        self.u32(len(mapping))
+        for name,array in mapping.items():
+            self.text(name)
+            self.array(array)
+
+    def metadata(self,value):
+        self.u8(int(value is not None))
+        if value is None:
+            return
+        presence,flags,movement,faction,weapons = value
+        self.array_map(presence)
+        for array in (flags,movement,faction):
+            self.array(array)
+        self.u8(int(weapons is not None))
+        if weapons is not None:
+            ids,active,keys = weapons
+            self.array_map(ids)
+            self.array(active)
+            self.array(keys)
+
+    def table(self,value):
+        index = self.tables.get(id(value))
+        if index is not None:
+            self.u32(index[0])
+            return
+        index = len(self.tables)
+        self.tables[id(value)] = index,value
+        self.u32(index)
+        if type(value) is _BlockObservationTable:
+            self.u8(1)
+            self.u32(value.width)
+            for array in (value.offsets,value.positions,value.values):
+                self.array(array)
+            self.metadata(value.static_metadata)
+        elif type(value) is _SegmentedObservationTable:
+            self.u8(2)
+            self.u32(value.width)
+            self.u32(len(value.parts))
+            for part in value.parts:
+                self.table(part)
+            self.array(value.owners)
+            self.array(value.rows)
+        elif type(value) is _TypedObservationTable:
+            self.u8(3)
+            self.u32(value.width)
+            for array in (value.occupancy,value.values,value.offsets):
+                self.array(array)
+        else:
+            raise _UnsupportedLocalPublication()
+
+    def row(self,row,reductions):
+        if row is None:
+            self.u8(0)
+            return
+        reduction = reductions.get(id(row))
+        if reduction is None or reduction[0] is not _restore_typed_observation:
+            raise _UnsupportedLocalPublication()
+        table,index = reduction[1]
+        self.u8(1)
+        self.table(table)
+        self.u32(index)
+
+    def field(self,key,field,reductions,rows,field_type):
+        reduction = reductions.get(id(field))
+        if reduction is None:
+            # Solo teams have no groupmate entries, but must preserve one
+            # empty group per real decision for stock-compatible semantics.
+            keys = _local_prepared_field_keys()
+            if (key not in (keys[1],*keys[11:]) or type(field) is not field_type
+                    or set(vars(field))-{"padding_value"} or len(field)!=rows
+                    or any(field)):
+                raise _UnsupportedLocalPublication()
+            self.u8(5)
+            self.scalar(field.padding_value)
+            return
+        fn,args = reduction
+        kind,state,*values = args
+        if kind is not field_type or set(state)-{"padding_value","_bees_group_plan"}:
+            raise _UnsupportedLocalPublication()
+        code = {_restore_typed_action_field:1,_restore_chunked_action_field:2,
+                _restore_indexed_group_action_field:3,
+                _restore_typed_observation_field:4}.get(fn)
+        if code is None or (code!=4 and "_bees_group_plan" in state):
+            raise _UnsupportedLocalPublication()
+        self.u8(code)
+        self.scalar(state.get("padding_value",0))
+        if code==2:
+            self.u32(len(values[0]))
+            for array in values[0]:
+                self.array(array)
+        elif code==4:
+            self.table(values[0])
+            self.array(values[1])
+            self.array(values[2])
+            plan = state.get("_bees_group_plan")
+            self.u8(int(plan is not None))
+            if plan is not None:
+                self.array(plan[0])
+                self.array(plan[1])
+        else:
+            for array in values:
+                self.array(array)
+
+    def trajectory(self,value,reductions,keys,buffer_type,field_type):
+        if (type(value) is not PreparedPocaTrajectory
+                or type(value.buffer) is not buffer_type or vars(value.buffer)
+                or type(value.steps) is not TrajectoryExtent
+                or type(value.steps.terminal) is not TerminalExperience
+                or value.observed_team_tail is None
+                or len(value.next_obs)!=1
+                or any(len(group)!=1 for group in value.next_group_obs)):
+            raise _UnsupportedLocalPublication()
+        self.text(value.agent_id)
+        self.text(value.behavior_id)
+        rows = len(value.steps)
+        self.u32(rows)
+        for item in (*value.steps.terminal,value.all_group_dones_reached,
+                     value.observed_team_tail,value.battle_duration_seconds,
+                     value.curriculum_battle_identity,value.curriculum_battle_probability):
+            self.scalar(item)
+        extra = {name:item for name,item in vars(value).items()
+                 if name not in PreparedPocaTrajectory.__dataclass_fields__}
+        self.mapping(extra)
+        self.row(value.next_obs[0],reductions)
+        self.u32(len(value.next_group_obs))
+        for group in value.next_group_obs:
+            self.row(group[0],reductions)
+        self.u32(len(value.buffer))
+        for key,field in value.buffer.items():
+            if key not in keys:
+                raise _UnsupportedLocalPublication()
+            self.u8(keys.index(key))
+            self.field(key,field,reductions,rows,field_type)
+
+
+class _LocalPublicationReader:
+    def __init__(self,data):
+        self.data = memoryview(data.metadata)
+        self.pos = len(_LOCAL_NUMERIC_MAGIC)
+        self.external = iter(data.buffers)
+        self.arrays = [None]
+        self.tables = []
+
+    def take(self,count):
+        end = self.pos+count
+        if count<0 or end>len(self.data):
+            raise ValueError("Truncated local numerical publication.")
+        view = self.data[self.pos:end]
+        self.pos = end
+        return view
+
+    def unpack(self,fmt):
+        return fmt.unpack(self.take(fmt.size))[0]
+
+    def u8(self):
+        return self.take(1)[0]
+
+    def u32(self):
+        return self.unpack(_LOCAL_U32)
+
+    def count(self,limit):
+        value = self.u32()
+        if value>limit:
+            raise ValueError("Local numerical publication count exceeds its ABI.")
+        return value
+
+    def flag(self):
+        value = self.u8()
+        if value>1:
+            raise ValueError("Invalid local numerical publication flag.")
+        return bool(value)
+
+    def text(self):
+        return bytes(self.take(self.count(65536))).decode("utf-8")
+
+    def scalar(self,tag=None):
+        tag = self.u8() if tag is None else tag
+        if tag==0:
+            return None
+        if tag in (1,2):
+            return tag==2
+        if tag==3:
+            return self.unpack(_LOCAL_I64)
+        if tag==4:
+            return self.unpack(_LOCAL_F64)
+        if tag==5:
+            return self.text()
+        raise ValueError("Invalid local numerical scalar type.")
+
+    def mapping(self,*,nested=True):
+        result = {}
+        for _ in range(self.count(256)):
+            key = self.text()
+            if key in result:
+                raise ValueError("Duplicate local publication metadata key.")
+            tag = self.u8()
+            result[key] = (self.mapping(nested=False) if nested and tag==6
+                           else self.scalar(tag))
+        return result
+
+    def array(self):
+        import numpy as np
+        index = self.u32()
+        if index<len(self.arrays):
+            return self.arrays[index]
+        if index!=len(self.arrays) or index>_MAX_SCATTER_EXTENTS:
+            raise ValueError("Invalid local numerical array reference.")
+        descriptor = self.text()
+        if len(descriptor)>32:
+            raise ValueError("Invalid local numerical dtype.")
+        dtype = np.dtype(descriptor)
+        rank = self.u8()
+        if (not 1<=rank<=4 or not dtype.isnative or dtype.kind not in "biufV"
+                or not 0<dtype.itemsize<=65536):
+            raise ValueError("Invalid local numerical array layout.")
+        shape = tuple(self.count(100000000) for _ in range(rank))
+        length = math.prod(shape)*dtype.itemsize
+        if self.flag():
+            buffer = next(self.external,None)
+            if buffer is None or buffer.nbytes!=length:
+                raise ValueError("Invalid local numerical array extent.")
+        else:
+            if length>=_MIN_EXTERNAL_BUFFER:
+                raise ValueError("Oversized inline local numerical array.")
+            # The inline portion belongs to the manifest, not a writable
+            # slot. Only these small control arrays need an owned copy.
+            buffer = bytearray(self.take(length))
+        result = np.frombuffer(buffer,dtype=dtype).reshape(shape)
+        self.arrays.append(result)
+        return result
+
+    def array_map(self):
+        result = {}
+        for _ in range(self.count(64)):
+            name = self.text()
+            if name in result:
+                raise ValueError("Duplicate local numerical array name.")
+            result[name] = self.array()
+        return result
+
+    def metadata(self):
+        if not self.flag():
+            return None
+        presence = self.array_map()
+        flags,movement,faction = (self.array() for _ in range(3))
+        weapons = (self.array_map(),self.array(),self.array()) if self.flag() else None
+        return presence,flags,movement,faction,weapons
+
+    def table(self,*,physical=False):
+        index = self.u32()
+        if index<len(self.tables):
+            value = self.tables[index]
+            if value is None or (physical and type(value) is not _BlockObservationTable):
+                raise ValueError("Invalid nested local observation table reference.")
+            return value
+        if index!=len(self.tables) or index>=_MAX_SCATTER_EXTENTS:
+            raise ValueError("Invalid local observation table index.")
+        self.tables.append(None)
+        code,width = self.u8(),self.u32()
+        if code==1:
+            offsets,positions,values = (self.array() for _ in range(3))
+            value = _BlockObservationTable(width,offsets,positions,values,self.metadata())
+        elif code==2 and not physical:
+            parts = tuple(self.table(physical=True) for _ in range(self.count(_MAX_SCATTER_EXTENTS)))
+            value = _SegmentedObservationTable(width,parts,self.array(),self.array())
+        elif code==3 and not physical:
+            value = _TypedObservationTable(width,self.array(),self.array(),self.array())
+        else:
+            raise ValueError("Invalid local observation table kind.")
+        self.tables[index] = value
+        return value
+
+    def row(self):
+        if not self.flag():
+            return None
+        return self.table().row(self.u32())
+
+    def field(self,key,keys,rows,field_type):
+        code = self.u8()
+        state = {"padding_value":self.scalar()}
+        if code==1:
+            return _restore_learner_typed_action_field(field_type,state,self.array(),self.array())
+        if code==2:
+            arrays = tuple(self.array() for _ in range(self.count(_MAX_SCATTER_EXTENTS)))
+            return _restore_learner_chunked_action_field(field_type,state,arrays)
+        if code==3:
+            return _restore_local_indexed_group_action_field(
+                field_type,state,self.array(),self.array(),self.array())
+        if code==4:
+            table,indices,lengths = self.table(),self.array(),self.array()
+            if self.flag():
+                state["_bees_group_plan"] = self.array(),self.array()
+            return _restore_owned_compact_observation_field(field_type,state,table,indices,lengths)
+        if code==5 and key in (keys[1],*keys[11:]):
+            field = field_type()
+            field.padding_value = state["padding_value"]
+            list.extend(field,([] for _ in range(rows)))
+            return field
+        raise ValueError("Invalid local numerical field kind.")
+
+    def trajectory(self,keys,buffer_type,field_type):
+        agent,behavior = self.text(),self.text()
+        rows = self.count(100000000)
+        if not rows:
+            raise ValueError("Empty local numerical trajectory.")
+        terminal = TerminalExperience(*(self.scalar() for _ in range(4)))
+        all_done,tail,duration,identity,probability = (self.scalar() for _ in range(5))
+        extra = self.mapping()
+        if set(extra)&set(PreparedPocaTrajectory.__dataclass_fields__):
+            raise ValueError("Local numerical trajectory metadata overlaps its ABI.")
+        next_obs = [self.row()]
+        next_group = [[self.row()] for _ in range(self.count(100000))]
+        buffer = buffer_type()
+        for _ in range(self.count(len(keys))):
+            index = self.u8()
+            if index>=len(keys) or keys[index] in buffer:
+                raise ValueError("Invalid local numerical trajectory field index.")
+            key = keys[index]
+            field = self.field(key,keys,rows,field_type)
+            if len(field)!=rows:
+                raise ValueError("Local numerical trajectory field length differs.")
+            buffer[key] = field
+        value = PreparedPocaTrajectory(agent,behavior,TrajectoryExtent(rows,terminal),
+            next_obs,next_group,all_done,buffer,tail,duration,identity,probability)
+        value.__dict__.update(extra)
+        return value
+
+
+def _encode_local_numeric_publication(payload,reductions,storage):
+    from mlagents.trainers.buffer import AgentBuffer,AgentBufferField
+    trajectories = payload.get("trajectories")
+    if (not isinstance(trajectories,list) or not trajectories or len(trajectories)>256
+            or not all(type(value) is PreparedPocaTrajectory for value in trajectories)):
+        return None
+    writer = _LocalPublicationWriter(storage)
+    try:
+        writer.mapping({key:value for key,value in payload.items() if key!="trajectories"})
+        writer.u32(len(trajectories))
+        keys = _local_prepared_field_keys()
+        for value in trajectories:
+            writer.trajectory(value,reductions,keys,AgentBuffer,AgentBufferField)
+        if not writer.chunks or len(writer.data)>_LOCAL_MANIFEST_LIMIT:
+            return None
+        return LocalScatterUpload.create(bytes(writer.data),writer.chunks,storage)
+    except _UnsupportedLocalPublication:
+        # Mixed/legacy observation layouts retain their original encoder.
+        # The already prepared numerical reductions can be reused.
+        return None
+
+
+def _decode_local_numeric_publication(data):
+    from mlagents.trainers.buffer import AgentBuffer,AgentBufferField
+    if len(data.metadata)>_LOCAL_MANIFEST_LIMIT:
+        raise ValueError("Local numerical manifest exceeds its ABI.")
+    reader = _LocalPublicationReader(data)
+    try:
+        payload = reader.mapping()
+        if "trajectories" in payload:
+            raise ValueError("Invalid local numerical publication header.")
+        keys = _local_prepared_field_keys()
+        payload["trajectories"] = [reader.trajectory(keys,AgentBuffer,AgentBufferField)
+                                   for _ in range(reader.count(256))]
+        if reader.pos!=len(reader.data) or next(reader.external,None) is not None:
+            raise ValueError("Unused local numerical publication data.")
+        return payload
+    except (TypeError,IndexError,OverflowError,struct.error) as exc:
+        raise ValueError("Malformed local numerical publication.") from exc
+
+
 def encode_trajectory_frame(payload, *, typed_actions=False, typed_observations=False,
                             typed_observation_fields=False, local_frame=False,
                             native_blocks=None,native_metadata=False,aligned_buffers=False,
-                            local_slab=False,shared_storage=None,indexed_group_actions=False):
+                            local_slab=False,shared_storage=None,indexed_group_actions=False,
+                            local_numeric=False):
     if native_blocks is None:
         native_blocks = local_frame
     reductions = {}
@@ -2644,6 +3132,12 @@ def encode_trajectory_frame(payload, *, typed_actions=False, typed_observations=
             reductions.update(_typed_observation_reductions(
                 payload,typed_fields=typed_observation_fields,local_blocks=native_blocks,
                 native_metadata=native_metadata,storage=shared_storage))
+
+    if (local_numeric and local_frame and shared_storage is not None
+            and typed_actions and typed_observations and typed_observation_fields):
+        numeric = _encode_local_numeric_publication(payload,reductions,shared_storage)
+        if numeric is not None:
+            return numeric
 
     def pack_metadata(small_extents):
         chunks = []
@@ -2788,6 +3282,8 @@ def decode_trajectory_frame(data, *, own_buffers=False, preserve_compact=False,
         return pickle.loads(data, **kwargs)
 
     if scatter:
+        if data.metadata.startswith(_LOCAL_NUMERIC_MAGIC):
+            return _decode_local_numeric_publication(data)
         external = iter(data.buffers)
         value = loads(data.metadata,buffers=external)
         if next(external,None) is not None:
