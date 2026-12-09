@@ -1789,6 +1789,29 @@ def run_local_inference_owner(directory: Path) -> int:
 
     deferred_collection = False
 
+    def spare_storage_key(key, policy):
+        # Identical structured roles may share one actor. Its graph storage
+        # belongs to the compatible brain, not whichever role first built it.
+        # Keep non-structured policies isolated by their exact behavior.
+        return (key[0], key[1].partition("?")[0], "structured") if (
+            _structured_graph_eligible(policy)) else (key[0], key[1], "exact")
+
+    def take_spare(key, spec, options):
+        from mlagents.trainers.behavior_id_utils import BehaviorIdentifiers
+        settings = options.behaviors[BehaviorIdentifiers.from_name_behavior_id(key[1]).brain_name]
+        if not getattr(settings.hyperparameters, "shared_critic", False):
+            identity = (key[0], key[1].partition("?")[0], "structured")
+            policy = spares.get(identity)
+            if (policy is not None and _structured_graph_eligible(policy)
+                    and policy.network_settings == settings.network_settings
+                    and wan._behavior_spec_signature(policy.behavior_spec)
+                        == wan._behavior_spec_signature(spec)):
+                return spares.pop(identity)
+        return spares.pop((key[0], key[1], "exact"), None)
+
+    def graph_count(policy):
+        return sum(key[0] == id(policy) for key in graph_cache.entries)
+
     def collect_unused():
         nonlocal deferred_collection, identities_dirty
         # Reference-only binds can finish while other collectors still
@@ -1804,8 +1827,8 @@ def run_local_inference_owner(directory: Path) -> int:
         # the execution owner completes the entire gathered group.
         used.update(grouped_keys)
         removed = False
-        active_behaviors = {key[:2] for key in used
-                            if metadata.get(key, {}).get("kind") == "torch"}
+        active_behaviors = {spare_storage_key(key, policies[key]) for key in used
+                            if key in policies and metadata.get(key, {}).get("kind") == "torch"}
         for key in list(policies):
             if key not in used:
                 policy = policies.pop(key)
@@ -1821,20 +1844,22 @@ def run_local_inference_owner(directory: Path) -> int:
                 # Preserve captured addresses across snapshot generations.
                 # On the borrowed GPU retain at most two graph-backed spares,
                 # only below the same graph memory budget used for capture.
-                # The last alias to retire is not necessarily the role
-                # that constructed this actor. Keep reusable storage under
-                # its original construction identity, so the next first
-                # binding can actually find it.
-                storage_key=getattr(policy,"_bees_inference_storage_key",key[:2])
+                storage_key = spare_storage_key(key, policy)
                 can_spare = (not overflow or
-                    (any(k[0]==id(policy) for k in graph_cache.entries)
+                    (graph_count(policy) > 0
                      and (len(spares)<2 or storage_key in spares)
                      and torch.cuda.memory_reserved()<graph_cache.max_reserved))
                 if can_spare and kind == "torch" and storage_key in active_behaviors:
                     previous = spares.get(storage_key)
-                    if graph_cache is not None and previous is not None:
-                        graph_cache.discard(previous)
-                    spares[storage_key] = policy
+                    # Do not replace an already warmed spare with a model
+                    # that has few or no captures merely because it retired
+                    # later. Only one spare per compatible brain is retained.
+                    if previous is None or graph_count(policy) > graph_count(previous):
+                        if previous is not None:
+                            graph_cache.discard(previous)
+                        spares[storage_key] = policy
+                    else:
+                        graph_cache.discard(policy)
                 elif graph_cache is not None:
                     graph_cache.discard(policy)
                 removed = True
@@ -2826,7 +2851,7 @@ def run_local_inference_owner(directory: Path) -> int:
                                     kind = payload.get("kind", "torch")
                                     if kind not in ("torch", "frozen_onnx"):
                                         raise RuntimeError("Unsupported inference policy kind.")
-                                    policy = spares.pop(key[:2], None) if kind == "torch" else None
+                                    policy = take_spare(key, spec, options) if kind == "torch" else None
                                     previous_storage = None
                                     if (graph_cache is not None and policy is not None
                                             and _structured_graph_eligible(policy)
@@ -2863,8 +2888,6 @@ def run_local_inference_owner(directory: Path) -> int:
                                                 graph_cache.snapshot_reuses += 1
                                             else:
                                                 graph_cache.discard(policy)
-                                    if kind=="torch":
-                                        policy._bees_inference_storage_key=key[:2]
                                     policies[key] = policy
                                     metadata[key] = {"kind": payload.get("kind", "torch"),
                                                      "step": int(payload.get("step", 0)),
