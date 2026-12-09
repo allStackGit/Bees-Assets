@@ -341,6 +341,9 @@ class _SharedArenaObservations:
         if references:
             from bees_wan_transport import CollectorBlockObservation
             parts = memory.dense_observation_parts(boundary.arena,references)
+            if store is not None:
+                retained = store.retain_dense(identity,_PackedArenaObservations.WIDTH,parts)
+                return _RetainedObservationBatch(retained),retained
             # Preserve the collector's vendor DecisionSteps contract and
             # retain PPO blocks directly from the original dense rows.
             dense = np.concatenate(parts,axis=0) if len(parts)>1 else parts[0].copy()
@@ -365,6 +368,21 @@ class _SharedArenaObservations:
                                      [data for _,data in rows]) if store is not None
                         else [CollectorBitmapObservation(_PackedArenaObservations.WIDTH,data)
                               for _,data in rows])
+            return _RetainedObservationBatch(retained),retained
+        if (store is not None and references
+                and all((kind=="compact" and bytes(data[:4])==b"BBO2")
+                        or kind=="dense" for kind,data in rows)):
+            # A rare dense row among compact records uses the same final
+            # storage. Do not expand the wave or retain a second backing.
+            from itertools import groupby
+            retained = []
+            for kind,group in groupby(rows,key=lambda item:item[0]):
+                sources = [data for _,data in group]
+                if kind=="dense":
+                    retained.extend(store.retain_dense(identity,_PackedArenaObservations.WIDTH,
+                                      (row.reshape(1,-1) for row in sources)))
+                else:
+                    retained.extend(store.retain(identity,_PackedArenaObservations.WIDTH,sources))
             return _RetainedObservationBatch(retained),retained
         packed=_PackedArenaObservations.from_rows(rows)
         if references and all((kind=="compact" and bytes(data[:4])==b"BBO2")
