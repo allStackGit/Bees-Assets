@@ -877,6 +877,53 @@ class _SegmentedObservationTable(_TypedObservationTable):
     def compact_rows(self,indices):
         return [self.row(index) for index in indices.tolist()]
 
+    def prepared_metadata(self):
+        """Join narrow sidecars, not float observation blocks or weapon sets."""
+        import numpy as np
+        if self.static_metadata is not None:
+            return self.static_metadata
+        if any(part.static_metadata is None for part in self.parts):
+            return None
+        first = self.parts[0].static_metadata
+        size = self.row_count
+        presence = {name:np.empty((size,*v.shape[1:]),dtype=v.dtype)
+                    for name,v in first[0].items()}
+        flags,movement,faction = (np.empty((size,*v.shape[1:]),dtype=v.dtype)
+                                  for v in first[1:4])
+        weapon_parts = [part.static_metadata[4] for part in self.parts]
+        weapon_ids = None
+        if all(value is not None for value in weapon_parts):
+            # Each immutable physical chunk already has interned weapon
+            # keys. Unify those keys once, rather than extracting them
+            # again from the much larger floating-point observations.
+            keys = np.concatenate([value[2] for value in weapon_parts])
+            active = np.concatenate([value[1] for value in weapon_parts],axis=0)
+            unique,first_indices,inverse = np.unique(keys,return_index=True,return_inverse=True)
+            active = active[first_indices]
+            bases = np.cumsum([0,*[len(value[2]) for value in weapon_parts]],dtype=np.int64)
+            weapon_ids = {name:np.full((size,*v.shape[1:]),-1,dtype=np.int32)
+                          for name,v in weapon_parts[0][0].items()}
+        for owner,part in enumerate(self.parts):
+            selected = np.flatnonzero(self.owners==owner)
+            ids = self.rows[selected]
+            local_presence,local_flags,local_movement,local_faction,local_weapon = part.static_metadata
+            for name,dest in presence.items():
+                dest[selected] = local_presence[name][ids]
+            flags[selected],movement[selected],faction[selected] = (
+                local_flags[ids],local_movement[ids],local_faction[ids])
+            if weapon_ids is not None:
+                for name,dest in weapon_ids.items():
+                    local = local_weapon[0][name][ids]
+                    valid = local>=0
+                    local[valid] = inverse[bases[owner]+local[valid]]
+                    dest[selected] = local
+        weapon_data = None if weapon_ids is None else (weapon_ids,active,unique)
+        result = (presence,flags,movement,faction,weapon_data)
+        # Do not keep a second retained metadata representation: cache
+        # only on the logical table for its existing staging lifetime.
+        self.static_metadata = result
+        return result
+
     def pool(self,ids,max_bytes,require_savings=False):
         import numpy as np
         from mlagents.torch_utils import torch
@@ -1498,8 +1545,16 @@ def _typed_observation_reductions(payload, *, typed_fields=False, local_blocks=F
             physical = sum(p.values.nbytes+p.positions.nbytes+p.offsets.nbytes for p in parts)
             logical = sum(row.nbytes+8 for row in rows)
             if physical<=max(2*1024**2,4*logical) and physical<=64*1024**2:
+                if native_metadata:
+                    for chunk in owners_by_chunk:
+                        chunk.prepare_metadata()
                 table = _SegmentedObservationTable(width,tuple(parts),owners,indices)
+                with storage.lock:
+                    storage.observation_segmented_rows += len(rows)
+                    storage.observation_segmented_bytes += logical
             else:
+                with storage.lock:
+                    storage.observation_consolidated_rows += len(rows)
                 table = _local_block_observation_table(width,rows,storage)
                 if native_metadata:
                     table.static_metadata = _prepare_block_observation_metadata(table)
@@ -1585,6 +1640,10 @@ class CollectorSharedStorage:
         self.closed = [False]
         self.reuses = 0
         self.spills = 0
+        self.observation_retained_rows = 0
+        self.observation_segmented_rows = 0
+        self.observation_consolidated_rows = 0
+        self.observation_segmented_bytes = 0
         self.quarantined = set()
         self.reusable = reusable
         # Reserve the fixed backing files once at session startup. Linux
@@ -2798,7 +2857,9 @@ class CollectorObservationChunk:
         import threading
         import numpy as np
         self.lock = threading.Lock()
+        self.metadata_lock = threading.Lock()
         self.table = None
+        self.metadata_prepared = False
         self.count = self.used = 0
         offsets = storage.empty(self.ROWS+1,dtype=np.int64)
         positions = storage.empty(self.BLOCKS,dtype=np.uint16)
@@ -2840,6 +2901,16 @@ class CollectorObservationChunk:
                     b.values[:self.used+1])
             return self.table
 
+    def prepare_metadata(self):
+        table = self.seal()
+        # This is exclusively uploader work. The collector's short
+        # append/seal lock is never held during feature extraction.
+        with self.metadata_lock:
+            if not self.metadata_prepared:
+                table.static_metadata = _prepare_block_observation_metadata(table)
+                self.metadata_prepared = True
+        return table.static_metadata
+
 
 class CollectorObservationStore:
     """Keep one current chunk per arena, then publish immutable references."""
@@ -2877,6 +2948,8 @@ class CollectorObservationStore:
                 self.chunks.pop(identity,None)
                 if not appended and chunk.count==0:
                     raise ValueError("Observation exceeds fixed chunk capacity.")
+        with self.storage.lock:
+            self.storage.observation_retained_rows += len(result)
         return result
 
 

@@ -4304,6 +4304,10 @@ def _prepare_poca_typed_cohort(policy,buffers,available):
         if backing is None:
             return None
         metadata = getattr(table,"static_metadata",None)
+        if metadata is None and getattr(table,"_bees_segmented_table",False):
+            lock = table.__dict__.setdefault("_bees_metadata_lock",threading.Lock())
+            with lock:
+                metadata = table.prepared_metadata()
         # A whole-upload selection shares the canonical backing and can
         # borrow all metadata. Subset recovery must not keep the larger
         # upload alive solely through its metadata arrays.

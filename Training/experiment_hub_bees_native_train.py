@@ -1181,6 +1181,10 @@ class EventProgress:
                     ("local_slab_upload_requests_total","count"),
                     ("collector_storage_pool_slots","count"),("collector_storage_pool_reuses_total","count"),
                     ("collector_storage_spills_total","count"),("collector_storage_quarantined_slots","count"),
+                    ("collector_observation_retained_rows_total","count"),
+                    ("collector_observation_segmented_rows_total","count"),
+                    ("collector_observation_consolidated_rows_total","count"),
+                    ("collector_observation_segmented_bytes_total","bytes"),
                     ("upload_deferred_batches","count"),("upload_deferred_batches_total","count"),
                     ("upload_blocked_workers","count"),
                 ):

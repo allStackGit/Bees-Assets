@@ -3726,7 +3726,11 @@ class BrokerClient:
                 result.update(collector_storage_pool_slots=len(storage.fixed),
                               collector_storage_pool_reuses_total=storage.reuses,
                               collector_storage_spills_total=storage.spills,
-                              collector_storage_quarantined_slots=len(storage.quarantined))
+                              collector_storage_quarantined_slots=len(storage.quarantined),
+                              collector_observation_retained_rows_total=storage.observation_retained_rows,
+                              collector_observation_segmented_rows_total=storage.observation_segmented_rows,
+                              collector_observation_consolidated_rows_total=storage.observation_consolidated_rows,
+                              collector_observation_segmented_bytes_total=storage.observation_segmented_bytes)
         return result
 
     def _check_upload_demand(self, payload):
