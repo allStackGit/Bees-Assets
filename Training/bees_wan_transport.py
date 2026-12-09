@@ -1595,10 +1595,8 @@ def _typed_observation_reductions(payload, *, typed_fields=False, local_blocks=F
             for row in (item for group in field for item in group) if grouped else field:
                 register(row)
             return
-        lengths = None
-        if grouped:
-            lengths = empty(len(field),dtype=np.int32)
-            lengths[:] = [len(group) for group in field]
+        lengths = (np.fromiter((len(group) for group in field),dtype=np.int32,count=len(field))
+                   if grouped else None)
         count = int(lengths.sum(dtype=np.int64)) if grouped else len(field)
         if not count:
             return
@@ -1645,12 +1643,10 @@ def _typed_observation_reductions(payload, *, typed_fields=False, local_blocks=F
                 refs[pos:pos+tail] = team_ids[cut+1:]
                 pos += tail
         else:
-            if local_blocks and storage is not None:
-                refs = empty(count,dtype=np.int32)
-                for i,index in enumerate(indices()):
-                    refs[i] = index
-            else:
-                refs = np.fromiter(indices(),dtype=np.int32,count=count)
+            # fromiter writes the narrow focal column in native NumPy
+            # code. Do not trade that for per-row Python assignments just
+            # to put these small (often inline) indices in a shared slot.
+            refs = np.fromiter(indices(),dtype=np.int32,count=count)
         if valid:
             field_specs.append((field,width,refs,lengths))
 
