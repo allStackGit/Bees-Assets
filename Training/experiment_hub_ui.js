@@ -203,7 +203,7 @@ function hubEvaluationMetricPresentation(runs,metricKey) {
             .filter(row=>hubEvaluationMetricPrefix(row)===prefix).map(row=>row.suite_sha256))];
         const runtimeName=suiteShas.length>1?'Multiple benchmark definitions':runtimeShas.length>1?'Multiple evaluators':
             hubEvaluationRuntimeLabel(runtimeGroups,receipt.runtime_sha256);
-        return {title:suiteName+' — '+metricName,suiteName,metricName,
+        return {title:suiteName+' — '+metricName,suiteName,metricName,measure,
             suiteId:receipt.suite_id,suiteSha:receipt.suite_sha256,
             runtimeSha:receipt.runtime_sha256||null,runtimeShas,suiteShas,runtimeName,definition};
     }
@@ -828,7 +828,270 @@ function hubBeesDiagnosticMetricDescription(name) {
     }
     return null;
 }
+const HUB_BEES_ADDITIONAL_DESCRIPTIONS=Object.freeze({
+    "ppo_optimizer_rows": "Rows processed across all PPO minibatches in the latest update, including repeated epochs.",
+    "ppo_first_epoch_rows": "Rows included in full minibatches of the first PPO epoch; excludes the incomplete minibatch tail.",
+    "ppo_total_buffer_experiences": "Cumulative experiences in completed PPO update buffers, before minibatch-tail exclusion.",
+    "ppo_first_epoch_rows_per_update_second": "First-epoch rows divided by latest PPO update duration; excludes collection time.",
+    "ppo_optimizer_rows_per_update_second": "All optimizer rows, including repeat epochs, divided by latest PPO update duration.",
+    "ppo_first_epoch_rows_per_wall_second": "Cumulative first-epoch rows divided by elapsed training wall time, including collection and waits.",
+    "ppo_optimizer_rows_per_wall_second": "Cumulative optimizer rows including repeated epochs divided by elapsed training wall time.",
+    "ppo_buffer_experiences_per_wall_second": "Cumulative completed PPO buffer experiences divided by elapsed training wall time.",
+    "gradient_noise_sample_update": "PPO update index at which the fixed-weight gradient-noise probe was sampled.",
+    "gradient_noise_probe_rows": "Rows sampled with replacement in each gradient-noise probe draw.",
+    "gradient_noise_probe_draws": "Independent minibatch draws used to estimate gradient variability at fixed weights.",
+    "gradient_noise_minibatch_rows": "Configured PPO minibatch size used to normalize the noise-to-signal estimate.",
+    "gradient_noise_sample_age_seconds": "Wall-clock age of the most recent gradient-noise sample.",
+    "wan_accepted_learning_and_other_steps_total": "Cumulative accepted remote steps, including learning and non-learning steps.",
+    "wan_accepted_stale_steps_total": "Cumulative accepted remote steps classified as stale relative to the learner policy.",
+    "wan_consumed_stale_steps_total": "Cumulative stale remote steps consumed by the learner.",
+    "wan_discarded_stale_steps_total": "Cumulative stale remote steps discarded before learning.",
+    "wan_ppo_delivered_steps_total": "Cumulative remote steps delivered to the PPO learning path.",
+    "curriculum_stage": "Currently scheduled curriculum stage index; individual arenas may replay earlier stages.",
+    "curriculum_current_steps": "Accumulated steps attributed to the current curriculum stage.",
+    "curriculum_replay_steps": "Accumulated steps attributed to replay of earlier curriculum stages.",
+    "curriculum_previous_stage_steps": "Accumulated steps attributed to previously scheduled curriculum stages.",
+    "curriculum_replay_target_fraction": "Configured fraction of experience targeted for earlier-stage replay.",
+    "curriculum_replay_probability": "Current probability of choosing a replay scenario when starting a battle.",
+    "curriculum_actual_replay_fraction": "Measured fraction of curriculum experience attributed to replay scenarios.",
+    "policy_lag_counts_update": "PPO update index associated with the reported experience-age histogram.",
+    "policy_lag_probe_update": "PPO update index at which the fixed-weight policy-lag probe was sampled.",
+    "policy_lag_unlimited": "1 when policy-lag expiry is disabled; 0 when a finite limit applies.",
+    "policy_lag_limit_updates": "Maximum permitted policy-version lag in learner updates; interpret alongside the unlimited flag.",
+    "draw_count": "Number of completed training battles ending in a draw, excluding timeouts.",
+    "timeout_count": "Number of completed training battles ending at the episode time limit.",
+    "ppo_cpu_preparation_seconds": "Latest PPO update time attributed to CPU preparation.",
+    "ppo_gpu_wait_seconds": "Latest PPO update time attributed to waiting for GPU work.",
+    "ppo_gpu_phase_seconds": "Latest PPO update time attributed to GPU phases; not GPU utilization.",
+    "ppo_device_cache_copy_seconds": "Time copying PPO cache data to the training device.",
+    "ppo_group_cache_copy_seconds": "Time copying grouped multi-agent cache data.",
+    "ppo_secondary_plan_prefetch_wait_seconds": "Time waiting for prefetched secondary-GPU minibatch plans.",
+    "ppo_fixed_cache_bytes": "Bytes occupied by the fixed PPO tensor cache.",
+    "ppo_gpu_fixed_cache_bytes": "Bytes of fixed PPO cache resident on GPU.",
+    "ppo_group_cache_bytes": "Bytes occupied by grouped multi-agent cache.",
+    "ppo_gpu_group_cache_bytes": "Bytes of grouped multi-agent cache resident on GPU.",
+    "ppo_peak_workspace_bytes": "Peak measured PPO workspace size in bytes.",
+    "ppo_gpu_cache_reserve_bytes": "GPU memory reserve used by PPO cache admission.",
+    "ppo_secondary_admission_budget_bytes": "Memory budget used to admit secondary-GPU PPO work.",
+    "ppo_secondary_inference_growth_reserve_bytes": "Secondary GPU memory reserved for inference growth.",
+    "ppo_secondary_optimizer_state_transfer_bytes": "Bytes of optimizer state transferred to the secondary GPU.",
+    "ppo_secondary_optimizer_state_skipped_bytes": "Bytes of optimizer-state transfers avoided by reuse.",
+    "ppo_secondary_optimizer_gradient_transfer_bytes": "Bytes transferred for secondary optimizer gradients.",
+    "ppo_secondary_plan_prefetch_staged_bytes": "Bytes staged by secondary-GPU plan prefetch.",
+    "ppo_secondary_share": "Reported share of PPO work assigned to the secondary GPU (source-reported integer).",
+    "ppo_secondary_minibatches": "Minibatches processed by the secondary GPU.",
+    "ppo_secondary_attempts": "Attempts to dispatch PPO work to the secondary GPU.",
+    "ppo_secondary_rows": "Rows processed by the secondary GPU.",
+    "ppo_secondary_resident_rows": "PPO rows resident on the secondary GPU.",
+    "ppo_secondary_resident_bytes": "Bytes resident in secondary-GPU PPO data.",
+    "ppo_secondary_plan_prefetch_hits": "Secondary-GPU plan prefetch hits.",
+    "ppo_secondary_plan_prefetch_misses": "Secondary-GPU plan prefetch misses.",
+    "ppo_secondary_busy": "Secondary-GPU admission attempts rejected because the device was busy.",
+    "ppo_secondary_memory_rejections": "Secondary-GPU work rejected by memory admission.",
+    "ppo_secondary_forward_oom": "Secondary-GPU forward computations reporting out-of-memory.",
+    "ppo_secondary_value_batches": "Value-network batches processed by the secondary GPU.",
+    "ppo_secondary_value_rows": "Value-network rows processed by the secondary GPU.",
+    "ppo_secondary_shrunk_minibatches": "Secondary-GPU minibatches reduced in size to fit admission constraints.",
+    "wan_policy_epoch": "Current broker policy epoch identifier.",
+    "wan_policy_cycle": "Current broker policy cycle counter.",
+    "wan_topology_epoch": "Current broker actor-topology epoch identifier.",
+    "wan_pending_remote_experiences": "Remote experiences waiting for learner admission.",
+    "wan_poca_staged_experiences": "Experiences staged for MA-POCA processing.",
+    "wan_poca_preparing_experiences": "Experiences currently being prepared for MA-POCA.",
+    "wan_poca_value_input_ready": "Reported MA-POCA value-input readiness counter.",
+    "wan_poca_update_buffer_experiences": "Experiences currently held in the MA-POCA update buffer.",
+    "wan_pending_remote_experience_limit": "Configured limit on pending remote experiences.",
+    "wan_broker_backpressure_total": "Cumulative broker backpressure events.",
+    "wan_upload_decoder_capacity": "Capacity of the upload decoding path.",
+    "wan_upload_decoder_waits_total": "Cumulative waits for upload decoder capacity.",
+    "wan_duplicate_uploads_total": "Cumulative duplicate uploads detected by the broker.",
+    "wan_upload_rejected_queue_full_total": "Cumulative uploads rejected because the queue was full.",
+    "wan_upload_rejected_pending_full_total": "Cumulative uploads rejected because pending-experience capacity was full.",
+    "wan_upload_rejected_body_budget_total": "Cumulative uploads rejected because buffered request-body capacity was exhausted.",
+    "wan_upload_buffered_body_bytes": "Bytes of upload request bodies currently buffered.",
+    "wan_upload_buffered_body_limit_bytes": "Maximum permitted buffered upload-body bytes.",
+    "wan_experience_pool_enabled": "1 when the shared experience pool is enabled; otherwise 0.",
+    "wan_experience_pool_queued_bytes": "Bytes currently queued in the shared experience pool.",
+    "wan_experience_pool_capacity_bytes": "Configured shared experience pool capacity in bytes.",
+    "wan_experience_pool_headroom_bytes": "Reported remaining pool memory headroom in bytes.",
+    "wan_experience_pool_reserve_bytes": "Memory held in reserve by the experience pool.",
+    "wan_experience_pool_queued_steps": "Experience steps currently queued in the pool.",
+    "wan_experience_pool_handoff_steps": "Experience steps in the current learner handoff.",
+    "wan_experience_pool_handoff_target_steps": "Target experience count for learner handoff.",
+    "wan_experience_pool_local_frames": "Local experience frames currently tracked by the pool.",
+    "wan_experience_pool_local_frame_capacity": "Capacity for local experience frames.",
+    "wan_experience_pool_memory_pressure": "Reported experience-pool memory-pressure indicator.",
+    "wan_upload_rejected_pool_full_total": "Cumulative upload rejections caused by a full experience pool."
+});
+const HUB_SHIP_TRAINING_DESCRIPTIONS=Object.freeze({
+    "ships": "Tracked ship instances of this type in completed battles, including spawned ships.",
+    "survivors": "Tracked ships not destroyed, including successful warp exits.",
+    "shots": "Shots fired by this ship type in completed battles.",
+    "hits": "Distinct root projectiles fired by this type that inflicted enemy damage; multi-target damage counts once.",
+    "completed_shots": "Root projectiles of this type with resolved outcomes; excludes in-flight shots.",
+    "near_misses": "Resolved projectiles of this type that passed within two Unity units of an enemy without hitting.",
+    "damage_dealt": "Actual health damage inflicted on enemies by this type.",
+    "damage_received": "Actual health damage received by this type, including friendly fire and hazards.",
+    "matches": "Completed battles in which at least one ship of this type participated.",
+    "wins": "Faction victories in battles in which this type participated; counted once per battle.",
+    "hit_rate": "Unique damaging root projectiles divided by shots fired by this type.",
+    "near_miss_rate": "Near misses divided by resolved projectiles of this type.",
+    "survival_rate": "Non-destroyed ships divided by tracked ships of this type; includes successful warp exits.",
+    "mean_observed_lifetime_seconds": "Average simulation time from registration to death, exit or episode end; surviving ships are censored, not treated as deaths.",
+    "win_rate": "Faction wins divided by battles containing this type, including draws and timeouts in the denominator; not individual ship contribution.",
+    "mean_aim_error_deg": "Mean requested aim error at independently aimed turret firing events for this type, in degrees."
+});
+const HUB_FACTION_ADDITIONAL_DESCRIPTIONS=Object.freeze({
+    "wins": "Faction victories in the observation interval.",
+    "losses": "Opposing faction victories in the observation interval; excludes draws and timeouts.",
+    "requested_aim_samples": "Valid requested-aim observations during policy decisions.",
+    "mean_intercept_error_deg": "Mean angular error between actual projectile launch and a reachable predicted target-center intercept, in degrees.",
+    "intercept_within_5_rate": "Reachable intercept samples within five degrees of the launch direction divided by all reachable intercept samples.",
+    "no_reachable_center_intercept_rate": "Fraction of sampled launches with enemies present but no reachable target-center intercept within projectile range.",
+    "known_enemy_aim_change_rate": "Fresh aim selections divided by valid requested-aim samples when an enemy is known.",
+    "held_aim_rate": "Retained aim selections divided by valid requested-aim samples.",
+    "known_enemy_rate": "Policy decisions with a known enemy divided by all recorded policy decisions.",
+    "mean_requested_aim_error_deg": "Mean angle between requested aim and the nearest visible enemy bearing during policy decisions, including non-firing decisions.",
+    "requested_aim_within_5_rate": "Fraction of valid requested-aim samples within five degrees of the nearest visible enemy bearing.",
+    "requested_aim_within_15_rate": "Fraction of valid requested-aim samples within fifteen degrees of the nearest visible enemy bearing.",
+    "requested_aim_within_30_rate": "Fraction of valid requested-aim samples within thirty degrees of the nearest visible enemy bearing.",
+    "nearest_known_enemy_within_nominal_range_rate": "Fraction of sampled turret decisions with the nearest known enemy within nominal turret center range; not a predicted hit probability."
+});
+const HUB_GRADIENT_DESCRIPTIONS=Object.freeze({
+    "noise_scale": "Estimated row count at which sampling noise and gradient signal have equal magnitude; probe rows × variance / corrected squared signal. Approximate for correlated trajectories.",
+    "noise_to_signal": "Estimated gradient-noise scale divided by configured minibatch size; above 1 suggests noise dominates at that size.",
+    "signal_resolved": "1 when the probe produces a positive, finite usable signal estimate; 0 otherwise. Unresolved scale is omitted.",
+    "probe_variance": "Sample variance of gradient vectors across fixed-weight minibatch draws (sum over parameters).",
+    "signal_squared": "Squared norm of the estimated mean gradient after subtracting finite-sample variance bias; may be negative."
+});
+const HUB_LAG_DESCRIPTIONS=Object.freeze({
+    "accepted_total": "Cumulative accepted experience steps",
+    "delivered_total": "Cumulative experience steps delivered for learning",
+    "discarded_total": "Cumulative experience steps discarded",
+    "ppo_experiences": "Experiences in the sampled PPO update buffer",
+    "probe_rows": "Rows sampled for the fixed-weight policy-lag probe",
+    "probe_components": "Valid action log-probability components used in the probe",
+    "sampled_kl": "Mean old minus current action log probability on sampled valid components; a sampled KL estimate that can be negative",
+    "clip_fraction": "Fraction of sampled action ratios outside PPO clipping bounds",
+    "effective_clip_fraction": "Fraction of sampled action ratios outside clipping bounds in the advantage-dependent direction that activates clipping",
+    "gradient_cosine": "Cosine similarity of the sampled actor gradient to the age-zero gradient; negative means opposing directions",
+    "aim_circular_variance": "Mean circular variance of sampled aim distributions; higher means less concentrated",
+    "aim_change_probability": "Mean probability of selecting the change-aim action in the sampled policy",
+    "aim_probe_slots": "Number of aim slots included in the probe"
+});
+const HUB_LAG_COLLECTOR_DESCRIPTIONS=Object.freeze({
+    "pending_expired": "Pending experience expired under the policy-lag limit.",
+    "unfinished_reset": "Unfinished collector experience discarded by an arena reset.",
+    "queue_flushed": "Queued collector experience discarded when flushing the queue.",
+    "upload_rejected": "Collector experience rejected during upload.",
+    "completed_expired": "Completed collector experience expired before delivery.",
+    "enqueue_aborted": "Collector experience discarded when enqueueing was aborted."
+});
+const HUB_COLLECTOR_ADDITIONAL_DESCRIPTIONS=Object.freeze({
+    "env_count": "Configured environment count for this collector.",
+    "completed_unity_steps_total": "Cumulative Unity steps completed by this collector.",
+    "accepted_steps_total": "Cumulative collector steps accepted by the broker.",
+    "learner_consumed_steps_total": "Cumulative collector steps consumed by the learner.",
+    "upload_pending_batches": "Upload batches waiting to be sent.",
+    "upload_inflight_requests": "Upload requests currently in flight.",
+    "raw_upload_requests_total": "Cumulative uncompressed upload requests.",
+    "compressed_upload_requests_total": "Cumulative compressed upload requests.",
+    "upload_serialized_bytes_total": "Cumulative serialized upload payload bytes before wire compression.",
+    "upload_wire_bytes_total": "Cumulative upload payload bytes sent over the transport."
+});
+const HUB_INFERENCE_ADDITIONAL_DESCRIPTIONS=Object.freeze({
+    "batches": "Cumulative inference batches executed.",
+    "requests": "Cumulative inference requests served.",
+    "agents": "Cumulative agent observations processed for inference.",
+    "forward_seconds": "Cumulative measured policy forward time in seconds.",
+    "policy_loads": "Cumulative policy-model loads.",
+    "active_policy_versions": "Number of active policy versions currently retained.",
+    "clients": "Number of connected inference clients.",
+    "sample_age_seconds": "Wall-clock age of the latest inference telemetry sample.",
+    "refusals": "Cumulative inference admission refusals.",
+    "collectors": "Number of collectors using the overflow inference service."
+});
+const HUB_PPO_GRAPH_DESCRIPTIONS=Object.freeze({
+    "graph_full_captures": "Full PPO graph captures",
+    "graph_full_replays": "Full PPO graph replays",
+    "graph_adam_captures": "Adam optimizer graph captures",
+    "graph_adam_replays": "Adam optimizer graph replays",
+    "graph_layout_skips": "Graph attempts skipped because the tensor layout was unsuitable",
+    "graph_memory_skips": "Graph attempts skipped by memory admission",
+    "dual_graph_captures": "Dual-GPU PPO graph captures",
+    "dual_graph_replays": "Dual-GPU PPO graph replays"
+});
+const HUB_EVAL_DESCRIPTIONS=Object.freeze({
+    "success_rate": "Candidate successes divided by all evaluated trials; for Bees and TinyBrains this is wins divided by matches.",
+    "win_rate": "Candidate wins divided by all evaluated matches, including draws and timeouts.",
+    "win_count": "Number of candidate wins.",
+    "loss_count": "Number of candidate losses.",
+    "draw_count": "Number of drawn evaluation matches.",
+    "timeout_count": "Number of evaluation matches reaching the time or step limit.",
+    "timeout_rate": "Timed-out matches divided by all evaluated matches.",
+    "match_count": "Number of evaluated matches; denominator for outcome rates.",
+    "score_rate": "Wins plus half of draws divided by all evaluated games.",
+    "mean_placement": "Mean final finishing position across evaluated games; lower is better.",
+    "top_half_rate": "Fraction of evaluated games ending in the top half of the standings.",
+    "trials": "Number of completed evaluation trials.",
+    "gpu_strength_backend": "Indicator of whether the GPU strength backend was used.",
+    "survival_rate": "Fraction of evaluation trials in which the candidate survives."
+});
+function hubAdditionalBeesDescription(name) {
+    if(Object.hasOwn(HUB_BEES_ADDITIONAL_DESCRIPTIONS,name))return HUB_BEES_ADDITIONAL_DESCRIPTIONS[name];
+    const ship=/^(bee|human)_ship_([a-z]+)_(.+)$/.exec(name);
+    if(ship&&Object.hasOwn(HUB_SHIP_TRAINING_DESCRIPTIONS,ship[3]))
+        return ship[1]+' '+ship[2]+' training: '+HUB_SHIP_TRAINING_DESCRIPTIONS[ship[3]];
+    const faction=/^(bee|human)_(.+)$/.exec(name);
+    if(faction&&Object.hasOwn(HUB_FACTION_ADDITIONAL_DESCRIPTIONS,faction[2]))
+        return faction[1]+' training: '+HUB_FACTION_ADDITIONAL_DESCRIPTIONS[faction[2]];
+    const entropy=/^policy_entropy_(movement|aiming|firing|special_abilities|communication)$/.exec(name);
+    if(entropy)return 'Mean policy entropy for '+entropy[1].replaceAll('_',' ')+' actions. Higher values indicate a less concentrated action distribution; compare within the same action group.';
+    const gradient=/^(actor|critic)_gradient_(.+)$/.exec(name);
+    if(gradient&&Object.hasOwn(HUB_GRADIENT_DESCRIPTIONS,gradient[2]))
+        return gradient[1]+' gradient: '+HUB_GRADIENT_DESCRIPTIONS[gradient[2]];
+    const ppo=/^ppo_(total_)?(.+)$/.exec(name);
+    if(ppo) {
+        if(Object.hasOwn(HUB_PPO_GRAPH_DESCRIPTIONS,ppo[2]))
+            return HUB_PPO_GRAPH_DESCRIPTIONS[ppo[2]]+(ppo[1]?' accumulated over this job.':' in the latest PPO update.');
+        if(ppo[1]&&Object.hasOwn(HUB_BEES_ADDITIONAL_DESCRIPTIONS,'ppo_'+ppo[2]))
+            return 'Job cumulative: '+HUB_BEES_ADDITIONAL_DESCRIPTIONS['ppo_'+ppo[2]].replace(/^Latest PPO update /,'PPO update ');
+    }
+    const collector=/^collector_(\d+)_(.+)$/.exec(name);
+    if(collector&&Object.hasOwn(HUB_COLLECTOR_ADDITIONAL_DESCRIPTIONS,collector[2]))
+        return 'Collector '+collector[1]+': '+HUB_COLLECTOR_ADDITIONAL_DESCRIPTIONS[collector[2]];
+    const inference=/^(shared|overflow)_inference_(.+)$/.exec(name);
+    if(inference&&Object.hasOwn(HUB_INFERENCE_ADDITIONAL_DESCRIPTIONS,inference[2]))
+        return (inference[1]==='shared'?'Primary':'Overflow')+' inference: '+HUB_INFERENCE_ADDITIONAL_DESCRIPTIONS[inference[2]];
+    const event=/^policy_lag_collector_(.+)_total$/.exec(name);
+    if(event&&Object.hasOwn(HUB_LAG_COLLECTOR_DESCRIPTIONS,event[1]))
+        return 'Cumulative collector policy-lag losses: '+HUB_LAG_COLLECTOR_DESCRIPTIONS[event[1]];
+    const duration=/^policy_lag_(collector_)?duration_(\d+_\d+|\d+_plus|unknown)_(?:(accepted|delivered|discarded)_)?total$/.exec(name);
+    const bucketLabel=b=>b==='unknown'?'unknown age':b.endsWith('_plus')?b.replace('_plus',' or more'):b.replace('_','–');
+    if(duration)return 'Cumulative '+(duration[1]?'collector-discarded':duration[3])+' experience steps in the '+bucketLabel(duration[2])+' seconds duration bucket.';
+    const lag=/^policy_lag_(\d+_\d+|\d+_plus|\d+|unknown)_(.+)$/.exec(name);
+    if(lag&&Object.hasOwn(HUB_LAG_DESCRIPTIONS,lag[2]))
+        return HUB_LAG_DESCRIPTIONS[lag[2]]+' in the '+bucketLabel(lag[1])+' learner-update age bucket.';
+    return null;
+}
+function hubEvaluationMeasureDescription(measure) {
+    if(Object.hasOwn(HUB_EVAL_DESCRIPTIONS,measure))return HUB_EVAL_DESCRIPTIONS[measure];
+    const player=/^(score_rate|mean_placement|top_half_rate|trials)_(2|4|6)p$/.exec(measure);
+    if(player)return player[2]+'-player games: '+HUB_EVAL_DESCRIPTIONS[player[1]];
+    const side=/^(bee|human)_(.+)$/.exec(measure);
+    if(side) {
+        if(Object.hasOwn(HUB_EVAL_DESCRIPTIONS,side[2]))return side[1]+' candidate faction: '+HUB_EVAL_DESCRIPTIONS[side[2]];
+        const type=/^([a-z]+)_(hits_per_shot|hits|shots|matches|wins|win_rate|losses|draws|timeouts)$/.exec(side[2]);
+        if(type) {
+            const meaning={hits_per_shot:'Damage-hit events divided by shots; may exceed one when a shot damages multiple enemies.',hits:'Damage-hit events attributed to this ship type.',shots:'Shots fired by this ship type.',matches:'Evaluated matches containing this ship type.',wins:'Candidate faction victories in matches containing this ship type.',win_rate:'Candidate faction wins divided by evaluated matches containing this ship type.',losses:'Candidate faction losses in matches containing this ship type.',draws:'Drawn matches containing this ship type.',timeouts:'Timed-out matches containing this ship type.'};
+            return side[1]+' '+type[1]+': '+meaning[type[2]];
+        }
+    }
+    return null;
+}
 function hubMetricDescription(name,units=[]) {
+    const additional=hubAdditionalBeesDescription(name);
+    if(additional)return additional;
     const beesDiagnostic=hubBeesDiagnosticMetricDescription(name);
     if(beesDiagnostic)return beesDiagnostic;
     if(name==='training_completed_episodes')return 'Cumulative number of completed training episodes, including wins, draws and timeouts, across all configured simulation sources. Use to judge the amount of experience and outcome sample size.';
@@ -2542,7 +2805,7 @@ document.addEventListener('DOMContentLoaded', () => {
     function chartSearchMatches(key,title,option,query) {
         const normalize=value=>String(value||'').toLowerCase().replace(/[_-]+/g,' ');
         const text=normalize([key.replace(/^metric:/,''),title,option?.textContent,
-            option?.dataset.category,option?.dataset.displayName,option?.dataset.displayNote].join(' '));
+            option?.dataset.category,option?.dataset.displayName,option?.dataset.displayNote,option?.dataset.description].join(' '));
         return normalize(query).trim().split(/\s+/).every(term=>text.includes(term));
     }
     function updateChartSearchCount(visible,total) {
@@ -3004,9 +3267,9 @@ document.addEventListener('DOMContentLoaded', () => {
                     'Mean finishing placement','Top-half finish rate','Wins','Draws','Losses'];
                 const rank=order.indexOf(identity.metricName);
                 option.dataset.metricOrder=String(rank<0?100:rank);
-                option.dataset.description=identity.title+' · '+runtime+
+                option.dataset.description=(hubEvaluationMeasureDescription(identity.measure)||hubMetricDescription(key,m.units))+'\n'+identity.title+' · '+runtime+
                     (identity.runtimeShas.length>1
-                        ?' · compare matching evaluator groups only.':''); 
+                        ?' · compare matching evaluator groups only.':'');
                 option.title=option.dataset.description;
             }else option.dataset.category=metricCategory(key,'Other recorded metrics');
             return option;
