@@ -5514,32 +5514,13 @@ document.addEventListener('DOMContentLoaded', () => {
             {name:'Stationary Wasp / Gunship',steps:parameters.max_steps??100000,
                 environment_args:initialEnvironment,self_play_latest_ratio:1},
         ])addStage(stage);
-        // An editable starting proposal, not a competency gate or a change
-        // to any previously saved Design. Use the existing stage editor.
-        const aimingPreset=button('Replace draft with suggested aiming curriculum',()=>{
-            const proposed=[
-                {name:'Stationary · short range',environment_args:initialEnvironment,self_play_latest_ratio:1},
-                {name:'Stationary · longer range',environment_args:['--rl-map-size=40','--rl-initial-engagement-distance=28']},
-                {name:'Moving · short range',environment_args:['--rl-initial-engagement-distance=12','--rl-episode-timeout=10',
-                    '--rl-disable-movement=false','--rl-disable-agent-movement=false','--rl-disable-opponent-movement=false']},
-                {name:'Moving · longer range',environment_args:['--rl-initial-engagement-distance=28']},
-                {name:'Moving · near weapon range',environment_args:['--rl-map-size=64','--rl-initial-engagement-distance=36'],
-                    self_play_latest_ratio:0.8},
-                {name:'Moving · approach from beyond range',environment_args:['--rl-initial-engagement-distance=48']},
-            ];
-            stages.replaceChildren();
-            replay.value='20';
-            for(const [i,stage] of proposed.entries())
-                addStage({...stage,steps:20000000,replay_stages:Array.from({length:i},(_,j)=>j+1)});
-            changed();
-        });
         const add=button('Add stage',()=>insertStageAfter(stages.lastElementChild));
         const remove=button('Remove last stage',()=>{
             if(stages.children.length>1){stages.lastElementChild.remove();changed();}
         });
         const actions=document.createElement('div');
         actions.className='hub-controls hub-curriculum-actions';
-        actions.append(add,remove,aimingPreset);
+        actions.append(add,remove);
         body.append(actions);panel.append(body);
         enabled.addEventListener('change',()=>{body.hidden=!enabled.checked;changed();});
         replay.addEventListener('change',changed);
