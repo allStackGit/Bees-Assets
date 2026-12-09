@@ -104,6 +104,7 @@ class LocalInferencePool:
         self.max_pending_waves = 8
         self._async_waves = {}
         self._async_next = 0
+        self._async_failure = None
 
     @property
     def pending_waves(self):
@@ -442,6 +443,8 @@ class LocalInferencePool:
         order. A refused borrower is reissued exactly once on the primary.
         """
         from multiprocessing.connection import wait
+        if self._async_failure is not None:
+            raise RuntimeError(self._async_failure)
         delivered = False
         deadline = time.monotonic()+max(0.0,timeout)
         while self._async_waves:
@@ -464,7 +467,10 @@ class LocalInferencePool:
                         or wave["owners"].get(index) is not client):
                     raise RuntimeError("Invalid asynchronous inference reply.")
                 if not ok:
-                    raise RuntimeError("Local GPU inference: "+str(output))
+                    # The error reply has been consumed. This session cannot
+                    # drain that wave or safely apply its remaining actions.
+                    self._async_failure = "Local GPU inference: "+str(output)
+                    raise RuntimeError(self._async_failure)
                 if output is None:
                     if client is not self.secondary:
                         raise RuntimeError("Incomplete primary inference cohort.")
@@ -1754,7 +1760,7 @@ def run_local_inference_owner(directory: Path) -> int:
     deferred_collection = False
 
     def collect_unused():
-        nonlocal deferred_collection
+        nonlocal deferred_collection, identities_dirty
         # Reference-only binds can finish while other collectors still
         # use the old model. Keep storage alive until all outstanding GPU
         # events retire; never recycle weights or captures in flight.
@@ -1773,6 +1779,9 @@ def run_local_inference_owner(directory: Path) -> int:
         for key in list(policies):
             if key not in used:
                 policy = policies.pop(key)
+                # Reference-only binds can retire a cached batching
+                # representative even when another alias keeps its model.
+                identities_dirty = True
                 kind = metadata.pop(key, {}).get("kind")
                 # Identical current roles can reference one immutable
                 # actor. Its captured storage remains live until the
@@ -2868,6 +2877,9 @@ def run_local_inference_owner(directory: Path) -> int:
             for key,group in grouped.items():
                 execution.setdefault(representatives.get(key,key),[]).extend(group)
 
+            # Retain execution representatives as well as the authorized
+            # request keys until every associated device operation retires.
+            grouped_keys.update(execution)
             queue_cohorts(execution)
             now = time.monotonic()
             publish_statistics(now,memory_changed=shared_primary or overflow)
