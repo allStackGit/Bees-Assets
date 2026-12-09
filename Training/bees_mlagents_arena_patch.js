@@ -296,7 +296,7 @@ const RPC=`
         private bool m_BeesCompactObservations;
         private System.IO.MemoryMappedFiles.MemoryMappedFile m_BeesActionMemory;
         private System.IO.MemoryMappedFiles.MemoryMappedViewAccessor m_BeesActionView;
-        private float[][] m_BeesSharedRows;
+        private float[][] m_BeesSharedContinuous;
         private int[][] m_BeesSharedDiscrete;
         private const int BeesActionCapacity = 4096;
         private const int BeesActionWidth = 11;
@@ -611,11 +611,11 @@ const RPC=`
                 m_BeesActionView.ReadInt32(8) != BeesActionCapacity ||
                 m_BeesActionView.ReadInt32(12) != BeesActionWidth)
                 throw new InvalidOperationException("Incompatible shared arena action layout.");
-            m_BeesSharedRows = new float[arenaCount][];
+            m_BeesSharedContinuous = new float[arenaCount][];
             m_BeesSharedDiscrete = new int[arenaCount][];
             for (int arena = 0; arena < arenaCount; arena++)
             {
-                m_BeesSharedRows[arena] = new float[BeesActionCapacity * BeesActionPackedWidth];
+                m_BeesSharedContinuous[arena] = new float[BeesActionCapacity * BeesActionWidth];
                 m_BeesSharedDiscrete[arena] = new int[BeesActionCapacity * BeesActionWidth];
             }
             m_BeesActionView.Write(16, 1);
@@ -670,7 +670,7 @@ const RPC=`
             return true;
         }
 
-        private void BeesApplySharedActions(int arena, BeesArenaFrame frame)
+        private unsafe void BeesApplySharedActions(int arena, BeesArenaFrame frame)
         {
             long offset = BeesActionHeader + (long)arena * BeesActionSlotBytes;
             int count = frame.Ids.Values.Sum(ids => ids.Count);
@@ -678,14 +678,24 @@ const RPC=`
                 m_BeesActionView.ReadUInt64(offset + 8) != frame.Boundary ||
                 m_BeesActionView.ReadInt32(offset + 16) != count)
                 throw new InvalidOperationException("Shared arena action boundary mismatch.");
-            var packed = m_BeesSharedRows[arena];
+            var continuous = m_BeesSharedContinuous[arena];
             var discrete = m_BeesSharedDiscrete[arena];
-            int elements = count * BeesActionPackedWidth;
-            if (m_BeesActionView.ReadArray(offset + BeesActionSlotHeader, packed, 0, elements) != elements)
-                throw new InvalidOperationException("Incomplete shared arena action rows.");
+            // The matching release markers establish ownership of the
+            // packed record until this arena advances. Copy only the
+            // clipped continuous and discrete fields consumed by Agent.
+            // Training actions, log probabilities and entropy never need
+            // a managed Unity array.
+            float* packed = (float*)(m_BeesActionView.SafeMemoryMappedViewHandle
+                .DangerousGetHandle().ToInt64() + m_BeesActionView.PointerOffset +
+                offset + BeesActionSlotHeader);
             for (int i = 0; i < count; i++)
                 for (int j = 0; j < BeesActionWidth; j++)
-                    discrete[i * BeesActionWidth + j] = (int)packed[i * BeesActionPackedWidth + 2 * BeesActionWidth + j];
+                {
+                    int destination = i * BeesActionWidth + j;
+                    int source = i * BeesActionPackedWidth + j;
+                    continuous[destination] = packed[source + BeesActionWidth];
+                    discrete[destination] = (int)packed[source + 2 * BeesActionWidth];
+                }
             int row = 0;
             foreach (var entry in frame.Ids.OrderBy(pair => pair.Key, StringComparer.Ordinal))
             {
@@ -696,9 +706,8 @@ const RPC=`
                 {
                     if (!stored.ContainsKey(id))
                         throw new InvalidOperationException("Shared arena action identity expired.");
-                    int first = row * BeesActionWidth;
-                    int clipped = row++ * BeesActionPackedWidth + BeesActionWidth;
-                    stored[id] = new ActionBuffers(new ActionSegment<float>(packed, clipped, BeesActionWidth),
+                    int first = row++ * BeesActionWidth;
+                    stored[id] = new ActionBuffers(new ActionSegment<float>(continuous, first, BeesActionWidth),
                         new ActionSegment<int>(discrete, first, BeesActionWidth));
                 }
             }
