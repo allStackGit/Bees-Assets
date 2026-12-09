@@ -778,13 +778,22 @@ def _segmented_team_action_tables(teams,count,storage):
             key = id(arrays)
             span = spans.get(key)
             if span is None:
-                if len(spans)>=_MAX_SEGMENTED_ACTION_PARTS:
+                # The generic prepared POCA contract can also carry
+                # non-Bees action shapes. Keep their original reducer.
+                if (len(spans)>=_MAX_SEGMENTED_ACTION_PARTS or len(arrays)<2
+                        or any(type(array) is not np.ndarray or array.ndim!=2
+                               or array.shape[1]!=11 or array.dtype!=np.dtype(dtype)
+                               or not array.flags.c_contiguous
+                               for array,dtype in zip(arrays[:2],(np.float32,np.int64)))
+                        or len(arrays[0])!=len(arrays[1])):
                     return None
                 span = spans[key] = [arrays,row,row+1,len(spans)]
             elif row<span[1]:
                 span[1] = row
             elif row>=span[2]:
                 span[2] = row+1
+            if not 0<=row<len(arrays[0]):
+                raise ValueError("Retained group action row escaped its bank.")
             owners[index],local[index] = span[3],row
     if sum(hi-lo for _,lo,hi,_ in spans.values())>max(128,4*count):
         return None
@@ -3425,7 +3434,11 @@ def encode_trajectory_frame(payload, *, typed_actions=False, typed_observations=
             # numeric-only field into a stock or older wire decoder.
             trajectories = [t for t in payload.get("trajectories",())
                             if isinstance(t,PreparedPocaTrajectory)]
-            reductions.update(_shared_team_column_reductions(trajectories,shared_storage))
+            replacement = _shared_team_column_reductions(trajectories,shared_storage)
+            if any(key not in replacement for key,(fn,_) in reductions.items()
+                   if fn is _restore_segmented_group_action_field):
+                raise RuntimeError("Segmented group action fallback lost a trajectory field.")
+            reductions.update(replacement)
             numeric = _encode_local_numeric_publication(payload,reductions,shared_storage)
             if numeric is not None:
                 return numeric
