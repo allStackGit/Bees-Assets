@@ -6,6 +6,7 @@ both passes. Compile trusted, versioned source once in a private directory;
 no installed runtime or shared cache is modified.
 """
 from functools import lru_cache
+import threading
 import ctypes as ct
 import os
 import shutil
@@ -401,6 +402,45 @@ void graph_fixed(const float *const *src, const int64_t *desc, int nparts,
         }
     }
 }
+/* BBO2 rows are already validated and retained as immutable bytes.
+ * Write only the final block offsets, positions and values. */
+int bitmap_block_offsets(const uint8_t *const *records, int64_t n,
+                         int64_t blocks, int64_t *offsets) {
+    offsets[0]=0;
+    for (int64_t r=0; r<n; ++r) {
+        int64_t count=0;
+        for (int b=0; b<32; ++b) {
+            const unsigned mask=records[r][4+b];
+            const int64_t remaining=blocks-8*b;
+            if (remaining<=0 ? mask!=0 :
+                (remaining<8 && (mask>>remaining)!=0)) return 0;
+            count+=__builtin_popcount(mask);
+        }
+        offsets[r+1]=offsets[r]+count;
+    }
+    return 1;
+}
+
+int bitmap_block_fill(const uint8_t *const *records, int64_t n,
+                      const int64_t *offsets, uint16_t *positions,
+                      float *values) {
+    for (int64_t r=0; r<n; ++r) {
+        int64_t cursor=offsets[r], end=offsets[r+1];
+        const uint8_t *record=records[r];
+        for (int b=0; b<32; ++b) {
+            unsigned mask=record[4+b];
+            while (mask) {
+                if (cursor>=end) return 0;
+                positions[cursor++]=(uint16_t)(8*b+__builtin_ctz(mask));
+                mask &= mask-1;
+            }
+        }
+        if (cursor!=end) return 0;
+        memcpy(values+offsets[r]*32,record+36,(size_t)(end-offsets[r])*128);
+    }
+    memset(values+offsets[n]*32,0,128);
+    return 1;
+}
 """
 
 _PTR = ct.c_void_p
@@ -450,6 +490,10 @@ def _library():
         native.gather_block_rows.argtypes=[_PTR,_PTR,_I64,_PTR,_I64,_PTR,
                                            _PTR,_I64,_PTR,_PTR,_PTR,_PTR,_PTR]
         native.gather_block_rows.restype=_INT
+        native.bitmap_block_offsets.argtypes=[_PTR,_I64,_I64,_PTR]
+        native.bitmap_block_offsets.restype=_INT
+        native.bitmap_block_fill.argtypes=[_PTR,_I64,_PTR,_PTR,_PTR]
+        native.bitmap_block_fill.restype=_INT
         print("[Bees native packing] C observation packer enabled.",flush=True)
         return native
     except (OSError,subprocess.SubprocessError) as exc:
@@ -459,6 +503,44 @@ def _library():
 
 def available():
     return _library() is not None
+
+
+_BITMAP_TABLE_WORKSPACE = threading.local()
+
+
+def bitmap_block_table(width,rows,empty):
+    """Build the final learner block table without per-row NumPy arrays."""
+    native = _library()
+    blocks = (width+31)//32
+    if native is None or not 0<blocks<=256:
+        return None
+    count = len(rows)
+    pointers = getattr(_BITMAP_TABLE_WORKSPACE,"pointers",None)
+    if pointers is None or len(pointers)<count:
+        pointers = _BITMAP_TABLE_WORKSPACE.pointers = np.empty(
+            max(4096,1<<(max(1,count)-1).bit_length()),dtype=np.uintp)
+    get_pointer = ct.pythonapi.PyBytes_AsString
+    get_pointer.argtypes = (ct.py_object,)
+    get_pointer.restype = _PTR
+    # rows owns all immutable byte objects throughout both native calls.
+    for index,row in enumerate(rows):
+        record = row.record
+        if type(record) is not bytes or len(record)!=36+row.block_count*128:
+            raise ValueError("Invalid retained bitmap record.")
+        pointers[index] = get_pointer(record)
+    offsets = empty(count+1,dtype=np.int64)
+    if not native.bitmap_block_offsets(pointers.ctypes.data,count,blocks,offsets.ctypes.data):
+        raise ValueError("Invalid retained bitmap positions.")
+    # Independently check each validated record's extent before the C copy.
+    if any(int(offsets[i+1])-int(offsets[i])!=row.block_count
+           for i,row in enumerate(rows)):
+        raise ValueError("Invalid retained bitmap block count.")
+    positions = empty(int(offsets[-1]),dtype=np.uint16)
+    values = empty((len(positions)+1,32),dtype=np.float32)
+    if not native.bitmap_block_fill(pointers.ctypes.data,count,offsets.ctypes.data,
+                                    positions.ctypes.data,values.ctypes.data):
+        raise ValueError("Invalid retained bitmap table.")
+    return offsets,positions,values
 
 
 @lru_cache(maxsize=8)

@@ -936,6 +936,10 @@ def _local_block_observation_table(width,rows,storage=None):
 
     empty = np.empty if storage is None else storage.empty
     if all(isinstance(row,CollectorBitmapObservation) for row in rows):
+        from bees_native_observation_pack import bitmap_block_table
+        native = bitmap_block_table(width,rows,empty)
+        if native is not None:
+            return _restore_verified_block_observation_table(width,*native)
         # The ordinary mapped path retains the exact Unity bitmap and
         # block values. Convert the bitmaps in one cohort-wide operation,
         # and copy values directly into the learner's final table.
