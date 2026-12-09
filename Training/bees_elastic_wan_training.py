@@ -627,9 +627,12 @@ class ElasticWanBroker(base.WanActorBroker):
         ]
         self._pending_experience_limit = 2 * max(buffer_sizes, default=16384)
         self._curriculum_window_size = max(buffer_sizes, default=16384)
-        # The isolated full-team, unlimited-lag learner can retain admitted
-        # experience without policy expiry. Store compact frames in a RAM-sized
-        # reservoir; the small decoded work window limits only learner ingress.
+        # Retain a bounded working reservoir, not every available RAM byte.
+        # Pause new simulator work at four PPO buffers and resume at two;
+        # already-issued decisions and admitted uploads must finish normally.
+        self._pool_supply_paused = False
+        self._pool_supply_target_steps = 4 * self._curriculum_window_size
+        self._pool_supply_resume_steps = 2 * self._curriculum_window_size
         self._pool_memory = None
         self._pool_fd_capacity = 0
         self._pool_handoff_target_steps = max(8192, min(65536, self._curriculum_window_size//4))
@@ -1017,6 +1020,11 @@ class ElasticWanBroker(base.WanActorBroker):
             initial_learning_team_epoch = self._learning_team_epoch
             initial_curriculum_stage = self._curriculum_stage
             initial_curriculum_probability = self._curriculum_replay_probability
+            initial_pool_paused = self._pool_supply_paused_locked()
+            # A client may have started this long poll just after the pause
+            # boundary. Bound its refresh delay even if no other epoch changes.
+            if initial_pool_paused:
+                deadline = min(deadline, time.monotonic()+2.0)
             while (
                 not self._closed
                 and policy_epoch == self._policy_epoch
@@ -1026,6 +1034,7 @@ class ElasticWanBroker(base.WanActorBroker):
                 and initial_learning_team_epoch == self._learning_team_epoch
                 and initial_curriculum_stage == self._curriculum_stage
                 and initial_curriculum_probability == self._curriculum_replay_probability
+                and initial_pool_paused == self._pool_supply_paused_locked()
                 and wait_seconds > 0
             ):
                 remaining = deadline - time.monotonic()
@@ -1425,6 +1434,16 @@ class ElasticWanBroker(base.WanActorBroker):
         handed_off = max(0, self._pending_experiences-queued_steps)
         return max(0, self._pool_handoff_target_steps-handed_off)
 
+    def _pool_supply_paused_locked(self):
+        if self._pool_memory is None:
+            return False
+        _, queued, _ = self._trajectory_batches.usage()
+        if queued >= self._pool_supply_target_steps:
+            self._pool_supply_paused = True
+        elif queued <= self._pool_supply_resume_steps:
+            self._pool_supply_paused = False
+        return self._pool_supply_paused
+
     def _pool_metrics_locked(self):
         if self._pool_memory is None:
             return {}
@@ -1439,6 +1458,9 @@ class ElasticWanBroker(base.WanActorBroker):
             "experience_pool_headroom_bytes": headroom,
             "experience_pool_reserve_bytes": self._pool_memory.reserve,
             "experience_pool_queued_steps": queued,
+            "experience_pool_supply_paused": int(self._pool_supply_paused_locked()),
+            "experience_pool_supply_target_steps": self._pool_supply_target_steps,
+            "experience_pool_supply_resume_steps": self._pool_supply_resume_steps,
             "experience_pool_handoff_steps": max(0, self._pending_experiences-queued),
             "experience_pool_handoff_target_steps": self._pool_handoff_target_steps,
             "experience_pool_local_frames": frames,

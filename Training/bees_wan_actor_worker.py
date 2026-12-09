@@ -5373,6 +5373,8 @@ class ActorSession:
         if session.get("experience_pool") is True:
             from bees_runtime_capacity import ExperiencePoolMemory
             self._experience_pool_memory = ExperiencePoolMemory.create()
+        self._pool_supply_paused = False
+        self._pool_supply_sample_ns = -1
         self._pool_blocked_workers = frozenset()
         self._pool_blocked_worker_seconds = 0.0
         self._pool_blocked_sample_at = time.monotonic()
@@ -6811,12 +6813,14 @@ class ActorSession:
                 self._pool_blocked_worker_seconds += (
                     max(0.,now-self._pool_blocked_sample_at)*len(self._pool_blocked_workers))
                 self._pool_blocked_sample_at = now
-                # Never stop the only source of a drainable cohort. Let a
-                # worker finish enough of its active battle to publish data
-                # when the uploader has nothing to consume. Already issued
-                # inference and STEP work is not cancelled.
+                # Central supply saturation means the learner already owns
+                # multiple update buffers, so stop new decisions even with
+                # an empty local upload queue. For physical memory pressure
+                # alone, preserve the existing drainable-cohort safeguard.
+                # Already issued inference/STEP work and uploads still finish.
                 self._pool_blocked_workers = (frozenset(w.worker_id for w in self.manager.env_workers)
-                    if pressure and self._upload_pending else frozenset())
+                    if self._pool_supply_paused or (pressure and self._upload_pending)
+                    else frozenset())
                 return self._pool_blocked_workers
             return frozenset(self._upload_blocked_since)
 

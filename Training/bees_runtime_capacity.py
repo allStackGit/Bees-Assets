@@ -224,7 +224,10 @@ def broker_supply_has_capacity(state):
     """Storage headroom is distinct from the learner's decoded work window."""
     if state.get("experience_pool_enabled") == 1:
         pressure = state.get("experience_pool_memory_pressure")
-        return not bool(pressure) if type(pressure) is int and pressure in (0, 1) else None
+        paused = state.get("experience_pool_supply_paused", 0)
+        if type(pressure) is not int or pressure not in (0, 1) or type(paused) is not int or paused not in (0, 1):
+            return None
+        return not (pressure or paused)
     pending = state.get("pending_remote_experiences")
     pending_limit = state.get("pending_remote_experience_limit")
     queued = state.get("trajectory_queue_depth")
