@@ -1078,6 +1078,16 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                             worker.direct_behaviors.add(name)
                             complete_worker(worker)
                             continue
+                        if not frozen and getattr(manager,"_direct_action_retention",False):
+                            memory.check_packed_actions(arena,first,end-start)
+                            refs = manager.retain_mapped_actions(worker.worker_id,decisions.agent_id,
+                                        memory.packed_action_view(arena,first,end-start))
+                            worker_actions[slot_key(worker)][name] = ActionInfo(
+                                action=ActionTuple(),env_action=ActionTuple(),
+                                outputs={"_bees_action_refs":refs},agent_ids=list(decisions.agent_id))
+                            worker.direct_behaviors.add(name)
+                            complete_worker(worker)
+                            continue
                         local_outputs = _decode_structured_action_rows(
                             memory.retain_packed(arena, first, end-start), c, d)
                         policy.check_nan_action(local_outputs["action"])

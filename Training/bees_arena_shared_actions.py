@@ -165,6 +165,11 @@ class ActionMemory:
         if np.isnan(np.sum(self._rows(arena,first,count)[:,:WIDTH])):
             raise RuntimeError("Continuous NaN action detected.")
 
+    def packed_action_view(self,arena,first,count):
+        # Borrow only during synchronous collection; the next inference
+        # for this arena may overwrite the mapped action records.
+        return self._rows(arena,first,count)
+
     def retain_packed(self, arena, first, count):
         # PPO retains rows after Unity advances. This is the only ownership
         # copy; no serialized inference array or reassembly is needed.

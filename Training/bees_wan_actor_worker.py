@@ -4621,6 +4621,7 @@ def _full_team_agent_manager_type():
             for column,value in zip(self.current,values):
                 column[index] = value
             self.count += 1
+            return self.current,index
 
         def seal(self,column,padding_value):
             result = TypedActionField(padding_value=padding_value)
@@ -4653,8 +4654,9 @@ def _full_team_agent_manager_type():
                 dtypes = (np.float32,np.int64,np.float32,np.float32,np.float32)
                 if self.numeric:
                     dtypes += (np.float32,np.float32,np.bool_)
-                self.bank = (FixedColumnBank(dtypes,storage)
-                             if storage is not None and storage.reusable else None)
+                self.action_spans = [] if storage is not None and storage.reusable else None
+                self.bank = (FixedColumnBank(dtypes[4:],storage)
+                             if self.action_spans is not None else None)
                 self.fixed = (None if self.bank is not None else
                               tuple(GrowingColumn(dtype,storage) for dtype in dtypes))
                 # Group columns reference a single team snapshot; only
@@ -4666,7 +4668,8 @@ def _full_team_agent_manager_type():
         def clear(self):
             self.__init__(self.buffer is not None,self.storage)
 
-        def append(self, obs, mask, status, probs, index, team, excluded, group_reward, interrupted):
+        def append(self, obs, mask, status, probs, index, team, excluded, group_reward, interrupted,
+                   action_ref=None):
             self.count += 1
             _, reward, continuous, discrete, done = status
             # Five group columns are lightweight focal-excluded views
@@ -4674,11 +4677,19 @@ def _full_team_agent_manager_type():
             for column,value in zip(self.lists,(obs,*(TeamGroupRow(team,excluded,i)
                     for i in range(5)),group_reward,reward,done)):
                 column.append(value)
-            values = (continuous,discrete,probs.continuous[index],probs.discrete[index],mask,
-                      group_reward,reward,done)
             if self.bank is not None:
-                self.bank.append(values)
+                if action_ref is None:
+                    raise RuntimeError("Pooled experience is missing its retained action row.")
+                arrays,row = action_ref
+                spans = self.action_spans
+                if spans and spans[-1][0] is arrays and spans[-1][2]==row:
+                    spans[-1][2] += 1
+                else:
+                    spans.append([arrays,row,row+1])
+                self.bank.append((mask,group_reward,reward,done))
             else:
+                values = (continuous,discrete,probs.continuous[index],probs.discrete[index],mask,
+                          group_reward,reward,done)
                 for column,value in zip(self.fixed,values):
                     column.append(value)
             self.terminal = TerminalExperience(reward,group_reward,done,interrupted)
@@ -4688,8 +4699,16 @@ def _full_team_agent_manager_type():
             # copying of previously collected numerical rows.
             for index,key in enumerate(self.fixed_keys):
                 padding = 1 if key==BufferKey.ACTION_MASK else 0
-                self.buffer[key] = (self.bank.seal(index,padding) if self.bank is not None
-                                    else self.fixed[index].seal(padding))
+                if self.bank is None:
+                    self.buffer[key] = self.fixed[index].seal(padding)
+                elif index<4:
+                    field = TypedActionField(padding_value=padding)
+                    field.parts = [(arrays[index][start:stop],None)
+                                   for arrays,start,stop in self.action_spans]
+                    field.count = self.count
+                    self.buffer[key] = field
+                else:
+                    self.buffer[key] = self.bank.seal(index-4,padding)
             self.buffer[BufferKey.MASKS] = TypedActionField(loss_mask[:self.count])
             return PreparedPocaTrajectory(
                 agent,behavior,TrajectoryExtent(self.count,self.terminal),
@@ -4710,6 +4729,9 @@ def _full_team_agent_manager_type():
             self._retain_training = retain_training
             self._direct_prepared = direct_prepared
             self._shared_storage = shared_storage
+            self._direct_action_retention = (direct_prepared and retain_training
+                and shared_storage is not None and shared_storage.reusable)
+            self._action_streams = {}
             self._direct_groups = {}
             self._direct_unmasked = None
             self._direct_loss_mask = (np.ones(self._max_trajectory_length,dtype=np.bool_)
@@ -4746,9 +4768,36 @@ def _full_team_agent_manager_type():
         def put(self, trajectory):
             self._hold(trajectory, self._segment_ends[trajectory.agent_id])
 
+        def _retain_action(self,agent,values):
+            bank = self._action_streams.get(agent)
+            if bank is None or bank.count==bank.CHUNK_ROWS:
+                bank = self._action_streams[agent] = FixedColumnBank(
+                    (np.float32,np.int64,np.float32,np.float32),self._shared_storage)
+            return bank.append(values)
+
+        def retain_mapped_actions(self,worker_id,agent_ids,packed):
+            # The mapped GPU output is borrowed only during this call.
+            # Write the sampled training fields directly into final
+            # per-agent columns. Do not retain the environment action or
+            # entropy, which this feed-forward collector never consumes.
+            if (not self._direct_action_retention or
+                    packed.shape!=(len(agent_ids),56)):
+                raise RuntimeError("Invalid mapped training action retention.")
+            return tuple(self._retain_action((worker_id,int(agent)),
+                            (row[:11],row[22:33],row[33:44],row[44:55]))
+                         for agent,row in zip(agent_ids,packed))
+
+        @staticmethod
+        def _training_log_probs(take):
+            probs = take.get("log_probs")
+            if probs is None:
+                raise RuntimeError("Prepared Bees experience lacks behavior log probabilities.")
+            return probs if isinstance(probs,LogProbsTuple) else probs.to_log_probs_tuple()
+
         def _clean_agent_data(self, agent):
             if not self._direct_prepared:
                 return super()._clean_agent_data(agent)
+            self._action_streams.pop(agent,None)
             # Feed-forward direct collectors have no previous-action or
             # recurrent-memory state in the template policy.
             for table in (self._experience_buffers,self._last_take_action_outputs,
@@ -4811,26 +4860,41 @@ def _full_team_agent_manager_type():
                     group = (worker_id,int(steps.group_id[i]))
                     prior = self._last_step_result.get(agent)
                     take = self._last_take_action_outputs.get(agent)
-                    status = None
+                    status = action_ref = None
                     obs = obs_rows[i] if retain else None
                     mask = None if not retain or masks is None else masks[i]
                     if prior is not None and take is not None:
                         if retain:
                             prior_obs,prior_mask,index = prior
-                            action = take["action"]
-                            status = (prior_obs,steps.reward[i],action.continuous[index],
-                                      action.discrete[index],done)
+                            if self._direct_action_retention:
+                                refs = take.get("_bees_action_refs")
+                                if refs is None:
+                                    # CPU/overflow compatibility output:
+                                    # use the same final action stream.
+                                    action = take["action"]
+                                    probs = self._training_log_probs(take)
+                                    action_ref = self._retain_action(agent,(
+                                        action.continuous[index],action.discrete[index],
+                                        probs.continuous[index],probs.discrete[index]))
+                                else:
+                                    action_ref = refs[index]
+                                arrays,row = action_ref
+                                continuous,discrete = arrays[0][row],arrays[1][row]
+                            else:
+                                action = take["action"]
+                                continuous,discrete = action.continuous[index],action.discrete[index]
+                            status = (prior_obs,steps.reward[i],continuous,discrete,done)
                             self._group_status[group][agent] = status
                             self._current_group_obs[group][agent] = obs
                             self._direct_groups[agent] = group
                         else:
                             status = True
-                    rows.append((agent,group,obs,mask,prior,take,status))
+                    rows.append((agent,group,obs,mask,prior,take,status,action_ref))
                 # Snapshot each group's references once for this phase.
                 # The existing learner ABI still exposes focal-excluded
                 # group columns; no groupmate experience objects exist.
                 groups = {}
-                for i,(agent,group,obs,mask,prior,take,status) in enumerate(rows):
+                for i,(agent,group,obs,mask,prior,take,status,action_ref) in enumerate(rows):
                     if not done:
                         self._last_step_result[agent] = (obs,mask,i)
                     else:
@@ -4842,13 +4906,7 @@ def _full_team_agent_manager_type():
                         columns = self._experience_buffers[agent] = Columns(retain,self._shared_storage)
                     if retain:
                         prior_obs,prior_mask,index = prior
-                        probs = take.get("log_probs")
-                        if probs is None:
-                            # A learning policy must supply the actual
-                            # behavior probabilities, never invent them.
-                            raise RuntimeError("Prepared Bees experience lacks behavior log probabilities.")
-                        if not isinstance(probs,LogProbsTuple):
-                            probs = probs.to_log_probs_tuple()
+                        probs = None if action_ref is not None else self._training_log_probs(take)
                         if prior_mask is None:
                             if self._direct_unmasked is None:
                                 self._direct_unmasked = np.ones(status[3].shape,dtype=np.float32)
@@ -4858,7 +4916,7 @@ def _full_team_agent_manager_type():
                             team = groups[group] = TeamBoundaryRows(tuple(self._group_status[group].items()))
                         columns.append(prior_obs,prior_mask,status,probs,index,team,
                                        team.positions[agent],steps.group_reward[i],
-                                       bool(steps.interrupted[i]) if done else False)
+                                       bool(steps.interrupted[i]) if done else False,action_ref)
                     else:
                         columns.count += 1
                     if not done:
@@ -5016,6 +5074,11 @@ def _full_team_agent_manager_type():
                     del self._pending_team_segments[identity]
 
         def clear_team_returns(self, worker_id=None, *, preserve_pending=False):
+            # Stream cursors are not required by sealed trajectories;
+            # their array views hold the storage leases independently.
+            for agent in tuple(self._action_streams):
+                if worker_id is None or agent[0]==worker_id:
+                    del self._action_streams[agent]
             for agent, endpoint in list(self._team_totals.items()):
                 if worker_id is None or endpoint[0] == worker_id:
                     del self._team_totals[agent]
