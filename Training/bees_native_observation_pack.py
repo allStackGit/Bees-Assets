@@ -499,6 +499,29 @@ int pad_indexed_actions(const uint8_t *table,int64_t table_rows,
     return cursor==index_count;
 }
 
+/* Gather group actions from immutable per-agent spans directly into the
+ * position-major training destination, without an intermediate team table. */
+int pad_segmented_actions(const uint8_t *const *parts,const int64_t *sizes,
+        int64_t nparts,const int32_t *owners,const int32_t *local,int64_t table_rows,
+        const int32_t *indices,int64_t total,const int32_t *lengths,int64_t rows,
+        int64_t maximum,int64_t row_bytes,int64_t stride,uint8_t *out) {
+    int64_t cursor=0;
+    for (int64_t row=0;row<rows;++row) {
+        const int64_t n=lengths[row];
+        if (n<0 || n>maximum || n>total-cursor) return 0;
+        for (int64_t pos=0;pos<n;++pos) {
+            const int64_t logical=indices[cursor++];
+            if (logical<0 || logical>=table_rows) return 0;
+            const int64_t owner=owners[logical],source=local[logical];
+            if (owner<0 || owner>=nparts || source<0 || source>=sizes[owner]) return 0;
+            memcpy(out+pos*stride+row*row_bytes,parts[owner]+source*row_bytes,(size_t)row_bytes);
+        }
+        for (int64_t pos=n;pos<maximum;++pos)
+            memset(out+pos*stride+row*row_bytes,0,(size_t)row_bytes);
+    }
+    return cursor==total;
+}
+
 /* Retain the packed GPU action ABI in the existing per-agent column banks.
  * Addresses refer only to live, caller-owned, validated numerical columns. */
 int retain_packed_action_rows(const float *packed,int64_t count,
@@ -643,6 +666,9 @@ def _library():
         native.retain_mapped_blocks.restype=_INT
         native.pad_indexed_actions.argtypes=[_PTR,_I64,_PTR,_I64,_PTR,_I64,_I64,_I64,_I64,_PTR]
         native.pad_indexed_actions.restype=_INT
+        native.pad_segmented_actions.argtypes=[_PTR,_PTR,_I64,_PTR,_PTR,_I64,
+                                               _PTR,_I64,_PTR,_I64,_I64,_I64,_I64,_PTR]
+        native.pad_segmented_actions.restype=_INT
         native.retain_packed_action_rows.argtypes=[_PTR,_I64,_PTR,_PTR,_I64]
         native.retain_packed_action_rows.restype=_INT
         native.group_observation_plan.argtypes=[_PTR,_I64,_PTR,_I64,_PTR,
@@ -767,6 +793,49 @@ def pad_indexed_action_rows(table,indices,lengths,destination):
     for pos in range(maximum):
         valid = np.flatnonzero(lengths>pos)
         destination[pos,valid] = table[indices[starts[valid]+pos]]
+
+
+def pad_segmented_action_rows(parts,owners,local,indices,lengths,destination):
+    """Gather directly from leased per-agent action arrays into a final batch."""
+    rows = len(lengths)
+    maximum = destination.shape[0]
+    first = parts[0]
+    if (first.ndim!=2 or destination.shape!=(maximum,rows,first.shape[1])
+            or destination.dtype!=first.dtype or not destination.flags.writeable
+            or any(a.ndim!=2 or a.dtype!=first.dtype or a.shape[1:]!=first.shape[1:]
+                   or not a.flags.c_contiguous for a in parts)
+            or any(a.ndim!=1 or a.dtype!=np.int32 or not a.flags.c_contiguous
+                   or not a.flags.aligned for a in (owners,local,indices,lengths))
+            or len(owners)!=len(local)):
+        raise ValueError("Invalid segmented action gather layout.")
+    if not rows or not maximum:
+        if len(indices):
+            raise ValueError("Invalid empty segmented action gather.")
+        return
+    row_bytes = first.shape[1]*first.dtype.itemsize
+    if (destination.strides[2]!=first.dtype.itemsize
+            or destination.strides[1]!=row_bytes
+            or destination.strides[0]<rows*row_bytes):
+        raise ValueError("Invalid segmented action destination strides.")
+    native = _library()
+    if native is not None:
+        addresses = np.asarray([a.ctypes.data for a in parts],dtype=np.uintp)
+        sizes = np.asarray([len(a) for a in parts],dtype=np.int64)
+        if not native.pad_segmented_actions(addresses.ctypes.data,sizes.ctypes.data,
+                    len(parts),owners.ctypes.data,local.ctypes.data,len(owners),
+                    indices.ctypes.data,len(indices),lengths.ctypes.data,rows,maximum,
+                    row_bytes,destination.strides[0],destination.ctypes.data):
+            raise ValueError("Invalid segmented action gather extent.")
+        return
+    destination.fill(0)
+    starts = np.cumsum(lengths,dtype=np.int64)-lengths
+    for pos in range(maximum):
+        valid = np.flatnonzero(lengths>pos)
+        logical = indices[starts[valid]+pos]
+        source = owners[logical]
+        for owner in np.unique(source):
+            select = source==owner
+            destination[pos,valid[select]] = parts[owner][local[logical[select]]]
 
 
 def retain_packed_action_rows(packed,addresses,rows,capacity):
