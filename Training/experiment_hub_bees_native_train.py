@@ -1180,6 +1180,7 @@ class EventProgress:
                     ("local_shared_upload_requests_total","count"),("local_shared_upload_bytes_total","bytes"),
                     ("local_scatter_upload_requests_total","count"),("local_mailbox_upload_requests_total","count"),
                     ("local_numeric_upload_requests_total","count"),
+                    ("local_segmented_group_upload_requests_total","count"),
                     ("local_slab_upload_requests_total","count"),
                     ("collector_storage_pool_slots","count"),("collector_storage_pool_reuses_total","count"),
                     ("collector_storage_spills_total","count"),("collector_storage_quarantined_slots","count"),
