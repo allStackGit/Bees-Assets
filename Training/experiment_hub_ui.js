@@ -8397,8 +8397,9 @@ document.addEventListener('DOMContentLoaded', () => {
             (!successors.has(j.id)||(Boolean(j.capacity_released_at)&&
                 /^[a-f0-9]{64}$/.test(String(j.checkpoint_model_sha256||''))&&
                 (j.status==='finished'&&j.checkpoint_ready_verified===true||
-                 j.project_id==='bees_native'&&j.status==='stopped'&&
-                    j.checkpoint_stop_verified===true)))&&(
+                 j.project_id==='bees_native'&&(
+                    j.status==='stopped'&&j.checkpoint_stop_verified===true||
+                    j.status==='failed'&&j.checkpoint_recovery_verified===true))))&&(
                 j.assigned_machine_id&&j.dispatch_id&&(
                     (j.status==='finished'&&
                         (j.checkpoint_ready_verified===true||
@@ -8406,6 +8407,8 @@ document.addEventListener('DOMContentLoaded', () => {
                             j.checkpoint_proof_required!==true))||
                     (j.status==='stopped'&&
                         j.checkpoint_stop_verified===true&&j.capacity_released_at)||
+                    (j.project_id==='bees_native'&&j.status==='failed'&&
+                        j.checkpoint_recovery_verified===true&&j.capacity_released_at)||
                     ['start_requested','launch_requested','running'].includes(j.status))||
                 ['waiting_adapter','waiting_predecessor'].includes(j.status)));
         refreshSelectOptions(predecessorSelect, [
@@ -8413,7 +8416,7 @@ document.addEventListener('DOMContentLoaded', () => {
             ...availableParents.map(j=>new Option(
                 (j.run_name||j.configuration_name)+' · '+j.status+
                 (j.checkpoint_ready_verified===true||
-                    j.checkpoint_stop_verified===true?' · checkpoint verified':
+                    j.checkpoint_stop_verified===true||j.checkpoint_recovery_verified===true?' · checkpoint verified':
                     j.status==='finished'&&j.checkpoint_proof_required!==true
                         ?' · legacy checkpoint verified at Start':'')+
                 (!j.capacity_released_at?' · stage will wait':'')+' on '+
@@ -8702,9 +8705,11 @@ document.addEventListener('DOMContentLoaded', () => {
                 ?' · Selected winner '+j.candidate_selection.winner_job_id.slice(-8)+
                     ' · pinned evaluated model '+j.candidate_selection.checkpoint_sha256.slice(0,12)
                 :'';
-            const checkpointRecovery=j.checkpoint_reinspected_at
-                ?' · Resumable checkpoint reverified'
-                :j.checkpoint_reinspection_requested_at?' · Checkpoint recheck pending':'';
+            const checkpointRecovery=j.checkpoint_recovery_verified===true
+                ?' · Recovered checkpoint at step '+Number(j.checkpoint_recovered_step).toLocaleString()
+                :j.checkpoint_reinspected_at?' · Resumable checkpoint reverified'
+                :j.checkpoint_reinspection_requested_at?' · Checkpoint recheck pending'
+                :j.checkpoint_recovery_error?' · Recovery unavailable: '+j.checkpoint_recovery_error:'';
             const noTrainer=j.prelaunch_absence_verified===true
                 ?' · No trainer started':'';
             const courierGroup=j.project_id==='courier'&&
@@ -9561,6 +9566,23 @@ document.addEventListener('DOMContentLoaded', () => {
                         await reload();
                     }catch(e){feedback('hub-job-message',e.message);}
                 }));
+            if(j.project_id==='bees_native'&&j.status==='failed'&&j.capacity_released_at&&
+                j.prelaunch_absence_verified!==true&&j.checkpoint_recovery_verified!==true) {
+                if(j.checkpoint_reinspection_requested_at) {
+                    actions.append(document.createTextNode('Checkpoint recovery pending'));
+                }else {
+                    actions.append(button('Recover checkpoint',async()=>{
+                        if(!confirm('Verify the failed run’s saved optimizer and model on its original worker? Training will not restart and the failed status will be preserved.'))return;
+                        try{
+                            await action('hub/jobs/reinspect-checkpoint',{
+                                job_id:j.id,confirm_reinspect:true,
+                            });
+                            feedback('hub-job-message','Checkpoint recovery requested from the original worker.');
+                            await reload();
+                        }catch(e){feedback('hub-job-message',e.message);}
+                    }));
+                }
+            }
             if(j.project_id==='tinybrains'&&j.status==='finished'&&
                 j.checkpoint_proof_required===true&&j.checkpoint_ready_verified!==true) {
                 if(j.checkpoint_reinspection_requested_at) {

@@ -449,6 +449,23 @@ class LocalExecution {
                 report.evaluation=results[0];
             }
         }
+        // A failed service remains failed. Recover only after the native
+        // owner proves it is no longer running; no restart or GPU lease.
+        if(job.project_id==='bees_native'&&state==='failed'&&
+            observed.prelaunch_absence_verified!==true&&
+            (lease.status!=='released'||order.action==='inspect'&&job.reverify_checkpoint===true)) {
+            try {
+                if(!ownsArtifacts||typeof localAdapter?.recover_checkpoint!=='function')
+                    throw Error('Original worker cannot inspect this failed Bees checkpoint.');
+                report.checkpoint_recovery=await localAdapter.recover_checkpoint(Object.freeze({
+                    job_id:job.id,project_id:job.project_id,
+                    artifact_lineage_root_id:job.artifact_lineage_root_id||job.id,
+                    continuation_of_job_id:job.continuation_of_job_id||null,
+                }));
+            }catch(error) {
+                report.checkpoint_recovery_error=String(error.message||error).slice(0,220);
+            }
+        }
         const checkpointProject=['courier','tinybrains','bees_native'].includes(job.project_id);
         if(checkpointProject&&(lease.status!=='released'||
             order.action==='inspect'&&job.reverify_checkpoint===true||

@@ -493,6 +493,86 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
         jobPath(artifacts,context);
         return checkpointForJob(context.job_id,context.artifact_lineage_root_id);
     }
+    function recoverCheckpoint(context) {
+        const root=jobPath(artifacts,context);
+        const regular=(file,limit=Infinity)=>{
+            if(fs.realpathSync(file)!==file||!fs.lstatSync(file).isFile()||
+                fs.statSync(file).size<1||fs.statSync(file).size>limit)
+                throw Error('Missing or redirected recovery artifact: '+path.basename(file));
+            return file;
+        };
+        const job=JSON.parse(fs.readFileSync(regular(path.join(root,'job.json'),MAX_NATIVE_JOB_BYTES),'utf8'));
+        const lineage=context.artifact_lineage_root_id;
+        if(job.job_id!==context.job_id||(job.lineage_root_id||job.job_id)!==lineage||
+            (job.continuation_of_job_id||null)!==(context.continuation_of_job_id||null)||
+            ![1,2,3].includes(job.schema_version))
+            throw Error('Failed Bees checkpoint has different frozen job ancestry.');
+        const receiptPath=path.join(root,'model.json');
+        if(!fs.existsSync(receiptPath)) {
+            const run=path.join(root,'results',lineage);
+            const behavior=path.join(run,'BeesRL1v1');
+            if(fs.realpathSync(behavior)!==behavior)
+                throw Error('Redirected Bees checkpoint directory.');
+            const checkpoint=regular(path.join(behavior,'checkpoint.pt'));
+            const model=regular(path.join(run,'BeesRL1v1.onnx'));
+            const candidates=fs.readdirSync(behavior).map(name=>({
+                name,match:/^BeesRL1v1-([0-9]+)\.pt$/.exec(name),
+            })).filter(row=>row.match).map(row=>({
+                file:path.join(behavior,row.name),step:Number(row.match[1]),
+            })).filter(row=>Number.isSafeInteger(row.step)&&row.step>=0)
+                .sort((a,b)=>b.step-a.step);
+            const latest=candidates[0];
+            if(!latest)throw Error('No versioned Bees optimizer checkpoint exists.');
+            regular(latest.file);
+            const paired=regular(latest.file.replace(/\.pt$/,'.onnx'));
+            const modelSha=fileHash(model),checkpointSha=fileHash(checkpoint);
+            if(fileHash(paired)!==modelSha||
+                job.continuation_of_job_id&&checkpointSha===job.expected_parent_checkpoint_sha256)
+                throw Error('Final Bees export does not match an advanced saved checkpoint.');
+            // Torch writes the same state dictionary twice, under different
+            // ZIP root names. Compare every member's bytes and validate CRC
+            // while streaming; never execute pickle from a recovery artifact.
+            const check=spawnSync(python,['-B','-c',[
+                'import hashlib,sys,zipfile',
+                'def inventory(filename):',
+                '    with zipfile.ZipFile(filename) as z:',
+                '        result={}',
+                '        roots=set()',
+                '        for info in z.infolist():',
+                '            if info.is_dir(): continue',
+                '            root,sep,name=info.filename.partition("/")',
+                '            if not sep or not name or name in result: raise ValueError("invalid torch archive")',
+                '            roots.add(root)',
+                '            digest=hashlib.sha256()',
+                '            with z.open(info) as src:',
+                '                for block in iter(lambda:src.read(1048576),b""): digest.update(block)',
+                '            result[name]=(info.file_size,digest.hexdigest())',
+                '        if len(roots)!=1 or "data.pkl" not in result or not any(n.startswith("data/") for n in result): raise ValueError("incomplete torch state")',
+                '        result.pop(".data/serialization_id",None)',
+                '        return result',
+                'if inventory(sys.argv[1])!=inventory(sys.argv[2]): raise ValueError("canonical and versioned optimizer state differ")',
+            ].join('\n'),checkpoint,latest.file],{cwd:root,timeout:120000,encoding:'utf8',maxBuffer:16384});
+            if(check.error||check.status!==0)
+                throw Error('Saved Bees optimizer archive failed verification: '+String(check.error?.message||check.stderr||'unknown error').trim().slice(-150));
+            if(fileHash(checkpoint)!==checkpointSha||fileHash(model)!==modelSha)
+                throw Error('Bees checkpoint changed during recovery.');
+            const receipt={schema_version:job.schema_version===1?1:2,job_id:context.job_id,
+                ...(job.schema_version===1?{}:{lineage_root_id:lineage,
+                    continuation_of_job_id:job.continuation_of_job_id||null}),
+                model,sha256:modelSha,checkpoint,checkpoint_sha256:checkpointSha,
+                steps_completed:latest.step,completed_at:new Date().toISOString()};
+            const temp=path.join(root,'model-recovery-'+crypto.randomUUID()+'.tmp');
+            try {
+                fs.writeFileSync(temp,JSON.stringify(receipt)+'\n',{flag:'wx',mode:0o600});
+                fs.linkSync(temp,receiptPath);
+            }finally{fs.rmSync(temp,{force:true});}
+        }
+        const receipt=checkpoint(context);
+        if(!Number.isSafeInteger(receipt.steps_completed)||receipt.steps_completed<0)
+            throw Error('Recovered Bees checkpoint has an invalid saved step.');
+        return {model_sha256:receipt.sha256,steps_completed:receipt.steps_completed};
+    }
+
     function continuation(context,frozen) {
         const parentId=context.continuation_of_job_id||null;
         if(!parentId)return {parent_id:null,model_sha256:null,checkpoint_sha256:null};
@@ -763,6 +843,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
             if(!UUID.test(String(jobId)))throw Error('Invalid Bees native export identity.');
             return path.join(artifacts,jobId);
         },
+        recover_checkpoint(context) {return recoverCheckpoint(context);},
         checkpoint_ready(context) {checkpoint(context);return true;},
         model_checkpoint_sha256(context) {return checkpoint(context).sha256;},
         evaluation_suites:Object.entries(BEES_FINAL_SUITES).filter(([key])=>key!=='design-v1'||designEvaluation).map(([,id])=>id),

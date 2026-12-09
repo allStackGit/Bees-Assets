@@ -1030,7 +1030,9 @@ function checkpointContinuationComplete(job) {
     if(!['courier','tinybrains','bees_native'].includes(job?.project_id))return false;
     if(job.project_id==='bees_native')
         return job.status==='finished'&&job.checkpoint_ready_verified===true||
-            job.status==='stopped'&&job.checkpoint_stop_verified===true;
+            job.status==='stopped'&&job.checkpoint_stop_verified===true||
+            job.status==='failed'&&job.checkpoint_recovery_verified===true&&
+                SHA256.test(String(job.checkpoint_model_sha256||''));
     return job.status==='finished'
         ?job.checkpoint_ready_verified===true||
             job.checkpoint_proof_required!==true
@@ -1052,7 +1054,37 @@ function occupiesSuccessorSlot(job,jobs) {
 // successfully. Only an explicit administrator request may authorize another
 // authenticated inspection. The existing owner and dispatch must attest the
 // artifact; this routine never promotes based on filesystem guesses.
+function retainBeesCheckpointRecovery(job,report,observedAt) {
+    if(job.project_id!=='bees_native'||report.state!=='failed'||
+        job.prelaunch_absence_verified===true||report.prelaunch_absence_verified===true)
+        return false;
+    const proof=report.checkpoint_recovery;
+    if(proof&&SHA256.test(String(proof.model_sha256||''))&&
+        Number.isSafeInteger(proof.steps_completed)&&proof.steps_completed>=0&&
+        (!job.checkpoint_model_sha256||job.checkpoint_model_sha256===proof.model_sha256)&&
+        (!job.checkpoint_recovery_verified||job.checkpoint_recovered_step===proof.steps_completed)) {
+        job.checkpoint_recovery_verified=true;
+        job.checkpoint_model_sha256=proof.model_sha256;
+        job.checkpoint_recovered_step=proof.steps_completed;
+        job.checkpoint_reinspected_at=observedAt;
+        job.checkpoint_recovery_error=null;
+        return true;
+    }
+    if(!job.checkpoint_recovery_verified&&typeof report.checkpoint_recovery_error==='string') {
+        job.checkpoint_recovery_error=report.checkpoint_recovery_error.slice(0,220);
+        return true;
+    }
+    return false;
+}
 function finishCheckpointReinspection(job,report,observedAt) {
+    if(job.checkpoint_reinspection_requested_at&&job.project_id==='bees_native'&&job.status==='failed') {
+        retainBeesCheckpointRecovery(job,report,observedAt);
+        if(!job.checkpoint_recovery_verified)
+            job.checkpoint_recovery_error=job.checkpoint_recovery_error||
+                'Original worker did not return verified failed-checkpoint proof.';
+        job.checkpoint_reinspection_requested_at=null;
+        return true;
+    }
     if(!job.checkpoint_reinspection_requested_at||
         job.project_id!=='tinybrains'||job.status!=='finished')
         return false;
@@ -5711,11 +5743,13 @@ class ExperimentHub {
             l.job_id===job.id&&l.machine_id===job.assigned_machine_id&&
             l.project_id===job.project_id&&
             (l.status==='acknowledged'||l.status==='released'));
-        if(!job||job.project_id!=='tinybrains'||job.status!=='finished'||
-            job.checkpoint_proof_required!==true||
-            job.checkpoint_ready_verified===true||!job.dispatch_id||
-            !job.start_first_offered_at||!lease)
-            throw Error('Only a finished, authenticated TinyBrains job lacking checkpoint proof can be reinspected.');
+        const tinybrains=job?.project_id==='tinybrains'&&job.status==='finished'&&
+            job.checkpoint_proof_required===true&&job.checkpoint_ready_verified!==true;
+        const bees=job?.project_id==='bees_native'&&job.status==='failed'&&
+            job.capacity_released_at&&lease?.status==='released'&&
+            job.prelaunch_absence_verified!==true&&job.checkpoint_recovery_verified!==true;
+        if(!(tinybrains||bees)||!job.dispatch_id||!job.start_first_offered_at||!lease)
+            throw Error('Checkpoint reinspection requires an eligible authenticated terminal job without verified checkpoint proof.');
         if(job.checkpoint_reinspection_requested_at)
             throw Error('Checkpoint reinspection is already pending.');
         job.checkpoint_reinspection_requested_at=now();
@@ -5890,6 +5924,7 @@ class ExperimentHub {
                 ?'stop_requested':report.state;
             if(state==='launch_requested'&&job.status!=='start_requested')continue;
             if(job.status==='stop_requested'&&report.state==='launch_requested')continue;
+            if(state==='failed'&&retainBeesCheckpointRecovery(job,report,observedAt))changed=true;
             if(['courier','tinybrains','bees_native'].includes(job.project_id)) {
                 if(state==='finished'&&report.checkpoint_ready_verified===true) {
                     job.checkpoint_ready_verified=true;
@@ -6219,7 +6254,7 @@ class ExperimentHub {
              j.dispatch_id&&supportsEvaluation(machine.evaluation_suites,j)&&
                 (finalEvaluationPending(snapshot,j,observedAt,this.evaluationHistory)||
                     beesEvaluationArchivePending(j,observedAt))||
-             j.dispatch_id&&j.status==='finished'&&
+             j.dispatch_id&&['finished','failed'].includes(j.status)&&
                 Boolean(j.checkpoint_reinspection_requested_at)||
              j.status==='waiting_adapter'&&
                 j.gpu_qualification?.status==='requested'));
@@ -9636,8 +9671,7 @@ class ExperimentHub {
             const reusableCheckpoint=Boolean(parent.capacity_released_at)&&
                 SHA256.test(String(parent.checkpoint_model_sha256||''))&&
                 (parent.status==='finished'&&parent.checkpoint_ready_verified===true||
-                 parent.project_id==='bees_native'&&parent.status==='stopped'&&
-                    parent.checkpoint_stop_verified===true);
+                 parent.project_id==='bees_native'&&checkpointContinuationComplete(parent));
             if(!reusableCheckpoint&&next.jobs.some(j=>
                 (j.continuation_of_job_id===parent.id||
                  j.after_job_id===parent.id)&&occupiesSuccessorSlot(j,next.jobs)))
@@ -9707,7 +9741,9 @@ class ExperimentHub {
             continuation_of_job_id:parent?.id||null,
             ...(parent?{continuation_mode:continuationMode}:{}),
             ...((parent?.checkpoint_ready_verified===true||
-                parent?.checkpoint_stop_verified===true)&&
+                parent?.checkpoint_stop_verified===true||
+                parent?.project_id==='bees_native'&&parent.status==='failed'&&
+                    checkpointContinuationComplete(parent))&&
                 SHA256.test(String(parent.checkpoint_model_sha256||''))
                 ?{expected_parent_model_sha256:parent.checkpoint_model_sha256}:{}),
             after_job_id:dependency?.id||null,
