@@ -1895,8 +1895,8 @@ function approvedTinyBrainsProfiles(machines) {
     // Surface the update and let the operator reload after saving their work.
     const reloadButton=document.createElement('button');
     reloadButton.type='button';
-    reloadButton.textContent='Reload Hub when ready';
-    reloadButton.hidden=true;
+    reloadButton.textContent='Reload Hub';
+    reloadButton.title='Reload the dashboard after saving any unfinished draft. Worker release activation is automatic and independent of this reload.';
     reloadButton.style.marginLeft='0.5rem';
     reloadButton.addEventListener('click',()=>window.location.reload());
     status.insertAdjacentElement('afterend',reloadButton);
@@ -1956,10 +1956,10 @@ function approvedTinyBrainsProfiles(machines) {
                 status.textContent='A newer Hub version is active ('+
                     (data.source_commit?.slice(0,12)||'new release')+
                     '). Save any unfinished draft, then reload to use it.';
-                reloadButton.hidden=false;
+                reloadButton.textContent='Reload Hub when ready';
                 return;
             }
-            reloadButton.hidden=true;
+            reloadButton.textContent='Reload Hub';
             const updated=data.updated_at&&Number.isFinite(Date.parse(data.updated_at))
                 ?new Date(data.updated_at).toLocaleString():null;
             status.textContent='Hub '+(data.source_commit?.slice(0,12)||'version unknown')+
