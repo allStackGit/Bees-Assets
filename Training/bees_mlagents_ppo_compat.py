@@ -3092,11 +3092,37 @@ def _evaluate_poca_trajectory_batch(
                 # This helper adds the focal member; subtract one from
                 # the authoritative total (which can include a masked focal).
                 _poca_prepare_parallel_max_agents(trainer.optimizer, bootstrap_members-1)
-                value_numpy = {name: ModelUtils.to_numpy(value) for name,value in value_estimates.items()}
-                baseline_numpy = (value_numpy if baseline_estimates is value_estimates else
-                                  {name: ModelUtils.to_numpy(value) for name,value in baseline_estimates.items()})
+                # This exact observed-return path still needs CPU values
+                # for episode statistics and float32 advantage bookkeeping.
+                # Transfer both heads in one operation, retaining their
+                # small immutable GPU allocation for the frozen PPO cache.
+                from mlagents.trainers.poca.optimizer_torch import TorchPOCAOptimizer
+                device_values = None
+                if (type(trainer.optimizer.critic) is TorchPOCAOptimizer.POCAValueNetwork
+                        and trainer.should_still_train
+                        and set(value_estimates)=={"extrinsic"}
+                        and set(baseline_estimates)=={"extrinsic"}):
+                    value,baseline = value_estimates["extrinsic"],baseline_estimates["extrinsic"]
+                    if (value.device.type=="cuda" and baseline.device==value.device
+                            and value.dtype==baseline.dtype==torch.float32
+                            and value.shape==baseline.shape==(merged.num_experiences,)):
+                        try:
+                            # Own the allocation independently of any
+                            # reusable critic output or graph workspace.
+                            device_values = torch.stack((value,) if baseline is value else
+                                                        (value,baseline)).detach()
+                        except torch.cuda.OutOfMemoryError:
+                            device_values = None
+                if device_values is not None:
+                    host = ModelUtils.to_numpy(device_values)
+                    value_numpy = {"extrinsic":host[0]}
+                    baseline_numpy = {"extrinsic":host[-1]}
+                else:
+                    value_numpy = {name: ModelUtils.to_numpy(value) for name,value in value_estimates.items()}
+                    baseline_numpy = (value_numpy if baseline_estimates is value_estimates else
+                                      {name: ModelUtils.to_numpy(value) for name,value in baseline_estimates.items()})
                 return (value_numpy,baseline_numpy,
-                        {"extrinsic": np.zeros(len(trajectories), dtype=np.float32)})
+                        {"extrinsic": np.zeros(len(trajectories), dtype=np.float32)},device_values)
             _POCA_GROUP_BATCH_STATE.valid_rows = next_valid_rows
             _POCA_GROUP_BATCH_STATE.encoded_cache = {}
             with learner_stage("trajectory.critic_bootstrap"):
@@ -3133,7 +3159,7 @@ def _evaluate_poca_trajectory_batch(
             baseline_numpy = (value_numpy if baseline_estimates is value_estimates else
                               {name: ModelUtils.to_numpy(value) for name,value in baseline_estimates.items()})
             return (value_numpy,baseline_numpy,
-                    {name: ModelUtils.to_numpy(value) for name,value in next_value_estimates.items()})
+                    {name: ModelUtils.to_numpy(value) for name,value in next_value_estimates.items()},None)
     finally:
         reset_training_slot_limits(slot_token)
         _POCA_GROUP_BATCH_STATE.valid_rows = None
@@ -3150,6 +3176,7 @@ def _complete_poca_trajectory(
     prepared_rewards=None,
     prepared_mc_returns=None,
     prepared_reward_totals=None,
+    device_value_span=None,
 ):
     """Finish stock ML-Agents 1.1.0 POCA bookkeeping after batched value inference."""
 
@@ -3290,9 +3317,36 @@ def _complete_poca_trajectory(
     global_advantages = store_target(BufferKey.ADVANTAGES,global_advantages,replace=True)
     finalized_targets[BufferKey.ADVANTAGES] = np.ascontiguousarray(global_advantages,dtype=np.float32)
     agent_buffer_trajectory._bees_finalized_targets = finalized_targets
-    before = trainer.update_buffer.num_experiences
+    # Only retain device outputs if the exact host views became the
+    # authoritative scalar targets. Custom/prepopulated buffers can use
+    # the original CPU promotion path without changing their semantics.
+    if device_value_span is not None:
+        value_key = RewardSignalUtil.value_estimates_key("extrinsic")
+        baseline_key = RewardSignalUtil.baseline_estimates_key("extrinsic")
+        if (not typed_targets or value_key not in finalized_targets
+                or baseline_key not in finalized_targets
+                or not np.shares_memory(finalized_targets[value_key],value_estimates["extrinsic"])
+                or not np.shares_memory(finalized_targets[baseline_key],baseline_estimates["extrinsic"])):
+            device_value_span = None
+    target = trainer.update_buffer
+    before = target.num_experiences
     trainer._append_to_update_buffer(agent_buffer_trajectory)
     after = trainer.update_buffer.num_experiences
+    if target is trainer.update_buffer and after>before:
+        spans = [] if before==0 else getattr(target,"_bees_device_value_spans",None)
+        if (spans is not None and device_value_span is not None
+                and device_value_span[2]-device_value_span[1]==after-before
+                and getattr(target,"_bees_action_chunks",None) is not None):
+            pack,lo,hi = device_value_span
+            if spans and spans[-1][0] is pack and spans[-1][2]==lo:
+                spans[-1] = (pack,spans[-1][1],hi)
+            else:
+                spans.append(device_value_span)
+        else:
+            # Coverage is all-or-nothing. Drop retained GPU allocations
+            # immediately if any part used the stock/custom append path.
+            spans = None
+        target._bees_device_value_spans = spans
     if before == 0:
         trainer.update_buffer._bees_policy_segments = []
     collected = getattr(trajectory, 'collection_learner_update', None)
@@ -3562,7 +3616,7 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers, *, p
 
     evaluate_started = time.perf_counter()
     with learner_stage("trajectory.value_evaluation"):
-        values, baselines, next_values = _evaluate_poca_trajectory_batch(
+        values, baselines, next_values, device_values = _evaluate_poca_trajectory_batch(
             trainer,
             merged,
             trajectories,
@@ -3648,6 +3702,7 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers, *, p
                                      if prepared_mc[trajectory_index] is not None else None),
                 prepared_reward_totals=(prepared_mc[trajectory_index][2]
                                         if prepared_mc[trajectory_index] is not None else None),
+                device_value_span=(None if device_values is None else (device_values,offset,end)),
             )
             buffer._bees_prepared_mc = None
             offset = end
@@ -4945,6 +5000,11 @@ def _build_poca_update_tensor_cache(optimizer, buffer, *, normalized_advantages=
 
     chunks = getattr(buffer, "_bees_action_chunks", None)
     buffer._bees_action_chunks = None
+    device_value_spans = getattr(buffer,"_bees_device_value_spans",None)
+    buffer._bees_device_value_spans = None
+    if (not device_value_spans or set(optimizer.reward_signals)!={"extrinsic"}
+            or sum(hi-lo for _,lo,hi in device_value_spans)!=size):
+        device_value_spans = None
     if chunks is not None and sum(part[0] for part in chunks) != size:
         chunks = None
 
@@ -5088,6 +5148,7 @@ def _build_poca_update_tensor_cache(optimizer, buffer, *, normalized_advantages=
         "group_continuous": group_continuous,
         "group_discrete": group_discrete,
         "compact_group_actions": compact_actions,
+        "_critic_value_spans": device_value_spans,
         "action_masks": action_masks,
         "loss_masks": loss_masks,
         "advantages": advantages,
@@ -5158,8 +5219,8 @@ def _poca_tensor_cache_nbytes(value) -> int:
     return int(visit(value))
 
 
-def _poca_promote_fixed_scalar_pack(source,promoted,device):
-    """Install one resident scalar backing from the original CPU targets."""
+def _poca_promote_fixed_scalar_pack(source,promoted,device,*,critic_spans=None):
+    """Install one resident scalar backing from CPU targets and retained critic results."""
     from mlagents.torch_utils import torch
 
     names = [(None,key) for key in ("advantages","movement_activity")]
@@ -5175,14 +5236,40 @@ def _poca_promote_fixed_scalar_pack(source,promoted,device):
     if len(fields)<2 or len({len(value) for _,_,value in fields})!=1:
         return None
     # All values are immutable for the lifetime of this PPO update.
+    # CPU mirrors remain authoritative for a rejected GPU admission.
+    count = len(fields[0][2])
+    resident = []
+    if (critic_spans and sum(hi-lo for _,lo,hi in critic_spans)==count
+            and all(pack.device==device and pack.dtype==torch.float32
+                    and pack.ndim==2 and pack.shape[0] in (1,2)
+                    and 0<=lo<hi<=pack.shape[1] for pack,lo,hi in critic_spans)):
+        resident = [field for field in fields
+                    if field[:2] in (("old_values","extrinsic"),("old_baselines","extrinsic"))]
+    cpu_fields = [field for field in fields
+                  if not any(field[0]==r[0] and field[1]==r[1] for r in resident)]
+    fields = cpu_fields+resident
     try:
-        host = torch.empty((len(fields),len(fields[0][2])),dtype=torch.float32,
+        host = torch.empty((len(cpu_fields),count),dtype=torch.float32,
                            device="cpu",pin_memory=True)
     except RuntimeError:
         return None
-    for index,(_,_,value) in enumerate(fields):
+    for index,(_,_,value) in enumerate(cpu_fields):
         host[index].copy_(value)
-    packed = transfer_tensor(host,device,non_blocking=True)
+    if resident:
+        packed = torch.empty((len(fields),count),dtype=torch.float32,device=device)
+        if cpu_fields:
+            copy_tensor(packed[:len(cpu_fields)],host,non_blocking=True)
+        for index,(parent,_,_) in enumerate(resident,len(cpu_fields)):
+            # Spans were coalesced by critic cohort as trajectories were
+            # appended. Join on the device without uploading CPU mirrors.
+            values = [pack[0 if parent=="old_values" else -1,lo:hi]
+                      for pack,lo,hi in critic_spans]
+            if len(values)==1:
+                packed[index].copy_(values[0])
+            else:
+                torch.cat(values,out=packed[index])
+    else:
+        packed = transfer_tensor(host,device,non_blocking=True)
     rows = {}
     for index,(parent,key,_) in enumerate(fields):
         owner = promoted if parent is None else promoted[parent]
@@ -5192,7 +5279,7 @@ def _poca_promote_fixed_scalar_pack(source,promoted,device):
     return packed
 
 
-def _poca_promote_cache(cache,device):
+def _poca_promote_cache(cache,device,*,critic_spans=None):
     """Transfer immutable fixed targets once and retain cache field views."""
     from mlagents.torch_utils import torch
 
@@ -5205,7 +5292,8 @@ def _poca_promote_cache(cache,device):
     packed_fields = {}
     try:
         packed_fields = {key:{} for key in ("returns","old_values","old_baselines")}
-        packed = _poca_promote_fixed_scalar_pack(cache,packed_fields,device)
+        packed = _poca_promote_fixed_scalar_pack(cache,packed_fields,device,
+                                                critic_spans=critic_spans)
     except torch.cuda.OutOfMemoryError:
         packed = None
     if packed is None:
@@ -5306,6 +5394,9 @@ def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
             "reserve": 0,
         }
 
+    # These spans already reside on the critic's GPU. Do not count them
+    # as bytes requiring admission or retain them after a CPU fallback.
+    critic_spans = cache.pop("_critic_value_spans",None)
     cache_bytes = _poca_tensor_cache_nbytes(cache)
     device = default_device()
     group_cache = cache.get("groupmate_obs")
@@ -5402,7 +5493,7 @@ def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
             if 0 < fixed_bytes <= max(0, int(free_bytes) - int(reserve_bytes)):
                 started = time.perf_counter()
                 try:
-                    resident = _poca_promote_cache(fixed, device)
+                    resident = _poca_promote_cache(fixed, device,critic_spans=critic_spans)
                 except torch.cuda.OutOfMemoryError:
                     torch.cuda.empty_cache()
                 else:
@@ -5416,7 +5507,7 @@ def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
 
     started = time.perf_counter()
     try:
-        promoted = _poca_promote_cache(cache, device)
+        promoted = _poca_promote_cache(cache, device,critic_spans=critic_spans)
     except RuntimeError as exc:
         if "out of memory" not in str(exc).lower():
             raise
