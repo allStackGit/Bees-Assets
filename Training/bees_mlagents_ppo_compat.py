@@ -2852,7 +2852,7 @@ def _poca_staged_value_source(parts, counts, limits):
 def _evaluate_poca_trajectory_batch(
     trainer, merged, trajectories, current_observations_cpu, normalized_device_inputs=None,
     prepared_current_limits=None, prepared_current_parts=None, prepared_value_input=None,
-    prepared_group_actions=None,
+    prepared_group_actions=None, normalize_current=False,
 ):
     """Evaluate feed-forward POCA value, baseline and bootstrap targets in batches."""
 
@@ -3026,7 +3026,10 @@ def _evaluate_poca_trajectory_batch(
                       for spec in trainer.policy.behavior_spec.observation_specs)
     estimated = ((0 if compact_source is not None else int(current_counts.sum(dtype=np.int64))) +
                  int(next_counts.sum(dtype=np.int64))) * group_bytes
-    _, available = _poca_cpu_resources()
+    # The compact observed-return path already has every required input.
+    # Do not sample host/cgroup capacity for a zero-work packing branch.
+    available = (None if skip_bootstrap and compact_source is not None
+                 else _poca_cpu_resources()[1])
     if (available is not None and estimated <=
             max(0, available - POCA_PACKED_GROUP_CACHE_MIN_RAM_RESERVE_BYTES) // 2):
         with learner_stage("trajectory.group_cpu_preparation"):
@@ -3049,6 +3052,13 @@ def _evaluate_poca_trajectory_batch(
     slot_token = set_training_slot_limits(slot_limits)
     try:
         with learner_gpu_priority(), torch.no_grad():
+            # Preserve per-cohort normalization and current critic weights,
+            # but avoid relinquishing and synchronizing the GPU between them.
+            if normalize_current:
+                current_observations_cpu, normalized_device_inputs = (
+                    _poca_normalize_trajectory_for_value(
+                        trainer, prepared_current_parts, prepared_current_limits,
+                        current_observations_cpu, prepared_value_input))
             from mlagents.torch_utils import default_device
             direct_group_arrays = prepared_group_actions if current_counts.any() else None
             groupmate_actions = ([] if not current_counts.any() else
@@ -4030,18 +4040,57 @@ def _poca_shared_duel_value(critic, group_obs, group_actions, value_memories=Non
     )
 
 
+def _poca_normalize_trajectory_for_value(trainer, parts, prepared_current_limits,
+                                         current_observations_cpu, prepared_value_input):
+    """Apply the existing normalization under the caller's critic GPU lease."""
+    normalization_inputs = {}
+    if trainer.is_training:
+        actor_vector = (
+            trainer.policy.actor.network_body
+            .observation_encoder.vector_input
+        )
+        critic_vector = (
+            trainer.optimizer.critic.network_body
+            .observation_encoder.vector_input
+        )
+        normalized = False
+        if prepared_current_limits is not None:
+            normalized = _poca_normalize_staged_focal(
+                parts,(actor_vector,critic_vector),
+                prepared_moments=(None if prepared_value_input is None else
+                                  prepared_value_input.get("moments")))
+        if not normalized:
+            if current_observations_cpu is None:
+                with learner_stage("trajectory.observations.copy"):
+                    current_observations_cpu = _poca_staged_focal_tensor(
+                        parts, sum(part["rows"] for part in parts))
+            for vector, stage in (
+                (actor_vector, "trajectory.normalization.actor"),
+                (critic_vector, "trajectory.normalization.critic"),
+            ):
+                with learner_stage(stage):
+                    normalizer = vector.normalizer
+                    values = current_observations_cpu
+                    if normalizer is not None:
+                        key = (normalizer.running_mean.device, normalizer.running_mean.dtype)
+                        if key not in normalization_inputs:
+                            normalization_inputs[key] = current_observations_cpu.to(
+                                device=key[0], dtype=key[1])
+                        values = normalization_inputs[key]
+                    vector.update_normalization(values)
+            del values
+    return current_observations_cpu, normalization_inputs
+
+
 def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers, *, prepared_value_input=None):
     """Finish a CPU-materialized trajectory batch once the learner model is available."""
 
     import numpy as np
     from mlagents.trainers.trainer.rl_trainer import RLTrainer
     from mlagents.trainers.trajectory import ObsUtil
-    from mlagents.torch_utils import torch
-    from bees_hub_live_metrics import learner_gpu_priority
 
     batch_started = time.perf_counter()
     prepare_started = batch_started
-    normalization_inputs = {}
     prepared_current_limits = None
     parts = [getattr(buffer, "_bees_prepared_observations", None) for buffer in buffers]
     if parts and all(part is not None and part["rows"] == buffer.num_experiences
@@ -4070,45 +4119,6 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers, *, p
             with learner_stage("trajectory.observations.copy"):
                 current_observations_cpu = _poca_bounded_observation_tensor(
                     ObsUtil.from_buffer(merged, 1)[0], (BEES_OBSERVATION_SIZE,))
-        # The batched preparation path bypasses the stock optimizer's
-        # get_trajectory_and_baseline_value_estimates wrapper. Take the
-        # same learner-priority lock around its actual GPU work.
-        with learner_gpu_priority():
-            if trainer.is_training:
-                actor_vector = (
-                    trainer.policy.actor.network_body
-                    .observation_encoder.vector_input
-                )
-                critic_vector = (
-                    trainer.optimizer.critic.network_body
-                    .observation_encoder.vector_input
-                )
-                normalized = False
-                if prepared_current_limits is not None:
-                    normalized = _poca_normalize_staged_focal(
-                        parts,(actor_vector,critic_vector),
-                        prepared_moments=(None if prepared_value_input is None else
-                                          prepared_value_input.get("moments")))
-                if not normalized:
-                    if current_observations_cpu is None:
-                        with learner_stage("trajectory.observations.copy"):
-                            current_observations_cpu = _poca_staged_focal_tensor(
-                                parts, merged.num_experiences)
-                    for vector, stage in (
-                        (actor_vector, "trajectory.normalization.actor"),
-                        (critic_vector, "trajectory.normalization.critic"),
-                    ):
-                        with learner_stage(stage):
-                            normalizer = vector.normalizer
-                            values = current_observations_cpu
-                            if normalizer is not None:
-                                key = (normalizer.running_mean.device, normalizer.running_mean.dtype)
-                                if key not in normalization_inputs:
-                                    normalization_inputs[key] = current_observations_cpu.to(
-                                        device=key[0], dtype=key[1])
-                                values = normalization_inputs[key]
-                            vector.update_normalization(values)
-                    del values
     prepare_seconds = time.perf_counter() - prepare_started
 
     evaluate_started = time.perf_counter()
@@ -4118,13 +4128,13 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers, *, p
             merged,
             trajectories,
             current_observations_cpu,
-            normalization_inputs,
+            None,
             prepared_current_limits,
             parts if prepared_current_limits is not None else None,
             prepared_value_input=prepared_value_input,
             prepared_group_actions=prepared_group_actions,
+            normalize_current=True,
         )
-    normalization_inputs.clear()
     for part in parts:
         if part is not None:
             part.pop("normalization_moments", None)
