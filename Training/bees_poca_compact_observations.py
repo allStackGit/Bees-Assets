@@ -971,7 +971,8 @@ class SegmentedCompactObservationPool(CompactObservationPool):
             # identical source column or construct a second owner remap.
             parent = pools[0]
             self.source,self.rows = parent.source[rows],parent.rows[rows]
-            physical = list(parent.pools)
+            # All these logical views share the exact immutable physical tuple.
+            physical = parent.pools
         elif any(isinstance(pool,SegmentedCompactObservationPool) for pool in pools):
             owners = np.empty(len(source),dtype=np.int32)
             local = np.empty(len(rows),dtype=np.int32)
@@ -1018,6 +1019,7 @@ class SegmentedCompactObservationPool(CompactObservationPool):
         """
         pools = tuple(pools)
         physical,identities,plans = [],{},{}
+        shared_plans = {}
         def register(pool):
             key = id(pool)
             if key not in identities:
@@ -1029,8 +1031,16 @@ class SegmentedCompactObservationPool(CompactObservationPool):
         # same physical backing when trajectories reference one upload.
         for i in sorted({i for i,rows,_ in selections if len(rows)}):
             pool = pools[i]
-            plans[i] = (np.asarray([register(p) for p in pool.pools],dtype=np.int32)
-                        if isinstance(pool,cls) else register(pool))
+            if isinstance(pool,cls):
+                identity = id(pool.pools)
+                plan = shared_plans.get(identity)
+                if plan is None:
+                    plan = np.asarray([register(p) for p in pool.pools],dtype=np.int32)
+                    # All source pools remain live until the union is built.
+                    shared_plans[identity] = plan
+                plans[i] = plan
+            else:
+                plans[i] = register(pool)
 
         result = cls.__new__(cls)
         result.source = np.empty(len(offsets)-1,dtype=np.int32)
@@ -1638,6 +1648,7 @@ class PreparedObservationChunks:
         self.weapon_metadata_bytes = 0
         self._weapon_mapping_cache = {}
         self._physical_pools = set()
+        self._physical_pool_groups = set()
 
     @staticmethod
     def fingerprints(pool, *, table=None, row_ids=None):
@@ -1721,11 +1732,19 @@ class PreparedObservationChunks:
         chunk["canonical"] = ids
         self.rows += chunk["rows"]
         storage_bytes = 0
-        for physical in (pool.pools if isinstance(pool,SegmentedCompactObservationPool) else (pool,)):
-            if id(physical) not in self._physical_pools:
-                self._physical_pools.add(id(physical))
-                storage_bytes += physical.nbytes
-        if isinstance(pool,SegmentedCompactObservationPool):
+        segmented = isinstance(pool,SegmentedCompactObservationPool)
+        physical_pools = pool.pools if segmented else (pool,)
+        # A whole upload can supply many trajectories. Charge physical
+        # bytes once per shared group rather than visiting every physical
+        # backing for every trajectory. self.chunks keeps those tuples alive.
+        if not segmented or id(physical_pools) not in self._physical_pool_groups:
+            for physical in physical_pools:
+                if id(physical) not in self._physical_pools:
+                    self._physical_pools.add(id(physical))
+                    storage_bytes += physical.nbytes
+            if segmented:
+                self._physical_pool_groups.add(id(physical_pools))
+        if segmented:
             storage_bytes += pool.source.nbytes+pool.rows.nbytes+pool.offsets.nbytes
         self.nbytes += (storage_bytes + chunk["groups"].nbytes
                         + sum(mask.nbytes for mask in chunk["presence"].values())
