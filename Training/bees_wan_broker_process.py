@@ -112,13 +112,17 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
         super().start()
 
     def session_payload(self):
+        from bees_wan_transport import LocalExperienceMailbox
+        scatter = (self._local_listener is not None
+                   and getattr(self,"retain_decoded_trajectories",False)
+                   and getattr(self,"_experience_slabs",None) is not None)
         return dict(super().session_payload(),
                     local_shared_trajectory_upload=self._local_listener is not None,
                     local_shared_slab_upload=(self._local_listener is not None
                         and getattr(self,"_experience_slabs",None) is not None),
-                    local_scatter_upload=(self._local_listener is not None
-                        and getattr(self,"retain_decoded_trajectories",False)
-                        and getattr(self,"_experience_slabs",None) is not None))
+                    local_scatter_upload=scatter,
+                    local_reusable_scatter_storage=scatter,
+                    local_scatter_mailbox=scatter and LocalExperienceMailbox.supported())
 
     def _accept_local_uploads(self):
         from multiprocessing import AuthenticationError
@@ -135,11 +139,20 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
 
     def _serve_local_uploads(self, conn):
         from multiprocessing.reduction import recv_handle,send_handle
-        from bees_wan_transport import LocalTrajectoryFrame,LocalScatterFrame,decode_trajectory_frame
+        from bees_wan_transport import (LocalTrajectoryFrame,LocalScatterFrame,
+                                        LocalExperienceMailbox,decode_trajectory_frame)
         announced = set()
         try:
             while not self._closed:
                 request = conn.recv()
+                if (isinstance(request,tuple) and len(request)==2
+                        and request[0]=="mailbox-v1"):
+                    if (not self.session_payload().get("local_scatter_mailbox")
+                            or isinstance(conn,LocalExperienceMailbox)):
+                        raise ValueError("Local mailbox is not supported.")
+                    conn = LocalExperienceMailbox.accept(conn,request[1],
+                                                         lambda: self._closed)
+                    continue
                 scatter_request = (isinstance(request,tuple) and len(request)==7
                                    and request[0]=="scatter")
                 slab_request = (isinstance(request,tuple) and len(request)==4

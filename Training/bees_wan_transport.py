@@ -1424,8 +1424,9 @@ class CollectorSharedStorage:
     SLAB_BYTES = 8 * 1024**2
     SLOT_COUNT = 32
 
-    def __init__(self):
+    def __init__(self,reusable=False):
         import threading
+        import os
         self.lock = threading.RLock()
         self.registry = {}
         self.mapping = None
@@ -1434,13 +1435,41 @@ class CollectorSharedStorage:
         self.closed = [False]
         self.reuses = 0
         self.spills = 0
+        self.quarantined = set()
+        self.reusable = reusable
         # Reserve the fixed backing files once at session startup. Linux
         # memfd pages are committed on first write, not all at ftruncate.
-        for _ in range(self.SLOT_COUNT):
+        for _ in range(self.SLOT_COUNT if reusable else 0):
             try:
                 self.idle.append(self._file(self.SLAB_BYTES))
             except OSError:
                 break
+        self.fixed = tuple(self.idle)
+        self.identities = {}
+        for index,fd in enumerate(self.fixed):
+            info = os.fstat(fd)
+            self.identities[(info.st_dev,info.st_ino)] = index
+
+    def mailbox_slots(self,frame):
+        import os
+        slots = []
+        with self.lock:
+            if self.closed[0]:
+                return None
+            for fd in frame.fds:
+                info = os.fstat(fd)
+                slot = self.identities.get((info.st_dev,info.st_ino))
+                if slot is None or self.fixed[slot] in self.quarantined:
+                    return None
+                slots.append(slot)
+        return tuple(slots)
+
+    def quarantine(self,slots):
+        # A disconnected, unacknowledged publisher cannot prove that a
+        # consumer has acquired its read lease. Never overwrite these
+        # backing files again in this session.
+        with self.lock:
+            self.quarantined.update(self.fixed[slot] for slot in slots)
 
     @staticmethod
     def _file(size):
@@ -1462,6 +1491,8 @@ class CollectorSharedStorage:
         pooled = False
         if size == self.SLAB_BYTES:
             for index,candidate in enumerate(self.idle):
+                if candidate in self.quarantined:
+                    continue
                 try:
                     # The receiver uses a separately opened file
                     # description, not a dup of our descriptor.
@@ -1634,7 +1665,8 @@ class LocalScatterFrame:
         mappings = []
         seals = fcntl.F_SEAL_SEAL|fcntl.F_SEAL_SHRINK|fcntl.F_SEAL_GROW
         for length in files:
-            fd = recv_handle(conn)
+            fd = (conn.recv_extent_fd() if hasattr(conn,"recv_extent_fd")
+                  else recv_handle(conn))
             try:
                 info = os.fstat(fd)
                 if (not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid()
@@ -1660,6 +1692,203 @@ class LocalScatterFrame:
         buffers = tuple(memoryview(mappings[index])[offset:offset+length]
                         for index,offset,length in descriptors)
         return cls(metadata,buffers,size)
+
+
+class LocalExperienceMailbox:
+    """One reusable request/acknowledgment lane per local uploader.
+
+    Bootstrap uses the existing authenticated Unix connection once.
+    All subsequent pooled scatter requests use a fixed shared mapping
+    and eventfd notifications. The control socket is retained only to
+    detect peer closure. No experience bytes or FDs cross it per upload.
+    """
+    REQUEST_BYTES = 8*1024**2
+    REPLY_BYTES = 64*1024
+    FILE_BYTES = REQUEST_BYTES+REPLY_BYTES
+    _REQUEST = struct.Struct("<QIIIII")
+    _EXTENT = struct.Struct("<IQQ")
+    _REPLY = struct.Struct("<IIq")
+    _STATUS = ("accepted","backpressure","session-changed","actor-claim-required",
+               "stale-actor-state","invalid-request")
+
+    @staticmethod
+    def supported():
+        import os,sys
+        return (sys.platform.startswith("linux") and
+                all(hasattr(os,name) for name in
+                    ("eventfd","eventfd_read","eventfd_write","EFD_CLOEXEC")))
+
+    def __init__(self,conn,mapping,request_fd,reply_fd,*,storage=None,pool=(),closed=None):
+        self.conn,self.mapping = conn,mapping
+        self.request_fd,self.reply_fd = request_fd,reply_fd
+        self.storage,self.pool,self.closed = storage,pool,closed
+        self.pending = None
+        self.incoming = iter(())
+
+    @classmethod
+    def connect(cls,conn,storage,timeout):
+        import os,mmap
+        from multiprocessing.reduction import send_handle
+        fd = request_fd = reply_fd = None
+        mapping = None
+        try:
+            fd = storage._file(cls.FILE_BYTES)
+            mapping = mmap.mmap(fd,cls.FILE_BYTES,access=mmap.ACCESS_WRITE)
+            request_fd = os.eventfd(0,os.EFD_CLOEXEC)
+            reply_fd = os.eventfd(0,os.EFD_CLOEXEC)
+            conn.send(("mailbox-v1",len(storage.fixed)))
+            for handle in (fd,request_fd,reply_fd,*storage.fixed):
+                send_handle(conn,handle,0)
+            if not conn.poll(timeout) or conn.recv()!=("mailbox-ready",1):
+                raise OSError("Local experience mailbox setup failed.")
+            result = cls(conn,mapping,request_fd,reply_fd,storage=storage)
+            mapping = request_fd = reply_fd = None
+            return result
+        finally:
+            if mapping is not None:
+                mapping.close()
+            for handle in (fd,request_fd,reply_fd):
+                if handle is not None:
+                    os.close(handle)
+
+    @classmethod
+    def accept(cls,conn,count,closed):
+        import os,mmap,stat,fcntl
+        from multiprocessing.reduction import recv_handle
+        if type(count) is not int or not 0<count<=CollectorSharedStorage.SLOT_COUNT:
+            raise ValueError("Invalid local experience mailbox pool.")
+        handles = []
+        mapping = None
+        try:
+            for _ in range(3+count):
+                handles.append(recv_handle(conn))
+            fd,request_fd,reply_fd,*pool = handles
+            seals = fcntl.F_SEAL_SEAL|fcntl.F_SEAL_SHRINK|fcntl.F_SEAL_GROW
+            for handle,size in ((fd,cls.FILE_BYTES),*((p,CollectorSharedStorage.SLAB_BYTES) for p in pool)):
+                info = os.fstat(handle)
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid()
+                        or info.st_size!=size or fcntl.fcntl(handle,fcntl.F_GET_SEALS)&seals!=seals):
+                    raise ValueError("Invalid local mailbox backing file.")
+            if any(os.readlink(f"/proc/self/fd/{handle}")!="anon_inode:[eventfd]"
+                   for handle in (request_fd,reply_fd)):
+                raise ValueError("Invalid local mailbox notification.")
+            mapping = mmap.mmap(fd,cls.FILE_BYTES,access=mmap.ACCESS_WRITE)
+            conn.send(("mailbox-ready",1))
+            result = cls(conn,mapping,request_fd,reply_fd,pool=tuple(pool),closed=closed)
+            handles = [fd]
+            mapping = None
+            return result
+        finally:
+            if mapping is not None:
+                mapping.close()
+            for handle in handles:
+                os.close(handle)
+
+    def fits(self,session,frame,slots):
+        return (len(str(session).encode("utf-8"))<=256
+                and len(slots)==len(frame.files)
+                and self._REQUEST.size+len(str(session).encode("utf-8"))
+                +4*len(slots)+self._EXTENT.size*len(frame.descriptors)
+                +len(frame.metadata)<=self.REQUEST_BYTES)
+
+    def submit(self,session,steps,frame,slots,timeout):
+        import os,select
+        if self.pending is None:
+            session = str(session).encode("utf-8")
+            self._REQUEST.pack_into(self.mapping,0,len(frame),steps,len(session),
+                                    len(slots),len(frame.descriptors),len(frame.metadata))
+            pos = self._REQUEST.size
+            self.mapping[pos:pos+len(session)] = session
+            pos += len(session)
+            for slot in slots:
+                struct.pack_into("<I",self.mapping,pos,slot)
+                pos += 4
+            for extent in frame.descriptors:
+                self._EXTENT.pack_into(self.mapping,pos,*extent)
+                pos += self._EXTENT.size
+            self.mapping[pos:pos+len(frame.metadata)] = frame.metadata
+            # The original immutable frame pins every source slot until
+            # this exact request is acknowledged, including on timeout.
+            self.pending = (frame,slots)
+            os.eventfd_write(self.request_fd,1)
+        elif self.pending[0] is not frame:
+            raise OSError("Local mailbox still owns a previous request.")
+        ready,_,_ = select.select((self.reply_fd,self.conn.fileno()),(),(),timeout)
+        if self.reply_fd not in ready:
+            if ready:
+                raise EOFError("Local mailbox consumer disconnected.")
+            raise TimeoutError("Local mailbox acknowledgment timed out.")
+        os.eventfd_read(self.reply_fd)
+        code,length,count = self._REPLY.unpack_from(self.mapping,self.REQUEST_BYTES)
+        if code>=len(self._STATUS) or length>self.REPLY_BYTES-self._REPLY.size:
+            raise ValueError("Invalid local mailbox acknowledgment.")
+        pos = self.REQUEST_BYTES+self._REPLY.size
+        detail = count if code==0 else bytes(self.mapping[pos:pos+length]).decode("utf-8")
+        self.pending = None
+        return self._STATUS[code],detail
+
+    def recv(self):
+        import os,select
+        while not self.closed():
+            ready,_,_ = select.select((self.request_fd,self.conn.fileno()),(),(),1.0)
+            if self.request_fd in ready:
+                break
+            if ready:
+                raise EOFError("Local mailbox publisher disconnected.")
+        else:
+            raise EOFError("Local mailbox broker closed.")
+        os.eventfd_read(self.request_fd)
+        size,steps,session_bytes,nfiles,nparts,metadata_bytes = self._REQUEST.unpack_from(self.mapping,0)
+        end = (self._REQUEST.size+session_bytes+4*nfiles
+               +self._EXTENT.size*nparts+metadata_bytes)
+        if (not 0<session_bytes<=256 or not 0<nfiles<=len(self.pool)
+                or not nparts or not metadata_bytes or end>self.REQUEST_BYTES):
+            raise ValueError("Invalid local mailbox publication.")
+        pos = self._REQUEST.size
+        session = bytes(self.mapping[pos:pos+session_bytes]).decode("utf-8")
+        pos += session_bytes
+        slots = struct.unpack_from(f"<{nfiles}I",self.mapping,pos)
+        pos += 4*nfiles
+        if len(set(slots))!=len(slots) or max(slots)>=len(self.pool):
+            raise ValueError("Invalid local mailbox slot.")
+        descriptors = tuple(self._EXTENT.unpack_from(self.mapping,pos+i*self._EXTENT.size)
+                            for i in range(nparts))
+        pos += self._EXTENT.size*nparts
+        metadata = bytes(self.mapping[pos:end])
+        self.incoming = iter(self.pool[slot] for slot in slots)
+        return ("scatter",session,steps,size,metadata,descriptors,
+                (CollectorSharedStorage.SLAB_BYTES,)*nfiles)
+
+    def recv_extent_fd(self):
+        import os
+        try:
+            return os.dup(next(self.incoming))
+        except StopIteration as exc:
+            raise ValueError("Missing local mailbox extent.") from exc
+
+    def send(self,outcome):
+        import os
+        status,detail = outcome
+        code = self._STATUS.index(status)
+        data = b"" if code==0 else str(detail).encode("utf-8")[:self.REPLY_BYTES-self._REPLY.size]
+        self._REPLY.pack_into(self.mapping,self.REQUEST_BYTES,code,len(data),
+                              int(detail) if code==0 else 0)
+        pos = self.REQUEST_BYTES+self._REPLY.size
+        self.mapping[pos:pos+len(data)] = data
+        os.eventfd_write(self.reply_fd,1)
+
+    def close(self):
+        import os
+        if self.mapping is None:
+            return
+        if self.pending is not None:
+            self.storage.quarantine(self.pending[1])
+            self.pending = None
+        self.mapping.close()
+        self.mapping = None
+        for handle in (self.request_fd,self.reply_fd,*self.pool):
+            os.close(handle)
+        self.conn.close()
 
 
 class LocalTrajectoryParts:

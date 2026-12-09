@@ -3280,6 +3280,7 @@ class BrokerClient:
         self._local_shared_trajectory_upload = False
         self._local_shared_slab_upload = False
         self._collector_shared_storage = None
+        self._local_scatter_mailbox = False
         self._adaptive_trajectory_upload = False
         self._upload_receipts_enabled = False
         self._prepared_poca_behaviors = frozenset()
@@ -3301,6 +3302,9 @@ class BrokerClient:
                                  "compressed_upload_requests_total":0,
                                  "local_shared_upload_requests_total":0,
                                  "local_shared_upload_bytes_total":0,
+                                 "local_scatter_upload_requests_total":0,
+                                 "local_mailbox_upload_requests_total":0,
+                                 "local_slab_upload_requests_total":0,
                                  "upload_serialized_bytes_total":0,
                                  "upload_wire_bytes_total":0,
                                  "upload_admission_checks_total":0,
@@ -3393,6 +3397,10 @@ class BrokerClient:
         self._upload_connections.connection = None
         if connection is not None:
             connection.close()
+        mailbox = getattr(self._upload_connections,"experience_mailbox",None)
+        self._upload_connections.experience_mailbox = None
+        if mailbox is not None:
+            mailbox.close()
         local = getattr(self._upload_connections,"local_socket",None)
         self._upload_connections.local_socket = None
         if local is not None:
@@ -3595,10 +3603,14 @@ class BrokerClient:
         scatter = self._local_shared_trajectory_upload and value.get("local_scatter_upload") is True
         if scatter and self._collector_shared_storage is None:
             from bees_wan_transport import CollectorSharedStorage
-            self._collector_shared_storage = CollectorSharedStorage()
+            self._collector_shared_storage = CollectorSharedStorage(
+                reusable=value.get("local_reusable_scatter_storage") is True)
         elif not scatter and self._collector_shared_storage is not None:
             self._collector_shared_storage.close()
             self._collector_shared_storage = None
+        from bees_wan_transport import LocalExperienceMailbox
+        self._local_scatter_mailbox = (scatter and value.get("local_scatter_mailbox") is True
+                                       and LocalExperienceMailbox.supported())
         self._external_trajectory_buffers = value.get("external_trajectory_buffers") is True
         self._typed_trajectory_actions = value.get("typed_trajectory_actions") is True
         self._indexed_group_actions = (self._typed_trajectory_actions
@@ -3746,17 +3758,51 @@ class BrokerClient:
     def _submit_local_frame(self,payload,frame):
         from multiprocessing.connection import Client
         from multiprocessing.reduction import send_handle,recv_handle
-        from bees_wan_transport import LocalTrajectoryParts,LocalTrajectoryFrame,LocalScatterUpload
+        from bees_wan_transport import (LocalTrajectoryParts,LocalTrajectoryFrame,
+                                        LocalScatterUpload,LocalExperienceMailbox)
         local=self._upload_connections
         started=time.perf_counter()
+        route = "frame"
         try:
-            conn=getattr(local,"local_socket",None)
-            if conn is None:
-                conn=Client("\0"+os.environ["BEES_LOCAL_UPLOAD_SOCKET"],family="AF_UNIX",
-                            authkey=self.token.encode("utf-8"))
-                local.local_socket=conn
             steps = _trajectory_step_count(payload["trajectories"])
-            if isinstance(frame,LocalScatterUpload):
+            storage = self._collector_shared_storage
+            mailbox = getattr(local,"experience_mailbox",None)
+            if mailbox is not None and (mailbox.storage is not storage
+                    or (mailbox.pending is not None and mailbox.pending[0] is not frame)):
+                mailbox.close()
+                mailbox = local.experience_mailbox = None
+            slots = (storage.mailbox_slots(frame)
+                     if self._local_scatter_mailbox and storage is not None
+                     and isinstance(frame,LocalScatterUpload) else None)
+            if slots and mailbox is None and not getattr(local,"mailbox_unavailable",False):
+                bootstrap = None
+                try:
+                    bootstrap = Client("\0"+os.environ["BEES_LOCAL_UPLOAD_SOCKET"],
+                                       family="AF_UNIX",authkey=self.token.encode("utf-8"))
+                    mailbox = local.experience_mailbox = LocalExperienceMailbox.connect(
+                        bootstrap,storage,self.timeout)
+                except (OSError,EOFError,ValueError):
+                    if bootstrap is not None:
+                        bootstrap.close()
+                    local.mailbox_unavailable = True
+            if slots and mailbox is not None and mailbox.fits(payload["session_id"],frame,slots):
+                route = "mailbox"
+                try:
+                    status,detail = mailbox.submit(payload["session_id"],steps,frame,slots,self.timeout)
+                except TimeoutError as exc:
+                    # Retry this publication, not a fresh mailbox write.
+                    # Its original source slots stay pinned until ack.
+                    raise BrokerUnavailable(str(exc)) from exc
+            else:
+                conn=getattr(local,"local_socket",None)
+                if conn is None:
+                    conn=Client("\0"+os.environ["BEES_LOCAL_UPLOAD_SOCKET"],family="AF_UNIX",
+                                authkey=self.token.encode("utf-8"))
+                    local.local_socket=conn
+            if route=="mailbox":
+                pass
+            elif isinstance(frame,LocalScatterUpload):
+                route = "scatter"
                 conn.send(("scatter",payload["session_id"],steps,len(frame),
                            frame.metadata,frame.descriptors,frame.files))
                 for fd in frame.fds:
@@ -3765,6 +3811,7 @@ class BrokerClient:
                     raise TimeoutError("Local scatter trajectory acknowledgment timed out.")
                 status,detail = conn.recv()
             elif isinstance(frame,LocalTrajectoryParts):
+                route = "slab"
                 conn.send(("slab",payload["session_id"],steps,len(frame)))
                 if not conn.poll(self.timeout):
                     raise TimeoutError("Local experience storage reservation timed out.")
@@ -3782,6 +3829,7 @@ class BrokerClient:
                         raise TimeoutError("Local experience publication timed out.")
                     status,detail = conn.recv()
                 elif status=="slab-unavailable":
+                    route = "frame"
                     # An allocation/resource failure retains the established
                     # sealed transfer; the canonical parts need not be encoded again.
                     fallback = LocalTrajectoryFrame.create(frame.parts)
@@ -3807,7 +3855,7 @@ class BrokerClient:
             if profiler is not None:
                 profiler.observe("upload_http",time.perf_counter()-started)
         if status=="accepted":
-            return
+            return route
         if status=="backpressure":
             raise BrokerBackpressure(str(detail))
         if status=="session-changed":
@@ -3911,7 +3959,7 @@ class BrokerClient:
         started = time.perf_counter()
         try:
             if self._local_shared_trajectory_upload:
-                self._submit_local_frame(payload,body)
+                local_route = self._submit_local_frame(payload,body)
             else:
                 self._request("POST","/trajectories",encoded_upload=body,raw_upload=raw,
                               upload_steps=(_trajectory_step_count(payload["trajectories"])
@@ -3934,6 +3982,12 @@ class BrokerClient:
                 if self._local_shared_trajectory_upload:
                     self._encoding_totals["local_shared_upload_requests_total"] += 1
                     self._encoding_totals["local_shared_upload_bytes_total"] += size
+                    if local_route in ("mailbox","scatter"):
+                        self._encoding_totals["local_scatter_upload_requests_total"] += 1
+                    if local_route=="mailbox":
+                        self._encoding_totals["local_mailbox_upload_requests_total"] += 1
+                    if local_route=="slab":
+                        self._encoding_totals["local_slab_upload_requests_total"] += 1
                 else:
                     key = "raw_upload_requests_total" if raw else "compressed_upload_requests_total"
                     self._encoding_totals[key] += 1
