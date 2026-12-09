@@ -4307,11 +4307,27 @@ def _prepare_poca_typed_cohort(policy,buffers,available):
         # A whole-upload selection shares the canonical backing and can
         # borrow all metadata. Subset recovery must not keep the larger
         # upload alive solely through its metadata arrays.
-        if metadata is not None and len(ids)==table.row_count:
+        if metadata is not None:
             presence,flags,movement,faction,weapon_data = metadata
             weapons = None
+            complete = len(ids)==table.row_count and np.array_equal(
+                ids,np.arange(table.row_count,dtype=np.int32))
+            if not complete:
+                presence = {name:values[ids] for name,values in presence.items()}
+                flags,movement,faction = flags[ids],movement[ids],faction[ids]
             if weapon_data is not None:
                 weapon_ids,active,keys = weapon_data
+                if not complete:
+                    # The uploader already interned exact weapon sets.
+                    # Subset and remap integer IDs rather than extracting
+                    # and sorting the original floating-point keys again.
+                    weapon_ids = {name:values[ids] for name,values in weapon_ids.items()}
+                    used = np.unique(np.concatenate(
+                        [values[values>=0] for values in weapon_ids.values()]))
+                    for values in weapon_ids.values():
+                        valid = values>=0
+                        values[valid] = np.searchsorted(used,values[valid])
+                    active,keys = active[used],keys[used]
                 weapons = WeaponSetIndex(weapon_ids,active)
                 weapons.keys = keys
         else:

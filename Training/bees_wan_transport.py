@@ -454,6 +454,45 @@ def _restore_borrowed_typed_action_field(field_type,state,array,lengths):
     return _restore_learner_typed_action_field(field_type,state,array,lengths,verified=True)
 
 
+def _chunked_action_count(field_type,state,arrays):
+    import numpy as np
+    from mlagents.trainers.buffer import AgentBufferField
+    if (field_type is not AgentBufferField or type(state) is not dict
+            or set(state)-{"padding_value"} or type(arrays) is not tuple or not arrays
+            or any(type(array) is not np.ndarray or array.ndim<1 or not len(array)
+                   or array.dtype.hasobject or not array.flags.c_contiguous for array in arrays)):
+        raise ValueError("Invalid chunked action column.")
+    first = arrays[0]
+    if any(array.dtype!=first.dtype or array.shape[1:]!=first.shape[1:] for array in arrays):
+        raise ValueError("Inconsistent chunked action column.")
+    return sum(map(len,arrays))
+
+
+def _admit_chunked_action_field(field_type,state,arrays):
+    return _AdmissionActionField(_chunked_action_count(field_type,state,arrays))
+
+
+def _restore_chunked_action_field(field_type,state,arrays):
+    _chunked_action_count(field_type,state,arrays)
+    field = field_type()
+    field.padding_value = state.get("padding_value",0)
+    for array in arrays:
+        list.extend(field,array)
+    return field
+
+
+def _restore_learner_chunked_action_field(field_type,state,arrays,*,detach=False):
+    count = _chunked_action_count(field_type,state,arrays)
+    field = TypedActionField(padding_value=state.get("padding_value",0))
+    field.parts = [(array.copy() if detach else array,None) for array in arrays]
+    field.count = count
+    return field
+
+
+def _restore_detached_chunked_action_field(field_type,state,arrays):
+    return _restore_learner_chunked_action_field(field_type,state,arrays,detach=True)
+
+
 class TeamBoundaryRows:
     """One ordered team snapshot, shared by every focal decision at a boundary."""
     __slots__ = ("rows","positions")
@@ -586,8 +625,22 @@ def _typed_action_reductions(payload,*,indexed_groups=False,storage=None):
             if id(field) in reductions:
                 continue
             if isinstance(field,TypedActionField):
-                if len(field.parts)!=1:
-                    raise ValueError("Collector typed action field must have one sealed column.")
+                if len(field.parts)>1:
+                    if any(lengths is not None for _,lengths in field.parts):
+                        raise ValueError("Collector chunked action field must be fixed-width.")
+                    arrays = tuple(array for array,_ in field.parts)
+                    state = {"padding_value":field.padding_value}
+                    _chunked_action_count(AgentBufferField,state,arrays)
+                    # Local pooled producers seal fixed-size chunks in
+                    # place; the learner consumes them without rejoining
+                    # the column during upload.
+                    if storage is not None and storage.reusable:
+                        reductions[id(field)] = (_restore_chunked_action_field,
+                                                  (AgentBufferField,state,arrays))
+                    else:
+                        reductions[id(field)] = (_restore_typed_action_field,
+                            (AgentBufferField,state,np.concatenate(arrays),None))
+                    continue
                 array,lengths=field.parts[0]
                 if not array.flags.c_contiguous or (lengths is not None and not lengths.flags.c_contiguous):
                     raise ValueError("Collector typed action column is not contiguous.")
@@ -2268,6 +2321,8 @@ def decode_trajectory_frame(data, *, own_buffers=False, preserve_compact=False,
             if admission_only and module == __name__:
                 if name == "_restore_typed_action_field":
                     return _admit_typed_action_field
+                if name == "_restore_chunked_action_field":
+                    return _admit_chunked_action_field
                 if name == "_restore_indexed_group_action_field":
                     return _validate_indexed_group_action
                 if name == "_restore_typed_observation":
@@ -2277,6 +2332,11 @@ def decode_trajectory_frame(data, *, own_buffers=False, preserve_compact=False,
             if module == __name__ and name == "_restore_indexed_group_action_field":
                 if verified_local or borrow_local or own_buffers:
                     return _restore_learner_indexed_group_action_field
+            if module == __name__ and name == "_restore_chunked_action_field":
+                if verified_local or (borrow_local and not scatter):
+                    return _restore_detached_chunked_action_field
+                if borrow_local or own_buffers:
+                    return _restore_learner_chunked_action_field
             if module == __name__ and name == "_restore_typed_action_field":
                 if verified_local:
                     return _restore_verified_typed_action_field

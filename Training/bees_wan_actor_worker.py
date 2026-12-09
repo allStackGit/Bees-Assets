@@ -4551,33 +4551,42 @@ def _full_team_agent_manager_type():
     from mlagents.trainers.torch_entities.action_log_probs import LogProbsTuple
 
     class GrowingColumn:
-        """Contiguous numerical storage, grown geometrically until sealing."""
+        """Fixed numerical chunks on the local path, legacy contiguous WAN columns."""
+        CHUNK_ROWS = 128
+
         def __init__(self, dtype,storage):
             self.dtype = dtype
             self.empty = np.empty if storage is None else storage.empty
+            self.chunked = storage is not None and storage.reusable
+            self.chunks = []
             self.array = None
             self.count = 0
 
-        def append(self, value, *, rows=False, shape=None):
-            count = len(value) if rows else 1
-            if self.array is None:
-                self.array = self.empty((max(16,count),*(shape if rows else np.shape(value))),
-                                      dtype=self.dtype)
-            stop = self.count+count
-            if stop>len(self.array):
-                grown = self.empty((max(stop,2*len(self.array)),*self.array.shape[1:]),
-                                 dtype=self.dtype)
-                grown[:self.count] = self.array[:self.count]
-                self.array = grown
-            if rows:
-                if count:
-                    self.array[self.count:stop] = value
+        def append(self, value):
+            if self.chunked:
+                index = self.count%self.CHUNK_ROWS
+                if index==0:
+                    self.array = self.empty((self.CHUNK_ROWS,*np.shape(value)),dtype=self.dtype)
+                    self.chunks.append(self.array)
+                self.array[index] = value
             else:
+                if self.array is None:
+                    self.array = self.empty((16,*np.shape(value)),dtype=self.dtype)
+                elif self.count==len(self.array):
+                    grown = self.empty((2*len(self.array),*self.array.shape[1:]),dtype=self.dtype)
+                    grown[:self.count] = self.array
+                    self.array = grown
                 self.array[self.count] = value
-            self.count = stop
+            self.count += 1
 
-        def view(self):
-            return self.array[:self.count]
+        def seal(self,padding_value):
+            if not self.chunked:
+                return TypedActionField(self.array[:self.count],padding_value=padding_value)
+            result = TypedActionField(padding_value=padding_value)
+            result.parts = [(array[:min(self.CHUNK_ROWS,self.count-index*self.CHUNK_ROWS)],None)
+                            for index,array in enumerate(self.chunks)]
+            result.count = self.count
+            return result
 
     focal_keys = (BufferKey.CONTINUOUS_ACTION,BufferKey.DISCRETE_ACTION,
                   BufferKey.CONTINUOUS_LOG_PROBS,BufferKey.DISCRETE_LOG_PROBS,
@@ -4620,13 +4629,12 @@ def _full_team_agent_manager_type():
                 column.append(value)
             self.terminal = TerminalExperience(reward,group_reward,done,interrupted)
 
-        def seal(self, agent, behavior, next_obs, next_group_obs):
-            # The uploader's typed reducer borrows these contiguous arrays
-            # as protocol-5 buffers. No per-experience action traversal.
+        def seal(self, agent, behavior, next_obs, next_group_obs, loss_mask):
+            # Seal views of the original chunks. No reallocation or
+            # copying of previously collected numerical rows.
             for key,column in zip(focal_keys,self.fixed):
-                self.buffer[key] = TypedActionField(column.view(),
-                    padding_value=1 if key==BufferKey.ACTION_MASK else 0)
-            self.buffer[BufferKey.MASKS] = TypedActionField(np.ones(self.count,dtype=np.bool_))
+                self.buffer[key] = column.seal(1 if key==BufferKey.ACTION_MASK else 0)
+            self.buffer[BufferKey.MASKS] = TypedActionField(loss_mask[:self.count])
             return PreparedPocaTrajectory(
                 agent,behavior,TrajectoryExtent(self.count,self.terminal),
                 next_obs,next_group_obs,
@@ -4648,6 +4656,8 @@ def _full_team_agent_manager_type():
             self._shared_storage = shared_storage
             self._direct_groups = {}
             self._direct_unmasked = None
+            self._direct_loss_mask = (np.ones(self._max_trajectory_length,dtype=np.bool_)
+                                      if direct_prepared and retain_training else None)
             self._record_discard = record_discard or (lambda *args: None)
             self._pruned_team_steps = collections.Counter()
             self._historical_steps = 0
@@ -4711,7 +4721,8 @@ def _full_team_agent_manager_type():
                 return
             global_agent = get_global_agent_id(*agent)
             self._hold(columns.seal(global_agent,self._behavior_id,[next_obs],
-                                    [[row] for row in next_group_obs]),endpoint)
+                                    [[row] for row in next_group_obs],
+                                    self._direct_loss_mask),endpoint)
 
         def _direct_add_experiences(self, decision_steps, terminal_steps, worker_id, previous_action):
             # This path is restricted to feed-forward extrinsic POCA with
