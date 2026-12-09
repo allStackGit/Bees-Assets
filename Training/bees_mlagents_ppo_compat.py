@@ -6922,7 +6922,7 @@ def _poca_stage_dual_plan_cpu(plan, snapshot, budget):
         from bees_poca_compact_observations import CompactObservationPool, BLOCK
         if isinstance(tensor, CompactObservationPool):
             counts = tensor.offsets[ids+1] - tensor.offsets[ids]
-            size = int(counts.sum()) * (BLOCK*4 + 2) + (len(ids)+1)*8
+            size = int(counts.sum()) * (BLOCK*4 + 2) + (len(ids)+1)*8 + BLOCK*4
             if size > budget-bytes_used:
                 return None
             try:
@@ -12112,7 +12112,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         steps = [step for step in (summary, save) if step > trainer.get_step]
         return min(steps) if steps else None
 
-    def _prepare_poca_value_input(trajectories, buffers, parts, limits, critic_only, share):
+    def _prepare_poca_value_input(trajectories, buffers, parts, limits, critic_only, share,
+                                  staging_budget=0):
         import numpy as np
         # No live model or device state is read on this worker.
         counts = np.concatenate([np.count_nonzero(part["groups"] >= 0, axis=1)
@@ -12133,12 +12134,28 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             # Prepare only the requested placement. If GPU admission later
             # changes it, the forward path builds the necessary replacement
             # from this same source rather than eagerly preparing both.
+            selections = ((indices[:-rows],primary),
+                          (indices[-rows:],torch.device("cuda",1))) if rows else ((indices,primary),)
+            built = []
+            for ids,device in selections:
+                snapshot = _poca_dual_plan_source(source,ids,device)
+                plan = _poca_dual_input_plan(snapshot)
+                # The direct compact forward would gather this same union
+                # into pinned storage on the learner thread. Do that single
+                # gather here instead; the forward consumes it unchanged.
+                # Avoid speculative copies for legacy/non-direct plans.
+                dedup = plan["dedup"]
+                if (staging_budget > 0 and plan["actor"] is not None
+                        and (not counts[ids].any() or
+                             (snapshot[10] and dedup is not None
+                              and dedup["packed_entity_plan"] is not None))):
+                    staging_budget -= _poca_stage_dual_plan_cpu(
+                        plan,snapshot,staging_budget)
+                built.append(plan)
             if rows:
-                dual = tuple(_poca_dual_input_plan(_poca_dual_plan_source(source,ids,device))
-                             for ids,device in ((indices[:-rows],primary),
-                                                (indices[-rows:],torch.device("cuda",1))))
+                dual = tuple(built)
             else:
-                full = _poca_dual_input_plan(_poca_dual_plan_source(source,indices,primary))
+                full = built[0]
             plans = {"full":full,"secondary_rows":rows,"dual":dual}
         return {"merged": merged, "counts": counts, "limits": limits,
                 "source": source, "forward_plans": plans,
@@ -12231,7 +12248,11 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         for trajectories,buffers,parts in candidates[:capacity]:
             limits = {key:max(part["limits"][key] for part in parts)
                       for key in parts[0]["limits"]}
-            future = executor.submit(_prepare_poca_value_input,trajectories,buffers,parts,limits,critic_only,share)
+            # At most two plans are retained. Bound their combined pinned
+            # staging to 128 MiB, and leave the existing memory reserve intact.
+            staging_budget = min(64*1024**2, max(0,available-1024**3)//2)
+            future = executor.submit(_prepare_poca_value_input,trajectories,buffers,parts,limits,
+                                     critic_only,share,staging_budget)
             pending.append((tuple(id(buffer) for buffer in buffers),future))
 
     def _take_poca_value_input(trainer, buffers):
