@@ -3362,7 +3362,10 @@ def _encode_local_numeric_publication(payload,reductions,storage):
             writer.trajectory(value,reductions,keys,AgentBuffer,AgentBufferField)
         if not writer.chunks or len(writer.data)>_LOCAL_MANIFEST_LIMIT:
             return None
-        return LocalScatterUpload.create(bytes(writer.data),writer.chunks,storage)
+        frame = LocalScatterUpload.create(bytes(writer.data),writer.chunks,storage)
+        if frame is not None:
+            frame.segmented_group_actions = bool(writer.action_tables)
+        return frame
     except _UnsupportedLocalPublication:
         # Mixed/legacy observation layouts retain their original encoder.
         # The already prepared numerical reductions can be reused.
