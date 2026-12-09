@@ -4660,6 +4660,12 @@ def _prepare_poca_action_chunk(buffer):
                     # Pinned ML-Agents padded_to_batch uses zero for missing
                     # groupmates. Scatter real actions into position-major
                     # storage with one native assignment, preserving row order.
+                    writer = getattr(array,"write_padded",None)
+                    if writer is not None and array.dtype==np.dtype(dtype):
+                        padded = np.empty((maximum,rows,*array.shape[1:]),dtype=dtype)
+                        writer(lengths,padded)
+                        grouped[key] = tuple(padded)
+                        continue
                     padded = np.zeros((maximum,rows,*array.shape[1:]),dtype=dtype)
                     if coordinates is None or not np.array_equal(coordinates[0],lengths):
                         row_ids = np.repeat(np.arange(rows,dtype=np.int64),lengths)

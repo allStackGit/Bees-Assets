@@ -477,6 +477,27 @@ int retain_mapped_blocks(const uint8_t *const *records, int64_t n,
     }
     return 1;
 }
+
+/* Gather the immutable group table directly into position-major rows.
+ * Source indices and ragged lengths have already passed wire validation. */
+int pad_indexed_actions(const uint8_t *table,int64_t table_rows,
+                        const int32_t *indices,int64_t index_count,
+                        const int32_t *lengths,int64_t rows,int64_t maximum,
+                        int64_t row_bytes,uint8_t *out) {
+    int64_t cursor=0;
+    for (int64_t row=0;row<rows;++row) {
+        const int64_t count=lengths[row];
+        if (count<0 || count>maximum || count>index_count-cursor) return 0;
+        for (int64_t pos=0;pos<count;++pos) {
+            const int64_t source=indices[cursor++];
+            if (source<0 || source>=table_rows) return 0;
+            memcpy(out+(pos*rows+row)*row_bytes,table+source*row_bytes,(size_t)row_bytes);
+        }
+        for (int64_t pos=count;pos<maximum;++pos)
+            memset(out+(pos*rows+row)*row_bytes,0,(size_t)row_bytes);
+    }
+    return cursor==index_count;
+}
 """
 
 _PTR = ct.c_void_p
@@ -532,6 +553,8 @@ def _library():
         native.bitmap_block_fill.restype=_INT
         native.retain_mapped_blocks.argtypes=[_PTR,_I64,_I64,_PTR,_I64,_PTR,_PTR,_PTR]
         native.retain_mapped_blocks.restype=_INT
+        native.pad_indexed_actions.argtypes=[_PTR,_I64,_PTR,_I64,_PTR,_I64,_I64,_I64,_PTR]
+        native.pad_indexed_actions.restype=_INT
         print("[Bees native packing] C observation packer enabled.",flush=True)
         return native
     except (OSError,subprocess.SubprocessError) as exc:
@@ -615,6 +638,29 @@ def retain_mapped_bitmap_rows(width,records,counts,offsets,positions,values):
         positions[cursor:stop] = local
         values[cursor:stop] = source
         offsets[i+1] = cursor = stop
+
+
+def pad_indexed_action_rows(table,indices,lengths,destination):
+    """One native gather, with exact zero padding and no intermediate table."""
+    rows = len(lengths)
+    maximum = destination.shape[0]
+    if (table.ndim!=2 or indices.dtype!=np.int32 or lengths.dtype!=np.int32
+            or destination.shape!=(maximum,rows,table.shape[1])
+            or destination.dtype!=table.dtype
+            or not all(a.flags.c_contiguous for a in (table,indices,lengths,destination))):
+        raise ValueError("Invalid indexed action gather layout.")
+    native = _library()
+    if native is not None:
+        if not native.pad_indexed_actions(table.ctypes.data,len(table),indices.ctypes.data,
+                    len(indices),lengths.ctypes.data,rows,maximum,
+                    table.shape[1]*table.dtype.itemsize,destination.ctypes.data):
+            raise ValueError("Invalid indexed action gather extent.")
+        return
+    destination.fill(0)
+    starts = np.cumsum(lengths,dtype=np.int64)-lengths
+    for pos in range(maximum):
+        valid = np.flatnonzero(lengths>pos)
+        destination[pos,valid] = table[indices[starts[valid]+pos]]
 
 
 @lru_cache(maxsize=8)

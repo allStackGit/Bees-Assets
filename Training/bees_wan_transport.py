@@ -546,6 +546,35 @@ def _restore_learner_indexed_group_action_field(field_type,state,table,indices,l
     return _restore_learner_typed_action_field(field_type,state,table[indices],lengths)
 
 
+class _IndexedActionRows:
+    """Read-only logical group action rows over the shared team table."""
+    def __init__(self,table,indices):
+        self.table,self.indices = table,indices
+        self.shape = (len(indices),*table.shape[1:])
+        self.dtype = table.dtype
+
+    def __len__(self):
+        return len(self.indices)
+
+    def __getitem__(self,index):
+        return self.table[self.indices[index]]
+
+    def __array__(self,dtype=None,copy=None):
+        import numpy as np
+        value = self.table[self.indices]
+        return np.asarray(value,dtype=dtype)
+
+    def write_padded(self,lengths,destination):
+        from bees_native_observation_pack import pad_indexed_action_rows
+        pad_indexed_action_rows(self.table,self.indices,lengths,destination)
+
+
+def _restore_local_indexed_group_action_field(field_type,state,table,indices,lengths):
+    _validate_indexed_group_action(field_type,state,table,indices,lengths)
+    return TypedActionField(_IndexedActionRows(table,indices),lengths,
+                            padding_value=state.get("padding_value",0))
+
+
 def _indexed_group_action_reductions(trajectories,key,column,dtype,storage):
     import numpy as np
     from mlagents.trainers.buffer import AgentBufferField
@@ -2478,6 +2507,8 @@ def decode_trajectory_frame(data, *, own_buffers=False, preserve_compact=False,
                 if name == "_restore_typed_observation_field":
                     return _admit_typed_observation_field
             if module == __name__ and name == "_restore_indexed_group_action_field":
+                if scatter and borrow_local:
+                    return _restore_local_indexed_group_action_field
                 if verified_local or borrow_local or own_buffers:
                     return _restore_learner_indexed_group_action_field
             if module == __name__ and name == "_restore_chunked_action_field":
