@@ -2318,19 +2318,26 @@ def _poca_merge_group_action_chunks(chunks, key, size, dtype):
     # Every live entry is overwritten. Zero only missing group positions
     # instead of clearing the entire padded allocation first.
     packed = np.empty((maximum,size,*shape),dtype=dtype)
+    jobs = []
     start = 0
     for group,part in zip(groups,chunks):
         end = start+part[0]
         if isinstance(group,_PocaIndexedGroupChunk):
-            # The native writer accepts a position-major row slice of
-            # the final allocation. No per-trajectory padded intermediate.
-            group.write(packed[:len(group),start:end])
+            # The native batch fills every position, including padding.
+            # One GIL release/reacquisition per column instead of one per
+            # trajectory, while the asynchronous ingestion thread runs.
+            jobs.append((group.array,group.lengths,packed[:,start:end]))
         else:
             for position,array in enumerate(group):
                 packed[position,start:end] = array
-        if len(group)<maximum:
-            packed[len(group):,start:end].fill(0)
+            if len(group)<maximum:
+                packed[len(group):,start:end].fill(0)
         start = end
+    if jobs:
+        from bees_native_observation_pack import pad_action_jobs
+        if not pad_action_jobs(jobs):
+            for array,lengths,destination in jobs:
+                array.write_padded(lengths,destination)
     return packed
 
 
