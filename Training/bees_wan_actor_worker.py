@@ -3294,6 +3294,7 @@ class BrokerClient:
         self._collector_shared_storage = None
         self._local_scatter_mailbox = False
         self._local_numeric_publication = False
+        self._local_segmented_group_actions = False
         self._adaptive_trajectory_upload = False
         self._upload_receipts_enabled = False
         self._prepared_poca_behaviors = frozenset()
@@ -3628,6 +3629,8 @@ class BrokerClient:
         self._local_scatter_mailbox = (scatter and value.get("local_scatter_mailbox") is True
                                        and LocalExperienceMailbox.supported())
         self._local_numeric_publication = scatter and value.get("local_numeric_publication") is True
+        self._local_segmented_group_actions = (self._local_numeric_publication
+                                             and value.get("local_segmented_group_actions") is True)
         self._external_trajectory_buffers = value.get("external_trajectory_buffers") is True
         self._typed_trajectory_actions = value.get("typed_trajectory_actions") is True
         self._indexed_group_actions = (self._typed_trajectory_actions
@@ -3955,7 +3958,8 @@ class BrokerClient:
                         local_slab=self._local_shared_slab_upload,
                         shared_storage=self._collector_shared_storage,
                         indexed_group_actions=self._indexed_group_actions,
-                        local_numeric=self._local_numeric_publication)
+                        local_numeric=self._local_numeric_publication,
+                        segmented_group_actions=self._local_segmented_group_actions)
                 return pickle.dumps(wire,protocol=pickle.HIGHEST_PROTOCOL)
 
             # Both paths carry the same block ABI. Only a cohort that
@@ -4698,7 +4702,7 @@ def _full_team_agent_manager_type():
         def append(self, obs, mask, status, probs, index, team, excluded, group_reward, interrupted,
                    action_ref=None):
             self.count += 1
-            _, reward, continuous, discrete, done = status
+            reward,done = status[1],status[4]
             if self.team_refs is not None:
                 # One reference per transition, not five independently
                 # allocated group objects and five list appends.
@@ -4719,7 +4723,7 @@ def _full_team_agent_manager_type():
                     spans.append([arrays,row,row+1])
                 self.bank.append((mask,group_reward,reward,done))
             else:
-                values = (continuous,discrete,probs.continuous[index],probs.discrete[index],mask,
+                values = (status[2],status[3],probs.continuous[index],probs.discrete[index],mask,
                           group_reward,reward,done)
                 for column,value in zip(self.fixed,values):
                     column.append(value)
@@ -4953,7 +4957,10 @@ def _full_team_agent_manager_type():
                             else:
                                 action = take["action"]
                                 continuous,discrete = action.continuous[index],action.discrete[index]
-                            status = (prior_obs,steps.reward[i],continuous,discrete,done)
+                            # The same immutable sampled row is referenced
+                            # by focal and groupmate fields. The local
+                            # publisher can borrow its original columns.
+                            status = (prior_obs,steps.reward[i],continuous,discrete,done,action_ref)
                             self._group_status[group][agent] = status
                             self._current_group_obs[group][agent] = obs
                             self._direct_groups[agent] = group
