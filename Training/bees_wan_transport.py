@@ -1181,7 +1181,7 @@ def _validate_block_observation_metadata(width,rows,metadata):
             raise ValueError("Invalid block weapon reference.")
 
 
-def _prepare_block_observation_metadata(table):
+def _prepare_block_observation_metadata(table,storage=None):
     """Compute model-independent PPO metadata once, on the uploader."""
     import numpy as np
     from bees_mlagents_ppo_compat import BEES_OBSERVATION_SIZE,_poca_compact_features
@@ -1220,6 +1220,23 @@ def _prepare_block_observation_metadata(table):
                                        retain_keys=True,compact_lookup=lookup)
         weapon_data = None if weapons is None else (
             weapons.ids,np.ascontiguousarray(weapons.active),weapons.keys)
+        if storage is not None:
+            # Retain large sidecars in the same leased storage as the
+            # observation blocks. Repeated publications of a physical
+            # chunk must not copy its feature arrays into new memfds.
+            # Small inline fields retain their existing transport cost.
+            def retain(array):
+                if array.nbytes<_MIN_EXTERNAL_BUFFER:
+                    return array
+                target = storage.empty(array.shape,array.dtype)
+                np.copyto(target,array)
+                return target
+            presence = {name:retain(array) for name,array in presence.items()}
+            flags,movement,faction = map(retain,(flags,movement,faction))
+            if weapon_data is not None:
+                ids,active,keys = weapon_data
+                weapon_data = ({name:retain(array) for name,array in ids.items()},
+                               retain(active),retain(keys))
         return presence,flags,movement,faction,weapon_data
     except MemoryError:
         # The receiver already has the bounded exact derivation path.
@@ -1739,12 +1756,19 @@ def _typed_observation_reductions(payload, *, typed_fields=False, local_blocks=F
             # unfinished rows than they use. Bound retention amplification
             # and keep the existing exact consolidated path for those.
             physical = sum(p.values.nbytes+p.positions.nbytes+p.offsets.nbytes for p in parts)
-            logical = sum(row.nbytes+8 for row in rows)
-            if physical<=max(2*1024**2,4*logical) and physical<=64*1024**2:
+            candidate = None
+            if physical<=64*1024**2:
+                # The segmented table already computes exact block counts
+                # in vectorized runs. Reuse its offsets for admission
+                # rather than visiting every row again and creating two
+                # temporary ndarray views just to count their bytes.
+                candidate = _SegmentedObservationTable(width,tuple(parts),owners,indices)
+                logical = int(candidate.offsets[-1])*130+len(rows)*8
+            if candidate is not None and physical<=max(2*1024**2,4*logical):
                 if native_metadata:
                     for chunk in owners_by_chunk:
                         chunk.prepare_metadata()
-                table = _SegmentedObservationTable(width,tuple(parts),owners,indices)
+                table = candidate
                 with storage.lock:
                     storage.observation_segmented_rows += len(rows)
                     storage.observation_segmented_bytes += logical
@@ -1753,11 +1777,11 @@ def _typed_observation_reductions(payload, *, typed_fields=False, local_blocks=F
                     storage.observation_consolidated_rows += len(rows)
                 table = _local_block_observation_table(width,rows,storage)
                 if native_metadata:
-                    table.static_metadata = _prepare_block_observation_metadata(table)
+                    table.static_metadata = _prepare_block_observation_metadata(table,storage)
         elif local_blocks:
             table = _local_block_observation_table(width,rows,storage)
             if native_metadata:
-                table.static_metadata = _prepare_block_observation_metadata(table)
+                table.static_metadata = _prepare_block_observation_metadata(table,storage)
         else:
             occupancy = np.frombuffer(b"".join(row.occupancy for row in rows),dtype=np.uint8).reshape(len(rows),-1)
             values = np.frombuffer(b"".join(row.values for row in rows),dtype=np.uint8)
@@ -3718,6 +3742,7 @@ class CollectorObservationChunk:
         self.metadata_lock = threading.Lock()
         self.table = None
         self.metadata_prepared = False
+        self.storage = storage
         self.count = self.used = 0
         offsets = storage.empty(self.ROWS+1,dtype=np.int64)
         positions = storage.empty(self.BLOCKS,dtype=np.uint16)
@@ -3765,7 +3790,7 @@ class CollectorObservationChunk:
         # append/seal lock is never held during feature extraction.
         with self.metadata_lock:
             if not self.metadata_prepared:
-                table.static_metadata = _prepare_block_observation_metadata(table)
+                table.static_metadata = _prepare_block_observation_metadata(table,self.storage)
                 self.metadata_prepared = True
         return table.static_metadata
 
