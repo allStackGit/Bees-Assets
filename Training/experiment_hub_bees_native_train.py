@@ -2384,6 +2384,15 @@ def main():
             log("[Bees adaptive collectors] GPU memory telemetry restored.",flush=True)
         stable=all(sample.get("env_count")==target and sample.get("local_env_count")==target
                    and sample.get("resize_in_progress") is False for sample,target in zip(samples,targets))
+        estimated_cost=max(1,working_ratio*memory_limit/max(1,count))
+
+        def memory_retry_ready():
+            wanted=state.get("memory_retry_count")
+            return (state["reason"]=="RAM headroom deferred expansion"
+                    and wanted is not None and wanted>count and stable
+                    and vram_ratio is not None and vram_ratio<0.90
+                    and (wanted-count)*estimated_cost<=ram_room)
+
         def advance_transition(emergency=False):
             planned=state["planned_targets"]
             if planned is None:
@@ -2393,9 +2402,20 @@ def main():
                 # The pool can consume free memory while another collector is
                 # resizing. Cancel the unissued portion rather than holding
                 # a topology trial open at a permanently full reservoir.
-                estimated_cost = max(1, working_ratio*memory_limit/max(1,count))
                 growth = sum(max(0,wanted-current) for current,wanted in zip(targets,planned))
                 if growth*estimated_cost > ram_room:
+                    # A cancelled expansion has not qualified its requested
+                    # population. Retain only a measured incumbent, and retry
+                    # when the reservoir drains enough to admit the growth.
+                    wanted=sum(planned)
+                    incumbent=state["rates"].get(count)
+                    state.update(settled=True,retry_at=now+1800,
+                        best_count=count if incumbent is not None else None,
+                        best_rate=incumbent,reason="RAM headroom deferred expansion",
+                        memory_retry_count=wanted)
+                    log(f"[Bees adaptive collectors] defer {count}->{wanted} environments: "
+                        f"available RAM {ram_room/1024**3:.2f} GiB, "
+                        f"estimated growth {growth*estimated_cost/1024**3:.2f} GiB",flush=True)
                     planned = targets[:]
                     state["planned_targets"] = planned
             if targets==planned and stable:
@@ -2480,6 +2500,10 @@ def main():
                 set_count(best,"leased GPU memory headroom")
                 return
         if safety_only:
+            # Wake the existing population trial scheduler, without resizing
+            # outside its shared lock or interrupting a GPU placement trial.
+            if state["settled"] and now>=state["deadline"] and memory_retry_ready():
+                state["retry_at"]=now
             return
         rejected=[index for index,(sample,target) in enumerate(zip(samples,targets))
                   if sample.get("env_resize_failed_target")==target]
@@ -2506,6 +2530,21 @@ def main():
             return
         if state["settled"]:
             if now<state["retry_at"]:
+                return
+            if state["reason"]=="RAM headroom deferred expansion":
+                if memory_retry_ready():
+                    wanted=state.pop("memory_retry_count")
+                    state.update(settled=False,best_rate=None,best_count=None,
+                        rates={},direction=1,start_count=None,reason=None)
+                    set_count(wanted,"retry memory-deferred expansion")
+                else:
+                    # Requalify periodically even if the original request
+                    # remains unaffordable: smaller growth may now be useful.
+                    state.pop("memory_retry_count",None)
+                    state.update(settled=False,best_rate=None,best_count=None,
+                        rates={},direction=1,start_count=None,reason=None,
+                        baseline=None,peak_ratio=0.0,peak_vram=0.0,
+                        trial_started=None,deadline=now+30,recheck_rate=None)
                 return
             # First remeasure the retained population. Model progress can
             # change the cost of a decision even at unchanged topology.
@@ -2802,9 +2841,17 @@ def main():
             # The search still measures genuinely different populations;
             # this hysteresis only governs the final retained topology.
             retained=count if rates[count]>=0.95*rates[best_count] else best_count
+            prior=max((n for n in rates if n<retained),default=None)
+            memory_limited=(pool_enabled and retained==best_count==max(rates)
+                and retained<64*collectors and count+room<=retained
+                and peak_vram<0.90
+                and (prior is None or rates[retained]>1.03*rates[prior]))
             state.update(best_count=retained,best_rate=rates[retained],
                          settled=True,retry_at=now+1800,
-                         reason="measured neighboring populations exhausted")
+                         reason=("RAM headroom deferred expansion" if memory_limited
+                                 else "measured neighboring populations exhausted"))
+            if memory_limited:
+                state["memory_retry_count"]=retained+1
             set_count(retained,"retain qualified sustainable population")
         else:
             set_count(target,"measure coarse-to-fine optimizer throughput")
