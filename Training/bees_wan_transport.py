@@ -3156,7 +3156,14 @@ class _LocalPublicationWriter:
 
     def trajectory(self,value,reductions,keys,buffer_type,field_type):
         if (type(value) is not PreparedPocaTrajectory
-                or type(value.buffer) is not buffer_type or vars(value.buffer)
+                or type(value.buffer) is not buffer_type
+                # The stock AgentBuffer is a MutableMapping, not a dict.
+                # Its three constructor attributes are present even before
+                # collecting any rows; rejecting vars(buffer) disabled the
+                # numerical encoder for every real ML-Agents trajectory.
+                or set(vars(value.buffer))-{"_fields","last_brain_info","last_take_action_outputs"}
+                or getattr(value.buffer,"last_brain_info",None) is not None
+                or getattr(value.buffer,"last_take_action_outputs",None) is not None
                 or type(value.steps) is not TrajectoryExtent
                 or type(value.steps.terminal) is not TerminalExperience
                 or value.observed_team_tail is None
