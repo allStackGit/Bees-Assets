@@ -675,6 +675,7 @@ class ElasticWanBroker(base.WanActorBroker):
             "prepared_poca_trajectories": self.threaded_mode,
             "external_trajectory_buffers": self.threaded_mode,
             "typed_trajectory_actions": self.threaded_mode,
+            "indexed_group_action_fields": self.threaded_mode,
             "typed_trajectory_observations": self.threaded_mode,
             "typed_trajectory_observation_fields": self.threaded_mode,
             "native_block_trajectory_observations": self.threaded_mode,

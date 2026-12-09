@@ -3249,6 +3249,7 @@ class BrokerClient:
         self._prepared_poca_behaviors = frozenset()
         self._external_trajectory_buffers = False
         self._typed_trajectory_actions = False
+        self._indexed_group_actions = False
         self._typed_trajectory_observations = False
         self._typed_trajectory_observation_fields = False
         self._native_block_trajectory_observations = False
@@ -3564,6 +3565,8 @@ class BrokerClient:
             self._collector_shared_storage = None
         self._external_trajectory_buffers = value.get("external_trajectory_buffers") is True
         self._typed_trajectory_actions = value.get("typed_trajectory_actions") is True
+        self._indexed_group_actions = (self._typed_trajectory_actions
+                                       and value.get("indexed_group_action_fields") is True)
         self._typed_trajectory_observations = value.get("typed_trajectory_observations") is True
         self._typed_trajectory_observation_fields = value.get("typed_trajectory_observation_fields") is True
         self._native_block_trajectory_observations = (
@@ -3831,7 +3834,8 @@ class BrokerClient:
                         native_metadata=blocks and self._native_block_observation_metadata,
                         aligned_buffers=self._aligned_trajectory_buffers,
                         local_slab=self._local_shared_slab_upload,
-                        shared_storage=self._collector_shared_storage)
+                        shared_storage=self._collector_shared_storage,
+                        indexed_group_actions=self._indexed_group_actions)
                 return pickle.dumps(wire,protocol=pickle.HIGHEST_PROTOCOL)
 
             # Both paths carry the same block ABI. Only a cohort that
@@ -4436,7 +4440,8 @@ def _full_team_agent_manager_type():
     from mlagents.trainers.trajectory import Trajectory
     from bees_mlagents_learn import _decode_explicit_outcome_marker
     from bees_wan_transport import (ObservedTeamTrajectory,PreparedPocaTrajectory,
-                                    TrajectoryExtent,TerminalExperience,TypedActionField)
+                                    TrajectoryExtent,TerminalExperience,TypedActionField,
+                                    TeamBoundaryRows,TeamGroupRow)
     from mlagents.trainers.buffer import AgentBuffer, BufferKey
     from mlagents.trainers.trajectory import ObsUtil, GroupObsUtil
     from mlagents.trainers.torch_entities.action_log_probs import LogProbsTuple
@@ -4473,9 +4478,9 @@ def _full_team_agent_manager_type():
     focal_keys = (BufferKey.CONTINUOUS_ACTION,BufferKey.DISCRETE_ACTION,
                   BufferKey.CONTINUOUS_LOG_PROBS,BufferKey.DISCRETE_LOG_PROBS,
                   BufferKey.ACTION_MASK)
-    group_action_keys = (BufferKey.GROUP_CONTINUOUS_ACTION,BufferKey.GROUP_DISCRETE_ACTION)
     list_keys = (ObsUtil.get_name_at(0),GroupObsUtil.get_name_at(0),
-                 BufferKey.GROUPMATE_REWARDS,BufferKey.GROUP_DONES,
+                 BufferKey.GROUPMATE_REWARDS,BufferKey.GROUP_CONTINUOUS_ACTION,
+                 BufferKey.GROUP_DISCRETE_ACTION,BufferKey.GROUP_DONES,
                  BufferKey.GROUP_REWARD,BufferKey.ENVIRONMENT_REWARDS,BufferKey.DONE)
 
     class Columns:
@@ -4489,8 +4494,8 @@ def _full_team_agent_manager_type():
                 self.lists = tuple(self.buffer[key] for key in list_keys)
                 self.fixed = tuple(GrowingColumn(dtype,storage) for dtype in
                                    (np.float32,np.int64,np.float32,np.float32,np.float32))
-                self.group_actions = (GrowingColumn(np.float32,storage),GrowingColumn(np.int64,storage))
-                self.group_counts = GrowingColumn(np.int32,storage)
+                # Group columns reference a single team snapshot; only
+                # focal actions need independently owned numerical arrays.
 
         def __len__(self):
             return self.count
@@ -4498,22 +4503,17 @@ def _full_team_agent_manager_type():
         def clear(self):
             self.__init__(self.buffer is not None,self.storage)
 
-        def append(self, obs, mask, status, probs, index, mates, group_reward, interrupted):
+        def append(self, obs, mask, status, probs, index, team, excluded, group_reward, interrupted):
             self.count += 1
             _, reward, continuous, discrete, done = status
-            # Group rows share immutable observation views; action values
-            # go into the final typed columns at the point of collection.
-            group_obs, group_reward_rows, group_cont, group_disc, group_dones = (
-                map(list,zip(*mates)) if mates else ([],[],[],[],[]))
-            for column,value in zip(self.lists,
-                    (obs,group_obs,group_reward_rows,group_dones,group_reward,reward,done)):
+            # Five group columns are lightweight focal-excluded views
+            # of the same immutable team record, independent of fleet size.
+            for column,value in zip(self.lists,(obs,*(TeamGroupRow(team,excluded,i)
+                    for i in range(5)),group_reward,reward,done)):
                 column.append(value)
             for column,value in zip(self.fixed,
                     (continuous,discrete,probs.continuous[index],probs.discrete[index],mask)):
                 column.append(value)
-            self.group_actions[0].append(group_cont,rows=True,shape=continuous.shape)
-            self.group_actions[1].append(group_disc,rows=True,shape=discrete.shape)
-            self.group_counts.append(len(mates))
             self.terminal = TerminalExperience(reward,group_reward,done,interrupted)
 
         def seal(self, agent, behavior, next_obs, next_group_obs):
@@ -4522,9 +4522,6 @@ def _full_team_agent_manager_type():
             for key,column in zip(focal_keys,self.fixed):
                 self.buffer[key] = TypedActionField(column.view(),
                     padding_value=1 if key==BufferKey.ACTION_MASK else 0)
-            lengths = self.group_counts.view()
-            for key,column in zip(group_action_keys,self.group_actions):
-                self.buffer[key] = TypedActionField(column.view(),lengths)
             self.buffer[BufferKey.MASKS] = TypedActionField(np.ones(self.count,dtype=np.bool_))
             return PreparedPocaTrajectory(
                 agent,behavior,TrajectoryExtent(self.count,self.terminal),
@@ -4685,12 +4682,12 @@ def _full_team_agent_manager_type():
                             if self._direct_unmasked is None:
                                 self._direct_unmasked = np.ones(status[3].shape,dtype=np.float32)
                             prior_mask = self._direct_unmasked
-                        members = groups.get(group)
-                        if members is None:
-                            members = groups[group] = tuple(self._group_status[group].items())
-                        mates = [value for identity,value in members if identity != agent]
-                        columns.append(prior_obs,prior_mask,status,probs,index,mates,
-                                       steps.group_reward[i],bool(steps.interrupted[i]) if done else False)
+                        team = groups.get(group)
+                        if team is None:
+                            team = groups[group] = TeamBoundaryRows(tuple(self._group_status[group].items()))
+                        columns.append(prior_obs,prior_mask,status,probs,index,team,
+                                       team.positions[agent],steps.group_reward[i],
+                                       bool(steps.interrupted[i]) if done else False)
                     else:
                         columns.count += 1
                     if not done:

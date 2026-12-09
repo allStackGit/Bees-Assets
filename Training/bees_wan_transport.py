@@ -438,24 +438,137 @@ def _restore_borrowed_typed_action_field(field_type,state,array,lengths):
     return _restore_learner_typed_action_field(field_type,state,array,lengths,verified=True)
 
 
-def _typed_action_reductions(payload):
+class TeamBoundaryRows:
+    """One ordered team snapshot, shared by every focal decision at a boundary."""
+    __slots__ = ("rows","positions")
+
+    def __init__(self,members):
+        self.rows = tuple(value for _,value in members)
+        self.positions = {identity:i for i,(identity,_) in enumerate(members)}
+
+
+class TeamGroupRow:
+    """Focal-excluded view of one column, not a copied groupmate list."""
+    __slots__ = ("team","excluded","column")
+
+    def __init__(self,team,excluded,column):
+        self.team,self.excluded,self.column = team,excluded,column
+
+    def __len__(self):
+        return len(self.team.rows)-1
+
+    def __iter__(self):
+        for i,row in enumerate(self.team.rows):
+            if i!=self.excluded:
+                yield row[self.column]
+
+    def __reduce_ex__(self,protocol):
+        # Non-typed/older wire capabilities still receive stock lists.
+        return list,(tuple(self),)
+
+
+def _validate_indexed_group_action(field_type,state,table,indices,lengths):
+    import numpy as np
+    if (type(table) is not np.ndarray or table.ndim!=2
+            or table.dtype not in (np.dtype(np.float32),np.dtype(np.int64))
+            or not table.flags.c_contiguous
+            or type(indices) is not np.ndarray or indices.ndim!=1
+            or indices.dtype!=np.int32 or not indices.flags.c_contiguous
+            or (len(indices) and (indices.min()<0 or indices.max()>=len(table)))):
+        raise ValueError("Invalid indexed group action table.")
+    return _admit_typed_action_field(field_type,state,indices,lengths)
+
+
+def _restore_indexed_group_action_field(field_type,state,table,indices,lengths):
+    _validate_indexed_group_action(field_type,state,table,indices,lengths)
+    return _restore_typed_action_field(field_type,state,table[indices],lengths)
+
+
+def _restore_learner_indexed_group_action_field(field_type,state,table,indices,lengths):
+    _validate_indexed_group_action(field_type,state,table,indices,lengths)
+    # One vectorized gather in the learner. No duplicated group action
+    # values were retained, flattened or transferred by the collector.
+    return _restore_learner_typed_action_field(field_type,state,table[indices],lengths)
+
+
+def _indexed_group_action_reductions(trajectories,key,column,dtype,storage):
+    import numpy as np
+    from mlagents.trainers.buffer import AgentBufferField
+    empty = np.empty if storage is None else storage.empty
+    teams = {}
+    selected = []
+    count = 0
+    for trajectory in trajectories:
+        if key not in trajectory.buffer:
+            continue
+        field = trajectory.buffer[key]
+        if not field or not all(isinstance(row,TeamGroupRow) and row.column==column
+                                for row in field):
+            continue
+        lengths = np.fromiter((len(row) for row in field),dtype=np.int32,count=len(field))
+        total = int(lengths.sum(dtype=np.int64))
+        if not total:
+            continue
+        selected.append((field,lengths,total))
+        for row in field:
+            team = row.team
+            if team not in teams:
+                teams[team] = count
+                count += len(team.rows)
+    if not selected:
+        return {}
+    if count>np.iinfo(np.int32).max:
+        raise ValueError("Indexed group action table exceeds int32 addressing.")
+    first = next(iter(teams)).rows[0][column]
+    table = empty((count,*first.shape),dtype=dtype)
+    ordinal = np.arange(count,dtype=np.int32)
+    for team,start in teams.items():
+        stop = start+len(team.rows)
+        table[start:stop] = [row[column] for row in team.rows]
+    reductions = {}
+    for field,lengths,total in selected:
+        indices = empty((total,),dtype=np.int32)
+        pos = 0
+        for row in field:
+            start = teams[row.team]
+            stop = start+len(row.team.rows)
+            excluded = start+row.excluded
+            left = row.excluded
+            indices[pos:pos+left] = ordinal[start:excluded]
+            pos += left
+            right = stop-excluded-1
+            indices[pos:pos+right] = ordinal[excluded+1:stop]
+            pos += right
+        reductions[id(field)] = (_restore_indexed_group_action_field,
+            (AgentBufferField,{"padding_value":field.padding_value},table,indices,lengths))
+    return reductions
+
+
+def _typed_action_reductions(payload,*,indexed_groups=False,storage=None):
     import numpy as np
     from mlagents.trainers.buffer import BufferKey, AgentBufferField
 
+    trajectories = [t for t in payload.get("trajectories",())
+                    if isinstance(t,PreparedPocaTrajectory)]
     reductions = {}
+    if indexed_groups:
+        reductions.update(_indexed_group_action_reductions(
+            trajectories,BufferKey.GROUP_CONTINUOUS_ACTION,2,np.float32,storage))
+        reductions.update(_indexed_group_action_reductions(
+            trajectories,BufferKey.GROUP_DISCRETE_ACTION,3,np.int64,storage))
     fixed = (BufferKey.CONTINUOUS_ACTION, BufferKey.DISCRETE_ACTION,
              BufferKey.NEXT_CONT_ACTION, BufferKey.NEXT_DISC_ACTION,
              BufferKey.CONTINUOUS_LOG_PROBS, BufferKey.DISCRETE_LOG_PROBS,
              BufferKey.ACTION_MASK, BufferKey.MASKS)
     ragged = (BufferKey.GROUP_CONTINUOUS_ACTION, BufferKey.GROUP_DISCRETE_ACTION,
               BufferKey.GROUP_NEXT_CONT_ACTION, BufferKey.GROUP_NEXT_DISC_ACTION)
-    for trajectory in payload.get("trajectories", ()):
-        if not isinstance(trajectory, PreparedPocaTrajectory):
-            continue
+    for trajectory in trajectories:
         for key in fixed + ragged:
             if key not in trajectory.buffer:
                 continue
             field = trajectory.buffer[key]
+            if id(field) in reductions:
+                continue
             if isinstance(field,TypedActionField):
                 if len(field.parts)!=1:
                     raise ValueError("Collector typed action field must have one sealed column.")
@@ -467,7 +580,7 @@ def _typed_action_reductions(payload):
                 continue
             if not isinstance(field, list) or not field or not hasattr(field, "__dict__"):
                 continue
-            if key in ragged and not all(type(row) is list for row in field):
+            if key in ragged and not all(type(row) in (list,TeamGroupRow) for row in field):
                 continue
             rows = [item for row in field for item in row] if key in ragged else field
             if not rows:
@@ -1111,6 +1224,7 @@ def _typed_observation_reductions(payload, *, typed_fields=False, local_blocks=F
     by_width = {}
     identities = {}
     field_specs = []
+    team_observation_ids = {}
 
     def register(row):
         if type(row) not in (CollectorObservation,CollectorBlockObservation):
@@ -1127,7 +1241,7 @@ def _typed_observation_reductions(payload, *, typed_fields=False, local_blocks=F
     def visit_field(field, grouped):
         eligible = (typed_fields and isinstance(field,list) and field
                     and hasattr(field,"__dict__")
-                    and (not grouped or all(type(group) is list for group in field)))
+                    and (not grouped or all(type(group) in (list,TeamGroupRow) for group in field)))
         if not eligible:
             for row in (item for group in field for item in group) if grouped else field:
                 register(row)
@@ -1155,7 +1269,32 @@ def _typed_observation_reductions(payload, *, typed_fields=False, local_blocks=F
                     valid = False
                 yield index
 
-        refs = np.fromiter(indices(),dtype=np.int32,count=count)
+        if grouped and all(type(group) is TeamGroupRow and group.column==0 for group in field):
+            # Register each immutable team's observations once and copy
+            # focal-excluded integer spans, not repeated Python rows.
+            refs = np.empty(count,dtype=np.int32)
+            pos = 0
+            for group in field:
+                cached = team_observation_ids.get(group.team)
+                if cached is None:
+                    ids = [register(row[0]) for row in group.team.rows]
+                    widths = {item[0] for item in ids if item is not None}
+                    ok = len(widths)==1 and all(item is not None for item in ids)
+                    cached = (np.asarray([item[1] if item is not None else -1 for item in ids],
+                                         dtype=np.int32),next(iter(widths),None),ok)
+                    team_observation_ids[group.team] = cached
+                team_ids,team_width,ok = cached
+                valid = valid and ok and (width is None or width==team_width)
+                if width is None:
+                    width = team_width
+                cut = group.excluded
+                refs[pos:pos+cut] = team_ids[:cut]
+                pos += cut
+                tail = len(team_ids)-cut-1
+                refs[pos:pos+tail] = team_ids[cut+1:]
+                pos += tail
+        else:
+            refs = np.fromiter(indices(),dtype=np.int32,count=count)
         if valid:
             field_specs.append((field,width,refs,lengths))
 
@@ -1689,7 +1828,7 @@ class LocalTrajectoryFrame:
 def encode_trajectory_frame(payload, *, typed_actions=False, typed_observations=False,
                             typed_observation_fields=False, local_frame=False,
                             native_blocks=None,native_metadata=False,aligned_buffers=False,
-                            local_slab=False,shared_storage=None):
+                            local_slab=False,shared_storage=None,indexed_group_actions=False):
     if native_blocks is None:
         native_blocks = local_frame
     chunks = []
@@ -1703,7 +1842,8 @@ def encode_trajectory_frame(payload, *, typed_actions=False, typed_observations=
 
     if typed_actions or typed_observations:
         import io
-        reductions = _typed_action_reductions(payload) if typed_actions else {}
+        reductions = (_typed_action_reductions(payload,indexed_groups=indexed_group_actions,
+                                                storage=shared_storage) if typed_actions else {})
         if typed_observations:
             reductions.update(_typed_observation_reductions(
                 payload,typed_fields=typed_observation_fields,local_blocks=native_blocks,
@@ -1779,10 +1919,15 @@ def decode_trajectory_frame(data, *, own_buffers=False, preserve_compact=False,
             if admission_only and module == __name__:
                 if name == "_restore_typed_action_field":
                     return _admit_typed_action_field
+                if name == "_restore_indexed_group_action_field":
+                    return _validate_indexed_group_action
                 if name == "_restore_typed_observation":
                     return _admit_typed_observation
                 if name == "_restore_typed_observation_field":
                     return _admit_typed_observation_field
+            if module == __name__ and name == "_restore_indexed_group_action_field":
+                if verified_local or borrow_local or own_buffers:
+                    return _restore_learner_indexed_group_action_field
             if module == __name__ and name == "_restore_typed_action_field":
                 if verified_local:
                     return _restore_verified_typed_action_field
