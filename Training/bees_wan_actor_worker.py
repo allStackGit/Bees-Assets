@@ -1376,16 +1376,46 @@ def _finish_structured_inference(policy, count, output, host, *, defer, independ
             direct_transfer.disable()
             print(f"[Bees local inference] {exc}; direct DMA disabled for this owner.", flush=True)
         else:
-            event = torch.cuda.Event(blocking=True)
-            event.record(stream)
+            # Direct DMA needs a completion event, not a new HIP event on
+            # every replay. Borrow the same bounded completion-slot pool
+            # as staged output; return the slot only after delivery.
+            slot = None
+            if graph_cache is not None:
+                try:
+                    slot = graph_cache.output_slots.get_nowait()
+                except queue.Empty:
+                    pass
+            try:
+                event = slot.get("event") if slot is not None else None
+                if event is None:
+                    event = torch.cuda.Event(blocking=True)
+                    if slot is not None:
+                        slot["event"] = event
+                event.record(stream)
+            except Exception:
+                # Never recycle an event whose recording may have partially
+                # succeeded until all work on its stream has completed.
+                if slot is not None:
+                    stream.synchronize()
+                    graph_cache.output_slots.put(slot)
+                raise
+
             def complete_direct():
                 _wait_inference_event(event)
                 # Retain eager source storage until the event completes.
                 if output.shape[0] < count:
                     raise RuntimeError("Incomplete direct inference output.")
                 return ("direct-shared-action-rows", c, d)
+
+            def release_direct():
+                nonlocal slot
+                direct_transfer.release()
+                if slot is not None:
+                    graph_cache.output_slots.put(slot)
+                    slot = None
+
             complete_direct.ready = event.query
-            complete_direct.release = direct_transfer.release
+            complete_direct.release = release_direct
             return complete_direct
     if defer or host is not None:
         slot = None
