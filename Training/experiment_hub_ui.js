@@ -1702,8 +1702,8 @@ document.addEventListener('DOMContentLoaded', () => {
     const savedCompareRuns=new Map(
         Object.entries(savedView.compareRuns||{}).filter(([key,ids])=>
             /^[a-z][a-z0-9_-]{0,47}$/.test(key)&&Array.isArray(ids)&&
-            ids.length<=16&&ids.every(id=>typeof id==='string'&&
-                /^[0-9a-f-]{36}$/.test(id))));
+            ids.every(id=>typeof id==='string'&&
+                (id===''||/^[0-9a-f-]{36}$/.test(id)))));
     const comparisonMetricOverrides=new Map(
         Object.entries(savedView.compareMetrics||{}).filter(([key,metrics])=>
             /^[a-z][a-z0-9_-]{0,47}$/.test(key)&&Array.isArray(metrics)&&
@@ -1735,7 +1735,6 @@ document.addEventListener('DOMContentLoaded', () => {
     let initialDesignLoaded=false;
     let comparisonData = null,comparisonProject = null,comparisonError = null;
     let comparisonRequest = 0,selectionProject = null,previewCandidateKey = null;
-    let comparisonDefaultsApplied = false;
     let pipelineKindProject = null;
     let pipelineStageProject = null;
     let pipelineStageKind = null;
@@ -2563,12 +2562,12 @@ document.addEventListener('DOMContentLoaded', () => {
         select.id='hub-compare-'+slot;
         label.htmlFor=select.id;
         label.textContent='Run '+compareSerial;
-        select.addEventListener('change',()=>{renderComparison();saveComparisonRuns();});
+        select.addEventListener('change',()=>{saveComparisonRuns();renderComparison();});
         const remove=button('Remove',()=>{
             compareSlots.splice(compareSlots.indexOf(slot),1);
             row.remove();
-            renderComparison();
             saveComparisonRuns();
+            renderComparison();
         });
         remove.title='Remove from comparison (does not modify the job)';
         const controls=document.createElement('div');
@@ -2580,12 +2579,10 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     function saveComparisonRuns() {
         const selected=compareSlots.map(slot=>$('hub-compare-'+slot)?.value||'');
-        // An empty project with no selectable jobs must not become an
-        // explicit 'select nothing' preference, masking future new runs.
-        if(selected.some(Boolean)||savedCompareRuns.has(project)) {
-            savedCompareRuns.set(project,selected);
-            saveView();
-        }
+        // Only explicit edits (or the first useful default) persist run
+        // selections. A transient refresh is not an edit.
+        savedCompareRuns.set(project,selected);
+        saveView();
     }
     // Keep the native multi-select as the single source of selected IDs.
     // This searchable panel changes only its options, not the job/export API.
@@ -2866,19 +2863,27 @@ document.addEventListener('DOMContentLoaded', () => {
         const chartable=selectable.filter(hasSamples);
         const defaults=[...chartable,...selectable.filter(j=>!hasSamples(j))];
         const remembered=savedCompareRuns.get(project);
-        while(remembered&&compareSlots.length<remembered.length)
-            addComparisonSlot();
-        const previous=compareSlots.map(slot=>$('hub-compare-'+slot).value);
         const changedProject=selectionProject!==project;
-        if(changedProject)comparisonDefaultsApplied=Boolean(remembered);
+        if(changedProject) {
+            const count=remembered?.length??2;
+            while(compareSlots.length>count) {
+                const slot=compareSlots.pop();
+                $('hub-compare-'+slot).closest('.hub-compare-run').remove();
+            }
+            while(compareSlots.length<count)addComparisonSlot();
+        }
         selectionProject=project;
-        const chooseDefaults=!comparisonDefaultsApplied&&defaults.length>0;
-        const selected=new Set();
+        const chooseDefaults=remembered===undefined&&defaults.length>0;
+        const desiredRuns=remembered??(chooseDefaults?defaults.slice(0,2).map(j=>j.id):[]);
+        const wanted=new Set(desiredRuns.filter(Boolean));
+        // The progress archive can be unavailable during startup or refresh.
+        // Keep previously chosen jobs selectable even without current samples.
+        const options=[...selectable,...jobs.filter(j=>wanted.has(j.id)&&!selectable.some(row=>row.id===j.id))];
         for(let i=0;i<compareSlots.length;i++) {
             const select=$('hub-compare-'+compareSlots[i]);
             refreshSelectOptions(select,[
                 new Option('No run',''),
-                ...selectable.map(j=>new Option(
+                ...options.map(j=>new Option(
                     hubJobLabel(j)+
                     trialBatchLabel(j)+
                     ' · job '+(jobs.indexOf(j)+1)+
@@ -2889,17 +2894,13 @@ document.addEventListener('DOMContentLoaded', () => {
                                 ?' · curriculum stage':' · continuation'
                             :' · initial run')+
                     ' · '+j.status+
-                    ' · '+new Date(j.created_at).toLocaleDateString(),j.id))]);
-            const desired=chooseDefaults&&i<2
-                ?defaults[i]?.id:(changedProject?remembered?.[i]:previous[i]);
-            if(desired&&selectable.some(j=>j.id===desired)&&
-                !selected.has(desired)){
-                select.value=desired;
-                selected.add(desired);
-            }
+                    ' · '+new Date(j.created_at).toLocaleDateString(),j.id)),
+                ...[...wanted].filter(id=>!options.some(j=>j.id===id))
+                    .map(id=>new Option('Run temporarily unavailable · '+id.slice(0,8),id))]);
+            const desired=desiredRuns[i]||'';
+            if([...select.options].some(option=>option.value===desired))select.value=desired;
         }
-        if(chooseDefaults)comparisonDefaultsApplied=true;
-        saveComparisonRuns();
+        if(chooseDefaults)saveComparisonRuns();
         const configs=(state.configurations||[]).filter(c=>c.active!==false&&c.project_id===project);
         const configSelect=$('hub-compare-selection-config'),previousConfig=configSelect.value;
         refreshSelectOptions(configSelect, [...configs.map(c=>
@@ -10049,8 +10050,8 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     $('hub-compare-add-run').addEventListener('click',()=>{
         addComparisonSlot();
-        renderComparison();
         saveComparisonRuns();
+        renderComparison();
     });
     $('hub-historical-import-submit').addEventListener('click',async()=>{
         const input=$('hub-historical-audit-file'),file=input.files?.[0];
