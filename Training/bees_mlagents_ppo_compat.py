@@ -2356,14 +2356,23 @@ def _poca_prepare_group_action_batch(buffers):
     return tuple(result)
 
 
-def _poca_group_actions_from_arrays(arrays):
+def _poca_group_actions_from_arrays(arrays,*,device,start=0,stop=None,maximum=None):
+    """Move prepared numerical rows directly to their consuming device.
+
+    Split discrete branches only after the complete row matrix arrives.
+    In particular, a secondary critic shard must not round-trip its
+    actions through the primary GPU or transfer one branch at a time.
+    """
     from itertools import zip_longest
     from mlagents.torch_utils import torch
     from mlagents.trainers.torch_entities.agent_action import AgentAction
-    from mlagents.trainers.torch_entities.utils import ModelUtils
 
-    continuous = [ModelUtils.list_to_tensor(array) for array in arrays[0]]
-    discrete = [ModelUtils.list_to_tensor(array,dtype=torch.long) for array in arrays[1]]
+    def move(array,dtype):
+        source = torch.from_numpy(array[start:stop])
+        return transfer_tensor(source,device,dtype=dtype,non_blocking=True)
+
+    continuous = [move(array,torch.float32) for array in arrays[0][:maximum]]
+    discrete = [move(array,torch.long) for array in arrays[1][:maximum]]
     return [AgentAction(cont,None if disc is None else
                         [disc[...,i] for i in range(disc.shape[-1])])
             for cont,disc in zip_longest(continuous,discrete)]
@@ -2877,9 +2886,9 @@ def _evaluate_poca_trajectory_batch(
     try:
         with learner_gpu_priority(), torch.no_grad():
             from mlagents.torch_utils import default_device
+            direct_group_arrays = prepared_group_actions if current_counts.any() else None
             groupmate_actions = ([] if not current_counts.any() else
-                                 _poca_group_actions_from_arrays(prepared_group_actions)
-                                 if prepared_group_actions is not None else
+                                 None if direct_group_arrays is not None else
                                  AgentAction.group_from_buffer(merged))
             _POCA_GROUP_BATCH_STATE.valid_rows = current_valid_rows
             _POCA_GROUP_BATCH_STATE.encoded_cache = {}
@@ -2890,7 +2899,12 @@ def _evaluate_poca_trajectory_batch(
                     trainer.optimizer, merged, [current_observations_cpu], groupmate_actions,
                     current_counts, slot_limits, packed_groups=current_packed,
                     primary_observations=normalized_current, compact_source=compact_source,
-                    forward_plans=forward_plans)
+                    forward_plans=forward_plans,group_action_arrays=direct_group_arrays)
+            if shared_values is None and direct_group_arrays is not None:
+                # A rejected secondary placement still has the original
+                # CPU arrays. Upload exactly once to the primary fallback.
+                groupmate_actions = _poca_group_actions_from_arrays(
+                    direct_group_arrays,device=primary_device)
             if shared_values is not None:
                 value_estimates, baseline_estimates = shared_values
             elif compact_source is not None:
@@ -7834,7 +7848,7 @@ def _poca_device_shard_graph(optimizer, device, live, tensors, modules, counts, 
 def _poca_dual_device_forward(
     optimizer, current_obs, actions, act_masks, groupmate_obs, groupmate_actions, cached, share,
     *, forward_source=None, secondary_rows=None, shard_loss=None, shard_targets=None,
-    value_executor=None, value_plans=None,
+    value_executor=None, value_plans=None, group_action_arrays=None,
 ):
     """Two device-local shards of one logical minibatch.
 
@@ -8075,6 +8089,9 @@ def _poca_dual_device_forward(
                     _POCA_GROUP_BATCH_STATE.dedup_plan = dedup
                 args = (focal, None if actions is None else move_action(actions),
                         None if act_masks is None else move(act_masks), groups,
+                        _poca_group_actions_from_arrays(
+                            group_action_arrays,device=device,start=start,stop=end,maximum=len(groups))
+                        if group_action_arrays is not None else
                         None if groupmate_actions is None else
                         [move_action(a) for a in groupmate_actions[:len(groups)]], actor_plan)
                 if sample_timing:
@@ -8433,7 +8450,7 @@ def _poca_secondary_memory_admitted(optimizer, shape, input_bytes):
 
 def _poca_try_dual_values(optimizer, buffer, observations_cpu, group_actions, counts, slot_limits,
                           *, packed_groups=None, primary_observations=None, compact_source=None,
-                          forward_plans=None):
+                          forward_plans=None,group_action_arrays=None):
     """Gather and evaluate no-grad value/bootstrap shards on their own devices."""
     import numpy as np
     from mlagents.torch_utils import default_device, torch
@@ -8490,6 +8507,7 @@ def _poca_try_dual_values(optimizer, buffer, observations_cpu, group_actions, co
                     optimizer, [], None, None, [], group_actions, metadata, share,
                     forward_source=(source, np.arange(size, dtype=np.int64)),
                     secondary_rows=rows, value_executor=executor,
+                    group_action_arrays=group_action_arrays,
                     value_plans=(forward_plans["dual"] if forward_plans is not None
                                  and rows==forward_plans["secondary_rows"] else None))
             # PPO owns its executor only for the optimizer loop. Large
