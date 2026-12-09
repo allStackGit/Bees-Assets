@@ -499,6 +499,39 @@ int pad_indexed_actions(const uint8_t *table,int64_t table_rows,
     return cursor==index_count;
 }
 
+/* Build a focal-first group lookup directly, preserving the last focal
+ * identity and first occurrence of each extra. No repeated owner/slot arrays. */
+int64_t group_observation_plan(const int32_t *focal,int64_t count,
+        const int32_t *groups,int64_t total,const int32_t *lengths,
+        int64_t maximum,int32_t *mapping,int64_t domain,
+        int32_t *extras,int32_t *lookups) {
+    int64_t cursor=0,extra_count=0;
+    if (count<0 || total<0 || count+total>INT32_MAX || maximum<0) return -1;
+    for (int64_t i=0;i<domain;++i) mapping[i]=-1;
+    for (int64_t i=0;i<count;++i) {
+        const int64_t code=focal[i];
+        if (code<0 || code>=domain) return -1;
+        mapping[code]=(int32_t)i;
+    }
+    for (int64_t row=0;row<count;++row) {
+        const int64_t n=lengths[row];
+        if (n<0 || n>maximum || n>total-cursor) return -1;
+        int32_t *out=lookups+row*maximum;
+        for (int64_t pos=0;pos<n;++pos) {
+            const int64_t code=groups[cursor];
+            if (code<0 || code>=domain) return -1;
+            if (mapping[code]<0) {
+                extras[extra_count]=(int32_t)cursor;
+                mapping[code]=(int32_t)(count+extra_count++);
+            }
+            out[pos]=mapping[code];
+            ++cursor;
+        }
+        for (int64_t pos=n;pos<maximum;++pos) out[pos]=-1;
+    }
+    return cursor==total ? extra_count : -1;
+}
+
 /* Accumulate the exact logical focal prefix without gathering its blocks.
  * Each float32 product is exactly representable in float64. Traverse rows
  * in logical order, including repeated observations, as the old reduction. */
@@ -588,6 +621,9 @@ def _library():
         native.retain_mapped_blocks.restype=_INT
         native.pad_indexed_actions.argtypes=[_PTR,_I64,_PTR,_I64,_PTR,_I64,_I64,_I64,_I64,_PTR]
         native.pad_indexed_actions.restype=_INT
+        native.group_observation_plan.argtypes=[_PTR,_I64,_PTR,_I64,_PTR,
+                                                _I64,_PTR,_I64,_PTR,_PTR]
+        native.group_observation_plan.restype=_I64
         native.compact_focal_moments.argtypes=[_PTR,_PTR,_PTR,_PTR,_I64,
                                              _PTR,_PTR,_I64,_I64,_PTR,_PTR]
         native.compact_focal_moments.restype=_INT
@@ -707,6 +743,37 @@ def pad_indexed_action_rows(table,indices,lengths,destination):
     for pos in range(maximum):
         valid = np.flatnonzero(lengths>pos)
         destination[pos,valid] = table[indices[starts[valid]+pos]]
+
+
+def group_observation_plan(focal_ids,group_ids,lengths,domain,maximum,empty):
+    """Build the exact direct-domain group plan without NumPy repeat/sort passes."""
+    arrays = (focal_ids,group_ids,lengths)
+    if (not all(isinstance(a,np.ndarray) and a.dtype==np.int32
+                and a.ndim==1 and a.flags.c_contiguous for a in arrays)
+            or len(focal_ids)!=len(lengths) or domain<=0 or maximum<=0
+            or len(focal_ids)+len(group_ids)>np.iinfo(np.int32).max):
+        return None
+    native = _library()
+    if native is None:
+        return None
+    count,total = len(focal_ids),len(group_ids)
+    mapping = np.empty(domain,dtype=np.int32)
+    extras = np.empty(total,dtype=np.int32)
+    lookups = empty((count,maximum),dtype=np.int32)
+    if (lookups.shape!=(count,maximum) or lookups.dtype!=np.int32
+            or not lookups.flags.c_contiguous or not lookups.flags.writeable):
+        raise ValueError("Invalid group observation lookup destination.")
+    extra_count = native.group_observation_plan(
+        focal_ids.ctypes.data,count,group_ids.ctypes.data,total,lengths.ctypes.data,
+        maximum,mapping.ctypes.data,domain,extras.ctypes.data,lookups.ctypes.data)
+    if extra_count<0:
+        raise ValueError("Invalid group observation lookup extent.")
+    row_ids = focal_ids
+    if extra_count:
+        row_ids = empty(count+extra_count,dtype=np.int32)
+        row_ids[:count] = focal_ids
+        row_ids[count:] = group_ids[extras[:extra_count]]
+    return row_ids,lookups
 
 
 def compact_focal_moments(pools,count,owners=None,rows=None):
