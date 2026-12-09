@@ -1491,15 +1491,9 @@ def _poca_join_staged_column(chunks,key,*,dtype=None):
         return np.ascontiguousarray(arrays[0],dtype=dtype)
     result = np.empty((sum(map(len,arrays)),*arrays[0].shape[1:]),
                       dtype=np.result_type(*(array.dtype for array in arrays)) if dtype is None else dtype)
-    from bees_native_observation_pack import copy_column_spans
-    def spans():
-        start = 0
-        for array in arrays:
-            end = start+len(array)
-            yield array,result[start:end]
-            start = end
-    if not copy_column_spans(spans()):
-        np.concatenate(arrays,axis=0,out=result,casting="unsafe")
+    # A single contiguous destination is already NumPy's native fast
+    # path. Avoid building a ctypes descriptor for every short trajectory.
+    np.concatenate(arrays,axis=0,out=result,casting="unsafe")
     return result
 
 
@@ -5302,7 +5296,7 @@ def _poca_observation_slice(buffer, start, stop):
     return result
 
 
-def _take_prepared_poca_observations(policy, buffer, size, groupmate_counts):
+def _take_prepared_poca_observations(policy, buffer, size, groupmate_counts, *, prefinished=None):
     """Consume staged chunks, recovering missing coverage without a dense union."""
     import numpy as np
     from bees_poca_compact_observations import (
@@ -5351,8 +5345,10 @@ def _take_prepared_poca_observations(policy, buffer, size, groupmate_counts):
     # Native gathering can stream directly into the admitted GPU pool or
     # selected pinned minibatch slabs. Avoid allocating a full host union
     # before the GPU copy. Other devices retain the contiguous fast path.
-    result = None
-    if default_device().type=="cuda" and native_gather_available():
+    result = prefinished
+    if result is not None:
+        pass  # Complete immutable native union built by the CPU worker.
+    elif default_device().type=="cuda" and native_gather_available():
         result = prepared.finish_segmented()
     else:
         _,available = _poca_cpu_resources()
@@ -5477,157 +5473,185 @@ def _build_poca_update_tensor_cache(optimizer, buffer, *, normalized_advantages=
     factorized_group_obs = bool(
         getattr(optimizer, "_bees_factorized_poca", False)
     )
-    prepared = (None if factorized_group_obs or
-                tuple(policy.behavior_spec.observation_specs[0].shape)!=(BEES_OBSERVATION_SIZE,)
-                else _take_prepared_poca_observations(policy,buffer,size,groupmate_counts))
-    with learner_stage("ppo.cache.observations"):
-        if prepared is not None:
-            current_obs = [prepared["pool"]]
-        else:
-            observation_specs = policy.behavior_spec.observation_specs
-            current_obs = [
-                _poca_bounded_observation_tensor(field, observation_specs[index].shape)
-                for index, field in enumerate(
-                    ObsUtil.from_buffer(buffer, len(observation_specs))
+    def observation_cache(prefinished=None):
+        prepared = (None if factorized_group_obs or
+                    tuple(policy.behavior_spec.observation_specs[0].shape)!=(BEES_OBSERVATION_SIZE,)
+                    else _take_prepared_poca_observations(policy,buffer,size,groupmate_counts,
+                                                           prefinished=prefinished))
+        with learner_stage("ppo.cache.observations"):
+            if prepared is not None:
+                current_obs = [prepared["pool"]]
+            else:
+                observation_specs = policy.behavior_spec.observation_specs
+                current_obs = [
+                    _poca_bounded_observation_tensor(field, observation_specs[index].shape)
+                    for index, field in enumerate(
+                        ObsUtil.from_buffer(buffer, len(observation_specs))
+                    )
+                ]
+        with learner_stage("ppo.cache.group_observations"):
+            if prepared is not None:
+                groups = prepared["groups"]
+                fields = tuple(_PocaPackedGroupPosition(
+                    np.ascontiguousarray(groups[:,i]),prepared["pool"],prepared["presence"])
+                    for i in range(groups.shape[1]))
+                focal_ids = np.arange(size,dtype=np.int32)
+                groupmate_obs = _PocaPackedGroupObs(
+                    (fields,),groups.nbytes+focal_ids.nbytes,
+                    input_rows=int(groupmate_counts.sum(dtype=np.int64)),
+                    unique_rows=len(prepared["pool"]),focal_ids=focal_ids)
+            else:
+                groupmate_obs = _build_poca_group_obs_cache(
+                    policy,
+                    buffer,
+                    groupmate_counts,
+                    factorized=factorized_group_obs,
+                    current_obs=current_obs,
                 )
-            ]
-    with learner_stage("ppo.cache.group_observations"):
-        if prepared is not None:
-            groups = prepared["groups"]
-            fields = tuple(_PocaPackedGroupPosition(
-                np.ascontiguousarray(groups[:,i]),prepared["pool"],prepared["presence"])
-                for i in range(groups.shape[1]))
-            focal_ids = np.arange(size,dtype=np.int32)
-            groupmate_obs = _PocaPackedGroupObs(
-                (fields,),groups.nbytes+focal_ids.nbytes,
-                input_rows=int(groupmate_counts.sum(dtype=np.int64)),
-                unique_rows=len(prepared["pool"]),focal_ids=focal_ids)
-        else:
-            groupmate_obs = _build_poca_group_obs_cache(
-                policy,
-                buffer,
-                groupmate_counts,
-                factorized=factorized_group_obs,
-                current_obs=current_obs,
+        return prepared, current_obs, groupmate_obs
+
+    # The authoritative native buffer is frozen. Its segmented observation
+    # union reads only immutable chunks; the numerical fields use different
+    # columns. Assemble both concurrently without another observation copy.
+    observation_future = observation_executor = None
+    staged = getattr(buffer,"_bees_observation_chunks",None)
+    if (isinstance(buffer,_PocaPreparedUpdateBuffer) and not factorized_group_obs
+            and staged is not None and staged.rows==size
+            and tuple(policy.behavior_spec.observation_specs[0].shape)==(BEES_OBSERVATION_SIZE,)):
+        from mlagents.torch_utils import default_device
+        from bees_native_observation_pack import available as native_gather_available
+        if default_device().type=="cuda" and native_gather_available():
+            cpus,available = _poca_cpu_resources()
+            if cpus>=8 and available is not None and available>=1024**3:
+                from bees_runtime_capacity import PocaExecutor
+                observation_executor = PocaExecutor()
+                observation_future = observation_executor.submit(staged.finish_segmented)
+    if observation_future is None:
+        prepared,current_obs,groupmate_obs = observation_cache()
+
+    try:
+        chunks = getattr(buffer, "_bees_action_chunks", None)
+        buffer._bees_action_chunks = None
+        device_value_spans = getattr(buffer,"_bees_device_value_spans",None)
+        buffer._bees_device_value_spans = None
+        if (not device_value_spans or set(optimizer.reward_signals)!={"extrinsic"}
+                or sum(hi-lo for _,lo,hi in device_value_spans)!=size):
+            device_value_spans = None
+        if chunks is not None and sum(part[0] for part in chunks) != size:
+            chunks = None
+
+        def field_tensor(key, dtype):
+            if chunks and all(key in part[1] for part in chunks):
+                numpy_dtype = {torch.float32:np.float32,torch.long:np.int64,
+                               torch.bool:np.bool_}[dtype]
+                return torch.from_numpy(_poca_join_staged_column(chunks,key,dtype=numpy_dtype))
+            # This cache only supports sequence_length=1 and consumes the whole
+            # frozen field. Vendor get_batch() would copy the complete list
+            # (including another AgentBufferField wrapper) without padding.
+            field = buffer[key]
+            if len(field) != size:
+                raise RuntimeError("PPO cache field length differs from frozen buffer.")
+            return _poca_cpu_tensor(field, dtype)
+
+        with learner_stage("ppo.cache.actions_and_masks"):
+            continuous_actions = field_tensor(
+                BufferKey.CONTINUOUS_ACTION,
+                torch.float32,
             )
+            discrete_actions = field_tensor(
+                BufferKey.DISCRETE_ACTION,
+                torch.long,
+            )
+            action_masks = field_tensor(BufferKey.ACTION_MASK, torch.float32)
+            loss_masks = (field_tensor(BufferKey.MASKS, torch.bool)
+                          if prepared_loss_masks is None else
+                          _poca_cpu_tensor(prepared_loss_masks,torch.bool))
+            advantages = (field_tensor(BufferKey.ADVANTAGES, torch.float32)
+                          if normalized_advantages is None else
+                          _poca_cpu_tensor(normalized_advantages,torch.float32))
 
-    chunks = getattr(buffer, "_bees_action_chunks", None)
-    buffer._bees_action_chunks = None
-    device_value_spans = getattr(buffer,"_bees_device_value_spans",None)
-    buffer._bees_device_value_spans = None
-    if (not device_value_spans or set(optimizer.reward_signals)!={"extrinsic"}
-            or sum(hi-lo for _,lo,hi in device_value_spans)!=size):
-        device_value_spans = None
-    if chunks is not None and sum(part[0] for part in chunks) != size:
-        chunks = None
-
-    def field_tensor(key, dtype):
-        if chunks and all(key in part[1] for part in chunks):
-            numpy_dtype = {torch.float32:np.float32,torch.long:np.int64,
-                           torch.bool:np.bool_}[dtype]
-            return torch.from_numpy(_poca_join_staged_column(chunks,key,dtype=numpy_dtype))
-        # This cache only supports sequence_length=1 and consumes the whole
-        # frozen field. Vendor get_batch() would copy the complete list
-        # (including another AgentBufferField wrapper) without padding.
-        field = buffer[key]
-        if len(field) != size:
-            raise RuntimeError("PPO cache field length differs from frozen buffer.")
-        return _poca_cpu_tensor(field, dtype)
-
-    with learner_stage("ppo.cache.actions_and_masks"):
-        continuous_actions = field_tensor(
-            BufferKey.CONTINUOUS_ACTION,
-            torch.float32,
-        )
-        discrete_actions = field_tensor(
-            BufferKey.DISCRETE_ACTION,
-            torch.long,
-        )
-        action_masks = field_tensor(BufferKey.ACTION_MASK, torch.float32)
-        loss_masks = (field_tensor(BufferKey.MASKS, torch.bool)
-                      if prepared_loss_masks is None else
-                      _poca_cpu_tensor(prepared_loss_masks,torch.bool))
-        advantages = (field_tensor(BufferKey.ADVANTAGES, torch.float32)
-                      if normalized_advantages is None else
-                      _poca_cpu_tensor(normalized_advantages,torch.float32))
-
-        log_keys = [key for key in (BufferKey.CONTINUOUS_LOG_PROBS,
-                                     BufferKey.DISCRETE_LOG_PROBS) if key in buffer]
-        if not log_keys:
-            return None
-        if (len(log_keys)==2 and chunks
-                and all(all(key in part[1] for key in log_keys) for part in chunks)
-                and all(array.ndim==2 for part in chunks for key in log_keys
-                        for array in _poca_column_parts(part[1][key]))):
-            widths = [_poca_column_parts(chunks[0][1][key])[0].shape[1] for key in log_keys]
-            joined = np.empty((size,sum(widths)),dtype=np.float32)
-            def log_probability_spans():
-                start = 0
-                for count,fields,_ in chunks:
-                    end = start+count
-                    offset = 0
-                    for key,width in zip(log_keys,widths):
-                        row = start
-                        for array in _poca_column_parts(fields[key]):
-                            stop = row+len(array)
-                            if stop>end:
+            log_keys = [key for key in (BufferKey.CONTINUOUS_LOG_PROBS,
+                                         BufferKey.DISCRETE_LOG_PROBS) if key in buffer]
+            if not log_keys:
+                return None
+            if (len(log_keys)==2 and chunks
+                    and all(all(key in part[1] for key in log_keys) for part in chunks)
+                    and all(array.ndim==2 for part in chunks for key in log_keys
+                            for array in _poca_column_parts(part[1][key]))):
+                widths = [_poca_column_parts(chunks[0][1][key])[0].shape[1] for key in log_keys]
+                joined = np.empty((size,sum(widths)),dtype=np.float32)
+                def log_probability_spans():
+                    start = 0
+                    for count,fields,_ in chunks:
+                        end = start+count
+                        offset = 0
+                        for key,width in zip(log_keys,widths):
+                            row = start
+                            for array in _poca_column_parts(fields[key]):
+                                stop = row+len(array)
+                                if stop>end:
+                                    raise RuntimeError("Staged log probability column length changed.")
+                                yield array,joined[row:stop,offset:offset+width]
+                                row = stop
+                            if row!=end:
                                 raise RuntimeError("Staged log probability column length changed.")
-                            yield array,joined[row:stop,offset:offset+width]
-                            row = stop
-                        if row!=end:
-                            raise RuntimeError("Staged log probability column length changed.")
-                        offset += width
-                    start = end
-            from bees_native_observation_pack import copy_column_spans
-            if not copy_column_spans(log_probability_spans()):
-                for array,destination in log_probability_spans():
-                    destination[:] = array
-            old_log_probs = torch.from_numpy(joined)
-        else:
-            parts = [field_tensor(key,torch.float32) for key in log_keys]
-            old_log_probs = parts[0] if len(parts)==1 else torch.cat(parts,dim=1)
+                            offset += width
+                        start = end
+                from bees_native_observation_pack import copy_column_spans
+                if not copy_column_spans(log_probability_spans()):
+                    for array,destination in log_probability_spans():
+                        destination[:] = array
+                old_log_probs = torch.from_numpy(joined)
+            else:
+                parts = [field_tensor(key,torch.float32) for key in log_keys]
+                old_log_probs = parts[0] if len(parts)==1 else torch.cat(parts,dim=1)
 
-        def group_tensors(key, numpy_dtype, torch_dtype):
-            if key not in buffer:
-                return []
-            # Pinned ML-Agents pads absent group actions with zero. Merge
-            # position-major typed chunks directly into final storage,
-            # including trajectories with fewer surviving teammates.
-            packed = _poca_merge_group_action_chunks(chunks,key,size,numpy_dtype)
-            if isinstance(packed,np.ndarray):
-                return list(torch.from_numpy(packed).unbind(0))
-            if packed is not None:
-                return [_poca_cpu_tensor(array,torch_dtype) for array in packed]
-            return [_poca_cpu_tensor(arr, torch_dtype)
-                    for arr in buffer[key].padded_to_batch(dtype=numpy_dtype)]
+            def group_tensors(key, numpy_dtype, torch_dtype):
+                if key not in buffer:
+                    return []
+                # Pinned ML-Agents pads absent group actions with zero. Merge
+                # position-major typed chunks directly into final storage,
+                # including trajectories with fewer surviving teammates.
+                packed = _poca_merge_group_action_chunks(chunks,key,size,numpy_dtype)
+                if isinstance(packed,np.ndarray):
+                    return list(torch.from_numpy(packed).unbind(0))
+                if packed is not None:
+                    return [_poca_cpu_tensor(array,torch_dtype) for array in packed]
+                return [_poca_cpu_tensor(arr, torch_dtype)
+                        for arr in buffer[key].padded_to_batch(dtype=numpy_dtype)]
 
-        try:
-            compact_actions = _poca_compact_group_action_cache(chunks,size,groupmate_counts)
-        except MemoryError:
-            compact_actions = None
-        if compact_actions is None:
-            group_continuous = group_tensors(BufferKey.GROUP_CONTINUOUS_ACTION, np.float32, torch.float32)
-            group_discrete = group_tensors(BufferKey.GROUP_DISCRETE_ACTION, np.int64, torch.long)
-        else:
-            group_continuous,group_discrete = [],[]
+            try:
+                compact_actions = _poca_compact_group_action_cache(chunks,size,groupmate_counts)
+            except MemoryError:
+                compact_actions = None
+            if compact_actions is None:
+                group_continuous = group_tensors(BufferKey.GROUP_CONTINUOUS_ACTION, np.float32, torch.float32)
+                group_discrete = group_tensors(BufferKey.GROUP_DISCRETE_ACTION, np.int64, torch.long)
+            else:
+                group_continuous,group_discrete = [],[]
 
-    with learner_stage("ppo.cache.returns_and_values"):
-        returns = {}
-        old_values = {}
-        old_baselines = {}
-        for name in optimizer.reward_signals:
-            returns[name] = field_tensor(
-                RewardSignalUtil.returns_key(name),
-                torch.float32,
-            )
-            old_values[name] = field_tensor(
-                RewardSignalUtil.value_estimates_key(name),
-                torch.float32,
-            )
-            old_baselines[name] = field_tensor(
-                RewardSignalUtil.baseline_estimates_key(name),
-                torch.float32,
-            )
+        with learner_stage("ppo.cache.returns_and_values"):
+            returns = {}
+            old_values = {}
+            old_baselines = {}
+            for name in optimizer.reward_signals:
+                returns[name] = field_tensor(
+                    RewardSignalUtil.returns_key(name),
+                    torch.float32,
+                )
+                old_values[name] = field_tensor(
+                    RewardSignalUtil.value_estimates_key(name),
+                    torch.float32,
+                )
+                old_baselines[name] = field_tensor(
+                    RewardSignalUtil.baseline_estimates_key(name),
+                    torch.float32,
+                )
+        if observation_future is not None:
+            prepared,current_obs,groupmate_obs = observation_cache(observation_future.result())
+    finally:
+        if observation_executor is not None:
+            observation_executor.shutdown(wait=True)
 
     movement_activity = (prepared["movement"] if prepared is not None else
                          _bees_movement_activity(
