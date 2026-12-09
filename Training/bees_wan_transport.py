@@ -813,6 +813,7 @@ def _shared_team_column_reductions(trajectories,storage,*,segmented=False,team_p
              (BufferKey.GROUPMATE_REWARDS,1,np.float32),
              (BufferKey.GROUP_DONES,4,np.bool_))
     teams,selected = {},[]
+    reductions = {}
     count = 0
     for trajectory in trajectories:
         fields = tuple(trajectory.buffer.get(key) for key,_,_ in specs)
@@ -841,6 +842,15 @@ def _shared_team_column_reductions(trajectories,storage,*,segmented=False,team_p
         lengths[:] = [len(team.rows)-1 for team,_ in references]
         total = int(lengths.sum(dtype=np.int64))
         if not total:
+            # A solo team still contributes one empty group per decision.
+            # Publish it as a ragged numerical column on both the legacy
+            # scatter and fixed-manifest routes. Otherwise one empty field
+            # converts the entire growing indexed PPO column to Python rows.
+            sample = references[0][0].rows[0]
+            for field,(_,column,dtype) in zip(fields,specs):
+                array = np.empty((0,*np.shape(sample[column])),dtype=dtype)
+                reductions[id(field)] = (_restore_typed_action_field,
+                    (AgentBufferField,{"padding_value":field.padding_value},array,lengths))
             continue
         selected.append((fields,references,lengths,total))
         for team,_ in references:
@@ -848,7 +858,7 @@ def _shared_team_column_reductions(trajectories,storage,*,segmented=False,team_p
                 teams[team] = count
                 count += len(team.rows)
     if not selected:
-        return {}
+        return reductions
     if count>np.iinfo(np.int32).max:
         raise ValueError("Shared team action table exceeds int32 addressing.")
     if team_plan is not None:
@@ -864,7 +874,6 @@ def _shared_team_column_reductions(trajectories,storage,*,segmented=False,team_p
             table[start:stop] = [row[column] for row in team.rows]
     tables = (*borrowed,*copied) if borrowed is not None else copied
     ordinal = np.arange(count,dtype=np.int32)
-    reductions = {}
     for fields,references,lengths,total in selected:
         indices = storage.empty(total,dtype=np.int32)
         cursor = 0
