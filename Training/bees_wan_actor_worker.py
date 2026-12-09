@@ -5837,6 +5837,7 @@ class ActorSession:
                 if getattr(manager,"_direct_prepared",False) and not manager._retain_training)
         storage = self.client._collector_shared_storage
         if (self._local_inference is not None and storage is not None and storage.reusable
+                and self.session.get("local_segmented_observations") is True
                 and self.client._native_block_trajectory_observations
                 and hasattr(self.manager.step_queue,"observation_store")):
             from bees_wan_transport import CollectorObservationStore

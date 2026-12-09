@@ -122,6 +122,7 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
                         and getattr(self,"_experience_slabs",None) is not None),
                     local_scatter_upload=scatter,
                     local_reusable_scatter_storage=scatter,
+                    local_segmented_observations=scatter,
                     local_scatter_mailbox=scatter and LocalExperienceMailbox.supported())
 
     def _accept_local_uploads(self):
