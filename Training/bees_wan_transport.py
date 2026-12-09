@@ -639,6 +639,8 @@ class _SegmentedActionTable:
         if np.any(local>=sizes[owners]):
             raise ValueError("Invalid segmented action row.")
         self.parts,self.owners,self.local = parts,owners,local
+        self.sizes = sizes
+        self.addresses = np.asarray([p.ctypes.data for p in parts],dtype=np.uintp)
         self.shape = (len(owners),11)
         self.dtype = parts[0].dtype
 
@@ -678,8 +680,7 @@ class _IndexedActionRows:
     def write_padded(self,lengths,destination):
         if isinstance(self.table,_SegmentedActionTable):
             from bees_native_observation_pack import pad_segmented_action_rows
-            pad_segmented_action_rows(self.table.parts,self.table.owners,self.table.local,
-                                      self.indices,lengths,destination)
+            pad_segmented_action_rows(self.table,self.indices,lengths,destination)
         else:
             from bees_native_observation_pack import pad_indexed_action_rows
             pad_indexed_action_rows(self.table,self.indices,lengths,destination)
@@ -2875,6 +2876,7 @@ class _LocalPublicationWriter:
         self.data = bytearray(_LOCAL_NUMERIC_MAGIC)
         self.chunks = []
         self.arrays = {}
+        self.array_spans = {}
         self.tables = {}
         self.action_tables = {}
 
@@ -2943,14 +2945,24 @@ class _LocalPublicationWriter:
             if dtype.kind!="V" or dtype.fields is not None or not 0<dtype.itemsize<=65536:
                 raise _UnsupportedLocalPublication()
             code = _LOCAL_VOID_DTYPE
-        index = len(self.arrays)+1
-        if index>_MAX_SCATTER_EXTENTS:
-            raise _UnsupportedLocalPublication()
-        self.arrays[identity] = index,value
         view = memoryview(value).cast("B") if value.nbytes else None
         external = (value.nbytes>=_MIN_EXTERNAL_BUFFER or
                     (value.nbytes>=_MIN_SCATTER_BUFFER
                      and self.storage.describe(view) is not None))
+        # Focal and group action fields can name the exact same immutable
+        # allocation through distinct NumPy slice objects. Publish a single
+        # descriptor for identical external spans. The original array entry
+        # pins the source, preventing address reuse while encoding.
+        span = (value.ctypes.data,value.shape,dtype) if external else None
+        if span is not None and span in self.array_spans:
+            self.u32(self.array_spans[span])
+            return
+        index = len(self.arrays)+1
+        if index>_MAX_SCATTER_EXTENTS:
+            raise _UnsupportedLocalPublication()
+        self.arrays[identity] = index,value
+        if span is not None:
+            self.array_spans[span] = index
         rank = value.ndim
         self.data.extend(_LOCAL_ARRAY_RECORDS[rank].pack(
             index,code,rank,int(external),dtype.itemsize,*value.shape))
