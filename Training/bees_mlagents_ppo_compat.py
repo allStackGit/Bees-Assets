@@ -12475,6 +12475,13 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         resources = None
         if trainer.threaded and update is None:
             from bees_runtime_capacity import poca_stage_workers
+            # The host CPU count is an upper bound on the cgroup lane
+            # count. A full ready backlog cannot admit another task under
+            # any lease, so skip repeated cgroup reads while draining it.
+            maximum_ready = min(staging_limit,
+                (poca_stage_workers(os.cpu_count() or 1)+1)*POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES)
+            if staged_experiences+preparing >= maximum_ready:
+                return queried
             resources = _poca_cpu_resources()
             cpus,_ = resources
             # Keep enough closed cohorts in flight to refill the CPU lanes
@@ -12803,9 +12810,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             futures.append(preparing[0][0])
         with source.not_empty:
             already_queued = bool(source._qsize())
-        if already_queued:
-            # Admission can be temporarily limited by staging capacity.
-            # Keep the existing bounded poll for that non-idle case.
+        if already_queued and not futures:
+            # Without a completion to wait for, retain the bounded retry.
             time.sleep(0.0001)
             return
 
@@ -12820,8 +12826,13 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 # invoke synchronously if the future just completed.
                 future.add_done_callback(completed)
         with source.not_empty:
+            # When queued work was already blocked by a full preparation
+            # window, another arrival cannot make it runnable. Wait for the
+            # FIFO preparation or optimizer completion instead of spinning
+            # through the same queue and memory checks every 100 us.
             source.not_empty.wait_for(
-                lambda: bool(source._qsize()) or any(future.done() for future in futures),
+                lambda: (not already_queued and bool(source._qsize()))
+                or any(future.done() for future in futures),
                 timeout=0.005,
             )
 
