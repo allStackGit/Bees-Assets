@@ -197,6 +197,7 @@ _POCA_TRAJECTORY_TIMING = {
     "batches": 0,
     "trajectories": 0,
     "experiences": 0,
+    "cohort_experiences": 0,
     "prepare": 0.0,
     "evaluate": 0.0,
     "complete": 0.0,
@@ -2200,6 +2201,7 @@ def _record_poca_trajectory_batch_timing(
     evaluate_seconds: float,
     complete_seconds: float,
     total_seconds: float,
+    cohort_completed: bool = False,
 ) -> None:
     # These elapsed times are already measured by the learner. Always
     # aggregate them independently of optional expensive PPO profiling.
@@ -2212,6 +2214,8 @@ def _record_poca_trajectory_batch_timing(
         state["batches"] += 1
         state["trajectories"] += int(trajectories)
         state["experiences"] += int(experiences)
+        if cohort_completed:
+            state["cohort_experiences"] += int(experiences)
         state["prepare"] += float(prepare_seconds)
         state["evaluate"] += float(evaluate_seconds)
         state["complete"] += float(complete_seconds)
@@ -2224,6 +2228,7 @@ def _record_poca_trajectory_batch_timing(
                     "batches": 0,
                     "trajectories": 0,
                     "experiences": 0,
+                    "cohort_experiences": 0,
                     "prepare": 0.0,
                     "evaluate": 0.0,
                     "complete": 0.0,
@@ -2244,7 +2249,8 @@ def _record_poca_trajectory_batch_timing(
         f"avg_prepare={report['prepare'] / batches:.6f} "
         f"avg_evaluate={report['evaluate'] / batches:.6f} "
         f"avg_complete={report['complete'] / batches:.6f} "
-        f"avg_total={report['total'] / batches:.6f}",
+        f"avg_total={report['total'] / batches:.6f} "
+        f"cohort_experiences={report['cohort_experiences']}",
         flush=True,
     )
 
@@ -3909,8 +3915,9 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers, *, p
         batch_rewards = {name:provider.evaluate(merged)*provider.strength
                          for name,provider in trainer.optimizer.reward_signals.items()}
     with learner_stage("trajectory.complete_bookkeeping"):
-        if not _try_complete_prepared_mc_cohort(
-                trainer, trajectories, buffers, values, baselines, prepared_mc, device_values):
+        cohort_completed = _try_complete_prepared_mc_cohort(
+            trainer, trajectories, buffers, values, baselines, prepared_mc, device_values)
+        if not cohort_completed:
             offset = 0
             for trajectory_index, (trajectory, buffer) in enumerate(
                 zip(trajectories, buffers)
@@ -3976,6 +3983,7 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers, *, p
         evaluate_seconds=evaluate_seconds,
         complete_seconds=complete_seconds,
         total_seconds=time.perf_counter() - batch_started,
+        cohort_completed=cohort_completed,
     )
 
 
