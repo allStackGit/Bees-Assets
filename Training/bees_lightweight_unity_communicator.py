@@ -357,8 +357,14 @@ class _SharedArenaObservations:
                 rows.append(("dense", np.frombuffer(view, dtype="<f4")))
             else:
                 rows.append(("compact", view))
-        packed=_PackedArenaObservations.from_rows(rows)
         references=self.mapped_references()
+        if references and all(kind=="compact" and bytes(data[:4])==b"BBO2"
+                              for kind,data in rows):
+            from bees_wan_transport import CollectorBitmapObservation
+            retained = [CollectorBitmapObservation(_PackedArenaObservations.WIDTH,data)
+                        for _,data in rows]
+            return _RetainedObservationBatch(retained),retained
+        packed=_PackedArenaObservations.from_rows(rows)
         if references and all((kind=="compact" and bytes(data[:4])==b"BBO2")
                               or kind=="dense" for kind,data in rows):
             retained=packed.retained()

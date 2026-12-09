@@ -866,9 +866,30 @@ def _local_block_observation_table(width,rows,storage=None):
     import numpy as np
 
     empty = np.empty if storage is None else storage.empty
-    if any(isinstance(row,CollectorBlockObservation) for row in rows):
+    if all(isinstance(row,CollectorBitmapObservation) for row in rows):
+        # The ordinary mapped path retains the exact Unity bitmap and
+        # block values. Convert the bitmaps in one cohort-wide operation,
+        # and copy values directly into the learner's final table.
+        offsets = empty(len(rows)+1,dtype=np.int64)
+        offsets[0] = 0
+        np.cumsum([row.block_count for row in rows],dtype=np.int64,out=offsets[1:])
+        positions = empty(int(offsets[-1]),dtype=np.uint16)
+        values = empty((len(positions)+1,32),dtype=np.float32)
+        values[-1].fill(0)
+        blocks = (width+31)//32
+        for first in range(0,len(rows),128):
+            last = min(first+128,len(rows))
+            bitmap = np.frombuffer(b"".join(row.record[4:36] for row in rows[first:last]),
+                                   dtype=np.uint8).reshape(last-first,32)
+            mask = np.unpackbits(bitmap,axis=1,count=blocks,bitorder="little")
+            positions[offsets[first]:offsets[last]] = np.flatnonzero(mask)%blocks
+        for i,row in enumerate(rows):
+            values[offsets[i]:offsets[i+1]] = row.block_values()
+        return _restore_verified_block_observation_table(width,offsets,positions,values)
+    if any(isinstance(row,(CollectorBlockObservation,CollectorBitmapObservation)) for row in rows):
         # Only mixed cohorts from a capability transition need conversion.
         native = [row if isinstance(row,CollectorBlockObservation)
+                  else row.as_block_row() if isinstance(row,CollectorBitmapObservation)
                   else CollectorBlockObservation.pack(np.asarray(row,dtype=np.float32))
                   for row in rows]
         # Keep consecutive rows from a collector's shared allocation
@@ -1227,7 +1248,7 @@ def _typed_observation_reductions(payload, *, typed_fields=False, local_blocks=F
     team_observation_ids = {}
 
     def register(row):
-        if type(row) not in (CollectorObservation,CollectorBlockObservation):
+        if type(row) not in (CollectorObservation,CollectorBlockObservation,CollectorBitmapObservation):
             return None
         key = id(row)
         identity = identities.get(key)
@@ -2276,6 +2297,67 @@ class CollectorBlockObservation(_BlockWireObservationRow):
                 positions.astype(np.uint16),source[owners,positions].view(np.float32))
             result.extend(cls(backing,i) for i in range(len(source)))
         return result
+
+
+class CollectorBitmapObservation(CollectorObservation):
+    """Original BBO2 record retained once, with no per-row bitmap expansion."""
+    __slots__ = ("record","block_count")
+
+    def __init__(self,width,data):
+        import numpy as np
+        self.width = width
+        self.record = bytes(data)
+        if len(self.record)<36 or self.record[:4]!=b"BBO2":
+            raise ValueError("Invalid retained sparse observation.")
+        bitmap = int.from_bytes(self.record[4:36],"little")
+        blocks = (width+31)//32
+        self.block_count = bitmap.bit_count()
+        if bitmap>>blocks or len(self.record)!=36+self.block_count*128:
+            raise ValueError("Invalid retained observation bitmap extent.")
+        values = self.block_values()
+        if (width%32 and bitmap&(1<<(blocks-1))
+                and values[-1,width%32:].view(np.uint32).any()):
+            raise ValueError("Nonzero retained observation padding.")
+        if not np.isfinite(values).all():
+            raise ValueError("Nonfinite retained observation.")
+
+    @property
+    def nbytes(self):
+        return len(self.record)
+
+    def block_values(self):
+        import numpy as np
+        return np.frombuffer(self.record,dtype="<f4",offset=36).reshape(-1,32)
+
+    def block_arrays(self):
+        import numpy as np
+        bitmap = np.frombuffer(self.record,dtype=np.uint8,offset=4,count=32)
+        positions = np.flatnonzero(np.unpackbits(bitmap,bitorder="little")).astype(np.uint16)
+        return positions,self.block_values()
+
+    def as_block_row(self):
+        import numpy as np
+        positions,values = self.block_arrays()
+        return CollectorBlockObservation(_BlockWireObservationBacking(
+            self.width,np.array([0,len(positions)],dtype=np.int64),positions,values),0)
+
+    def first_scalar_bits(self):
+        return (int.from_bytes(self.record[36:40],"little")
+                if self.record[4]&1 else 0)
+
+    def copy_into(self,destination):
+        return _BlockWireObservationRow.copy_into(self,destination)
+
+    @property
+    def occupancy(self):
+        return _BlockWireObservationRow.occupancy.fget(self)
+
+    @property
+    def values(self):
+        return _BlockWireObservationRow.values.fget(self)
+
+    def _scalar_bits(self):
+        return self.__array__().view(__import__("numpy").uint32)
 
 
 class TerminalExperience(NamedTuple):

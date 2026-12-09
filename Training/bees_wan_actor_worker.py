@@ -5703,7 +5703,9 @@ class ActorSession:
                         and self.client._typed_trajectory_actions
                         and self.session.get("external_trajectory_buffers") is True
                         and len(spec.observation_specs)==1
-                        and len(spec.observation_specs[0].shape)==1
+                        and tuple(spec.observation_specs[0].shape)==(7743,)
+                        and spec.action_spec.continuous_size==11
+                        and spec.action_spec.discrete_size==11
                         and supports_full_team_returns(trainer_settings)),
                     "shared_storage": self.client._collector_shared_storage,
                     "record_discard": self._record_collector_discard,
