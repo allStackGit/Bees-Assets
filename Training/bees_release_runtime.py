@@ -370,12 +370,23 @@ def _verify_installed(root: Path, manifest: Mapping[str, Any], runtime_version: 
     if not root.is_dir():
         raise ValueError(f"installed runtime root is missing: {root}")
     marker = root / VERSION_NAME
-    if not marker.is_file() or marker.read_text(encoding="ascii").strip().lower() != runtime_version:
+    if marker.is_symlink() or not marker.is_file() or marker.read_text(encoding="ascii").strip().lower() != runtime_version:
         raise ValueError(f"installed runtime version marker is invalid: {root}")
+    manifest_path = root / MANIFEST_NAME
+    if (manifest_path.is_symlink() or not manifest_path.is_file()
+            or json.loads(manifest_path.read_text(encoding="utf-8")) != manifest):
+        raise ValueError(f"installed runtime manifest differs from approved archive: {root}")
+    allowed = {str(raw["path"]) for raw in manifest["files"]} | {MANIFEST_NAME, VERSION_NAME}
+    installed = {item.name for item in root.iterdir() if item.is_file() or item.is_symlink()}
+    if installed != allowed:
+        raise ValueError(
+            f"installed runtime file set differs at {root}: "
+            f"extra={sorted(installed-allowed)!r}, missing={sorted(allowed-installed)!r}"
+        )
     for raw in manifest["files"]:
         path = root / str(raw["path"])
         if (
-            not path.is_file()
+            path.is_symlink() or not path.is_file()
             or path.stat().st_size != int(raw["size"])
             or _sha256_file(path) != str(raw["sha256"]).lower()
         ):

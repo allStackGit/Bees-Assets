@@ -2458,12 +2458,21 @@ def run_local_inference_owner(directory: Path) -> int:
                 add_stage(dispatch_capacity_wait_wall_seconds=time.perf_counter()-started,
                           dispatch_capacity_wait_count=1)
 
+    next_mapping_reap = 0.0
     try:
         while True:
             while retire_wave():
                 pass
             capture_waiting=dispatch_once() if (work or preparing or ready) else False
             staged=bool(work or preparing or ready)
+            # At an idle dispatch boundary all host plans and GPU transfers
+            # have retired. Reap every lane, including idle preparation
+            # threads that would otherwise retain an unlinked tmpfs file.
+            if not staged and not active and time.monotonic() >= next_mapping_reap:
+                for mappings in observation_caches:
+                    mappings.reap_retired()
+                action_mappings.reap_retired()
+                next_mapping_reap = time.monotonic() + 1.0
             if not staged:
                 if grouped_keys:
                     used = {key for mapping in references.values() for key in mapping.values()}

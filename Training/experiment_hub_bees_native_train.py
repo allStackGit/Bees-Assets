@@ -159,7 +159,10 @@ def verify_pinned_runtime(job: dict) -> None:
     allowed=names|{"bees-runtime-version.txt","bees-runtime-manifest.json"}
     installed={item.name for item in source_root.iterdir() if item.is_file()}
     if installed!=allowed:
-        raise ValueError("Pinned Bees runtime directory contains unapproved file additions or omissions.")
+        raise ValueError(
+            "Pinned Bees runtime directory contains unapproved file additions or omissions: "
+            f"extra={sorted(installed-allowed)!r}, missing={sorted(allowed-installed)!r}"
+        )
     for key in ("training_script","trainer_source","evaluator_script",
                 "evaluator_core","opponent_script"):
         candidate=Path(job[key])
@@ -2017,7 +2020,7 @@ def main():
                         sys.executable, "-B",
                         str(Path(job["training_script"]).with_name("bees_hub_checkpoint_evaluation.py")),
                         "--job", str(root / "job.json"),
-                    ], cwd=str(Path(job["training_script"]).parent),
+                    ], cwd=str(pending),
                         env=environment, stderr=diagnostics, start_new_session=True)
             except OSError as error:
                 # An independently owned evaluator failing to spawn is not
@@ -2175,7 +2178,7 @@ def main():
                 owner=_launch_logged(root/(metric_file.removesuffix(".json")+".log"),[sys.executable,"-B",
                     str(training_script.with_name("bees_wan_actor_worker.py")),
                     "--local-inference-owner",str(directory)],env=owner_env,
-                    cwd=str(training_script.parent),start_new_session=True)
+                    cwd=str(directory),start_new_session=True)
                 inference_owners.append(owner)
                 deadline=time.monotonic()+90
                 while not (directory/"inference.sock").exists():
@@ -2292,7 +2295,9 @@ def main():
                 "--broker-port",str(broker_port),"--auth-token-file",key_file,
                 "--env",str(binary),"--local-base-port",str(actor_port),
                 "--torch-device",actor_device,"--torch-threads",str(threads)]
-            process=_launch_logged(root/f"collector-{index}-live.log",actor_command,cwd=str(training_script.parent),
+            # Unity inherits the collector cwd. Native crash dumps must
+            # never be written beside the pinned, content-addressed sources.
+            process=_launch_logged(root/f"collector-{index}-live.log",actor_command,cwd=str(actor_root),
                                      env=actor_env,start_new_session=True)
             local_workers[-1]=(process,staged,reservation)
             log(f"[Bees Hub collector] {index+1}/{collectors} envs={envs} inference={'shared-gpu' if shared_gpu else actor_device} threads={threads}",flush=True)
@@ -3619,7 +3624,7 @@ def main():
                         diagnostic=evaluation_root/("stderr-"+label+".txt")
                         with output.open("xb") as stream, diagnostic.open("xb") as errors:
                             child=subprocess.Popen(command,
-                                cwd=str(Path(job["training_script"]).parent),
+                                cwd=str(evaluation_root),
                                 stdout=stream,stderr=errors,start_new_session=True,
                                 env={**os.environ, "BEES_HUB_EVAL_THREADS":
                                      str(schedule["cpu_threads"] if schedule else 2)})

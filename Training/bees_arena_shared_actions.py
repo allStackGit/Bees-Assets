@@ -562,9 +562,30 @@ class ActionMappings:
         self.mappings = OrderedDict()
         self.dma = None
 
+    def _evict(self, name):
+        memory = self.mappings[name]
+        if self.dma is not None:
+            self.dma.unregister(memory)
+        memory.close()
+        del self.mappings[name]
+
+    def reap_retired(self, protected=()):
+        # Unlinking an arena file does not release its tmpfs pages while an
+        # inference owner still maps it. Retired generations must not linger
+        # in the LRU until hundreds of replacement players have appeared.
+        # Call only on this cache's owning lane, or after preparation drains.
+        for name, memory in tuple(self.mappings.items()):
+            if (memory not in protected
+                    and (self.dma is None or not self.dma.busy(memory))
+                    and not memory.path.exists()):
+                self._evict(name)
+
     def get(self, name, protected=()):
         memory = self.mappings.pop(name, None)
         if memory is None:
+            # New player generation: release retired mappings before opening
+            # another one. The steady-state cache hit performs no filesystem IO.
+            self.reap_retired(protected)
             memory = ActionMemory.open(self.directory, name)
         self.mappings[name] = memory
         if len(self.mappings) > 256:
@@ -572,10 +593,7 @@ class ActionMappings:
                               if key != name and item not in protected
                               and (self.dma is None or not self.dma.busy(item))), None)
             if candidate is not None:
-                retired = self.mappings.pop(candidate)
-                if self.dma is not None:
-                    self.dma.unregister(retired)
-                retired.close()
+                self._evict(candidate)
         return memory
 
     def direct_transfer(self, torch, group):
