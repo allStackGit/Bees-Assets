@@ -1306,14 +1306,16 @@ def _admit_typed_observation(table, index):
     return None
 
 
-def wire_group_observation_plan(focal_ids,group_ids,group_lengths,table_rows):
+def wire_group_observation_plan(focal_ids,group_ids,group_lengths,table_rows,*,empty=None):
     """Focal-first logical rows, with exact last-focal/first-extra identity."""
     import numpy as np
 
+    if empty is None:
+        empty = np.empty
     count = len(focal_ids)
     maximum = int(group_lengths.max(initial=0))
     if not maximum:
-        return focal_ids,np.empty((count,0),dtype=np.int32)
+        return focal_ids,empty((count,0),dtype=np.int32)
     # Wire IDs are already canonical. Use a direct map for ordinary
     # uploads, and retain the bounded sparse-domain path for unusual ones.
     if table_rows<=max(4096,4*(count+len(group_ids))):
@@ -1331,8 +1333,11 @@ def wire_group_observation_plan(focal_ids,group_ids,group_lengths,table_rows):
         _,first = np.unique(group_codes[missing],return_index=True)
         extras = missing[np.sort(first)]
         mapping[group_codes[extras]] = count+np.arange(len(extras),dtype=np.int32)
-        row_ids = np.concatenate((focal_ids,group_ids[extras]))
-    lookups = np.full((count,maximum),-1,dtype=np.int32)
+        row_ids = empty(count+len(extras),dtype=np.int32)
+        row_ids[:count] = focal_ids
+        row_ids[count:] = group_ids[extras]
+    lookups = empty((count,maximum),dtype=np.int32)
+    lookups.fill(-1)
     starts = np.cumsum(group_lengths,dtype=np.int64)-group_lengths
     owners = np.repeat(np.arange(count,dtype=np.int32),group_lengths)
     slots = np.arange(len(group_ids))-np.repeat(starts,group_lengths)
@@ -1567,6 +1572,7 @@ def _typed_observation_reductions(payload, *, typed_fields=False, local_blocks=F
     identities = {}
     field_specs = []
     team_observation_ids = {}
+    empty = storage.empty if local_blocks and storage is not None else np.empty
 
     def register(row):
         if type(row) not in (CollectorObservation,CollectorBlockObservation,CollectorBitmapObservation,
@@ -1589,8 +1595,10 @@ def _typed_observation_reductions(payload, *, typed_fields=False, local_blocks=F
             for row in (item for group in field for item in group) if grouped else field:
                 register(row)
             return
-        lengths = (np.fromiter((len(group) for group in field),dtype=np.int32,count=len(field))
-                   if grouped else None)
+        lengths = None
+        if grouped:
+            lengths = empty(len(field),dtype=np.int32)
+            lengths[:] = [len(group) for group in field]
         count = int(lengths.sum(dtype=np.int64)) if grouped else len(field)
         if not count:
             return
@@ -1615,7 +1623,7 @@ def _typed_observation_reductions(payload, *, typed_fields=False, local_blocks=F
         if grouped and all(type(group) is TeamGroupRow and group.column==0 for group in field):
             # Register each immutable team's observations once and copy
             # focal-excluded integer spans, not repeated Python rows.
-            refs = np.empty(count,dtype=np.int32)
+            refs = empty(count,dtype=np.int32)
             pos = 0
             for group in field:
                 cached = team_observation_ids.get(group.team)
@@ -1637,7 +1645,12 @@ def _typed_observation_reductions(payload, *, typed_fields=False, local_blocks=F
                 refs[pos:pos+tail] = team_ids[cut+1:]
                 pos += tail
         else:
-            refs = np.fromiter(indices(),dtype=np.int32,count=count)
+            if local_blocks and storage is not None:
+                refs = empty(count,dtype=np.int32)
+                for i,index in enumerate(indices()):
+                    refs[i] = index
+            else:
+                refs = np.fromiter(indices(),dtype=np.int32,count=count)
         if valid:
             field_specs.append((field,width,refs,lengths))
 
@@ -1721,7 +1734,8 @@ def _typed_observation_reductions(payload, *, typed_fields=False, local_blocks=F
             maximum = int(g[2].max(initial=0))
             if (len(f[1])*(maximum+1)+len(g[1]))*4>8*1024**2:
                 continue
-            group_plans[id(group)] = wire_group_observation_plan(f[1],g[1],g[2],table.row_count)
+            group_plans[id(group)] = wire_group_observation_plan(
+                f[1],g[1],g[2],table.row_count,empty=empty)
     for field,width,indices,lengths in field_specs:
         table = tables.get(width)
         if table is not None:

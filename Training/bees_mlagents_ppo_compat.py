@@ -1481,7 +1481,7 @@ def _poca_join_staged_column(chunks,key,*,dtype=None):
     if len(arrays)==1:
         return np.ascontiguousarray(arrays[0],dtype=dtype)
     result = np.empty((sum(map(len,arrays)),*arrays[0].shape[1:]),
-                      dtype=arrays[0].dtype if dtype is None else dtype)
+                      dtype=np.result_type(*(array.dtype for array in arrays)) if dtype is None else dtype)
     np.concatenate(arrays,axis=0,out=result,casting="unsafe")
     return result
 
