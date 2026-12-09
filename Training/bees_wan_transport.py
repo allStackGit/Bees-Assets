@@ -2694,6 +2694,22 @@ _LOCAL_MAX_TRAJECTORY_ROWS = 1<<20
 _LOCAL_U32 = struct.Struct("<I")
 _LOCAL_I64 = struct.Struct("<q")
 _LOCAL_F64 = struct.Struct("<d")
+_LOCAL_ARRAY_LAYOUT = struct.Struct("<BBBI")
+_LOCAL_ARRAY_RECORDS = tuple(struct.Struct("<IBBBI"+"I"*rank) for rank in range(5))
+_LOCAL_ARRAY_SHAPES = tuple(struct.Struct("<"+"I"*rank) for rank in range(5))
+_LOCAL_DTYPE_NAMES = ("bool","int8","uint8","int16","uint16","int32","uint32",
+                      "int64","uint64","float16","float32","float64")
+_LOCAL_VOID_DTYPE = len(_LOCAL_DTYPE_NAMES)
+_LOCAL_DTYPES = None
+
+
+def _local_publication_dtypes():
+    global _LOCAL_DTYPES
+    if _LOCAL_DTYPES is None:
+        import numpy as np
+        types = tuple(np.dtype(name) for name in _LOCAL_DTYPE_NAMES)
+        _LOCAL_DTYPES = types,{dtype:code for code,dtype in enumerate(types)}
+    return _LOCAL_DTYPES
 
 
 class _UnsupportedLocalPublication(Exception):
@@ -2713,8 +2729,16 @@ def _local_prepared_field_keys():
             BufferKey.GROUPMATE_REWARDS,BufferKey.GROUP_DONES)
 
 
+_LOCAL_FIELD_CODES = {_restore_typed_action_field:1,_restore_chunked_action_field:2,
+                      _restore_indexed_group_action_field:3,
+                      _restore_typed_observation_field:4}
+
+
 class _LocalPublicationWriter:
     def __init__(self,storage):
+        import numpy as np
+        self.np = np
+        self.dtype_codes = _local_publication_dtypes()[1]
         self.storage = storage
         self.data = bytearray(_LOCAL_NUMERIC_MAGIC)
         self.chunks = []
@@ -2737,8 +2761,7 @@ class _LocalPublicationWriter:
         self.data.extend(encoded)
 
     def scalar(self,value):
-        import numpy as np
-        if isinstance(value,np.generic):
+        if type(value) not in (type(None),bool,int,float,str) and isinstance(value,self.np.generic):
             value = value.item()
         if value is None:
             self.u8(0)
@@ -2769,33 +2792,35 @@ class _LocalPublicationWriter:
                 self.scalar(item)
 
     def array(self,value):
-        import numpy as np
         if value is None:
             self.u32(0)
             return
-        if (type(value) is not np.ndarray or not value.flags.c_contiguous
-                or not value.dtype.isnative or value.dtype.kind not in "biufV"
-                or not 0<value.dtype.itemsize<=65536 or not 1<=value.ndim<=4
-                or any(n>100000000 for n in value.shape)):
-            raise _UnsupportedLocalPublication()
-        known = self.arrays.get(id(value))
+        identity = id(value)
+        known = self.arrays.get(identity)
         if known is not None:
             self.u32(known[0])
             return
+        if (type(value) is not self.np.ndarray or not value.flags.c_contiguous
+                or not value.dtype.isnative or not 1<=value.ndim<=4
+                or any(n>100000000 for n in value.shape)):
+            raise _UnsupportedLocalPublication()
+        dtype = value.dtype
+        code = self.dtype_codes.get(dtype)
+        if code is None:
+            if dtype.kind!="V" or dtype.fields is not None or not 0<dtype.itemsize<=65536:
+                raise _UnsupportedLocalPublication()
+            code = _LOCAL_VOID_DTYPE
         index = len(self.arrays)+1
         if index>_MAX_SCATTER_EXTENTS:
             raise _UnsupportedLocalPublication()
-        self.arrays[id(value)] = index,value
-        self.u32(index)
-        self.text(value.dtype.str)
-        self.u8(value.ndim)
-        for n in value.shape:
-            self.u32(n)
+        self.arrays[identity] = index,value
         view = memoryview(value).cast("B") if value.nbytes else None
         external = (value.nbytes>=_MIN_EXTERNAL_BUFFER or
                     (value.nbytes>=_MIN_SCATTER_BUFFER
                      and self.storage.describe(view) is not None))
-        self.u8(int(external))
+        rank = value.ndim
+        self.data.extend(_LOCAL_ARRAY_RECORDS[rank].pack(
+            index,code,rank,int(external),dtype.itemsize,*value.shape))
         if external:
             self.chunks.append(view)
         elif view is not None:
@@ -2884,9 +2909,7 @@ class _LocalPublicationWriter:
         kind,state,*values = args
         if kind is not field_type or set(state)-{"padding_value","_bees_group_plan"}:
             raise _UnsupportedLocalPublication()
-        code = {_restore_typed_action_field:1,_restore_chunked_action_field:2,
-                _restore_indexed_group_action_field:3,
-                _restore_typed_observation_field:4}.get(fn)
+        code = _LOCAL_FIELD_CODES.get(fn)
         if code is None or (code!=4 and "_bees_group_plan" in state):
             raise _UnsupportedLocalPublication()
         self.u8(code)
@@ -2946,6 +2969,9 @@ class _LocalPublicationWriter:
 
 class _LocalPublicationReader:
     def __init__(self,data):
+        import numpy as np
+        self.np = np
+        self.dtypes = _local_publication_dtypes()[0]
         self.data = memoryview(data.metadata)
         self.pos = len(_LOCAL_NUMERIC_MAGIC)
         self.external = iter(data.buffers)
@@ -3010,33 +3036,36 @@ class _LocalPublicationReader:
         return result
 
     def array(self):
-        import numpy as np
         index = self.u32()
         if index<len(self.arrays):
             return self.arrays[index]
         if index!=len(self.arrays) or index>_MAX_SCATTER_EXTENTS:
             raise ValueError("Invalid local numerical array reference.")
-        descriptor = self.text()
-        if len(descriptor)>32:
-            raise ValueError("Invalid local numerical dtype.")
-        dtype = np.dtype(descriptor)
-        rank = self.u8()
-        if (not 1<=rank<=4 or not dtype.isnative or dtype.kind not in "biufV"
-                or not 0<dtype.itemsize<=65536):
+        code,rank,external,itemsize = _LOCAL_ARRAY_LAYOUT.unpack(
+            self.take(_LOCAL_ARRAY_LAYOUT.size))
+        if not 1<=rank<=4 or external>1:
             raise ValueError("Invalid local numerical array layout.")
-        shape = tuple(self.count(100000000) for _ in range(rank))
-        length = math.prod(shape)*dtype.itemsize
-        if self.flag():
+        if code==_LOCAL_VOID_DTYPE and 0<itemsize<=65536:
+            dtype = self.np.dtype((self.np.void,itemsize))
+        elif code<len(self.dtypes) and itemsize==self.dtypes[code].itemsize:
+            dtype = self.dtypes[code]
+        else:
+            raise ValueError("Invalid local numerical dtype.")
+        layout = _LOCAL_ARRAY_SHAPES[rank]
+        shape = layout.unpack(self.take(layout.size))
+        if any(n>100000000 for n in shape):
+            raise ValueError("Invalid local numerical shape.")
+        length = math.prod(shape)*itemsize
+        if external:
             buffer = next(self.external,None)
             if buffer is None or buffer.nbytes!=length:
                 raise ValueError("Invalid local numerical array extent.")
         else:
             if length>=_MIN_EXTERNAL_BUFFER:
                 raise ValueError("Oversized inline local numerical array.")
-            # The inline portion belongs to the manifest, not a writable
-            # slot. Only these small control arrays need an owned copy.
+            # Only the small inline control arrays need owned storage.
             buffer = bytearray(self.take(length))
-        result = np.frombuffer(buffer,dtype=dtype).reshape(shape)
+        result = self.np.frombuffer(buffer,dtype=dtype).reshape(shape)
         self.arrays.append(result)
         return result
 
