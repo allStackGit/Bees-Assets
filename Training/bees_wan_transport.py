@@ -451,7 +451,7 @@ class TypedActionField:
 def restore_typed_buffer_fields(buffer):
     """Expose actual ML-Agents lists before entering a vendor mutation path."""
     for key,field in list(buffer.items()):
-        if isinstance(field,(TypedActionField,TypedObservationField)):
+        if isinstance(field,(TypedActionField,TypedObservationField,TeamColumnField)):
             buffer[key] = field.to_stock()
 
 
@@ -575,6 +575,12 @@ class TeamColumnField:
                     for team,excluded in self.references[index]]
         team,excluded = self.references[index]
         return TeamGroupRow(team,excluded,self.column)
+
+    def to_stock(self):
+        from mlagents.trainers.buffer import AgentBufferField
+        field = AgentBufferField(list(row) for row in self)
+        field.padding_value = self.padding_value
+        return field
 
     def __reduce_ex__(self,protocol):
         from mlagents.trainers.buffer import AgentBufferField
@@ -2110,10 +2116,12 @@ class _MailboxReadSlot:
         if not self.closed and self.idle is None:
             self.idle = mapping
         if not self.active:
+            # mmap may duplicate this open-file description. Unlock
+            # explicitly even on shutdown, rather than assuming close
+            # retires the lock while a finalizer still holds the mmap.
+            fcntl.flock(self.fd,fcntl.LOCK_UN)
             if self.closed:
                 os.close(self.fd)
-            else:
-                fcntl.flock(self.fd,fcntl.LOCK_UN)
 
     def _release(self,mapping):
         with self.lock:
