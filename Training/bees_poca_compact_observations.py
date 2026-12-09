@@ -607,6 +607,10 @@ class CompactObservationPool:
 
     def focal_moments(self, count):
         """Accumulate float64 sufficient statistics without dense zero rows."""
+        from bees_native_observation_pack import compact_focal_moments
+        native = compact_focal_moments((self,),count)
+        if native is not None:
+            return native
         end = int(self.offsets[count])
         positions = self.positions[:end]
         values = self.values[:end].detach().numpy()
@@ -1145,9 +1149,12 @@ class SegmentedCompactObservationPool(CompactObservationPool):
             self.subset(ids[start:stop]).copy_prefix_into(destination[start:stop])
 
     def focal_moments(self,count):
-        # Preserve multiplicity of focal decisions without copying blocks.
-        # Shared trajectory views have one backing; other logical unions
-        # use the exact bounded fallback.
+        # Preserve multiplicity and logical row order without materializing
+        # the focal prefix, even across many physical observation chunks.
+        from bees_native_observation_pack import compact_focal_moments
+        native = compact_focal_moments(self.pools,count,self.source,self.rows)
+        if native is not None:
+            return native
         if len(self.pools)!=1:
             return self.subset(np.arange(count,dtype=np.int64)).focal_moments(count)
         pool = self.pools[0]
