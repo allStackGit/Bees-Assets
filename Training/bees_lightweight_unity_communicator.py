@@ -282,6 +282,34 @@ class _RetainedObservationBatch:
         return result if dtype is None else result.astype(dtype,copy=False)
 
 
+class _InferenceOnlyObservationBatch(_RetainedObservationBatch):
+    """Borrowed frozen-policy input, materialized only for a CPU/vendor fallback."""
+    def __init__(self,matrix,memory,boundary,count):
+        import numpy as np
+        self.matrix,self.memory,self.boundary = matrix,memory,boundary
+        self.shape=(count,_PackedArenaObservations.WIDTH)
+        self.dtype=np.dtype(np.float32)
+        self.ndim=2
+        self.dense=None
+
+    def __len__(self):
+        return self.shape[0]
+
+    def __array__(self,dtype=None,copy=None):
+        import numpy as np
+        if self.dense is None:
+            # This is only called by an inference fallback before the
+            # arena is authorized to overwrite the source observation.
+            self.dense=np.asarray(self.matrix.unpack(self.memory,self.boundary)[0])
+            self.matrix=self.memory=self.boundary=None
+        result=self.dense if dtype is None else self.dense.astype(dtype,copy=False)
+        return result.copy() if copy else result
+
+    def __getitem__(self,index):
+        import numpy as np
+        return np.asarray(self)[index]
+
+
 class _SharedArenaObservations:
     """Small descriptors for player-owned observation bytes, not a second slab."""
     def __init__(self, rows):
@@ -338,15 +366,18 @@ class _SharedArenaObservations:
         return packed.unpack()
 
 
-def _restore_arena_observations(payload, memory=None, boundary=None):
+def _restore_arena_observations(payload, memory=None, boundary=None, inference_only=()):
     result, _, _ = payload
-    for decision, terminal in result.values():
+    for behavior,(decision,terminal) in result.items():
         for steps in (decision,terminal):
             packed = {}
             for index, matrix in enumerate(steps.obs):
                 if isinstance(matrix,_SharedArenaObservations):
-                    steps.obs[index], packed[index] = matrix.unpack(memory, boundary)
                     references = matrix.mapped_references()
+                    if behavior in inference_only and references and memory is not None:
+                        steps.obs[index] = _InferenceOnlyObservationBatch(matrix,memory,boundary,len(steps))
+                    else:
+                        steps.obs[index], packed[index] = matrix.unpack(memory, boundary)
                     if steps is decision and len(steps.obs)==1 and references:
                         steps._bees_mapped_observations = (
                             memory.path.name,boundary.arena,references)
@@ -969,6 +1000,7 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0):
             self.shared = {}
             self.action_memory = {}
             self.mapped_specs = {}
+            self.inference_only_behaviors = frozenset()
             self.connections = {}
             self.ready = deque()
             self.local = deque()
@@ -1091,7 +1123,8 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0):
                                 raise UnityCommunicationException("Mapped arena behavior schema is absent.")
                             request = memory.read_mapped_request(boundary)
                             result = decode_direct_arena_rows(request,self.mapped_specs[worker_id])
-                            frame = _restore_arena_observations((result,tree,stats),memory,boundary)
+                            frame = _restore_arena_observations((result,tree,stats),memory,boundary,
+                                                               self.inference_only_behaviors)
                         else:
                             boundary, frame = decode_arena_step_packet(
                                 kind, packet, current[1], generation, arena_count,memory)

@@ -1044,6 +1044,9 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
             policy = self.policies[name]
             shared_steps,global_agent_ids,ranges = shared_batches[name]
             frozen = not isinstance(policy,TorchPolicy)
+            manager = self.agent_managers.get(name)
+            inference_only = (getattr(manager,"_direct_prepared",False)
+                              and not manager._retain_training)
             mapped = isinstance(run_out, tuple) and run_out[0] == "shared-action-rows"
             direct = getattr(shared_steps, "_bees_shared_action_targets", ())
             direct_ranges = {(target[3], target[4]): target[:3] for target in direct}
@@ -1063,6 +1066,16 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                         memory = worker.worker.action_memory
                         if memory.path.name != filename or worker.arena != arena:
                             raise RuntimeError("Shared inference completion changed arena ownership.")
+                        if inference_only:
+                            memory.check_packed_actions(arena,first,end-start)
+                            # The arena already owns the environment actions.
+                            # A frozen collector only counts genuine decisions.
+                            worker_actions[slot_key(worker)][name] = ActionInfo(
+                                action=ActionTuple(),env_action=ActionTuple(),
+                                outputs={},agent_ids=list(decisions.agent_id))
+                            worker.direct_behaviors.add(name)
+                            complete_worker(worker)
+                            continue
                         local_outputs = _decode_structured_action_rows(
                             memory.retain_packed(arena, first, end-start), c, d)
                         policy.check_nan_action(local_outputs["action"])

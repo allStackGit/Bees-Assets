@@ -1403,7 +1403,9 @@ class LocalScatterFrame:
                         or info.st_size!=length
                         or fcntl.fcntl(fd,fcntl.F_GET_SEALS)&seals!=seals):
                     raise ValueError("Invalid local scatter trajectory descriptor.")
-                mappings.append(mmap.mmap(fd,length,access=mmap.ACCESS_WRITE))
+                # Receiver mutations must not alter the sender's immutable
+                # retry bytes. Private mappings share pages until written.
+                mappings.append(mmap.mmap(fd,length,access=mmap.ACCESS_COPY))
             finally:
                 os.close(fd)
         buffers = tuple(memoryview(mappings[index])[offset:offset+length]

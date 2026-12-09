@@ -3368,6 +3368,8 @@ class BrokerClient:
     def close(self) -> None:
         self._upload_connections.encoded_cohort = None
         self._close_upload_connection()
+        if self._collector_shared_storage is not None:
+            self._collector_shared_storage.close()
 
     def _persistent_upload_request(
         self,
@@ -4571,6 +4573,15 @@ def _full_team_agent_manager_type():
         def put(self, trajectory):
             self._hold(trajectory, self._segment_ends[trajectory.agent_id])
 
+        def _clean_agent_data(self, agent):
+            if not self._direct_prepared:
+                return super()._clean_agent_data(agent)
+            # Feed-forward direct collectors have no previous-action or
+            # recurrent-memory state in the template policy.
+            for table in (self._experience_buffers,self._last_take_action_outputs,
+                          self._last_step_result,self._episode_steps,self._episode_rewards):
+                table.pop(agent,None)
+
         def _clear_group_status_and_obs(self, agent):
             if not self._direct_prepared:
                 return super()._clear_group_status_and_obs(agent)
@@ -4591,7 +4602,8 @@ def _full_team_agent_manager_type():
             if not self._retain_training:
                 self._historical_steps += len(columns)
                 return
-            self._hold(columns.seal(agent,self._behavior_id,[next_obs],
+            global_agent = get_global_agent_id(*agent)
+            self._hold(columns.seal(global_agent,self._behavior_id,[next_obs],
                                     [[row] for row in next_group_obs]),endpoint)
 
         def _direct_add_experiences(self, decision_steps, terminal_steps, worker_id, previous_action):
@@ -4601,7 +4613,7 @@ def _full_team_agent_manager_type():
             # per-agent previous-action memory, or trajectory rewalk.
             outputs = previous_action.outputs
             for local in previous_action.agent_ids:
-                agent = get_global_agent_id(worker_id,local)
+                agent = (worker_id,int(local))
                 if agent in self._last_step_result:
                     self._last_take_action_outputs[agent] = outputs
             terminal_agents = []
@@ -4621,8 +4633,8 @@ def _full_team_agent_manager_type():
                 # terminal statuses are collected before terminal focal
                 # rows, then ongoing statuses before ongoing focal rows.
                 for i,local in enumerate(steps.agent_id):
-                    agent = get_global_agent_id(worker_id,local)
-                    group = get_global_group_id(worker_id,int(steps.group_id[i]))
+                    agent = (worker_id,int(local))
+                    group = (worker_id,int(steps.group_id[i]))
                     prior = self._last_step_result.get(agent)
                     take = self._last_take_action_outputs.get(agent)
                     status = None
@@ -4693,7 +4705,8 @@ def _full_team_agent_manager_type():
             try:
                 for steps, terminal in ((terminal_steps, True), (decision_steps, False)):
                     for index, local_agent in enumerate(steps.agent_id):
-                        agent = get_global_agent_id(worker_id, local_agent)
+                        agent = ((worker_id,int(local_agent)) if self._direct_prepared
+                                 else get_global_agent_id(worker_id, local_agent))
                         group = int(steps.group_id[index])
                         raw = float(steps.group_reward[index])
                         if group <= 0:
@@ -4798,7 +4811,7 @@ def _full_team_agent_manager_type():
                     raise RuntimeError("Incomplete full-return segment at policy synchronization.")
                 worker, group, _ = endpoint
                 if self._direct_prepared:
-                    group_id = get_global_group_id(worker,group)
+                    group_id = (worker,group)
                     next_group = [obs for mate,obs in self._current_group_obs.get(group_id,{}).items()
                                   if mate!=agent] if self._retain_training else ()
                     self._direct_finish_segment(agent,endpoint,stored[0],next_group)
@@ -4842,7 +4855,10 @@ def _full_team_agent_manager_type():
                         self._record_discard('pending_expired', self._pruned_team_steps.pop(identity), None)
                 if self._retain_training:
                     for agent, experiences in self._experience_buffers.items():
-                        if experiences and (worker_id is None or agent.startswith(f'agent_{worker_id}-')):
+                        belongs = (worker_id is None or
+                                   (agent[0]==worker_id if self._direct_prepared
+                                    else agent.startswith(f'agent_{worker_id}-')))
+                        if experiences and belongs:
                             self._record_discard('unfinished_reset', len(experiences), None)
                             experiences.clear()
             self._expected_team_ends = {
@@ -4852,6 +4868,12 @@ def _full_team_agent_manager_type():
 
         def end_episode(self):
             self.clear_team_returns()
+            if self._direct_prepared:
+                for agent in tuple(self._last_step_result):
+                    self._clean_agent_data(agent)
+                self._group_status.clear()
+                self._current_group_obs.clear()
+                self._direct_groups.clear()
             super().end_episode()
 
     return FullTeamAgentManager
@@ -5689,6 +5711,10 @@ class ActorSession:
             self.manager.set_agent_manager(behavior_id, manager)
             self.manager.set_policy(behavior_id, template)
 
+        if self._local_inference is not None and hasattr(self.manager.step_queue,"inference_only_behaviors"):
+            self.manager.step_queue.inference_only_behaviors = frozenset(
+                behavior for behavior,manager in self.manager.agent_managers.items()
+                if getattr(manager,"_direct_prepared",False) and not manager._retain_training)
         self.client._prepared_poca_behaviors = frozenset(prepared_behaviors)
         self._report_startup_phase("registering-session")
         registration = {

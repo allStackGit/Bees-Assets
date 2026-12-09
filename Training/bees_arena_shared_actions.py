@@ -159,6 +159,12 @@ class ActionMemory:
             raise ValueError("Invalid packed inference record.")
         np.copyto(self._rows(arena, first, len(rows)), rows, casting="same_kind")
 
+    def check_packed_actions(self,arena,first,count):
+        # Match the vendor continuous-action NaN check without retaining
+        # a historical opponent's numerical training record.
+        if np.isnan(np.sum(self._rows(arena,first,count)[:,:WIDTH])):
+            raise RuntimeError("Continuous NaN action detected.")
+
     def retain_packed(self, arena, first, count):
         # PPO retains rows after Unity advances. This is the only ownership
         # copy; no serialized inference array or reassembly is needed.

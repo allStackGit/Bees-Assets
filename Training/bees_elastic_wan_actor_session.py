@@ -462,6 +462,10 @@ class ElasticActorSession(worker.ActorSession):
             clear_returns = getattr(agent_manager, "clear_team_returns", None)
             if clear_returns is not None:
                 clear_returns(global_worker_id)
+            direct = getattr(agent_manager,"_direct_prepared",False)
+            def owns_agent(key):
+                return ((isinstance(key,tuple) and len(key)==2 and key[0]==global_worker_id)
+                        if direct else isinstance(key,str) and key.startswith(prefix))
             agent_ids = set()
             for name in (
                 "_experience_buffers",
@@ -473,7 +477,7 @@ class ElasticActorSession(worker.ActorSession):
                 values = getattr(agent_manager, name, None)
                 if isinstance(values, Mapping):
                     agent_ids.update(
-                        key for key in values if isinstance(key, str) and key.startswith(prefix)
+                        key for key in values if owns_agent(key)
                     )
             for name in ("_current_group_obs", "_group_status"):
                 groups = getattr(agent_manager, name, None)
@@ -483,7 +487,7 @@ class ElasticActorSession(worker.ActorSession):
                             agent_ids.update(
                                 key
                                 for key in values
-                                if isinstance(key, str) and key.startswith(prefix)
+                                if owns_agent(key)
                             )
             for agent_id in agent_ids:
                 agent_manager._clean_agent_data(agent_id)
