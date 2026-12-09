@@ -3788,7 +3788,8 @@ class BrokerClient:
                 # Simulation continues concurrently and retries reuse encoded bytes.
                 wire = dict(wire, trajectories=[
                     PreparedPocaTrajectory.from_trajectory(t)
-                    if t.behavior_id in self._prepared_poca_behaviors else t
+                    if t.behavior_id in self._prepared_poca_behaviors
+                       and not isinstance(t,PreparedPocaTrajectory) else t
                     for t in wire["trajectories"]
                 ])
             if self._upload_receipts_enabled:
@@ -4374,6 +4375,8 @@ def _compact_observation_manager_type(base):
             return super()._process_step(self._compact_step(step), worker_id, index)
 
         def add_experiences(self, decision_steps, terminal_steps, worker_id, previous_action):
+            if getattr(self, "_direct_prepared", False):
+                return super().add_experiences(decision_steps, terminal_steps, worker_id, previous_action)
             try:
                 if not self._compact_observations:
                     from bees_lightweight_unity_communicator import _RetainedObservationBatch
@@ -4413,7 +4416,65 @@ def _full_team_agent_manager_type():
     from mlagents.trainers.behavior_id_utils import get_global_agent_id, get_global_group_id
     from mlagents.trainers.trajectory import Trajectory
     from bees_mlagents_learn import _decode_explicit_outcome_marker
-    from bees_wan_transport import ObservedTeamTrajectory
+    from bees_wan_transport import (ObservedTeamTrajectory,PreparedPocaTrajectory,
+                                    TrajectoryExtent,TerminalExperience)
+    from mlagents.trainers.buffer import AgentBuffer, BufferKey
+    from mlagents.trainers.trajectory import ObsUtil, GroupObsUtil
+    from mlagents.trainers.torch_entities.action_log_probs import LogProbsTuple
+
+    class Columns:
+        """Collector-owned, learner-ready columns, not AgentExperience objects."""
+        def __init__(self, retain):
+            self.buffer = AgentBuffer() if retain else None
+            self.count = 0
+            self.terminal = None
+
+        def __len__(self):
+            return self.count
+
+        def clear(self):
+            if self.buffer is not None:
+                self.buffer = AgentBuffer()
+            self.count = 0
+            self.terminal = None
+
+        def append(self, obs, mask, status, probs, index, mates, group_reward, interrupted):
+            self.count += 1
+            if self.buffer is None:
+                return
+            _, reward, continuous, discrete, done = status
+            buffer = self.buffer
+            # Group rows share the same immutable observation/action views.
+            # Preserve stock ordering and the exact lean POCA field contract.
+            group_obs, group_reward_rows, group_cont, group_disc, group_dones = (
+                map(list,zip(*mates)) if mates else ([],[],[],[],[]))
+            values = (
+                (ObsUtil.get_name_at(0),obs),
+                (GroupObsUtil.get_name_at(0),group_obs),
+                (BufferKey.GROUP_CONTINUOUS_ACTION,group_cont),
+                (BufferKey.GROUP_DISCRETE_ACTION,group_disc),
+                (BufferKey.GROUPMATE_REWARDS,group_reward_rows),
+                (BufferKey.GROUP_DONES,group_dones),
+                (BufferKey.GROUP_REWARD,group_reward),
+                (BufferKey.ENVIRONMENT_REWARDS,reward),
+                (BufferKey.MASKS,1.0),
+                (BufferKey.DONE,done),
+                (BufferKey.CONTINUOUS_ACTION,continuous),
+                (BufferKey.DISCRETE_ACTION,discrete),
+                (BufferKey.CONTINUOUS_LOG_PROBS,probs.continuous[index]),
+                (BufferKey.DISCRETE_LOG_PROBS,probs.discrete[index]),
+                (BufferKey.ACTION_MASK,mask),
+            )
+            for key,value in values:
+                buffer[key].append(value)
+            self.terminal = TerminalExperience(reward,group_reward,done,interrupted)
+
+        def seal(self, agent, behavior, next_obs, next_group_obs):
+            self.buffer[BufferKey.ACTION_MASK].padding_value = 1
+            return PreparedPocaTrajectory(
+                agent,behavior,TrajectoryExtent(self.count,self.terminal),
+                next_obs,next_group_obs,
+                all(self.buffer[BufferKey.GROUP_DONES][-1]),self.buffer)
 
     end_prefix = "Bees/FullTeamReturns/End/"
     duration_prefix = "Bees/FullTeamReturns/Duration/"
@@ -4421,10 +4482,14 @@ def _full_team_agent_manager_type():
     probability_prefix = "Bees/FullTeamReturns/CurriculumProbability/"
 
     class FullTeamAgentManager(AgentManager):
-        def __init__(self, *args, versions, retain_training=True, record_discard=None, **kwargs):
+        def __init__(self, *args, versions, retain_training=True, record_discard=None,
+                     direct_prepared=False, **kwargs):
             super().__init__(*args, **kwargs)
             self._versions = versions
             self._retain_training = retain_training
+            self._direct_prepared = direct_prepared
+            self._direct_groups = {}
+            self._direct_unmasked = None
             self._record_discard = record_discard or (lambda *args: None)
             self._pruned_team_steps = collections.Counter()
             self._historical_steps = 0
@@ -4451,6 +4516,123 @@ def _full_team_agent_manager_type():
 
         def put(self, trajectory):
             self._hold(trajectory, self._segment_ends[trajectory.agent_id])
+
+        def _clear_group_status_and_obs(self, agent):
+            if not self._direct_prepared:
+                return super()._clear_group_status_and_obs(agent)
+            group = self._direct_groups.pop(agent,None)
+            if group is None:
+                return
+            for groups in (self._group_status,self._current_group_obs):
+                members = groups.get(group)
+                if members is not None:
+                    members.pop(agent,None)
+                    if not members:
+                        del groups[group]
+
+        def _direct_finish_segment(self, agent, endpoint, next_obs=None, next_group_obs=()):
+            columns = self._experience_buffers.pop(agent,None)
+            if columns is None or not len(columns):
+                return
+            if not self._retain_training:
+                self._historical_steps += len(columns)
+                return
+            self._hold(columns.seal(agent,self._behavior_id,[next_obs],
+                                    [[row] for row in next_group_obs]),endpoint)
+
+        def _direct_add_experiences(self, decision_steps, terminal_steps, worker_id, previous_action):
+            # This path is restricted to feed-forward extrinsic POCA with
+            # full observed team returns. It writes the lean learner fields
+            # at collection time. No stock AgentExperience, AgentStatus,
+            # per-agent previous-action memory, or trajectory rewalk.
+            outputs = previous_action.outputs
+            for local in previous_action.agent_ids:
+                agent = get_global_agent_id(worker_id,local)
+                if agent in self._last_step_result:
+                    self._last_take_action_outputs[agent] = outputs
+            terminal_agents = []
+            for steps,done in ((terminal_steps,True),(decision_steps,False)):
+                if not len(steps):
+                    continue
+                retain = self._retain_training
+                if retain:
+                    received = getattr(steps,"_bees_received_blocks",{})
+                    obs_rows = received.get(0)
+                    if obs_rows is None:
+                        obs_rows = self._observation_packer().pack_rows(steps.obs[0])
+                    masks = (None if done or steps.action_mask is None else
+                             1-np.concatenate(steps.action_mask,axis=1))
+                rows = []
+                # Preserve the vendor's two-phase group semantics:
+                # terminal statuses are collected before terminal focal
+                # rows, then ongoing statuses before ongoing focal rows.
+                for i,local in enumerate(steps.agent_id):
+                    agent = get_global_agent_id(worker_id,local)
+                    group = get_global_group_id(worker_id,int(steps.group_id[i]))
+                    prior = self._last_step_result.get(agent)
+                    take = self._last_take_action_outputs.get(agent)
+                    status = None
+                    obs = obs_rows[i] if retain else None
+                    mask = None if not retain or masks is None else masks[i]
+                    if prior is not None and take is not None:
+                        if retain:
+                            prior_obs,prior_mask,index = prior
+                            action = take["action"]
+                            status = (prior_obs,steps.reward[i],action.continuous[index],
+                                      action.discrete[index],done)
+                            self._group_status[group][agent] = status
+                            self._current_group_obs[group][agent] = obs
+                            self._direct_groups[agent] = group
+                        else:
+                            status = True
+                    rows.append((agent,group,obs,mask,prior,take,status))
+                # Snapshot each group's references once for this phase.
+                # The existing learner ABI still exposes focal-excluded
+                # group columns; no groupmate experience objects exist.
+                groups = {}
+                for i,(agent,group,obs,mask,prior,take,status) in enumerate(rows):
+                    if not done:
+                        self._last_step_result[agent] = (obs,mask,i)
+                    else:
+                        terminal_agents.append(agent)
+                    if status is None:
+                        continue
+                    columns = self._experience_buffers.get(agent)
+                    if columns is None:
+                        columns = self._experience_buffers[agent] = Columns(retain)
+                    if retain:
+                        prior_obs,prior_mask,index = prior
+                        probs = take.get("log_probs")
+                        if probs is None:
+                            # A learning policy must supply the actual
+                            # behavior probabilities, never invent them.
+                            raise RuntimeError("Prepared Bees experience lacks behavior log probabilities.")
+                        if not isinstance(probs,LogProbsTuple):
+                            probs = probs.to_log_probs_tuple()
+                        if prior_mask is None:
+                            if self._direct_unmasked is None:
+                                self._direct_unmasked = np.ones(status[3].shape,dtype=np.float32)
+                            prior_mask = self._direct_unmasked
+                        members = groups.get(group)
+                        if members is None:
+                            members = groups[group] = tuple(self._group_status[group].items())
+                        mates = [value for identity,value in members if identity != agent]
+                        columns.append(prior_obs,prior_mask,status,probs,index,mates,
+                                       steps.group_reward[i],bool(steps.interrupted[i]) if done else False)
+                    else:
+                        columns.count += 1
+                    if not done:
+                        self._episode_steps[agent] += 1
+                    if done or len(columns)>=self._max_trajectory_length:
+                        next_group = ([value for identity,value in self._current_group_obs[group].items()
+                                       if identity!=agent] if retain else ())
+                        self._direct_finish_segment(agent,self._segment_ends[agent],obs,next_group)
+                    if done:
+                        self._stats_reporter.add_stat("Environment/Episode Length",
+                                                      self._episode_steps.get(agent,0))
+                        self._clean_agent_data(agent)
+            for agent in terminal_agents:
+                self._clear_group_status_and_obs(agent)
 
         def add_experiences(self, decision_steps, terminal_steps, worker_id, previous_action):
             self._segment_ends = {}
@@ -4482,7 +4664,10 @@ def _full_team_agent_manager_type():
                             self._team_totals.pop(agent, None)
                         else:
                             self._team_totals[agent] = endpoint
-                super().add_experiences(decision_steps, terminal_steps, worker_id, previous_action)
+                if self._direct_prepared:
+                    self._direct_add_experiences(decision_steps,terminal_steps,worker_id,previous_action)
+                else:
+                    super().add_experiences(decision_steps, terminal_steps, worker_id, previous_action)
             finally:
                 self._segment_ends.clear()
 
@@ -4527,10 +4712,18 @@ def _full_team_agent_manager_type():
                 if pruned:
                     self._record_discard('pending_expired', pruned, durations.get(identity))
                 for trajectory, endpoint, versions in self._pending_team_segments.pop(identity, ()):
-                    self.trajectory_queue.put(ObservedTeamTrajectory(
-                        trajectory, final_total - endpoint, versions, durations.get(identity),
-                        curricula.get(identity), probabilities.get(identity),
-                    ))
+                    if isinstance(trajectory,PreparedPocaTrajectory):
+                        trajectory.observed_team_tail = final_total - endpoint
+                        trajectory.collection_policy_versions = versions
+                        trajectory.battle_duration_seconds = durations.get(identity)
+                        trajectory.curriculum_battle_identity = curricula.get(identity)
+                        trajectory.curriculum_battle_probability = probabilities.get(identity)
+                        self.trajectory_queue.put(trajectory)
+                    else:
+                        self.trajectory_queue.put(ObservedTeamTrajectory(
+                            trajectory, final_total - endpoint, versions, durations.get(identity),
+                            curricula.get(identity), probabilities.get(identity),
+                        ))
             expected = {identity for identity in self._expected_team_ends if identity[0] == worker_id}
             if not expected.issubset(finished):
                 raise RuntimeError(
@@ -4550,6 +4743,12 @@ def _full_team_agent_manager_type():
                 if endpoint is None or stored is None:
                     raise RuntimeError("Incomplete full-return segment at policy synchronization.")
                 worker, group, _ = endpoint
+                if self._direct_prepared:
+                    group_id = get_global_group_id(worker,group)
+                    next_group = [obs for mate,obs in self._current_group_obs.get(group_id,{}).items()
+                                  if mate!=agent] if self._retain_training else ()
+                    self._direct_finish_segment(agent,endpoint,stored[0],next_group)
+                    continue
                 next_obs = stored[0].obs
                 group_id = get_global_group_id(worker, group)
                 next_group_obs = [
@@ -5371,7 +5570,7 @@ class ActorSession:
                 pass
 
         prepared_behaviors = set()
-        from bees_wan_transport import supports_prepared_poca, is_current_self_play_behavior
+        from bees_wan_transport import supports_prepared_poca, supports_full_team_returns, is_current_self_play_behavior
 
         full_team_returns = "--bees-full-team-returns" in (options.env_settings.env_args or [])
         manager_type = _compact_observation_manager_type(
@@ -5421,6 +5620,11 @@ class ActorSession:
                 **({
                     "versions": lambda: self.policy_versions,
                     "retain_training": hybrid_ratio is None or is_current_self_play_behavior(behavior_id),
+                    "direct_prepared": (behavior_id in prepared_behaviors
+                        and self.session.get("external_trajectory_buffers") is True
+                        and len(spec.observation_specs)==1
+                        and len(spec.observation_specs[0].shape)==1
+                        and supports_full_team_returns(trainer_settings)),
                     "record_discard": self._record_collector_discard,
                 } if full_team_returns else {}),
             )

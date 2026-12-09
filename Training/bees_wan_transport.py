@@ -2079,6 +2079,8 @@ class PreparedPocaTrajectory:
 
     @classmethod
     def from_trajectory(cls, trajectory):
+        if isinstance(trajectory,cls):
+            return trajectory
         last = trajectory.steps[-1]
         return cls(
             trajectory.agent_id, trajectory.behavior_id,
