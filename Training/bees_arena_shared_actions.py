@@ -680,12 +680,14 @@ class ActionMappings:
     def direct_transfer(self, torch, group):
         if not getattr(torch.version, "hip", None):
             return None
-        if self.dma is None:
-            self.dma = _HipActionDMA()
-        if not self.dma.available:
+        if self.dma is not None and not self.dma.available:
             return None
-        destinations = []
-        protected = set()
+        # A direct transfer is worthwhile when the entire cohort has one
+        # contiguous destination. Merge adjacent ranges before registration.
+        # For scattered arenas use the existing single pinned D2H transfer
+        # and CPU scatter: action rows are tiny, but each HIP submission
+        # consumes time on the sole GPU dispatcher.
+        destination = None
         base_row = 0
         for steps, _, _ in group:
             cursor = 0
@@ -694,17 +696,32 @@ class ActionMappings:
                     return None
                 if type(first) is not int or not 0 <= first <= first+end-start <= CAPACITY:
                     raise ValueError("Invalid direct action destination.")
-                memory = self.get(name, protected)
-                protected.add(memory)
-                if arena >= struct.unpack_from("<I", memory.mapping, 4)[0]:
-                    raise ValueError("Invalid direct action arena.")
                 offset = _offset(arena) + SLOT_HEADER + first * ROW_BYTES
-                destinations.append((memory, offset, base_row+start, end-start))
+                rows = end-start
+                if destination is None:
+                    destination = (name, arena, offset, base_row+start, rows)
+                else:
+                    old_name, old_arena, old_offset, old_start, old_rows = destination
+                    if (name != old_name or arena != old_arena
+                            or offset != old_offset + old_rows*ROW_BYTES
+                            or base_row+start != old_start+old_rows):
+                        return None
+                    destination = (name, arena, old_offset, old_start, old_rows+rows)
                 cursor = end
             if cursor != len(steps):
                 return None
             base_row += len(steps)
-        return self.dma.prepare(destinations, base_row)
+        if destination is None:
+            return None
+        name, arena, offset, start, rows = destination
+        memory = self.get(name)
+        if arena >= struct.unpack_from("<I", memory.mapping, 4)[0]:
+            raise ValueError("Invalid direct action arena.")
+        if self.dma is None:
+            self.dma = _HipActionDMA()
+        if not self.dma.available:
+            return None
+        return self.dma.prepare(((memory, offset, start, rows),), base_row)
 
     def write(self, steps, continuous, discrete):
         targets = getattr(steps, "_bees_shared_action_targets", ())
