@@ -5515,7 +5515,8 @@ def _build_poca_update_tensor_cache(optimizer, buffer, *, normalized_advantages=
     # columns. Assemble both concurrently without another observation copy.
     observation_future = observation_executor = None
     staged = getattr(buffer,"_bees_observation_chunks",None)
-    if (isinstance(buffer,_PocaPreparedUpdateBuffer) and not factorized_group_obs
+    if (isinstance(buffer,_PocaPreparedUpdateBuffer) and buffer._stock is None
+            and not factorized_group_obs
             and staged is not None and staged.rows==size
             and tuple(policy.behavior_spec.observation_specs[0].shape)==(BEES_OBSERVATION_SIZE,)):
         from mlagents.torch_utils import default_device
@@ -5525,10 +5526,15 @@ def _build_poca_update_tensor_cache(optimizer, buffer, *, normalized_advantages=
             if cpus>=8 and available is not None and available>=1024**3:
                 from bees_runtime_capacity import PocaExecutor
                 observation_executor = PocaExecutor()
-                observation_future = observation_executor.submit(staged.finish_segmented)
+                def finish_observations():
+                    started = time.perf_counter()
+                    result = staged.finish_segmented()
+                    return result,time.perf_counter()-started
+                observation_future = observation_executor.submit(finish_observations)
     if observation_future is None:
         prepared,current_obs,groupmate_obs = observation_cache()
 
+    numerical_started = time.perf_counter()
     try:
         chunks = getattr(buffer, "_bees_action_chunks", None)
         buffer._bees_action_chunks = None
@@ -5580,27 +5586,20 @@ def _build_poca_update_tensor_cache(optimizer, buffer, *, normalized_advantages=
                             for array in _poca_column_parts(part[1][key]))):
                 widths = [_poca_column_parts(chunks[0][1][key])[0].shape[1] for key in log_keys]
                 joined = np.empty((size,sum(widths)),dtype=np.float32)
-                def log_probability_spans():
-                    start = 0
+                offset = 0
+                for key,width in zip(log_keys,widths):
+                    arrays = []
                     for count,fields,_ in chunks:
-                        end = start+count
-                        offset = 0
-                        for key,width in zip(log_keys,widths):
-                            row = start
-                            for array in _poca_column_parts(fields[key]):
-                                stop = row+len(array)
-                                if stop>end:
-                                    raise RuntimeError("Staged log probability column length changed.")
-                                yield array,joined[row:stop,offset:offset+width]
-                                row = stop
-                            if row!=end:
-                                raise RuntimeError("Staged log probability column length changed.")
-                            offset += width
-                        start = end
-                from bees_native_observation_pack import copy_column_spans
-                if not copy_column_spans(log_probability_spans()):
-                    for array,destination in log_probability_spans():
-                        destination[:] = array
+                        columns = _poca_column_parts(fields[key])
+                        if sum(map(len,columns))!=count:
+                            raise RuntimeError("Staged log probability column length changed.")
+                        arrays.extend(columns)
+                    # NumPy accepts a strided output view. Write the final
+                    # joint matrix directly without per-trajectory ctypes
+                    # descriptors or an intermediate column allocation.
+                    np.concatenate(arrays,axis=0,out=joined[:,offset:offset+width],
+                                   casting="unsafe")
+                    offset += width
                 old_log_probs = torch.from_numpy(joined)
             else:
                 parts = [field_tensor(key,torch.float32) for key in log_keys]
@@ -5648,7 +5647,14 @@ def _build_poca_update_tensor_cache(optimizer, buffer, *, normalized_advantages=
                     torch.float32,
                 )
         if observation_future is not None:
-            prepared,current_obs,groupmate_obs = observation_cache(observation_future.result())
+            join_started = time.perf_counter()
+            result,union_seconds = observation_future.result()
+            wait_seconds = time.perf_counter()-join_started
+            prepared,current_obs,groupmate_obs = observation_cache(result)
+            print("[Bees PPO cache assembly] "
+                  f"observation_union_seconds={union_seconds:.6f} "
+                  f"numerical_seconds={join_started-numerical_started:.6f} "
+                  f"observation_join_wait_seconds={wait_seconds:.6f}",flush=True)
     finally:
         if observation_executor is not None:
             observation_executor.shutdown(wait=True)
