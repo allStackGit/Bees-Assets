@@ -18,6 +18,10 @@ def count(value):
     return value if type(value) is int and 0 <= value <= 10**12 else None
 
 
+SHIP_TYPES = frozenset(["barge","beacon","beehive","bumblebee","carpenterbee","carrier","cruiser","dreadnought","drone","factory","firebarge","flagship","frigate","gunship","honeybee","hornet","leafcutter","queen","scout","striker","warpgate","wasp","yellowjacket","humantarget"])
+SHIP_FIELDS = ["ships","survivors","lifetime_sum","shots","hits","completed_shots","near_misses","damage_dealt","damage_received","aim_samples","aim_error_sum"]
+
+
 class EpisodeMetrics:
     def __init__(self, root: Path):
         self.root = root
@@ -109,6 +113,24 @@ class EpisodeMetrics:
                         (unit != "count" or numerator <= denominator)):
                     add(name + "_sum", numerator, unit)
                     add(name + "_samples", denominator)
+
+            ship_types = data.get("ship_types")
+            if isinstance(ship_types, dict):
+                add("ship_type_episodes", 1)
+                for ship_type, row in ship_types.items():
+                    key = ship_type.lower()
+                    if key not in SHIP_TYPES or not isinstance(row, dict):
+                        continue
+                    values = {field: (number if field in ("lifetime_sum", "aim_error_sum") else count)(row.get(field))
+                              for field in SHIP_FIELDS}
+                    if any(value is None for value in values.values()) or values["survivors"] > values["ships"] or values["near_misses"] > values["completed_shots"]:
+                        continue
+                    prefix = "ship_" + key + "_"
+                    for field, value in values.items():
+                        add(prefix + field, value, "seconds" if field == "lifetime_sum" else "scalar" if field == "aim_error_sum" else "count")
+                    if values["ships"]:
+                        add(prefix + "matches", 1)
+                        add(prefix + "wins", int(outcome == side))
 
             combat = data.get("combat")
             if isinstance(combat, dict):

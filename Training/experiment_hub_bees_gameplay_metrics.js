@@ -45,7 +45,25 @@ for(const side of ['bee','human']) {
         nearest_known_enemy_within_nominal_range_rate:['nearest_known_enemy_within_range_sum','nearest_known_enemy_within_range_samples','ratio'],
     }))ratios[side+'_'+name]=[side+'_'+n,side+'_'+d,unit];
 }
-const RAW_KEYS=new Set(['epoch',...Object.values(counts),
+const SHIP_TYPES=["barge","beacon","beehive","bumblebee","carpenterbee","carrier","cruiser","dreadnought","drone","factory","firebarge","flagship","frigate","gunship","honeybee","hornet","leafcutter","queen","scout","striker","warpgate","wasp","yellowjacket","humantarget"];
+const SHIP_TYPE_METRICS=[];
+for(const side of ['bee','human'])for(const type of SHIP_TYPES) {
+    const prefix=side+'_ship_'+type+'_';
+    for(const name of ['ships','survivors','shots','hits','completed_shots','near_misses','damage_dealt','damage_received','matches','wins']) {
+        counts[prefix+name]=prefix+name;
+        SHIP_TYPE_METRICS.push(prefix+name);
+    }
+    for(const [name,n,d,unit] of [
+        ['hit_rate','hits','shots','ratio'],['near_miss_rate','near_misses','completed_shots','ratio'],
+        ['survival_rate','survivors','ships','ratio'],['mean_observed_lifetime_seconds','lifetime_sum','ships','seconds'],
+        ['win_rate','wins','matches','ratio'],['mean_aim_error_deg','aim_error_sum','aim_samples','scalar'],
+    ]) {
+        ratios[prefix+name]=[prefix+n,prefix+d,unit];
+        SHIP_TYPE_METRICS.push(prefix+name);
+    }
+}
+const isShipRaw=key=>/^(bee|human)_ship_/.test(key)&&!key.endsWith('_type_episodes');
+const RAW_KEYS=new Set(['epoch','bee_ship_type_episodes','human_ship_type_episodes',...Object.values(counts),
     ...Object.values(ratios).flatMap(([n,d])=>[n,d])]);
 const GAMEPLAY_METRICS=Object.freeze([...Object.keys(ratios),...Object.keys(counts)]);
 // Single launch-level bitmask matching RlEpisodeLogCategory in Unity.
@@ -53,13 +71,15 @@ const GAMEPLAY_METRICS=Object.freeze([...Object.keys(ratios),...Object.keys(coun
 // All presently supported gameplay metrics derive from outcome, combat
 // or aim/policy fields. A loss is an opposing win, excluding draws/timeouts.
 function gameplayLoggingMask(selection=null) {
-    const selected=selection===null?GAMEPLAY_METRICS:selection;
+    // Preserve the existing default cost; ship metrics are explicitly selected.
+    const selected=selection===null?GAMEPLAY_METRICS.filter(name=>!SHIP_TYPE_METRICS.includes(name)):selection;
     if(!Array.isArray(selected)||selected.some(name=>typeof name!=='string'))
         throw Error('Invalid Bees metric selection.');
     let mask=0;
     for(const name of selected) {
         if(!GAMEPLAY_METRICS.includes(name))continue;
         mask|=128;
+        if(SHIP_TYPE_METRICS.includes(name)){mask|=256;continue;}
         const metric=name.replace(/^(bee|human)_/,'');
         if(/^(shots|hits|hit_rate|miss|near_miss|completed_shots|missed_shots)/.test(metric))
             mask|=1; // Combat.
@@ -94,7 +114,8 @@ function pooledGameplayMetrics(sources,expected) {
         const present=values.filter(Boolean);
         if(!present.length||present.some(v=>v.unit!==present[0].unit))continue;
         // A worker without completed episodes contributes a genuine zero.
-        if(values.some((v,i)=>!v&&sources[i].metrics.bees_raw_episodes.value>0))continue;
+        if(values.some((v,i)=>!v&&sources[i].metrics.bees_raw_episodes.value>0&&
+            !(isShipRaw(key)&&sources[i].metrics[PREFIX+key.split('_')[0]+'_ship_type_episodes'])))continue;
         result[name]={value:present.reduce((sum,v)=>sum+v.value,0),unit:present[0].unit};
     }
     return result;
@@ -114,7 +135,8 @@ function intervalMetrics(current,previous=null) {
         const value=current[PREFIX+key];
         if(!value)return null;
         const old=previous?.[PREFIX+key];
-        if(previous&&!old&&previous.bees_raw_episodes?.value>0)return null;
+        if(previous&&!old&&previous.bees_raw_episodes?.value>0&&
+            !(isShipRaw(key)&&previous[PREFIX+key.split('_')[0]+'_ship_type_episodes']))return null;
         const n=value.value-(old?.value||0);
         return n>=0?n:null;
     };
@@ -154,4 +176,4 @@ function chartGameplayPoints(points) {
             break_before:point.break_before||Boolean(result.reset)};
     });
 }
-module.exports={GAMEPLAY_METRICS,gameplayLoggingMask,gameplayMetrics,withoutRaw,withoutGameplay,pooledGameplayMetrics,intervalMetrics,chartGameplayPoints};
+module.exports={GAMEPLAY_METRICS,SHIP_TYPE_METRICS,gameplayLoggingMask,gameplayMetrics,withoutRaw,withoutGameplay,pooledGameplayMetrics,intervalMetrics,chartGameplayPoints};

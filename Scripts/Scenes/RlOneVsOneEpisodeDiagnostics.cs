@@ -132,11 +132,26 @@ internal static class RlOneVsOneEpisodeDiagnostics
         internal int Damage;
     }
 
+    private sealed class ShipTypeCounters
+    {
+        internal long Ships, Shots, Hits, CompletedShots, NearMisses, DamageDealt, DamageReceived, AimSamples;
+        internal double AimErrorSum;
+    }
+
+    private sealed class ShipLifetime
+    {
+        internal ConfigData.ShipTypes Type;
+        internal float Started, Ended = -1f;
+    }
+
     private sealed class ArenaState
     {
         internal readonly Level Level;
         internal readonly int BeeSide;
         internal readonly int HumanSide;
+        // Allocated only when explicitly requested for managed training.
+        internal Dictionary<ConfigData.ShipTypes, ShipTypeCounters>[] TypeCounters;
+        internal Dictionary<long, ShipLifetime>[] Lifetimes;
         internal readonly Dictionary<long, RootShipRecord>[] RootShips =
         {
             new Dictionary<long, RootShipRecord>(),
@@ -255,6 +270,12 @@ internal static class RlOneVsOneEpisodeDiagnostics
             ConfigData.Configuration.BeeSide,
             ConfigData.Configuration.HumanSide);
         States[level] = state;
+        var options = RlOneVsOneTrainingBootstrap.OptionsFor(level);
+        if (options.MetricLoggingControlled && (options.EpisodeLogCategories & RlEpisodeLogCategory.ShipTypes) != 0)
+        {
+            state.TypeCounters = new[] { new Dictionary<ConfigData.ShipTypes, ShipTypeCounters>(), new Dictionary<ConfigData.ShipTypes, ShipTypeCounters>() };
+            state.Lifetimes = new[] { new Dictionary<long, ShipLifetime>(), new Dictionary<long, ShipLifetime>() };
+        }
         CaptureEnvironmentBaseline(state);
         RlOneVsOneCombatTelemetry.Begin(level);
 
@@ -318,6 +339,12 @@ internal static class RlOneVsOneEpisodeDiagnostics
             return;
         }
 
+        if (sourceState.TypeCounters != null)
+        {
+            TypeCountersFor(sourceState, targetIndex, target.ShipType).DamageReceived += appliedDamage;
+            if (sourceIndex != targetIndex)
+                TypeCountersFor(sourceState, sourceIndex, sourceShip.ShipType).DamageDealt += appliedDamage;
+        }
         if (sourceShip.Side != target.Side)
         {
             RlOneVsOneCombatTelemetry.RecordHit(sourceShip, target, appliedDamage);
@@ -360,6 +387,9 @@ internal static class RlOneVsOneEpisodeDiagnostics
         {
             return;
         }
+
+        if (state.TypeCounters != null)
+            TypeCountersFor(state, sideIndex, target.ShipType).DamageReceived += appliedDamage;
 
         if (string.Equals(source, "static_obstacle", StringComparison.Ordinal))
         {
@@ -546,6 +576,7 @@ internal static class RlOneVsOneEpisodeDiagnostics
             }
         }
         state.DeathCauses[sideIndex][victim.Id] = cause;
+        EndShipLifetime(state, sideIndex, victim.Id);
         state.LastDeathCause[sideIndex] = cause;
     }
 
@@ -768,6 +799,7 @@ internal static class RlOneVsOneEpisodeDiagnostics
             !state.DeathCauses[sideIndex].ContainsKey(target.Id))
         {
             state.DeathCauses[sideIndex][target.Id] = cause;
+            EndShipLifetime(state, sideIndex, target.Id);
             state.LastDeathCause[sideIndex] = cause;
         }
     }
@@ -798,6 +830,11 @@ internal static class RlOneVsOneEpisodeDiagnostics
             return;
         }
 
+        if (state.Lifetimes != null)
+        {
+            state.Lifetimes[sideIndex][ship.Id] = new ShipLifetime { Type = ship.ShipType, Started = state.Level.SimulationTime };
+            TypeCountersFor(state, sideIndex, ship.ShipType).Ships++;
+        }
         if (!ship.IsCarrierShip && !ship.IsMinionShip)
         {
             state.RootShips[sideIndex][ship.Id] = new RootShipRecord { Id = ship.Id, Type = ship.ShipType.ToString() };
@@ -805,6 +842,94 @@ internal static class RlOneVsOneEpisodeDiagnostics
         }
 
         state.ChildShipTypes[sideIndex][ship.Id] = ship.ShipType.ToString();
+    }
+
+    private static ShipTypeCounters TypeCountersFor(ArenaState state, int side, ConfigData.ShipTypes type)
+    {
+        var counters = state.TypeCounters[side];
+        if (!counters.TryGetValue(type, out ShipTypeCounters row))
+        {
+            row = new ShipTypeCounters();
+            counters.Add(type, row);
+        }
+        return row;
+    }
+
+    private static void EndShipLifetime(ArenaState state, int side, long id)
+    {
+        if (state.Lifetimes != null && state.Lifetimes[side].TryGetValue(id, out ShipLifetime ship) && ship.Ended < 0f)
+            ship.Ended = state.Level.SimulationTime;
+    }
+
+    internal static bool ShipTypeMetricsEnabled(Level level)
+    {
+        return TryGetState(level, out ArenaState state) && state.TypeCounters != null;
+    }
+
+    internal static void RecordTypeShot(Ship ship)
+    {
+        if (TryGetSideIndex(ship, out ArenaState state, out int side) && state.TypeCounters != null)
+            TypeCountersFor(state, side, ship.ShipType).Shots++;
+    }
+
+    internal static void RecordTypeProjectileHit(Ship ship)
+    {
+        if (TryGetSideIndex(ship, out ArenaState state, out int side) && state.TypeCounters != null)
+            TypeCountersFor(state, side, ship.ShipType).Hits++;
+    }
+
+    internal static void RecordTypeAim(Ship ship, float error)
+    {
+        if (TryGetSideIndex(ship, out ArenaState state, out int side) && state.TypeCounters != null)
+        {
+            var row = TypeCountersFor(state, side, ship.ShipType);
+            row.AimSamples++;
+            row.AimErrorSum += error;
+        }
+    }
+
+    internal static void RecordTypeResolvedShot(Level level, int side, ConfigData.ShipTypes type, bool nearMiss)
+    {
+        if (TryGetState(level, out ArenaState state) && state.TypeCounters != null)
+        {
+            var row = TypeCountersFor(state, side, type);
+            row.CompletedShots++;
+            if (nearMiss) row.NearMisses++;
+        }
+    }
+
+    internal static Dictionary<string, object> BuildShipTypeMetrics(Level level, int side)
+    {
+        var result = new Dictionary<string, object>();
+        if (!TryGetState(level, out ArenaState state) || state.TypeCounters == null) return result;
+        // Each tracked ship contributes once. Survivors are right-censored at episode end;
+        // a successful warp exit is not a destruction.
+        var survival = new Dictionary<ConfigData.ShipTypes, long>();
+        var lifetime = new Dictionary<ConfigData.ShipTypes, double>();
+        foreach (var pair in state.Lifetimes[side])
+        {
+            var ship = pair.Value;
+            state.DeathCauses[side].TryGetValue(pair.Key, out string cause);
+            survival.TryGetValue(ship.Type, out long alive);
+            survival[ship.Type] = alive + (cause == null || cause == "warp_return" ? 1 : 0);
+            lifetime.TryGetValue(ship.Type, out double seconds);
+            lifetime[ship.Type] = seconds + Mathf.Max(0f, (ship.Ended < 0f ? level.SimulationTime : ship.Ended) - ship.Started);
+        }
+        foreach (var pair in state.TypeCounters[side])
+        {
+            var row = pair.Value;
+            survival.TryGetValue(pair.Key, out long alive);
+            lifetime.TryGetValue(pair.Key, out double seconds);
+            result[pair.Key.ToString()] = new Dictionary<string, object>
+            {
+                ["ships"] = row.Ships, ["survivors"] = alive, ["lifetime_sum"] = seconds,
+                ["shots"] = row.Shots, ["hits"] = row.Hits,
+                ["completed_shots"] = row.CompletedShots, ["near_misses"] = row.NearMisses,
+                ["damage_dealt"] = row.DamageDealt, ["damage_received"] = row.DamageReceived,
+                ["aim_samples"] = row.AimSamples, ["aim_error_sum"] = row.AimErrorSum
+            };
+        }
+        return result;
     }
 
     private static bool TryGetSideIndex(Ship ship, out ArenaState state, out int sideIndex)

@@ -42,6 +42,11 @@ BEES_RAW_FIELDS = ["epoch", "episodes", "duration_sum", "bee_wins", "human_wins"
         "intercept_within_5_samples", "no_reachable_intercept_sum", "no_reachable_intercept_samples",
         "known_enemy_aim_change_sum", "known_enemy_aim_change_samples",
         "nearest_known_enemy_within_range_sum", "nearest_known_enemy_within_range_samples")
+] + [side + "_ship_type_episodes" for side in ("bee", "human")] + [
+    side + "_ship_" + ship_type + "_" + field
+    for side in ("bee", "human")
+    for ship_type in ["barge","beacon","beehive","bumblebee","carpenterbee","carrier","cruiser","dreadnought","drone","factory","firebarge","flagship","frigate","gunship","honeybee","hornet","leafcutter","queen","scout","striker","warpgate","wasp","yellowjacket","humantarget"]
+    for field in ["ships","survivors","lifetime_sum","shots","hits","completed_shots","near_misses","damage_dealt","damage_received","aim_samples","aim_error_sum","matches","wins"]
 ]
 SUFFIXES = {".json", ".jsonl", ".ndjson", ".csv", ".tsv", ".txt", ".log"}
 DENIED_PARTS = {
@@ -148,8 +153,8 @@ class SelectedObservationRows:
         self.rows = 0
 
     def _line(self, raw: bytes) -> None:
-        if len(raw) > 65536:
-            raise ValueError("Observation record exceeds 64 KiB")
+        if len(raw) > 512 * 1024:
+            raise ValueError("Observation record exceeds 512 KiB")
         if not raw:
             return
         row = json.loads(raw)
@@ -178,6 +183,8 @@ class SelectedObservationRows:
                         if previous is None or previous.get("episodes") == 0:
                             return raw[key] - (previous or {}).get(key, 0)
                         if key not in previous:
+                            if re.match(r'^(bee|human)_ship_', key) and previous.get(key.split('_')[0] + '_ship_type_episodes'):
+                                return raw[key]
                             return None
                         return raw[key] - previous[key]
                     self.gameplay_writer.writerow([self.parent_job_id, self.job_id,
@@ -215,8 +222,8 @@ class SelectedObservationRows:
             for line in lines[1:-1]:
                 self._line(line)
             self.pending = lines[-1]
-        if len(self.pending) > 65536:
-            raise ValueError("Observation line exceeds 64 KiB")
+        if len(self.pending) > 512 * 1024:
+            raise ValueError("Observation line exceeds 512 KiB")
 
     def finish(self) -> bool:
         # A concurrently active writer might leave a trailing incomplete row.

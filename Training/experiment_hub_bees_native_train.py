@@ -167,6 +167,7 @@ def verify_pinned_runtime(job: dict) -> None:
             raise ValueError("Training or evaluation source escaped the pinned runtime.")
 
 METRIC_LOGGING_FLAG = "--bees-metric-logging-mask="
+SHIP_TYPE_METRIC_BIT = 256
 _LEGACY_METRIC_LOG_FLAGS = frozenset("--rl-log-" + name for name in (
     "episodes", "combat", "aim", "aim-directions", "visibility", "environment", "rewards", "policy"
 ))
@@ -353,7 +354,7 @@ def inspect_job(filename: Path, *, evaluation_only=False) -> dict:
 
     if "metric_logging_mask" in job:
         mask = job["metric_logging_mask"]
-        if type(mask) is not int or not 0 <= mask <= 255 or (mask and not mask & 128):
+        if type(mask) is not int or not 0 <= mask <= 255 + SHIP_TYPE_METRIC_BIT or (mask and not mask & 128):
             raise ValueError("Invalid frozen Bees metric logging mask.")
     args = job["environment_args"]
     if not isinstance(args,list) or len(args) > 32 or any(

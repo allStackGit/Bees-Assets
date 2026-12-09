@@ -480,6 +480,7 @@ internal sealed class RlOneVsOneEpisodeCoordinator : MonoBehaviour
         }
 
         coordinator.RecordShipCombat(ship, sideIndex, 1, 0);
+        RlOneVsOneEpisodeDiagnostics.RecordTypeShot(ship);
         if (sideIndex == 0)
         {
             coordinator._beeShotsThisEpisode++;
@@ -1747,6 +1748,8 @@ internal sealed class RlOneVsOneEpisodeCoordinator : MonoBehaviour
         Level level, int sideIndex, RlEpisodeLogCategory categories)
     {
         var side = new Dictionary<string, object>();
+        if ((categories & RlEpisodeLogCategory.ShipTypes) != 0)
+            side["ship_types"] = RlOneVsOneEpisodeDiagnostics.BuildShipTypeMetrics(level, sideIndex);
         if ((categories & RlEpisodeLogCategory.Combat) != 0)
         {
             var combat = new Dictionary<string, object>

@@ -26,6 +26,8 @@ internal enum RlEpisodeLogCategory
     Environment = 1 << 4,
     Rewards = 1 << 5,
     Policy = 1 << 6,
+    // Separate managed-training category; bit 7 is the episode record switch.
+    ShipTypes = 1 << 8,
     All = Combat | Aim | AimDirections | Visibility | Environment | Rewards | Policy
 }
 
@@ -237,7 +239,7 @@ internal sealed class RlOneVsOneTrainingOptions
             else if (TryReadOption(argument, MetricLoggingMaskFlag, args, ref i, out value))
             {
                 int mask = ParseInt(value, MetricLoggingMaskFlag);
-                if (metricLoggingMask.HasValue || mask < 0 || mask > 255 ||
+                if (metricLoggingMask.HasValue || mask < 0 || mask > 511 ||
                     (mask != 0 && (mask & MetricEpisodeBit) == 0))
                 {
                     throw new ArgumentException("Invalid Bees metric logging mask.");
@@ -405,7 +407,7 @@ internal sealed class RlOneVsOneTrainingOptions
             int mask = metricLoggingMask.Value;
             options.MetricLoggingControlled = true;
             options.EpisodeLoggingEnabled = (mask & MetricEpisodeBit) != 0;
-            options.EpisodeLogCategories = (RlEpisodeLogCategory)(mask & (int)RlEpisodeLogCategory.All);
+            options.EpisodeLogCategories = (RlEpisodeLogCategory)(mask & (int)(RlEpisodeLogCategory.All | RlEpisodeLogCategory.ShipTypes));
         }
         options.ApplySampledRosterDefaults();
         options.Validate();

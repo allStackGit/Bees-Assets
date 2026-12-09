@@ -233,7 +233,7 @@ const DESIGN_FIELDS=Object.freeze([
 // Post-training benchmark suites are independent of PPO. The native runner
 // publishes these only after it has frozen the final ONNX checkpoint.
 
-const {GAMEPLAY_METRICS,gameplayLoggingMask}=require('./experiment_hub_bees_gameplay_metrics');
+const {GAMEPLAY_METRICS,SHIP_TYPE_METRICS,gameplayLoggingMask}=require('./experiment_hub_bees_gameplay_metrics');
 const METRICS=Object.freeze(['training_steps','training_steps_this_job','elapsed_training_seconds',
     'learner_progress_age_seconds','mean_group_reward','extrinsic_value_estimate','extrinsic_baseline_estimate',
     'ppo_updates_this_job','ppo_total_seconds','ppo_total_minibatches','ppo_update_seconds',
@@ -396,6 +396,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
     const gameplaySource=path.join(pinned.root,'bees_hub_episode_metrics.py');
     const gameplay=fs.readFileSync(runner,'utf8').includes('from bees_hub_episode_metrics import EpisodeMetrics')&&
         fs.existsSync(gameplaySource)&&fs.readFileSync(gameplaySource,'utf8').includes('bees_raw_epoch');
+    const shipTypeGameplay=gameplay&&runnerSource.includes('SHIP_TYPE_METRIC_BIT = 256');
     const evaluator=trustedFile(pinned.evaluator,'Frozen Bees benchmark evaluator');
     const evaluatorCore=trustedFile(pinned.evaluatorCore,'Frozen Bees evaluation runtime');
     const opponentScript=trustedFile(pinned.opponentScript,'Frozen Bees scripted opponent library');
@@ -745,7 +746,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
             ]:[])].map(field=>field.key==='evaluation_profile'&&designEvaluation
                 ?{...field,options:[...field.options,'design-v1']}:field.key==='envs'&&localCollectorPipeline
                 ?{...field,label:'Parallel Unity environments (0 = automatic)',min:0,max:512,default:0}:{...field}),
-            metric_catalog:{base:[...METRICS,...(gameplay?GAMEPLAY_METRICS:[])]}}},
+            metric_catalog:{base:[...METRICS,...(gameplay?GAMEPLAY_METRICS.filter(name=>shipTypeGameplay||!SHIP_TYPE_METRICS.includes(name)):[])]}}},
         gpu_verify_args(parameters,context) {
             const ids=context.gpu_pci_addresses||[context.gpu_pci_address];
             if(parameters?.device!=='cuda'||!Array.isArray(ids)||ids.length<1||ids.length>2||
@@ -1099,6 +1100,8 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
             if(!fs.readFileSync(runner,'utf8').includes('METRIC_LOGGING_FLAG = '))
                 throw Error('Activate a current Bees worker release with metric-controlled gameplay logging.');
             const metricLoggingMask=gameplayLoggingMask(context.metric_selection??null);
+            if((metricLoggingMask&256)&&!shipTypeGameplay)
+                throw Error('Per-ship training metrics require a rebuilt Bees Unity worker and current runtime release.');
             const parent=continuation(context,frozen);
             const monitor=context.evaluation_monitor,stop=context.evaluation_stop;
             const policy=monitor||stop;

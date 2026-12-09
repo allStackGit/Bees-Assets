@@ -324,6 +324,7 @@ internal static class RlOneVsOneCombatTelemetry
         {
             state.AimSamples[sideIndex]++;
             state.AimErrorDegrees[sideIndex] += errorDegrees;
+            RlOneVsOneEpisodeDiagnostics.RecordTypeAim(ship, errorDegrees);
             if (errorDegrees <= AccurateAimThresholdDegrees)
             {
                 state.AccurateAimSamples[sideIndex]++;
@@ -371,7 +372,8 @@ internal static class RlOneVsOneCombatTelemetry
             return;
         }
 
-        state.EnemyHitProjectiles[sideIndex].Add(projectile.RlRootProjectileId);
+        if (state.EnemyHitProjectiles[sideIndex].Add(projectile.RlRootProjectileId))
+            RlOneVsOneEpisodeDiagnostics.RecordTypeProjectileHit(projectile.Shooter);
         if (projectile.Shooter.ShipType == ConfigData.ShipTypes.Flagship)
         {
             state.FlagshipWeapons[sideIndex][

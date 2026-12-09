@@ -8,7 +8,8 @@ const crypto=require('node:crypto');
 const {gameplayMetrics,withoutRaw}=require('./experiment_hub_bees_gameplay_metrics');
 const path=require('node:path');
 const UUID=/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
-const MAX_RECORD_BYTES=65536;
+// A validated progress payload may itself be 256 KiB, plus resource metadata.
+const MAX_RECORD_BYTES=512*1024;
 const dirName='hub-observations-v1';
 
 class ObservationArchive {

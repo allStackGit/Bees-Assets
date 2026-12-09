@@ -15,6 +15,7 @@ internal static class RlProjectileNearMissTelemetry
     private sealed class Shot
     {
         internal int SideIndex;
+        internal Assets.Scripts.ConfigData.ShipTypes Type;
         internal int Active = 1;
         internal bool Contact;
         internal bool Near;
@@ -63,7 +64,7 @@ internal static class RlProjectileNearMissTelemetry
             projectile.Shooter.Side == arena.HumanSide ? 1 : -1;
         if (sideIndex >= 0 && !arena.Shots.ContainsKey(projectile.RlRootProjectileId))
         {
-            arena.Shots.Add(projectile.RlRootProjectileId, new Shot { SideIndex = sideIndex });
+            arena.Shots.Add(projectile.RlRootProjectileId, new Shot { SideIndex = sideIndex, Type = projectile.Shooter.ShipType });
             projectile.RlTrackShot = true;
             RlOneVsOneCombatTelemetry.RecordProjectileIntercept(projectile);
         }
@@ -183,6 +184,7 @@ internal static class RlProjectileNearMissTelemetry
 
         arena.Shots.Remove(projectile.RlRootProjectileId);
         arena.Completed[shot.SideIndex]++;
+        RlOneVsOneEpisodeDiagnostics.RecordTypeResolvedShot(projectile.Level, shot.SideIndex, shot.Type, !shot.Contact && shot.Near);
         if (!shot.Contact)
         {
             arena.Missed[shot.SideIndex]++;
