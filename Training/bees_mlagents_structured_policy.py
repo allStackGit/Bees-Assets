@@ -1644,10 +1644,9 @@ def prepare_packed_inference(policy, observations, *, compact=False, graph_bucke
             # Empty families have their own zero-row graph layout: no dummy
             # encoder, weapon, or attention work. Sparse nonempty families
             # retain a bounded geometric capacity and a zero sentinel.
-            capacity = min(batch_size*count+1, quantum)
-            while capacity <= len(active):
-                capacity *= 2
-            capacity = min(capacity,batch_size*count+1)
+            from bees_native_observation_pack import graph_family_capacity
+            capacity = graph_family_capacity(len(active),batch_size,count,quantum,
+                                             coarse=host_buffers is not None)
             padding = capacity-len(active)
         index_length = len(active)+padding
         if graph_buckets:

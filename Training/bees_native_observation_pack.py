@@ -602,6 +602,20 @@ def _graph_scratch(scratch,key,shape,dtype):
     return storage[:size].reshape(shape)
 
 
+def graph_family_capacity(active,batch,slots,quantum,*,coarse=False):
+    """Keep empty/low-density graphs cheap; coalesce high-density layouts."""
+    if not active:
+        return 0
+    limit=batch*slots+1
+    capacity=min(limit,quantum)
+    while capacity<=active:
+        # The first two buckets stay unchanged for sparse battles.
+        # Above them, a threefold step reduces shape combinations
+        # across independently populated families.
+        capacity*=3 if coarse and capacity>=2*quantum else 2
+    return min(capacity,limit)
+
+
 def _graph_destinations(families,batch,quantum,attention,meta,fixed_shapes,
                         action_mask,scratch):
     nf=len(families)
@@ -611,12 +625,7 @@ def _graph_destinations(families,batch,quantum,attention,meta,fixed_shapes,
     index_size=feature_size=0
     for f,(_,_,slots,width) in enumerate(families):
         active=int(meta[f,0])
-        capacity=0
-        if active:
-            capacity=min(batch*slots+1,quantum)
-            while capacity<=active:
-                capacity*=2
-            capacity=min(capacity,batch*slots+1)
+        capacity=graph_family_capacity(active,batch,slots,quantum,coarse=True)
         capacities.append(capacity)
         singleton.append(bool(meta[f,1]))
         dest[f]=(index_size,capacity,feature_size,-1,width)

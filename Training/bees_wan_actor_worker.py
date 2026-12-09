@@ -870,12 +870,15 @@ class _InferenceGraphCache:
         self.overflow = overflow
         _,total = torch.cuda.mem_get_info()
         lanes = min(4,max(1,total//(4*1024**3))) if concurrent and not overflow else 1
-        self.max_entries = 24 if overflow else 64+32*(lanes-1)
-        # Different graphs own independent static storage. Keep one
-        # aggregate cap for the cache; retain at least three quarters of
-        # device memory for other allocations.
-        self.max_reserved = min((8192 if lanes>1 else 4096)*1024**2,
-                                int(total/(4 if lanes>1 else 8)))
+        self.dedicated = concurrent and not overflow
+        self.max_entries = 24 if overflow else 384 if self.dedicated else 64
+        # A dedicated inference GPU can spend most of its VRAM on
+        # useful captures. The learner/overflow allocator keeps its
+        # original conservative reserved-memory limit.
+        self.max_reserved = (min(24*1024**3,3*total//4) if self.dedicated else
+                             min(4096*1024**2,total//8))
+        self.min_free = max(512*1024**2,total//8) if self.dedicated else (
+            (1024 if overflow else 512)*1024**2)
         if overflow:
             # Private graph pools consume reserved VRAM even when their
             # live tensor allocation is tiny. Use at most half of the
@@ -903,6 +906,8 @@ class _InferenceGraphCache:
         self.captures = self.replays = self.eager = self.failures = 0
         self.snapshot_reuses = 0
         self.evictions = self.memory_skips = self.admission_skips = 0
+        self.policy_discards = self.pressure_trims = 0
+        self.last_trim_access = -128
         self.accesses = 0
         self.last_used = {}
         self.capture_seconds = 0.0
@@ -924,6 +929,7 @@ class _InferenceGraphCache:
         for mapping in (self.entries, self.candidates):
             for key in tuple(mapping):
                 if key[0] == id(policy):
+                    self.policy_discards += int(mapping is self.entries)
                     del mapping[key]
                     self.last_used.pop(key,None)
 
@@ -943,15 +949,40 @@ class _InferenceGraphCache:
         layout=plan.layout if hasattr(plan,"layout") else plan[-1]
         return None if layout is None else (id(policy),layout)
 
+    def pressure(self):
+        """Distinguish reusable allocator reservation from live capture cost."""
+        cuda = self.torch.cuda
+        free,_ = cuda.mem_get_info()
+        allocated = cuda.memory_allocated() if self.dedicated else cuda.memory_reserved()
+        return len(self.entries)>=self.max_entries, allocated>=self.max_reserved, free<self.min_free
+
+    def cold_entries(self):
+        # A repeatedly requested miss may replace stale layouts, never
+        # a graph used within the recent working set. LRU order is
+        # maintained by every replay; policy identities remain exact.
+        age = max(256,2*len(self.entries))
+        return tuple(key for key in self.entries
+                     if self.accesses-self.last_used.get(key,self.accesses)>=age)
+
+    def can_trim(self, visits, pressure):
+        if not self.dedicated or visits<16 or self.accesses-self.last_trim_access<128:
+            return False
+        if self.entries and self.cold_entries():
+            return True
+        # Under physical pressure, allocator-only cached pages may
+        # suffice. Avoid repeatedly draining streams for an empty trim.
+        cuda = self.torch.cuda
+        return (pressure[2] and cuda.memory_reserved()-cuda.memory_allocated()
+                >=512*1024**2)
+
     def capture_due(self, policy, prepared):
         """A repeatedly used layout must not require an accidentally idle GPU."""
         key=self.prepared_key(policy,prepared)
-        if (key is None or key in self.entries or self.candidates.get(key,0)<7
-                or len(self.entries)>=self.max_entries
-                or self.torch.cuda.memory_reserved()>self.max_reserved):
+        visits=self.candidates.get(key,0)+1
+        if key is None or key in self.entries or visits<8:
             return False
-        free,_=self.torch.cuda.mem_get_info()
-        return free>=(1024 if self.overflow else 512)*1024**2
+        pressure=self.pressure()
+        return not any(pressure) or self.can_trim(visits,pressure)
 
     def synchronize(self):
         for stream in self.streams:
@@ -1035,27 +1066,23 @@ class _InferenceGraphCache:
         # Require repeated evidence before replacing a useful graph.
         visits = self.candidates.pop(key,0) + 1
         self.candidates[key] = visits
-        while len(self.candidates)>128:
+        while len(self.candidates)>max(128,self.max_entries*2):
             self.candidates.popitem(last=False)
-        pressure = (len(self.entries)>=self.max_entries
-                    or torch.cuda.memory_reserved()>self.max_reserved)
-        # Capture repeated layouts only while there is headroom. Never
-        # synchronize every inference stream or trim the allocator to
-        # admit a layout on the decision hot path.
-        if pressure:
-            self.admission_skips += 1
-            self.eager += 1
-            return forward(packed,masks),None
-        # torch.cuda.graph enters a capture scope that may synchronize
-        # the device and allocator. Never interrupt another live lane to
-        # capture a rare shape, or repeatedly capture after model churn.
+        # Capture or reclaim only at an execution boundary with no other
+        # in-flight graphs. First-use and rare shapes remain eager.
         if visits<8 or not self.capture_permitted:
             self.capture_busy_skips += int(visits>=8)
             self.eager += 1
             return forward(packed,masks),None
-        free,_ = torch.cuda.mem_get_info()
-        if free < (1024 if self.overflow else 512)*1024**2:
-            self.memory_skips += 1
+        pressure=self.pressure()
+        if any(pressure) and self.can_trim(visits,pressure):
+            self.trim_for_capture(pressure)
+            pressure=self.pressure()
+        if any(pressure):
+            if pressure[0] or pressure[1]:
+                self.admission_skips += 1
+            if pressure[2]:
+                self.memory_skips += 1
             self.eager += 1
             return forward(packed,masks),None
         graph = torch.cuda.CUDAGraph()
@@ -1089,29 +1116,32 @@ class _InferenceGraphCache:
         self.candidates.pop(key,None)
         return output,host
 
-    def needs_boundary_trim(self):
-        return (bool(self.entries) and any(v>=32 for v in self.candidates.values())
-                and (len(self.entries)>=self.max_entries
-                     or self.torch.cuda.memory_reserved()>self.max_reserved))
-
-    def trim_at_policy_boundary(self):
-        # All outstanding decisions have completed before the caller enters
-        # a model mutation boundary. Admit changing workload layouts by
-        # releasing cold captures here, not between live actions.
-        if not self.needs_boundary_trim():
-            return
-        count=max(1,len(self.entries)//8)
-        removed=0
-        for key in tuple(self.entries):
-            if count<=0 or self.accesses-self.last_used.get(key,0)<1024:
-                break
+    def trim_for_capture(self, pressure):
+        # Caller owns a drained execution boundary and the GPU lease.
+        # Reclaim just one LRU entry for a count cap; memory pressure
+        # may require a small batch of cold captures.
+        self.last_trim_access=self.accesses
+        self.pressure_trims+=1
+        count=max(1,len(self.entries)//8) if pressure[1] or pressure[2] else 1
+        cold=self.cold_entries()
+        for key in cold[:count]:
             del self.entries[key]
             self.last_used.pop(key,None)
             self.evictions+=1
-            removed+=1
-            count-=1
-        if removed:
+        # Only physical pressure requires returning cached pages to the
+        # driver. Entry-count pressure alone should not flush the allocator.
+        if pressure[2] or (pressure[1] and cold):
             self.torch.cuda.empty_cache()
+
+    def needs_boundary_trim(self):
+        if not self.dedicated or not self.candidates:
+            return False
+        pressure=self.pressure()
+        return any(pressure) and self.can_trim(max(self.candidates.values()),pressure)
+
+    def trim_at_policy_boundary(self):
+        if self.needs_boundary_trim():
+            self.trim_for_capture(self.pressure())
 
     def finish_timings(self):
         pending = []
@@ -1847,6 +1877,12 @@ def run_local_inference_owner(directory: Path) -> int:
             "graph_entries": len(graph_cache.entries) if graph_cache else 0,
             "graph_snapshot_reuses": graph_cache.snapshot_reuses if graph_cache else 0,
             "graph_evictions": graph_cache.evictions,
+            "graph_policy_discards": graph_cache.policy_discards,
+            "graph_pressure_trims": graph_cache.pressure_trims,
+            "graph_budget_bytes": graph_cache.max_reserved,
+            "graph_min_free_bytes": graph_cache.min_free,
+            "graph_entry_limit": graph_cache.max_entries,
+            "graph_candidate_entries": len(graph_cache.candidates),
             "graph_memory_skips": graph_cache.memory_skips,
             "graph_admission_skips": graph_cache.admission_skips,
             "graph_capture_busy_skips": graph_cache.capture_busy_skips,
