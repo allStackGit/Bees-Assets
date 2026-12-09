@@ -570,6 +570,24 @@ int pad_segmented_actions(const uint8_t *const *parts,const int64_t *sizes,
     return cursor==total;
 }
 
+/* Copy disjoint final-column spans without releasing and reacquiring
+ * the Python GIL once for every small trajectory. Sources are contiguous;
+ * destinations can be column slices of a wider final matrix. */
+void copy_column_spans(const uintptr_t *jobs,int64_t count) {
+    for (int64_t i=0;i<count;++i) {
+        const uintptr_t *d=jobs+5*i;
+        const uint8_t *src=(const uint8_t *)d[0];
+        uint8_t *dst=(uint8_t *)d[1];
+        const size_t rows=d[2],bytes=d[3],stride=d[4];
+        if (stride==bytes) {
+            memcpy(dst,src,rows*bytes);
+        } else {
+            for (size_t row=0;row<rows;++row)
+                memcpy(dst+row*stride,src+row*bytes,bytes);
+        }
+    }
+}
+
 /* One dispatcher call for the entire frozen action column. Each job
  * describes validated source arrays and a disjoint final destination. */
 int pad_action_jobs(const uintptr_t *jobs,int64_t count) {
@@ -741,6 +759,8 @@ def _library():
         native.pad_segmented_actions.restype=_INT
         native.pad_action_jobs.argtypes=[_PTR,_I64]
         native.pad_action_jobs.restype=_INT
+        native.copy_column_spans.argtypes=[_PTR,_I64]
+        native.copy_column_spans.restype=None
         native.retain_packed_action_rows.argtypes=[_PTR,_I64,_PTR,_PTR,_I64]
         native.retain_packed_action_rows.restype=_INT
         native.group_observation_plan.argtypes=[_PTR,_I64,_PTR,_I64,_PTR,
@@ -950,6 +970,39 @@ def pad_segmented_action_rows(table,indices,lengths,destination):
         for owner in np.unique(source):
             select = source==owner
             destination[pos,valid[select]] = parts[owner][local[logical[select]]]
+
+
+def copy_column_spans(jobs):
+    """Copy immutable contiguous sources into disjoint final output slices.
+
+    Callers own the output and retain every source until this call returns.
+    Unlike repeated NumPy assignment or concatenate, the native batch
+    relinquishes the GIL only once, even for thousands of short trajectories.
+    """
+    native = _library()
+    if native is None:
+        return False
+    descriptors = []
+    for source,destination in jobs:
+        if (type(source) is not np.ndarray or type(destination) is not np.ndarray
+                or source.ndim not in (1,2) or source.shape!=destination.shape
+                or source.dtype!=destination.dtype or source.dtype.hasobject
+                or not source.flags.c_contiguous or not destination.flags.writeable):
+            return False
+        rows = len(source)
+        if not rows or not source.size:
+            continue
+        row_bytes = source.dtype.itemsize*(source.shape[1] if source.ndim==2 else 1)
+        stride = destination.strides[0]
+        if (stride<row_bytes or (source.ndim==2
+                and destination.strides[1]!=source.dtype.itemsize)):
+            return False
+        descriptors.append((source.ctypes.data,destination.ctypes.data,
+                            rows,row_bytes,stride))
+    if descriptors:
+        packed = np.asarray(descriptors,dtype=np.uintp)
+        native.copy_column_spans(packed.ctypes.data,len(packed))
+    return True
 
 
 def pad_action_jobs(jobs):
