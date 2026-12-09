@@ -2276,6 +2276,23 @@ def _merge_agent_buffers(buffers, *, critic_only=False, prepared_group_actions=N
     return merged
 
 
+class _PocaIndexedGroupChunk:
+    """Keep indexed team actions until the actual critic/update destination exists."""
+    def __init__(self,array,lengths):
+        self.array,self.lengths = array,lengths
+        self.maximum = int(lengths.max(initial=0))
+
+    def __len__(self):
+        return self.maximum
+
+    @property
+    def row_shape(self):
+        return self.array.shape[1:]
+
+    def write(self,destination):
+        self.array.write_padded(self.lengths,destination)
+
+
 def _poca_merge_group_action_chunks(chunks, key, size, dtype):
     """Combine position-major typed group arrays with stock zero padding."""
     import numpy as np
@@ -2286,12 +2303,17 @@ def _poca_merge_group_action_chunks(chunks, key, size, dtype):
     maximum = max(map(len,groups),default=0)
     if maximum==0:
         return ()
-    shape = next(array.shape[1:] for group in groups for array in group)
+    first = next(group for group in groups if len(group))
+    shape = first.row_shape if isinstance(first,_PocaIndexedGroupChunk) else first[0].shape[1:]
+    def valid(group,count):
+        if isinstance(group,_PocaIndexedGroupChunk):
+            return (group.row_shape==shape and len(group.lengths)==count
+                    and group.array.dtype==np.dtype(dtype))
+        return all(array.shape[1:]==shape and len(array)==count for array in group)
     if (sum(part[0] for part in chunks)!=size or
-            not all(all(array.shape[1:]==shape and len(array)==part[0]
-                        for array in group) for group,part in zip(groups,chunks))):
+            not all(valid(group,part[0]) for group,part in zip(groups,chunks))):
         return None
-    if len(groups)==1:
+    if len(groups)==1 and not isinstance(groups[0],_PocaIndexedGroupChunk):
         return tuple(np.ascontiguousarray(array,dtype=dtype) for array in groups[0])
     # Every live entry is overwritten. Zero only missing group positions
     # instead of clearing the entire padded allocation first.
@@ -2299,8 +2321,13 @@ def _poca_merge_group_action_chunks(chunks, key, size, dtype):
     start = 0
     for group,part in zip(groups,chunks):
         end = start+part[0]
-        for position,array in enumerate(group):
-            packed[position,start:end] = array
+        if isinstance(group,_PocaIndexedGroupChunk):
+            # The native writer accepts a position-major row slice of
+            # the final allocation. No per-trajectory padded intermediate.
+            group.write(packed[:len(group),start:end])
+        else:
+            for position,array in enumerate(group):
+                packed[position,start:end] = array
         if len(group)<maximum:
             packed[len(group):,start:end].fill(0)
         start = end
@@ -4687,9 +4714,7 @@ def _prepare_poca_action_chunk(buffer):
                     # storage with one native assignment, preserving row order.
                     writer = getattr(array,"write_padded",None)
                     if writer is not None and array.dtype==np.dtype(dtype):
-                        padded = np.empty((maximum,rows,*array.shape[1:]),dtype=dtype)
-                        writer(lengths,padded)
-                        grouped[key] = tuple(padded)
+                        grouped[key] = _PocaIndexedGroupChunk(array,lengths)
                         continue
                     padded = np.zeros((maximum,rows,*array.shape[1:]),dtype=dtype)
                     if coordinates is None or not np.array_equal(coordinates[0],lengths):

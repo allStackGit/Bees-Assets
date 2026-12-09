@@ -483,7 +483,7 @@ int retain_mapped_blocks(const uint8_t *const *records, int64_t n,
 int pad_indexed_actions(const uint8_t *table,int64_t table_rows,
                         const int32_t *indices,int64_t index_count,
                         const int32_t *lengths,int64_t rows,int64_t maximum,
-                        int64_t row_bytes,uint8_t *out) {
+                        int64_t row_bytes,int64_t position_stride,uint8_t *out) {
     int64_t cursor=0;
     for (int64_t row=0;row<rows;++row) {
         const int64_t count=lengths[row];
@@ -491,10 +491,10 @@ int pad_indexed_actions(const uint8_t *table,int64_t table_rows,
         for (int64_t pos=0;pos<count;++pos) {
             const int64_t source=indices[cursor++];
             if (source<0 || source>=table_rows) return 0;
-            memcpy(out+(pos*rows+row)*row_bytes,table+source*row_bytes,(size_t)row_bytes);
+            memcpy(out+pos*position_stride+row*row_bytes,table+source*row_bytes,(size_t)row_bytes);
         }
         for (int64_t pos=count;pos<maximum;++pos)
-            memset(out+(pos*rows+row)*row_bytes,0,(size_t)row_bytes);
+            memset(out+pos*position_stride+row*row_bytes,0,(size_t)row_bytes);
     }
     return cursor==index_count;
 }
@@ -586,7 +586,7 @@ def _library():
         native.bitmap_block_fill.restype=_INT
         native.retain_mapped_blocks.argtypes=[_PTR,_I64,_I64,_PTR,_I64,_PTR,_PTR,_PTR]
         native.retain_mapped_blocks.restype=_INT
-        native.pad_indexed_actions.argtypes=[_PTR,_I64,_PTR,_I64,_PTR,_I64,_I64,_I64,_PTR]
+        native.pad_indexed_actions.argtypes=[_PTR,_I64,_PTR,_I64,_PTR,_I64,_I64,_I64,_I64,_PTR]
         native.pad_indexed_actions.restype=_INT
         native.compact_focal_moments.argtypes=[_PTR,_PTR,_PTR,_PTR,_I64,
                                              _PTR,_PTR,_I64,_I64,_PTR,_PTR]
@@ -680,16 +680,26 @@ def pad_indexed_action_rows(table,indices,lengths,destination):
     """One native gather, with exact zero padding and no intermediate table."""
     rows = len(lengths)
     maximum = destination.shape[0]
-    if (table.ndim!=2 or indices.dtype!=np.int32 or lengths.dtype!=np.int32
+    if (table.ndim!=2 or indices.ndim!=1 or lengths.ndim!=1
+            or indices.dtype!=np.int32 or lengths.dtype!=np.int32
             or destination.shape!=(maximum,rows,table.shape[1])
-            or destination.dtype!=table.dtype
-            or not all(a.flags.c_contiguous for a in (table,indices,lengths,destination))):
+            or destination.dtype!=table.dtype or not destination.flags.writeable
+            or not all(a.flags.c_contiguous for a in (table,indices,lengths))):
         raise ValueError("Invalid indexed action gather layout.")
+    if not maximum or not rows:
+        if len(indices):
+            raise ValueError("Invalid empty indexed action gather.")
+        return
+    row_bytes = table.shape[1]*table.dtype.itemsize
+    if (destination.strides[2]!=table.dtype.itemsize
+            or destination.strides[1]!=row_bytes
+            or destination.strides[0]<rows*row_bytes):
+        raise ValueError("Invalid indexed action destination strides.")
     native = _library()
     if native is not None:
         if not native.pad_indexed_actions(table.ctypes.data,len(table),indices.ctypes.data,
                     len(indices),lengths.ctypes.data,rows,maximum,
-                    table.shape[1]*table.dtype.itemsize,destination.ctypes.data):
+                    row_bytes,destination.strides[0],destination.ctypes.data):
             raise ValueError("Invalid indexed action gather extent.")
         return
     destination.fill(0)
