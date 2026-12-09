@@ -221,8 +221,12 @@ class ArenaRpcServicer:
 
 def mapped_observation_reference(row):
     import struct
-    from bees_arena_shared_actions import OBSERVATION_ROW_BYTES, OBSERVATION_SLOT_BYTES
+    from bees_arena_shared_actions import OBSERVATION_ROW_BYTES, OBSERVATION_SLOT_BYTES, OBS_CHUNK_ROWS
     offset = int(row["reference"])
+    if int(row["flags"]) & 16:
+        if offset>=OBS_CHUNK_ROWS:
+            raise ArenaProtocolError("Invalid indexed mapped observation row.")
+        return struct.pack("<4sII",b"BSI1",offset,0)
     size = OBSERVATION_ROW_BYTES
     if int(row["flags"]) & 8:
         count,offset = offset>>22,offset&((1<<22)-1)

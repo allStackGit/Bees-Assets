@@ -98,13 +98,13 @@ const VECTOR=`
         // Only the explicitly opted-in Bees 7743-float sensor uses this
         // representation. Logical zero runs advance the cursor without
         // writing data. Keep original float bits, including negative zero.
-        internal delegate System.IntPtr BeesReserve(out int capacity);
+        internal delegate System.IntPtr BeesReserve(out int capacity, out System.IntPtr positions);
         internal static BeesReserve BeesReserveMapped;
-        internal static System.Action<System.IntPtr,int,int> BeesReleaseMapped;
+        internal static System.Action<System.IntPtr,System.IntPtr,int> BeesReleaseMapped;
         internal static VectorSensor BeesEligibleSensor;
         private bool m_BeesSparse;
         private int m_BeesCursor, m_BeesBlocks, m_BeesLastBlock, m_BeesCapacity;
-        private System.IntPtr m_BeesMapped;
+        private System.IntPtr m_BeesMapped, m_BeesPositions;
 
         [UnityEngine.Scripting.Preserve]
         public unsafe void BeesBeginSparseObservation()
@@ -114,13 +114,17 @@ const VECTOR=`
                 m_ObservationSpec.Shape[0] != 7743 || m_Observations.Count != 0 ||
                 m_BeesSparse)
                 return;
-            var address = BeesReserveMapped(out int capacity);
+            var address = BeesReserveMapped(out int capacity, out var positions);
             if (address == System.IntPtr.Zero) return;
             m_BeesMapped = address;
+            m_BeesPositions = positions;
             m_BeesCapacity = capacity;
-            uint* header = (uint*)address.ToPointer();
-            header[0] = 0x324f4242u; // BBO2
-            for (int i = 1; i < 9; ++i) header[i] = 0;
+            if (positions == System.IntPtr.Zero)
+            {
+                uint* header = (uint*)address.ToPointer();
+                header[0] = 0x324f4242u; // legacy BBO2
+                for (int i = 1; i < 9; ++i) header[i] = 0;
+            }
             m_BeesSparse = true;
             m_BeesCursor = m_BeesBlocks = 0;
             m_BeesLastBlock = -1;
@@ -163,7 +167,7 @@ const VECTOR=`
             if (bits == 0) { ++m_BeesCursor; return; }
             int block = position >> 5;
             byte* header = (byte*)m_BeesMapped.ToPointer();
-            int* values = (int*)(header + 36);
+            int* values = (int*)(m_BeesPositions == System.IntPtr.Zero ? header + 36 : header);
             if (block != m_BeesLastBlock)
             {
                 // A nearly dense row or a full arena slot takes the
@@ -175,7 +179,10 @@ const VECTOR=`
                     return;
                 }
                 m_BeesLastBlock = block;
-                header[4 + (block >> 3)] |= (byte)(1 << (block & 7));
+                if (m_BeesPositions == System.IntPtr.Zero)
+                    header[4 + (block >> 3)] |= (byte)(1 << (block & 7));
+                else
+                    ((ushort*)m_BeesPositions.ToPointer())[m_BeesBlocks] = (ushort)block;
                 int start = m_BeesBlocks++ * 32;
                 for (int i = 0; i < 32; ++i) values[start+i] = 0;
             }
@@ -183,9 +190,11 @@ const VECTOR=`
             ++m_BeesCursor;
         }
 
-        internal bool BeesTryGetMappedBlocks(out System.IntPtr address, out int count, out int capacity)
+        internal bool BeesTryGetMappedBlocks(out System.IntPtr address, out System.IntPtr positions,
+            out int count, out int capacity)
         {
             address = m_BeesMapped;
+            positions = m_BeesPositions;
             count = m_BeesBlocks;
             capacity = m_BeesCapacity;
             return m_BeesSparse && m_BeesCursor == 7743;
@@ -196,7 +205,7 @@ const VECTOR=`
             // The remote request has consumed this sensor. No subsequent
             // reader may borrow a published arena's overwriteable memory.
             m_BeesSparse = false;
-            m_BeesMapped = System.IntPtr.Zero;
+            m_BeesMapped = m_BeesPositions = System.IntPtr.Zero;
         }
 
         private unsafe void BeesMaterialize()
@@ -205,19 +214,24 @@ const VECTOR=`
             if (BeesReleaseMapped == null)
                 throw new System.InvalidOperationException("Mapped observation owner has closed.");
             byte* header = (byte*)m_BeesMapped.ToPointer();
-            float* values = (float*)(header + 36);
+            float* values = (float*)(m_BeesPositions == System.IntPtr.Zero ? header + 36 : header);
             m_Observations.Clear();
             for (int i = 0; i < m_BeesCursor; i++) m_Observations.Add(0f);
             int source = 0;
             for (int block = 0; block < (m_BeesCursor + 31) / 32; block++)
             {
-                if ((header[4 + (block >> 3)] & (1 << (block & 7))) == 0) continue;
+                if (m_BeesPositions == System.IntPtr.Zero)
+                {
+                    if ((header[4 + (block >> 3)] & (1 << (block & 7))) == 0) continue;
+                }
+                else if (source / 32 >= m_BeesBlocks ||
+                    ((ushort*)m_BeesPositions.ToPointer())[source / 32] != block) continue;
                 int stop = System.Math.Min(m_BeesCursor, block * 32 + 32);
                 for (int i = block * 32; i < stop; i++)
                     m_Observations[i] = values[source++];
                 source += 32 - (stop - block * 32);
             }
-            BeesReleaseMapped(m_BeesMapped,m_BeesCapacity,0);
+            BeesReleaseMapped(m_BeesMapped,m_BeesPositions,m_BeesCapacity);
             BeesCommitMapped();
         }
 `;
@@ -274,6 +288,9 @@ const RPC=`
             internal bool PublishedObservations;
             internal System.IO.MemoryStream SideChannels;
             internal int SharedObservationCursor;
+            internal uint IndexedObservationToken;
+            internal bool IndexedObservationReserved;
+            internal System.IO.MemoryMappedFiles.MemoryMappedViewAccessor IndexedObservationView;
             internal int MappedRowCount;
             internal int MappedVendorRows;
         }
@@ -352,7 +369,11 @@ const RPC=`
             m_BeesMappedReplyBytes = new byte[BeesReplyBytes];
             m_BeesMappedControl = true;
             VectorSensor.BeesReserveMapped = BeesReserveObservation;
-            VectorSensor.BeesReleaseMapped = (address, capacity, used) => BeesFinishObservation(address, capacity, used);
+            VectorSensor.BeesReleaseMapped = (address, positions, capacity) =>
+            {
+                if (positions == IntPtr.Zero) BeesFinishObservation(address, capacity, 0);
+                else BeesFinishIndexedObservation(address, positions, capacity, 0, false);
+            };
             m_BeesActionView.Write(20,1);
         }
 
@@ -363,13 +384,71 @@ const RPC=`
                 BeesObservationBase + (long)arena * BeesObservationSlotBytes + offset);
         }
 
-        private IntPtr BeesReserveObservation(out int capacity)
+        private const int BeesChunkRows = 512;
+        private const int BeesChunkBlocks = 8192;
+        private const int BeesChunkOffsets = 64;
+        private const int BeesChunkPositions = BeesChunkOffsets + (BeesChunkRows + 1) * 8;
+        private const int BeesChunkValues = (BeesChunkPositions + BeesChunkBlocks * 2 + 63) & ~63;
+        private const int BeesChunkBytes = BeesChunkValues + (BeesChunkBlocks + 1) * 128;
+
+        private unsafe byte* BeesIndexedBase(BeesArenaOutput output)
+        {
+            return (byte*)(output.IndexedObservationView.SafeMemoryMappedViewHandle
+                .DangerousGetHandle().ToInt64() + output.IndexedObservationView.PointerOffset);
+        }
+
+        private void BeesRefreshObservationChunk(BeesArenaOutput output)
+        {
+            long descriptor = BeesControlOffset(m_BeesCaptureArena) + 48;
+            uint token = m_BeesActionView.ReadUInt32(descriptor + 12);
+            if (token == output.IndexedObservationToken) return;
+            if (output.IndexedObservationReserved)
+                throw new InvalidOperationException("Observation chunk changed during a reservation.");
+            output.IndexedObservationView?.Dispose();
+            output.IndexedObservationView = null;
+            output.IndexedObservationToken = token;
+            if (token == 0) return;
+            uint pid = m_BeesActionView.ReadUInt32(descriptor);
+            uint fd = m_BeesActionView.ReadUInt32(descriptor + 4);
+            uint offset = m_BeesActionView.ReadUInt32(descriptor + 8);
+            try
+            {
+                using (var file = System.IO.MemoryMappedFiles.MemoryMappedFile.CreateFromFile(
+                    "/proc/" + pid + "/fd/" + fd, System.IO.FileMode.Open, null, 0,
+                    System.IO.MemoryMappedFiles.MemoryMappedFileAccess.ReadWrite))
+                    output.IndexedObservationView = file.CreateViewAccessor(offset, BeesChunkBytes,
+                        System.IO.MemoryMappedFiles.MemoryMappedFileAccess.ReadWrite);
+            }
+            catch (Exception ex) when (ex is System.IO.IOException || ex is UnauthorizedAccessException)
+            {
+                UnityEngine.Debug.LogWarning("Bees direct observation mapping unavailable: " + ex.Message);
+            }
+        }
+
+        private unsafe IntPtr BeesReserveObservation(out int capacity, out IntPtr positions)
         {
             capacity = 0;
+            positions = IntPtr.Zero;
             if (!m_BeesMappedControl || m_BeesCaptureArena < 0 ||
                 m_BeesTaggedFrames.ContainsKey(m_BeesCaptureArena))
                 return IntPtr.Zero;
             var output = m_BeesArenaOutputs[m_BeesCaptureArena];
+            BeesRefreshObservationChunk(output);
+            if (output.IndexedObservationView != null)
+            {
+                if (output.IndexedObservationReserved) return IntPtr.Zero;
+                byte* source = BeesIndexedBase(output);
+                uint* header = (uint*)source;
+                if (header[0] != 0x31434f42u || header[1] != output.IndexedObservationToken ||
+                    header[2] > BeesChunkRows || header[3] > BeesChunkBlocks)
+                    throw new InvalidOperationException("Invalid direct observation chunk.");
+                if (header[2] == BeesChunkRows || header[3] == BeesChunkBlocks)
+                    return IntPtr.Zero;
+                capacity = Math.Min((BeesObservationWidth + 31) / 32, BeesChunkBlocks - (int)header[3]);
+                positions = new IntPtr(source + BeesChunkPositions + (int)header[3] * 2);
+                output.IndexedObservationReserved = true;
+                return new IntPtr(source + BeesChunkValues + (int)header[3] * 128);
+            }
             int first = (output.SharedObservationCursor + 3) & ~3;
             int available = BeesObservationSlotBytes - first;
             if (available < 36) return IntPtr.Zero;
@@ -379,6 +458,32 @@ const RPC=`
                                 (available - 36) / 128);
             output.SharedObservationCursor = first + 36 + capacity * 128;
             return BeesObservationAddress(m_BeesCaptureArena, first);
+        }
+
+        private unsafe int BeesFinishIndexedObservation(IntPtr address, IntPtr positions,
+            int capacity, int count, bool commit)
+        {
+            if (m_BeesCaptureArena < 0 || m_BeesTaggedFrames.ContainsKey(m_BeesCaptureArena))
+                throw new InvalidOperationException("Indexed observation has no capture owner.");
+            var output = m_BeesArenaOutputs[m_BeesCaptureArena];
+            if (!output.IndexedObservationReserved || output.IndexedObservationView == null)
+                throw new InvalidOperationException("Indexed observation reservation expired.");
+            byte* source = BeesIndexedBase(output);
+            uint* header = (uint*)source;
+            int row = checked((int)header[2]), used = checked((int)header[3]);
+            if (row >= BeesChunkRows || used > BeesChunkBlocks || count < 0 ||
+                count > capacity || count > BeesChunkBlocks - used ||
+                address != new IntPtr(source + BeesChunkValues + used * 128) ||
+                positions != new IntPtr(source + BeesChunkPositions + used * 2))
+                throw new InvalidOperationException("Invalid indexed observation reservation.");
+            if (commit)
+            {
+                ((long*)(source + BeesChunkOffsets))[row + 1] = used + count;
+                header[3] = (uint)(used + count);
+                header[2] = (uint)(row + 1);
+            }
+            output.IndexedObservationReserved = false;
+            return row;
         }
 
         private int BeesFinishObservation(IntPtr address, int capacity, int used)
@@ -440,11 +545,20 @@ const RPC=`
                 return false;
             uint reference;
             uint encoding = 0;
-            if (vector.BeesTryGetMappedBlocks(out var address, out int count, out int capacity))
+            if (vector.BeesTryGetMappedBlocks(out var address, out var positions,
+                out int count, out int capacity))
             {
-                int first = BeesFinishObservation(address, capacity, 36 + count * 128);
-                reference = (uint)first | ((uint)count << 22);
-                encoding = 8u;
+                if (positions != IntPtr.Zero)
+                {
+                    reference = (uint)BeesFinishIndexedObservation(address, positions, capacity, count, true);
+                    encoding = 16u;
+                }
+                else
+                {
+                    int first = BeesFinishObservation(address, capacity, 36 + count * 128);
+                    reference = (uint)first | ((uint)count << 22);
+                    encoding = 8u;
+                }
                 vector.BeesCommitMapped();
             }
             else
@@ -503,6 +617,8 @@ const RPC=`
             writer.Write(vendorSize);
             output.MappedRowCount = 0;
             output.MappedVendorRows = 0;
+            // An abandoned sensor reservation never committed a row.
+            output.IndexedObservationReserved = false;
             long offset = BeesControlOffset(arena);
             m_BeesActionView.Write(offset + 32, 0UL);
             m_BeesActionView.Write(offset, epoch);
@@ -582,6 +698,8 @@ const RPC=`
         {
             if (m_BeesMappedControl)
             {
+                foreach (var output in m_BeesArenaOutputs.Values)
+                    output.IndexedObservationView?.Dispose();
                 VectorSensor.BeesReserveMapped = null;
                 VectorSensor.BeesReleaseMapped = null;
                 VectorSensor.BeesEligibleSensor = null;
@@ -1103,6 +1221,8 @@ const RPC=`
                     BeesArenaApplyControls(m_BeesResetReply);
                 m_BeesResetReply = null;
                 m_BeesResetArenas.Clear();
+                foreach (var output in m_BeesArenaOutputs.Values)
+                    output.IndexedObservationView?.Dispose();
                 m_BeesArenaOutputs.Clear();
                 m_BeesGlobalOutput = null;
                 m_LastActionsReceived.Clear();

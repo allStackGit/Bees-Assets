@@ -279,8 +279,8 @@ static void mapped_copy(float *out, const float *row, const int16_t *lookup,
 /* Source parts are dense spans or single aligned BBO2 sparse block rows.
  * The scratch lookup indexes the original data; no dense or entity array
  * is created between Unity and the pinned graph allocation. */
-int dense_graph_scan(const float *const *src, const int64_t *counts,
-                     const int64_t *encodings, int nparts, int64_t width,
+int dense_graph_scan(const float *const *src, const uint16_t *const *positions,
+                     const int64_t *counts, const int64_t *encodings, int nparts, int64_t width,
                      const int64_t *families, int nf, int64_t weapon_start,
                      int64_t weapon_end, int64_t weapon_stride, int64_t *meta,
                      uint64_t *masks, int16_t *lookups) {
@@ -296,20 +296,31 @@ int dense_graph_scan(const float *const *src, const int64_t *counts,
             if (encodings[p]>=0) {
                 int64_t blocks=(width+31)/32;
                 const uint8_t *header=(const uint8_t *)src[p];
-                if (counts[p]!=1 || blocks>256 || memcmp(header,"BBO2",4)!=0)
-                    return 0;
+                if (counts[p]!=1 || blocks>256) return 0;
                 lookup=lookups+row*blocks;
-                int16_t index=0;
-                for (int64_t i=0; i<256; ++i) {
-                    int present=(header[4+(i>>3)]>>(i&7))&1;
-                    if (i>=blocks) {
-                        if (present) return 0;
-                        continue;
+                if (positions[p]) {
+                    for (int64_t i=0;i<blocks;++i) lookup[i]=-1;
+                    int64_t previous=-1;
+                    for (int64_t i=0;i<encodings[p];++i) {
+                        int64_t block=positions[p][i];
+                        if (block<=previous || block>=blocks) return 0;
+                        lookup[block]=(int16_t)i;
+                        previous=block;
                     }
-                    lookup[i]=present?index++:-1;
+                } else {
+                    if (memcmp(header,"BBO2",4)!=0) return 0;
+                    int16_t index=0;
+                    for (int64_t i=0; i<256; ++i) {
+                        int present=(header[4+(i>>3)]>>(i&7))&1;
+                        if (i>=blocks) {
+                            if (present) return 0;
+                            continue;
+                        }
+                        lookup[i]=present?index++:-1;
+                    }
+                    if (index!=encodings[p]) return 0;
+                    v=(const float *)(header+36);
                 }
-                if (index!=encodings[p]) return 0;
-                v=(const float *)(header+36);
             }
             for (int f=0; f<nf; ++f) {
                 const int64_t *d=families+3*f;
@@ -333,8 +344,8 @@ int dense_graph_scan(const float *const *src, const int64_t *counts,
     return 1;
 }
 
-void dense_graph_fill(const float *const *src, const int64_t *counts,
-                      const int64_t *encodings, int nparts, int64_t width,
+void dense_graph_fill(const float *const *src, const uint16_t *const *positions,
+                      const int64_t *counts, const int64_t *encodings, int nparts, int64_t width,
                       const int64_t *families, int nf, int64_t batch,
                       const uint64_t *masks, const int16_t *lookups,
                       const int64_t *dest, const int64_t *ranges, int nr,
@@ -352,7 +363,7 @@ void dense_graph_fill(const float *const *src, const int64_t *counts,
             const float *v=src[p]+r*width;
             const int16_t *lookup=NULL;
             if (encodings[p]>=0) {
-                v=(const float *)((const uint8_t *)src[p]+36);
+                if (!positions[p]) v=(const float *)((const uint8_t *)src[p]+36);
                 lookup=lookups+row*((width+31)/32);
             }
             for (int f=0; f<nf; ++f) {
@@ -683,10 +694,10 @@ def _library():
         native.graph_fill.restype=None
         native.graph_fixed.argtypes=[_PTR,_PTR,_INT,_INT,_I64,_PTR,_PTR]
         native.graph_fixed.restype=None
-        native.dense_graph_scan.argtypes=[_PTR,_PTR,_PTR,_INT,_I64,_PTR,_INT,
+        native.dense_graph_scan.argtypes=[_PTR,_PTR,_PTR,_PTR,_INT,_I64,_PTR,_INT,
                                          _I64,_I64,_I64,_PTR,_PTR,_PTR]
         native.dense_graph_scan.restype=_INT
-        native.dense_graph_fill.argtypes=[_PTR,_PTR,_PTR,_INT,_I64,_PTR,_INT,_I64,
+        native.dense_graph_fill.argtypes=[_PTR,_PTR,_PTR,_PTR,_INT,_I64,_PTR,_INT,_I64,
                                          _PTR,_PTR,_PTR,_PTR,_INT,_I64,_I64,_PTR,_PTR,_PTR,_PTR]
         native.dense_graph_fill.restype=None
         native.scalar_blocks.argtypes=[_PTR,_PTR,_PTR,_I64,_I64,_I64,
@@ -1218,9 +1229,19 @@ def prepare_mapped_graph_parts(parts, *, width, families, ranges, batch, quantum
     native=_library()
     if native is None or not parts or weapon_stride<=0:
         return None
+    from bees_arena_shared_actions import IndexedObservationRow
     counts_list=[]
     encodings_list=[]
     for a in parts:
+        if isinstance(a,IndexedObservationRow):
+            pos,val = a.positions,a.values
+            if (pos.ndim!=1 or pos.dtype!=np.uint16 or val.dtype!=np.float32
+                    or val.shape!=(len(pos),32) or len(pos)>(width+31)//32
+                    or not all(x.flags.c_contiguous and x.flags.aligned for x in (pos,val))):
+                return None
+            counts_list.append(1)
+            encodings_list.append(len(pos))
+            continue
         if (not isinstance(a,np.ndarray) or not a.flags.c_contiguous
                 or not a.flags.aligned or not len(a)):
             return None
@@ -1249,10 +1270,13 @@ def prepare_mapped_graph_parts(parts, *, width, families, ranges, batch, quantum
     encodings=_graph_scratch(scratch,"mapped_encodings",(len(parts),),np.int64)
     encodings[:]=encodings_list
     lookups=_graph_scratch(scratch,"mapped_lookups",(n,(width+31)//32),np.int16)
-    sources=(_PTR*len(parts))(*(part.ctypes.data for part in parts))
+    sources=(_PTR*len(parts))(*((part.values if isinstance(part,IndexedObservationRow) else part).ctypes.data
+                               for part in parts))
+    positions=(_PTR*len(parts))(*(part.positions.ctypes.data if isinstance(part,IndexedObservationRow) else 0
+                                 for part in parts))
     meta=_graph_scratch(scratch,"meta",(nf,2),np.int64)
     masks=_graph_scratch(scratch,"dense_masks",(n,nf),np.uint64)
-    if not native.dense_graph_scan(sources,counts.ctypes.data,encodings.ctypes.data,
+    if not native.dense_graph_scan(sources,positions,counts.ctypes.data,encodings.ctypes.data,
             len(parts),width,descriptors.ctypes.data,nf,weapon_start,weapon_end,weapon_stride,
             meta.ctypes.data,masks.ctypes.data,lookups.ctypes.data):
         return None
@@ -1266,7 +1290,7 @@ def prepare_mapped_graph_parts(parts, *, width, families, ranges, batch, quantum
     indices,features=pinned(index_size,feature_size+mask_size)
     iv,fv=indices.numpy(),features.numpy()
     cursors=_graph_scratch(scratch,"cursors",(nf,),np.int64)
-    native.dense_graph_fill(sources,counts.ctypes.data,encodings.ctypes.data,
+    native.dense_graph_fill(sources,positions,counts.ctypes.data,encodings.ctypes.data,
         len(parts),width,descriptors.ctypes.data,nf,batch,masks.ctypes.data,
         lookups.ctypes.data,dest.ctypes.data,fixed_ranges.ctypes.data,len(ranges),
         self_weapon_start,faction_start,fixed_dest.ctypes.data,iv.ctypes.data,

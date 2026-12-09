@@ -44,6 +44,14 @@ MAGIC = b"BAM8"
 OBSERVATION_REFERENCE = b"BSO1"
 OBSERVATION_WIDTH = 7743
 OBSERVATION_ROW_BYTES = OBSERVATION_WIDTH * 4
+# Existing learner block-column layout in one collector allocation.
+OBS_CHUNK_ROWS = 512
+OBS_CHUNK_BLOCKS = 8192
+OBS_CHUNK_OFFSETS = 64
+OBS_CHUNK_POSITIONS = OBS_CHUNK_OFFSETS + (OBS_CHUNK_ROWS+1)*8
+OBS_CHUNK_VALUES = (OBS_CHUNK_POSITIONS + OBS_CHUNK_BLOCKS*2 + 63)&~63
+OBS_CHUNK_BYTES = OBS_CHUNK_VALUES + (OBS_CHUNK_BLOCKS+1)*128
+INDEXED_OBSERVATION_REFERENCE = b"BSI1"
 NAME = re.compile(r"arena-actions-[a-zA-Z0-9_]+")
 ENV = "BEES_ARENA_ACTION_MEMORY"
 
@@ -87,10 +95,31 @@ def _offset(arena):
     return HEADER + arena * SLOT_BYTES
 
 
+class IndexedObservationRow:
+    """Borrowed learner-native row, not a second numerical representation."""
+    ndim = 1
+
+    def __init__(self,positions,values):
+        self.positions,self.values = positions,values
+
+    @property
+    def nbytes(self):
+        return self.positions.nbytes+self.values.nbytes
+
+    def dense(self):
+        from bees_wan_transport import CollectorBlockObservation,_BlockWireObservationBacking
+        backing = _BlockWireObservationBacking(OBSERVATION_WIDTH,
+            np.array([0,len(self.positions)],dtype=np.int64),self.positions,self.values)
+        out = np.empty((1,OBSERVATION_WIDTH),dtype=np.float32)
+        CollectorBlockObservation(backing,0).copy_into(out[0])
+        return out
+
+
 class ActionMemory:
     def __init__(self, path, mapping, *, owned=False):
         self.path, self.mapping, self.owned = Path(path), mapping, owned
         self._acknowledged = False
+        self._observation_chunks = {}
 
     @classmethod
     def create(cls, directory, arena_count):
@@ -284,6 +313,50 @@ class ActionMemory:
                                 buffer=self.mapping, offset=start+first)
                      for first,count in spans)
 
+    def set_observation_chunk(self,arena,descriptor):
+        # The collector calls this while the matching arena is parked.
+        _offset(arena)
+        struct.pack_into("<IIII",self.mapping,CONTROL_BASE+arena*CONTROL_SLOT_BYTES+48,
+                         *(descriptor if descriptor is not None else (0,0,0,0)))
+
+    def indexed_observation(self,arena,reference):
+        import fcntl
+        if len(reference)!=24 or reference[:4]!=INDEXED_OBSERVATION_REFERENCE:
+            raise ValueError("Invalid indexed observation reference.")
+        _,pid,fd,offset,token,row = struct.unpack("<4sIIIII",reference)
+        if not pid or not token or row>=OBS_CHUNK_ROWS or offset%64:
+            raise ValueError("Invalid indexed observation extent.")
+        key = (pid,fd,offset,token)
+        cached = self._observation_chunks.get(arena)
+        if cached is None or cached[0]!=key:
+            source = os.open(f"/proc/{pid}/fd/{fd}",os.O_RDONLY|os.O_CLOEXEC)
+            try:
+                info = os.fstat(source)
+                seals = fcntl.F_SEAL_SEAL|fcntl.F_SEAL_SHRINK|fcntl.F_SEAL_GROW
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid()
+                        or offset+OBS_CHUNK_BYTES>info.st_size
+                        or fcntl.fcntl(source,fcntl.F_GET_SEALS)&seals!=seals):
+                    raise ValueError("Invalid shared observation chunk backing.")
+                base = offset//mmap.PAGESIZE*mmap.PAGESIZE
+                delta = offset-base
+                view = mmap.mmap(source,delta+OBS_CHUNK_BYTES,access=mmap.ACCESS_READ,offset=base)
+            finally:
+                os.close(source)
+            cached = (key,view,delta)
+            # Existing ndarray views keep an older mapping alive until
+            # the entire inference preparation wave has finished.
+            self._observation_chunks[arena] = cached
+        _,view,delta = cached
+        magic,version,count,used = struct.unpack_from("<4sIII",view,delta)
+        if magic!=b"BOC1" or version!=token or not row<count<=OBS_CHUNK_ROWS or used>OBS_CHUNK_BLOCKS:
+            raise ValueError("Indexed observation ownership changed.")
+        lo,hi = struct.unpack_from("<qq",view,delta+OBS_CHUNK_OFFSETS+row*8)
+        if not 0<=lo<=hi<=used or hi-lo>(OBSERVATION_WIDTH+31)//32:
+            raise ValueError("Invalid indexed observation row.")
+        positions = np.ndarray(hi-lo,dtype="<u2",buffer=view,offset=delta+OBS_CHUNK_POSITIONS+lo*2)
+        values = np.ndarray((hi-lo,32),dtype="<f4",buffer=view,offset=delta+OBS_CHUNK_VALUES+lo*128)
+        return IndexedObservationRow(positions,values)
+
     def observation_parts(self,arena,references):
         _offset(arena)
         if arena >= struct.unpack_from("<I",self.mapping,4)[0]:
@@ -293,6 +366,12 @@ class ActionMemory:
         parts=[]
         dense=[]
         for ref in references:
+            if isinstance(ref,bytes) and ref[:4]==INDEXED_OBSERVATION_REFERENCE:
+                if dense:
+                    parts.extend(self.dense_observation_parts(arena,dense))
+                    dense.clear()
+                parts.append(self.indexed_observation(arena,ref))
+                continue
             if (not isinstance(ref,bytes) or len(ref)!=12 or ref[:4]!=OBSERVATION_REFERENCE):
                 raise ValueError("Invalid mapped observation reference.")
             offset,size=struct.unpack_from("<II",ref,4)
@@ -312,6 +391,7 @@ class ActionMemory:
         return tuple(parts)
 
     def close(self):
+        self._observation_chunks.clear()
         self.mapping.close()
         if self.owned:
             Path(str(self.path)+".notify").unlink(missing_ok=True)
@@ -352,8 +432,9 @@ class MappedArenaRequest:
             cursor += size
         if (cursor != stop or len(set(self.names)) != names or
                 np.any(self.rows["behavior"] < 0) or np.any(self.rows["behavior"] >= names)
-                or np.any(self.rows["flags"] & ~np.uint32(15))
+                or np.any(self.rows["flags"] & ~np.uint32(31))
                 or np.any((self.rows["flags"] & 12)==12)
+                or np.any(((self.rows["flags"] & 16)!=0)&((self.rows["flags"] & 12)!=0))
                 or np.any(self.rows["mask_count"] > 64)):
             raise ArenaProtocolError("Invalid mapped arena agent records.")
         self.side_channel = data[cursor:cursor+side_bytes]
@@ -538,7 +619,7 @@ class MappedLocalDecisions:
             # Only legacy or graph-disabled evaluation materializes the
             # vendor dense ABI. The normal mapped graph reads blocks in place.
             from bees_lightweight_unity_communicator import _PackedArenaObservations
-            parts=tuple(part if part.ndim==2 else
+            parts=tuple(part if part.ndim==2 else part.dense() if isinstance(part,IndexedObservationRow) else
                         _PackedArenaObservations.from_rows((("compact",part),)).unpack()[0]
                         for part in parts)
         # The native packer consumes the original mapped row spans. It

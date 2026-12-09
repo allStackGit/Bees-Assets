@@ -164,7 +164,7 @@ class _PackedArenaObservations:
     @classmethod
     def from_protos(cls, observations):
         import numpy as np
-        from bees_arena_shared_actions import OBSERVATION_REFERENCE
+        from bees_arena_shared_actions import OBSERVATION_REFERENCE,INDEXED_OBSERVATION_REFERENCE
 
         rows = []
         shared = False
@@ -173,7 +173,7 @@ class _PackedArenaObservations:
                 data = obs.compressed_data
                 if obs.compression_type != 0 or tuple(obs.shape) != (cls.WIDTH,):
                     raise ValueError("Invalid compact arena observation.")
-                if data[:4] == OBSERVATION_REFERENCE:
+                if data[:4] in (OBSERVATION_REFERENCE,INDEXED_OBSERVATION_REFERENCE):
                     if len(data) != 12:
                         raise ValueError("Invalid shared observation descriptor.")
                     shared = True
@@ -318,9 +318,10 @@ class _SharedArenaObservations:
     def mapped_references(self):
         import struct
         from bees_arena_shared_actions import OBSERVATION_ROW_BYTES
-        if all(kind=="shared" and (struct.unpack_from("<I",data,8)[0]==OBSERVATION_ROW_BYTES
+        if all(kind=="shared" and (data[:4]==b"BSI1"
+                or (data[:4]==b"BSO1" and (struct.unpack_from("<I",data,8)[0]==OBSERVATION_ROW_BYTES
                 or (36<=struct.unpack_from("<I",data,8)[0]<OBSERVATION_ROW_BYTES
-                    and (struct.unpack_from("<I",data,8)[0]-36)%128==0))
+                    and (struct.unpack_from("<I",data,8)[0]-36)%128==0))))
                for kind,data in self.rows):
             return tuple(data for _,data in self.rows)
         return None
@@ -394,19 +395,41 @@ class _SharedArenaObservations:
 
 def _restore_arena_observations(payload, memory=None, boundary=None, inference_only=(),
                                 store=None, worker=None, stored_behaviors=()):
-    result, _, _ = payload
+    result, _, stats = payload
+    identity = (worker,boundary.arena) if memory is not None and boundary is not None else None
+    producer = store.accept_boundary(identity) if store is not None and identity is not None else None
     for behavior,(decision,terminal) in result.items():
         for steps in (decision,terminal):
             packed = {}
             for index, matrix in enumerate(steps.obs):
                 if isinstance(matrix,_SharedArenaObservations):
                     references = matrix.mapped_references()
-                    if behavior in inference_only and references and memory is not None:
+                    indexed = any(kind=="shared" and data[:4]==b"BSI1" for kind,data in matrix.rows)
+                    if indexed:
+                        if producer is None:
+                            raise RuntimeError("Indexed observation arrived without its producer allocation.")
+                        from itertools import groupby
+                        retained = []
+                        for direct,group in groupby(matrix.rows,
+                                key=lambda row:row[0]=="shared" and row[1][:4]==b"BSI1"):
+                            rows = tuple(group)
+                            if direct:
+                                retained.extend(producer.producer_row(data) for _,data in rows)
+                            else:
+                                _,fallback = _SharedArenaObservations(rows).unpack(
+                                    memory,boundary,store if behavior in stored_behaviors else None,identity)
+                                retained.extend(fallback)
+                        steps.obs[index] = _RetainedObservationBatch(retained)
+                        packed[index] = retained
+                        if references:
+                            references = tuple(producer.inference_reference(ref) if ref[:4]==b"BSI1" else ref
+                                               for ref in references)
+                    elif behavior in inference_only and references and memory is not None:
                         steps.obs[index] = _InferenceOnlyObservationBatch(matrix,memory,boundary,len(steps))
                     else:
                         steps.obs[index], packed[index] = matrix.unpack(
                             memory,boundary,store if behavior in stored_behaviors else None,
-                            (worker,boundary.arena))
+                            identity)
                     if steps is decision and len(steps.obs)==1 and references:
                         steps._bees_mapped_observations = (
                             memory.path.name,boundary.arena,references)
@@ -414,10 +437,13 @@ def _restore_arena_observations(payload, memory=None, boundary=None, inference_o
                     steps.obs[index], packed[index] = matrix.unpack()
             if packed:
                 steps._bees_received_blocks = packed
+    if store is not None and identity is not None:
+        store.finish_boundary(identity,memory,stats)
     return payload
 
 
-def decode_arena_step_packet(name, payload, shared, generation, arena_count, action_memory=None):
+def decode_arena_step_packet(name, payload, shared, generation, arena_count, action_memory=None,
+                             inference_only=(),store=None,worker=None,stored_behaviors=()):
     """Collector-side decode, retaining independent trajectory-owned arrays."""
     from bees_arena_rpc import ArenaBoundary, MAX_ARENAS
 
@@ -431,7 +457,8 @@ def decode_arena_step_packet(name, payload, shared, generation, arena_count, act
         raise RuntimeError("Invalid or retired arena step identity.")
     if name == "ARENA_STEP":
         result, = body
-        return boundary, _restore_arena_observations(result, action_memory, boundary)
+        return boundary, _restore_arena_observations(result, action_memory, boundary,
+            inference_only,store,worker,stored_behaviors)
 
     metadata, descriptors = body
     slot_bytes = (_STEP_SHARED_BYTES // arena_count) & ~7
@@ -447,7 +474,8 @@ def decode_arena_step_packet(name, payload, shared, generation, arena_count, act
         buffers = [bytearray(source[start+offset:start+offset+size])
                    for offset, size in descriptors]
     return boundary, _restore_arena_observations(
-        pickle.loads(metadata, buffers=buffers), action_memory, boundary)
+        pickle.loads(metadata, buffers=buffers), action_memory, boundary,
+        inference_only,store,worker,stored_behaviors)
 
 
 def _install_native_float_observations(shared_writer=None, *, tagged=False):
@@ -1161,7 +1189,9 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0):
                                 worker_id,self.stored_behaviors)
                         else:
                             boundary, frame = decode_arena_step_packet(
-                                kind, packet, current[1], generation, arena_count,memory)
+                                kind, packet, current[1], generation, arena_count,memory,
+                                self.inference_only_behaviors,self.observation_store,
+                                worker_id,self.stored_behaviors)
                         decoded.append(ArenaStepResponse(EnvironmentCommand.STEP, worker_id,
                                            StepResponse(*frame), boundary, generation))
                     self.local.extend(decoded[1:])

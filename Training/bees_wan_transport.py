@@ -1897,7 +1897,8 @@ def _typed_observation_reductions(payload, *, typed_fields=False, local_blocks=F
         if len(rows)<2:
             continue
         if (local_blocks and storage is not None and storage.reusable
-                and all(type(row) is CollectorStoredObservation for row in rows)):
+                and all(type(row) is CollectorStoredObservation and not row.chunk.producer_active
+                        for row in rows)):
             # Freeze only the chunks referenced by this upload. Their
             # original block arrays are authoritative; the wire holds a
             # narrow logical-row map, never a consolidated value table.
@@ -3967,7 +3968,7 @@ class CollectorObservationChunk:
     ROWS = 512
     BLOCKS = 8192
 
-    def __init__(self,width,storage):
+    def __init__(self,width,storage,*,producer_token=0):
         import threading
         import numpy as np
         self.lock = threading.Lock()
@@ -3976,11 +3977,78 @@ class CollectorObservationChunk:
         self.metadata_prepared = False
         self.storage = storage
         self.count = self.used = 0
-        offsets = storage.empty(self.ROWS+1,dtype=np.int64)
-        positions = storage.empty(self.BLOCKS,dtype=np.uint16)
-        values = storage.empty((self.BLOCKS+1,32),dtype=np.float32)
+        self.producer_active = bool(producer_token)
+        self.producer_descriptor = None
+        self.producer_first = 0
+        if producer_token:
+            import os,struct
+            from bees_arena_shared_actions import (OBS_CHUNK_BYTES,OBS_CHUNK_ROWS,
+                OBS_CHUNK_BLOCKS,OBS_CHUNK_OFFSETS,OBS_CHUNK_POSITIONS,OBS_CHUNK_VALUES)
+            if width!=7743 or (self.ROWS,self.BLOCKS)!=(OBS_CHUNK_ROWS,OBS_CHUNK_BLOCKS):
+                raise ValueError("Incompatible direct observation chunk ABI.")
+            raw = storage.empty(OBS_CHUNK_BYTES,dtype=np.uint8)
+            descriptor = storage.describe(memoryview(raw))
+            if descriptor is None:
+                raise OSError("Direct observation chunk requires shared storage.")
+            fd,_,offset = descriptor
+            if not 0<=offset<=0xffffffff:
+                raise OSError("Direct observation chunk offset exceeds ABI.")
+            self.producer_raw = raw
+            self.producer_descriptor = (os.getpid(),fd,offset,producer_token)
+            raw[:64].fill(0)
+            struct.pack_into("<4sIII",raw,0,b"BOC1",producer_token,0,0)
+            offsets = np.ndarray(self.ROWS+1,dtype=np.int64,buffer=raw,offset=OBS_CHUNK_OFFSETS)
+            positions = np.ndarray(self.BLOCKS,dtype=np.uint16,buffer=raw,offset=OBS_CHUNK_POSITIONS)
+            values = np.ndarray((self.BLOCKS+1,32),dtype=np.float32,buffer=raw,offset=OBS_CHUNK_VALUES)
+        else:
+            offsets = storage.empty(self.ROWS+1,dtype=np.int64)
+            positions = storage.empty(self.BLOCKS,dtype=np.uint16)
+            values = storage.empty((self.BLOCKS+1,32),dtype=np.float32)
         offsets[0] = 0
         self.backing = _BlockWireObservationBacking(width,offsets,positions,values)
+
+    def accept_producer_boundary(self):
+        """The arena is parked. Only the newly committed rows need validation."""
+        import numpy as np
+        import struct
+        magic,token,count,used = struct.unpack_from("<4sIII",self.producer_raw)
+        if (not self.producer_active or magic!=b"BOC1"
+                or token!=self.producer_descriptor[3]
+                or not self.count<=count<=self.ROWS
+                or not self.used<=used<=self.BLOCKS):
+            raise ValueError("Invalid producer observation extent.")
+        b = self.backing
+        boundaries = b.offsets[self.count:count+1]
+        positions = b.positions[self.used:used]
+        values = b.values[self.used:used]
+        blocks = (b.width+31)//32
+        if (boundaries[0]!=self.used or boundaries[-1]!=used
+                or np.any(boundaries[1:]<boundaries[:-1])
+                or np.any(np.diff(boundaries)>blocks)
+                or (len(positions) and positions.max()>=blocks)
+                or not np.isfinite(values).all()):
+            raise ValueError("Invalid committed producer observation.")
+        resets = np.flatnonzero(positions[1:]<=positions[:-1])+self.used+1
+        if len(resets) and not np.array_equal(boundaries[np.searchsorted(boundaries,resets)],resets):
+            raise ValueError("Unordered producer observation blocks.")
+        if b.width%32 and np.any(values[positions==blocks-1,b.width%32:].view(np.uint32)):
+            raise ValueError("Nonzero producer observation padding.")
+        self.producer_first = self.count
+        self.count,self.used = count,used
+
+    def producer_row(self,reference):
+        import struct
+        magic,index,reserved = struct.unpack("<4sII",reference)
+        if magic!=b"BSI1" or reserved or not self.producer_first<=index<self.count:
+            raise ValueError("Observation reference is outside the committed boundary.")
+        return CollectorStoredObservation(self,index)
+
+    def inference_reference(self,reference):
+        import struct
+        magic,index,reserved = struct.unpack("<4sII",reference)
+        if magic!=b"BSI1" or reserved or not self.producer_first<=index<self.count:
+            raise ValueError("Inference reference is outside the committed boundary.")
+        return struct.pack("<4sIIIII",magic,*self.producer_descriptor,index)
 
     def append(self,records,counts):
         from bees_native_observation_pack import retain_mapped_bitmap_rows
@@ -4023,6 +4091,8 @@ class CollectorObservationChunk:
     def seal(self):
         with self.lock:
             if self.table is None:
+                if self.producer_active:
+                    raise RuntimeError("Cannot seal a Unity-owned observation chunk.")
                 b = self.backing
                 b.values[self.used].fill(0)
                 self.table = _restore_verified_block_observation_table(
@@ -4046,11 +4116,62 @@ class CollectorObservationStore:
     def __init__(self,storage):
         self.storage = storage
         self.chunks = {}
+        self.producers = {}
+        self.previous_producers = {}
+        self.producer_serial = 0
+        self.producer_disabled = set()
 
     def retire(self,worker):
         for key in tuple(self.chunks):
             if key[0]==worker:
                 del self.chunks[key]
+        for key in tuple(self.producers):
+            if key[0]==worker:
+                chunk = self.producers.pop(key)
+                chunk.producer_active = False
+                chunk.seal()
+        for key in tuple(self.previous_producers):
+            if key[0]==worker:
+                del self.previous_producers[key]
+        self.producer_disabled = {key for key in self.producer_disabled if key[0]!=worker}
+
+    def accept_boundary(self,identity):
+        # The preceding inference request cannot still read a boundary
+        # after Unity has produced its successor.
+        self.previous_producers.pop(identity,None)
+        chunk = self.producers.get(identity)
+        if chunk is not None:
+            first = chunk.count
+            chunk.accept_producer_boundary()
+            with self.storage.lock:
+                self.storage.observation_retained_rows += chunk.count-first
+        return chunk
+
+    def finish_boundary(self,identity,memory,stats):
+        import struct
+        # Startup, vendor-only and WAN configurations retain their
+        # existing observation protocol.
+        if not struct.unpack_from("<I",memory.mapping,20)[0]:
+            return
+        chunk = self.producers.get(identity)
+        team_end = any(key.startswith("Bees/FullTeamReturns/End/") for key in stats)
+        if chunk is not None and (chunk.count==chunk.ROWS or
+                chunk.BLOCKS-chunk.used<(7743+31)//32 or (chunk.count and team_end)):
+            # End-of-battle trajectories are published only after this
+            # boundary. No future Unity write can touch a sealed chunk.
+            chunk.producer_active = False
+            chunk.seal()
+            self.previous_producers[identity] = self.producers.pop(identity)
+            chunk = None
+        if chunk is None and identity not in self.producer_disabled:
+            self.producer_serial += 1
+            try:
+                chunk = CollectorObservationChunk(7743,self.storage,producer_token=self.producer_serial)
+            except (OSError,MemoryError):
+                self.producer_disabled.add(identity)
+            else:
+                self.producers[identity] = chunk
+        memory.set_observation_chunk(identity[1],None if chunk is None else chunk.producer_descriptor)
 
     def retain_dense(self,identity,width,parts):
         result = []
