@@ -2331,7 +2331,119 @@ def _poca_merge_group_action_chunks(chunks, key, size, dtype):
         if len(group)<maximum:
             packed[len(group):,start:end].fill(0)
         start = end
-    return tuple(packed)
+    return packed
+
+
+def _poca_compact_group_action_cache(chunks,size,counts):
+    """Retain one numerical action table and one joint membership lookup.
+
+    The local collector already published indexed team actions. Do not
+    expand every focal/groupmate combination into the frozen PPO cache.
+    Preserve the legacy padded path when indexed storage is not smaller,
+    when action/group observation membership differs, or for older workers.
+    """
+    import numpy as np
+    from mlagents.torch_utils import torch
+    from mlagents.trainers.buffer import BufferKey
+    from bees_wan_transport import _IndexedActionRows,_SegmentedActionTable
+    from bees_native_observation_pack import pad_indexed_action_rows
+
+    if not chunks or sum(part[0] for part in chunks)!=size:
+        return None
+    maximum = int(counts.max(initial=0))
+    if maximum<2:
+        return None
+    keys = (BufferKey.GROUP_CONTINUOUS_ACTION,BufferKey.GROUP_DISCRETE_ACTION)
+    dtypes = (np.dtype(np.float32),np.dtype(np.int64))
+    parts,part_bases,tables,plans = [],{}, {},[]
+    total,start = 1,0  # row zero is the exact stock missing-member padding
+
+    def register(left,right):
+        nonlocal total
+        if (left.ndim!=2 or right.shape!=left.shape or left.shape[1]!=11
+                or left.dtype!=dtypes[0] or right.dtype!=dtypes[1]
+                or not left.flags.c_contiguous or not right.flags.c_contiguous):
+            return None
+        # Keep the arrays alive in parts. Equal memory spans can occur
+        # under distinct views of the same upload; never hash values.
+        identity = (left.ctypes.data,right.ctypes.data,len(left))
+        base = part_bases.get(identity)
+        if base is None:
+            base = total
+            total += len(left)
+            if total>np.iinfo(np.int32).max:
+                return None
+            part_bases[identity] = base
+            parts.append((left,right))
+        return base
+
+    for rows,_,grouped in chunks:
+        end = start+rows
+        pair = [grouped.get(key) for key in keys]
+        if any(group is None for group in pair):
+            return None
+        if all(len(group)==0 for group in pair):
+            if counts[start:end].any():
+                return None
+            plans.append((start,end,None,None,None))
+            start = end
+            continue
+        if not all(isinstance(group,_PocaIndexedGroupChunk) and
+                   type(group.array) is _IndexedActionRows for group in pair):
+            return None
+        left,right = pair
+        if (len(left.lengths)!=rows or not np.array_equal(left.lengths,counts[start:end])
+                or not np.array_equal(left.lengths,right.lengths)
+                or not np.array_equal(left.array.indices,right.array.indices)):
+            return None
+        a,b = left.array.table,right.array.table
+        identity = (id(a),id(b))
+        mapping = tables.get(identity)
+        if mapping is None:
+            if type(a) is _SegmentedActionTable and type(b) is _SegmentedActionTable:
+                if (len(a.parts)!=len(b.parts)
+                        or not np.array_equal(a.owners,b.owners)
+                        or not np.array_equal(a.local,b.local)):
+                    return None
+                bases = [register(x,y) for x,y in zip(a.parts,b.parts)]
+                if any(base is None for base in bases):
+                    return None
+                mapping = np.asarray(bases,dtype=np.int32)[a.owners]+a.local
+            elif type(a) is np.ndarray and type(b) is np.ndarray:
+                base = register(a,b)
+                if base is None:
+                    return None
+                mapping = np.arange(base,base+len(a),dtype=np.int32)
+            else:
+                return None
+            tables[identity] = mapping
+        plans.append((start,end,mapping,left.array.indices,left.lengths))
+        start = end
+
+    # Include the one shared lookup and both numerical action types.
+    row_bytes = 11*(4+8)
+    if total*row_bytes+size*maximum*4>=size*maximum*row_bytes:
+        return None
+    lookup = np.empty((maximum,size),dtype=np.int32)
+    for start,end,mapping,indices,lengths in plans:
+        if mapping is None:
+            lookup[:,start:end].fill(0)
+        else:
+            pad_indexed_action_rows(mapping[:,None],indices,lengths,
+                                    lookup[:,start:end,None])
+    continuous = np.empty((total,11),dtype=dtypes[0])
+    discrete = np.empty((total,11),dtype=dtypes[1])
+    continuous[0].fill(0)
+    discrete[0].fill(0)
+    cursor = 1
+    for left,right in parts:
+        end = cursor+len(left)
+        continuous[cursor:end] = left
+        discrete[cursor:end] = right
+        cursor = end
+    return {"lookup":torch.from_numpy(lookup),
+            "continuous":torch.from_numpy(continuous),
+            "discrete":torch.from_numpy(discrete)}
 
 
 def _poca_prepare_group_action_batch(buffers):
@@ -2367,12 +2479,19 @@ def _poca_group_actions_from_arrays(arrays,*,device,start=0,stop=None,maximum=No
     from mlagents.torch_utils import torch
     from mlagents.trainers.torch_entities.agent_action import AgentAction
 
-    def move(array,dtype):
-        source = torch.from_numpy(array[start:stop])
-        return transfer_tensor(source,device,dtype=dtype,non_blocking=True)
+    import numpy as np
+    def move(arrays,dtype):
+        if isinstance(arrays,np.ndarray):
+            # A position-major allocation has one backing. Pack only
+            # this shard and submit one transfer, not one per teammate.
+            source = torch.from_numpy(np.ascontiguousarray(arrays[:maximum,start:stop]))
+            return transfer_tensor(source,device,dtype=dtype,non_blocking=True).unbind(0)
+        return [transfer_tensor(torch.from_numpy(array[start:stop]),device,
+                                dtype=dtype,non_blocking=True)
+                for array in arrays[:maximum]]
 
-    continuous = [move(array,torch.float32) for array in arrays[0][:maximum]]
-    discrete = [move(array,torch.long) for array in arrays[1][:maximum]]
+    continuous = move(arrays[0],torch.float32)
+    discrete = move(arrays[1],torch.long)
     return [AgentAction(cont,None if disc is None else
                         [disc[...,i] for i in range(disc.shape[-1])])
             for cont,disc in zip_longest(continuous,discrete)]
@@ -4895,13 +5014,22 @@ def _build_poca_update_tensor_cache(optimizer, buffer, *, normalized_advantages=
             # position-major typed chunks directly into final storage,
             # including trajectories with fewer surviving teammates.
             packed = _poca_merge_group_action_chunks(chunks,key,size,numpy_dtype)
+            if isinstance(packed,np.ndarray):
+                return list(torch.from_numpy(packed).unbind(0))
             if packed is not None:
                 return [_poca_cpu_tensor(array,torch_dtype) for array in packed]
             return [_poca_cpu_tensor(arr, torch_dtype)
                     for arr in buffer[key].padded_to_batch(dtype=numpy_dtype)]
 
-        group_continuous = group_tensors(BufferKey.GROUP_CONTINUOUS_ACTION, np.float32, torch.float32)
-        group_discrete = group_tensors(BufferKey.GROUP_DISCRETE_ACTION, np.int64, torch.long)
+        try:
+            compact_actions = _poca_compact_group_action_cache(chunks,size,groupmate_counts)
+        except MemoryError:
+            compact_actions = None
+        if compact_actions is None:
+            group_continuous = group_tensors(BufferKey.GROUP_CONTINUOUS_ACTION, np.float32, torch.float32)
+            group_discrete = group_tensors(BufferKey.GROUP_DISCRETE_ACTION, np.int64, torch.long)
+        else:
+            group_continuous,group_discrete = [],[]
 
     with learner_stage("ppo.cache.returns_and_values"):
         returns = {}
@@ -4959,6 +5087,7 @@ def _build_poca_update_tensor_cache(optimizer, buffer, *, normalized_advantages=
         "discrete_actions": discrete_actions,
         "group_continuous": group_continuous,
         "group_discrete": group_discrete,
+        "compact_group_actions": compact_actions,
         "action_masks": action_masks,
         "loss_masks": loss_masks,
         "advantages": advantages,
@@ -5267,8 +5396,8 @@ def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
                 "continuous_actions", "discrete_actions", "group_continuous",
                 "group_discrete", "action_masks", "loss_masks", "advantages",
                 "old_log_probs", "returns", "old_values", "old_baselines",
-                "movement_activity",
-            )}
+                "movement_activity", "compact_group_actions",
+            ) if key in cache}
             fixed_bytes = _poca_tensor_cache_nbytes(fixed)
             if 0 < fixed_bytes <= max(0, int(free_bytes) - int(reserve_bytes)):
                 started = time.perf_counter()
@@ -6634,6 +6763,23 @@ def _select_poca_update_tensor_cache(
     )
 
     group_actions = []
+    compact_actions = cache.get("compact_group_actions")
+    if compact_actions is not None and max_groupmates:
+        lookup = compact_actions["lookup"]
+        group_count = min(max_groupmates,len(lookup))
+        selected = lookup[:group_count].index_select(1,index_on(lookup.device))
+        flat = selected.reshape(-1).to(dtype=torch.long)
+        def gather(key):
+            table = compact_actions[key]
+            ids = flat.to(device=table.device)
+            result = table.index_select(0,ids).reshape(group_count,len(indices),-1)
+            if (non_blocking and result.device.type=="cpu" and device.type=="cuda"
+                    and not result.is_pinned()):
+                result = result.pin_memory()
+            return transfer_tensor(result,device,non_blocking=non_blocking)
+        continuous,discrete = gather("continuous"),gather("discrete")
+        group_actions = [AgentAction(c,[d[...,i] for i in range(d.shape[-1])])
+                         for c,d in zip(continuous,discrete)]
     group_count = min(
         max_groupmates,
         max(
