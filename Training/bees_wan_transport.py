@@ -440,7 +440,7 @@ def _restore_borrowed_typed_action_field(field_type,state,array,lengths):
 
 def _typed_action_reductions(payload):
     import numpy as np
-    from mlagents.trainers.buffer import BufferKey
+    from mlagents.trainers.buffer import BufferKey, AgentBufferField
 
     reductions = {}
     fixed = (BufferKey.CONTINUOUS_ACTION, BufferKey.DISCRETE_ACTION,
@@ -456,6 +456,15 @@ def _typed_action_reductions(payload):
             if key not in trajectory.buffer:
                 continue
             field = trajectory.buffer[key]
+            if isinstance(field,TypedActionField):
+                if len(field.parts)!=1:
+                    raise ValueError("Collector typed action field must have one sealed column.")
+                array,lengths=field.parts[0]
+                if not array.flags.c_contiguous or (lengths is not None and not lengths.flags.c_contiguous):
+                    raise ValueError("Collector typed action column is not contiguous.")
+                reductions[id(field)] = (_restore_typed_action_field,
+                    (AgentBufferField,{"padding_value":field.padding_value},array,lengths))
+                continue
             if not isinstance(field, list) or not field or not hasattr(field, "__dict__"):
                 continue
             if key in ragged and not all(type(row) is list for row in field):

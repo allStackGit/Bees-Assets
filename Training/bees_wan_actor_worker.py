@@ -4417,10 +4417,46 @@ def _full_team_agent_manager_type():
     from mlagents.trainers.trajectory import Trajectory
     from bees_mlagents_learn import _decode_explicit_outcome_marker
     from bees_wan_transport import (ObservedTeamTrajectory,PreparedPocaTrajectory,
-                                    TrajectoryExtent,TerminalExperience)
+                                    TrajectoryExtent,TerminalExperience,TypedActionField)
     from mlagents.trainers.buffer import AgentBuffer, BufferKey
     from mlagents.trainers.trajectory import ObsUtil, GroupObsUtil
     from mlagents.trainers.torch_entities.action_log_probs import LogProbsTuple
+
+    class GrowingColumn:
+        """Contiguous numerical storage, grown geometrically until sealing."""
+        def __init__(self, dtype):
+            self.dtype = dtype
+            self.array = None
+            self.count = 0
+
+        def append(self, value, *, rows=False, shape=None):
+            count = len(value) if rows else 1
+            if self.array is None:
+                self.array = np.empty((max(16,count),*(shape if rows else np.shape(value))),
+                                      dtype=self.dtype)
+            stop = self.count+count
+            if stop>len(self.array):
+                grown = np.empty((max(stop,2*len(self.array)),*self.array.shape[1:]),
+                                 dtype=self.dtype)
+                grown[:self.count] = self.array[:self.count]
+                self.array = grown
+            if rows:
+                if count:
+                    self.array[self.count:stop] = value
+            else:
+                self.array[self.count] = value
+            self.count = stop
+
+        def view(self):
+            return self.array[:self.count]
+
+    focal_keys = (BufferKey.CONTINUOUS_ACTION,BufferKey.DISCRETE_ACTION,
+                  BufferKey.CONTINUOUS_LOG_PROBS,BufferKey.DISCRETE_LOG_PROBS,
+                  BufferKey.ACTION_MASK)
+    group_action_keys = (BufferKey.GROUP_CONTINUOUS_ACTION,BufferKey.GROUP_DISCRETE_ACTION)
+    list_keys = (ObsUtil.get_name_at(0),GroupObsUtil.get_name_at(0),
+                 BufferKey.GROUPMATE_REWARDS,BufferKey.GROUP_DONES,
+                 BufferKey.GROUP_REWARD,BufferKey.ENVIRONMENT_REWARDS,BufferKey.DONE)
 
     class Columns:
         """Collector-owned, learner-ready columns, not AgentExperience objects."""
@@ -4428,49 +4464,47 @@ def _full_team_agent_manager_type():
             self.buffer = AgentBuffer() if retain else None
             self.count = 0
             self.terminal = None
+            if retain:
+                self.lists = tuple(self.buffer[key] for key in list_keys)
+                self.fixed = tuple(GrowingColumn(dtype) for dtype in
+                                   (np.float32,np.int64,np.float32,np.float32,np.float32))
+                self.group_actions = (GrowingColumn(np.float32),GrowingColumn(np.int64))
+                self.group_counts = GrowingColumn(np.int32)
 
         def __len__(self):
             return self.count
 
         def clear(self):
-            if self.buffer is not None:
-                self.buffer = AgentBuffer()
-            self.count = 0
-            self.terminal = None
+            self.__init__(self.buffer is not None)
 
         def append(self, obs, mask, status, probs, index, mates, group_reward, interrupted):
             self.count += 1
-            if self.buffer is None:
-                return
             _, reward, continuous, discrete, done = status
-            buffer = self.buffer
-            # Group rows share the same immutable observation/action views.
-            # Preserve stock ordering and the exact lean POCA field contract.
+            # Group rows share immutable observation views; action values
+            # go into the final typed columns at the point of collection.
             group_obs, group_reward_rows, group_cont, group_disc, group_dones = (
                 map(list,zip(*mates)) if mates else ([],[],[],[],[]))
-            values = (
-                (ObsUtil.get_name_at(0),obs),
-                (GroupObsUtil.get_name_at(0),group_obs),
-                (BufferKey.GROUP_CONTINUOUS_ACTION,group_cont),
-                (BufferKey.GROUP_DISCRETE_ACTION,group_disc),
-                (BufferKey.GROUPMATE_REWARDS,group_reward_rows),
-                (BufferKey.GROUP_DONES,group_dones),
-                (BufferKey.GROUP_REWARD,group_reward),
-                (BufferKey.ENVIRONMENT_REWARDS,reward),
-                (BufferKey.MASKS,1.0),
-                (BufferKey.DONE,done),
-                (BufferKey.CONTINUOUS_ACTION,continuous),
-                (BufferKey.DISCRETE_ACTION,discrete),
-                (BufferKey.CONTINUOUS_LOG_PROBS,probs.continuous[index]),
-                (BufferKey.DISCRETE_LOG_PROBS,probs.discrete[index]),
-                (BufferKey.ACTION_MASK,mask),
-            )
-            for key,value in values:
-                buffer[key].append(value)
+            for column,value in zip(self.lists,
+                    (obs,group_obs,group_reward_rows,group_dones,group_reward,reward,done)):
+                column.append(value)
+            for column,value in zip(self.fixed,
+                    (continuous,discrete,probs.continuous[index],probs.discrete[index],mask)):
+                column.append(value)
+            self.group_actions[0].append(group_cont,rows=True,shape=continuous.shape)
+            self.group_actions[1].append(group_disc,rows=True,shape=discrete.shape)
+            self.group_counts.append(len(mates))
             self.terminal = TerminalExperience(reward,group_reward,done,interrupted)
 
         def seal(self, agent, behavior, next_obs, next_group_obs):
-            self.buffer[BufferKey.ACTION_MASK].padding_value = 1
+            # The uploader's typed reducer borrows these contiguous arrays
+            # as protocol-5 buffers. No per-experience action traversal.
+            for key,column in zip(focal_keys,self.fixed):
+                self.buffer[key] = TypedActionField(column.view(),
+                    padding_value=1 if key==BufferKey.ACTION_MASK else 0)
+            lengths = self.group_counts.view()
+            for key,column in zip(group_action_keys,self.group_actions):
+                self.buffer[key] = TypedActionField(column.view(),lengths)
+            self.buffer[BufferKey.MASKS] = TypedActionField(np.ones(self.count,dtype=np.bool_))
             return PreparedPocaTrajectory(
                 agent,behavior,TrajectoryExtent(self.count,self.terminal),
                 next_obs,next_group_obs,
@@ -5621,6 +5655,7 @@ class ActorSession:
                     "versions": lambda: self.policy_versions,
                     "retain_training": hybrid_ratio is None or is_current_self_play_behavior(behavior_id),
                     "direct_prepared": (behavior_id in prepared_behaviors
+                        and self.client._typed_trajectory_actions
                         and self.session.get("external_trajectory_buffers") is True
                         and len(spec.observation_specs)==1
                         and len(spec.observation_specs[0].shape)==1
