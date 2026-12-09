@@ -1384,6 +1384,11 @@ def wire_group_observation_plan(focal_ids,group_ids,group_lengths,table_rows,*,e
     # Wire IDs are already canonical. Use a direct map for ordinary
     # uploads, and retain the bounded sparse-domain path for unusual ones.
     if table_rows<=max(4096,4*(count+len(group_ids))):
+        from bees_native_observation_pack import group_observation_plan
+        native = group_observation_plan(focal_ids,group_ids,group_lengths,
+                                        table_rows,maximum,empty)
+        if native is not None:
+            return native
         focal_codes,group_codes = focal_ids,group_ids
         domain = table_rows
     else:
