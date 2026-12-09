@@ -3293,6 +3293,7 @@ class BrokerClient:
         self._local_shared_slab_upload = False
         self._collector_shared_storage = None
         self._local_scatter_mailbox = False
+        self._local_numeric_publication = False
         self._adaptive_trajectory_upload = False
         self._upload_receipts_enabled = False
         self._prepared_poca_behaviors = frozenset()
@@ -3316,6 +3317,7 @@ class BrokerClient:
                                  "local_shared_upload_bytes_total":0,
                                  "local_scatter_upload_requests_total":0,
                                  "local_mailbox_upload_requests_total":0,
+                                 "local_numeric_upload_requests_total":0,
                                  "local_slab_upload_requests_total":0,
                                  "upload_serialized_bytes_total":0,
                                  "upload_wire_bytes_total":0,
@@ -3625,6 +3627,7 @@ class BrokerClient:
         from bees_wan_transport import LocalExperienceMailbox
         self._local_scatter_mailbox = (scatter and value.get("local_scatter_mailbox") is True
                                        and LocalExperienceMailbox.supported())
+        self._local_numeric_publication = scatter and value.get("local_numeric_publication") is True
         self._external_trajectory_buffers = value.get("external_trajectory_buffers") is True
         self._typed_trajectory_actions = value.get("typed_trajectory_actions") is True
         self._indexed_group_actions = (self._typed_trajectory_actions
@@ -3902,7 +3905,7 @@ class BrokerClient:
         if not self._local_shared_trajectory_upload:
             self._check_upload_demand(payload)
         # Each uploader retains its immutable wire request across retries.
-        from bees_wan_transport import UploadEncoding
+        from bees_wan_transport import UploadEncoding,_LOCAL_NUMERIC_MAGIC
 
         local = self._upload_connections
         if getattr(local,"encoding_session",None)!=self._encoding_session:
@@ -3951,7 +3954,8 @@ class BrokerClient:
                         aligned_buffers=self._aligned_trajectory_buffers,
                         local_slab=self._local_shared_slab_upload,
                         shared_storage=self._collector_shared_storage,
-                        indexed_group_actions=self._indexed_group_actions)
+                        indexed_group_actions=self._indexed_group_actions,
+                        local_numeric=self._local_numeric_publication)
                 return pickle.dumps(wire,protocol=pickle.HIGHEST_PROTOCOL)
 
             # Both paths carry the same block ABI. Only a cohort that
@@ -4018,6 +4022,8 @@ class BrokerClient:
                         self._encoding_totals["local_scatter_upload_requests_total"] += 1
                     if local_route=="mailbox":
                         self._encoding_totals["local_mailbox_upload_requests_total"] += 1
+                    if getattr(body,"metadata",b"").startswith(_LOCAL_NUMERIC_MAGIC):
+                        self._encoding_totals["local_numeric_upload_requests_total"] += 1
                     if local_route=="slab":
                         self._encoding_totals["local_slab_upload_requests_total"] += 1
                 else:
@@ -4563,7 +4569,7 @@ def _full_team_agent_manager_type():
     from bees_mlagents_learn import _decode_explicit_outcome_marker
     from bees_wan_transport import (ObservedTeamTrajectory,PreparedPocaTrajectory,
                                     TrajectoryExtent,TerminalExperience,TypedActionField,
-                                    TeamBoundaryRows,TeamGroupRow)
+                                    TeamBoundaryRows,TeamGroupRow,TeamColumnField)
     from mlagents.trainers.buffer import AgentBuffer, BufferKey
     from mlagents.trainers.trajectory import ObsUtil, GroupObsUtil
     from mlagents.trainers.torch_entities.action_log_probs import LogProbsTuple
@@ -4648,8 +4654,10 @@ def _full_team_agent_manager_type():
             self.terminal = None
             if retain:
                 self.numeric = storage is not None and storage.numeric_rewards
+                self.team_refs = ([] if self.numeric and storage.reusable else None)
                 self.lists = tuple(self.buffer[key] for key in
-                                   (list_keys if self.numeric else list_keys+scalar_keys))
+                                   (list_keys[:1] if self.team_refs is not None else
+                                    list_keys if self.numeric else list_keys+scalar_keys))
                 self.fixed_keys = focal_keys+scalar_keys if self.numeric else focal_keys
                 dtypes = (np.float32,np.int64,np.float32,np.float32,np.float32)
                 if self.numeric:
@@ -4672,11 +4680,15 @@ def _full_team_agent_manager_type():
                    action_ref=None):
             self.count += 1
             _, reward, continuous, discrete, done = status
-            # Five group columns are lightweight focal-excluded views
-            # of the same immutable team record, independent of fleet size.
-            for column,value in zip(self.lists,(obs,*(TeamGroupRow(team,excluded,i)
-                    for i in range(5)),group_reward,reward,done)):
-                column.append(value)
+            if self.team_refs is not None:
+                # One reference per transition, not five independently
+                # allocated group objects and five list appends.
+                self.lists[0].append(obs)
+                self.team_refs.append((team,excluded))
+            else:
+                for column,value in zip(self.lists,(obs,*(TeamGroupRow(team,excluded,i)
+                        for i in range(5)),group_reward,reward,done)):
+                    column.append(value)
             if self.bank is not None:
                 if action_ref is None:
                     raise RuntimeError("Pooled experience is missing its retained action row.")
@@ -4709,6 +4721,9 @@ def _full_team_agent_manager_type():
                     self.buffer[key] = field
                 else:
                     self.buffer[key] = self.bank.seal(index-4,padding)
+            if self.team_refs is not None:
+                for column,key in enumerate(list_keys[1:]):
+                    self.buffer[key] = TeamColumnField(self.team_refs,column)
             self.buffer[BufferKey.MASKS] = TypedActionField(loss_mask[:self.count])
             return PreparedPocaTrajectory(
                 agent,behavior,TrajectoryExtent(self.count,self.terminal),
