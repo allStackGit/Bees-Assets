@@ -3364,6 +3364,21 @@ class _LocalPublicationReader:
                 state["_bees_group_plan"] = self.array(),self.array()
             return _restore_owned_compact_observation_field(field_type,state,table,indices,lengths)
         if code==5 and key in (keys[1],*keys[11:]):
+            if key!=keys[1]:
+                # Empty teams have the same ragged numerical ABI as fleets.
+                # A stock empty list field mixed into an indexed action
+                # column forces the growing PPO field back to Python rows.
+                # Preserve every empty group with zero lengths and no data.
+                index = keys.index(key)
+                shape,dtype = {
+                    11:((0,11),self.np.float32),
+                    12:((0,11),self.np.int64),
+                    13:((0,),self.np.float32),
+                    14:((0,),self.np.bool_),
+                }[index]
+                return TypedActionField(self.np.empty(shape,dtype=dtype),
+                    self.np.zeros(rows,dtype=self.np.int32),
+                    padding_value=state["padding_value"])
             field = field_type()
             field.padding_value = state["padding_value"]
             list.extend(field,([] for _ in range(rows)))
