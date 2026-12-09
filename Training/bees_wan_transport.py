@@ -2821,13 +2821,11 @@ class CollectorObservationChunk:
                 return []
             first = self.count
             b = self.backing
+            # Absolute append offsets leave all previously published
+            # row boundaries immutable even while a new wave is written.
             retain_mapped_bitmap_rows(b.width,records[:end],counts[:end],
                                       b.offsets[first:first+end+1],
-                                      b.positions[self.used:used],
-                                      b.values[self.used:used+1])
-            # Offsets in the native destination are local; convert the
-            # narrow index column once without moving any observation.
-            b.offsets[first:first+end+1] += self.used
+                                      b.positions,b.values)
             self.count += end
             self.used = used
             return [CollectorStoredObservation(self,i) for i in range(first,self.count)]
