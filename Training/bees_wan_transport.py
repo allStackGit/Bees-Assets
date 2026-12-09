@@ -1479,7 +1479,6 @@ class CollectorSharedStorage:
 
     def __init__(self,reusable=False):
         import threading
-        import os
         self.lock = threading.RLock()
         self.registry = {}
         self.mapping = None
@@ -1498,20 +1497,15 @@ class CollectorSharedStorage:
             except OSError:
                 break
         self.fixed = tuple(self.idle)
-        self.identities = {}
-        for index,fd in enumerate(self.fixed):
-            info = os.fstat(fd)
-            self.identities[(info.st_dev,info.st_ino)] = index
+        self.slot_by_fd = {fd:index for index,fd in enumerate(self.fixed)}
 
     def mailbox_slots(self,frame):
-        import os
         slots = []
         with self.lock:
             if self.closed[0]:
                 return None
             for fd in frame.fds:
-                info = os.fstat(fd)
-                slot = self.identities.get((info.st_dev,info.st_ino))
+                slot = self.slot_by_fd.get(fd)
                 if slot is None or self.fixed[slot] in self.quarantined:
                     return None
                 slots.append(slot)
@@ -1525,11 +1519,9 @@ class CollectorSharedStorage:
             self.quarantined.update(self.fixed[slot] for slot in slots)
 
     def quarantine_frame(self,frame):
-        import os
         slots = []
         for fd in frame.fds:
-            info = os.fstat(fd)
-            slot = self.identities.get((info.st_dev,info.st_ino))
+            slot = self.slot_by_fd.get(fd)
             if slot is not None:
                 slots.append(slot)
         self.quarantine(slots)
@@ -1655,8 +1647,8 @@ class LocalScatterUpload:
         import os
         import numpy as np
         fds,files,descriptors,indices = [],[],[],{}
-        # Keep temporary converted chunks alive until all descriptors have
-        # been duplicated. The collector never rewrites published bytes.
+        # Source views pin the original descriptors and bytes. No dup
+        # or per-request descriptor lifetime is necessary on the sender.
         sources = []
         try:
             for chunk in chunks:
@@ -1675,24 +1667,16 @@ class LocalScatterUpload:
                     if len(fds)>=cls.MAX_FILES:
                         return None
                     index = indices[fd] = len(fds)
-                    fds.append(os.dup(fd))
+                    fds.append(fd)
                     files.append(size)
                 descriptors.append((index,offset,view.nbytes))
                 sources.append(view)
-            result = cls(metadata,tuple(descriptors),tuple(files),tuple(fds),tuple(sources))
-            fds = []
-            return result
+            return cls(metadata,tuple(descriptors),tuple(files),tuple(fds),tuple(sources))
         except OSError:
             return None
-        finally:
-            for fd in fds:
-                os.close(fd)
 
     def close(self):
-        import os
-        fds,self.fds = self.fds,()
-        for fd in fds:
-            os.close(fd)
+        self.fds = ()
         self.sources = ()
 
     def __del__(self):
@@ -1727,15 +1711,16 @@ class LocalScatterFrame:
             raise ValueError("Invalid local scatter trajectory extent.")
         mappings = []
         seals = fcntl.F_SEAL_SEAL|fcntl.F_SEAL_SHRINK|fcntl.F_SEAL_GROW
+        registered = hasattr(conn,"recv_extent_fd")
         for length in files:
-            fd = (conn.recv_extent_fd() if hasattr(conn,"recv_extent_fd")
-                  else recv_handle(conn))
+            fd = conn.recv_extent_fd() if registered else recv_handle(conn)
             try:
-                info = os.fstat(fd)
-                if (not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid()
-                        or info.st_size!=length
-                        or fcntl.fcntl(fd,fcntl.F_GET_SEALS)&seals!=seals):
-                    raise ValueError("Invalid local scatter trajectory descriptor.")
+                if not registered:
+                    info = os.fstat(fd)
+                    if (not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid()
+                            or info.st_size!=length
+                            or fcntl.fcntl(fd,fcntl.F_GET_SEALS)&seals!=seals):
+                        raise ValueError("Invalid local scatter trajectory descriptor.")
                 # Receiver mutations must not alter the sender's immutable
                 # retry bytes. Private mappings share pages until written.
                 # Reopen, rather than dup: flock locks belong to the
@@ -1751,7 +1736,8 @@ class LocalScatterFrame:
                     os.close(lease)
                     raise
             finally:
-                os.close(fd)
+                if not registered:
+                    os.close(fd)
         buffers = tuple(memoryview(mappings[index])[offset:offset+length]
                         for index,offset,length in descriptors)
         return cls(metadata,buffers,size)
@@ -1787,6 +1773,12 @@ class LocalExperienceMailbox:
         self.storage,self.pool,self.closed = storage,pool,closed
         self.pending = None
         self.incoming = iter(())
+        # poll has no select() FD_SETSIZE ceiling, important when many
+        # experience mappings are retained across unfinished battles.
+        import select
+        self.poller = select.poll()
+        self.poller.register(reply_fd if storage is not None else request_fd,select.POLLIN)
+        self.poller.register(conn.fileno(),select.POLLIN|select.POLLHUP|select.POLLERR)
 
     @classmethod
     def connect(cls,conn,storage,timeout):
@@ -1855,7 +1847,7 @@ class LocalExperienceMailbox:
                 +len(frame.metadata)<=self.REQUEST_BYTES)
 
     def submit(self,session,steps,frame,slots,timeout):
-        import os,select
+        import os,math,select
         if self.pending is None:
             session = str(session).encode("utf-8")
             self._REQUEST.pack_into(self.mapping,0,len(frame),steps,len(session),
@@ -1876,8 +1868,8 @@ class LocalExperienceMailbox:
             os.eventfd_write(self.request_fd,1)
         elif self.pending[0] is not frame:
             raise OSError("Local mailbox still owns a previous request.")
-        ready,_,_ = select.select((self.reply_fd,self.conn.fileno()),(),(),timeout)
-        if self.reply_fd not in ready:
+        ready = dict(self.poller.poll(max(0,math.ceil(timeout*1000))))
+        if not ready.get(self.reply_fd,0)&select.POLLIN:
             if ready:
                 raise EOFError("Local mailbox consumer disconnected.")
             raise TimeoutError("Local mailbox acknowledgment timed out.")
@@ -1893,8 +1885,8 @@ class LocalExperienceMailbox:
     def recv(self):
         import os,select
         while not self.closed():
-            ready,_,_ = select.select((self.request_fd,self.conn.fileno()),(),(),1.0)
-            if self.request_fd in ready:
+            ready = dict(self.poller.poll(1000))
+            if ready.get(self.request_fd,0)&select.POLLIN:
                 break
             if ready:
                 raise EOFError("Local mailbox publisher disconnected.")
@@ -1923,9 +1915,8 @@ class LocalExperienceMailbox:
                 (CollectorSharedStorage.SLAB_BYTES,)*nfiles)
 
     def recv_extent_fd(self):
-        import os
         try:
-            return os.dup(next(self.incoming))
+            return next(self.incoming)
         except StopIteration as exc:
             raise ValueError("Missing local mailbox extent.") from exc
 
