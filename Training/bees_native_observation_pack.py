@@ -478,6 +478,43 @@ int retain_mapped_blocks(const uint8_t *const *records, int64_t n,
     return 1;
 }
 
+/* Write a dense mapped fallback directly into the collector's final
+ * immutable sparse block columns. Stop before an unfit row; the caller
+ * can retry it in a fresh chunk without publishing a partial row. */
+int64_t retain_mapped_dense(const float *source,int64_t n,int64_t width,
+        int64_t capacity,int64_t *offsets,uint16_t *positions,float *values) {
+    int64_t cursor=offsets[0],blocks=(width+31)/32;
+    if (cursor<0 || cursor>capacity || width<=0 || blocks>256) return -1;
+    for (int64_t row=0;row<n;++row) {
+        const float *input=source+row*width;
+        uint16_t occupied[256];
+        int64_t count=0;
+        for (int64_t block=0;block<blocks;++block) {
+            int64_t length=width-block*32;
+            if (length>32) length=32;
+            uint32_t any=0;
+            for (int64_t i=0;i<length;++i) {
+                uint32_t value=bits(input+block*32+i);
+                if ((value&UINT32_C(0x7f800000))==UINT32_C(0x7f800000)) return -1;
+                any|=value;
+            }
+            if (any) occupied[count++]=(uint16_t)block;
+        }
+        if (count>capacity-cursor) return row;
+        for (int64_t i=0;i<count;++i) {
+            int64_t block=occupied[i],length=width-block*32;
+            if (length>32) length=32;
+            positions[cursor]=(uint16_t)block;
+            memcpy(values+cursor*32,input+block*32,(size_t)length*4);
+            if (length<32)
+                memset(values+cursor*32+length,0,(size_t)(32-length)*4);
+            ++cursor;
+        }
+        offsets[row+1]=cursor;
+    }
+    return n;
+}
+
 /* Gather the immutable group table directly into position-major rows.
  * Source indices and ragged lengths have already passed wire validation. */
 int pad_indexed_actions(const uint8_t *table,int64_t table_rows,
@@ -664,6 +701,8 @@ def _library():
         native.bitmap_block_fill.restype=_INT
         native.retain_mapped_blocks.argtypes=[_PTR,_I64,_I64,_PTR,_I64,_PTR,_PTR,_PTR]
         native.retain_mapped_blocks.restype=_INT
+        native.retain_mapped_dense.argtypes=[_PTR,_I64,_I64,_I64,_PTR,_PTR,_PTR]
+        native.retain_mapped_dense.restype=_I64
         native.pad_indexed_actions.argtypes=[_PTR,_I64,_PTR,_I64,_PTR,_I64,_I64,_I64,_I64,_PTR]
         native.pad_indexed_actions.restype=_INT
         native.pad_segmented_actions.argtypes=[_PTR,_PTR,_I64,_PTR,_PTR,_I64,
@@ -760,6 +799,50 @@ def retain_mapped_bitmap_rows(width,records,counts,offsets,positions,values):
         positions[cursor:stop] = local
         values[cursor:stop] = source
         offsets[i+1] = cursor = stop
+
+
+def retain_mapped_dense_rows(matrix,offsets,positions,values):
+    """Append whole finite dense rows directly into existing block columns."""
+    if (matrix.ndim!=2 or matrix.dtype!=np.float32
+            or not matrix.flags.c_contiguous or not matrix.flags.aligned
+            or not 0<matrix.shape[1]<=8192
+            or offsets.shape!=(len(matrix)+1,) or offsets.dtype!=np.int64
+            or positions.ndim!=1 or positions.dtype!=np.uint16
+            or values.shape!=(len(positions)+1,32) or values.dtype!=np.float32
+            or not all(a.flags.c_contiguous and a.flags.aligned and a.flags.writeable
+                       for a in (offsets,positions,values))
+            or not 0<=offsets[0]<=len(positions)):
+        raise ValueError("Invalid mapped dense block layout.")
+    native = _library()
+    if native is not None:
+        result = native.retain_mapped_dense(matrix.ctypes.data,len(matrix),matrix.shape[1],
+            len(positions),offsets.ctypes.data,positions.ctypes.data,values.ctypes.data)
+        if result<0:
+            raise ValueError("Nonfinite mapped dense observation.")
+        return result
+    cursor = int(offsets[0])
+    width = matrix.shape[1]
+    full,tail = divmod(width,32)
+    for i,row in enumerate(matrix):
+        if not np.isfinite(row).all():
+            raise ValueError("Nonfinite mapped dense observation.")
+        bits = row.view(np.uint32)
+        local = np.flatnonzero(np.bitwise_or.reduce(bits[:full*32].reshape(full,32),axis=1))
+        trailing = bool(tail and bits[full*32:].any())
+        count = len(local)+int(trailing)
+        if count>len(positions)-cursor:
+            return i
+        stop = cursor+len(local)
+        positions[cursor:stop] = local
+        values[cursor:stop] = row[:full*32].reshape(full,32)[local]
+        cursor = stop
+        if trailing:
+            positions[cursor] = full
+            values[cursor].fill(0)
+            values[cursor,:tail] = row[full*32:]
+            cursor += 1
+        offsets[i+1] = cursor
+    return len(matrix)
 
 
 def pad_indexed_action_rows(table,indices,lengths,destination):
