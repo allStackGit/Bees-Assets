@@ -6206,18 +6206,47 @@ document.addEventListener('DOMContentLoaded', () => {
         // Refresh these independently of the editable controls' cache.
         const rebind=$('hub-design-bees-rebind');
         const currentBees=project==='bees_native'?designDefinition():null;
-        rebind.hidden=!(currentBees&&(!chosen||!parameters.worker_payload_sha256));
+        // Keep the release selector visible even when the new worker is
+        // waiting for idle activation. Never substitute unverified pins.
+        rebind.hidden=project!=='bees_native';
+        rebind.disabled=!currentBees;
         rebind.textContent=currentBees
             ?'Use current Unity build on '+currentBees.machine.id
             :'Use current Unity build';
+        let beesUnavailable='';
+        if(project==='bees_native'&&!currentBees) {
+            const candidates=(state?.machines||[]).filter(machine=>
+                machine.installed_projects?.includes('bees_native')||
+                machine.design_catalog?.bees_native);
+            beesUnavailable=candidates.map(machine=>{
+                const entry=machine.design_catalog?.bees_native;
+                let reason;
+                if(machine.status!=='connected')reason='worker '+machine.status;
+                else if(machine.local_executor_enabled!==true)reason='native execution unavailable';
+                else if(!machine.installed_projects?.includes('bees_native')||!entry)
+                    reason='no trusted Bees Design adapter advertised';
+                else if(entry.activation_status==='pending')
+                    reason='selected Unity build awaiting safe idle activation';
+                else if(entry.activation_status==='failed')
+                    reason='Unity activation failed: '+(entry.activation_issue||'inspect agent');
+                else if(![2,3].includes(entry.native_job_protocol))
+                    reason='incompatible native job protocol';
+                else reason='Unity build unavailable for Design';
+                return machine.id+': '+reason;
+            }).join(' · ')||'No connected worker advertises a Bees native Design adapter.';
+        }
+        rebind.title=beesUnavailable||
+            'Update this draft to the currently approved Unity worker and trainer without changing training settings.';
         $('hub-design-availability').textContent=project==='bees'||chosen?'':(
             currentBees
                 ?'This Design pins runtime '+String(parameters.runtime_version||'unassigned').slice(0,12)+
                     '; '+currentBees.machine.id+' advertises '+currentBees.entry.runtime_version.slice(0,12)+
                     '. Use the current Unity build to refresh its release pins without changing training settings.'
-                :['courier','tinybrains','bees_native'].includes(project)
-                    ?'Editable project defaults require a connected worker with a trusted, compatible Design-capable adapter. Existing drafts remain preserved; Advanced JSON can be viewed without a worker.'
-                    :'This project has no installed Design schema. Registering a project does not install its training adapter.');
+                :project==='bees_native'
+                    ?beesUnavailable+'. Existing drafts remain preserved; the build selector becomes enabled once a compatible release is active.'
+                    :['courier','tinybrains'].includes(project)
+                        ?'Editable project defaults require a connected worker with a trusted, compatible Design-capable adapter. Existing drafts remain preserved; Advanced JSON can be viewed without a worker.'
+                        :'This project has no installed Design schema. Registering a project does not install its training adapter.');
         // Dynamic worker metadata is not a reason to reconstruct a user's
         // Design form, which could destroy an unfinished field edit.
         if(!force&&(
