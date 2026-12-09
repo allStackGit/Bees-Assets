@@ -3,6 +3,7 @@ using System;
 using System.IO;
 using System.Linq;
 using UnityEditor;
+using UnityEditor.Build;
 using UnityEditor.Build.Reporting;
 using UnityEngine;
 
@@ -178,6 +179,48 @@ internal static class BeesCommandLineBuild
         }
 
         throw new ArgumentException($"Missing required command-line argument {name}.");
+    }
+}
+// The URP build preprocessor writes derived shader-prefiltering state to
+// tracked assets. Record their actual bytes after preprocessing, but before
+// player content is built, so the outer build can prove source provenance
+// without compiling an otherwise identical second player.
+internal sealed class BeesRenderSourceCheckpoint : IPreprocessBuildWithContext
+{
+    public int callbackOrder => int.MaxValue;
+
+    public void OnPreprocessBuild(BuildCallbackContext context)
+    {
+        string[] args = Environment.GetCommandLineArgs();
+        int index = Array.IndexOf(args, "-beesRenderSourceSnapshot");
+        if (index < 0 || !BuildPipeline.isBuildingPlayer)
+            return;
+        if (index + 1 >= args.Length || !Path.IsPathRooted(args[index + 1]))
+            throw new BuildFailedException("Missing absolute Bees render source checkpoint path.");
+        string snapshot = args[index + 1];
+        // Nested content build callbacks must not overwrite the player's
+        // original pre-content checkpoint.
+        if (File.Exists(snapshot))
+            return;
+        string[] paths =
+        {
+            "Assets/Settings/UniversalRP.asset",
+            "Assets/UniversalRenderPipelineGlobalSettings.asset",
+        };
+        string[] digests = new string[paths.Length];
+        using (var sha = System.Security.Cryptography.SHA256.Create())
+        {
+            for (int i = 0; i < paths.Length; i++)
+            {
+                var asset = AssetDatabase.LoadMainAssetAtPath(paths[i]);
+                if (asset == null)
+                    throw new BuildFailedException("Missing Bees render source: " + paths[i]);
+                AssetDatabase.SaveAssetIfDirty(asset);
+                digests[i] = BitConverter.ToString(sha.ComputeHash(File.ReadAllBytes(paths[i])))
+                    .Replace("-", "").ToLowerInvariant();
+            }
+        }
+        File.WriteAllLines(snapshot, digests);
     }
 }
 #endif

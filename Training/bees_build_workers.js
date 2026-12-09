@@ -297,10 +297,10 @@ async function build(argv = process.argv.slice(2)) {
     return buildPreparedWorkers(arg,{version,settings,editor,python});
 }
 
-// Unity can serialize its render-pipeline assets when the build target is
-// first imported. These are tracked inputs, not ignorable output: if they
-// change, discard that candidate and compile every requested target again
-// from the resulting source snapshot. Never publish a mixed-source release.
+// Unity's URP preprocessor can serialize these tracked assets during a
+// player build. Accept the resulting source only if every target proves it
+// was already present before player content compilation. Otherwise retain
+// the bounded rebuild from the normalized source.
 const UNITY_RENDER_SERIALIZATION_PATHS=new Set([
     'Assets/Settings/UniversalRP.asset',
     'Assets/UniversalRenderPipelineGlobalSettings.asset',
@@ -343,12 +343,15 @@ async function buildPreparedWorkers(arg,{version,settings,editor,python},normali
         targets.map(target => target.platform).join(', '));
     console.log('Output: ' + root);
     const artifacts = [];
+    const renderCheckpoints = [];
 
     for (const target of targets) {
         const folder = path.join(root, target.folder);
+        const checkpoint = path.join(root, target.folder + '-render-source.txt');
+        renderCheckpoints.push(checkpoint);
         await invokeUnityBuild(
             editor, target.method, folder, target.entrypoint,
-            buildId + '-' + target.folder.toLowerCase() + '.log',
+            buildId + '-' + target.folder.toLowerCase() + '.log', null, checkpoint,
         );
         // Dedicated players run many independent simulations on one host.
         // The engine otherwise creates one asset-GC helper per host core
@@ -422,19 +425,46 @@ async function buildPreparedWorkers(arg,{version,settings,editor,python},normali
         changes.push(...changedPaths);
         if(!changedPaths.length)changes.push('Source fingerprint changed');
     }
-    if(!normalized&&headUnchanged&&packagesUnchanged&&finalDirty!==null&&
+    const renderOnly=headUnchanged&&packagesUnchanged&&finalDirty!==null&&
         changedPaths.length&&changedPaths.every(name=>
             UNITY_RENDER_SERIALIZATION_PATHS.has(name)&&
             finalSource.files.get(name)!==JSON.stringify(['deleted'])&&
-            fs.lstatSync(path.join(paths.beesRoot,name)).isFile())) {
-        console.log('Unity serialized render-pipeline settings during the first build:\n'+
-            changedPaths.map(name=>'  '+name).join('\n')+
-            '\nFirst candidate remains unpublished. Rebuilding all requested targets from the normalized source.');
-        return buildPreparedWorkers(arg,{version,settings,editor,python},{
-            commit,sha256:finalSource.sha256,packagesSha,dirty:finalDirty,
-        });
+            fs.lstatSync(path.join(paths.beesRoot,name)).isFile());
+    let renderProven=false;
+    if(renderOnly) {
+        const expected=[];
+        for(const name of UNITY_RENDER_SERIALIZATION_PATHS) {
+            const absolute=path.join(paths.beesRoot,name);
+            const stat=fs.lstatSync(absolute);
+            if(!stat.isFile())throw Error('Invalid render-pipeline source: '+name);
+            const digest=await sha256(absolute);
+            if(finalSource.files.has(name)&&
+                finalSource.files.get(name)!==JSON.stringify([stat.size,digest]))
+                throw Error('Render-pipeline source changed after final fingerprint: '+name);
+            expected.push(digest);
+        }
+        // Each Unity process records the exact saved source after URP's
+        // preprocessor and before content compilation. Never combine a
+        // Linux player with a Windows player built against different bytes.
+        renderProven=renderCheckpoints.every(file=>
+            fs.existsSync(file)&&fs.lstatSync(file).isFile()&&
+            fs.statSync(file).size<1024&&
+            JSON.stringify(fs.readFileSync(file,'utf8').trim().split(/\r?\n/))===
+                JSON.stringify(expected));
+        if(renderProven) {
+            console.log('Unity normalized render-pipeline settings before player compilation:\n'+
+                changedPaths.map(name=>'  '+name).join('\n')+
+                '\nAll requested players used the verified final render source; no duplicate build needed.');
+        } else if(!normalized) {
+            console.log('Unity serialized render-pipeline settings without a matching pre-content checkpoint:\n'+
+                changedPaths.map(name=>'  '+name).join('\n')+
+                '\nFirst candidate remains unpublished. Rebuilding all requested targets from the normalized source.');
+            return buildPreparedWorkers(arg,{version,settings,editor,python},{
+                commit,sha256:finalSource.sha256,packagesSha,dirty:finalDirty,
+            });
+        }
     }
-    if(changes.length) {
+    if(changes.length&&!renderProven) {
         throw Error('Unity source or project packages changed during the worker build; artifacts were not published.\n'+
             changes.slice(0,30).map(name=>'  '+name).join('\n')+
             (changes.length>30?'\n  ... '+(changes.length-30)+' more changes':''));
@@ -446,8 +476,8 @@ async function buildPreparedWorkers(arg,{version,settings,editor,python},normali
         build_id: buildId,
         created_utc: new Date().toISOString(),
         source_commit: commit,
-        source_dirty: sourceDirty,
-        source_snapshot_sha256: sourceFingerprint,
+        source_dirty: finalDirty,
+        source_snapshot_sha256: finalSource.sha256,
         unity_version: version,
         packages_manifest_sha256: packagesSha,
         artifacts,

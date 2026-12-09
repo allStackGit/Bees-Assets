@@ -240,7 +240,7 @@ function findFilesByName(root, name, limit = 20) {
     return found;
 }
 
-async function invokeUnityBuild(unity, method, output, entrypoint, logName, onProgress = null) {
+async function invokeUnityBuild(unity, method, output, entrypoint, logName, onProgress = null, renderSourceSnapshot = null) {
     const logRoot = path.join(paths.logsRoot, 'Build');
     ensureDir(logRoot);
     const logPath = path.join(logRoot, logName);
@@ -257,6 +257,7 @@ async function invokeUnityBuild(unity, method, output, entrypoint, logName, onPr
         '-projectPath', paths.beesRoot,
         '-executeMethod', method,
         '-beesOutput', staging,
+        ...(renderSourceSnapshot ? ['-beesRenderSourceSnapshot', renderSourceSnapshot] : []),
         '-logFile', logPath,
     ];
     console.log('Unity: ' + method + ' -> ' + output);
