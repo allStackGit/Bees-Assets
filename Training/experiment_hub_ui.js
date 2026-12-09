@@ -322,6 +322,23 @@ function hubComparisonPoints(run) {
     return evaluated.length?[...training,...evaluated].sort((a,b)=>
         (a.steps_completed??0)-(b.steps_completed??0)):training;
 }
+// Use observed scheduled stages, not replayed arena stages or inferred
+// wall-clock boundaries. Sparse histories mark the first retained sample
+// reporting a changed stage; no transition is inferred before the first.
+function hubComparisonCurriculumChanges(points,xKey) {
+    const changes=[];
+    let previous=null;
+    for(const point of points) {
+        if(point.evaluation_identity)continue;
+        const stage=point.metrics?.curriculum_stage?.value;
+        if(!Number.isSafeInteger(stage)||stage<1)continue;
+        const coordinate=hubComparisonAxisValue(point,xKey);
+        if(previous!==null&&stage!==previous&&coordinate!==null)
+            changes.push({stage,coordinate});
+        previous=stage;
+    }
+    return changes;
+}
 function hubBeesCurriculumSummary(job,step) {
     const stages=job?.frozen_parameters?.curriculum?.stages;
     if(job?.project_id!=='bees_native'||!Array.isArray(stages)||!stages.length)return '';
@@ -2057,6 +2074,14 @@ document.addEventListener('DOMContentLoaded', () => {
             .filter(key=>typeof key==='string'&&
                 /^[a-z][a-z0-9_-]{0,47}\|metric:[a-z0-9_]{1,100}\|[0-9a-f-]{36}$/.test(key))
             .map(key=>[key,false]));
+    // Global defaults and explicit chart overrides survive Hub reloads.
+    const comparisonCurriculumDefaults=new Map(
+        Object.entries(savedView.compareCurriculumDefaults||{}).filter(([key,value])=>
+            /^[a-z][a-z0-9_-]{0,47}$/.test(key)&&typeof value==='boolean'));
+    const comparisonChartCurriculum=new Map(
+        Object.entries(savedView.compareChartCurriculum||{}).filter(([key,value])=>
+            /^[a-z][a-z0-9_-]{0,47}\|metric:[a-z0-9_]{1,100}$/.test(key)&&
+            typeof value==='boolean'));
     const jobMetricChoicesByProject=new Map();
     if(Array.isArray(savedView.beesTrainMetrics)&&savedView.beesTrainMetrics.every(key=>typeof key==='string'&&/^[a-z][a-z0-9_]{0,99}$/.test(key)))
         jobMetricChoicesByProject.set('bees_native',new Set(savedView.beesTrainMetrics));
@@ -2068,6 +2093,8 @@ document.addEventListener('DOMContentLoaded', () => {
                     restoreDesign,
                 compareMetrics:Object.fromEntries(comparisonMetricOverrides),
                 compareHiddenChartRuns:[...comparisonChartRunVisibility.keys()],
+                compareCurriculumDefaults:Object.fromEntries(comparisonCurriculumDefaults),
+                compareChartCurriculum:Object.fromEntries(comparisonChartCurriculum),
                 beesTrainMetrics:jobMetricChoicesByProject.has('bees_native')
                     ?[...jobMetricChoicesByProject.get('bees_native')]:undefined,
             }));
@@ -2790,10 +2817,19 @@ document.addEventListener('DOMContentLoaded', () => {
     const globalChartMean=$('hub-compare-all-mean');
     const globalChartRolling=$('hub-compare-all-rolling');
     const globalChartSamples=$('hub-compare-all-samples');
+    const globalCurriculumLabel=document.createElement('label');
+    const globalCurriculum=document.createElement('input');
+    globalCurriculum.type='checkbox';
+    globalCurriculum.id='hub-compare-all-curriculum';
+    globalCurriculumLabel.title='Show recorded curriculum stage changes on all charts';
+    globalCurriculumLabel.append(globalCurriculum,
+        document.createTextNode(' Curriculum changes'));
+    (globalChartRolling.closest('label')||globalChartRolling).after(globalCurriculumLabel);
     function globalChartSettings() {
         if(!comparisonChartGlobalSettings.has(project))
             comparisonChartGlobalSettings.set(project,{
                 mean:false,rolling:false,samples:50,
+                curriculum:comparisonCurriculumDefaults.get(project)??true,
             });
         return comparisonChartGlobalSettings.get(project);
     }
@@ -2808,6 +2844,9 @@ document.addEventListener('DOMContentLoaded', () => {
         globalChartRolling.checked=settings.rolling;
         globalChartRolling.indeterminate=charts.some(chart=>
             chart.rolling.checked!==settings.rolling);
+        globalCurriculum.checked=settings.curriculum;
+        globalCurriculum.indeterminate=charts.some(chart=>
+            chart.curriculum.checked!==settings.curriculum);
         const mixedSamples=charts.some(chart=>
             Number(chart.rollingSize.value)!==settings.samples);
         // Do not interrupt someone entering a window size during a refresh.
@@ -2822,7 +2861,8 @@ document.addEventListener('DOMContentLoaded', () => {
         // A global choice resets older per-chart overrides, including
         // temporarily hidden charts, so newly selected plots inherit it.
         const overrides=setting==='mean'?comparisonChartAverages:
-            setting==='rolling'?comparisonChartRolling:comparisonChartRollingSizes;
+            setting==='rolling'?comparisonChartRolling:
+            setting==='curriculum'?comparisonChartCurriculum:comparisonChartRollingSizes;
         for(const key of overrides.keys())
             if(key.startsWith(project+'|'))overrides.delete(key);
         for(const section of $('hub-compare-plots').children) {
@@ -2830,14 +2870,21 @@ document.addEventListener('DOMContentLoaded', () => {
             const chart=section._hubChart;
             if(setting==='mean')chart.average.checked=value;
             else if(setting==='rolling')chart.rolling.checked=value;
+            else if(setting==='curriculum')chart.curriculum.checked=value;
             else chart.rollingSize.value=String(value);
             chart.signature=null;
+        }
+        if(setting==='curriculum') {
+            comparisonCurriculumDefaults.set(project,value);
+            saveView();
         }
         if(lastComparisonChart)
             drawComparisonCharts(lastComparisonChart.runs,
                 lastComparisonChart.keys,lastComparisonChart.xKey);
         else syncGlobalChartControls();
     }
+    globalCurriculum.addEventListener('change',()=>
+        setGlobalChartSetting('curriculum',globalCurriculum.checked));
     globalChartMean.addEventListener('change',()=>
         setGlobalChartSetting('mean',globalChartMean.checked));
     globalChartRolling.addEventListener('change',()=>
@@ -4315,7 +4362,15 @@ document.addEventListener('DOMContentLoaded', () => {
                     finally{button.disabled=false;}
                 });
             }
-            toggles.append(averageLabel,rollingControls,csvButton,pngButton,exportMessage);
+            const curriculumLabel=document.createElement('label');
+            curriculumLabel.className='hub-plot-average-toggle';
+            curriculumLabel.title='Show curriculum changes at the first recorded sample of each new scheduled stage.';
+            const curriculum=document.createElement('input');
+            curriculum.type='checkbox';
+            curriculum.checked=comparisonChartCurriculum.get(averageId)??
+                globalChartSettings().curriculum;
+            curriculumLabel.append(curriculum,document.createTextNode(' Curriculum changes'));
+            toggles.append(averageLabel,rollingControls,curriculumLabel,csvButton,pngButton,exportMessage);
             header.append(title,toggles);
             const description=document.createElement('p');
             description.className='hub-plot-description';
@@ -4331,15 +4386,21 @@ document.addEventListener('DOMContentLoaded', () => {
             tooltip.className='hub-plot-tooltip';
             tooltip.hidden=true;
             section.append(header,description,svg,tooltip,legend);
-            const chart={key,runs,xKey,svg,legend,tooltip,average,rolling,
+            const chart={key,runs,xKey,svg,legend,tooltip,average,rolling,curriculum,
                 rollingSize,averageId,rollingId,signature:null,width:0};
             section._hubChart=chart;
             const redraw=()=>{
                 chart.signature=null;
                 drawComparisonChart(chart.runs,chart.key,chart.xKey,svg,
                     legend,tooltip,average.checked,rolling.checked,
-                    Number(rollingSize.value));
+                    Number(rollingSize.value),curriculum.checked);
             };
+            curriculum.addEventListener('change',()=>{
+                comparisonChartCurriculum.set(averageId,curriculum.checked);
+                saveView();
+                redraw();
+                syncGlobalChartControls();
+            });
             average.addEventListener('change',()=>{
                 comparisonChartAverages.set(averageId,average.checked);
                 redraw();
@@ -4403,6 +4464,7 @@ document.addEventListener('DOMContentLoaded', () => {
                         measurement:p.metrics?.[metricKey]||null,
                         weight:p.metric_weights?.[metricKey]||null,
                         evaluation:p.evaluation_identity||null,
+                        curriculumStage:p.metrics?.curriculum_stage?.value??null,
                     })),
                 })),
             });
@@ -4411,13 +4473,13 @@ document.addEventListener('DOMContentLoaded', () => {
             if(chart.signature===signature&&chart.width===width)continue;
             drawComparisonChart(runs,chart.key,xKey,chart.svg,chart.legend,
                 chart.tooltip,chart.average.checked,chart.rolling.checked,
-                Number(chart.rollingSize.value));
+                Number(chart.rollingSize.value),chart.curriculum.checked);
             chart.signature=signature;chart.width=width;
         }
         updateChartSearchCount(shown,sections.length);
         syncGlobalChartControls();
     }
-    function drawComparisonChart(runs,key,xKey,svg,legend,tooltip,showAverage,showRolling,rollingSamples=50) {
+    function drawComparisonChart(runs,key,xKey,svg,legend,tooltip,showAverage,showRolling,rollingSamples=50,showCurriculum=true) {
         rollingSamples=Number.isSafeInteger(rollingSamples)
             ?Math.min(256,Math.max(2,rollingSamples)):50;
         const width=Math.max(320,Math.round(svg.getBoundingClientRect().width||
@@ -4533,7 +4595,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 delete tooltip.dataset.pinnedFraction;
                 tooltip.classList.remove('hub-plot-tooltip-pinned');
                 drawComparisonChart(runs,key,xKey,svg,legend,tooltip,
-                    showAverage,showRolling,rollingSamples);
+                    showAverage,showRolling,rollingSamples,showCurriculum);
             });
             legend.append(legendItem);
         }
@@ -4590,6 +4652,22 @@ document.addEventListener('DOMContentLoaded', () => {
             x2:bounds.left,y2:bounds.bottom,class:'plot-axis'});
         node('text',{x:width/2,y:320,'text-anchor':'middle'},
             axisLabel);
+        if(showCurriculum) {
+            for(const run of series) {
+                for(const {stage,coordinate} of hubComparisonCurriculumChanges(run.valid,xKey)) {
+                    if(coordinate<xmin||coordinate>xmax)continue;
+                    const line=node('line',{x1:x(coordinate),x2:x(coordinate),
+                        y1:bounds.top,y2:bounds.bottom,stroke:run.color,
+                        'stroke-width':1,'stroke-opacity':0.35,'stroke-dasharray':'4 5',
+                        class:'plot-curriculum-change'});
+                    const title=document.createElementNS(ns,'title');
+                    const name=run.job.frozen_parameters?.curriculum?.stages?.[stage-1]?.name;
+                    title.textContent=hubJobLabel(run.job)+' · Stage '+stage+
+                        (name?' · '+name:'')+' (first recorded sample)';
+                    line.append(title);
+                }
+            }
+        }
         const showPoints=series.reduce((n,run)=>n+run.valid.length,0)<=300;
         const stats=new Map();
         // Draw statistical overlays after the raw traces, so spikes and
