@@ -2006,6 +2006,82 @@ class LocalScatterUpload:
         self.close()
 
 
+class _MailboxReadSlot:
+    """One registered file, one shared lock, reusable private mappings.
+
+    Keep a separate private mapping for every concurrent publication:
+    receiver writes must not affect another publication or sender retries.
+    A buffer exporter pins the mapping and the shared lock until the last
+    derived NumPy/Torch view dies. Recycle at most one idle mapping per slot.
+    """
+    def __init__(self,fd,size):
+        import os,mmap,threading
+        self.lock = threading.Lock()
+        self.size = size
+        self.active = 0
+        self.closed = False
+        # SCM_RIGHTS duplicates the sender's open-file description.
+        # flock must instead use a separately opened description.
+        self.fd = os.open(f"/proc/self/fd/{fd}",os.O_RDONLY|os.O_CLOEXEC)
+        try:
+            self.idle = mmap.mmap(self.fd,size,access=mmap.ACCESS_COPY)
+        except BaseException:
+            os.close(self.fd)
+            raise
+
+    def borrow(self):
+        import ctypes,fcntl,mmap,weakref
+        with self.lock:
+            if self.closed:
+                raise OSError("Local mailbox read slot is closed.")
+            if not self.active:
+                fcntl.flock(self.fd,fcntl.LOCK_SH)
+            self.active += 1
+            mapping,self.idle = self.idle,None
+            try:
+                if mapping is not None:
+                    # Discard private dirty pages from the preceding
+                    # publication, including after a sender generation
+                    # change. Never share a dirty COW page across uploads.
+                    try:
+                        mapping.madvise(mmap.MADV_DONTNEED)
+                    except (AttributeError,OSError,ValueError):
+                        mapping = None
+                if mapping is None:
+                    mapping = mmap.mmap(self.fd,self.size,access=mmap.ACCESS_COPY)
+                exporter = (ctypes.c_ubyte*self.size).from_buffer(mapping)
+                weakref.finalize(exporter,self._release,mapping).atexit = False
+                return exporter
+            except BaseException:
+                self._release_locked(mapping)
+                raise
+
+    def _release_locked(self,mapping):
+        import os,fcntl
+        self.active -= 1
+        if not self.closed and self.idle is None:
+            self.idle = mapping
+        if not self.active:
+            if self.closed:
+                os.close(self.fd)
+            else:
+                fcntl.flock(self.fd,fcntl.LOCK_UN)
+
+    def _release(self,mapping):
+        with self.lock:
+            self._release_locked(mapping)
+
+    def close(self):
+        import os
+        with self.lock:
+            if self.closed:
+                return
+            self.closed = True
+            self.idle = None
+            if not self.active:
+                os.close(self.fd)
+
+
 class LocalScatterFrame:
     """Receiver-owned mapped external buffers; no joined trajectory frame."""
     def __init__(self,metadata,buffers,size):
@@ -2034,16 +2110,18 @@ class LocalScatterFrame:
             raise ValueError("Invalid local scatter trajectory extent.")
         mappings = []
         seals = fcntl.F_SEAL_SEAL|fcntl.F_SEAL_SHRINK|fcntl.F_SEAL_GROW
-        registered = hasattr(conn,"recv_extent_fd")
+        registered = hasattr(conn,"borrow_extent")
         for length in files:
-            fd = conn.recv_extent_fd() if registered else recv_handle(conn)
+            if registered:
+                mappings.append(conn.borrow_extent(length))
+                continue
+            fd = recv_handle(conn)
             try:
-                if not registered:
-                    info = os.fstat(fd)
-                    if (not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid()
-                            or info.st_size!=length
-                            or fcntl.fcntl(fd,fcntl.F_GET_SEALS)&seals!=seals):
-                        raise ValueError("Invalid local scatter trajectory descriptor.")
+                info = os.fstat(fd)
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid()
+                        or info.st_size!=length
+                        or fcntl.fcntl(fd,fcntl.F_GET_SEALS)&seals!=seals):
+                    raise ValueError("Invalid local scatter trajectory descriptor.")
                 # Receiver mutations must not alter the sender's immutable
                 # retry bytes. Private mappings share pages until written.
                 # Reopen, rather than dup: flock locks belong to the
@@ -2059,9 +2137,8 @@ class LocalScatterFrame:
                     os.close(lease)
                     raise
             finally:
-                if not registered:
-                    os.close(fd)
-        buffers = tuple(memoryview(mappings[index])[offset:offset+length]
+                os.close(fd)
+        buffers = tuple(memoryview(mappings[index]).cast("B")[offset:offset+length]
                         for index,offset,length in descriptors)
         return cls(metadata,buffers,size)
 
@@ -2136,6 +2213,7 @@ class LocalExperienceMailbox:
         if type(count) is not int or not 0<count<=CollectorSharedStorage.SLOT_COUNT:
             raise ValueError("Invalid local experience mailbox pool.")
         handles = []
+        slots = []
         mapping = None
         try:
             for _ in range(3+count):
@@ -2150,13 +2228,18 @@ class LocalExperienceMailbox:
             if any(os.readlink(f"/proc/self/fd/{handle}")!="anon_inode:[eventfd]"
                    for handle in (request_fd,reply_fd)):
                 raise ValueError("Invalid local mailbox notification.")
+            for handle in pool:
+                slots.append(_MailboxReadSlot(handle,CollectorSharedStorage.SLAB_BYTES))
             mapping = mmap.mmap(fd,cls.FILE_BYTES,access=mmap.ACCESS_WRITE)
+            result = cls(conn,mapping,request_fd,reply_fd,pool=tuple(slots),closed=closed)
             conn.send(("mailbox-ready",1))
-            result = cls(conn,mapping,request_fd,reply_fd,pool=tuple(pool),closed=closed)
-            handles = [fd]
+            handles = [fd,*pool]
+            slots = []
             mapping = None
             return result
         finally:
+            for slot in slots:
+                slot.close()
             if mapping is not None:
                 mapping.close()
             for handle in handles:
@@ -2237,11 +2320,14 @@ class LocalExperienceMailbox:
         return ("scatter",session,steps,size,metadata,descriptors,
                 (CollectorSharedStorage.SLAB_BYTES,)*nfiles)
 
-    def recv_extent_fd(self):
+    def borrow_extent(self,length):
         try:
-            return next(self.incoming)
+            slot = next(self.incoming)
         except StopIteration as exc:
             raise ValueError("Missing local mailbox extent.") from exc
+        if length!=slot.size:
+            raise ValueError("Invalid registered local mailbox extent length.")
+        return slot.borrow()
 
     def send(self,outcome):
         import os
@@ -2263,7 +2349,9 @@ class LocalExperienceMailbox:
             self.pending = None
         self.mapping.close()
         self.mapping = None
-        for handle in (self.request_fd,self.reply_fd,*self.pool):
+        for slot in self.pool:
+            slot.close()
+        for handle in (self.request_fd,self.reply_fd):
             os.close(handle)
         self.conn.close()
 
