@@ -1689,6 +1689,23 @@ class PreparedObservationChunks:
                 np.array_equal(first.values[a:b].numpy().view(np.uint32),
                                second.values[c:d].numpy().view(np.uint32)))
 
+    def append_many(self, chunks):
+        """Register native indexed parts together without rebuilding rows."""
+        if not chunks:
+            return
+        if not all((len(part["pool"]) == part["rows"] if part["groups"].shape[1] == 0
+                    else part.get("wire_identities") is not None) for part in chunks):
+            for part in chunks:
+                self.append(part)
+            return
+        # Indexed parts have no incremental canonical-row dependency.
+        self.chunks.extend(chunks)
+        for part in chunks:
+            part.pop("fingerprints")
+            part["canonical"] = None
+            self._account_chunk(part, None)
+        self.rows += sum(part["rows"] for part in chunks)
+
     def append(self, chunk):
         pool = chunk["pool"]
         index = len(self.chunks)
@@ -1731,6 +1748,10 @@ class PreparedObservationChunks:
                     self.focal[identity] = self.rows+row
         chunk["canonical"] = ids
         self.rows += chunk["rows"]
+        self._account_chunk(chunk, ids)
+
+    def _account_chunk(self, chunk, ids):
+        pool = chunk["pool"]
         storage_bytes = 0
         segmented = isinstance(pool,SegmentedCompactObservationPool)
         physical_pools = pool.pools if segmented else (pool,)
@@ -1761,7 +1782,9 @@ class PreparedObservationChunks:
             if cached is not None:
                 mapping = cached[1]
             else:
-                mapping = np.empty(len(weapons.active),dtype=np.int32)
+                # Reserve the final entry for the absent-slot sentinel (-1).
+                mapping = np.empty(len(weapons.active)+1,dtype=np.int32)
+                mapping[-1] = -1
                 for i,key in enumerate(weapons.keys):
                     key = bytes(key)
                     identity = self.weapon_keys.get(key)
@@ -1775,11 +1798,13 @@ class PreparedObservationChunks:
                     # Retain the key object to prevent Python ID reuse.
                     self._weapon_mapping_cache[id(weapons.keys)] = (weapons.keys,mapping)
                     self.weapon_metadata_bytes += weapons.keys.nbytes+mapping.nbytes
-            for ids in weapons.ids.values():
-                valid = ids>=0
-                ids[valid] = mapping[ids[valid]]
+                else:
+                    self.weapon_metadata_bytes += mapping.nbytes
+            # Retain local IDs. Map directly into the final cache instead
+            # of rewriting each source array and then copying it again.
             self.weapon_metadata_bytes += sum(ids.nbytes for ids in weapons.ids.values())
             chunk["weapon_ids"] = weapons.ids
+            chunk["weapon_mapping"] = mapping
             if self.weapon_metadata_bytes > 256*1024**2:
                 self._drop_weapons()
         elif self.weapon_keys is not None:
@@ -1792,6 +1817,7 @@ class PreparedObservationChunks:
         self.weapon_metadata_bytes = 0
         for chunk in self.chunks:
             chunk.pop("weapon_ids",None)
+            chunk.pop("weapon_mapping",None)
 
     def finish_segmented(self):
         # Use the same exact cross-trajectory interning and weapon metadata
@@ -1941,7 +1967,9 @@ class PreparedObservationChunks:
                 for name,dest in presence.items():
                     dest[row_cursor:row_end] = part["presence"][name][row_selection,:dest.shape[1]]
                 for name,dest in weapon_ids.items():
-                    dest[row_cursor:row_end] = part["weapon_ids"][name][row_selection,:dest.shape[1]]
+                    local = part["weapon_ids"][name][row_selection,:dest.shape[1]]
+                    np.take(part["weapon_mapping"], local,
+                            out=dest[row_cursor:row_end], mode="wrap")
 
         # Both focal prefixes and contiguous group-only ranges are direct
         # copies. They can share the bounded worker pool without allocating
