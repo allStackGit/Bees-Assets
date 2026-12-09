@@ -498,6 +498,39 @@ int pad_indexed_actions(const uint8_t *table,int64_t table_rows,
     }
     return cursor==index_count;
 }
+
+/* Accumulate the exact logical focal prefix without gathering its blocks.
+ * Each float32 product is exactly representable in float64. Traverse rows
+ * in logical order, including repeated observations, as the old reduction. */
+int compact_focal_moments(const int64_t *const *offsets,
+                          const uint16_t *const *positions,
+                          const float *const *values,const int64_t *sizes,
+                          int64_t nparts,const int32_t *owners,
+                          const int32_t *rows,int64_t count,int64_t blocks,
+                          double *sums,double *squares) {
+    memset(sums,0,(size_t)blocks*32*sizeof(double));
+    memset(squares,0,(size_t)blocks*32*sizeof(double));
+    for (int64_t i=0;i<count;++i) {
+        const int64_t part=owners ? owners[i] : 0;
+        if (part<0 || part>=nparts) return 0;
+        const int64_t row=rows ? rows[i] : i;
+        if (row<0 || row>=sizes[part]) return 0;
+        const int64_t first=offsets[part][row],last=offsets[part][row+1];
+        if (first<0 || last<first || last>offsets[part][sizes[part]]) return 0;
+        for (int64_t k=first;k<last;++k) {
+            const int64_t pos=positions[part][k];
+            if (pos>=blocks) return 0;
+            const float *v=values[part]+k*32;
+            double *s=sums+pos*32,*q=squares+pos*32;
+            for (int c=0;c<32;++c) {
+                const double x=v[c];
+                s[c]+=x;
+                q[c]+=x*x;
+            }
+        }
+    }
+    return 1;
+}
 """
 
 _PTR = ct.c_void_p
@@ -555,6 +588,9 @@ def _library():
         native.retain_mapped_blocks.restype=_INT
         native.pad_indexed_actions.argtypes=[_PTR,_I64,_PTR,_I64,_PTR,_I64,_I64,_I64,_PTR]
         native.pad_indexed_actions.restype=_INT
+        native.compact_focal_moments.argtypes=[_PTR,_PTR,_PTR,_PTR,_I64,
+                                             _PTR,_PTR,_I64,_I64,_PTR,_PTR]
+        native.compact_focal_moments.restype=_INT
         print("[Bees native packing] C observation packer enabled.",flush=True)
         return native
     except (OSError,subprocess.SubprocessError) as exc:
@@ -661,6 +697,55 @@ def pad_indexed_action_rows(table,indices,lengths,destination):
     for pos in range(maximum):
         valid = np.flatnonzero(lengths>pos)
         destination[pos,valid] = table[indices[starts[valid]+pos]]
+
+
+def compact_focal_moments(pools,count,owners=None,rows=None):
+    """Reduce physical compact blocks directly; no focal-prefix copy."""
+    native = _library()
+    if native is None or not count:
+        return None
+    parts = len(pools)
+    workspace = getattr(_BITMAP_TABLE_WORKSPACE,"moments",None)
+    if workspace is None or len(workspace[0])<parts:
+        capacity = max(16,1<<(max(1,parts)-1).bit_length())
+        workspace = _BITMAP_TABLE_WORKSPACE.moments = (
+            np.empty(capacity,dtype=np.uintp),np.empty(capacity,dtype=np.uintp),
+            np.empty(capacity,dtype=np.uintp),np.empty(capacity,dtype=np.int64))
+    offsets,positions,values,sizes = workspace
+    width,blocks = pools[0].width,pools[0].blocks
+    from mlagents.torch_utils import torch
+    for i,pool in enumerate(pools):
+        if (pool.width!=width or pool.device.type!="cpu"
+                or pool.offsets.dtype!=np.int64 or pool.positions.dtype!=np.uint16
+                or pool.offsets.ndim!=1 or pool.positions.ndim!=1
+                or not pool.offsets.flags.c_contiguous or not pool.positions.flags.c_contiguous
+                or not len(pool.offsets) or pool.offsets[0]!=0
+                or pool.offsets[-1]!=len(pool.positions)
+                or tuple(pool.values.shape)!=(len(pool.positions)+1,32)
+                or not pool.values.is_contiguous() or pool.values.dtype!=torch.float32):
+            return None
+        offsets[i],positions[i] = pool.offsets.ctypes.data,pool.positions.ctypes.data
+        values[i],sizes[i] = pool.values.data_ptr(),len(pool)
+    if owners is not None:
+        if (rows is None or owners.dtype!=np.int32 or rows.dtype!=np.int32
+                or not owners.flags.c_contiguous or not rows.flags.c_contiguous
+                or len(owners)<count or len(rows)<count):
+            return None
+    elif rows is not None or parts!=1 or count>sizes[0]:
+        return None
+    sums = np.empty(blocks*32,dtype=np.float64)
+    squares = np.empty_like(sums)
+    if not native.compact_focal_moments(offsets.ctypes.data,positions.ctypes.data,
+            values.ctypes.data,sizes.ctypes.data,parts,
+            None if owners is None else owners.ctypes.data,
+            None if rows is None else rows.ctypes.data,count,blocks,
+            sums.ctypes.data,squares.ctypes.data):
+        raise ValueError("Invalid compact focal observation reference.")
+    mean = sums[:width]/count
+    square_sum = squares[:width]
+    if np.isfinite(mean).all() and np.isfinite(square_sum).all():
+        return mean,np.maximum(0.,square_sum-count*mean*mean)
+    return None
 
 
 @lru_cache(maxsize=8)
