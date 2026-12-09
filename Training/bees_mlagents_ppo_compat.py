@@ -6579,7 +6579,8 @@ def _poca_dual_presence(tensor, limits):
 
 def _poca_prepare_dual_presence(cache):
     """Bound metadata RAM independently of the much wider immutable observations."""
-    if cache is None or len(cache.get("current_obs", ())) != 1:
+    if (cache is None or len(cache.get("current_obs", ())) != 1
+            or cache.get("compact_observations_staged")):
         return
     _, available = _poca_cpu_resources()
     limit = 256 * 1024**2
@@ -6588,8 +6589,6 @@ def _poca_prepare_dual_presence(cache):
     # Maximum number of entity slots in one observation, rounded upward.
     width = 256
     focal = cache["current_obs"][0]
-    if cache.get("compact_observations_staged"):
-        return
     if len(focal)*width > limit:
         return
     limits = cache.get("slot_limits") or {}
@@ -13118,7 +13117,11 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         from mlagents.torch_utils import default_device
         if default_device().type == "cuda" and _poca_dual_options_compatible():
             _poca_prepare_dual_presence(tensor_cache)
-            _poca_estimate_row_work(tensor_cache)
+            # Only a split-device update uses row work to choose placement.
+            # Single-device packed minibatches still need presence metadata,
+            # but never consume a whole-buffer placement cost estimate.
+            if requested_secondary_share:
+                _poca_estimate_row_work(tensor_cache)
             _poca_compact_frozen_observations(tensor_cache)
         cpu_preparation_seconds = time.perf_counter() - update_started
         wait_started = time.perf_counter()
