@@ -2571,10 +2571,13 @@ def _poca_staged_value_source(parts, counts, limits):
         if maximum:
             bases = np.cumsum([0,*[part["rows"] for part in parts]],dtype=np.int64)
             fingerprints = [part.get("fingerprints") for part in parts]
-            referenced = [np.unique(part["groups"][part["groups"]>=0])
-                          for part in parts]
+            # Typed wire identities already supply the exact union map.
+            # Only legacy fields require a separate reference discovery.
+            referenced = [None if i in wire_maps else
+                          np.unique(part["groups"][part["groups"]>=0])
+                          for i,part in enumerate(parts)]
             needed = {keys[int(row)] for keys,refs in zip(fingerprints,referenced)
-                      if keys is not None for row in refs}
+                      if keys is not None and refs is not None for row in refs}
             candidates = {}
 
             def intern(part_index, row, proposed):
@@ -2633,9 +2636,9 @@ def _poca_staged_value_source(parts, counts, limits):
         # The forward plan selects only the required rows into its final
         # transfer buffer; a second complete host critic pool is redundant.
         from bees_poca_compact_observations import SegmentedCompactObservationPool
-        owners = np.empty(total_rows,dtype=np.int32)
-        local_rows = np.empty(total_rows,dtype=np.int32)
-        block_counts = np.empty(total_rows,dtype=np.int64)
+        offsets = np.empty(total_rows+1,dtype=np.int64)
+        offsets[0] = 0
+        physical_selections = []
         presence = {name:np.empty((total_rows,limits.get(name,mask.shape[1])),
                                   dtype=mask.dtype)
                     for name,mask in parts[0]["presence"].items()}
@@ -2646,16 +2649,22 @@ def _poca_staged_value_source(parts, counts, limits):
                 continue
             pool = part["pool"]
             end = cursor+len(rows)
-            owners[cursor:end] = part_indices[id(part)]
-            local_rows[cursor:end] = rows
-            block_counts[cursor:end] = pool.offsets[rows+1]-pool.offsets[rows]
+            physical_selections.append((part_indices[id(part)],rows,cursor))
             row_selection = (slice(int(rows[0]),int(rows[-1])+1)
                              if int(rows[-1])-int(rows[0])+1==len(rows) else rows)
+            if isinstance(row_selection,slice):
+                lo,hi = row_selection.start,row_selection.stop
+                offsets[cursor+1:end+1] = pool.offsets[lo+1:hi+1]
+                offsets[cursor+1:end+1] += offsets[cursor]-pool.offsets[lo]
+            else:
+                np.cumsum(pool.offsets[rows+1]-pool.offsets[rows],
+                          out=offsets[cursor+1:end+1])
+                offsets[cursor+1:end+1] += offsets[cursor]
             for name,dest in presence.items():
                 dest[cursor:end] = part["presence"][name][row_selection,:dest.shape[1]]
             cursor = end
-        pool = SegmentedCompactObservationPool(
-            [part["pool"] for part in parts],owners,local_rows,block_counts)
+        pool = SegmentedCompactObservationPool.from_selections(
+            [part["pool"] for part in parts],physical_selections,offsets)
         fields = tuple(_PocaPackedGroupPosition(
             np.ascontiguousarray(groups[:, i]), pool, presence)
             for i in range(maximum))
