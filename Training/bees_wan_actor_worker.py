@@ -3319,6 +3319,7 @@ class BrokerClient:
                                  "local_scatter_upload_requests_total":0,
                                  "local_mailbox_upload_requests_total":0,
                                  "local_numeric_upload_requests_total":0,
+                                 "local_segmented_group_upload_requests_total":0,
                                  "local_slab_upload_requests_total":0,
                                  "upload_serialized_bytes_total":0,
                                  "upload_wire_bytes_total":0,
@@ -4028,6 +4029,8 @@ class BrokerClient:
                         self._encoding_totals["local_mailbox_upload_requests_total"] += 1
                     if getattr(body,"metadata",b"").startswith(_LOCAL_NUMERIC_MAGIC):
                         self._encoding_totals["local_numeric_upload_requests_total"] += 1
+                    if getattr(body,"segmented_group_actions",False):
+                        self._encoding_totals["local_segmented_group_upload_requests_total"] += 1
                     if local_route=="slab":
                         self._encoding_totals["local_slab_upload_requests_total"] += 1
                 else:
