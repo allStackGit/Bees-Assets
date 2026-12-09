@@ -3604,7 +3604,8 @@ class BrokerClient:
         if scatter and self._collector_shared_storage is None:
             from bees_wan_transport import CollectorSharedStorage
             self._collector_shared_storage = CollectorSharedStorage(
-                reusable=value.get("local_reusable_scatter_storage") is True)
+                reusable=value.get("local_reusable_scatter_storage") is True,
+                numeric_rewards=value.get("local_numeric_rewards") is True)
         elif not scatter and self._collector_shared_storage is not None:
             self._collector_shared_storage.close()
             self._collector_shared_storage = None
@@ -4597,8 +4598,8 @@ def _full_team_agent_manager_type():
                   BufferKey.ACTION_MASK)
     list_keys = (ObsUtil.get_name_at(0),GroupObsUtil.get_name_at(0),
                  BufferKey.GROUPMATE_REWARDS,BufferKey.GROUP_CONTINUOUS_ACTION,
-                 BufferKey.GROUP_DISCRETE_ACTION,BufferKey.GROUP_DONES,
-                 BufferKey.GROUP_REWARD,BufferKey.ENVIRONMENT_REWARDS,BufferKey.DONE)
+                 BufferKey.GROUP_DISCRETE_ACTION,BufferKey.GROUP_DONES)
+    scalar_keys = (BufferKey.GROUP_REWARD,BufferKey.ENVIRONMENT_REWARDS,BufferKey.DONE)
 
     class Columns:
         """Collector-owned, learner-ready columns, not AgentExperience objects."""
@@ -4608,9 +4609,14 @@ def _full_team_agent_manager_type():
             self.count = 0
             self.terminal = None
             if retain:
-                self.lists = tuple(self.buffer[key] for key in list_keys)
-                self.fixed = tuple(GrowingColumn(dtype,storage) for dtype in
-                                   (np.float32,np.int64,np.float32,np.float32,np.float32))
+                self.numeric = storage is not None and storage.numeric_rewards
+                self.lists = tuple(self.buffer[key] for key in
+                                   (list_keys if self.numeric else list_keys+scalar_keys))
+                self.fixed_keys = focal_keys+scalar_keys if self.numeric else focal_keys
+                dtypes = (np.float32,np.int64,np.float32,np.float32,np.float32)
+                if self.numeric:
+                    dtypes += (np.float32,np.float32,np.bool_)
+                self.fixed = tuple(GrowingColumn(dtype,storage) for dtype in dtypes)
                 # Group columns reference a single team snapshot; only
                 # focal actions need independently owned numerical arrays.
 
@@ -4629,14 +4635,15 @@ def _full_team_agent_manager_type():
                     for i in range(5)),group_reward,reward,done)):
                 column.append(value)
             for column,value in zip(self.fixed,
-                    (continuous,discrete,probs.continuous[index],probs.discrete[index],mask)):
+                    (continuous,discrete,probs.continuous[index],probs.discrete[index],mask,
+                     group_reward,reward,done)):
                 column.append(value)
             self.terminal = TerminalExperience(reward,group_reward,done,interrupted)
 
         def seal(self, agent, behavior, next_obs, next_group_obs, loss_mask):
             # Seal views of the original chunks. No reallocation or
             # copying of previously collected numerical rows.
-            for key,column in zip(focal_keys,self.fixed):
+            for key,column in zip(self.fixed_keys,self.fixed):
                 self.buffer[key] = column.seal(1 if key==BufferKey.ACTION_MASK else 0)
             self.buffer[BufferKey.MASKS] = TypedActionField(loss_mask[:self.count])
             return PreparedPocaTrajectory(

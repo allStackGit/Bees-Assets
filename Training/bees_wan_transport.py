@@ -262,13 +262,20 @@ def _validate_typed_group_lengths(array, lengths):
 
 class _AdmissionActionField:
     """A validated row count, deliberately not a trainable AgentBufferField."""
-    __slots__ = ("count",)
+    __slots__ = ("count","terminal")
 
-    def __init__(self, count):
-        self.count = count
+    def __init__(self, count, terminal=None):
+        self.count,self.terminal = count,terminal
 
     def __len__(self):
         return self.count
+
+    def __getitem__(self,index):
+        # Admission checks only the actual terminal reward/done fields.
+        # Do not expand or retain all numerical rows just to validate them.
+        if self.count and index in (-1,self.count-1) and self.terminal is not None:
+            return self.terminal
+        raise IndexError("Admission field exposes only a scalar terminal row.")
 
 
 def _admit_typed_action_field(field_type, state, array, lengths):
@@ -285,7 +292,13 @@ def _admit_typed_action_field(field_type, state, array, lengths):
     # metadata, not per-step action values. Only the learner may expand
     # these arrays into stock fields. The broker forwards the original
     # verified serialized bytes and cannot train with these placeholders.
-    return _AdmissionActionField(len(array) if lengths is None else len(lengths))
+    terminal = None
+    if array.ndim==1:
+        if lengths is None and len(array):
+            terminal = array[-1]
+        elif lengths is not None and len(lengths):
+            terminal = array[len(array)-int(lengths[-1]):]
+    return _AdmissionActionField(len(array) if lengths is None else len(lengths),terminal)
 
 
 def _restore_typed_action_field(field_type, state, array, lengths):
@@ -405,6 +418,18 @@ class TypedActionField:
         import numpy as np
         return np.array(self)
 
+    def replace_last_scalar(self,value):
+        # Rating-marker removal is a learner-only mutation. Never write
+        # through the immutable collector-owned source or its retry bytes.
+        if not self.parts:
+            raise IndexError("Empty scalar trajectory field.")
+        array,lengths = self.parts[-1]
+        if lengths is not None or array.ndim!=1:
+            raise ValueError("Expected a fixed scalar trajectory field.")
+        owned = array.copy()
+        owned[-1] = value
+        self.parts[-1] = (owned,None)
+
     def reset_field(self):
         self.parts.clear()
         self.count = 0
@@ -469,7 +494,8 @@ def _chunked_action_count(field_type,state,arrays):
 
 
 def _admit_chunked_action_field(field_type,state,arrays):
-    return _AdmissionActionField(_chunked_action_count(field_type,state,arrays))
+    count = _chunked_action_count(field_type,state,arrays)
+    return _AdmissionActionField(count,arrays[-1][-1] if arrays[-1].ndim==1 else None)
 
 
 def _restore_chunked_action_field(field_type,state,arrays):
@@ -524,14 +550,18 @@ class TeamGroupRow:
 
 def _validate_indexed_group_action(field_type,state,table,indices,lengths):
     import numpy as np
-    if (type(table) is not np.ndarray or table.ndim!=2
-            or table.dtype not in (np.dtype(np.float32),np.dtype(np.int64))
+    if (type(table) is not np.ndarray or table.ndim not in (1,2)
+            or (table.ndim==2 and table.dtype not in (np.dtype(np.float32),np.dtype(np.int64)))
+            or (table.ndim==1 and table.dtype not in (np.dtype(np.float32),np.dtype(np.bool_)))
             or not table.flags.c_contiguous
             or type(indices) is not np.ndarray or indices.ndim!=1
             or indices.dtype!=np.int32 or not indices.flags.c_contiguous
             or (len(indices) and (indices.min()<0 or indices.max()>=len(table)))):
         raise ValueError("Invalid indexed group action table.")
-    return _admit_typed_action_field(field_type,state,indices,lengths)
+    field = _admit_typed_action_field(field_type,state,indices,lengths)
+    if table.ndim==1 and lengths is not None and len(lengths):
+        field.terminal = table[indices[len(indices)-int(lengths[-1]):]]
+    return field
 
 
 def _restore_indexed_group_action_field(field_type,state,table,indices,lengths):
@@ -628,6 +658,71 @@ def _indexed_group_action_reductions(trajectories,key,column,dtype,storage):
     return reductions
 
 
+def _shared_team_column_reductions(trajectories,storage):
+    """One index plan for all four columns of the same team snapshot."""
+    import numpy as np
+    from mlagents.trainers.buffer import BufferKey,AgentBufferField
+    specs = ((BufferKey.GROUP_CONTINUOUS_ACTION,2,np.float32),
+             (BufferKey.GROUP_DISCRETE_ACTION,3,np.int64),
+             (BufferKey.GROUPMATE_REWARDS,1,np.float32),
+             (BufferKey.GROUP_DONES,4,np.bool_))
+    teams,selected = {},[]
+    count = 0
+    for trajectory in trajectories:
+        fields = tuple(trajectory.buffer.get(key) for key,_,_ in specs)
+        if any(not isinstance(field,list) or not field for field in fields):
+            continue
+        if any(len(field)!=len(fields[0]) for field in fields):
+            continue
+        # All four views must refer to the exact same ordered snapshot
+        # and exclusion. Mixed/stock trajectories keep their old path.
+        if not all(all(type(row) is TeamGroupRow and row.column==column
+                       and row.team is first.team and row.excluded==first.excluded
+                       for row,(_,column,_) in zip(rows,specs))
+                   if type(first) is TeamGroupRow else False
+                   for rows in zip(*fields) for first in rows[:1]):
+            continue
+        lengths = storage.empty(len(fields[0]),dtype=np.int32)
+        lengths[:] = [len(row) for row in fields[0]]
+        total = int(lengths.sum(dtype=np.int64))
+        if not total:
+            continue
+        selected.append((fields,lengths,total))
+        for row in fields[0]:
+            if row.team not in teams:
+                teams[row.team] = count
+                count += len(row.team.rows)
+    if not selected:
+        return {}
+    if count>np.iinfo(np.int32).max:
+        raise ValueError("Shared team action table exceeds int32 addressing.")
+    sample = next(iter(teams)).rows[0]
+    tables = tuple(storage.empty((count,*np.shape(sample[column])),dtype=dtype)
+                   for _,column,dtype in specs)
+    for team,start in teams.items():
+        stop = start+len(team.rows)
+        for table,(_,column,_) in zip(tables,specs):
+            table[start:stop] = [row[column] for row in team.rows]
+    ordinal = np.arange(count,dtype=np.int32)
+    reductions = {}
+    for fields,lengths,total in selected:
+        indices = storage.empty(total,dtype=np.int32)
+        cursor = 0
+        for row in fields[0]:
+            start = teams[row.team]
+            stop = start+len(row.team.rows)
+            cut = start+row.excluded
+            left,right = cut-start,stop-cut-1
+            indices[cursor:cursor+left] = ordinal[start:cut]
+            cursor += left
+            indices[cursor:cursor+right] = ordinal[cut+1:stop]
+            cursor += right
+        for field,table in zip(fields,tables):
+            reductions[id(field)] = (_restore_indexed_group_action_field,
+                (AgentBufferField,{"padding_value":field.padding_value},table,indices,lengths))
+    return reductions
+
+
 def _typed_action_reductions(payload,*,indexed_groups=False,storage=None):
     import numpy as np
     from mlagents.trainers.buffer import BufferKey, AgentBufferField
@@ -635,15 +730,24 @@ def _typed_action_reductions(payload,*,indexed_groups=False,storage=None):
     trajectories = [t for t in payload.get("trajectories",())
                     if isinstance(t,PreparedPocaTrajectory)]
     reductions = {}
+    numeric = storage is not None and storage.numeric_rewards
     if indexed_groups:
-        reductions.update(_indexed_group_action_reductions(
-            trajectories,BufferKey.GROUP_CONTINUOUS_ACTION,2,np.float32,storage))
-        reductions.update(_indexed_group_action_reductions(
-            trajectories,BufferKey.GROUP_DISCRETE_ACTION,3,np.int64,storage))
+        if numeric:
+            reductions.update(_shared_team_column_reductions(trajectories,storage))
+        for key,column,dtype in ((BufferKey.GROUP_CONTINUOUS_ACTION,2,np.float32),
+                                 (BufferKey.GROUP_DISCRETE_ACTION,3,np.int64)):
+            # The common local path already built both action maps and
+            # both scalar maps together. Only unmatched legacy fields
+            # need the previous individual reducer.
+            pending = [t for t in trajectories if key in t.buffer
+                       and id(t.buffer[key]) not in reductions]
+            reductions.update(_indexed_group_action_reductions(pending,key,column,dtype,storage))
     fixed = (BufferKey.CONTINUOUS_ACTION, BufferKey.DISCRETE_ACTION,
              BufferKey.NEXT_CONT_ACTION, BufferKey.NEXT_DISC_ACTION,
              BufferKey.CONTINUOUS_LOG_PROBS, BufferKey.DISCRETE_LOG_PROBS,
              BufferKey.ACTION_MASK, BufferKey.MASKS)
+    if numeric:
+        fixed += (BufferKey.GROUP_REWARD,BufferKey.ENVIRONMENT_REWARDS,BufferKey.DONE)
     ragged = (BufferKey.GROUP_CONTINUOUS_ACTION, BufferKey.GROUP_DISCRETE_ACTION,
               BufferKey.GROUP_NEXT_CONT_ACTION, BufferKey.GROUP_NEXT_DISC_ACTION)
     for trajectory in trajectories:
@@ -1659,7 +1763,7 @@ class CollectorSharedStorage:
     SLAB_BYTES = 8 * 1024**2
     SLOT_COUNT = 32
 
-    def __init__(self,reusable=False):
+    def __init__(self,reusable=False,numeric_rewards=False):
         import threading
         self.lock = threading.RLock()
         self.registry = {}
@@ -1675,6 +1779,7 @@ class CollectorSharedStorage:
         self.observation_segmented_bytes = 0
         self.quarantined = set()
         self.reusable = reusable
+        self.numeric_rewards = numeric_rewards
         # Reserve the fixed backing files once at session startup. Linux
         # memfd pages are committed on first write, not all at ftruncate.
         for _ in range(self.SLOT_COUNT if reusable else 0):
@@ -3241,7 +3346,11 @@ class PreparedPocaTrajectory:
         # rewards synchronized without rematerializing the original steps.
         from mlagents.trainers.buffer import BufferKey
 
-        self.buffer[BufferKey.GROUP_REWARD][-1] = reward
+        field = self.buffer[BufferKey.GROUP_REWARD]
+        if isinstance(field,TypedActionField):
+            field.replace_last_scalar(reward)
+        else:
+            field[-1] = reward
         self.steps = TrajectoryExtent(
             self.steps.count, self.steps.terminal._replace(group_reward=reward)
         )
