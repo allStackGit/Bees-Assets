@@ -1696,7 +1696,9 @@ class ElasticWanBroker(base.WanActorBroker):
                 # actual canonical arrays, not their serialized stream,
                 # are authoritative from this point onward.
                 item["trajectories"] = trajectories
-                item["_local_mapping"] = hasattr(serialized_payload,"fd")
+                from bees_wan_transport import LocalScatterFrame
+                item["_local_mapping"] = (hasattr(serialized_payload,"fd")
+                                          or isinstance(serialized_payload,LocalScatterFrame))
             else:
                 item["serialized_payload"] = serialized_payload
         else:

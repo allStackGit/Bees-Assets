@@ -3243,6 +3243,7 @@ class BrokerClient:
         self._raw_trajectory_upload = False
         self._local_shared_trajectory_upload = False
         self._local_shared_slab_upload = False
+        self._collector_shared_storage = None
         self._adaptive_trajectory_upload = False
         self._upload_receipts_enabled = False
         self._prepared_poca_behaviors = frozenset()
@@ -3552,6 +3553,13 @@ class BrokerClient:
         self._upload_receipts_enabled = value.get("idempotent_trajectory_upload") is True
         self._local_shared_slab_upload = (
             self._local_shared_trajectory_upload and value.get("local_shared_slab_upload") is True)
+        scatter = self._local_shared_trajectory_upload and value.get("local_scatter_upload") is True
+        if scatter and self._collector_shared_storage is None:
+            from bees_wan_transport import CollectorSharedStorage
+            self._collector_shared_storage = CollectorSharedStorage()
+        elif not scatter and self._collector_shared_storage is not None:
+            self._collector_shared_storage.close()
+            self._collector_shared_storage = None
         self._external_trajectory_buffers = value.get("external_trajectory_buffers") is True
         self._typed_trajectory_actions = value.get("typed_trajectory_actions") is True
         self._typed_trajectory_observations = value.get("typed_trajectory_observations") is True
@@ -3697,7 +3705,7 @@ class BrokerClient:
     def _submit_local_frame(self,payload,frame):
         from multiprocessing.connection import Client
         from multiprocessing.reduction import send_handle,recv_handle
-        from bees_wan_transport import LocalTrajectoryParts,LocalTrajectoryFrame
+        from bees_wan_transport import LocalTrajectoryParts,LocalTrajectoryFrame,LocalScatterUpload
         local=self._upload_connections
         started=time.perf_counter()
         try:
@@ -3707,7 +3715,15 @@ class BrokerClient:
                             authkey=self.token.encode("utf-8"))
                 local.local_socket=conn
             steps = _trajectory_step_count(payload["trajectories"])
-            if isinstance(frame,LocalTrajectoryParts):
+            if isinstance(frame,LocalScatterUpload):
+                conn.send(("scatter",payload["session_id"],steps,len(frame),
+                           frame.metadata,frame.descriptors,frame.files))
+                for fd in frame.fds:
+                    send_handle(conn,fd,0)
+                if not conn.poll(self.timeout):
+                    raise TimeoutError("Local scatter trajectory acknowledgment timed out.")
+                status,detail = conn.recv()
+            elif isinstance(frame,LocalTrajectoryParts):
                 conn.send(("slab",payload["session_id"],steps,len(frame)))
                 if not conn.poll(self.timeout):
                     raise TimeoutError("Local experience storage reservation timed out.")
@@ -3812,7 +3828,8 @@ class BrokerClient:
                         local_frame=self._local_shared_trajectory_upload,native_blocks=blocks,
                         native_metadata=blocks and self._native_block_observation_metadata,
                         aligned_buffers=self._aligned_trajectory_buffers,
-                        local_slab=self._local_shared_slab_upload)
+                        local_slab=self._local_shared_slab_upload,
+                        shared_storage=self._collector_shared_storage)
                 return pickle.dumps(wire,protocol=pickle.HIGHEST_PROTOCOL)
 
             # Both paths carry the same block ABI. Only a cohort that
@@ -4424,19 +4441,20 @@ def _full_team_agent_manager_type():
 
     class GrowingColumn:
         """Contiguous numerical storage, grown geometrically until sealing."""
-        def __init__(self, dtype):
+        def __init__(self, dtype,storage):
             self.dtype = dtype
+            self.empty = np.empty if storage is None else storage.empty
             self.array = None
             self.count = 0
 
         def append(self, value, *, rows=False, shape=None):
             count = len(value) if rows else 1
             if self.array is None:
-                self.array = np.empty((max(16,count),*(shape if rows else np.shape(value))),
+                self.array = self.empty((max(16,count),*(shape if rows else np.shape(value))),
                                       dtype=self.dtype)
             stop = self.count+count
             if stop>len(self.array):
-                grown = np.empty((max(stop,2*len(self.array)),*self.array.shape[1:]),
+                grown = self.empty((max(stop,2*len(self.array)),*self.array.shape[1:]),
                                  dtype=self.dtype)
                 grown[:self.count] = self.array[:self.count]
                 self.array = grown
@@ -4460,22 +4478,23 @@ def _full_team_agent_manager_type():
 
     class Columns:
         """Collector-owned, learner-ready columns, not AgentExperience objects."""
-        def __init__(self, retain):
+        def __init__(self, retain,storage=None):
+            self.storage = storage
             self.buffer = AgentBuffer() if retain else None
             self.count = 0
             self.terminal = None
             if retain:
                 self.lists = tuple(self.buffer[key] for key in list_keys)
-                self.fixed = tuple(GrowingColumn(dtype) for dtype in
+                self.fixed = tuple(GrowingColumn(dtype,storage) for dtype in
                                    (np.float32,np.int64,np.float32,np.float32,np.float32))
-                self.group_actions = (GrowingColumn(np.float32),GrowingColumn(np.int64))
-                self.group_counts = GrowingColumn(np.int32)
+                self.group_actions = (GrowingColumn(np.float32,storage),GrowingColumn(np.int64,storage))
+                self.group_counts = GrowingColumn(np.int32,storage)
 
         def __len__(self):
             return self.count
 
         def clear(self):
-            self.__init__(self.buffer is not None)
+            self.__init__(self.buffer is not None,self.storage)
 
         def append(self, obs, mask, status, probs, index, mates, group_reward, interrupted):
             self.count += 1
@@ -4517,11 +4536,12 @@ def _full_team_agent_manager_type():
 
     class FullTeamAgentManager(AgentManager):
         def __init__(self, *args, versions, retain_training=True, record_discard=None,
-                     direct_prepared=False, **kwargs):
+                     direct_prepared=False, shared_storage=None, **kwargs):
             super().__init__(*args, **kwargs)
             self._versions = versions
             self._retain_training = retain_training
             self._direct_prepared = direct_prepared
+            self._shared_storage = shared_storage
             self._direct_groups = {}
             self._direct_unmasked = None
             self._record_discard = record_discard or (lambda *args: None)
@@ -4531,8 +4551,8 @@ def _full_team_agent_manager_type():
             self._pending_team_segments = {}
             self._expected_team_ends = set()
             self._segment_ends = {}
-            # Stock AgentProcessor still builds every real transition; intercept
-            # publication only. The normal queue receives completed targets.
+            # Legacy collectors intercept stock trajectory publication.
+            # The direct path seals prepared columns instead.
             self._trajectory_queues = [self]
 
         def _hold(self, trajectory, endpoint):
@@ -4633,7 +4653,7 @@ def _full_team_agent_manager_type():
                         continue
                     columns = self._experience_buffers.get(agent)
                     if columns is None:
-                        columns = self._experience_buffers[agent] = Columns(retain)
+                        columns = self._experience_buffers[agent] = Columns(retain,self._shared_storage)
                     if retain:
                         prior_obs,prior_mask,index = prior
                         probs = take.get("log_probs")
@@ -5660,6 +5680,7 @@ class ActorSession:
                         and len(spec.observation_specs)==1
                         and len(spec.observation_specs[0].shape)==1
                         and supports_full_team_returns(trainer_settings)),
+                    "shared_storage": self.client._collector_shared_storage,
                     "record_discard": self._record_collector_discard,
                 } if full_team_returns else {}),
             )

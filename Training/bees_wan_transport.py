@@ -748,10 +748,11 @@ def _prepare_block_observation_metadata(table):
         return None
 
 
-def _local_block_observation_table(width,rows):
+def _local_block_observation_table(width,rows,storage=None):
     """Join collector-native blocks; accept older scalar rows during cutover."""
     import numpy as np
 
+    empty = np.empty if storage is None else storage.empty
     if any(isinstance(row,CollectorBlockObservation) for row in rows):
         # Only mixed cohorts from a capability transition need conversion.
         native = [row if isinstance(row,CollectorBlockObservation)
@@ -761,7 +762,7 @@ def _local_block_observation_table(width,rows):
         # together. Do not construct two ndarray views per observation
         # when the original block arrays can be copied in larger runs.
         runs = []
-        offsets = np.empty(len(rows)+1,dtype=np.int64)
+        offsets = empty(len(rows)+1,dtype=np.int64)
         offsets[0] = 0
         first = 0
         while first<len(native):
@@ -782,15 +783,15 @@ def _local_block_observation_table(width,rows):
             runs.append((backing.positions[lo:hi],backing.values[lo:hi]))
             first = stop
         np.cumsum(offsets,out=offsets)
-        positions = np.empty(int(offsets[-1]),dtype=np.uint16)
-        values = np.empty((len(positions)+1,32),dtype=np.float32)
+        positions = empty(int(offsets[-1]),dtype=np.uint16)
+        values = empty((len(positions)+1,32),dtype=np.float32)
         values[-1].fill(0)
         np.concatenate([pos for pos,_ in runs],out=positions)
         np.concatenate([val for _,val in runs],axis=0,out=values[:-1])
         return _restore_verified_block_observation_table(width,offsets,positions,values)
 
     blocks = (width+31)//32
-    offsets = np.empty(len(rows)+1,dtype=np.int64)
+    offsets = empty(len(rows)+1,dtype=np.int64)
     offsets[0] = 0
 
     def bitmap(first,last):
@@ -808,8 +809,9 @@ def _local_block_observation_table(width,rows):
             counts += np.bitwise_or.reduce(mask[:,complete*4:],axis=1)!=0
         np.cumsum(counts,dtype=np.int64,out=offsets[first+1:last+1])
         offsets[first+1:last+1] += offsets[first]
-    positions = np.empty(int(offsets[-1]),dtype=np.uint16)
-    values = np.zeros((len(positions)+1,32),dtype=np.float32)
+    positions = empty(int(offsets[-1]),dtype=np.uint16)
+    values = empty((len(positions)+1,32),dtype=np.float32)
+    values.fill(0)
     bits = values.view(np.uint32)
     for first in range(0,len(rows),128):
         last = min(first+128,len(rows))
@@ -1098,7 +1100,7 @@ def _restore_verified_compact_observation_field(field_type,state,table,indices,l
 
 
 def _typed_observation_reductions(payload, *, typed_fields=False, local_blocks=False,
-                                  native_metadata=False):
+                                  native_metadata=False,storage=None):
     """Discover each shared observation and its field index in one pass."""
     import numpy as np
     from mlagents.trainers.trajectory import ObsUtil, GroupObsUtil
@@ -1175,7 +1177,7 @@ def _typed_observation_reductions(payload, *, typed_fields=False, local_blocks=F
         if len(rows)<2:
             continue
         if local_blocks:
-            table = _local_block_observation_table(width,rows)
+            table = _local_block_observation_table(width,rows,storage)
             if native_metadata:
                 table.static_metadata = _prepare_block_observation_metadata(table)
         else:
@@ -1219,6 +1221,194 @@ def _typed_observation_reductions(payload, *, typed_fields=False, local_blocks=F
 
 
 LOCAL_EXPERIENCE_SLAB_BYTES = 64 * 1024**2
+
+
+def _retire_collector_mapping(registry,lock,key,fd):
+    import os
+    with lock:
+        registry.pop(key,None)
+    os.close(fd)
+
+
+class CollectorSharedStorage:
+    """Append-only local numerical slabs.
+
+    Published extents never move or get reused. A source ndarray keeps its
+    mmap (and its sendable descriptor) alive; the receiver owns a separate
+    mapping. No acknowledgement can make an active learner view writable
+    by a subsequent collector allocation.
+    """
+    SLAB_BYTES = 8 * 1024**2
+
+    def __init__(self):
+        import threading
+        self.lock = threading.RLock()
+        self.registry = {}
+        self.mapping = None
+        self.cursor = 0
+
+    def _new(self, size):
+        import os,mmap,fcntl,ctypes,weakref
+        size = max(self.SLAB_BYTES,(size+mmap.PAGESIZE-1)//mmap.PAGESIZE*mmap.PAGESIZE)
+        fd = os.memfd_create("bees-collector-experience",os.MFD_CLOEXEC|os.MFD_ALLOW_SEALING)
+        try:
+            os.ftruncate(fd,size)
+            fcntl.fcntl(fd,fcntl.F_ADD_SEALS,
+                        fcntl.F_SEAL_SEAL|fcntl.F_SEAL_SHRINK|fcntl.F_SEAL_GROW)
+            mapping = mmap.mmap(fd,size,access=mmap.ACCESS_WRITE)
+            address = ctypes.addressof(ctypes.c_char.from_buffer(mapping))
+            key = id(mapping)
+            self.registry[key] = (weakref.ref(mapping),fd,size,address)
+            weakref.finalize(mapping,_retire_collector_mapping,
+                             self.registry,self.lock,key,fd).atexit = False
+            return mapping
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def empty(self,shape,dtype):
+        import math
+        import numpy as np
+        shape = (shape,) if isinstance(shape,int) else tuple(shape)
+        dtype = np.dtype(dtype)
+        size = math.prod(shape)*dtype.itemsize
+        if not size:
+            return np.empty(shape,dtype=dtype)
+        if dtype.hasobject:
+            raise ValueError("Shared numerical experience cannot contain Python objects.")
+        with self.lock:
+            start = (self.cursor+63)&~63
+            if self.mapping is None or start+size>len(self.mapping):
+                try:
+                    self.mapping = self._new(size)
+                except OSError:
+                    return np.empty(shape,dtype=dtype)
+                start = 0
+            result = np.ndarray(shape,dtype=dtype,buffer=self.mapping,offset=start)
+            self.cursor = start+size
+            return result
+
+    def describe(self,view):
+        import numpy as np
+        source = view.obj
+        while isinstance(source,(np.ndarray,memoryview)):
+            source = source.base if isinstance(source,np.ndarray) else source.obj
+        with self.lock:
+            record = self.registry.get(id(source))
+            if record is None or record[0]() is not source:
+                return None
+            _,fd,size,address = record
+            offset = np.frombuffer(view,dtype=np.uint8).ctypes.data-address
+            if not 0<=offset<=offset+view.nbytes<=size:
+                raise ValueError("External experience escaped its allocation.")
+            return fd,size,offset
+
+    def close(self):
+        with self.lock:
+            self.mapping = None
+            self.cursor = 0
+
+
+class LocalScatterUpload:
+    """Protocol-5 metadata plus original immutable numerical extents."""
+    MAX_FILES = 128
+
+    def __init__(self,metadata,descriptors,files,fds):
+        self.metadata,self.descriptors,self.files,self.fds = metadata,descriptors,files,fds
+        self.size = len(metadata)+sum(length for _,_,length in descriptors)
+
+    def __len__(self):
+        return self.size
+
+    @classmethod
+    def create(cls,metadata,chunks,storage):
+        import os
+        import numpy as np
+        fds,files,descriptors,indices = [],[],[],{}
+        # Keep temporary converted chunks alive until all descriptors have
+        # been duplicated. The collector never rewrites published bytes.
+        temporary = []
+        try:
+            for chunk in chunks:
+                view = memoryview(chunk).cast("B")
+                record = storage.describe(view)
+                if record is None:
+                    array = storage.empty((view.nbytes,),np.uint8)
+                    array[:] = np.frombuffer(view,dtype=np.uint8)
+                    temporary.append(array)
+                    record = storage.describe(memoryview(array))
+                if record is None:
+                    return None
+                fd,size,offset = record
+                index = indices.get(fd)
+                if index is None:
+                    if len(fds)>=cls.MAX_FILES:
+                        return None
+                    index = indices[fd] = len(fds)
+                    fds.append(os.dup(fd))
+                    files.append(size)
+                descriptors.append((index,offset,view.nbytes))
+            result = cls(metadata,tuple(descriptors),tuple(files),tuple(fds))
+            fds = []
+            return result
+        except OSError:
+            return None
+        finally:
+            for fd in fds:
+                os.close(fd)
+
+    def close(self):
+        import os
+        fds,self.fds = self.fds,()
+        for fd in fds:
+            os.close(fd)
+
+    def __del__(self):
+        self.close()
+
+
+class LocalScatterFrame:
+    """Receiver-owned mapped external buffers; no joined trajectory frame."""
+    def __init__(self,metadata,buffers,size):
+        self.metadata,self.buffers,self.size = metadata,buffers,size
+
+    def __len__(self):
+        return self.size
+
+    @classmethod
+    def receive(cls,conn,metadata,descriptors,files,size,maximum):
+        import os,stat,fcntl,mmap
+        from multiprocessing.reduction import recv_handle
+        if (type(metadata) is not bytes or not metadata
+                or not isinstance(files,tuple) or not 0<len(files)<=LocalScatterUpload.MAX_FILES
+                or any(type(length) is not int or not 0<length<=maximum+CollectorSharedStorage.SLAB_BYTES
+                       for length in files)
+                or not isinstance(descriptors,tuple) or not descriptors
+                or len(descriptors)>maximum//_MIN_EXTERNAL_BUFFER
+                or any(type(part) is not tuple or len(part)!=3
+                       or any(type(value) is not int for value in part)
+                       or not 0<=part[0]<len(files)
+                       or not 0<=part[1]<=part[1]+part[2]<=files[part[0]]
+                       or part[2]<_MIN_EXTERNAL_BUFFER for part in descriptors)
+                or len(metadata)+sum(part[2] for part in descriptors)!=size
+                or set(part[0] for part in descriptors)!=set(range(len(files)))):
+            raise ValueError("Invalid local scatter trajectory extent.")
+        mappings = []
+        seals = fcntl.F_SEAL_SEAL|fcntl.F_SEAL_SHRINK|fcntl.F_SEAL_GROW
+        for length in files:
+            fd = recv_handle(conn)
+            try:
+                info = os.fstat(fd)
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid()
+                        or info.st_size!=length
+                        or fcntl.fcntl(fd,fcntl.F_GET_SEALS)&seals!=seals):
+                    raise ValueError("Invalid local scatter trajectory descriptor.")
+                mappings.append(mmap.mmap(fd,length,access=mmap.ACCESS_WRITE))
+            finally:
+                os.close(fd)
+        buffers = tuple(memoryview(mappings[index])[offset:offset+length]
+                        for index,offset,length in descriptors)
+        return cls(metadata,buffers,size)
 
 
 class LocalTrajectoryParts:
@@ -1497,7 +1687,7 @@ class LocalTrajectoryFrame:
 def encode_trajectory_frame(payload, *, typed_actions=False, typed_observations=False,
                             typed_observation_fields=False, local_frame=False,
                             native_blocks=None,native_metadata=False,aligned_buffers=False,
-                            local_slab=False):
+                            local_slab=False,shared_storage=None):
     if native_blocks is None:
         native_blocks = local_frame
     chunks = []
@@ -1515,7 +1705,7 @@ def encode_trajectory_frame(payload, *, typed_actions=False, typed_observations=
         if typed_observations:
             reductions.update(_typed_observation_reductions(
                 payload,typed_fields=typed_observation_fields,local_blocks=native_blocks,
-                native_metadata=native_metadata))
+                native_metadata=native_metadata,storage=shared_storage))
 
         class TypedActionPickler(pickle.Pickler):
             def reducer_override(self, value):
@@ -1526,6 +1716,10 @@ def encode_trajectory_frame(payload, *, typed_actions=False, typed_observations=
         metadata = stream.getvalue()
     else:
         metadata = pickle.dumps(payload, protocol=5, buffer_callback=externalize)
+    if local_frame and shared_storage is not None and chunks:
+        scatter = LocalScatterUpload.create(metadata,chunks,shared_storage)
+        if scatter is not None:
+            return scatter
     if not chunks:
         parts = (metadata,)
     else:
@@ -1567,8 +1761,12 @@ def decode_trajectory_frame(data, *, own_buffers=False, preserve_compact=False,
     if admission_only and (own_buffers or not preserve_compact):
         raise ValueError("Admission-only trajectory decoding cannot own learner buffers.")
 
+    scatter = isinstance(data,LocalScatterFrame)
+    if scatter and not borrow_local:
+        raise ValueError("Scatter frames require direct learner ingress.")
     if (verified_local or borrow_local) and (
-            admission_only or own_buffers or not preserve_compact or memoryview(data).readonly):
+            admission_only or own_buffers or not preserve_compact
+            or (not scatter and memoryview(data).readonly)):
         raise ValueError("Local decoding requires an owned writable buffer.")
     # Borrowed admission storage has not been validated yet. Keep all
     # constructor/reference checks; only the subsequent learner handoff
@@ -1610,6 +1808,12 @@ def decode_trajectory_frame(data, *, own_buffers=False, preserve_compact=False,
             return AdmissionUnpickler(io.BytesIO(data), **kwargs).load()
         return pickle.loads(data, **kwargs)
 
+    if scatter:
+        external = iter(data.buffers)
+        value = loads(data.metadata,buffers=external)
+        if next(external,None) is not None:
+            raise ValueError("Unused external buffers in local scatter frame.")
+        return value
     view = memoryview(data)
     if len(view)<len(_FRAME_MAGIC) or bytes(view[:len(_FRAME_MAGIC)]) not in (
             _FRAME_MAGIC,_ALIGNED_FRAME_MAGIC):

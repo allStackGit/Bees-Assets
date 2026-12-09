@@ -115,6 +115,9 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
         return dict(super().session_payload(),
                     local_shared_trajectory_upload=self._local_listener is not None,
                     local_shared_slab_upload=(self._local_listener is not None
+                        and getattr(self,"_experience_slabs",None) is not None),
+                    local_scatter_upload=(self._local_listener is not None
+                        and getattr(self,"retain_decoded_trajectories",False)
                         and getattr(self,"_experience_slabs",None) is not None))
 
     def _accept_local_uploads(self):
@@ -132,14 +135,22 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
 
     def _serve_local_uploads(self, conn):
         from multiprocessing.reduction import recv_handle,send_handle
-        from bees_wan_transport import LocalTrajectoryFrame,decode_trajectory_frame
+        from bees_wan_transport import LocalTrajectoryFrame,LocalScatterFrame,decode_trajectory_frame
         announced = set()
         try:
             while not self._closed:
                 request = conn.recv()
+                scatter_request = (isinstance(request,tuple) and len(request)==7
+                                   and request[0]=="scatter")
                 slab_request = (isinstance(request,tuple) and len(request)==4
                                 and request[0]=="slab")
-                if slab_request:
+                scatter_parts = None
+                if scatter_request:
+                    if not getattr(self,"retain_decoded_trajectories",False):
+                        raise ValueError("Scatter upload requires direct experience ingress.")
+                    scatter_parts = request[4:]
+                    request = request[1:4]
+                elif slab_request:
                     request = request[1:]
                 if (not isinstance(request,tuple) or len(request)!=3
                         or type(request[1]) is not int or not 0<=request[1]<=100000000
@@ -147,7 +158,10 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
                         or not 0<request[2]<=base.MAX_DECOMPRESSED_PAYLOAD_BYTES):
                     raise ValueError("Invalid local trajectory request.")
                 session,steps,size = request
-                if slab_request:
+                if scatter_request:
+                    frame = LocalScatterFrame.receive(conn,*scatter_parts,size,
+                                                     base.MAX_DECOMPRESSED_PAYLOAD_BYTES)
+                elif slab_request:
                     if session!=self.session_id:
                         conn.send(("session-changed","Local trajectory session changed."))
                         continue
@@ -209,7 +223,8 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
                         else:
                             direct = getattr(self,"retain_decoded_trajectories",False)
                             decode_started = time.perf_counter()
-                            mapping = frame.borrow() if slab_request else frame.map(private=direct)
+                            mapping = (frame if scatter_request else frame.borrow()
+                                       if slab_request else frame.map(private=direct))
                             payload=decode_trajectory_frame(
                                 mapping,preserve_compact=True,admission_only=not direct,
                                 borrow_local=direct)
