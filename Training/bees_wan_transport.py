@@ -369,7 +369,23 @@ class TypedActionField:
         return field
 
     def __getitem__(self,index):
-        return self.to_stock()[index]
+        import operator
+        if isinstance(index,slice):
+            return self.to_stock()[index]
+        index = operator.index(index)
+        if index<0:
+            index += self.count
+        if not 0<=index<self.count:
+            raise IndexError("action field index out of range")
+        for array,lengths in self.parts:
+            count = len(array) if lengths is None else len(lengths)
+            if index<count:
+                if lengths is None:
+                    return array[index]
+                start = int(lengths[:index].sum(dtype="int64"))
+                return list(array[start:start+int(lengths[index])])
+            index -= count
+        raise IndexError("action field index out of range")
 
     def __array__(self,dtype=None,copy=None):
         import numpy as np
@@ -1383,22 +1399,30 @@ def _typed_observation_reductions(payload, *, typed_fields=False, local_blocks=F
 LOCAL_EXPERIENCE_SLAB_BYTES = 64 * 1024**2
 
 
-def _retire_collector_mapping(registry,lock,key,fd):
+def _retire_collector_mapping(registry,lock,key,fd,idle,closed,pooled):
     import os
     with lock:
         registry.pop(key,None)
+        if pooled and not closed[0]:
+            idle.append(fd)
+        else:
+            os.close(fd)
+
+
+def _release_scatter_read_lease(fd):
+    import os
     os.close(fd)
 
 
 class CollectorSharedStorage:
-    """Append-only local numerical slabs.
+    """Fixed reusable backing slots, plus a bounded-size spill allocation.
 
-    Published extents never move or get reused. A source ndarray keeps its
-    mmap (and its sendable descriptor) alive; the receiver owns a separate
-    mapping. No acknowledgement can make an active learner view writable
-    by a subsequent collector allocation.
+    A sender view or an immutable in-flight upload holds its source mapping.
+    The receiving process holds an independent shared file lock until its
+    last mapped view dies. Recycle only after BOTH lifetimes end.
     """
     SLAB_BYTES = 8 * 1024**2
+    SLOT_COUNT = 32
 
     def __init__(self):
         import threading
@@ -1406,24 +1430,66 @@ class CollectorSharedStorage:
         self.registry = {}
         self.mapping = None
         self.cursor = 0
+        self.idle = []
+        self.closed = [False]
+        self.reuses = 0
+        self.spills = 0
+        # Reserve the fixed backing files once at session startup. Linux
+        # memfd pages are committed on first write, not all at ftruncate.
+        for _ in range(self.SLOT_COUNT):
+            try:
+                self.idle.append(self._file(self.SLAB_BYTES))
+            except OSError:
+                break
 
-    def _new(self, size):
-        import os,mmap,fcntl,ctypes,weakref
-        size = max(self.SLAB_BYTES,(size+mmap.PAGESIZE-1)//mmap.PAGESIZE*mmap.PAGESIZE)
+    @staticmethod
+    def _file(size):
+        import os,fcntl
         fd = os.memfd_create("bees-collector-experience",os.MFD_CLOEXEC|os.MFD_ALLOW_SEALING)
         try:
             os.ftruncate(fd,size)
             fcntl.fcntl(fd,fcntl.F_ADD_SEALS,
                         fcntl.F_SEAL_SEAL|fcntl.F_SEAL_SHRINK|fcntl.F_SEAL_GROW)
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def _new(self, size):
+        import os,mmap,fcntl,ctypes,weakref
+        size = max(self.SLAB_BYTES,(size+mmap.PAGESIZE-1)//mmap.PAGESIZE*mmap.PAGESIZE)
+        fd = None
+        pooled = False
+        if size == self.SLAB_BYTES:
+            for index,candidate in enumerate(self.idle):
+                try:
+                    # The receiver uses a separately opened file
+                    # description, not a dup of our descriptor.
+                    fcntl.flock(candidate,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                except BlockingIOError:
+                    continue
+                fcntl.flock(candidate,fcntl.LOCK_UN)
+                fd = self.idle.pop(index)
+                pooled = True
+                self.reuses += 1
+                break
+        if fd is None:
+            fd = self._file(size)
+            self.spills += 1
+        try:
             mapping = mmap.mmap(fd,size,access=mmap.ACCESS_WRITE)
             address = ctypes.addressof(ctypes.c_char.from_buffer(mapping))
             key = id(mapping)
             self.registry[key] = (weakref.ref(mapping),fd,size,address)
             weakref.finalize(mapping,_retire_collector_mapping,
-                             self.registry,self.lock,key,fd).atexit = False
+                             self.registry,self.lock,key,fd,self.idle,
+                             self.closed,pooled).atexit = False
             return mapping
         except BaseException:
-            os.close(fd)
+            if pooled:
+                self.idle.append(fd)
+            else:
+                os.close(fd)
             raise
 
     def empty(self,shape,dtype):
@@ -1437,6 +1503,8 @@ class CollectorSharedStorage:
         if dtype.hasobject:
             raise ValueError("Shared numerical experience cannot contain Python objects.")
         with self.lock:
+            if self.closed[0]:
+                return np.empty(shape,dtype=dtype)
             start = (self.cursor+63)&~63
             if self.mapping is None or start+size>len(self.mapping):
                 try:
@@ -1464,17 +1532,25 @@ class CollectorSharedStorage:
             return fd,size,offset
 
     def close(self):
+        import os
         with self.lock:
+            self.closed[0] = True
             self.mapping = None
             self.cursor = 0
+            for fd in self.idle:
+                os.close(fd)
+            self.idle.clear()
 
 
 class LocalScatterUpload:
     """Protocol-5 metadata plus original immutable numerical extents."""
     MAX_FILES = 128
 
-    def __init__(self,metadata,descriptors,files,fds):
+    def __init__(self,metadata,descriptors,files,fds,sources):
         self.metadata,self.descriptors,self.files,self.fds = metadata,descriptors,files,fds
+        # A descriptor alone does not pin the sender's allocation. Keep
+        # every mapped source alive until the upload and all retries end.
+        self.sources = sources
         self.size = len(metadata)+sum(length for _,_,length in descriptors)
 
     def __len__(self):
@@ -1487,7 +1563,7 @@ class LocalScatterUpload:
         fds,files,descriptors,indices = [],[],[],{}
         # Keep temporary converted chunks alive until all descriptors have
         # been duplicated. The collector never rewrites published bytes.
-        temporary = []
+        sources = []
         try:
             for chunk in chunks:
                 view = memoryview(chunk).cast("B")
@@ -1495,8 +1571,8 @@ class LocalScatterUpload:
                 if record is None:
                     array = storage.empty((view.nbytes,),np.uint8)
                     array[:] = np.frombuffer(view,dtype=np.uint8)
-                    temporary.append(array)
-                    record = storage.describe(memoryview(array))
+                    view = memoryview(array).cast("B")
+                    record = storage.describe(view)
                 if record is None:
                     return None
                 fd,size,offset = record
@@ -1508,7 +1584,8 @@ class LocalScatterUpload:
                     fds.append(os.dup(fd))
                     files.append(size)
                 descriptors.append((index,offset,view.nbytes))
-            result = cls(metadata,tuple(descriptors),tuple(files),tuple(fds))
+                sources.append(view)
+            result = cls(metadata,tuple(descriptors),tuple(files),tuple(fds),tuple(sources))
             fds = []
             return result
         except OSError:
@@ -1522,6 +1599,7 @@ class LocalScatterUpload:
         fds,self.fds = self.fds,()
         for fd in fds:
             os.close(fd)
+        self.sources = ()
 
     def __del__(self):
         self.close()
@@ -1537,7 +1615,7 @@ class LocalScatterFrame:
 
     @classmethod
     def receive(cls,conn,metadata,descriptors,files,size,maximum):
-        import os,stat,fcntl,mmap
+        import os,stat,fcntl,mmap,weakref
         from multiprocessing.reduction import recv_handle
         if (type(metadata) is not bytes or not metadata
                 or not isinstance(files,tuple) or not 0<len(files)<=LocalScatterUpload.MAX_FILES
@@ -1565,7 +1643,18 @@ class LocalScatterFrame:
                     raise ValueError("Invalid local scatter trajectory descriptor.")
                 # Receiver mutations must not alter the sender's immutable
                 # retry bytes. Private mappings share pages until written.
-                mappings.append(mmap.mmap(fd,length,access=mmap.ACCESS_COPY))
+                # Reopen, rather than dup: flock locks belong to the
+                # open file description. Hold the independent lease for
+                # the lifetime of all arrays derived from this mapping.
+                lease = os.open(f"/proc/self/fd/{fd}",os.O_RDONLY|os.O_CLOEXEC)
+                try:
+                    fcntl.flock(lease,fcntl.LOCK_SH)
+                    mapping = mmap.mmap(fd,length,access=mmap.ACCESS_COPY)
+                    weakref.finalize(mapping,_release_scatter_read_lease,lease).atexit = False
+                    mappings.append(mapping)
+                except BaseException:
+                    os.close(lease)
+                    raise
             finally:
                 os.close(fd)
         buffers = tuple(memoryview(mappings[index])[offset:offset+length]
@@ -1953,7 +2042,11 @@ def decode_trajectory_frame(data, *, own_buffers=False, preserve_compact=False,
                 if verified_local:
                     return _restore_verified_typed_action_field
                 if borrow_local:
-                    return _restore_borrowed_typed_action_field
+                    # Scatter mappings pin independent source slots until
+                    # their last view dies; no need to detach action data
+                    # just to release an entire joined upload frame.
+                    return (_restore_learner_typed_action_field if scatter
+                            else _restore_borrowed_typed_action_field)
                 if own_buffers:
                     return _restore_learner_typed_action_field
             if verified_local and module == __name__:
