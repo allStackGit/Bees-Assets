@@ -550,6 +550,37 @@ class TeamGroupRow:
         return list,(tuple(self),)
 
 
+class TeamColumnField:
+    """Five group columns share ONE ordered boundary/exclusion stream.
+
+    The local uploader consumes the references directly. Materialize the
+    original stock list only when an older receiver needs the old wire ABI.
+    """
+    __slots__ = ("references","column","padding_value")
+
+    def __init__(self,references,column,padding_value=0):
+        self.references,self.column = references,column
+        self.padding_value = padding_value
+
+    def __len__(self):
+        return len(self.references)
+
+    def __iter__(self):
+        return (TeamGroupRow(team,excluded,self.column)
+                for team,excluded in self.references)
+
+    def __getitem__(self,index):
+        if isinstance(index,slice):
+            return [TeamGroupRow(team,excluded,self.column)
+                    for team,excluded in self.references[index]]
+        team,excluded = self.references[index]
+        return TeamGroupRow(team,excluded,self.column)
+
+    def __reduce_ex__(self,protocol):
+        from mlagents.trainers.buffer import AgentBufferField
+        return AgentBufferField,(tuple(self),),{"padding_value":self.padding_value}
+
+
 def _validate_indexed_group_action(field_type,state,table,indices,lengths):
     import numpy as np
     if (type(table) is not np.ndarray or table.ndim not in (1,2)
@@ -672,28 +703,37 @@ def _shared_team_column_reductions(trajectories,storage):
     count = 0
     for trajectory in trajectories:
         fields = tuple(trajectory.buffer.get(key) for key,_,_ in specs)
-        if any(not isinstance(field,list) or not field for field in fields):
+        if any(not field for field in fields):
             continue
-        if any(len(field)!=len(fields[0]) for field in fields):
-            continue
-        # All four views must refer to the exact same ordered snapshot
-        # and exclusion. Mixed/stock trajectories keep their old path.
-        if not all(all(type(row) is TeamGroupRow and row.column==column
-                       and row.team is first.team and row.excluded==first.excluded
-                       for row,(_,column,_) in zip(rows,specs))
-                   if type(first) is TeamGroupRow else False
-                   for rows in zip(*fields) for first in rows[:1]):
-            continue
-        lengths = storage.empty(len(fields[0]),dtype=np.int32)
-        lengths[:] = [len(row) for row in fields[0]]
+        first = fields[0]
+        if type(first) is TeamColumnField:
+            references = first.references
+            if not all(type(field) is TeamColumnField and field.column==column
+                       and field.references is references
+                       for field,(_,column,_) in zip(fields,specs)):
+                continue
+        else:
+            if any(not isinstance(field,list) or len(field)!=len(first) for field in fields):
+                continue
+            # Compatibility for collectors using the old per-column row
+            # objects. The new path validates stream identity once.
+            if not all(all(type(row) is TeamGroupRow and row.column==column
+                           and row.team is focal.team and row.excluded==focal.excluded
+                           for row,(_,column,_) in zip(rows,specs))
+                       if type(focal) is TeamGroupRow else False
+                       for rows in zip(*fields) for focal in rows[:1]):
+                continue
+            references = [(row.team,row.excluded) for row in first]
+        lengths = storage.empty(len(references),dtype=np.int32)
+        lengths[:] = [len(team.rows)-1 for team,_ in references]
         total = int(lengths.sum(dtype=np.int64))
         if not total:
             continue
-        selected.append((fields,lengths,total))
-        for row in fields[0]:
-            if row.team not in teams:
-                teams[row.team] = count
-                count += len(row.team.rows)
+        selected.append((fields,references,lengths,total))
+        for team,_ in references:
+            if team not in teams:
+                teams[team] = count
+                count += len(team.rows)
     if not selected:
         return {}
     if count>np.iinfo(np.int32).max:
@@ -707,13 +747,13 @@ def _shared_team_column_reductions(trajectories,storage):
             table[start:stop] = [row[column] for row in team.rows]
     ordinal = np.arange(count,dtype=np.int32)
     reductions = {}
-    for fields,lengths,total in selected:
+    for fields,references,lengths,total in selected:
         indices = storage.empty(total,dtype=np.int32)
         cursor = 0
-        for row in fields[0]:
-            start = teams[row.team]
-            stop = start+len(row.team.rows)
-            cut = start+row.excluded
+        for team,excluded in references:
+            start = teams[team]
+            stop = start+len(team.rows)
+            cut = start+excluded
             left,right = cut-start,stop-cut-1
             indices[cursor:cursor+left] = ordinal[start:cut]
             cursor += left
@@ -1566,6 +1606,7 @@ def _typed_observation_reductions(payload, *, typed_fields=False, local_blocks=F
     """Discover each shared observation and its field index in one pass."""
     import numpy as np
     from mlagents.trainers.trajectory import ObsUtil, GroupObsUtil
+    from mlagents.trainers.buffer import AgentBufferField
 
     reductions = {}
     trajectories = [t for t in payload.get("trajectories",())
@@ -1590,14 +1631,17 @@ def _typed_observation_reductions(payload, *, typed_fields=False, local_blocks=F
         return identity
 
     def visit_field(field, grouped):
-        eligible = (typed_fields and isinstance(field,list) and field
-                    and hasattr(field,"__dict__")
-                    and (not grouped or all(type(group) in (list,TeamGroupRow) for group in field)))
+        shared = grouped and type(field) is TeamColumnField and field.column==0
+        eligible = (typed_fields and field and (shared or
+                    (isinstance(field,list) and hasattr(field,"__dict__")
+                     and (not grouped or all(type(group) in (list,TeamGroupRow) for group in field)))))
         if not eligible:
             for row in (item for group in field for item in group) if grouped else field:
                 register(row)
             return
-        lengths = (np.fromiter((len(group) for group in field),dtype=np.int32,count=len(field))
+        lengths = (np.fromiter((len(team.rows)-1 for team,_ in field.references),
+                               dtype=np.int32,count=len(field)) if shared else
+                   np.fromiter((len(group) for group in field),dtype=np.int32,count=len(field))
                    if grouped else None)
         count = int(lengths.sum(dtype=np.int64)) if grouped else len(field)
         if not count:
@@ -1620,25 +1664,27 @@ def _typed_observation_reductions(payload, *, typed_fields=False, local_blocks=F
                     valid = False
                 yield index
 
-        if grouped and all(type(group) is TeamGroupRow and group.column==0 for group in field):
+        if shared or (grouped and all(type(group) is TeamGroupRow and group.column==0 for group in field)):
             # Register each immutable team's observations once and copy
             # focal-excluded integer spans, not repeated Python rows.
             refs = empty(count,dtype=np.int32)
             pos = 0
-            for group in field:
-                cached = team_observation_ids.get(group.team)
+            references = (field.references if shared else
+                          ((group.team,group.excluded) for group in field))
+            for team,excluded in references:
+                cached = team_observation_ids.get(team)
                 if cached is None:
-                    ids = [register(row[0]) for row in group.team.rows]
+                    ids = [register(row[0]) for row in team.rows]
                     widths = {item[0] for item in ids if item is not None}
                     ok = len(widths)==1 and all(item is not None for item in ids)
                     cached = (np.asarray([item[1] if item is not None else -1 for item in ids],
                                          dtype=np.int32),next(iter(widths),None),ok)
-                    team_observation_ids[group.team] = cached
+                    team_observation_ids[team] = cached
                 team_ids,team_width,ok = cached
                 valid = valid and ok and (width is None or width==team_width)
                 if width is None:
                     width = team_width
-                cut = group.excluded
+                cut = excluded
                 refs[pos:pos+cut] = team_ids[:cut]
                 pos += cut
                 tail = len(team_ids)-cut-1
@@ -1737,13 +1783,15 @@ def _typed_observation_reductions(payload, *, typed_fields=False, local_blocks=F
     for field,width,indices,lengths in field_specs:
         table = tables.get(width)
         if table is not None:
-            state = {k:v for k,v in vars(field).items()
-                     if k not in ("_bees_observation_refs","_bees_group_plan")}
+            shared = type(field) is TeamColumnField
+            state = ({"padding_value":field.padding_value} if shared else
+                     {k:v for k,v in vars(field).items()
+                      if k not in ("_bees_observation_refs","_bees_group_plan")})
             plan = group_plans.get(id(field))
             if plan is not None:
                 state["_bees_group_plan"] = plan
             reductions[id(field)] = (_restore_typed_observation_field,
-                (type(field),state,table,indices,lengths))
+                (AgentBufferField if shared else type(field),state,table,indices,lengths))
     return reductions
 
 
@@ -2634,6 +2682,7 @@ class LocalTrajectoryFrame:
 # cross the process boundary. The existing WAN ABI remains independent.
 _LOCAL_NUMERIC_MAGIC = b"BEESNUM1"
 _LOCAL_MANIFEST_LIMIT = 8*1024**2
+_LOCAL_MAX_TRAJECTORY_ROWS = 1<<20
 _LOCAL_U32 = struct.Struct("<I")
 _LOCAL_I64 = struct.Struct("<q")
 _LOCAL_F64 = struct.Struct("<d")
@@ -2718,7 +2767,7 @@ class _LocalPublicationWriter:
             return
         if (type(value) is not np.ndarray or not value.flags.c_contiguous
                 or not value.dtype.isnative or value.dtype.kind not in "biufV"
-                or value.dtype.itemsize>65536 or not 1<=value.ndim<=4
+                or not 0<value.dtype.itemsize<=65536 or not 1<=value.ndim<=4
                 or any(n>100000000 for n in value.shape)):
             raise _UnsupportedLocalPublication()
         known = self.arrays.get(id(value))
@@ -2809,15 +2858,16 @@ class _LocalPublicationWriter:
         self.table(table)
         self.u32(index)
 
-    def field(self,key,field,reductions,rows,field_type):
+    def field(self,key,keys,field,reductions,rows,field_type):
         reduction = reductions.get(id(field))
         if reduction is None:
             # Solo teams have no groupmate entries, but must preserve one
             # empty group per real decision for stock-compatible semantics.
-            keys = _local_prepared_field_keys()
-            if (key not in (keys[1],*keys[11:]) or type(field) is not field_type
-                    or set(vars(field))-{"padding_value"} or len(field)!=rows
-                    or any(field)):
+            empty = (all(len(team.rows)==1 for team,_ in field.references)
+                     if type(field) is TeamColumnField else
+                     type(field) is field_type and not set(vars(field))-{"padding_value"}
+                     and not any(field))
+            if key not in (keys[1],*keys[11:]) or len(field)!=rows or not empty:
                 raise _UnsupportedLocalPublication()
             self.u8(5)
             self.scalar(field.padding_value)
@@ -2862,6 +2912,8 @@ class _LocalPublicationWriter:
         self.text(value.agent_id)
         self.text(value.behavior_id)
         rows = len(value.steps)
+        if not 0<rows<=_LOCAL_MAX_TRAJECTORY_ROWS:
+            raise _UnsupportedLocalPublication()
         self.u32(rows)
         for item in (*value.steps.terminal,value.all_group_dones_reached,
                      value.observed_team_tail,value.battle_duration_seconds,
@@ -2869,6 +2921,8 @@ class _LocalPublicationWriter:
             self.scalar(item)
         extra = {name:item for name,item in vars(value).items()
                  if name not in PreparedPocaTrajectory.__dataclass_fields__}
+        if set(extra)-{"collection_policy_versions"}:
+            raise _UnsupportedLocalPublication()
         self.mapping(extra)
         self.row(value.next_obs[0],reductions)
         self.u32(len(value.next_group_obs))
@@ -2879,7 +2933,7 @@ class _LocalPublicationWriter:
             if key not in keys:
                 raise _UnsupportedLocalPublication()
             self.u8(keys.index(key))
-            self.field(key,field,reductions,rows,field_type)
+            self.field(key,keys,field,reductions,rows,field_type)
 
 
 class _LocalPublicationReader:
@@ -3049,14 +3103,14 @@ class _LocalPublicationReader:
 
     def trajectory(self,keys,buffer_type,field_type):
         agent,behavior = self.text(),self.text()
-        rows = self.count(100000000)
+        rows = self.count(_LOCAL_MAX_TRAJECTORY_ROWS)
         if not rows:
             raise ValueError("Empty local numerical trajectory.")
         terminal = TerminalExperience(*(self.scalar() for _ in range(4)))
         all_done,tail,duration,identity,probability = (self.scalar() for _ in range(5))
         extra = self.mapping()
-        if set(extra)&set(PreparedPocaTrajectory.__dataclass_fields__):
-            raise ValueError("Local numerical trajectory metadata overlaps its ABI.")
+        if set(extra)-{"collection_policy_versions"}:
+            raise ValueError("Unexpected local numerical trajectory metadata.")
         next_obs = [self.row()]
         next_group = [[self.row()] for _ in range(self.count(100000))]
         buffer = buffer_type()
