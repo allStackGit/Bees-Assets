@@ -1318,6 +1318,13 @@ def _poca_groupmate_counts(policy, batch, batch_size):
     if len(policy.behavior_spec.observation_specs) != 1 or batch_size <= 0:
         return None
 
+    # Native updates have no aggregate group field to read. Membership is
+    # already authoritative in their prepared observation chunks.
+    if isinstance(batch, _PocaPreparedUpdateBuffer):
+        staged = batch._bees_observation_chunks
+        if staged is not None and staged.rows == batch_size:
+            return np.concatenate([np.count_nonzero(part["groups"] >= 0, axis=1)
+                                   .astype(np.int32, copy=False) for part in staged.chunks])
     group_field = batch[GroupObsUtil.get_name_at(0)]
     if len(group_field) != batch_size:
         return None
@@ -3370,7 +3377,8 @@ def _complete_poca_trajectory(
     before = target.num_experiences
     trainer._append_to_update_buffer(agent_buffer_trajectory)
     after = trainer.update_buffer.num_experiences
-    if target is trainer.update_buffer and after>before:
+    if after>before:
+        target = trainer.update_buffer
         spans = [] if before==0 else getattr(target,"_bees_device_value_spans",None)
         if (spans is not None and device_value_span is not None
                 and device_value_span[2]-device_value_span[1]==after-before
@@ -3447,6 +3455,130 @@ def _append_poca_cohort_field(target, key, fields, rows):
             if isinstance(destination, (TypedActionField, TypedObservationField)):
                 destination = target[key] = destination.to_stock()
             destination.extend(field)
+
+
+class _PocaPreparedUpdateBuffer:
+    """Authoritative compact observation and numerical action/target chunks.
+
+    No growing AgentBuffer columns exist on this path. Keep only the
+    original fields not represented by those chunks for an exact, rare
+    vendor fallback. Reconstruct optimizer fields from the same numerical
+    data only if the cached consumer cannot accept the frozen update.
+    """
+    def __init__(self, keys):
+        from bees_poca_compact_observations import PreparedObservationChunks
+
+        self._keys = set(keys)
+        self._records = []
+        self._stock = None
+        self.num_experiences = 0
+        self._bees_action_chunks = []
+        self._bees_observation_chunks = PreparedObservationChunks()
+        self._bees_observation_suffix = {}
+        self._bees_policy_segments = []
+        self._bees_device_value_spans = []
+        self._bees_compact_buffer_rows = True
+
+    def keys(self):
+        return self._keys
+
+    def __contains__(self, key):
+        return key in self._keys
+
+    @staticmethod
+    def record(buffer, part, action, replacements, keys):
+        from mlagents.trainers.buffer import BufferKey
+        from mlagents.trainers.trajectory import ObsUtil, GroupObsUtil
+
+        if (part is None or action is None or replacements is None
+                or part["rows"] != action[0] or not action[0]):
+            return None
+        focal, group = ObsUtil.get_name_at(0), GroupObsUtil.get_name_at(0)
+        if not all(key in replacements and len(replacements[key]) == action[0]
+                   for key in (focal, group)):
+            return None
+        fixed, grouped = action[1:]
+        if not all(key in fixed for key in (
+                BufferKey.CONTINUOUS_ACTION, BufferKey.DISCRETE_ACTION,
+                BufferKey.ACTION_MASK, BufferKey.MASKS, BufferKey.ADVANTAGES,
+                BufferKey.CONTINUOUS_LOG_PROBS, BufferKey.DISCRETE_LOG_PROBS)):
+            return None
+        if not all(key in grouped for key in (
+                BufferKey.GROUP_CONTINUOUS_ACTION, BufferKey.GROUP_DISCRETE_ACTION)):
+            return None
+        # The indexed action table already owns the exact ragged rows.
+        # Only older padded group columns need their original field for
+        # fallback; no second numerical copy is made for any field.
+        residual = {key: buffer[key] for key in keys
+                    if key not in (focal, group) and key not in fixed
+                    and not isinstance(grouped.get(key), _PocaIndexedGroupChunk)}
+        return part, action, residual
+
+    def retain(self, records):
+        self._records.extend(records)
+        self.num_experiences += sum(record[1][0] for record in records)
+
+    def materialize(self):
+        """Build the stock representation only at a compatibility boundary."""
+        if self._stock is not None:
+            return self._stock
+        import numpy as np
+        from mlagents.trainers.buffer import AgentBuffer
+        from mlagents.trainers.trajectory import ObsUtil, GroupObsUtil
+        from bees_poca_compact_observations import _CompletedObservationTable
+
+        stock = AgentBuffer()
+        focal, group = ObsUtil.get_name_at(0), GroupObsUtil.get_name_at(0)
+        # Preserve the original row order for every field, including reward
+        # fields that are not consumed by the cached PPO optimizer.
+        for part, (rows, fixed, grouped), residual in self._records:
+            table = _CompletedObservationTable(part["pool"], [])
+            groups = part["groups"]
+            fields = {
+                focal: TypedObservationField(table, np.arange(rows, dtype=np.int32), None),
+                group: TypedObservationField(table,
+                    np.ascontiguousarray(groups[groups >= 0], dtype=np.int32),
+                    np.count_nonzero(groups >= 0, axis=1).astype(np.int32, copy=False)),
+                **residual,
+            }
+            for key, column in fixed.items():
+                field = TypedActionField(padding_value=stock[key].padding_value)
+                field.parts = [(array, None) for array in _poca_column_parts(column)]
+                field.count = rows
+                fields[key] = field
+            for key, value in grouped.items():
+                if isinstance(value, _PocaIndexedGroupChunk):
+                    fields[key] = TypedActionField(value.array, value.lengths,
+                                                   padding_value=stock[key].padding_value)
+            for key in self._keys:
+                _append_poca_cohort_field(stock, key, [fields[key]], rows)
+        for name in ("_bees_action_chunks", "_bees_observation_chunks",
+                     "_bees_observation_suffix", "_bees_policy_segments",
+                     "_bees_device_value_spans", "_bees_compact_buffer_rows"):
+            setattr(stock, name, getattr(self, name))
+        self._stock = stock
+        return stock
+
+    def __getitem__(self, key):
+        return self.materialize()[key]
+
+    def __setitem__(self, key, value):
+        self.materialize()[key] = value
+
+    def release_sources(self):
+        # Once the optimizer owns the finished numerical cache, there is
+        # no future stock reader. Release fallback-only fields immediately.
+        self._records.clear()
+        self._stock = None
+
+    def reset_agent(self):
+        self.release_sources()
+        self.num_experiences = 0
+        self._bees_action_chunks = None
+        self._bees_observation_chunks = None
+        self._bees_observation_suffix = None
+        self._bees_policy_segments = []
+        self._bees_device_value_spans = None
 
 
 def _try_complete_prepared_mc_cohort(trainer, trajectories, buffers, values,
@@ -3572,21 +3704,44 @@ def _try_complete_prepared_mc_cohort(trainer, trajectories, buffers, values,
     value_means = np.divide(np.add.reduceat(value, starts), lengths, dtype=np.float32)
     baseline_means = np.divide(np.add.reduceat(baseline, starts), lengths, dtype=np.float32)
 
+    # Install the finalized targets directly in the authoritative action
+    # chunks. No compatibility columns are assembled for a native update.
+    for index, action in enumerate(action_parts):
+        lo, hi = int(starts[index]), int(ends[index])
+        for key, column in columns.items():
+            action[1][key] = column[lo:hi]
+    records = None
+    if not before or isinstance(target, _PocaPreparedUpdateBuffer):
+        records = [_PocaPreparedUpdateBuffer.record(buffer, part, action, replacement, expected_keys)
+                   for buffer, part, action, replacement in
+                   zip(buffers, observation_parts, action_parts, replacements)]
+        if any(record is None for record in records):
+            records = None
+        elif not before:
+            target = trainer.update_buffer = _PocaPreparedUpdateBuffer(expected_keys)
+            actions = target._bees_action_chunks
+            observations = target._bees_observation_chunks
+
+    if records is None and isinstance(target, _PocaPreparedUpdateBuffer):
+        target = trainer.update_buffer = target.materialize()
+
     # No summary or checkpoint can be crossed here. One step increment also
     # avoids repeated policy-counter updates and scalar reads on short episodes.
     trainer._maybe_write_summary(end_step)
     trainer._maybe_save_model(end_step)
     trainer._increment_step(rows, behavior)
 
-    for key in excluded:
-        target.pop(key, None)
-    for key in keys:
-        _append_poca_cohort_field(target, key,
-                                  [replacement.get(key, buffer[key])
-                                   for replacement, buffer in zip(replacements, buffers)], rows)
-    for key, column in columns.items():
-        # The compatibility field and optimized cache share the same array.
-        TypedActionField(column, padding_value=target[key].padding_value).append_to(target, key)
+    if records is not None:
+        target.retain(records)
+    else:
+        for key in excluded:
+            target.pop(key, None)
+        for key in keys:
+            _append_poca_cohort_field(target, key,
+                                      [replacement.get(key, buffer[key])
+                                       for replacement, buffer in zip(replacements, buffers)], rows)
+        for key, column in columns.items():
+            TypedActionField(column, padding_value=target[key].padding_value).append_to(target, key)
     if not before:
         target._bees_observation_suffix = {}
         target._bees_policy_segments = []
@@ -3631,8 +3786,6 @@ def _try_complete_prepared_mc_cohort(trainer, trajectories, buffers, values,
     for index, (trajectory, buffer, action, item) in enumerate(zip(
             trajectories, buffers, action_parts, prepared_mc)):
         lo, hi = int(starts[index]), int(ends[index])
-        for key in (return_key, value_key, baseline_key, BufferKey.ADVANTAGES):
-            action[1][key] = columns[key][lo:hi]
         actions.append(action)
         collected = getattr(trajectory, "collection_learner_update", None)
         if type(collected) is int and segments is not None:
@@ -11814,14 +11967,56 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         from mlagents.trainers.torch_entities.components.reward_providers.extrinsic_reward_provider import ExtrinsicRewardProvider
         providers = self.optimizer.reward_signals
         from mlagents.trainers.trainer.rl_trainer import RLTrainer
-        if (original_poca_append_update_buffer is RLTrainer._append_to_update_buffer
+        lean = (original_poca_append_update_buffer is RLTrainer._append_to_update_buffer
                 and self.policy.sequence_length==1
                 and self.trainer_settings.network_settings.memory is None
                 and len(providers)==1 and type(providers.get("extrinsic")) is ExtrinsicRewardProvider
                 and getattr(providers["extrinsic"].evaluate,"__func__",None) is ExtrinsicRewardProvider.evaluate
-                and providers["extrinsic"].gamma==1.0 and self.hyperparameters.lambd==1.0):
+                and providers["extrinsic"].gamma==1.0 and self.hyperparameters.lambd==1.0)
+        if lean:
             from bees_wan_transport import drop_unused_feedforward_extrinsic_fields
             drop_unused_feedforward_extrinsic_fields(trajectory_buffer)
+
+        # Summary/checkpoint crossings use the exact per-trajectory step
+        # and stats order, but must not force the next PPO buffer back to
+        # the old accumulated columns.
+        target = self.update_buffer
+        if (lean and eligible and self.should_still_train
+                and (not before or isinstance(target, _PocaPreparedUpdateBuffer))
+                and _can_append_poca_rows_directly(self, trajectory_buffer)):
+            action = getattr(trajectory_buffer, "_bees_prepared_actions", None)
+            part = getattr(trajectory_buffer, "_bees_prepared_observations", None)
+            replacements = getattr(trajectory_buffer, "_bees_completed_observation_rows", None)
+            keys = set(trajectory_buffer.keys())
+            if action is not None:
+                for key, array in (getattr(trajectory_buffer, "_bees_finalized_targets", None) or {}).items():
+                    if key in keys and len(array) == action[0] == len(trajectory_buffer[key]):
+                        action[1][key] = array
+            record = _PocaPreparedUpdateBuffer.record(trajectory_buffer, part, action,
+                                                       replacements, keys)
+            if record is not None and (not before or target.keys() == keys):
+                if not before:
+                    target = self.update_buffer = _PocaPreparedUpdateBuffer(keys)
+                target.retain([record])
+                target._bees_action_chunks.append(action)
+                chunks = target._bees_observation_chunks
+                try:
+                    if chunks is not None and chunks.rows == before:
+                        chunks.append(part)
+                    else:
+                        target._bees_observation_suffix[before] = part
+                except (MemoryError, RuntimeError):
+                    target._bees_observation_chunks = None
+                trajectory_buffer._bees_prepared_actions = None
+                trajectory_buffer._bees_finalized_targets = None
+                trajectory_buffer._bees_prepared_observations = None
+                trajectory_buffer._bees_completed_observation_rows = None
+                return None
+
+        if isinstance(target, _PocaPreparedUpdateBuffer):
+            self.update_buffer = target.materialize()
+            chunks = getattr(self.update_buffer, "_bees_observation_chunks", None)
+        if lean:
             drop_unused_feedforward_extrinsic_fields(self.update_buffer)
         if before==0 and eligible:
             chunks = PreparedObservationChunks()
@@ -12824,6 +13019,14 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 normalized_advantages=normalized_advantages,
                 groupmate_counts=counts,prepared_loss_masks=loss_masks,
             )
+        if isinstance(update_buffer, _PocaPreparedUpdateBuffer):
+            if tensor_cache is None:
+                stock = update_buffer.materialize()
+                if self.update_buffer is update_buffer:
+                    self.update_buffer = stock
+                update_buffer = stock
+            else:
+                update_buffer.release_sources()
         if tensor_cache is None:
             from mlagents.trainers.buffer import BufferKey
             # The legacy optimizer expects actual vendor ndarray fields.
