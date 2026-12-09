@@ -3395,6 +3395,239 @@ def _complete_poca_trajectory(
         trainer.collected_group_rewards.pop(agent_id)
 
 
+def _append_poca_cohort_field(target, key, fields, rows):
+    """Append one column of immutable chunks without building trajectory buffers."""
+    if all(isinstance(field, TypedObservationField) for field in fields):
+        combined = TypedObservationField(padding_value=fields[0].padding_value)
+        combined.parts = [part for field in fields for part in field.parts]
+        combined.count = rows
+        combined.group_plan = fields[0].group_plan if len(fields) == 1 else None
+        combined.append_to(target, key)
+        return
+    if all(isinstance(field, TypedActionField) for field in fields):
+        parts = [part for field in fields for part in field.parts]
+        if parts:
+            first, lengths = parts[0]
+            if all((other_lengths is None) == (lengths is None)
+                   and array.shape[1:] == first.shape[1:]
+                   and array.dtype == first.dtype
+                   for array, other_lengths in parts):
+                combined = TypedActionField(padding_value=fields[0].padding_value)
+                combined.parts = parts
+                combined.count = rows
+                combined.append_to(target, key)
+                return
+    # Preserve the existing typed/stock behavior for heterogeneous columns.
+    from itertools import chain
+    if not any(isinstance(field, (TypedActionField, TypedObservationField))
+               for field in fields):
+        destination = target[key]
+        if isinstance(destination, (TypedActionField, TypedObservationField)):
+            destination = target[key] = destination.to_stock()
+        destination.extend(chain.from_iterable(fields))
+        return
+    for field in fields:
+        if isinstance(field, (TypedActionField, TypedObservationField)):
+            field.append_to(target, key)
+        else:
+            destination = target[key]
+            if isinstance(destination, (TypedActionField, TypedObservationField)):
+                destination = target[key] = destination.to_stock()
+            destination.extend(field)
+
+
+def _try_complete_prepared_mc_cohort(trainer, trajectories, buffers, values,
+                                     baselines, prepared_mc, device_values):
+    """Complete an observed-team cohort with shared numerical target columns.
+
+    Only the exact native feed-forward contract is eligible. Summary/save
+    crossings, custom providers, incomplete staging and nonfinite values
+    retain the per-trajectory implementation.
+    """
+    import numpy as np
+    from mlagents.trainers.buffer import BufferKey, RewardSignalUtil
+    from mlagents.trainers.trainer.rl_trainer import RLTrainer
+    from mlagents.trainers.poca.trainer import POCATrainer
+    from mlagents.trainers.torch_entities.components.reward_providers.extrinsic_reward_provider import ExtrinsicRewardProvider
+    from mlagents_envs.side_channel.stats_side_channel import StatsAggregationMethod
+    from bees_wan_transport import unused_feedforward_extrinsic_fields
+    from bees_poca_compact_observations import PreparedObservationChunks
+
+    provider = trainer.optimizer.reward_signals.get("extrinsic")
+    if (len(buffers) < 2 or not trainer.should_still_train
+            or _ORIGINAL_POCA_APPEND_UPDATE_BUFFER is not RLTrainer._append_to_update_buffer
+            or getattr(trainer._append_to_update_buffer, "__func__", None)
+               is not POCATrainer._append_to_update_buffer
+            or trainer.policy.sequence_length != 1
+            or trainer.trainer_settings.network_settings.memory is not None
+            or len(trainer.optimizer.reward_signals) != 1
+            or type(provider) is not ExtrinsicRewardProvider
+            or getattr(provider.evaluate, "__func__", None) is not ExtrinsicRewardProvider.evaluate
+            or provider.gamma != 1.0 or trainer.hyperparameters.lambd != 1.0
+            or not all(item is not None for item in prepared_mc)
+            or set(values) != {"extrinsic"} or set(baselines) != {"extrinsic"}):
+        return False
+
+    lengths = [buffer.num_experiences for buffer in buffers]
+    rows = sum(lengths)
+    behavior = trajectories[0].behavior_id
+    if (not all(length > 0 and length == len(trajectory.steps)
+                and trajectory.behavior_id == behavior
+                and getattr(trajectory, "observed_team_tail", None) is not None
+                for trajectory, length in zip(trajectories, lengths))):
+        return False
+    end_step = trainer.get_step + rows
+    summary = trainer._next_summary_step or trainer._get_next_interval_step(trainer.summary_freq)
+    save = trainer._next_save_step or trainer._get_next_interval_step(
+        trainer.trainer_settings.checkpoint_interval)
+    if end_step >= min(summary, save) or end_step > trainer.get_max_steps:
+        return False
+
+    target = trainer.update_buffer
+    before = target.num_experiences
+    actions = getattr(target, "_bees_action_chunks", None) if before else []
+    observations = getattr(target, "_bees_observation_chunks", None) if before else PreparedObservationChunks()
+    if actions is None or observations is None or observations.rows != before:
+        return False
+
+    value_key = RewardSignalUtil.value_estimates_key("extrinsic")
+    baseline_key = RewardSignalUtil.baseline_estimates_key("extrinsic")
+    reward_key = RewardSignalUtil.rewards_key("extrinsic")
+    return_key = RewardSignalUtil.returns_key("extrinsic")
+    advantage_key = RewardSignalUtil.advantage_key("extrinsic")
+    target_keys = (value_key, baseline_key, reward_key, return_key, advantage_key, BufferKey.ADVANTAGES)
+    excluded = set(unused_feedforward_extrinsic_fields())
+    keys = [key for key in buffers[0].keys() if key not in excluded and key not in target_keys]
+    base_keys = set(keys)
+    expected_keys = base_keys.union(target_keys)
+    if before and set(target.keys()) - excluded != expected_keys:
+        return False
+
+    action_parts = []
+    observation_parts = []
+    replacements = []
+    reward_parts = []
+    return_parts = []
+    for buffer, length, item in zip(buffers, lengths, prepared_mc):
+        part = getattr(buffer, "_bees_prepared_observations", None)
+        action = getattr(buffer, "_bees_prepared_actions", None)
+        replacement = getattr(buffer, "_bees_completed_observation_rows", None)
+        if (part is None or part["rows"] != length or action is None or action[0] != length
+                or replacement is None
+                or set(buffer.keys()) - excluded - set(target_keys) != base_keys
+                or any(key in buffer and len(buffer[key]) for key in target_keys)
+                or any(len(buffer[key]) != length for key in keys)
+                or any(len(field) != length for key, field in replacement.items() if key in base_keys)):
+            return False
+        reward, ret = item[0]["extrinsic"], item[1]["extrinsic"]
+        if (not isinstance(reward, np.ndarray) or reward.shape != (length,)
+                or reward.dtype != np.float32 or not isinstance(ret, np.ndarray)
+                or ret.shape != (length,) or ret.dtype != np.float32):
+            return False
+        action_parts.append(action)
+        observation_parts.append(part)
+        replacements.append(replacement)
+        reward_parts.append(reward)
+        return_parts.append(ret)
+
+    value = np.asarray(values["extrinsic"])
+    baseline = np.asarray(baselines["extrinsic"])
+    if (value.shape != (rows,) or baseline.shape != (rows,)
+            or value.dtype != np.float32 or baseline.dtype != np.float32
+            or not np.isfinite(value).all() or not np.isfinite(baseline).all()):
+        return False
+    returns = np.concatenate(return_parts)
+    rewards = np.concatenate(reward_parts)
+    if not np.isfinite(returns).all() or not np.isfinite(rewards).all():
+        return False
+    value = np.ascontiguousarray(value)
+    baseline = np.ascontiguousarray(baseline)
+    advantages = returns - baseline
+    columns = {value_key: value, baseline_key: baseline, reward_key: rewards,
+               return_key: returns, advantage_key: advantages, BufferKey.ADVANTAGES: advantages}
+    ends = np.cumsum(lengths, dtype=np.int64)
+    starts = ends - lengths
+    # Stats remain one sample per trajectory, not one sample per experience.
+    value_means = np.divide(np.add.reduceat(value, starts), lengths, dtype=np.float32)
+    baseline_means = np.divide(np.add.reduceat(baseline, starts), lengths, dtype=np.float32)
+
+    # No summary or checkpoint can be crossed here. One step increment also
+    # avoids repeated policy-counter updates and scalar reads on short episodes.
+    trainer._maybe_write_summary(end_step)
+    trainer._maybe_save_model(end_step)
+    trainer._increment_step(rows, behavior)
+
+    for key in excluded:
+        target.pop(key, None)
+    for key in keys:
+        _append_poca_cohort_field(target, key,
+                                  [replacement.get(key, buffer[key])
+                                   for replacement, buffer in zip(replacements, buffers)], rows)
+    for key, column in columns.items():
+        # The compatibility field and optimized cache share the same array.
+        TypedActionField(column, padding_value=target[key].padding_value).append_to(target, key)
+    if not before:
+        target._bees_observation_suffix = {}
+        target._bees_policy_segments = []
+    target._bees_compact_buffer_rows = True
+
+    # Retain the prepared ragged action/observation chunks, not reconstructed
+    # per-trajectory target fields. All fixed target slices share the cohort.
+    segments = getattr(target, "_bees_policy_segments", None)
+    for index, (trajectory, buffer, part, action, item) in enumerate(zip(
+            trajectories, buffers, observation_parts, action_parts, prepared_mc)):
+        lo, hi = int(starts[index]), int(ends[index])
+        for key in (return_key, value_key, baseline_key, BufferKey.ADVANTAGES):
+            action[1][key] = columns[key][lo:hi]
+        actions.append(action)
+        try:
+            if observations is not None:
+                observations.append(part)
+            else:
+                target._bees_observation_suffix[before + lo] = part
+        except (MemoryError, RuntimeError):
+            observations = None
+        collected = getattr(trajectory, "collection_learner_update", None)
+        if type(collected) is int and segments is not None:
+            segments.append((before + lo, before + hi, collected))
+        buffer._bees_prepared_actions = None
+        buffer._bees_prepared_observations = None
+        buffer._bees_completed_observation_rows = None
+        buffer._bees_prepared_mc = None
+
+        agent_id = trajectory.agent_id
+        environment_total, group_total, evaluated_totals = item[2]
+        trainer._stats_reporter.add_stat("Policy/" + provider.name.capitalize() + " Baseline Estimate",
+                                         baseline_means[index])
+        trainer._stats_reporter.add_stat("Policy/" + provider.name.capitalize() + " Value Estimate",
+                                         value_means[index])
+        trainer.collected_rewards["environment"][agent_id] += environment_total
+        trainer.collected_group_rewards[agent_id] += group_total
+        trainer.collected_rewards["extrinsic"][agent_id] += evaluated_totals["extrinsic"]
+        if trajectory.done_reached:
+            trainer._update_end_episode_stats(agent_id, trainer.optimizer)
+            if not trajectory.all_group_dones_reached:
+                trainer.collected_group_rewards.pop(agent_id)
+        if trajectory.all_group_dones_reached and trajectory.done_reached:
+            trainer.stats_reporter.add_stat(
+                "Environment/Group Cumulative Reward",
+                trainer.collected_group_rewards.get(agent_id, 0),
+                aggregation=StatsAggregationMethod.HISTOGRAM)
+            trainer.collected_group_rewards.pop(agent_id)
+
+    target._bees_action_chunks = actions
+    target._bees_observation_chunks = observations
+    spans = [] if not before else getattr(target, "_bees_device_value_spans", None)
+    if (spans is not None and device_values is not None
+            and np.shares_memory(value, values["extrinsic"])
+            and np.shares_memory(baseline, baselines["extrinsic"])):
+        spans.append((device_values, 0, rows))
+    else:
+        spans = None
+    target._bees_device_value_spans = spans
+    return True
+
+
 def _poca_staged_focal_tensor(parts, size):
     """Dense fallback for a staged batch that cannot use compact value inputs."""
     import numpy as np
@@ -3676,61 +3909,63 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers, *, p
         batch_rewards = {name:provider.evaluate(merged)*provider.strength
                          for name,provider in trainer.optimizer.reward_signals.items()}
     with learner_stage("trajectory.complete_bookkeeping"):
-        offset = 0
-        for trajectory_index, (trajectory, buffer) in enumerate(
-            zip(trajectories, buffers)
-        ):
-            # Keep ML-Agents step/checkpoint/summary ordering per trajectory. Value
-            # inference is intentionally batched before this bookkeeping; no policy
-            # weights are changed by that inference.
-            RLTrainer._process_trajectory(trainer, trajectory)
-            length = buffer.num_experiences
-            end = offset + length
+        if not _try_complete_prepared_mc_cohort(
+                trainer, trajectories, buffers, values, baselines, prepared_mc, device_values):
+            offset = 0
+            for trajectory_index, (trajectory, buffer) in enumerate(
+                zip(trajectories, buffers)
+            ):
+                # Keep ML-Agents step/checkpoint/summary ordering per trajectory. Value
+                # inference is intentionally batched before this bookkeeping; no policy
+                # weights are changed by that inference.
+                RLTrainer._process_trajectory(trainer, trajectory)
+                length = buffer.num_experiences
+                end = offset + length
 
-            trajectory_values = {
-                name: np.asarray(value[offset:end])
-                for name, value in values.items()
-            }
-            trajectory_baselines = {
-                name: np.asarray(value[offset:end])
-                for name, value in baselines.items()
-            }
-            trajectory_next = {}
-            terminal = (
-                trajectory.all_group_dones_reached
-                and trajectory.done_reached
-                and not trajectory.interrupted
-            )
-            for name, value in next_values.items():
-                next_slice = np.asarray(
-                    value[trajectory_index : trajectory_index + 1]
-                ).copy()
-                if (
-                    terminal
-                    and not trainer.optimizer.reward_signals[name].ignore_done
-                ):
-                    next_slice[-1] = 0.0
-                trajectory_next[name] = next_slice
+                trajectory_values = {
+                    name: np.asarray(value[offset:end])
+                    for name, value in values.items()
+                }
+                trajectory_baselines = {
+                    name: np.asarray(value[offset:end])
+                    for name, value in baselines.items()
+                }
+                trajectory_next = {}
+                terminal = (
+                    trajectory.all_group_dones_reached
+                    and trajectory.done_reached
+                    and not trajectory.interrupted
+                )
+                for name, value in next_values.items():
+                    next_slice = np.asarray(
+                        value[trajectory_index : trajectory_index + 1]
+                    ).copy()
+                    if (
+                        terminal
+                        and not trainer.optimizer.reward_signals[name].ignore_done
+                    ):
+                        next_slice[-1] = 0.0
+                    trajectory_next[name] = next_slice
 
-            _complete_poca_trajectory(
-                trainer,
-                trajectory,
-                buffer,
-                trajectory_values,
-                trajectory_baselines,
-                trajectory_next,
-                prepared_rewards=(prepared_mc[trajectory_index][0]
-                                  if prepared_mc[trajectory_index] is not None else
-                                  None if batch_rewards is None else
-                                  {name:array[offset:end] for name,array in batch_rewards.items()}),
-                prepared_mc_returns=(prepared_mc[trajectory_index][1]
-                                     if prepared_mc[trajectory_index] is not None else None),
-                prepared_reward_totals=(prepared_mc[trajectory_index][2]
-                                        if prepared_mc[trajectory_index] is not None else None),
-                device_value_span=(None if device_values is None else (device_values,offset,end)),
-            )
-            buffer._bees_prepared_mc = None
-            offset = end
+                _complete_poca_trajectory(
+                    trainer,
+                    trajectory,
+                    buffer,
+                    trajectory_values,
+                    trajectory_baselines,
+                    trajectory_next,
+                    prepared_rewards=(prepared_mc[trajectory_index][0]
+                                      if prepared_mc[trajectory_index] is not None else
+                                      None if batch_rewards is None else
+                                      {name:array[offset:end] for name,array in batch_rewards.items()}),
+                    prepared_mc_returns=(prepared_mc[trajectory_index][1]
+                                         if prepared_mc[trajectory_index] is not None else None),
+                    prepared_reward_totals=(prepared_mc[trajectory_index][2]
+                                            if prepared_mc[trajectory_index] is not None else None),
+                    device_value_span=(None if device_values is None else (device_values,offset,end)),
+                )
+                buffer._bees_prepared_mc = None
+                offset = end
 
 
     complete_seconds = time.perf_counter() - complete_started
