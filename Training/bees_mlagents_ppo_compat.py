@@ -10543,8 +10543,10 @@ def _poca_full_cuda_graph_update(
     # shuffled fleet variation. Only graph inputs are padded; eager
     # training retains the exact occupied layout.
     batch_rows = int(current_obs[0].shape[0])
-    quantum = max(_poca_graph_entity_quantum(batch_rows), min(256,batch_rows//32))
-    group_quantum = max(POCA_CUDA_GRAPH_GROUP_BUCKET_ROWS,min(256,batch_rows//32))
+    quantum = _poca_graph_entity_quantum(batch_rows)
+    if batch_rows >= 8192:
+        quantum = 256
+    group_quantum = max(POCA_CUDA_GRAPH_GROUP_BUCKET_ROWS,quantum)
     state = getattr(
         optimizer,
         "_bees_full_cuda_graph_state",
@@ -10574,8 +10576,8 @@ def _poca_full_cuda_graph_update(
         else:
             _poca_release_full_cuda_graph(optimizer)
             optimizer._bees_full_cuda_graph_disabled = True
-        _POCA_TIMING_STATE.graph_skips += 1
-        _POCA_TIMING_STATE.graph_layout_skips += 1
+        _POCA_TIMING_STATE.graph_skips = getattr(_POCA_TIMING_STATE,"graph_skips",0)+1
+        _POCA_TIMING_STATE.graph_layout_skips = getattr(_POCA_TIMING_STATE,"graph_layout_skips",0)+1
 
     bucket_key = None
     if not graph_eager:
@@ -10615,7 +10617,9 @@ def _poca_full_cuda_graph_update(
                     _poca_release_full_cuda_graph(optimizer)
                     optimizer._bees_full_cuda_graph_disabled = True
                     return None
-                if bucket_key not in seen:
+                candidate_bucket = state.get("candidate_bucket")
+                if ((candidate_bucket is not None and candidate_bucket!=bucket_key)
+                        or bucket_key not in seen):
                     seen.add(bucket_key)
                     state["discovery_attempts"] = attempts+1
                     return None
@@ -10732,6 +10736,12 @@ def _poca_full_cuda_graph_update(
     if not graph_eager:
         # Recurring layouts need not appear consecutively. Do not allocate
         # private pools for every distinct packed layout or probe indefinitely.
+        if bucket_key is not None and state["candidate_signature"] is None:
+            # The cheap bucket has already recurred. Warm this real update
+            # now rather than require another pair of full GPU layouts.
+            # Capture still requires the identical complete warmup signature.
+            state["candidate_signature"] = signature
+            state["candidate_bucket"] = bucket_key
         ready, exhausted = _poca_graph_candidate_ready(state, signature)
         if exhausted:
             _poca_release_full_cuda_graph(optimizer)
