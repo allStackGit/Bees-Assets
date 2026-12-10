@@ -2167,7 +2167,7 @@ def _poca_cuda_timing_end(marker):
 
 
 def _poca_flush_cuda_timings():
-    """Resolve queued CUDA events with one synchronization per PPO update."""
+    """Resolve events after the caller's completed-update device barrier."""
 
     events = getattr(_POCA_TIMING_STATE, "cuda_events", None)
     if not events:
@@ -2176,7 +2176,6 @@ def _poca_flush_cuda_timings():
     try:
         from mlagents.torch_utils import torch
 
-        torch.cuda.synchronize()
         for label, start, end in events:
             _poca_record_timing(
                 f"cuda_{label}",
@@ -3957,9 +3956,12 @@ def _poca_normalize_staged_focal(parts, vectors, *, prepared_moments=None):
                     new_mean = normalizer.running_mean + delta*(size/steps)
                     new_variance = (normalizer.running_variance + batch_m2
                                     + size*delta*(batch_mean-new_mean))
-                    normalizer.running_mean = new_mean
-                    normalizer.running_variance = new_variance
-                    normalizer.normalization_steps = steps
+                    # The preceding optimizer has completed. Preserve the
+                    # buffer addresses owned by a retained CUDA graph while
+                    # publishing exactly the same new normalization values.
+                    normalizer.running_mean.copy_(new_mean)
+                    normalizer.running_variance.copy_(new_variance)
+                    normalizer.normalization_steps.copy_(steps)
         return True
     # Older/unavailable/nonfinite sidecars retain the exact reference tile
     # path, including its nonfinite propagation.
@@ -4010,12 +4012,12 @@ def _poca_normalize_staged_focal(parts, vectors, *, prepared_moments=None):
                     mean[lo:hi] = new_mean
                     variance[lo:hi] = n.running_variance[lo:hi]+((tile-new_mean)*delta).sum(0)
             del device_tiles, tile, delta, new_mean
-        # Match the stock normalizer's buffer replacement semantics. No
-        # partially updated running statistics are published during tiling.
+        # Publish only completed statistics, without invalidating graph
+        # references to the existing normalizer buffers.
         for n, _, steps, mean, variance in states:
-            n.running_mean = mean
-            n.running_variance = variance
-            n.normalization_steps = steps
+            n.running_mean.copy_(mean)
+            n.running_variance.copy_(variance)
+            n.normalization_steps.copy_(steps)
     return True
 
 
@@ -10218,7 +10220,8 @@ def _poca_graph_bucket_dedup(dedup, quantum, *, defer_device=None):
     }
 
 
-def _poca_build_group_cuda_graph_plan(groupmate_counts, group_count, reference, dedup=None):
+def _poca_build_group_cuda_graph_plan(groupmate_counts, group_count, reference, dedup=None,
+                                      *, quantum=POCA_CUDA_GRAPH_GROUP_BUCKET_ROWS):
     import numpy as np
     from mlagents.torch_utils import torch
 
@@ -10243,7 +10246,7 @@ def _poca_build_group_cuda_graph_plan(groupmate_counts, group_count, reference, 
             return None, None
         bucket = _poca_cuda_graph_bucket(
             count,
-            POCA_CUDA_GRAPH_GROUP_BUCKET_ROWS,
+            quantum,
             batch_size,
         )
         # Pad with a real observation. An absent group row contains NaNs;
@@ -10536,7 +10539,12 @@ def _poca_full_cuda_graph_update(
     # Graph execution cannot read pageable CPU indices during capture.
     # Move only metadata that is not already on this device.
     device = current_obs[0].device
-    quantum = _poca_graph_entity_quantum(current_obs[0].shape[0])
+    # At normal PPO batch sizes, a modestly wider bucket absorbs ordinary
+    # shuffled fleet variation. Only graph inputs are padded; eager
+    # training retains the exact occupied layout.
+    batch_rows = int(current_obs[0].shape[0])
+    quantum = max(_poca_graph_entity_quantum(batch_rows), min(256,batch_rows//32))
+    group_quantum = max(POCA_CUDA_GRAPH_GROUP_BUCKET_ROWS,min(256,batch_rows//32))
     state = getattr(
         optimizer,
         "_bees_full_cuda_graph_state",
@@ -10555,10 +10563,24 @@ def _poca_full_cuda_graph_update(
             "candidate_signature": None,
         }
         optimizer._bees_full_cuda_graph_state = state
-    if not graph_eager and state["graph"] is None:
-        # A full capture signature contains these bucket sizes. A bucket
-        # never seen before cannot match a previous full layout. Avoid
-        # padding/remapping/placing GPU inputs just to discover that fact.
+    def skip_layout():
+        # Retaining an incompatible capture must not starve eager execution.
+        free,total = torch.cuda.mem_get_info(device)
+        shape = _poca_workspace_shape(cached,batch_rows)
+        reserve,comparable = _poca_workspace_reserve(
+            getattr(poca_optimizer,"_bees_single_device_workspace",None),shape,total)
+        if comparable and free>=reserve:
+            optimizer._bees_full_cuda_graph_managed = True
+        else:
+            _poca_release_full_cuda_graph(optimizer)
+            optimizer._bees_full_cuda_graph_disabled = True
+        _POCA_TIMING_STATE.graph_skips += 1
+        _POCA_TIMING_STATE.graph_layout_skips += 1
+
+    bucket_key = None
+    if not graph_eager:
+        # Reject incompatible buckets before padding/remapping/placing
+        # their GPU inputs. The exact signature still controls every replay.
         import numpy as np
         def packed_buckets(plan):
             if plan is None or "full" not in plan:
@@ -10575,23 +10597,28 @@ def _poca_full_cuda_graph_update(
             bucket_key = (
                 tuple(current_obs[0].shape),
                 tuple(_poca_cuda_graph_bucket(int(np.count_nonzero(counts>i)),
-                        POCA_CUDA_GRAPH_GROUP_BUCKET_ROWS,len(counts))
+                        group_quantum,len(counts))
                       for i in range(len(groupmate_obs))),
                 packed_buckets(packed),
                 None if dedup is None else (
                     (len(dedup["unique_obs"][0])+quantum-1)//quantum*quantum,
                     packed_buckets(dedup.get("packed_entity_plan"))),
             )
-            seen = state.setdefault("discovery_buckets",set())
-            attempts = state.get("discovery_attempts",0)
-            if attempts>=16:
-                _poca_release_full_cuda_graph(optimizer)
-                optimizer._bees_full_cuda_graph_disabled = True
-                return None
-            if bucket_key not in seen:
-                seen.add(bucket_key)
-                state["discovery_attempts"] = attempts+1
-                return None
+            if state["graph"] is not None:
+                if state.get("capture_bucket")!=bucket_key:
+                    skip_layout()
+                    return None
+            else:
+                seen = state.setdefault("discovery_buckets",set())
+                attempts = state.get("discovery_attempts",0)
+                if attempts>=16:
+                    _poca_release_full_cuda_graph(optimizer)
+                    optimizer._bees_full_cuda_graph_disabled = True
+                    return None
+                if bucket_key not in seen:
+                    seen.add(bucket_key)
+                    state["discovery_attempts"] = attempts+1
+                    return None
     packed,dedup = _poca_place_graph_inputs(
         (_poca_graph_bucket_packed_plan(packed, quantum,defer_device=device),dedup),device)
     if dedup is not None:
@@ -10600,7 +10627,8 @@ def _poca_full_cuda_graph_update(
             _poca_release_full_cuda_graph(optimizer)
             return None
     group_plan, group_signature = _poca_build_group_cuda_graph_plan(
-        cached.get("groupmate_counts"), len(groupmate_obs), current_obs[0], dedup
+        cached.get("groupmate_counts"), len(groupmate_obs), current_obs[0], dedup,
+        quantum=group_quantum,
     )
     if (
         group_plan is None
@@ -10658,25 +10686,7 @@ def _poca_full_cuda_graph_update(
 
     if state["graph"] is not None:
         if state["signature"] != signature:
-            # Reuse this capture if its layout recurs, but do not retain a
-            # private pool at the expense of the next eager minibatch.
-            free, total = torch.cuda.mem_get_info(device)
-            shape = _poca_workspace_shape(cached, int(current_obs[0].shape[0]))
-            reserve, comparable = _poca_workspace_reserve(
-                getattr(poca_optimizer, "_bees_single_device_workspace", None), shape, total
-            )
-            if comparable and free >= reserve:
-                # The eager Adam step must not create a second graph pool.
-                optimizer._bees_full_cuda_graph_managed = True
-            else:
-                _poca_release_full_cuda_graph(optimizer)
-                optimizer._bees_full_cuda_graph_disabled = True
-            _POCA_TIMING_STATE.graph_skips = int(
-                getattr(_POCA_TIMING_STATE, "graph_skips", 0)
-            ) + 1
-            _POCA_TIMING_STATE.graph_layout_skips = int(
-                getattr(_POCA_TIMING_STATE, "graph_layout_skips", 0)
-            ) + 1
+            skip_layout()
             return None
         optimizer._bees_full_cuda_graph_managed = True
         copy_started = time.perf_counter()
@@ -10940,6 +10950,7 @@ def _poca_full_cuda_graph_update(
     state["graph"] = graph
     state["used_in_update"] = True
     state["signature"] = signature
+    state["capture_bucket"] = bucket_key
     state["static"] = static
     state["static_tensors"] = []
     _poca_graph_inputs_layout(static, state["static_tensors"])
@@ -13991,12 +14002,11 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             _POCA_UPDATE_CACHE_STATE.defer_stats = False
             _POCA_UPDATE_CACHE_STATE.actor_update = True
 
-        _poca_flush_cuda_timings()
         if getattr(default_device(), "type", None) == "cuda":
-            # The completed-update boundary is authoritative even if a
-            # diagnostic event could not be sampled. No retained graph may
-            # be released or handed to trajectory processing before it.
+            # Complete device work exactly once, also resolving the timing
+            # events. Retain the same ownership boundary for trajectory work.
             torch.cuda.synchronize()
+        _poca_flush_cuda_timings()
         # The completion barrier above has finished the
         # primary work, and each secondary lease has already been returned.
         _poca_update_graph_lifetime(

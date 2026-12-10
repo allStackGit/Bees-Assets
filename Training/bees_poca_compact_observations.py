@@ -1645,18 +1645,37 @@ def indexed_wire_observation_union(parts):
         return {},[],size
     arrays = [parts[i]["wire_identities"] for i in typed]
     ends = np.cumsum([0,*map(len,arrays)],dtype=np.int64)
-    _,first,inverse = np.unique(np.concatenate(arrays),return_index=True,return_inverse=True)
-    mapping = np.full(len(first),size,dtype=np.int64)
+    identities = np.concatenate(arrays)
+    # Consecutive native uploads allocate contiguous integer identities.
+    # A bounded direct map avoids sorting every observation at freeze.
+    # Delayed or sparse uploads retain the exact sorted reference path.
+    base = int(identities.min()) if len(identities) else 0
+    span = int(identities.max())-base+1 if len(identities) else 0
+    dense = len(identities)>=65536 and span<=min(2*len(identities),2*1024**2)
+    if dense:
+        identities -= base
+        inverse = identities
+        mapping = np.full(span,size,dtype=np.int64)
+    else:
+        _,first,inverse = np.unique(identities,return_index=True,return_inverse=True)
+        mapping = np.full(len(first),size,dtype=np.int64)
     for j,i in enumerate(typed):
         lo = int(ends[j])
         count = parts[i]["rows"]
         np.minimum.at(mapping,inverse[lo:lo+count],
                       np.arange(focal_ends[i],focal_ends[i+1],dtype=np.int64))
-    missing = np.flatnonzero(mapping==size)
-    # Order extras by the first source occurrence, so the final gather can
-    # preserve contiguous block ranges whenever possible.
-    missing = missing[np.argsort(first[missing])]
-    sources = first[missing]
+    if dense:
+        # Only group identities without a focal representative need extras.
+        # Their first occurrence fixes the exact original source order.
+        positions = np.flatnonzero(mapping[inverse]==size)
+        first = np.full(span,len(inverse),dtype=np.int64)
+        np.minimum.at(first,inverse[positions],positions)
+        sources = positions[first[inverse[positions]]==positions]
+        missing = inverse[sources]
+    else:
+        missing = np.flatnonzero(mapping==size)
+        missing = missing[np.argsort(first[missing])]
+        sources = first[missing]
     mapping[missing] = size+np.arange(len(missing),dtype=np.int64)
     cuts = np.searchsorted(sources,ends)
     extras = []
