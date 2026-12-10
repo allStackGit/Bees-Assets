@@ -662,7 +662,8 @@ if _PACKED_ATTENTION_TRITON:
                                    L0:tl.constexpr,L1:tl.constexpr,L2:tl.constexpr,
                                    R0:tl.constexpr,R1:tl.constexpr,R2:tl.constexpr,
                                    LH:tl.constexpr,RH:tl.constexpr,
-                                   CHUNK:tl.constexpr,T:tl.constexpr,K:tl.constexpr):
+                                   CHUNK:tl.constexpr,T:tl.constexpr,K:tl.constexpr,
+                                   WITH_BIAS:tl.constexpr):
         tile = tl.program_id(0)
         split = tl.program_id(1)
         group = tl.program_id(2)
@@ -670,6 +671,8 @@ if _PACKED_ATTENTION_TRITON:
         b = (tile%tl.cdiv(RH,T))*T+tl.arange(0,T)
         r = split*CHUNK+tl.arange(0,K)
         acc = tl.full((T,T),0.0,tl.float32)
+        if WITH_BIAS:
+            bias_acc = tl.full((T,),0.0,tl.float32)
         for step in range(CHUNK//K):
             row = r+step*K
             left = tl.load(L+group*L0+row[None,:]*L1+a[:,None]*L2,
@@ -677,47 +680,68 @@ if _PACKED_ATTENTION_TRITON:
             right = tl.load(R+group*R0+row[:,None]*R1+b[None,:]*R2,
                             (row[:,None]<ROWS)&(b[None,:]<RH),0.0).to(tl.bfloat16)
             acc = tl.dot(left,right,acc)
-        tl.store(Partial+((group*PARTS+split)*LH+a[:,None])*RH+b[None,:],
+            # Each output-row tile already loads the activation gradient.
+            # Only its first column tile owns the corresponding bias sum.
+            if WITH_BIAS:
+                if tile%tl.cdiv(RH,T)==0:
+                    bias_acc += tl.sum(left.to(tl.float32),1)
+        stride = LH*RH+(LH if WITH_BIAS else 0)
+        base = (group*PARTS+split)*stride
+        tl.store(Partial+base+a[:,None]*RH+b[None,:],
                  acc,(a[:,None]<LH)&(b[None,:]<RH))
+        if WITH_BIAS:
+            if tile%tl.cdiv(RH,T)==0:
+                tl.store(Partial+base+LH*RH+a,bias_acc,a<LH)
 
     @triton.jit(do_not_specialize=["PARTS"])
-    def _small_weight_grad_reduce(Partial,Out,PARTS,
-                                  SIZE:tl.constexpr,P:tl.constexpr,F:tl.constexpr):
+    def _small_weight_grad_reduce(Partial,Out,Bias,PARTS,
+                                  SIZE:tl.constexpr,LH:tl.constexpr,
+                                  P:tl.constexpr,F:tl.constexpr,WITH_BIAS:tl.constexpr):
         group = tl.program_id(1)
         feature = tl.program_id(0)*F+tl.arange(0,F)
         part = tl.arange(0,P)
-        x = tl.load(Partial+(group*PARTS+part[:,None])*SIZE+feature[None,:],
-                    (part[:,None]<PARTS)&(feature[None,:]<SIZE),0.0)
-        result = tl.sum(x,0)
-        # Match the BF16 GEMM output boundary before returning an FP32
-        # master-weight gradient. Partial reductions stay FP32.
-        tl.store(Out+group*SIZE+feature,result.to(tl.bfloat16).to(tl.float32),feature<SIZE)
+        stride = SIZE+(LH if WITH_BIAS else 0)
+        x = tl.load(Partial+(group*PARTS+part[:,None])*stride+feature[None,:],
+                    (part[:,None]<PARTS)&(feature[None,:]<stride),0.0)
+        # Preserve the former BF16 output rounding for both gradients.
+        result = tl.sum(x,0).to(tl.bfloat16).to(tl.float32)
+        tl.store(Out+group*SIZE+feature,result,feature<SIZE)
+        if WITH_BIAS:
+            tl.store(Bias+group*LH+feature-SIZE,result,
+                     (feature>=SIZE)&(feature<stride))
 
-    def _small_mlp_weight_gradient(left,right):
+    def _small_mlp_parameter_gradients(left,right,need_weight,need_bias):
+        if not need_weight:
+            return None,left.sum(dim=-2).float() if need_bias else None
         grouped = left.ndim==3
         rows,lh = left.shape[-2:]
         rh = right.shape[-1]
         groups = left.shape[0] if grouped else 1
         if rows<2048 or lh>64 or rh>64:
             right = right.to(torch.bfloat16)
-            return (torch.bmm(left.transpose(1,2),right) if grouped else left.T@right).float()
+            weight = (torch.bmm(left.transpose(1,2),right) if grouped else left.T@right).float()
+            return weight,left.sum(dim=-2).float() if need_bias else None
         # Split the long reduction dimension independently of the tiny
         # output matrix. Keep scratch bounded by roughly 256 output tiles.
         tiles = triton.cdiv(lh,16)*triton.cdiv(rh,16)
         target_parts = max(1,triton.cdiv(256,tiles*groups))
         chunk = max(32,triton.next_power_of_2(triton.cdiv(rows,target_parts)))
         parts = triton.cdiv(rows,chunk)
-        partial = left.new_empty((groups,parts,lh,rh),dtype=torch.float32)
+        stride = lh*rh+(lh if need_bias else 0)
+        partial = left.new_empty((groups,parts,stride),dtype=torch.float32)
         out = left.new_empty((groups,lh,rh) if grouped else (lh,rh),dtype=torch.float32)
+        bias = (left.new_empty((groups,lh) if grouped else (lh,),dtype=torch.float32)
+                if need_bias else None)
         ls = left.stride() if grouped else (0,*left.stride())
         rs = right.stride() if grouped else (0,*right.stride())
         with torch.cuda.device(left.device):
             _small_weight_grad_partials[(tiles,parts,groups)](
-                left,right,partial,rows,parts,*ls,*rs,lh,rh,chunk,16,32,num_warps=1)
-            _small_weight_grad_reduce[(triton.cdiv(lh*rh,16),groups)](
-                partial,out,parts,lh*rh,triton.next_power_of_2(parts),16,num_warps=4)
+                left,right,partial,rows,parts,*ls,*rs,lh,rh,chunk,16,32,need_bias,num_warps=1)
+            _small_weight_grad_reduce[(triton.cdiv(stride,16),groups)](
+                partial,out,bias if need_bias else out,parts,lh*rh,lh,
+                triton.next_power_of_2(parts),16,need_bias,num_warps=4)
         record_kernel_dispatch("bf16_split_weight_gradient",left.device)
-        return out
+        return out,bias
 
     def _small_mlp_backward_pair(grad,hidden,out,w2,s1,s2):
         grouped = out.ndim==3
@@ -773,16 +797,12 @@ if _PACKED_ATTENTION_TRITON:
                 d1,d2 = _small_mlp_backward_pair(grad,hidden,out,w2,s1,s2)
             else:
                 d2 = _small_mlp_activation_gradient(grad,out,s2)
-            dw2 = _small_mlp_weight_gradient(d2,hidden) if needs[3] else None
-            db2 = d2.sum(dim=0).float() if needs[4] else None
+            dw2,db2 = _small_mlp_parameter_gradients(d2,hidden,needs[3],needs[4])
             dx = dw1 = db1 = None
             if any(needs[:3]):
                 if needs[0]:
                     dx = (d1 @ w1.to(torch.bfloat16)).float()
-                if needs[1]:
-                    dw1 = _small_mlp_weight_gradient(d1,values)
-                if needs[2]:
-                    db1 = d1.sum(dim=0).float()
+                dw1,db1 = _small_mlp_parameter_gradients(d1,values,needs[1],needs[2])
             return dx,dw1,db1,dw2,db2,None,None
 
     class _GroupedSmallMLP(torch.autograd.Function):
@@ -815,16 +835,12 @@ if _PACKED_ATTENTION_TRITON:
                 d1,d2 = _small_mlp_backward_pair(grad,hidden,out,w2,0.01,0.01)
             else:
                 d2 = activation_gradient(grad,out)
-            dw2 = _small_mlp_weight_gradient(d2,hidden) if needs[3] else None
-            db2 = d2.sum(dim=1).float() if needs[4] else None
+            dw2,db2 = _small_mlp_parameter_gradients(d2,hidden,needs[3],needs[4])
             dx = dw1 = db1 = None
             if any(needs[:3]):
                 if needs[0]:
                     dx = torch.bmm(d1,w1.to(torch.bfloat16)).float()
-                if needs[1]:
-                    dw1 = _small_mlp_weight_gradient(d1,values)
-                if needs[2]:
-                    db1 = d1.sum(dim=1).float()
+                dw1,db1 = _small_mlp_parameter_gradients(d1,values,needs[1],needs[2])
             return dx,dw1,db1,dw2,db2
 
     @triton.jit
