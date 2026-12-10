@@ -1555,23 +1555,18 @@ def _poca_numeric_summary(values):
     }
 
 
-def _poca_percentile(values, percentile):
-    clean = sorted(
-        float(value)
-        for value in values
-        if value is not None and math.isfinite(float(value))
-    )
-    if not clean:
-        return 0.0
-    if len(clean) == 1:
-        return clean[0]
-    position = (len(clean) - 1) * float(percentile) / 100.0
-    lower = int(math.floor(position))
-    upper = int(math.ceil(position))
-    if lower == upper:
-        return clean[lower]
-    weight = position - lower
-    return clean[lower] * (1.0 - weight) + clean[upper] * weight
+def _poca_percentiles(values, *percentiles):
+    """Compute all requested linear percentiles with one native partition."""
+    import numpy as np
+
+    clean = np.asarray(values, dtype=np.float64)
+    # None becomes NaN; preserve the previous finite-only convention.
+    finite = np.isfinite(clean)
+    if not finite.all():
+        clean = clean[finite]
+    if not clean.size:
+        return (0.0,) * len(percentiles)
+    return tuple(float(value) for value in np.percentile(clean, percentiles, method="linear"))
 
 
 def _poca_parse_nvidia_smi_sample(line):
@@ -1946,10 +1941,11 @@ def _poca_structured_slot_profile(cache):
         result = {"slot_profile_rows":len(presence["allies"])}
         for name in families:
             mask = presence[name]
-            highest = np.max(np.where(mask,np.arange(1,mask.shape[1]+1),0),axis=1,initial=0)
-            result.update({f"{name}_p50":_poca_percentile(highest,50),
-                           f"{name}_p90":_poca_percentile(highest,90),
-                           f"{name}_p99":_poca_percentile(highest,99),
+            highest = np.max(np.where(mask,np.arange(1,mask.shape[1]+1,dtype=np.int16),0),axis=1,initial=0)
+            p50,p90,p99 = _poca_percentiles(highest,50,90,99)
+            result.update({f"{name}_p50":p50,
+                           f"{name}_p90":p90,
+                           f"{name}_p99":p99,
                            f"{name}_max":int(highest.max(initial=0))})
         return result
     samples = {name: [] for name in families}
@@ -1985,14 +1981,16 @@ def _poca_structured_slot_profile(cache):
                 axis=1,
                 initial=0,
             )
-            samples[name].extend(highest.tolist())
+            samples[name].append(highest)
 
-    result = {"slot_profile_rows": len(samples["allies"])}
-    for name, values in samples.items():
-        result[f"{name}_p50"] = _poca_percentile(values, 50)
-        result[f"{name}_p90"] = _poca_percentile(values, 90)
-        result[f"{name}_p99"] = _poca_percentile(values, 99)
-        result[f"{name}_max"] = max(values) if values else 0
+    result = {"slot_profile_rows": sum(part.size for part in samples["allies"])}
+    for name, parts in samples.items():
+        values = np.concatenate(parts) if parts else np.empty(0,dtype=np.int16)
+        p50,p90,p99 = _poca_percentiles(values,50,90,99)
+        result[f"{name}_p50"] = p50
+        result[f"{name}_p90"] = p90
+        result[f"{name}_p99"] = p99
+        result[f"{name}_max"] = int(values.max(initial=0))
     return result
 
 
@@ -2006,12 +2004,13 @@ def _poca_update_workload_profile(cache, device_cache):
     faction = np.asarray(cache.get("faction_values", ()), dtype=np.float32)
     bee_weight = np.clip((faction + 1.0) * 0.5, 0.0, 1.0)
     limits = cache.get("slot_limits") or {}
+    p50,p90,p99 = _poca_percentiles(counts,50,90,99)
     result = {
         "experiences": int(cache.get("size", 0)),
         "groupmates_mean": float(counts.mean()) if counts.size else 0.0,
-        "groupmates_p50": _poca_percentile(counts, 50),
-        "groupmates_p90": _poca_percentile(counts, 90),
-        "groupmates_p99": _poca_percentile(counts, 99),
+        "groupmates_p50": p50,
+        "groupmates_p90": p90,
+        "groupmates_p99": p99,
         "groupmates_max": int(counts.max()) if counts.size else 0,
         "groupmate_rows": int(counts.astype(np.int64, copy=False).sum())
         if counts.size
@@ -2042,9 +2041,10 @@ def _poca_update_workload_profile(cache, device_cache):
 def _poca_timing_distribution(label):
     samples = getattr(_POCA_TIMING_STATE, "timing_samples", None) or {}
     values = samples.get(label, ())
+    p50,p90 = _poca_percentiles(values,50,90)
     return {
-        "p50": _poca_percentile(values, 50),
-        "p90": _poca_percentile(values, 90),
+        "p50": p50,
+        "p90": p90,
         "max": max(values) if values else 0.0,
     }
 
@@ -2068,9 +2068,10 @@ def _poca_cuda_unattributed_distribution():
         span = arrays[0][index]
         accounted = sum(array[index] for array in arrays[1:])
         values.append(float(span) - float(accounted))
+    p50,p90 = _poca_percentiles(values,50,90)
     return {
-        "p50": _poca_percentile(values, 50),
-        "p90": _poca_percentile(values, 90),
+        "p50": p50,
+        "p90": p90,
         "max": max(values) if values else 0.0,
     }
 
