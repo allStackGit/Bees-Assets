@@ -46,7 +46,7 @@ ENTROPY_GROUPS = ("movement", "aiming", "firing", "special_abilities", "communic
 NATIVE_GPU_KERNEL_FLAGS = (
     "BEES_LEARNER_BF16", "BEES_PACKED_ATTENTION_TRITON",
     "BEES_LEARNER_FUSED_LOSSES", "BEES_LEARNER_SDPA",
-    "BEES_LEARNER_CUDA_GRAPHS", "BEES_LEARNER_PPO_DIAGNOSTICS",
+    "BEES_LEARNER_CUDA_GRAPHS",
 )
 
 def native_gpu_kernel_environment(device, inherited):
@@ -64,8 +64,7 @@ def native_gpu_kernel_environment(device, inherited):
                 "BEES_PACKED_ATTENTION_TRITON": "1",
                 "BEES_LEARNER_FUSED_LOSSES": "1",
                 "BEES_LEARNER_SDPA": "0",
-                "BEES_LEARNER_CUDA_GRAPHS": graphs,
-                "BEES_LEARNER_PPO_DIAGNOSTICS": "1"}
+                "BEES_LEARNER_CUDA_GRAPHS": graphs}
     flags = {key: inherited.get(key, defaults[key])
              if device == "cuda" else "0" for key in NATIVE_GPU_KERNEL_FLAGS}
     if any(value not in ("0","1") for value in flags.values()):
@@ -1856,6 +1855,11 @@ def main():
     profile_root.mkdir(mode=0o700,exist_ok=True)
     child_env["BEES_RL_PROFILE_DIR"]=str(profile_root)
     child_env.update(kernel_environment)
+    # Timing is instrumentation, not a kernel capability. Do not trigger
+    # the kernel qualification path merely because diagnostics are enabled.
+    child_env["BEES_LEARNER_PPO_DIAGNOSTICS"] = (
+        os.environ.get("BEES_LEARNER_PPO_DIAGNOSTICS","1")
+        if job["device"]=="cuda" else "0")
     if native_pack_build is not None:
         child_env["BEES_NATIVE_PACK_BUILD_DIR"]=native_pack_build.name
     log("[Bees native GPU execution] "+json.dumps(kernel_environment,sort_keys=True),flush=True)
