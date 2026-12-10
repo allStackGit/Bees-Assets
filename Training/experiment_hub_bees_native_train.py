@@ -46,7 +46,7 @@ ENTROPY_GROUPS = ("movement", "aiming", "firing", "special_abilities", "communic
 NATIVE_GPU_KERNEL_FLAGS = (
     "BEES_LEARNER_BF16", "BEES_PACKED_ATTENTION_TRITON",
     "BEES_LEARNER_FUSED_LOSSES", "BEES_LEARNER_SDPA",
-    "BEES_LEARNER_CUDA_GRAPHS",
+    "BEES_LEARNER_CUDA_GRAPHS", "BEES_LEARNER_PPO_DIAGNOSTICS",
 )
 
 def native_gpu_kernel_environment(device, inherited):
@@ -64,7 +64,8 @@ def native_gpu_kernel_environment(device, inherited):
                 "BEES_PACKED_ATTENTION_TRITON": "1",
                 "BEES_LEARNER_FUSED_LOSSES": "1",
                 "BEES_LEARNER_SDPA": "0",
-                "BEES_LEARNER_CUDA_GRAPHS": graphs}
+                "BEES_LEARNER_CUDA_GRAPHS": graphs,
+                "BEES_LEARNER_PPO_DIAGNOSTICS": "1"}
     flags = {key: inherited.get(key, defaults[key])
              if device == "cuda" else "0" for key in NATIVE_GPU_KERNEL_FLAGS}
     if any(value not in ("0","1") for value in flags.values()):

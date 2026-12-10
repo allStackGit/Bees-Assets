@@ -363,7 +363,7 @@ def _extract_bees_options(
         # altering the frozen trainer YAML or the user's PPO settings.
         "cuda_graphs": os.environ.get("BEES_LEARNER_CUDA_GRAPHS") == "1",
         "profile_once": False,
-        "detailed_diagnostics": False,
+        "detailed_diagnostics": os.environ.get("BEES_LEARNER_PPO_DIAGNOSTICS") == "1",
     }
     boolean_flags = {
         PPO_SYNC_CLEANUP_FLAG: "sync_cleanup",

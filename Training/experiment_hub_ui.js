@@ -1998,14 +1998,22 @@ function approvedTinyBrainsProfiles(machines) {
 
 document.addEventListener('DOMContentLoaded', () => {
     const $ = id => document.getElementById(id);
-    // One browser tab keeps its own navigation and Compare selections across
-    // coordinator restarts; saved data never changes experiment state.
+    // Navigation/editor identity stays tab-local. Compare preferences survive
+    // closing the tab or browser and do not depend on the chart archive.
     const viewKey='experiment-hub-view-v1';
+    const compareKey='experiment-hub-compare-v1';
+    function readView(storage,key) {
+        try {
+            const parsed=JSON.parse(storage.getItem(key)||'null');
+            return parsed&&typeof parsed==='object'&&!Array.isArray(parsed)?parsed:null;
+        }catch {return null;}
+    }
     let savedView={};
-    try {
-        const parsed=JSON.parse(sessionStorage.getItem(viewKey)||'{}');
-        if(parsed&&typeof parsed==='object'&&!Array.isArray(parsed))savedView=parsed;
-    }catch {}
+    try {savedView=readView(sessionStorage,viewKey)||{};}catch {}
+    let durableCompare=null;
+    try {durableCompare=readView(localStorage,compareKey);}catch {}
+    // Import the legacy tab preferences on the first upgraded load only.
+    if(durableCompare)savedView={...savedView,...durableCompare};
     const tabs=['design','evaluations','train','monitor','compare','machines'];
     // Native Hub project navigation is about experiments, not execution adapters.
     // Keep the frozen project IDs for API calls, leases and historical records.
@@ -2083,24 +2091,83 @@ document.addEventListener('DOMContentLoaded', () => {
         Object.entries(savedView.compareChartCurriculum||{}).filter(([key,value])=>
             /^[a-z][a-z0-9_-]{0,47}\|metric:[a-z0-9_]{1,100}$/.test(key)&&
             typeof value==='boolean'));
+    const chartPreferenceKey=/^[a-z][a-z0-9_-]{0,47}\|metric:[a-z0-9_]{1,100}$/;
+    const projectPreferenceKey=/^[a-z][a-z0-9_-]{0,47}$/;
+    const sampleCount=value=>Number.isSafeInteger(value)&&value>=2&&value<=256;
+    const savedMap=(value,keyPattern,valid)=>new Map(
+        Object.entries(value||{}).filter(([key,item])=>keyPattern.test(key)&&valid(item)));
+    const comparisonChartAverages=savedMap(savedView.compareAverages,chartPreferenceKey,
+        value=>typeof value==='boolean');
+    const comparisonChartRolling=savedMap(savedView.compareRolling,chartPreferenceKey,
+        value=>typeof value==='boolean');
+    const comparisonChartRollingSizes=savedMap(savedView.compareRollingSizes,chartPreferenceKey,sampleCount);
+    const comparisonChartGlobalSettings=savedMap(savedView.compareGlobalSettings,projectPreferenceKey,
+        value=>value&&typeof value.mean==='boolean'&&typeof value.rolling==='boolean'&&
+            typeof value.curriculum==='boolean'&&sampleCount(value.samples));
+    const comparisonAxes=savedMap(savedView.compareAxes,projectPreferenceKey,
+        value=>['steps_completed','elapsed_training_seconds','active_training_time'].includes(value));
+    const comparisonChartQueries=savedMap(savedView.compareQueries,projectPreferenceKey,
+        value=>typeof value==='string'&&value.length<=512);
     const jobMetricChoicesByProject=new Map();
     if(Array.isArray(savedView.beesTrainMetrics)&&savedView.beesTrainMetrics.every(key=>typeof key==='string'&&/^[a-z][a-z0-9_]{0,99}$/.test(key)))
         jobMetricChoicesByProject.set('bees_native',new Set(savedView.beesTrainMetrics));
+    function comparePreferences() {
+        return {
+            compareRuns:Object.fromEntries(savedCompareRuns),
+            compareMetrics:Object.fromEntries(comparisonMetricOverrides),
+            compareHiddenChartRuns:[...comparisonChartRunVisibility.keys()],
+            compareCurriculumDefaults:Object.fromEntries(comparisonCurriculumDefaults),
+            compareChartCurriculum:Object.fromEntries(comparisonChartCurriculum),
+            compareAverages:Object.fromEntries(comparisonChartAverages),
+            compareRolling:Object.fromEntries(comparisonChartRolling),
+            compareRollingSizes:Object.fromEntries(comparisonChartRollingSizes),
+            compareGlobalSettings:Object.fromEntries(comparisonChartGlobalSettings),
+            compareAxes:Object.fromEntries(comparisonAxes),
+            compareQueries:Object.fromEntries(comparisonChartQueries),
+            beesTrainMetrics:jobMetricChoicesByProject.has('bees_native')
+                ?[...jobMetricChoicesByProject.get('bees_native')]:null,
+        };
+    }
+    // Merge only changed preference entries, so unrelated navigation in a
+    // second tab cannot overwrite newer comparison selections.
+    let lastCompare=durableCompare?JSON.parse(JSON.stringify(comparePreferences())):null;
     function saveView() {
+        const next=comparePreferences();
         try {
             sessionStorage.setItem(viewKey,JSON.stringify({
-                project,tab,compareRuns:Object.fromEntries(savedCompareRuns),
+                project,tab,...next,
                 designEditor:editing||draftId?{project,id:editing?.id||draftId}:
                     restoreDesign,
-                compareMetrics:Object.fromEntries(comparisonMetricOverrides),
-                compareHiddenChartRuns:[...comparisonChartRunVisibility.keys()],
-                compareCurriculumDefaults:Object.fromEntries(comparisonCurriculumDefaults),
-                compareChartCurriculum:Object.fromEntries(comparisonChartCurriculum),
-                beesTrainMetrics:jobMetricChoicesByProject.has('bees_native')
-                    ?[...jobMetricChoicesByProject.get('bees_native')]:undefined,
             }));
-        }catch {} // Private browsing can disable session storage.
+        }catch {}
+        if(lastCompare&&JSON.stringify(lastCompare)===JSON.stringify(next))return;
+        try {
+            const stored=readView(localStorage,compareKey);
+            const merged=stored?{...stored}:{};
+            for(const [field,value] of Object.entries(next)) {
+                const prior=lastCompare?.[field];
+                if(!lastCompare||!stored) {merged[field]=value;continue;}
+                if(JSON.stringify(prior)===JSON.stringify(value))continue;
+                if(field==='compareHiddenChartRuns') {
+                    const result=new Set(merged[field]||[]);
+                    for(const key of prior)if(!value.includes(key))result.delete(key);
+                    for(const key of value)if(!prior.includes(key))result.add(key);
+                    merged[field]=[...result];
+                }else if(value&&typeof value==='object'&&!Array.isArray(value)) {
+                    const result={...(merged[field]||{})};
+                    for(const key of new Set([...Object.keys(prior||{}),...Object.keys(value)])) {
+                        if(JSON.stringify(prior?.[key])===JSON.stringify(value[key]))continue;
+                        if(Object.hasOwn(value,key))result[key]=value[key];
+                        else delete result[key];
+                    }
+                    merged[field]=result;
+                }else merged[field]=value;
+            }
+            localStorage.setItem(compareKey,JSON.stringify(merged));
+            lastCompare=JSON.parse(JSON.stringify(next));
+        }catch {} // Session storage remains a fallback if persistence is disabled.
     }
+    if(!durableCompare)saveView();
     let initialDesignLoaded=false;
     let comparisonData = null,comparisonProject = null,comparisonError = null;
     let comparisonRequest = 0,selectionProject = null,previewCandidateKey = null;
@@ -2811,11 +2878,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const secondsMetricsDetails=document.createElement('details');
     secondsMetricsDetails.id='hub-compare-recorded-seconds';
     collectorStageProfiles.insertAdjacentElement('afterend',secondsMetricsDetails);
-    const comparisonChartAverages=new Map();
-    const comparisonChartRolling=new Map();
-    const comparisonChartRollingSizes=new Map();
-    const comparisonChartGlobalSettings=new Map();
-    const globalChartMean=$('hub-compare-all-mean');
+     const globalChartMean=$('hub-compare-all-mean');
     const globalChartRolling=$('hub-compare-all-rolling');
     const globalChartSamples=$('hub-compare-all-samples');
     const globalCurriculumLabel=document.createElement('label');
@@ -2875,10 +2938,8 @@ document.addEventListener('DOMContentLoaded', () => {
             else chart.rollingSize.value=String(value);
             chart.signature=null;
         }
-        if(setting==='curriculum') {
-            comparisonCurriculumDefaults.set(project,value);
-            saveView();
-        }
+        if(setting==='curriculum')comparisonCurriculumDefaults.set(project,value);
+        saveView();
         if(lastComparisonChart)
             drawComparisonCharts(lastComparisonChart.runs,
                 lastComparisonChart.keys,lastComparisonChart.xKey);
@@ -2899,8 +2960,7 @@ document.addEventListener('DOMContentLoaded', () => {
         setGlobalChartSetting('samples',count);
     });
     let lastComparisonChart=null,lastComparisonChartWidth=0;
-    const comparisonChartQueries=new Map();
-    const chartSearchToolbar=document.createElement('div');
+     const chartSearchToolbar=document.createElement('div');
     chartSearchToolbar.className='hub-metric-toolbar';
     const chartSearch=document.createElement('input');
     chartSearch.id='hub-compare-chart-search';
@@ -2918,6 +2978,7 @@ document.addEventListener('DOMContentLoaded', () => {
     $('hub-compare-plots').before(chartSearchToolbar);
     function updateChartSearch() {
         comparisonChartQueries.set(project,chartSearch.value);
+        saveView();
         if(lastComparisonChart)
             drawComparisonCharts(lastComparisonChart.runs,
                 lastComparisonChart.keys,lastComparisonChart.xKey);
@@ -3373,6 +3434,13 @@ document.addEventListener('DOMContentLoaded', () => {
                     metric.key+' ('+metric.units.join('/')+')',
                 units:metric.units};
         });
+        // A selected metric may temporarily have no retained samples after a
+        // restart. Keep its explicit selection visible and removable.
+        const catalogKeys=new Set(metricOptions.map(item=>item.key));
+        for(const key of comparisonMetricOverrides.get(project)||[])
+            if(!catalogKeys.has(key))metricOptions.push({
+                key,label:key.slice(7)+' (temporarily unavailable)',units:[],identity:null,
+            });
         const priorMetricProject=metricSelect.dataset.metricProject;
         const metricOptionsChanged=refreshSelectOptions(metricSelect,
             metricOptions.map(m=>{
@@ -3475,7 +3543,7 @@ document.addEventListener('DOMContentLoaded', () => {
             oldMetrics.join('\u0000')!==selectedComparisonMetrics().join('\u0000'))
             renderMetricPicker('hub-compare-metric','hub-compare-metric-picker');
         const selectedMetrics=selectedComparisonMetrics();
-        const axisSelect=$('hub-compare-x-axis'),oldAxis=axisSelect.value;
+        const axisSelect=$('hub-compare-x-axis'),oldAxis=comparisonAxes.get(project)||'steps_completed';
         const timeAxes=['elapsed_training_seconds','active_training_time'];
         const availableTimeAxes=timeAxes.filter(key=>chartable.some(job=>
             hubComparisonPoints({job,points:history.get(job.id)||[]})
@@ -4404,11 +4472,13 @@ document.addEventListener('DOMContentLoaded', () => {
             });
             average.addEventListener('change',()=>{
                 comparisonChartAverages.set(averageId,average.checked);
+                saveView();
                 redraw();
                 syncGlobalChartControls();
             });
             rolling.addEventListener('change',()=>{
                 comparisonChartRolling.set(rollingId,rolling.checked);
+                saveView();
                 redraw();
                 syncGlobalChartControls();
             });
@@ -4418,6 +4488,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     ?Math.min(256,Math.max(2,Math.trunc(requested))):50;
                 rollingSize.value=String(count);
                 comparisonChartRollingSizes.set(rollingId,count);
+                saveView();
                 redraw();
                 syncGlobalChartControls();
             });
@@ -10540,7 +10611,11 @@ document.addEventListener('DOMContentLoaded', () => {
         saveView();
         renderComparison();
     });
-    $('hub-compare-x-axis').addEventListener('change',renderComparison);
+    $('hub-compare-x-axis').addEventListener('change',()=>{
+        comparisonAxes.set(project,$('hub-compare-x-axis').value);
+        saveView();
+        renderComparison();
+    });
     for(const format of ['csv','json'])
         $('hub-compare-export-'+format).addEventListener('click',()=>{
             try{exportComparison(format);}
