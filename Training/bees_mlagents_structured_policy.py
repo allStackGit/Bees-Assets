@@ -457,7 +457,7 @@ if _PACKED_ATTENTION_TRITON:
         rows = tl.program_id(0)*R + tl.arange(0,R)
         cols = tl.arange(0,F)
         valid = (rows[:,None]<ROWS)&(cols[None,:]<WIDTH)
-        x = tl.load(X+rows[:,None]*WIDTH+cols[None,:],valid,0.0)
+        x = tl.load(X+rows[:,None]*WIDTH+cols[None,:],valid,0.0).to(tl.float32)
         mean = tl.sum(x,1)/WIDTH
         centered = tl.where(cols[None,:]<WIDTH,x-mean[:,None],0.0)
         rstd = tl.rsqrt(tl.sum(centered*centered,1)/WIDTH+EPS)
@@ -473,13 +473,13 @@ if _PACKED_ATTENTION_TRITON:
     @triton.jit(do_not_specialize=["ROWS"])
     def _layernorm_silu_backward(X,W,B,Mean,Rstd,G,DX,Partial,ROWS,
                                  WIDTH: tl.constexpr,F: tl.constexpr,
-                                 R: tl.constexpr):
+                                 R: tl.constexpr,G0:tl.constexpr,G1:tl.constexpr):
         block = tl.program_id(0)
         rows = block*R+tl.arange(0,R)
         cols = tl.arange(0,F)
         valid = (rows[:,None]<ROWS)&(cols[None,:]<WIDTH)
         ix = rows[:,None]*WIDTH+cols[None,:]
-        x = tl.load(X+ix,valid,0.0)
+        x = tl.load(X+ix,valid,0.0).to(tl.float32)
         mean = tl.load(Mean+rows,rows<ROWS,0.0)
         rstd = tl.load(Rstd+rows,rows<ROWS,0.0)
         n = tl.where(valid,(x-mean[:,None])*rstd[:,None],0.0)
@@ -487,7 +487,7 @@ if _PACKED_ATTENTION_TRITON:
         b = tl.load(B+cols,cols<WIDTH,0.0)
         z = n*w[None,:]+b[None,:]
         sig = tl.sigmoid(z)
-        grad = tl.load(G+ix,valid,0.0)
+        grad = tl.load(G+rows[:,None]*G0+cols[None,:]*G1,valid,0.0)
         dz = tl.where(valid,grad*sig*(1.0+z*(1.0-sig)),0.0)
         dn = dz*w[None,:]
         dx = rstd[:,None]*(dn-tl.sum(dn,1)[:,None]/WIDTH
@@ -500,9 +500,11 @@ if _PACKED_ATTENTION_TRITON:
         @staticmethod
         def forward(ctx,values,weight,bias,epsilon):
             rows,width=values.shape
-            out=torch.empty_like(values)
-            mean=values.new_empty((rows,))
-            rstd=values.new_empty((rows,))
+            # Accept the rounded BF16 GEMM result directly, but perform
+            # normalization, statistics and activation in FP32.
+            out=torch.empty_like(values,dtype=torch.float32)
+            mean=values.new_empty((rows,),dtype=torch.float32)
+            rstd=values.new_empty((rows,),dtype=torch.float32)
             tile=triton.next_power_of_2(width)
             with torch.cuda.device(values.device):
                 _layernorm_silu_forward[(triton.cdiv(rows,8),)](
@@ -517,11 +519,11 @@ if _PACKED_ATTENTION_TRITON:
             rows,width=values.shape
             blocks=triton.cdiv(rows,8)
             dx=torch.empty_like(values)
-            partial=values.new_empty((blocks,2,width))
+            partial=values.new_empty((blocks,2,width),dtype=torch.float32)
             with torch.cuda.device(values.device):
                 _layernorm_silu_backward[(blocks,)](
-                    values,weight,bias,mean,rstd,grad.contiguous(),dx,partial,
-                    rows,width,triton.next_power_of_2(width),8,
+                    values,weight,bias,mean,rstd,grad,dx,partial,
+                    rows,width,triton.next_power_of_2(width),8,*grad.stride(),
                     num_warps=4,enable_fp_fusion=False)
             dw,db=partial.sum(dim=0).unbind(0)
             return dx,dw,db,None
@@ -621,10 +623,12 @@ if _PACKED_ATTENTION_TRITON:
         tl.store(Out+i,tl.where(a>0.0,g,g*SLOPE).to(tl.bfloat16),valid)
 
     @triton.jit(do_not_specialize=["ROWS"])
-    def _small_mlp_backward_activations(G,Hidden,Out,W2,D1,D2,ROWS,
+    def _small_mlp_backward_activations(G,Hidden,Out,W2,D1,D2,W1,DX,ROWS,
                                         G0: tl.constexpr,G1: tl.constexpr,G2: tl.constexpr,
                                         H: tl.constexpr,BH: tl.constexpr,M: tl.constexpr,
-                                        S1: tl.constexpr,S2: tl.constexpr,GROUPED: tl.constexpr):
+                                        S1: tl.constexpr,S2: tl.constexpr,GROUPED: tl.constexpr,
+                                        K:tl.constexpr,BK:tl.constexpr,NEED_DX:tl.constexpr,
+                                        NEED_D1:tl.constexpr,NEED_D2:tl.constexpr):
         if GROUPED:
             group = tl.program_id(1)
             G = G+group*G0
@@ -633,6 +637,8 @@ if _PACKED_ATTENTION_TRITON:
             W2 = W2+group*H*H
             D1 = D1+group*ROWS*H
             D2 = D2+group*ROWS*H
+            W1 = W1+group*H*K
+            DX = DX+group*ROWS*K
         row = tl.program_id(0)*M+tl.arange(0,M)
         h = tl.arange(0,BH)
         valid = (row[:,None]<ROWS)&(h[None,:]<H)
@@ -640,13 +646,24 @@ if _PACKED_ATTENTION_TRITON:
         g = tl.load(G+row[:,None]*G1+h[None,:]*G2,valid,0.0).to(tl.float32)
         o = tl.load(Out+ix,valid,0.0)
         d2 = tl.where(o>0.0,g,g*S2).to(tl.bfloat16)
-        tl.store(D2+ix,d2,valid)
+        if NEED_D2:
+            tl.store(D2+ix,d2,valid)
         w = tl.load(W2+h[:,None]*H+h[None,:],
                     (h[:,None]<H)&(h[None,:]<H),0.0).to(tl.bfloat16)
         dh = tl.dot(d2,w).to(tl.bfloat16).to(tl.float32)
         hidden = tl.load(Hidden+ix,valid,0.0)
         d1 = tl.where(hidden>0.0,dh,dh*S1).to(tl.bfloat16)
-        tl.store(D1+ix,d1,valid)
+        if NEED_D1:
+            tl.store(D1+ix,d1,valid)
+        if NEED_DX:
+            k = tl.arange(0,BK)
+            w1 = tl.load(W1+h[:,None]*K+k[None,:],
+                         (h[:,None]<H)&(k[None,:]<K),0.0).to(tl.bfloat16)
+            # Keep the input-gradient GEMM in the same row tile. Match
+            # native BF16 GEMM rounding before writing the FP32 gradient.
+            dx = tl.dot(d1,w1).to(tl.bfloat16).to(tl.float32)
+            tl.store(DX+row[:,None]*K+k[None,:],dx,
+                     (row[:,None]<ROWS)&(k[None,:]<K))
 
     def _small_mlp_launch(rows,width,groups=1):
         # Keep at least 128 independent row tiles when practical. Narrow
@@ -743,20 +760,27 @@ if _PACKED_ATTENTION_TRITON:
         record_kernel_dispatch("bf16_split_weight_gradient",left.device)
         return out,bias
 
-    def _small_mlp_backward_pair(grad,hidden,out,w2,s1,s2):
+    def _small_mlp_backward_pair(grad,hidden,out,w1,w2,s1,s2,needs):
         grouped = out.ndim==3
         rows,width = out.shape[-2:]
         groups = out.shape[0] if grouped else 1
-        d1 = hidden.new_empty(hidden.shape)
-        d2 = hidden.new_empty(hidden.shape)
+        k = w1.shape[-1]
+        need_dx = needs[0]
+        need_d1 = needs[1] or needs[2]
+        need_d2 = needs[3] or needs[4]
+        d1 = hidden.new_empty(hidden.shape) if need_d1 else None
+        d2 = hidden.new_empty(hidden.shape) if need_d2 else None
+        dx = out.new_empty((*out.shape[:-1],k)) if need_dx else None
         strides = grad.stride() if grouped else (0,*grad.stride())
         tile,warps = _small_mlp_launch(rows,width,groups)
         with torch.cuda.device(out.device):
             _small_mlp_backward_activations[(triton.cdiv(rows,tile),groups)](
-                grad,hidden,out,w2,d1,d2,rows,*strides,width,
-                triton.next_power_of_2(width),tile,s1,s2,grouped,num_warps=warps,
-                enable_fp_fusion=False)
-        return d1,d2
+                grad,hidden,out,w2,d1 if need_d1 else hidden,
+                d2 if need_d2 else hidden,w1,dx if need_dx else out,rows,*strides,width,
+                triton.next_power_of_2(width),tile,s1,s2,grouped,k,
+                max(16,triton.next_power_of_2(k)),need_dx,need_d1,need_d2,
+                num_warps=warps,enable_fp_fusion=False)
+        return d1,d2,dx
 
     def _small_mlp_activation_gradient(grad, activation, slope):
         rows,width = activation.shape
@@ -794,15 +818,12 @@ if _PACKED_ATTENTION_TRITON:
             # Round the activation/linear gradients at the same boundaries
             # as a BF16 autocast MLP, returning FP32 master-weight gradients.
             if any(needs[:3]):
-                d1,d2 = _small_mlp_backward_pair(grad,hidden,out,w2,s1,s2)
+                d1,d2,dx = _small_mlp_backward_pair(grad,hidden,out,w1,w2,s1,s2,needs)
             else:
+                d1 = dx = None
                 d2 = _small_mlp_activation_gradient(grad,out,s2)
             dw2,db2 = _small_mlp_parameter_gradients(d2,hidden,needs[3],needs[4])
-            dx = dw1 = db1 = None
-            if any(needs[:3]):
-                if needs[0]:
-                    dx = (d1 @ w1.to(torch.bfloat16)).float()
-                dw1,db1 = _small_mlp_parameter_gradients(d1,values,needs[1],needs[2])
+            dw1,db1 = _small_mlp_parameter_gradients(d1,values,needs[1],needs[2])
             return dx,dw1,db1,dw2,db2,None,None
 
     class _GroupedSmallMLP(torch.autograd.Function):
@@ -832,15 +853,12 @@ if _PACKED_ATTENTION_TRITON:
                     g.reshape(groups*rows,width),a.reshape(groups*rows,width),0.01
                 ).reshape(groups,rows,width)
             if any(needs[:3]):
-                d1,d2 = _small_mlp_backward_pair(grad,hidden,out,w2,0.01,0.01)
+                d1,d2,dx = _small_mlp_backward_pair(grad,hidden,out,w1,w2,0.01,0.01,needs)
             else:
+                d1 = dx = None
                 d2 = activation_gradient(grad,out)
             dw2,db2 = _small_mlp_parameter_gradients(d2,hidden,needs[3],needs[4])
-            dx = dw1 = db1 = None
-            if any(needs[:3]):
-                if needs[0]:
-                    dx = torch.bmm(d1,w1.to(torch.bfloat16)).float()
-                dw1,db1 = _small_mlp_parameter_gradients(d1,values,needs[1],needs[2])
+            dw1,db1 = _small_mlp_parameter_gradients(d1,values,needs[1],needs[2])
             return dx,dw1,db1,dw2,db2
 
     @triton.jit
@@ -2047,7 +2065,7 @@ def _inference_projection(values,weight,bias=None,slope=None):
     return out.reshape(*values.shape[:-1],n)
 
 
-def learner_linear(values, weight, bias=None):
+def learner_linear(values, weight, bias=None, *, keep_bf16=False):
     """Use low-latency FP32 inference or native BF16 aligned learner work.
 
     Master weights, nonlinearities, normalization, masks, attention scores,
@@ -2066,11 +2084,11 @@ def learner_linear(values, weight, bias=None):
                 # columns contribute no parameter or activation gradient.
                 aligned_values = torch.nn.functional.pad(values.to(torch.bfloat16), (0, padding))
                 aligned_weight = torch.nn.functional.pad(weight.to(torch.bfloat16), (0, padding))
-                result = torch.nn.functional.linear(aligned_values, aligned_weight, bias).float()
+                result = torch.nn.functional.linear(aligned_values, aligned_weight, bias)
             else:
-                result = torch.nn.functional.linear(values, weight, bias).float()
+                result = torch.nn.functional.linear(values, weight, bias)
         record_kernel_dispatch("bf16_linear", values.device)
-        return result
+        return result if keep_bf16 else result.float()
     return torch.nn.functional.linear(values, weight, bias)
 
 
@@ -2080,7 +2098,7 @@ def _learner_sequence(layers, values):
         layer = layers[index]
         if (_PACKED_ATTENTION_TRITON and type(layer) is nn.LayerNorm
                 and index+1<len(layers) and type(layers[index+1]) in (Swish,nn.SiLU)
-                and values.device.type=="cuda" and values.dtype==torch.float32
+                and values.device.type=="cuda" and values.dtype in (torch.float32,torch.bfloat16)
                 and (torch.is_grad_enabled() or _gpu_inference_plan_active())
                 and not torch.onnx.is_in_onnx_export()
                 and values.ndim==2 and values.is_contiguous()
@@ -2102,8 +2120,15 @@ def _learner_sequence(layers, values):
                 values = projected
                 index += 2
                 continue
+        # The only internal BF16 handoff is to the fused norm/SiLU.
+        # If its admission fails, restore the original FP32 interface.
+        if values.dtype==torch.bfloat16:
+            values = values.float()
         if type(layer) is nn.Linear and (_LEARNER_BF16 or _gpu_inference_plan_active()):
-            values = learner_linear(values, layer.weight, layer.bias)
+            keep_bf16 = (_PACKED_ATTENTION_TRITON and index+2<len(layers)
+                         and type(layers[index+1]) is nn.LayerNorm
+                         and type(layers[index+2]) in (Swish,nn.SiLU))
+            values = learner_linear(values,layer.weight,layer.bias,keep_bf16=keep_bf16)
         elif type(layer) is Swish:
             # ML-Agents Swish is x * sigmoid(x). The native operation fuses
             # its forward and backward pointwise work.
@@ -2111,7 +2136,7 @@ def _learner_sequence(layers, values):
         else:
             values = layer(values)
         index += 1
-    return values
+    return values.float() if values.dtype==torch.bfloat16 else values
 
 
 def learner_linear_encoder(module, values):
@@ -2165,7 +2190,11 @@ class _LearnerMLP(nn.Sequential):
                         and layer.weight.dtype==layer.bias.dtype==torch.float32
                         for layer in (self[0],self[2]))
                 and self[0].in_features==values.shape[-1]
-                and 0<self[0].in_features<=32
+                # Extend the fused path only to larger projections that
+                # already use BF16 in the native two-layer path.
+                and (0<self[0].in_features<=32
+                     or (32<self[0].in_features<=64 and self[0].in_features%8==0
+                         and self[0].out_features>=32))
                 and self[0].out_features==self[2].in_features==self[2].out_features
                 and self[0].out_features in (16,32,48,64)
                 and values.numel()//values.shape[-1]>=256
