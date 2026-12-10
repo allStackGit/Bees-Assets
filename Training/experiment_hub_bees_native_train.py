@@ -50,21 +50,15 @@ NATIVE_GPU_KERNEL_FLAGS = (
 )
 
 def native_gpu_kernel_environment(device, inherited):
-    # Graph-shaped eager was correct on ROCm 6.4, but replay corrupted
-    # gradients. The 2.15/10.2 wheel passed the subsequent single/dual
-    # graph comparison with explicit non-peer host staging. Select graphs
-    # on that runtime, not on the known-bad older wheel. Read distribution
-    # metadata without importing Torch or creating a supervisor GPU context.
-    graphs = "0"
-    if device == "cuda":
-        from importlib.metadata import version
-        if version("torch") == "2.15.0+rocm10.2.0":
-            graphs = "1"
+    # Eager PPO permits the existing GPU minibatch lookahead. Full learner
+    # graphs are opt-in: variable packed minibatches have not reused them
+    # in sustained training, and capture excludes concurrent GPU staging.
+    # This flag does not control the independent rollout inference cache.
     defaults = {"BEES_LEARNER_BF16": "0",
                 "BEES_PACKED_ATTENTION_TRITON": "1",
                 "BEES_LEARNER_FUSED_LOSSES": "1",
                 "BEES_LEARNER_SDPA": "0",
-                "BEES_LEARNER_CUDA_GRAPHS": graphs}
+                "BEES_LEARNER_CUDA_GRAPHS": "0"}
     flags = {key: inherited.get(key, defaults[key])
              if device == "cuda" else "0" for key in NATIVE_GPU_KERNEL_FLAGS}
     if any(value not in ("0","1") for value in flags.values()):
