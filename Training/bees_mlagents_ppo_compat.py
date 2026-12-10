@@ -5720,7 +5720,7 @@ def _build_poca_update_tensor_cache(optimizer, buffer, *, normalized_advantages=
         "returns": returns,
         "old_values": old_values,
         "old_baselines": old_baselines,
-        "movement_activity": movement_tensor,
+        "movement_activity": movement_tensor if dimension_mask is None else None,
         "groupmate_counts": np.asarray(
             groupmate_counts,
             dtype=np.int32,
@@ -5787,7 +5787,7 @@ def _poca_promote_fixed_scalar_pack(source,promoted,device,*,critic_spans=None):
     """Install one resident scalar backing from CPU targets and retained critic results."""
     from mlagents.torch_utils import torch
 
-    names = [(None,key) for key in ("advantages","movement_activity")]
+    names = [(None,key) for key in ("advantages","movement_activity","sample_weights")]
     names += [(key,name) for key in ("returns","old_values","old_baselines")
               for name in source.get(key,{})]
     fields = []
@@ -5862,7 +5862,7 @@ def _poca_promote_cache(cache,device,*,critic_spans=None):
         packed = None
     if packed is None:
         return _poca_move_cache_tensors(cache,device)
-    for key in ("advantages","movement_activity"):
+    for key in ("advantages","movement_activity","sample_weights"):
         if key in packed_fields:
             source.pop(key,None)
     for parent in ("returns","old_values","old_baselines"):
@@ -6148,11 +6148,11 @@ def _poca_pack_resident_scalar_fields(cache):
 
     if cache is None or cache.get("storage") != "cuda" or "_resident_scalar_pack" in cache:
         return
-    fields = [(cache, key) for key in ("advantages", "movement_activity")]
+    fields = [(cache, key) for key in ("advantages", "movement_activity", "sample_weights")]
     fields += [(cache[key], name) for key in ("returns", "old_values", "old_baselines")
                for name in cache[key]]
     fields = [(owner, name, owner[name]) for owner, name in fields
-              if owner[name] is not None and owner[name].device.type == "cuda"
+              if owner.get(name) is not None and owner[name].device.type == "cuda"
               and owner[name].dtype == torch.float32
               and owner[name].ndim == 1 and len(owner[name]) == cache["size"]]
     if len(fields) < 2 or len({value.device for _, _, value in fields}) != 1:
@@ -7119,6 +7119,7 @@ def _poca_materialize_forward_plan(source, local, device, plan):
         return focal, groups, actor_plan, {
             "unique_obs": [unique], "current_inverse": torch.arange(n, device=device),
             "group_inverse": mappings, "packed_entity_plan": bind(packed_plan, features),
+            "valid_rows": [rows for rows,_ in dedup["groups"]],
             "input_rows": dedup["input_rows"], "unique_rows": dedup["unique_rows"],
         }
 
@@ -7148,6 +7149,7 @@ def _poca_materialize_forward_plan(source, local, device, plan):
         return focal, groups, plan["actor"], {
             "unique_obs":[unique_obs], "current_inverse":torch.arange(len(local),device=device),
             "group_inverse":mappings, "packed_entity_plan":dedup["packed_entity_plan"],
+            "valid_rows":[rows for rows,_ in dedup["groups"]],
             "input_rows":dedup["input_rows"], "unique_rows":dedup["unique_rows"],
         }
     groups = _select_poca_ragged_group_obs(
@@ -10232,11 +10234,10 @@ def _poca_build_group_cuda_graph_plan(groupmate_counts, group_count, reference, 
         return None, None
     positions = []
     signature = []
+    valid_rows = None if dedup is None else dedup.get("valid_rows")
     for position in range(int(group_count)):
-        rows = np.flatnonzero(counts > position).astype(
-            np.int64,
-            copy=False,
-        )
+        rows = (valid_rows[position] if valid_rows is not None else
+                np.flatnonzero(counts > position).astype(np.int64,copy=False))
         count = int(rows.size)
         if count <= 0:
             return None, None
@@ -10560,7 +10561,7 @@ def _poca_full_cuda_graph_update(
         # padding/remapping/placing GPU inputs just to discover that fact.
         import numpy as np
         def packed_buckets(plan):
-            if plan is None:
+            if plan is None or "full" not in plan:
                 return None
             return tuple((name,entry.get("slot_count"),
                           (int(entry["active"].numel())//quantum+1)*quantum
@@ -15421,8 +15422,10 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 batch,
             )
 
+        dedup = None if cached is None else cached.get("observation_dedup")
+        valid_rows = None if dedup is None else dedup.get("valid_rows")
         _POCA_GROUP_BATCH_STATE.valid_rows = (
-            _poca_groupmate_valid_row_indices(groupmate_counts)
+            valid_rows if valid_rows is not None else _poca_groupmate_valid_row_indices(groupmate_counts)
         )
         _POCA_GROUP_BATCH_STATE.encoded_cache = {}
         _POCA_GROUP_BATCH_STATE.dedup_plan = (

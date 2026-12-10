@@ -715,7 +715,7 @@ class CompactObservationPool:
         if self.device.type != "cuda" or self._device_offsets is None:
             return 0
         required = len(self) * self.blocks * 4
-        if not required or required > budget:
+        if not required or required > budget or len(self)*self.blocks >= 2**31:
             return 0
         device = self.device
         try:
@@ -759,6 +759,8 @@ class CompactObservationPool:
         staged = ids is None and n >= 128 and self._device_index_eligible()
         cached_lookup = getattr(self,"_resident_feature_lookup",None)
         use_resident_lookup = (ids is not None and resident and cached_lookup is not None
+                               and _PACKED_FEATURE_TRITON and values.dtype==torch.float32
+                               and values.is_contiguous() and values.numel()<2**31
                                and all(entry["active"].device.type=="cpu"
                                        for entry in scope.values() if isinstance(entry,dict)
                                        and "active" in entry))
