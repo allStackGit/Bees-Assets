@@ -11745,6 +11745,44 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 return values
             return values.reshape(-1, values.shape[-1]).index_select(0, indices).unsqueeze(1)
 
+        def restore_members(values, indices, width):
+            if indices is None:
+                return values
+            return values.new_zeros((batch_size * width, values.shape[-1])).index_copy(
+                0, indices, values.squeeze(1)
+            ).reshape(batch_size, width, values.shape[-1])
+
+        def compact_dedup_members(encoded, mappings, member_rows):
+            # Match the existing position-major sparse projection order.
+            # One gather avoids expanding each member to a dense batch,
+            # stacking the padded embeddings, and gathering them again.
+            # Its backward accumulates directly into the unique encoding.
+            if (graph_plan is not None or encoded is None or mappings is None
+                    or len(mappings)!=len(member_rows)
+                    or any(mapping is None or mapping.device!=encoded.device
+                           or mapping.dtype!=torch.long or mapping.ndim!=1
+                           or mapping.numel()!=(batch_size if rows is None else len(rows))
+                           for mapping,rows in zip(mappings,member_rows))):
+                return None
+            indices = projection_indices(member_rows,encoded)
+            if indices is None:
+                return None
+            return encoded.index_select(0,torch.cat(mappings)).unsqueeze(1),indices
+
+        def member_projection_inputs(members, member_rows, mappings):
+            if (graph_plan is None and mappings is not None
+                    and len(members)==len(member_rows)
+                    and all(len(member)==1 and member[0].shape[0]==batch_size
+                            and member[0].device==reference_members[0][0].device
+                            for member in members)):
+                compact = compact_dedup_members(
+                    dedup_unique_encoding(),mappings,member_rows)
+                if compact is not None:
+                    return compact
+            dense = torch.stack(encode_members(members,member_rows,mappings),dim=1)
+            indices = projection_indices(member_rows,dense)
+            return select_members(dense,indices),indices
+
         def project_members(encoder, values, indices, width):
             from mlagents.trainers.torch_entities.attention import EntityEmbedding
             from bees_mlagents_structured_policy import learner_linear_encoder
@@ -11754,11 +11792,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 result = learner_linear_encoder(encoder.self_ent_encoder, values)
             else:
                 result = encoder(None, values)
-            if indices is None:
-                return result
-            return result.new_zeros((batch_size * width, result.shape[-1])).index_copy(
-                0, indices, result.squeeze(1)
-            ).reshape(batch_size, width, result.shape[-1])
+            return restore_members(result,indices,width)
 
         def project_unique_observations(mappings, member_rows):
             """Reuse the row-wise observation projection, not only its input encoding.
@@ -11810,6 +11844,10 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     batch_size if rows is None else len(rows))
                     for mapping, rows in zip(mappings, member_rows)):
                 return None
+            compact = compact_dedup_members(projected,mappings,member_rows)
+            if compact is not None:
+                values,indices = compact
+                return restore_members(values,indices,len(member_rows))
             return torch.stack([
                 _poca_expand_dedup_encoding(projected, mapping, rows, batch_size)
                 for mapping, rows in zip(mappings, member_rows)
@@ -11863,12 +11901,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     (len(source),len(observations),len(inverse),len(destinations)))
                 encoded_tensor = unique.index_select(0,observation_indices).unsqueeze(1)
             else:
-                encoded_obs = encode_members(
+                encoded_tensor,member_indices = member_projection_inputs(
                     obs,valid_rows[:len(obs)],
                     group_dedup_mappings[:len(obs)] if group_dedup_mappings is not None else None)
-                encoded_tensor = torch.stack(encoded_obs,dim=1)
-                member_indices = projection_indices(valid_rows[:len(obs)],encoded_tensor)
-                encoded_tensor = select_members(encoded_tensor,member_indices)
             # Groupmate action flattening is a major small-kernel hotspot.
             # The same one-hot operations now consume either unique pairs or
             # the original member rows, preserving the action ABI.
@@ -11939,13 +11974,10 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             projected_obs_only = project_unique_observations(
                 obs_only_dedup_mappings, obs_only_valid_rows)
             if projected_obs_only is None:
-                encoded_obs_only = encode_members(
-                    obs_only, obs_only_valid_rows, obs_only_dedup_mappings)
-                g_inp = torch.stack(encoded_obs_only, dim=1)
-                member_indices = projection_indices(obs_only_valid_rows, g_inp)
+                g_inp,member_indices = member_projection_inputs(
+                    obs_only,obs_only_valid_rows,obs_only_dedup_mappings)
                 projected_obs_only = project_members(
-                    self.obs_encoder, select_members(g_inp, member_indices),
-                    member_indices, len(obs_only))
+                    self.obs_encoder,g_inp,member_indices,len(obs_only))
             self_attn_masks.append(obs_only_attn_mask)
             self_attn_inputs.append(projected_obs_only)
 
