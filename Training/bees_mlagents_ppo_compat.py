@@ -6858,6 +6858,52 @@ def _poca_dual_plan_source(cache, indices, device):
                          for field in group.fields for p in field)))
 
 
+def _poca_unique_team_rows(size, groups):
+    """Find repeated complete teams using exact local observation identities.
+
+    The focal identity is distinct for every sample. A repeated team must
+    contain another focal identity, in both directions. Screen those
+    candidates before constructing keys; retain the ordinary path unless
+    at least a quarter of the value rows can be removed.
+    """
+    import numpy as np
+
+    minimum = max(32, (size+3)//4)
+    if size < 128 or not groups:
+        return None
+    linked = np.zeros(size,dtype=np.bool_)
+    referenced = np.zeros(size,dtype=np.bool_)
+    for rows,ids in groups:
+        focal = ids < size
+        linked[rows[focal]] = True
+        referenced[ids[focal]] = True
+    candidates = np.flatnonzero(linked & referenced)
+    if len(candidates) < minimum:
+        return None
+    # Each key is the multiset of exact focal/group observations, including
+    # multiplicity and padding. No float comparison or hash collision is
+    # involved. The critic's value attention is permutation invariant.
+    candidate_lookup = np.full(size,-1,dtype=np.int32)
+    candidate_lookup[candidates] = np.arange(len(candidates),dtype=np.int32)
+    teams = np.full((len(candidates),len(groups)+1),-1,dtype=np.int64)
+    teams[:,0] = candidates
+    for position,(rows,ids) in enumerate(groups,1):
+        local = candidate_lookup[rows]
+        valid = local>=0
+        teams[local[valid],position] = ids[valid]
+    teams.sort(axis=1)
+    keys = teams.view(np.dtype((np.void,teams.shape[1]*teams.itemsize))).reshape(-1)
+    _,first,inverse = np.unique(keys,return_index=True,return_inverse=True)
+    if len(candidates)-len(first) < minimum:
+        return None
+    # Keep representatives in original sample order. The inverse restores
+    # every original loss row and sums its gradient into the shared value.
+    representative = np.arange(size,dtype=np.int64)
+    representative[candidates] = candidates[first[inverse]]
+    keep = representative==np.arange(size)
+    return np.flatnonzero(keep),np.cumsum(keep,dtype=np.int64)[representative]-1
+
+
 def _poca_dual_input_plan(snapshot):
     """Construct exact packing/dedup indices without using either GPU."""
     import numpy as np
@@ -6940,10 +6986,12 @@ def _poca_dual_input_plan(snapshot):
         if weapon_index is not None and common_backing:
             union_rows = np.concatenate([local, *(p["ids"] for p in pools.values())])
             weapon_index.add_plan(packed_plan, union_rows)
+    groups = tuple((rows,pools[key]["inverse"][np.searchsorted(pools[key]["all_ids"],ids)])
+                   for rows,key,ids in selected)
     plan["dedup"] = {
         "pools":tuple((p["position"],p["ids"]) for p in pools.values() if len(p["ids"])),
-        "groups":tuple((rows,pools[key]["inverse"][np.searchsorted(pools[key]["all_ids"], ids)])
-                       for rows,key,ids in selected),
+        "groups":groups,
+        "team_rows":_poca_unique_team_rows(len(local),groups) if common_backing else None,
         "packed_entity_plan":packed_plan, "input_rows":input_rows, "unique_rows":offset,
     }
     return plan
@@ -7121,6 +7169,7 @@ def _poca_materialize_forward_plan(source, local, device, plan):
         return focal, groups, actor_plan, {
             "unique_obs": [unique], "current_inverse": torch.arange(n, device=device),
             "group_inverse": mappings, "packed_entity_plan": bind(packed_plan, features),
+            "team_rows": dedup.get("team_rows"),
             "valid_rows": [rows for rows,_ in dedup["groups"]],
             "input_rows": dedup["input_rows"], "unique_rows": dedup["unique_rows"],
         }
@@ -11765,6 +11814,45 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         combined_mask = (self_attn_masks[0].contiguous() if len(self_attn_masks) == 1
                          else torch.cat(self_attn_masks, dim=1))
 
+        # Only the observation-only value is shared. The counterfactual
+        # baseline conditions on the focal ship and its teammates' actions
+        # and must keep every original row. Captures keep static shapes.
+        team_rows = None
+        team_inverse = None
+        attention_batch_size = batch_size
+        if (graph_plan is None and dedup_plan is not None and not obs
+                and valid_rows is not None and len(obs_only)==len(valid_rows)+1
+                and type(self) is MultiAgentNetworkBody and not self.use_lstm
+                and encoded_entity.device.type=="cuda"
+                and not torch.onnx.is_in_onnx_export()):
+            from mlagents.trainers.torch_entities.attention import ResidualSelfAttention
+            from mlagents.trainers.torch_entities.layers import LinearEncoder,LayerNorm
+            attention = self.self_attn
+            if (type(attention) is ResidualSelfAttention
+                    and type(self.linear_encoder) is LinearEncoder
+                    and type(attention.embedding_norm) is LayerNorm
+                    and type(attention.residual_norm) is LayerNorm
+                    and attention.max_num_ent in (None,encoded_entity.shape[1])
+                    and attention.attention.embedding_size==encoded_entity.shape[-1]
+                    and encoded_entity.dtype==torch.float32
+                    and all(type(layer) is torch.nn.Linear and layer.bias is not None
+                            for layer in (attention.fc_q,attention.fc_k,attention.fc_v))):
+                team_rows = dedup_plan.get("team_rows")
+                if team_rows is not None:
+                    representatives,inverse = team_rows
+                    # One upload for the forward gather and inverse fanout.
+                    import numpy as np
+                    index = transfer_tensor(torch.from_numpy(
+                        np.concatenate((representatives,inverse))),
+                        encoded_entity.device,non_blocking=True)
+                    attention_batch_size = len(representatives)
+                    selected,team_inverse = index.split((attention_batch_size,batch_size))
+                    encoded_entity = encoded_entity.index_select(0,selected)
+                    combined_mask = combined_mask.index_select(0,selected)
+                    from bees_hub_live_metrics import record_kernel_dispatch
+                    record_kernel_dispatch("poca_team_value_reuse",encoded_entity.device)
+                    _poca_record_timing("team_value_saved_rows",batch_size-attention_batch_size)
+
         # The vendor ResidualSelfAttention computes Q/K/V for every padded group slot,
         # even though padded keys are forced to -1e6 and padded queries are discarded
         # by the final masked average.  Pack real agents to the front and run the same
@@ -11787,17 +11875,19 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         if (
             graph_plan is None
             and sparse_poca_shape
-            and batch_size >= 64
+            and attention_batch_size >= 64
         ):
             import numpy as np
 
             dense_width = int(encoded_entity.shape[1])
-            layout_key = ("attention-width-layout", id(self), batch_size, dense_width)
+            layout_key = ("attention-width-layout", id(self), attention_batch_size, dense_width)
             layout = cache.get(layout_key)
             if layout is None:
                 row_counts = np.ones((batch_size,), dtype=np.int32)
                 for rows in valid_rows:
                     row_counts[np.asarray(rows, dtype=np.int64)] += 1
+                if team_rows is not None:
+                    row_counts = row_counts[team_rows[0]]
                 widths = np.minimum(dense_width,
                     np.maximum(4, ((np.clip(row_counts, 1, dense_width) + 3) // 4) * 4))
                 bucket_rows = {int(width): np.flatnonzero(widths == width)
@@ -11807,11 +11897,11 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 cache[layout_key] = layout
             row_counts, bucket_rows, packed_slots = layout
 
-            dense_slots = batch_size * dense_width
+            dense_slots = attention_batch_size * dense_width
             if packed_slots * 4 <= dense_slots * 3:
                 sparse_started = time.perf_counter()
                 sparse_output = encoded_entity.new_zeros(
-                    (batch_size, int(encoded_entity.shape[2]))
+                    (attention_batch_size, int(encoded_entity.shape[2]))
                 )
                 for width, cpu_rows in sorted(bucket_rows.items()):
                     # Ragged MA-POCA storage supplies groupmates in contiguous
@@ -11900,6 +11990,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             encoding, memories = self.lstm(encoding, memories)
             encoding = encoding.reshape([-1, self.m_size // 2])
         encoding = torch.cat([encoding, num_agents], dim=1)
+        if team_inverse is not None:
+            encoding = encoding.index_select(0,team_inverse)
         return encoding, memories
 
     def masked_bc_update_batch(self, mini_batch_demo, n_sequences):
