@@ -1308,17 +1308,29 @@ def graph_family_capacity(active,batch,slots,quantum,*,coarse=False):
 
 
 def _graph_destinations(families,batch,quantum,attention,meta,fixed_shapes,
-                        action_mask,scratch):
+                        action_mask,scratch,layout_selector=None):
     nf=len(families)
     dest=_graph_scratch(scratch,"dest",(nf,5),np.int64)
     capacities=[]
     singleton=[]
-    index_size=feature_size=0
-    for f,(_,_,slots,width) in enumerate(families):
-        active=int(meta[f,0])
-        capacity=graph_family_capacity(active,batch,slots,quantum,coarse=True)
-        capacities.append(capacity)
+    for f,(_,_,slots,_) in enumerate(families):
+        capacities.append(graph_family_capacity(int(meta[f,0]),batch,slots,quantum,
+                                                coarse=True))
         singleton.append(bool(meta[f,1]))
+    if layout_selector is not None:
+        selected=layout_selector(batch,tuple(capacities),tuple(singleton))
+        if selected is not None:
+            # A reusable capture may have a larger inert tail, never fewer
+            # real rows or a different empty-family/singleton execution path.
+            if (len(selected)!=nf or any(
+                    capacity<required or capacity>batch*slots+1
+                    or bool(capacity)!=bool(required)
+                    for capacity,required,(_,_,slots,_) in zip(selected,capacities,families))):
+                raise RuntimeError("Incompatible inference graph capacity.")
+            capacities=list(selected)
+    index_size=feature_size=0
+    for f,(_,_,_,width) in enumerate(families):
+        capacity=capacities[f]
         dest[f]=(index_size,capacity,feature_size,-1,width)
         index_size+=capacity
         feature_size+=capacity*width
@@ -1346,7 +1358,8 @@ def _graph_destinations(families,batch,quantum,attention,meta,fixed_shapes,
 def prepare_mapped_graph_parts(parts, *, width, families, ranges, batch, quantum,
                               attention, weapon_start, weapon_end, weapon_stride,
                               self_weapon_start, self_weapon_slots, self_weapon_width,
-                              faction_start, action_mask, pinned, scratch):
+                              faction_start, action_mask, pinned, scratch,
+                              layout_selector=None):
     """Build the same graph layout directly from borrowed dense or sparse rows."""
     native=_library()
     if native is None or not parts or weapon_stride<=0:
@@ -1405,7 +1418,7 @@ def prepare_mapped_graph_parts(parts, *, width, families, ranges, batch, quantum
     fixed_shapes=((sum(size for _,size in ranges),),
                   (self_weapon_slots,self_weapon_width),(1,))
     plan=_graph_destinations(families,batch,quantum,attention,meta,fixed_shapes,
-                             action_mask,scratch)
+                             action_mask,scratch,layout_selector)
     if plan is None:
         return None
     dest,fixed_dest,capacities,singleton,segments,index_size,feature_size,mask_size=plan
@@ -1424,7 +1437,7 @@ def prepare_mapped_graph_parts(parts, *, width, families, ranges, batch, quantum
 
 def prepare_graph_parts(parts, *, families, batch, quantum, attention,
                         weapon_start, weapon_end, weapon_stride, action_mask,
-                        pinned, scratch):
+                        pinned, scratch, layout_selector=None):
     """Build flat graph inputs directly from lossless compact wire chunks.
 
     Native work is two passes over sparse entities, independent of Python
@@ -1476,7 +1489,7 @@ def prepare_graph_parts(parts, *, families, batch, quantum, attention,
                              weapon_start,weapon_end,weapon_stride,meta.ctypes.data):
         return None
     plan=_graph_destinations(families,batch,quantum,attention,meta,fixed_shapes,
-                             action_mask,scratch)
+                             action_mask,scratch,layout_selector)
     if plan is None:
         return None
     dest,fixed_dest,capacities,singleton,segments,index_size,feature_size,mask_size=plan

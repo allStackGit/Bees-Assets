@@ -1513,7 +1513,8 @@ class _NativeCompactGraphPlan:
                 self.indices,self.flat,self.layout)
 
 
-def _native_compact_graph_plan(device,parts,batch_size,action_mask,host_buffers,pinned,*,dense=False):
+def _native_compact_graph_plan(device,parts,batch_size,action_mask,host_buffers,pinned,*,
+                               dense=False,layout_selector=None):
     from bees_native_observation_pack import prepare_graph_parts,prepare_mapped_graph_parts
     pack=prepare_mapped_graph_parts if dense else prepare_graph_parts
     kwargs=(dict(width=BEES_OBSERVATION_SIZE,ranges=_NORMALIZED_FIXED_RANGES,
@@ -1526,7 +1527,8 @@ def _native_compact_graph_plan(device,parts,batch_size,action_mask,host_buffers,
         action_mask=action_mask,
         pinned=lambda ni,nf:(pinned("indices",ni,torch.int64),
                              pinned("features",nf,torch.float32)),
-        scratch=host_buffers.setdefault("native_plan",{}),**kwargs)
+        scratch=host_buffers.setdefault("native_plan",{}),
+        layout_selector=layout_selector,**kwargs)
     if result is None:
         return None
     indices,flat,capacities,singleton,segment_specs,fixed_shapes=result
@@ -1538,7 +1540,7 @@ def _native_compact_graph_plan(device,parts,batch_size,action_mask,host_buffers,
 def prepare_packed_inference(policy, observations, *, compact=False, graph_buckets=False,
                              action_mask=None, compact_observations=None,
                              padded_batch_size=None, allow_cpu=False, host_buffers=None,
-                             compact_parts=None, mapped_parts=None):
+                             compact_parts=None, mapped_parts=None,layout_selector=None):
     """Construct the host plan; optional caller-owned storage survives until D2H."""
     def pinned(name, size, dtype):
         if host_buffers is None:
@@ -1586,12 +1588,13 @@ def prepare_packed_inference(policy, observations, *, compact=False, graph_bucke
         if not graph_buckets or host_buffers is None:
             return None
         return _native_compact_graph_plan(device,mapped_parts,batch_size,action_mask,
-                                          host_buffers,pinned,dense=True)
+                                          host_buffers,pinned,dense=True,
+                                          layout_selector=layout_selector)
     if graph_buckets and host_buffers is not None and (
             compact_parts is not None or compact_observations is not None):
         result=_native_compact_graph_plan(device,
             compact_parts if compact_parts is not None else (compact_observations,),
-            batch_size,action_mask,host_buffers,pinned)
+            batch_size,action_mask,host_buffers,pinned,layout_selector=layout_selector)
         if result is not None:
             return result
     if compact_parts is not None:

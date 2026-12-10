@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import collections
 import copy
+from functools import lru_cache
 import hashlib
 import http.client
 import io
@@ -913,9 +914,15 @@ class _InferenceGraphCache:
         self.snapshot_reuses = 0
         self.evictions = self.memory_skips = self.admission_skips = 0
         self.policy_discards = self.pressure_trims = 0
-        self.last_trim_access = -128
-        self.accesses = 0
-        self.last_used = {}
+        # Once full, keep the warm working set instead of repeatedly
+        # destroying and recreating HIP graph executables. Only real policy
+        # retirement frees admission capacity.
+        self.admission_closed = False
+        self.layout_choices = {}
+        self.capture_visits = 32 if self.dedicated else 8
+        self.h2d_cpu_seconds = self.replay_cpu_seconds = 0.0
+        self.d2h_cpu_seconds = self.event_record_cpu_seconds = 0.0
+        self.submission_samples = 0
         self.capture_seconds = 0.0
         self.capture_permitted = True
         self.capture_busy_skips = 0
@@ -932,12 +939,55 @@ class _InferenceGraphCache:
                       for name,t in tensors))
 
     def discard(self, policy):
+        identity=id(policy)
+        before=len(self.entries)
         for mapping in (self.entries, self.candidates):
             for key in tuple(mapping):
-                if key[0] == id(policy):
+                if key[0] == identity:
                     self.policy_discards += int(mapping is self.entries)
                     del mapping[key]
-                    self.last_used.pop(key,None)
+        for key in tuple(self.layout_choices):
+            if key[0]==identity:
+                del self.layout_choices[key]
+        if len(self.entries)<before:
+            self.admission_closed=False
+
+    def remember_layout(self, policy, layout):
+        # Preparation lanes read immutable resolver snapshots. Only the
+        # execution owner publishes a new one after a drained capture.
+        if not self.dedicated:
+            return
+        from bees_mlagents_structured_policy import _INFERENCE_ENTITY_FAMILIES
+        names=tuple(f[0] for f in _INFERENCE_ENTITY_FAMILIES)
+        if tuple(name for name,_ in layout[1])!=names:
+            return
+        scope=dict(layout[0])
+        batch=dict(scope[names[0]])["batch_size"]
+        capacities=tuple(n for _,n in layout[1])
+        singleton=tuple(dict(scope[name])["single_occupied"] for name in names)
+        widths=tuple(f[3] for f in _INFERENCE_ENTITY_FAMILIES)
+        key=(id(policy),batch,singleton,tuple(bool(n) for n in capacities))
+        previous=self.layout_choices.get(key)
+        choices=(() if previous is None else previous[0])+(capacities,)
+
+        @lru_cache(maxsize=256)
+        def choose(required):
+            cost=sum(n*w for n,w in zip(required,widths))
+            # Keep exact hits cheapest. A larger layout may serve a miss
+            # only when every family fits and its padded feature work is
+            # within 25% of the original plan.
+            return min((candidate for candidate in choices
+                        if all(a<=b<=3*a for a,b in zip(required,candidate))
+                        and 4*sum(n*w for n,w in zip(candidate,widths))<=5*cost),
+                       key=lambda candidate:sum(n*w for n,w in zip(candidate,widths)),
+                       default=None)
+
+        self.layout_choices[key]=(choices,choose)
+
+    def compatible_layout(self, policy, batch, capacities, singleton):
+        entry=self.layout_choices.get((id(policy),batch,singleton,
+                                       tuple(bool(n) for n in capacities)))
+        return None if entry is None else entry[1](capacities)
 
     def select_stream(self, available):
         order = [(self.next_lane+i)%len(self.streams) for i in range(len(self.streams))]
@@ -962,33 +1012,16 @@ class _InferenceGraphCache:
         allocated = cuda.memory_allocated() if self.dedicated else cuda.memory_reserved()
         return len(self.entries)>=self.max_entries, allocated>=self.max_reserved, free<self.min_free
 
-    def cold_entries(self):
-        # A repeatedly requested miss may replace stale layouts, never
-        # a graph used within the recent working set. LRU order is
-        # maintained by every replay; policy identities remain exact.
-        age = max(256,2*len(self.entries))
-        return tuple(key for key in self.entries
-                     if self.accesses-self.last_used.get(key,self.accesses)>=age)
-
-    def can_trim(self, visits, pressure):
-        if not self.dedicated or visits<16 or self.accesses-self.last_trim_access<128:
-            return False
-        if self.entries and self.cold_entries():
-            return True
-        # Under physical pressure, allocator-only cached pages may
-        # suffice. Avoid repeatedly draining streams for an empty trim.
-        cuda = self.torch.cuda
-        return (pressure[2] and cuda.memory_reserved()-cuda.memory_allocated()
-                >=512*1024**2)
-
     def capture_due(self, policy, prepared):
-        """A repeatedly used layout must not require an accidentally idle GPU."""
+        """Drain only for a frequently used layout that can be admitted."""
         key=self.prepared_key(policy,prepared)
-        visits=self.candidates.get(key,0)+1
-        if key is None or key in self.entries or visits<8:
+        if (key is None or key in self.entries or self.admission_closed
+                or self.candidates.get(key,0)+1<self.capture_visits):
             return False
         pressure=self.pressure()
-        return not any(pressure) or self.can_trim(visits,pressure)
+        if self.dedicated and any(pressure):
+            self.admission_closed=True
+        return not any(pressure)
 
     def synchronize(self):
         for stream in self.streams:
@@ -998,6 +1031,8 @@ class _InferenceGraphCache:
         torch = self.torch
         key = (id(policy),layout)
         entry = self.entries.get(key)
+        sample=entry is not None and self.replays%128==0
+        started=time.thread_time() if sample else 0.0
         targets = (entry[1] if entry is not None else
                    (torch.empty(indices.shape,dtype=torch.int64,device=device),
                     torch.empty(features.shape,dtype=torch.float32,device=device)))
@@ -1015,18 +1050,21 @@ class _InferenceGraphCache:
                 raise RuntimeError(f"Nonempty inference graph {name} is not pinned: "
                                    f"shape={host.shape}, dtype={host.dtype}.")
             target.copy_(host,non_blocking=True)
+        if sample:
+            self.h2d_cpu_seconds+=time.thread_time()-started
         return targets[0],targets[1],key
 
     def _replay_entry(self, key, entry):
-        self.last_used[key] = self.accesses
         graph,static,output,host = entry
-        self.entries.move_to_end(key)
         # Input copies and replay are ordered on the same stream.
         if self.replays%128==0:
             begin,end = (self.torch.cuda.Event(enable_timing=True),
                          self.torch.cuda.Event(enable_timing=True))
             begin.record(self.stream)
+            started=time.thread_time()
             graph.replay()
+            self.replay_cpu_seconds+=time.thread_time()-started
+            self.submission_samples+=1
             end.record(self.stream)
             self.replay_events.append((begin,end))
         else:
@@ -1053,7 +1091,6 @@ class _InferenceGraphCache:
         if entry is None:
             return None
         self.stage(policy, layout, indices, features, device)
-        self.accesses += 1
         return self._replay_entry(key, entry)
 
     def execute(self, policy, packed, masks, forward):
@@ -1065,26 +1102,29 @@ class _InferenceGraphCache:
             self.eager += 1
             return forward(packed,masks),None
         inputs = plan["graph_inputs"]
-        self.accesses += 1
         entry = self.entries.get(key)
         if entry is not None:
             return self._replay_entry(key, entry)
-        # Require repeated evidence before replacing a useful graph.
+        # A full stable cache never replaces a graph for an ordinary miss.
+        # The existing eager path preserves every observation and action.
+        if self.admission_closed:
+            self.admission_skips += 1
+            self.eager += 1
+            return forward(packed,masks),None
         visits = self.candidates.pop(key,0) + 1
         self.candidates[key] = visits
         while len(self.candidates)>max(128,self.max_entries*2):
             self.candidates.popitem(last=False)
         # Capture or reclaim only at an execution boundary with no other
         # in-flight graphs. First-use and rare shapes remain eager.
-        if visits<8 or not self.capture_permitted:
-            self.capture_busy_skips += int(visits>=8)
+        if visits<self.capture_visits or not self.capture_permitted:
+            self.capture_busy_skips += int(visits>=self.capture_visits)
             self.eager += 1
             return forward(packed,masks),None
         pressure=self.pressure()
-        if any(pressure) and self.can_trim(visits,pressure):
-            self.trim_for_capture(pressure)
-            pressure=self.pressure()
         if any(pressure):
+            if self.dedicated:
+                self.admission_closed=True
             if pressure[0] or pressure[1]:
                 self.admission_skips += 1
             if pressure[2]:
@@ -1109,7 +1149,7 @@ class _InferenceGraphCache:
             self.synchronize()
             self.entries.clear()
             self.candidates.clear()
-            self.last_used.clear()
+            self.layout_choices.clear()
             print("[Bees local inference] Graph capture unavailable: "+str(exc)[:500],flush=True)
             self.eager += 1
             return forward(packed,masks),None
@@ -1118,36 +1158,9 @@ class _InferenceGraphCache:
         self.capture_seconds += time.perf_counter()-capture_started
         host = torch.empty(output.shape,dtype=output.dtype,device="cpu",pin_memory=True)
         self.entries[key] = (graph,inputs,output,host)
-        self.last_used[key] = self.accesses
+        self.remember_layout(policy,key[1])
         self.candidates.pop(key,None)
         return output,host
-
-    def trim_for_capture(self, pressure):
-        # Caller owns a drained execution boundary and the GPU lease.
-        # Reclaim just one LRU entry for a count cap; memory pressure
-        # may require a small batch of cold captures.
-        self.last_trim_access=self.accesses
-        self.pressure_trims+=1
-        count=max(1,len(self.entries)//8) if pressure[1] or pressure[2] else 1
-        cold=self.cold_entries()
-        for key in cold[:count]:
-            del self.entries[key]
-            self.last_used.pop(key,None)
-            self.evictions+=1
-        # Only physical pressure requires returning cached pages to the
-        # driver. Entry-count pressure alone should not flush the allocator.
-        if pressure[2] or (pressure[1] and cold):
-            self.torch.cuda.empty_cache()
-
-    def needs_boundary_trim(self):
-        if not self.dedicated or not self.candidates:
-            return False
-        pressure=self.pressure()
-        return any(pressure) and self.can_trim(max(self.candidates.values()),pressure)
-
-    def trim_at_policy_boundary(self):
-        if self.needs_boundary_trim():
-            self.trim_for_capture(self.pressure())
 
     def finish_timings(self):
         pending = []
@@ -1248,7 +1261,10 @@ def _prepare_structured_inference(policy, decisions, graph_cache=None, *, allow_
         padded_batch_size=bucket,
         allow_cpu=allow_cpu,host_buffers=host_buffers,
         compact_parts=tuple(part.observations for part in decisions.parts) if cohort and not mapped else None,
-        mapped_parts=mapped_parts)
+        mapped_parts=mapped_parts,
+        layout_selector=(lambda batch,capacities,singleton:
+                         graph_cache.compatible_layout(policy,batch,capacities,singleton))
+                        if use_graph and graph_cache.dedicated else None)
     return (use_graph, allowed, prepared)
 
 
@@ -1291,6 +1307,7 @@ def _evaluate_structured_inference(policy, decisions, ids, graph_cache=None, *, 
             policy, decisions, graph_cache, allow_cpu=allow_cpu)
     _, allowed, host_plan = prepared
     if use_graph:
+        sample_submission=graph_cache.replays%128==0
         replay = graph_cache.replay_prepared(policy, host_plan)
         if replay is not None:
             output, host = replay
@@ -1298,7 +1315,7 @@ def _evaluate_structured_inference(policy, decisions, ids, graph_cache=None, *, 
                 policy, count, output, host, defer=defer,
                 independent_output=independent_output, graph_cache=graph_cache,
                 raw_rows=raw_rows, borrow_output=borrow_output,
-                direct_transfer=direct_transfer)
+                direct_transfer=direct_transfer,sample_submission=sample_submission)
     with packed_gpu_inference(policy,None,compact=True,
                               graph_staging=graph_cache.stage if use_graph else None,
                               prepared=host_plan) as packed:
@@ -1349,7 +1366,7 @@ def _decode_structured_action_rows(array,c,d):
 
 def _finish_structured_inference(policy, count, output, host, *, defer, independent_output,
                                  graph_cache=None,raw_rows=False,borrow_output=False,
-                                 direct_transfer=None):
+                                 direct_transfer=None,sample_submission=False):
     from mlagents.torch_utils import torch
 
     if borrow_output and not (defer and raw_rows and independent_output):
@@ -1366,9 +1383,12 @@ def _finish_structured_inference(policy, count, output, host, *, defer, independ
             raise ValueError("Direct shared DMA requires the packed Bees action ABI.")
         stream = torch.cuda.current_stream(output.device)
         from bees_arena_shared_actions import HipActionCopyError
+        started=time.thread_time() if sample_submission else 0.0
         try:
             direct_transfer.copy(output, stream)
         except HipActionCopyError as exc:
+            if sample_submission:
+                graph_cache.d2h_cpu_seconds+=time.thread_time()-started
             # If this driver rejects the registered destination, preserve
             # the exact sampled decisions. Finish any issued copies, then
             # use the ordinary pinned staging path without resampling.
@@ -1376,6 +1396,8 @@ def _finish_structured_inference(policy, count, output, host, *, defer, independ
             direct_transfer.disable()
             print(f"[Bees local inference] {exc}; direct DMA disabled for this owner.", flush=True)
         else:
+            if sample_submission:
+                graph_cache.d2h_cpu_seconds+=time.thread_time()-started
             # Direct DMA needs a completion event, not a new HIP event on
             # every replay. Borrow the same bounded completion-slot pool
             # as staged output; return the slot only after delivery.
@@ -1391,7 +1413,10 @@ def _finish_structured_inference(policy, count, output, host, *, defer, independ
                     event = torch.cuda.Event(blocking=True)
                     if slot is not None:
                         slot["event"] = event
+                started=time.thread_time() if sample_submission else 0.0
                 event.record(stream)
+                if sample_submission:
+                    graph_cache.event_record_cpu_seconds+=time.thread_time()-started
             except Exception:
                 # Never recycle an event whose recording may have partially
                 # succeeded until all work on its stream has completed.
@@ -1441,8 +1466,14 @@ def _finish_structured_inference(policy, count, output, host, *, defer, independ
         # The event follows D2H on the submission stream. Once complete,
         # copy only live action rows to ordinary memory and immediately
         # recycle the pinned destination, independent of reply serialization.
+        started=time.thread_time() if sample_submission else 0.0
         host.copy_(output,non_blocking=True)
+        if sample_submission:
+            graph_cache.d2h_cpu_seconds+=time.thread_time()-started
+            started=time.thread_time()
         event.record(torch.cuda.current_stream(output.device))
+        if sample_submission:
+            graph_cache.event_record_cpu_seconds+=time.thread_time()-started
         def release():
             nonlocal slot
             if slot is not None:
@@ -1943,6 +1974,12 @@ def run_local_inference_owner(directory: Path) -> int:
             "graph_evictions": graph_cache.evictions,
             "graph_policy_discards": graph_cache.policy_discards,
             "graph_pressure_trims": graph_cache.pressure_trims,
+            "graph_admission_closed": int(graph_cache.admission_closed),
+            "graph_submission_samples": graph_cache.submission_samples,
+            "graph_h2d_cpu_seconds_sampled": graph_cache.h2d_cpu_seconds,
+            "graph_replay_cpu_seconds_sampled": graph_cache.replay_cpu_seconds,
+            "graph_d2h_cpu_seconds_sampled": graph_cache.d2h_cpu_seconds,
+            "graph_event_record_cpu_seconds_sampled": graph_cache.event_record_cpu_seconds,
             "graph_budget_bytes": graph_cache.max_reserved,
             "graph_min_free_bytes": graph_cache.min_free,
             "graph_entry_limit": graph_cache.max_entries,
@@ -2613,12 +2650,6 @@ def run_local_inference_owner(directory: Path) -> int:
                           policy_fence_wait_count=1)
                 close_primary_lease()
                 graph_cache.finish_timings()
-                # Trimming is safe after every prior decision has retired.
-                # Borrowed devices retain their separate ownership rules.
-                if not overflow and graph_cache.needs_boundary_trim():
-                    with try_overflow_gpu() as admitted:
-                        if admitted:
-                            graph_cache.trim_at_policy_boundary()
                 identities_dirty = True
                 streams_need_weight_fence = True
             elif command=="infer" and identities_dirty:
