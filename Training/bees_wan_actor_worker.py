@@ -914,11 +914,14 @@ class _InferenceGraphCache:
         self.snapshot_reuses = 0
         self.evictions = self.memory_skips = self.admission_skips = 0
         self.policy_discards = self.pressure_trims = 0
-        # Once full, keep the warm working set instead of repeatedly
-        # destroying and recreating HIP graph executables. Only real policy
-        # retirement frees admission capacity.
+        # Ordinary misses never destroy a capture. A sustained admission
+        # shortage in a later curriculum stage may renew cold entries once.
         self.admission_closed = False
         self.layout_choices = {}
+        self.curriculum_stage = None
+        self.curriculum_window = None
+        self.curriculum_renewals = self.curriculum_discards = 0
+        self.curriculum_renewal_seconds = 0.0
         self.capture_visits = 32 if self.dedicated else 8
         self.h2d_cpu_seconds = self.replay_cpu_seconds = 0.0
         self.d2h_cpu_seconds = self.event_record_cpu_seconds = 0.0
@@ -952,7 +955,7 @@ class _InferenceGraphCache:
         if len(self.entries)<before:
             self.admission_closed=False
 
-    def remember_layout(self, policy, layout):
+    def remember_layout(self, identity, layout):
         # Preparation lanes read immutable resolver snapshots. Only the
         # execution owner publishes a new one after a drained capture.
         if not self.dedicated:
@@ -966,28 +969,90 @@ class _InferenceGraphCache:
         capacities=tuple(n for _,n in layout[1])
         singleton=tuple(dict(scope[name])["single_occupied"] for name in names)
         widths=tuple(f[3] for f in _INFERENCE_ENTITY_FAMILIES)
-        key=(id(policy),batch,singleton,tuple(bool(n) for n in capacities))
+        key=(identity,batch)
         previous=self.layout_choices.get(key)
-        choices=(() if previous is None else previous[0])+(capacities,)
+        layouts=(() if previous is None else previous[0])+((capacities,singleton),)
+        exact=frozenset(layouts)
+        choices=sorted((sum(n*w for n,w in zip(caps,widths)),caps,flags)
+                       for caps,flags in layouts)
 
         @lru_cache(maxsize=256)
-        def choose(required):
+        def choose(required, single):
+            # An exact graph avoids extra encoder and attention work.
+            if (required,single) in exact:
+                return required,single
             cost=sum(n*w for n,w in zip(required,widths))
-            # Keep exact hits cheapest. A larger layout may serve a miss
-            # only when every family fits and its padded feature work is
-            # within 25% of the original plan.
-            return min((candidate for candidate in choices
-                        if all(a<=b<=3*a for a,b in zip(required,candidate))
-                        and 4*sum(n*w for n,w in zip(candidate,widths))<=5*cost),
-                       key=lambda candidate:sum(n*w for n,w in zip(candidate,widths)),
-                       default=None)
+            for candidate_cost,caps,flags in choices:
+                if 4*candidate_cost>5*cost:
+                    break
+                # Empty families may use a nonempty graph: the native
+                # packer supplies only inert sentinel rows and empty CSR
+                # segments. A general graph may also accept a singleton,
+                # but a singleton shortcut cannot accept a general row.
+                if (all(a<=b and (not a or b<=3*a)
+                        for a,b in zip(required,caps))
+                        and all(not captured or actual
+                                for captured,actual in zip(flags,single))):
+                    return caps,flags
+            return None
 
-        self.layout_choices[key]=(choices,choose)
+        self.layout_choices[key]=(layouts,choose)
 
     def compatible_layout(self, policy, batch, capacities, singleton):
-        entry=self.layout_choices.get((id(policy),batch,singleton,
-                                       tuple(bool(n) for n in capacities)))
-        return None if entry is None else entry[1](capacities)
+        entry=self.layout_choices.get((id(policy),batch))
+        return None if entry is None else entry[1](capacities,singleton)
+
+    def curriculum_renewal_due(self, stage, now):
+        """Observe actual rejected captures, not all eager evaluations."""
+        if not self.dedicated or not self.enabled or stage<1:
+            return False
+        completed=self.replays+self.eager
+        if self.curriculum_stage is None:
+            # A fresh process warms the current stage normally.
+            self.curriculum_stage=stage
+        elif stage>self.curriculum_stage:
+            self.curriculum_stage=stage
+            self.curriculum_window=(now,completed,self.admission_skips)
+        if stage!=self.curriculum_stage or self.curriculum_window is None:
+            return False
+        started,batches,skips=self.curriculum_window
+        count=completed-batches
+        # Let new-stage arenas and policy references settle. Examine
+        # successive bounded windows until one renewal is justified.
+        if now-started<60 or count<8192:
+            return False
+        self.curriculum_window=(now,completed,self.admission_skips)
+        return (self.admission_closed and bool(self.entries)
+                and 100*(self.admission_skips-skips)>=8*count)
+
+    def renew_curriculum(self):
+        """Once per later stage, replace only the least recently used half."""
+        if self.curriculum_window is None or not self.admission_closed:
+            return
+        started=time.perf_counter()
+        # The caller has retired all device events and host preparation.
+        # Only host plans (not graph addresses) may remain queued.
+        self.synchronize()
+        self.finish_timings()
+        removed=max(1,len(self.entries)//2)
+        for _ in range(removed):
+            self.entries.popitem(last=False)
+        self.candidates.clear()
+        self.layout_choices.clear()
+        for identity,layout in self.entries:
+            self.remember_layout(identity,layout)
+        # Release retired private graph pools only here. Never flush the
+        # allocator or replace entries in response to ordinary misses.
+        self.torch.cuda.empty_cache()
+        self.admission_closed=False
+        self.curriculum_window=None
+        self.curriculum_renewals+=1
+        self.curriculum_discards+=removed
+        elapsed=time.perf_counter()-started
+        self.curriculum_renewal_seconds+=elapsed
+        print(f"[Bees local inference] curriculum graph renewal "
+              f"stage={self.curriculum_stage} discarded={removed} "
+              f"retained={len(self.entries)} seconds={elapsed:.3f}",flush=True)
 
     def select_stream(self, available):
         order = [(self.next_lane+i)%len(self.streams) for i in range(len(self.streams))]
@@ -1056,6 +1121,10 @@ class _InferenceGraphCache:
 
     def _replay_entry(self, key, entry):
         graph,static,output,host = entry
+        if self.dedicated:
+            # Recency is used only for the single stage-boundary renewal,
+            # not as an ordinary replacement/admission policy.
+            self.entries.move_to_end(key)
         # Input copies and replay are ordered on the same stream.
         if self.replays%128==0:
             begin,end = (self.torch.cuda.Event(enable_timing=True),
@@ -1158,7 +1227,7 @@ class _InferenceGraphCache:
         self.capture_seconds += time.perf_counter()-capture_started
         host = torch.empty(output.shape,dtype=output.dtype,device="cpu",pin_memory=True)
         self.entries[key] = (graph,inputs,output,host)
-        self.remember_layout(policy,key[1])
+        self.remember_layout(key[0],key[1])
         self.candidates.pop(key,None)
         return output,host
 
@@ -1975,6 +2044,10 @@ def run_local_inference_owner(directory: Path) -> int:
             "graph_policy_discards": graph_cache.policy_discards,
             "graph_pressure_trims": graph_cache.pressure_trims,
             "graph_admission_closed": int(graph_cache.admission_closed),
+            "graph_curriculum_stage": graph_cache.curriculum_stage or 0,
+            "graph_curriculum_renewals": graph_cache.curriculum_renewals,
+            "graph_curriculum_discards": graph_cache.curriculum_discards,
+            "graph_curriculum_renewal_seconds": graph_cache.curriculum_renewal_seconds,
             "graph_submission_samples": graph_cache.submission_samples,
             "graph_h2d_cpu_seconds_sampled": graph_cache.h2d_cpu_seconds,
             "graph_replay_cpu_seconds_sampled": graph_cache.replay_cpu_seconds,
@@ -2551,10 +2624,44 @@ def run_local_inference_owner(directory: Path) -> int:
                           dispatch_capacity_wait_count=1)
 
     next_mapping_reap = 0.0
+    # The existing supervisor and broker use this job-scoped atomic status
+    # record. Standalone/remote owners without it retain the stable cache.
+    curriculum_status = os.environ.get("BEES_HUB_WAN_STATUS_PATH")
+    if not graph_cache.dedicated or not metrics_job:
+        curriculum_status = None
+    next_curriculum_poll = 0.0
     try:
         while True:
             while retire_wave():
                 pass
+            if curriculum_status and time.monotonic()>=next_curriculum_poll:
+                now=time.monotonic()
+                next_curriculum_poll=now+5
+                try:
+                    status=json.loads(Path(curriculum_status).read_text())
+                    stage=status.get("curriculum_stage")
+                    fresh=(status.get("job_id")==metrics_job
+                           and 0<=time.time()*1000-status["reported_at_unix_ms"]<=30000)
+                except (OSError,ValueError,KeyError,TypeError,AttributeError):
+                    fresh=False
+                    stage=None
+                if (fresh and type(stage) is int
+                        and graph_cache.curriculum_renewal_due(stage,now)):
+                    # No preparation lane may read layout snapshots while
+                    # they are rebuilt. Already prepared host plans remain
+                    # valid even if their graph is retired; the normal
+                    # eager/capture path can consume them without repacking.
+                    if preparing:
+                        from concurrent.futures import wait
+                        wait(tuple(preparing))
+                    while retire_wave(wait=True):
+                        pass
+                    close_primary_lease()
+                    with primary_lease.slot() as admitted:
+                        if admitted:
+                            graph_cache.renew_curriculum()
+                    close_primary_lease()
+                    publish_statistics(time.monotonic(),memory_changed=True)
             capture_waiting=dispatch_once() if (work or preparing or ready) else False
             staged=bool(work or preparing or ready)
             # At an idle dispatch boundary all host plans and GPU transfers

@@ -1019,6 +1019,8 @@ class EventProgress:
                     ("graph_snapshot_reuses","count"),("graph_evictions","count"),
                     ("graph_policy_discards","count"),("graph_pressure_trims","count"),
                     ("graph_admission_closed","count"),
+                    ("graph_curriculum_stage","count"),("graph_curriculum_renewals","count"),
+                    ("graph_curriculum_discards","count"),("graph_curriculum_renewal_seconds","seconds"),
                     ("graph_submission_samples","count"),
                     ("graph_h2d_cpu_seconds_sampled","seconds"),
                     ("graph_replay_cpu_seconds_sampled","seconds"),

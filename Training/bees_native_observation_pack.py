@@ -1320,14 +1320,19 @@ def _graph_destinations(families,batch,quantum,attention,meta,fixed_shapes,
     if layout_selector is not None:
         selected=layout_selector(batch,tuple(capacities),tuple(singleton))
         if selected is not None:
-            # A reusable capture may have a larger inert tail, never fewer
-            # real rows or a different empty-family/singleton execution path.
-            if (len(selected)!=nf or any(
-                    capacity<required or capacity>batch*slots+1
-                    or bool(capacity)!=bool(required)
-                    for capacity,required,(_,_,slots,_) in zip(selected,capacities,families))):
-                raise RuntimeError("Incompatible inference graph capacity.")
-            capacities=list(selected)
+            selected_capacities,selected_singleton=selected
+            # The captured execution path must be at least as general as
+            # the actual observations. Empty tails use zero features and
+            # -1 indices; CSR offsets exclude all of them.
+            if (len(selected_capacities)!=nf or len(selected_singleton)!=nf
+                    or any(capacity<required or capacity>batch*slots+1
+                           or (captured and not actual)
+                           for capacity,required,captured,actual,(_,_,slots,_)
+                           in zip(selected_capacities,capacities,selected_singleton,
+                                  singleton,families))):
+                raise RuntimeError("Incompatible inference graph layout.")
+            capacities=list(selected_capacities)
+            singleton=list(selected_singleton)
     index_size=feature_size=0
     for f,(_,_,_,width) in enumerate(families):
         capacity=capacities[f]
