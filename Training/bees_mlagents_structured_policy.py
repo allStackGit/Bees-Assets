@@ -2293,9 +2293,12 @@ def _group_fixed_encoders(encoders, inputs):
 
     width = max(x.shape[-1] for x in inputs)
     width = (width + 7) // 8 * 8
-    x = torch.stack([F.pad(v, (0, width-v.shape[-1])) for v in inputs])
-    w = torch.stack([F.pad(m[0].weight, (0, width-m[0].in_features))
-                     for m in encoders])
+    # F.pad with zero padding still clones its input. Stack aligned
+    # inputs/weights directly; allocate padding only for narrower members.
+    def aligned(v):
+        return v if v.shape[-1] == width else F.pad(v, (0, width-v.shape[-1]))
+    x = torch.stack([aligned(v) for v in inputs])
+    w = torch.stack([aligned(m[0].weight) for m in encoders])
     b = torch.stack([m[0].bias for m in encoders])
     if (_PACKED_ATTENTION_TRITON and _LEARNER_BF16
             and x.shape[1]>=256 and x.shape[2]<=32

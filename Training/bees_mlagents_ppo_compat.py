@@ -6521,10 +6521,24 @@ def _poca_resolve_forward_source(cache, indices, device):
     return source, indices
 
 
+def _poca_compact_input_bytes(pool, ids, rows, maximum):
+    """Bound compact gather storage using the actual selected backing rows."""
+    import numpy as np
+    from bees_poca_compact_observations import BLOCK
+
+    feature_elements = int(pool.feature_counts[ids].sum(dtype=np.int64))
+    blocks = int((pool.offsets[ids+1] - pool.offsets[ids]).sum(dtype=np.int64))
+    # Lookup, packed copies, gather indices, features and action/mask workspace.
+    return (len(ids) * pool.blocks * 8
+            + (blocks + 1) * BLOCK * 8
+            + feature_elements * 48
+            + rows * (1 + maximum) * 4096)
+
+
 def _poca_forward_input_bytes(cache, indices, device):
     """Conservative input allocation bound for the selected exact compact union."""
     import numpy as np
-    from bees_poca_compact_observations import CompactObservationPool, BLOCK
+    from bees_poca_compact_observations import CompactObservationPool
 
     source, local = _poca_resolve_forward_source(cache, indices, device)
     counts = source["groupmate_counts"][local]
@@ -6552,15 +6566,7 @@ def _poca_forward_input_bytes(cache, indices, device):
             extras.append(selected)
         union = np.unique(np.concatenate(extras))
         ids = np.concatenate((local, union[~np.isin(union, local)]))
-    feature_elements = int(pool.feature_counts[ids].sum(dtype=np.int64))
-    blocks = int((pool.offsets[ids+1] - pool.offsets[ids]).sum(dtype=np.int64))
-    # Account for the block lookup, packed copies, wide gather-index
-    # temporaries, final features, and per-member action/mask workspace.
-    # This supplements, rather than replaces, the measured model workspace.
-    return (len(ids) * pool.blocks * 8
-            + (blocks + 1) * BLOCK * 8
-            + feature_elements * 48
-            + len(local) * (1 + maximum) * 4096)
+    return _poca_compact_input_bytes(pool, ids, len(local), maximum)
 
 
 _LEARNER_SDPA = os.environ.get("BEES_LEARNER_SDPA") == "1"
@@ -7044,7 +7050,11 @@ def _poca_dual_input_plan(snapshot):
         weapon_index.add_plan(actor_plan, local)
     plan = {"source_id":source_id, "local":local, "actor":actor_plan, "dedup":None}
     max_groups = int(counts.max()) if len(counts) else 0
-    if not max_groups or field is None:
+    if not max_groups:
+        if actor_plan is not None:
+            plan["compact_union"] = local
+        return plan
+    if field is None:
         return plan
     pools, selected = {}, []
     for position in range(max_groups):
@@ -7110,9 +7120,12 @@ def _poca_dual_input_plan(snapshot):
             scope[name] = _poca_packed_slot_entry(
                 active[0] if len(active)==1 else np.concatenate(active), offset, slots)
         packed_plan = {"full": scope}
-        if weapon_index is not None and common_backing:
-            union_rows = np.concatenate([local, *(p["ids"] for p in pools.values())])
-            weapon_index.add_plan(packed_plan, union_rows)
+        if common_backing:
+            union_rows = np.concatenate([local, *(p["ids"] for p in pools.values()
+                                                  if len(p["ids"]))])
+            plan["compact_union"] = union_rows
+            if weapon_index is not None:
+                weapon_index.add_plan(packed_plan, union_rows)
     groups = tuple((rows,pools[key]["inverse"][np.searchsorted(pools[key]["all_ids"],ids)])
                    for rows,key,ids in selected)
     plan["dedup"] = {
@@ -7173,17 +7186,10 @@ def _poca_stage_dual_plan_cpu(plan, snapshot, budget):
 
     # Compact shared inputs need a single union staging buffer, not
     # separate focal/group copies that will be gathered again on use.
-    import numpy as np
     from bees_poca_compact_observations import CompactObservationPool
     pool = focal_cpu[0] if len(focal_cpu) == 1 else None
-    dedup = plan["dedup"]
-    counts = snapshot[2][local]
-    common = len(snapshot) > 10 and snapshot[10]
-    if (isinstance(pool, CompactObservationPool) and plan["actor"] is not None
-            and (not counts.any() or (common and dedup is not None
-                 and dedup["packed_entity_plan"] is not None))):
-        union = local if dedup is None else np.concatenate(
-            (local, *(ids for _, ids in dedup["pools"])))
+    union = plan.get("compact_union")
+    if isinstance(pool, CompactObservationPool) and union is not None:
         value = stage(pool, union)
         if value is not None:
             plan["staged_cpu"] = {"union": value}
@@ -7244,13 +7250,16 @@ def _poca_materialize_forward_plan(source, local, device, plan):
         ))
     )
     if direct:
+        ids = plan.get("compact_union")
+        if ids is None:
+            # A legacy plan may have inactive group fields backed by
+            # another pool. Preserve its existing direct admission.
+            ids = local if dedup is None else np.concatenate(
+                (local, *(rows for _, rows in dedup["pools"])))
         # The compact shared union starts with the focal rows, including
         # repeated focal IDs. Reuse the selected fixed/entity features for
         # the actor and critic without encoding either network's activations
         # with the other's parameters.
-        ids = local if dedup is None else np.concatenate(
-            (local, *(rows for _, rows in dedup["pools"]))
-        )
         packed_plan = actor_plan if dedup is None else dedup["packed_entity_plan"]
         selected = staged.get("union")
         if selected is None and len(ids) == len(local):
@@ -7376,7 +7385,6 @@ class _PocaDualPlanPrefetcher:
         # staging also needs a comparable measured full eager workspace.
         if self.optimizer is not None and not _POCA_OPTIMIZATIONS.cuda_graphs:
             source, local = _poca_resolve_forward_source(cache, selections[0], devices[0])
-            counts = source["groupmate_counts"][local]
             shape = _poca_workspace_shape(cache, len(indices))
             previous = getattr(self.optimizer, "_bees_single_device_workspace", None)
             free, total = torch.cuda.mem_get_info(0)
@@ -7412,14 +7420,22 @@ class _PocaDualPlanPrefetcher:
             # For the compact path use the same actual-union bound as GPU
             # admission. The snapshot is already the resolved local source.
             from bees_poca_compact_observations import CompactObservationPool
-            if isinstance(source["current_obs"][0], CompactObservationPool):
-                required = _poca_forward_input_bytes(source, local, device)
+            pool = source["current_obs"][0]
+            if isinstance(pool, CompactObservationPool):
+                union = plans[0].get("compact_union")
+                if union is not None and pool.feature_counts is not None:
+                    required = _poca_compact_input_bytes(pool, union, len(local), maximum)
+                else:
+                    required = _poca_forward_input_bytes(source, local, device)
             if required <= room:
                 # Source ownership extends through the producer barrier.
                 try:
                     with torch.no_grad(), torch.cuda.device(device), torch.cuda.stream(stream):
                         ready = _poca_materialize_forward_plan(source, local, device, plans[0])
                     stream.synchronize()
+                    # The completed GPU inputs own their storage. Do not
+                    # retain the now-unused pinned host copy during PPO.
+                    plans[0].pop("staged_cpu", None)
                     plans[0]["primary_ready"] = ready
                 except torch.cuda.OutOfMemoryError:
                     stream.synchronize()
