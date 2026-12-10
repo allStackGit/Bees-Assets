@@ -13773,8 +13773,11 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             if host_stats is not None:
                 try:
                     stats = host_stats()
-                    for key,metric in (("allocated_bytes.current","host_pinned_allocated_bytes"),
-                                       ("reserved_bytes.current","host_pinned_reserved_bytes"),
+                    # Unlike device memory_stats, host allocated_bytes
+                    # includes cached blocks; active_bytes is checked-out
+                    # or awaiting completion of a stream dependency.
+                    for key,metric in (("active_bytes.current","host_pinned_allocated_bytes"),
+                                       ("allocated_bytes.current","host_pinned_reserved_bytes"),
                                        ("num_host_alloc","host_pinned_allocations"),
                                        ("num_host_free","host_pinned_frees")):
                         if key in stats:
