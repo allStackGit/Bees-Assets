@@ -63,7 +63,8 @@ if _PACKED_FEATURE_TRITON:
 
     @triton.jit
     def _gather_compact_feature_union(lookup, values, layout, output,
-                                     blocks: tl.constexpr, tile: tl.constexpr):
+                                     blocks: tl.constexpr, tile: tl.constexpr,
+                                     resident_lookup: tl.constexpr):
         # Nine variable-sized feature families share one launch. Write
         # fixed, self-weapon and faction rows directly to their final
         # contiguous layouts rather than splitting a wide temporary.
@@ -88,6 +89,11 @@ if _PACKED_FEATURE_TRITON:
             active = tl.load(layout + index_start + row, mask=valid, other=0)
             source_row = active // slots
             source_col = start + (active % slots) * width + col
+        if resident_lookup:
+            # The immutable full-pool lookup is addressed through the
+            # shuffled minibatch row IDs in the same metadata transfer.
+            row_start = tl.load(layout + 111)
+            source_row = tl.load(layout + row_start + source_row, mask=valid, other=0)
         block = tl.load(lookup + source_row * blocks + source_col // 32,
                         mask=valid, other=0)
         value = tl.load(values + block * 32 + source_col % 32, mask=valid, other=0)
@@ -704,6 +710,29 @@ class CompactObservationPool:
             counts += presence[name].sum(axis=1, dtype=np.int32) * width
         self.feature_counts = counts
 
+    def prepare_resident_feature_lookup(self, budget):
+        """Build one immutable lookup for all shuffled PPO epochs, if admitted."""
+        if self.device.type != "cuda" or self._device_offsets is None:
+            return 0
+        required = len(self) * self.blocks * 4
+        if not required or required > budget:
+            return 0
+        device = self.device
+        try:
+            lookup = torch.full((len(self),self.blocks),len(self.positions),
+                                dtype=torch.int32,device=device)
+            with torch.cuda.device(device):
+                _scatter_compact_row_lookup[(len(self),)](
+                    self._device_offsets, self._device_offsets, self._device_positions,
+                    lookup, self.blocks, triton.next_power_of_2(self.blocks),
+                    True, num_warps=4)
+        except torch.cuda.OutOfMemoryError:
+            return 0
+        self._resident_feature_lookup = lookup
+        from bees_hub_live_metrics import record_kernel_dispatch
+        record_kernel_dispatch("compact_row_lookup",device)
+        return required
+
     def encoder_features(self, plan, device, ids=None):
         """Gather consumed features directly from local immutable block storage.
 
@@ -728,7 +757,14 @@ class CompactObservationPool:
         # selected pool. Upload its sparse metadata rather than construct
         # and transfer an entire dense lookup table on the host.
         staged = ids is None and n >= 128 and self._device_index_eligible()
-        if device.type == "cuda" and (resident or staged):
+        cached_lookup = getattr(self,"_resident_feature_lookup",None)
+        use_resident_lookup = (ids is not None and resident and cached_lookup is not None
+                               and all(entry["active"].device.type=="cpu"
+                                       for entry in scope.values() if isinstance(entry,dict)
+                                       and "active" in entry))
+        if use_resident_lookup:
+            lookup = cached_lookup
+        elif device.type == "cuda" and (resident or staged):
             if resident:
                 offsets, positions = self._device_offsets, self._device_positions
             else:
@@ -824,13 +860,17 @@ class CompactObservationPool:
                 index_cursor += len(source)
                 output_cursor += size
             layout[len(sources):16] = tiles
+            if use_resident_lookup:
+                layout[111] = index_cursor
+                sources.append(np.asarray(ids,dtype=np.int64))
             metadata = transfer_tensor(torch.from_numpy(np.concatenate([layout,*sources])),
                                        device, non_blocking=True)
             output = values.new_empty(output_cursor)
             if tiles:
                 with torch.cuda.device(device):
                     _gather_compact_feature_union[(tiles,)](
-                        lookup, values, metadata, output, self.blocks, tile, num_warps=4)
+                        lookup, values, metadata, output, self.blocks, tile,
+                        use_resident_lookup, num_warps=4)
                 from bees_hub_live_metrics import record_kernel_dispatch
                 record_kernel_dispatch("fused_compact_feature_gather", device)
             result = {}

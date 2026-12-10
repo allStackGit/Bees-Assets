@@ -5688,8 +5688,21 @@ def _build_poca_update_tensor_cache(optimizer, buffer, *, normalized_advantages=
             "compact_observations_staged":True,
         }
 
+    # These weights depend only on immutable experience, not the current
+    # policy. Compute them once rather than launching the same mask
+    # arithmetic in every shuffled minibatch and every PPO epoch.
+    dimension_mask = _build_bees_policy_dimension_mask(
+        policy.behavior_spec.action_spec, action_masks,
+        movement_activity=movement_tensor, discrete_actions=discrete_actions,
+        communication_activity=torch.from_numpy((groupmate_counts>0).astype(np.float32)),
+    )
+    sample_weights = torch.from_numpy(
+        1.0/np.maximum(np.asarray(groupmate_counts,dtype=np.float32)+1.0,1.0)
+    ) * loss_masks.to(action_masks.dtype)
     return {
         **prepared_metadata,
+        "dimension_mask": dimension_mask,
+        "sample_weights": sample_weights,
         "size": size,
         "current_obs": current_obs,
         "groupmate_obs": groupmate_obs,
@@ -6038,7 +6051,7 @@ def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
                 "continuous_actions", "discrete_actions", "group_continuous",
                 "group_discrete", "action_masks", "loss_masks", "advantages",
                 "old_log_probs", "returns", "old_values", "old_baselines",
-                "movement_activity", "compact_group_actions",
+                "movement_activity", "compact_group_actions", "dimension_mask", "sample_weights",
             ) if key in cache}
             fixed_bytes = _poca_tensor_cache_nbytes(fixed)
             if 0 < fixed_bytes <= max(0, int(free_bytes) - int(reserve_bytes)):
@@ -7481,6 +7494,8 @@ def _select_poca_update_tensor_cache(
             else take(cache["movement_activity"])
         ),
         "discrete_actions": discrete_actions,
+        "dimension_mask": None if cache.get("dimension_mask") is None else take(cache["dimension_mask"]),
+        "sample_weights": None if cache.get("sample_weights") is None else take(cache["sample_weights"]),
         "groupmate_counts": selected_groupmate_counts,
         "row_work": None if cache.get("row_work") is None else cache["row_work"][indices],
         "faction_rows": faction_rows,
@@ -10521,6 +10536,61 @@ def _poca_full_cuda_graph_update(
     # Move only metadata that is not already on this device.
     device = current_obs[0].device
     quantum = _poca_graph_entity_quantum(current_obs[0].shape[0])
+    state = getattr(
+        optimizer,
+        "_bees_full_cuda_graph_state",
+        None,
+    )
+    if state is None:
+        state = {
+            "graph": None,
+            "signature": None,
+            "static": None,
+            "outputs": None,
+            "grads": None,
+            "capture_stream": torch.cuda.Stream(),
+            "device": device,
+            "capture_warmed": False,
+            "candidate_signature": None,
+        }
+        optimizer._bees_full_cuda_graph_state = state
+    if not graph_eager and state["graph"] is None:
+        # A full capture signature contains these bucket sizes. A bucket
+        # never seen before cannot match a previous full layout. Avoid
+        # padding/remapping/placing GPU inputs just to discover that fact.
+        import numpy as np
+        def packed_buckets(plan):
+            if plan is None:
+                return None
+            return tuple((name,entry.get("slot_count"),
+                          (int(entry["active"].numel())//quantum+1)*quantum
+                          if entry["active"].numel() else 0,
+                          ((int(entry["unique"].numel())//quantum+1)*quantum
+                           if entry["unique"].numel() else 0) if "unique" in entry else None)
+                         for name,entry in sorted(plan["full"].items())
+                         if isinstance(entry,dict) and "active" in entry)
+        counts = np.asarray(cached.get("groupmate_counts"))
+        if counts.ndim==1:
+            bucket_key = (
+                tuple(current_obs[0].shape),
+                tuple(_poca_cuda_graph_bucket(int(np.count_nonzero(counts>i)),
+                        POCA_CUDA_GRAPH_GROUP_BUCKET_ROWS,len(counts))
+                      for i in range(len(groupmate_obs))),
+                packed_buckets(packed),
+                None if dedup is None else (
+                    (len(dedup["unique_obs"][0])+quantum-1)//quantum*quantum,
+                    packed_buckets(dedup.get("packed_entity_plan"))),
+            )
+            seen = state.setdefault("discovery_buckets",set())
+            attempts = state.get("discovery_attempts",0)
+            if attempts>=16:
+                _poca_release_full_cuda_graph(optimizer)
+                optimizer._bees_full_cuda_graph_disabled = True
+                return None
+            if bucket_key not in seen:
+                seen.add(bucket_key)
+                state["discovery_attempts"] = attempts+1
+                return None
     packed,dedup = _poca_place_graph_inputs(
         (_poca_graph_bucket_packed_plan(packed, quantum,defer_device=device),dedup),device)
     if dedup is not None:
@@ -10570,24 +10640,7 @@ def _poca_full_cuda_graph_update(
         tuple(sorted((cached.get("slot_limits") or {}).items())),
         _poca_module_storage_signature(poca_optimizer.policy.actor, poca_optimizer.critic),
     )
-    state = getattr(
-        optimizer,
-        "_bees_full_cuda_graph_state",
-        None,
-    )
-    if state is None:
-        state = {
-            "graph": None,
-            "signature": None,
-            "static": None,
-            "outputs": None,
-            "grads": None,
-            "capture_stream": torch.cuda.Stream(),
-            "device": device,
-            "capture_warmed": False,
-            "candidate_signature": None,
-        }
-        optimizer._bees_full_cuda_graph_state = state
+    state = optimizer._bees_full_cuda_graph_state
 
     trainable = [
         parameter
@@ -13414,6 +13467,22 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             )
         from mlagents.torch_utils import default_device, torch
         _poca_pack_resident_scalar_fields(tensor_cache)
+        # A resident compact pool already owns the exact input features.
+        # Index its original rows directly instead of scattering a fresh
+        # block lookup for every minibatch. Charge the one shared lookup
+        # against the existing measured workspace reserve.
+        if tensor_cache is not None and not requested_secondary_share and self.hyperparameters.num_epoch>1:
+            from bees_poca_compact_observations import CompactObservationPool
+            pool = tensor_cache["current_obs"][0]
+            if (type(pool) is CompactObservationPool and pool.device.type=="cuda"
+                    and tensor_cache.get("_dual_focal_presence") is not None
+                    and _poca_dual_options_compatible()):
+                free,total = torch.cuda.mem_get_info(pool.device)
+                reserve,comparable = _poca_workspace_reserve(
+                    getattr(self.optimizer,"_bees_single_device_workspace",None),
+                    workspace_shape,total)
+                if comparable:
+                    device_cache["bytes"] += pool.prepare_resident_feature_lookup(max(0,free-reserve))
         workspace_baseline = None
         if workspace_shape is not None and default_device().type == "cuda":
             workspace_baseline = int(torch.cuda.memory_allocated())
@@ -15304,34 +15373,25 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
 
         if cached is not None:
             groupmate_counts = cached["groupmate_counts"]
-            communication_activity = _poca_communication_activity(
-                groupmate_counts
-            )
             action_masks = cached["action_masks"]
-            communication_tensor = (
-                None
-                if communication_activity is None
-                else action_masks.new_tensor(communication_activity)
-            )
-            dimension_mask = _build_bees_policy_dimension_mask(
-                self.policy.behavior_spec.action_spec,
-                action_masks,
-                movement_activity=cached["movement_activity"],
-                discrete_actions=cached["discrete_actions"],
-                communication_activity=communication_tensor,
-            )
+            dimension_mask = cached.get("dimension_mask")
+            if dimension_mask is None:
+                communication_activity = _poca_communication_activity(groupmate_counts)
+                dimension_mask = _build_bees_policy_dimension_mask(
+                    self.policy.behavior_spec.action_spec, action_masks,
+                    movement_activity=cached["movement_activity"],
+                    discrete_actions=cached["discrete_actions"],
+                    communication_activity=(None if communication_activity is None
+                                            else action_masks.new_tensor(communication_activity)),
+                )
             _POLICY_DIMENSION_MASK_STATE.mask = dimension_mask
-
-            import numpy as np
-
-            weights = 1.0 / np.maximum(
-                np.asarray(groupmate_counts, dtype=np.float32) + 1.0,
-                1.0,
-            )
-            _POLICY_DIMENSION_MASK_STATE.sample_weights = (
-                action_masks.new_tensor(weights)
-                * cached["loss_masks"].to(action_masks.dtype)
-            )
+            weights = cached.get("sample_weights")
+            if weights is None:
+                import numpy as np
+                weights = action_masks.new_tensor(1.0/np.maximum(
+                    np.asarray(groupmate_counts,dtype=np.float32)+1.0,1.0)
+                ) * cached["loss_masks"].to(action_masks.dtype)
+            _POLICY_DIMENSION_MASK_STATE.sample_weights = weights
             slot_limits = cached["slot_limits"]
         else:
             batch_size = len(batch[BufferKey.MASKS])
