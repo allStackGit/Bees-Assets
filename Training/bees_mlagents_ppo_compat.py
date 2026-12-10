@@ -11760,8 +11760,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 parts = [(np.arange(batch_size, dtype=np.int64) if rows is None
                           else np.asarray(rows, dtype=np.int64)) * width + i
                          for i, rows in enumerate(member_rows)]
-                indices = torch.as_tensor(np.concatenate(parts), dtype=torch.long,
-                                          device=reference.device)
+                indices = transfer_tensor(torch.from_numpy(np.concatenate(parts)),
+                                          reference.device,non_blocking=True)
                 cache[key] = indices
             return indices
 
@@ -12154,22 +12154,25 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     if obs:
                         positions = np.where(slots == counts-1, dense_width-1, positions)
                     positions = np.where(valid, positions, 0)
-                    flat_indices = torch.as_tensor(
-                        (cpu_rows[:, None]*dense_width + positions).reshape(-1),
-                        dtype=torch.long, device=encoded_entity.device,
-                    )
+                    # The selected destination rows and flat gather IDs
+                    # share one immutable H2D transfer. Do not synchronize
+                    # the compute stream for each CPU-built index array.
+                    indices = transfer_tensor(torch.from_numpy(np.concatenate((
+                        cpu_rows,(cpu_rows[:, None]*dense_width+positions).reshape(-1)))),
+                        encoded_entity.device,non_blocking=True)
+                    rows,flat_indices = indices.split((len(cpu_rows),valid.size))
                     packed = encoded_entity.reshape(-1, encoded_entity.shape[2]).index_select(
                         0, flat_indices
                     ).reshape(len(cpu_rows), width, encoded_entity.shape[2])
                     # Retain the authoritative NaN-derived mask as well as
                     # the synthetic padding mask, rather than inventing valid
                     # agents from the CPU counts.
-                    padded = torch.as_tensor(~valid, device=encoded_entity.device)
+                    padded = transfer_tensor(torch.from_numpy(~valid),
+                                             encoded_entity.device,non_blocking=True)
                     packed_mask = combined_mask.reshape(-1).index_select(
                         0, flat_indices
                     ).reshape(len(cpu_rows), width).masked_fill(padded, 1)
                     packed = packed.masked_fill(packed_mask.bool().unsqueeze(2), 0.0)
-                    rows = torch.as_tensor(cpu_rows, dtype=torch.long, device=encoded_entity.device)
                     bucket_output = _poca_residual_attention(
                         self.self_attn, packed, packed_mask
                     )
@@ -12606,7 +12609,14 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
 
     def _poca_next_cache_lanes(trainer):
         plan = getattr(trainer,"_bees_poca_next_cache",None)
-        return (int(not plan[2].done())+int(not plan[3].done())) if plan else 0
+        if not plan:
+            return 0
+        lanes = int(not plan[2].done())+int(not plan[3].done())
+        if not lanes and plan[0] is None:
+            # Retired previews can own a complete compact update in their
+            # future results. Drop them once both readers have finished.
+            trainer._bees_poca_next_cache = None
+        return lanes
 
     def _retire_poca_next_cache(trainer, plan):
         """Release an unusable preview, retaining only outstanding lane ownership."""
@@ -13754,6 +13764,23 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 workload_profile, diagnostic_profile_seconds, requested_secondary_share,
             )
         gpu_phase_seconds = time.perf_counter() - gpu_started
+        # Only scalar metrics survive a completed PPO update. Release the
+        # consumed future and cache before sampling pinned-host residency.
+        del tensor_cache,prepared_static,prepared_future
+        if default_device().type == "cuda" and diagnostics_enabled:
+            from mlagents.torch_utils import torch
+            host_stats = getattr(torch.cuda.memory,"host_memory_stats",None)
+            if host_stats is not None:
+                try:
+                    stats = host_stats()
+                    for key,metric in (("allocated_bytes.current","host_pinned_allocated_bytes"),
+                                       ("reserved_bytes.current","host_pinned_reserved_bytes"),
+                                       ("num_host_alloc","host_pinned_allocations"),
+                                       ("num_host_free","host_pinned_frees")):
+                        if key in stats:
+                            cache_metrics[metric] = int(stats[key])
+                except (AttributeError,RuntimeError,NotImplementedError):
+                    pass
         total_seconds = time.perf_counter() - update_started
         _record_poca_update_busy_seconds(total_seconds)
         publish_ppo_update(total_seconds, materialize_seconds,

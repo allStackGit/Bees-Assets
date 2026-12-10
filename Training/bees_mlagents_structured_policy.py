@@ -622,9 +622,9 @@ if _PACKED_ATTENTION_TRITON:
         a = tl.load(Activation+i,valid,0.0)
         tl.store(Out+i,tl.where(a>0.0,g,g*SLOPE).to(tl.bfloat16),valid)
 
-    @triton.jit(do_not_specialize=["ROWS"])
+    @triton.jit(do_not_specialize=["ROWS","G0"])
     def _small_mlp_backward_activations(G,Hidden,Out,W2,D1,D2,W1,DX,ROWS,
-                                        G0: tl.constexpr,G1: tl.constexpr,G2: tl.constexpr,
+                                        G0,G1: tl.constexpr,G2: tl.constexpr,
                                         H: tl.constexpr,BH: tl.constexpr,M: tl.constexpr,
                                         S1: tl.constexpr,S2: tl.constexpr,GROUPED: tl.constexpr,
                                         K:tl.constexpr,BK:tl.constexpr,NEED_DX:tl.constexpr,
@@ -674,10 +674,12 @@ if _PACKED_ATTENTION_TRITON:
             return 16,2
         return 32,4
 
-    @triton.jit(do_not_specialize=["ROWS","PARTS"])
+    # Group strides depend on the live row count. Do not compile/cache a
+    # separate kernel for each shuffled cohort size.
+    @triton.jit(do_not_specialize=["ROWS","PARTS","L0","R0"])
     def _small_weight_grad_partials(L,R,Partial,ROWS,PARTS,
-                                   L0:tl.constexpr,L1:tl.constexpr,L2:tl.constexpr,
-                                   R0:tl.constexpr,R1:tl.constexpr,R2:tl.constexpr,
+                                   L0,L1:tl.constexpr,L2:tl.constexpr,
+                                   R0,R1:tl.constexpr,R2:tl.constexpr,
                                    LH:tl.constexpr,RH:tl.constexpr,
                                    CHUNK:tl.constexpr,T:tl.constexpr,K:tl.constexpr,
                                    WITH_BIAS:tl.constexpr):

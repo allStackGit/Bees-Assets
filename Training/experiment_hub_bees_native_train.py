@@ -2863,14 +2863,15 @@ def main():
             log("[Bees adaptive collectors] inference contention without sustained gain; "
                 "refine measured populations.",flush=True)
         target,direction=next_population_probe(
-            rates,count,collectors,upper,search_direction,step_floor=collectors,
+            rates,count,collectors,upper,search_direction,
             min_relative_gain=0.03,refinement_floor=max(1,best_count//20))
         state["direction"]=direction
         if target is None:
-            # Avoid destroying live arenas for a marginal noisy gain.
-            # The search still measures genuinely different populations;
-            # this hysteresis only governs the final retained topology.
-            retained=count if rates[count]>=0.95*rates[best_count] else best_count
+            # Retain the smallest qualified population within the existing
+            # five-percent throughput tolerance. Extra arenas consume CPU
+            # and inference capacity even when they deliver no useful gain.
+            retained=min(n for n, measured in rates.items()
+                         if measured>=0.95*rates[best_count])
             prior=max((n for n in rates if n<retained),default=None)
             memory_limited=(pool_enabled and retained==best_count==max(rates)
                 and retained<64*collectors and count+room<=retained
