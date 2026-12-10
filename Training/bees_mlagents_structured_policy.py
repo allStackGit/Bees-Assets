@@ -1971,8 +1971,9 @@ def _is_bees_action_spec(action_spec) -> bool:
     )
 
 
-# Qualification only: BF16 affects learned activations/gradients, unlike
-# the FP32 launch consolidation. Never enable it implicitly for a job.
+# Native jobs enable scoped mixed precision at launch; standalone and
+# reference callers remain FP32 unless they explicitly set this flag.
+# Rollout inference and no-grad value estimation stay FP32.
 _LEARNER_BF16 = os.environ.get("BEES_LEARNER_BF16") == "1"
 _LEARNER_BF16_DEVICES = {}
 

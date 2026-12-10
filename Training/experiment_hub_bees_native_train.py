@@ -54,7 +54,9 @@ def native_gpu_kernel_environment(device, inherited):
     # graphs are opt-in: variable packed minibatches have not reused them
     # in sustained training, and capture excludes concurrent GPU staging.
     # This flag does not control the independent rollout inference cache.
-    defaults = {"BEES_LEARNER_BF16": "0",
+    # Use scoped BF16 learner projections on supported GPUs. The
+    # structured policy keeps FP32 master parameters and loss interfaces.
+    defaults = {"BEES_LEARNER_BF16": "1",
                 "BEES_PACKED_ATTENTION_TRITON": "1",
                 "BEES_LEARNER_FUSED_LOSSES": "1",
                 "BEES_LEARNER_SDPA": "0",
