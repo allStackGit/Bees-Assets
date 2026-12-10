@@ -1696,7 +1696,8 @@ class PreparedObservationChunks:
     afterwards. Cross-chunk interning uses exact compact bit keys; the final
     pool retains every focal row in original order, including duplicates.
     """
-    def __init__(self):
+    def __init__(self, *, defer_registration=False):
+        self.defer_registration = defer_registration
         self.chunks = []
         self.candidates = {}
         self.canonical = []
@@ -1750,9 +1751,21 @@ class PreparedObservationChunks:
                 np.array_equal(first.values[a:b].numpy().view(np.uint32),
                                second.values[c:d].numpy().view(np.uint32)))
 
+    def registered(self):
+        """Build the indexes once, without modifying the staged source parts."""
+        if not self.defer_registration:
+            return self
+        result = PreparedObservationChunks()
+        result.append_many([dict(part) for part in self.chunks])
+        return result
+
     def append_many(self, chunks):
         """Register native indexed parts together without rebuilding rows."""
         if not chunks:
+            return
+        if self.defer_registration:
+            self.chunks.extend(chunks)
+            self.rows += sum(part["rows"] for part in chunks)
             return
         if not all((len(part["pool"]) == part["rows"] if part["groups"].shape[1] == 0
                     else part.get("wire_identities") is not None) for part in chunks):
@@ -1768,6 +1781,10 @@ class PreparedObservationChunks:
         self.rows += sum(part["rows"] for part in chunks)
 
     def append(self, chunk):
+        if self.defer_registration:
+            self.chunks.append(chunk)
+            self.rows += chunk["rows"]
+            return
         pool = chunk["pool"]
         index = len(self.chunks)
         self.chunks.append(chunk)
@@ -1935,6 +1952,8 @@ class PreparedObservationChunks:
 
     def finish(self, *, segmented=False):
         """Assemble the logical pool, optionally retaining existing block storage."""
+        if self.defer_registration:
+            return self.registered().finish(segmented=segmented)
         if not self.chunks:
             return None
         # Logical trajectory views already share physical storage. Keep

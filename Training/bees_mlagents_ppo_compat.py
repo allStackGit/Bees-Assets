@@ -3471,7 +3471,7 @@ class _PocaPreparedUpdateBuffer:
     vendor fallback. Reconstruct optimizer fields from the same numerical
     data only if the cached consumer cannot accept the frozen update.
     """
-    def __init__(self, keys):
+    def __init__(self, keys, *, defer_registration=False):
         from bees_poca_compact_observations import PreparedObservationChunks
 
         self._keys = set(keys)
@@ -3479,7 +3479,9 @@ class _PocaPreparedUpdateBuffer:
         self._stock = None
         self.num_experiences = 0
         self._bees_action_chunks = []
-        self._bees_observation_chunks = PreparedObservationChunks()
+        # Register immutable source parts once, at lookahead or freeze.
+        self._bees_observation_chunks = PreparedObservationChunks(
+            defer_registration=defer_registration)
         self._bees_observation_suffix = {}
         self._bees_policy_segments = []
         self._bees_device_value_spans = []
@@ -3596,6 +3598,14 @@ class _PocaPreparedUpdateBuffer:
         self._bees_observation_suffix = None
         self._bees_policy_segments = []
         self._bees_device_value_spans = None
+
+
+def _new_poca_prepared_buffer(trainer, keys):
+    plan = getattr(trainer,"_bees_poca_next_cache",None)
+    # Only defer registration when the matching lookahead can replace it.
+    # Non-lookahead updates keep the original incremental memory behavior.
+    return _PocaPreparedUpdateBuffer(keys,
+        defer_registration=bool(plan and plan[0] is not None))
 
 
 def _try_complete_prepared_mc_cohort(trainer, trajectories, buffers, values,
@@ -3735,7 +3745,7 @@ def _try_complete_prepared_mc_cohort(trainer, trajectories, buffers, values,
         if any(record is None for record in records):
             records = None
         elif not before:
-            target = trainer.update_buffer = _PocaPreparedUpdateBuffer(expected_keys)
+            target = trainer.update_buffer = _new_poca_prepared_buffer(trainer,expected_keys)
             actions = target._bees_action_chunks
             observations = target._bees_observation_chunks
 
@@ -5356,6 +5366,7 @@ def _take_prepared_poca_observations(policy, buffer, size, groupmate_counts, *, 
     elif default_device().type=="cuda" and native_gather_available():
         result = prepared.finish_segmented()
     else:
+        prepared = prepared.registered()
         _,available = _poca_cpu_resources()
         if available is None or prepared.nbytes <= max(0,available-512*1024**2):
             try:
@@ -5458,7 +5469,7 @@ def _poca_update_field_tensor(buffer, chunks, size, key, dtype):
 
 
 def _build_poca_static_tensor_cache(optimizer, buffer, *, groupmate_counts=None,
-                                    prepared_loss_masks=None, lookahead=False):
+                                    prepared_loss_masks=None, observation_future=None):
     """Assemble the immutable observation/action cache, without critic targets."""
 
     import numpy as np
@@ -5492,6 +5503,7 @@ def _build_poca_static_tensor_cache(optimizer, buffer, *, groupmate_counts=None,
     factorized_group_obs = bool(
         getattr(optimizer, "_bees_factorized_poca", False)
     )
+    lookahead = observation_future is not None
     def observation_cache(prefinished=None):
         prepared = (None if factorized_group_obs or
                     tuple(policy.behavior_spec.observation_specs[0].shape)!=(BEES_OBSERVATION_SIZE,)
@@ -5534,9 +5546,9 @@ def _build_poca_static_tensor_cache(optimizer, buffer, *, groupmate_counts=None,
     # The authoritative native buffer is frozen. Its segmented observation
     # union reads only immutable chunks; the numerical fields use different
     # columns. Assemble both concurrently without another observation copy.
-    observation_future = observation_executor = None
+    observation_executor = None
     staged = getattr(buffer,"_bees_observation_chunks",None)
-    if (not lookahead and isinstance(buffer,_PocaPreparedUpdateBuffer) and buffer._stock is None
+    if (observation_future is None and isinstance(buffer,_PocaPreparedUpdateBuffer) and buffer._stock is None
             and not factorized_group_obs
             and staged is not None and staged.rows==size
             and tuple(policy.behavior_spec.observation_specs[0].shape)==(BEES_OBSERVATION_SIZE,)):
@@ -5548,18 +5560,9 @@ def _build_poca_static_tensor_cache(optimizer, buffer, *, groupmate_counts=None,
                     and available>=POCA_PACKED_GROUP_CACHE_MIN_RAM_RESERVE_BYTES+1024**3):
                 from bees_runtime_capacity import PocaExecutor
                 observation_executor = PocaExecutor()
-                def finish_observations():
-                    started = time.perf_counter()
-                    result = staged.finish_segmented()
-                    return result,time.perf_counter()-started
-                observation_future = observation_executor.submit(finish_observations)
-    if lookahead:
-        # The preview must never expand the shared observation blocks.
-        result = staged.finish_segmented()
-        if result is None:
-            return None
-        prepared,current_obs,groupmate_obs = observation_cache(result)
-    elif observation_future is None:
+                observation_future = observation_executor.submit(
+                    _prepare_poca_observation_union,staged)
+    if observation_future is None:
         prepared,current_obs,groupmate_obs = observation_cache()
 
     numerical_started = time.perf_counter()
@@ -5641,6 +5644,8 @@ def _build_poca_static_tensor_cache(optimizer, buffer, *, groupmate_counts=None,
             join_started = time.perf_counter()
             result,union_seconds = observation_future.result()
             wait_seconds = time.perf_counter()-join_started
+            if lookahead and result is None:
+                return None
             prepared,current_obs,groupmate_obs = observation_cache(result)
             print("[Bees PPO cache assembly] "
                   f"observation_union_seconds={union_seconds:.6f} "
@@ -5767,20 +5772,17 @@ def _build_poca_update_tensor_cache(optimizer, buffer, *, normalized_advantages=
     return cache
 
 
-def _prepare_poca_static_lookahead(optimizer, parts, actions):
-    """Use the regular cache builder on immutable, compact source references.
+def _prepare_poca_observation_union(chunks):
+    started = time.perf_counter()
+    return chunks.finish_segmented(),time.perf_counter()-started
 
-    Only the shallow descriptors are private to this worker; packed rows and
-    typed action arrays are borrowed. No critic, normalization or trainer
-    bookkeeping is performed here.
-    """
+
+def _prepare_poca_static_lookahead(optimizer, source, observation_future):
+    """Assemble numerical fields concurrently with the same segmented union."""
     started = time.perf_counter()
     try:
-        source = _PocaPreparedUpdateBuffer(set(actions[0][1]) | set(actions[0][2]))
-        source.num_experiences = sum(action[0] for action in actions)
-        source._bees_action_chunks = actions
-        source._bees_observation_chunks.append_many(parts)
-        cache = _build_poca_static_tensor_cache(optimizer,source,lookahead=True)
+        cache = _build_poca_static_tensor_cache(optimizer,source,
+                                                observation_future=observation_future)
         print("[Bees PPO lookahead] "
               f"prepared_rows={source.num_experiences} success={int(cache is not None)} "
               f"prepare_seconds={time.perf_counter()-started:.6f}",flush=True)
@@ -5788,6 +5790,14 @@ def _prepare_poca_static_lookahead(optimizer, parts, actions):
     except (MemoryError, RuntimeError) as exc:
         print(f"[Bees PPO lookahead] compact preparation unavailable: {exc}",flush=True)
         return None
+    finally:
+        # Keep both preparation lanes accounted for until their work retires.
+        from concurrent.futures import CancelledError
+        if not observation_future.cancel():
+            try:
+                observation_future.result()
+            except (CancelledError, MemoryError, RuntimeError):
+                pass
 
 
 def _poca_select_observation_rows(pool, ids, device, *, non_blocking=False):
@@ -12353,7 +12363,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                                                        replacements, keys)
             if record is not None and (not before or target.keys() == keys):
                 if not before:
-                    target = self.update_buffer = _PocaPreparedUpdateBuffer(keys)
+                    target = self.update_buffer = _new_poca_prepared_buffer(self,keys)
                 target.retain([record])
                 target._bees_action_chunks.append(action)
                 chunks = target._bees_observation_chunks
@@ -12507,16 +12517,23 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 "bootstrap_members": _poca_observed_bootstrap_members(trajectories),
                 "group_actions":group_actions}
 
-    def _poca_next_cache_running(trainer):
+    def _poca_next_cache_lanes(trainer):
         plan = getattr(trainer,"_bees_poca_next_cache",None)
-        return bool(plan and not plan[2].done())
+        return (int(not plan[2].done())+int(not plan[3].done())) if plan else 0
 
     def _schedule_poca_next_cache(trainer):
         """Prepare one complete upcoming native update on an existing CPU lane."""
         plan = getattr(trainer,"_bees_poca_next_cache",None)
-        if plan is False or (plan and (plan[0] is not None or not plan[2].done())):
+        if plan is False:
             return
-        target = int(trainer.hyperparameters.buffer_size)
+        if plan:
+            if plan[0] is not None or _poca_next_cache_lanes(trainer):
+                return
+            # A previously consumed or invalidated preview is fully
+            # retired. Release its future results before another preview.
+            trainer._bees_poca_next_cache = None
+        # Stock POCA 1.1.0 requires size > buffer_size.
+        target = int(trainer.hyperparameters.buffer_size)+1
         if trainer._bees_poca_staged_experiences<target:
             return
         from bees_runtime_capacity import PocaExecutor,poca_stage_workers
@@ -12527,7 +12544,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         cpus,available = _poca_cpu_resources()
         busy = (len(getattr(trainer,"_bees_poca_preparation",None) or ())
                 +len(getattr(trainer,"_bees_poca_value_input",None) or ()))
-        if busy>=poca_stage_workers(cpus):
+        if busy+2>poca_stage_workers(cpus):
             return
         # Only a narrow metadata union and final numerical tensors are
         # allocated. Leave the normal reserve and room for the active PPO.
@@ -12567,16 +12584,20 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         if available < POCA_PACKED_GROUP_CACHE_MIN_RAM_RESERVE_BYTES+max(
                 2*1024**3,2*metadata_bytes+256*1024**2):
             return
-        # Registration consumes descriptor keys and completion inserts
-        # target columns. Snapshot those dictionaries, not their arrays.
-        source_parts = [dict(part) for part in parts]
-        source_actions = [(count,dict(fixed),dict(grouped)) for count,fixed,grouped in actions]
+        # Snapshot descriptors, not their arrays. A compatibility fallback
+        # may mutate the original dictionaries before preparation retires.
+        source = _PocaPreparedUpdateBuffer(set(actions[0][1]) | set(actions[0][2]),
+                                            defer_registration=True)
+        source.num_experiences = rows
+        source._bees_action_chunks = [(count,dict(fixed),dict(grouped))
+                                      for count,fixed,grouped in actions]
+        source._bees_observation_chunks.append_many([dict(part) for part in parts])
         executor = getattr(trainer,"_bees_poca_stage_executor",None)
         if executor is None:
             executor = trainer._bees_poca_stage_executor = PocaExecutor("stage")
-        future = executor.submit(_prepare_poca_static_lookahead,trainer.optimizer,
-                                 source_parts,source_actions)
-        trainer._bees_poca_next_cache = (tuple(parts),tuple(actions),future)
+        union = executor.submit(_prepare_poca_observation_union,source._bees_observation_chunks)
+        future = executor.submit(_prepare_poca_static_lookahead,trainer.optimizer,source,union)
+        trainer._bees_poca_next_cache = (tuple(parts),tuple(actions),future,union)
 
     def _schedule_poca_value_input(trainer, step, boundary):
         """Prepare up to two closed FIFO critic cohorts on spare CPU lanes."""
@@ -12608,7 +12629,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         # The drain closes its final cohort at the first whole trajectory
         # reaching the PPO threshold. Use the same projected step here.
         update_end = trainer.get_step-int(trainer.update_buffer.num_experiences)+int(
-            trainer.hyperparameters.buffer_size)
+            trainer.hyperparameters.buffer_size)+1
         if step>=update_end:
             return
         candidates = []
@@ -12652,7 +12673,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         from bees_runtime_capacity import poca_stage_workers,PocaExecutor
         lanes = poca_stage_workers(cpus)
         preparing = (len(getattr(trainer,"_bees_poca_preparation",()))
-                     +int(_poca_next_cache_running(trainer)))
+                     +_poca_next_cache_lanes(trainer))
         # Keep at least one lane for trajectory preparation and bound
         # retained critic plans independently of the PPO buffer size.
         capacity = min(2,lanes-1,max(0,lanes-preparing),
@@ -12904,7 +12925,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             lanes = poca_stage_workers(cpus)
             lookahead = len(getattr(trainer, "_bees_poca_value_input", None) or ())
             reserved = (max(lookahead,int(bool(staged) and lanes>1))
-                        +int(_poca_next_cache_running(trainer)))
+                        +_poca_next_cache_lanes(trainer))
             width = max(1,lanes-reserved)
             if available is None:
                 width = 1
@@ -13069,7 +13090,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
 
             if (pending and trainer.threaded
                     and trainer.update_buffer.num_experiences+pending_experiences
-                        >=trainer.hyperparameters.buffer_size):
+                        >trainer.hyperparameters.buffer_size):
                 flush_pending()
                 continue
 
@@ -13161,7 +13182,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         plan = getattr(trainer,"_bees_poca_next_cache",None)
         trainer._bees_poca_next_cache = None
         if plan:
-            parts,actions,prepared_future = plan
+            parts,actions,prepared_future,union = plan
             observations = getattr(frozen_buffer,"_bees_observation_chunks",None)
             actual_actions = getattr(frozen_buffer,"_bees_action_chunks",None)
             if (parts is not None and isinstance(frozen_buffer,_PocaPreparedUpdateBuffer)
@@ -13172,11 +13193,19 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     and all(a is b for a,b in zip(parts,observations.chunks))
                     and all(a is b for a,b in zip(actions,actual_actions))):
                 frozen_buffer._bees_prepared_update_future = prepared_future
+                if not prepared_future.done() or not union.done():
+                    trainer._bees_poca_next_cache = (None,None,prepared_future,union)
             else:
                 # A running invalidated plan may finish on its original lane,
                 # but do not start a second preview until it has retired.
-                if not prepared_future.cancel() and not prepared_future.done():
-                    trainer._bees_poca_next_cache = (None,None,prepared_future)
+                prepared_future.cancel()
+                # If numerical preparation is running, it may already
+                # be awaiting the union; only cancel a queued union when
+                # its consumer has also been canceled.
+                if prepared_future.cancelled():
+                    union.cancel()
+                if not prepared_future.done() or not union.done():
+                    trainer._bees_poca_next_cache = (None,None,prepared_future,union)
                 if parts is not None:
                     print("[Bees PPO lookahead] accepted prefix changed; using normal preparation",flush=True)
         trainer.update_buffer = AgentBuffer()
@@ -13505,10 +13534,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         if prepared_future is not None:
             update_buffer._bees_prepared_update_future = None
             wait_started = time.perf_counter()
-            # A queued preview has not performed any useful work. Avoid
-            # waiting behind staging tasks in that case.
-            if not prepared_future.cancel():
-                prepared_static = prepared_future.result()
+            # These exact rows have been admitted. Reuse the in-flight
+            # preparation rather than canceling and rebuilding it.
+            prepared_static = prepared_future.result()
             print("[Bees PPO lookahead] "
                   f"rows={buffer_length} reused={int(prepared_static is not None)} "
                   f"wait_seconds={time.perf_counter()-wait_started:.6f}",flush=True)
