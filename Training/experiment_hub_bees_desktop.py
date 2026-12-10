@@ -164,7 +164,9 @@ def observer(root):
                     raise RuntimeError("Observer inference did not open the Unity Editor port.")
                 time.sleep(0.25)
             require_closed_editor()
-            editor = subprocess.Popen([str(EDITOR), "-projectPath", str(PROJECT),
+            # Halifax's AMD/KDE OpenGL editor backend previously capped
+            # Game View resolution; Vulkan resolved the same display issue.
+            editor = subprocess.Popen([str(EDITOR), "-force-vulkan", "-projectPath", str(PROJECT),
                 "-executeMethod", "BeesRlObserveLauncher.Begin",
                 "--bees-rl-observe-stop-file=" + str(work / "stopped"), *args])
             while driver.poll() is None and editor.poll() is None:

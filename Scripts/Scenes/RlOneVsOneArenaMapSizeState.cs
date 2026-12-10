@@ -83,6 +83,12 @@ internal static class RlOneVsOneArenaMapSizeState
         return RlOneVsOneTrainingBootstrap.OptionsFor(level).MapSize;
     }
 
+    internal static float GetOuterMapHalfExtent(Level level)
+    {
+        // The outer edge includes the lethal border, not just the arena.
+        return GetMapSize(level) / 2f + BorderThickness;
+    }
+
     internal static float GetSpawnRadius(Level level)
     {
         float mapSize = GetMapSize(level);

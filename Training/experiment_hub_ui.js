@@ -417,7 +417,7 @@ const HUB_METRIC_DESCRIPTIONS=Object.freeze({
     ppo_update_experiences: "Number of experiences used in the latest PPO update. Explains differences in optimizer workload between updates.",
     ppo_minibatches_per_second: "Minibatches processed in the latest PPO update divided by its duration in seconds. Compare with the same minibatch size to assess optimizer throughput.",
     ppo_busy_fraction: "Total completed PPO update time divided by elapsed training time, capped at 1. A high fraction suggests optimization dominates training time.",
-    environment_steps_per_second: "Rate of increase of the learner's training step counter per elapsed second. Measures overall experience throughput, including slowdowns during optimization.",
+    environment_steps_per_second: "Completed learner steps divided by elapsed seconds. Compare reconstructs rates from consecutive retained counter and source-clock samples, including intervals with no progress during optimization. Rolling and overall means use total steps divided by total elapsed seconds.",
     mean_episode_steps: "Average number of environment steps per completed training episode. Helps distinguish short fights from prolonged engagements.",
     policy_entropy: "Average uncertainty of the policy's action distribution. Falling entropy suggests less exploration; compare with outcomes to detect premature convergence.",
     self_play_elo: "ML-Agents self-play rating relative to the training opponent pool. Useful for tracking relative performance within that pool, not comparing absolute strength across changing pools.",
@@ -1277,6 +1277,28 @@ function hubMetricDescription(name,units=[]) {
 
 function hubMetricValue(point,key) {
     return point.metrics?.[key.slice(7)]?.value;
+}
+// Instantaneous trainer rates are sampled at uneven intervals and the chart
+// archive decimates older history. Use the actual retained counter and clock
+// endpoints for throughput overlays, including zero-step intervals.
+function hubThroughputWeights(points) {
+    const weights=new Map();
+    let previous=null;
+    for(const point of points) {
+        if(point.break_before)previous=null;
+        if(point.evaluation_identity)continue;
+        const step=point.steps_completed;
+        const at=Date.parse(point.source_modified_at);
+        if(!Number.isSafeInteger(step)||step<0||!Number.isFinite(at)) {
+            previous=null;
+            continue;
+        }
+        if(previous&&point.segment_id===previous.segment&&
+            step>=previous.step&&at>previous.at)
+            weights.set(point,{numerator:step-previous.step,denominator:(at-previous.at)/1000});
+        previous={step,at,segment:point.segment_id};
+    }
+    return weights;
 }
 // A chart axis is either the recorded project step counter or an explicit,
 // correctly unit-tagged trainer measurement. Never infer elapsed training
@@ -2170,7 +2192,8 @@ document.addEventListener('DOMContentLoaded', () => {
     if(!durableCompare)saveView();
     let initialDesignLoaded=false;
     let comparisonData = null,comparisonProject = null,comparisonError = null;
-    let comparisonRequest = 0,selectionProject = null,previewCandidateKey = null;
+    const comparisonRequests=new Set();
+    let selectionProject = null,previewCandidateKey = null;
     let pipelineKindProject = null;
     let pipelineStageProject = null;
     let pipelineStageKind = null;
@@ -3227,25 +3250,32 @@ document.addEventListener('DOMContentLoaded', () => {
     };
     async function loadComparison() {
         if(!state)return;
-        const requested=project,serial=++comparisonRequest;
+        const requested=project;
+        // A slow request must be allowed to complete. Replacing its serial
+        // every poll could discard every response indefinitely.
+        if(comparisonRequests.has(requested))return;
+        comparisonRequests.add(requested);
         try {
             const response=await fetch('/api/hub/progress?project_id='+
-                encodeURIComponent(requested),{cache:'no-store'});
+                encodeURIComponent(requested),{cache:'no-store',
+                    signal:AbortSignal.timeout(60000)});
             const body=await response.json();
             if(!response.ok)throw Error(body.error||'Progress series unavailable');
-            if(serial!==comparisonRequest||requested!==project)return;
+            if(requested!==project)return;
             comparisonData=body;
             comparisonProject=requested;
             comparisonError=null;
-            refreshComparisonKeepingViewport();
+            if(tab==='compare')refreshComparisonKeepingViewport();
         }catch(error){
-            if(serial!==comparisonRequest||requested!==project)return;
+            if(requested!==project)return;
             // A transient progress-request failure must not erase already
             // verified chart observations or the selected metrics.
             if(comparisonProject!==requested)comparisonData=null;
             comparisonProject=requested;
             comparisonError=String(error.message||error);
-            refreshComparisonKeepingViewport();
+            if(tab==='compare')refreshComparisonKeepingViewport();
+        }finally{
+            comparisonRequests.delete(requested);
         }
     }
     // Automatic comparison updates replace several panels and charts. Keep
@@ -3577,10 +3607,23 @@ document.addEventListener('DOMContentLoaded', () => {
                     :comparisonData?.ephemeral
                         ?'Live chart samples are held in memory only. Final summaries remain available.'
                         :'Bounded chart history is saved separately from the training registry. For detailed investigation export the complete project-owned job history.';
+        const freshness=runs.filter(run=>['running','stop_requested'].includes(run.job.status))
+            .map(run=>{
+                const latest=run.points.at(-1);
+                if(!latest)return hubJobLabel(run.job)+': no chart samples yet.';
+                const source=Date.parse(latest.source_modified_at);
+                const live=run.job.live_execution?.progress;
+                const lag=Number.isSafeInteger(live?.steps_completed)
+                    ?Math.max(0,live.steps_completed-latest.steps_completed):null;
+                return hubJobLabel(run.job)+': latest chart sample '+
+                    (Number.isFinite(source)?new Date(source).toLocaleTimeString():'unknown')+
+                    ' · '+latest.steps_completed.toLocaleString()+' steps'+
+                    (lag>0?' · '+lag.toLocaleString()+' steps behind live progress':'')+'.';
+            }).join(' ');
         feedback('hub-compare-notice',
             (state?.hub_observation_archive_issue
                 ?state.hub_observation_archive_issue+' '
-                :'')+(comparisonData?.evaluation_storage_warning||'')+' '+note);
+                :'')+(comparisonData?.evaluation_storage_warning||'')+' '+note+' '+freshness);
         const knownRoots=new Set(runs.map(r=>
             r.job.artifact_lineage_root_id||r.job.id));
         const warnings=[];
@@ -4378,16 +4421,21 @@ document.addEventListener('DOMContentLoaded', () => {
             toggles.className='hub-plot-toggles';
             const averageLabel=document.createElement('label');
             averageLabel.className='hub-plot-average-toggle';
-            averageLabel.title='Arithmetic mean of retained chart samples for each run, not weighted by elapsed time or steps.';
+            const throughput=key==='metric:environment_steps_per_second';
+            averageLabel.title=throughput
+                ?'Total completed steps divided by total elapsed seconds across retained intervals.'
+                :'Mean of retained samples (weighted when additive sample counts are available).';
             const average=document.createElement('input');
             average.type='checkbox';
             const averageId=project+'|'+key;
             average.checked=comparisonChartAverages.get(averageId)??
                 globalChartSettings().mean;
-            averageLabel.append(average,document.createTextNode(' Show sample mean'));
+            averageLabel.append(average,document.createTextNode(throughput?' Show elapsed-time mean':' Show sample mean'));
             const rollingLabel=document.createElement('label');
             rollingLabel.className='hub-plot-average-toggle';
-            rollingLabel.title='Mean of up to N observations containing this metric. Other metrics may be reported between observations; explicit segment breaks and progress resets restart the window.';
+            rollingLabel.title=throughput
+                ?'Steps divided by elapsed seconds across the latest N retained intervals, including zero-step intervals. Segment breaks restart the window.'
+                :'Mean of up to N observations containing this metric. Other metrics may be reported between observations; explicit segment breaks and progress resets restart the window.';
             const rolling=document.createElement('input');
             rolling.type='checkbox';
             const rollingId=project+'|'+key;
@@ -4396,7 +4444,7 @@ document.addEventListener('DOMContentLoaded', () => {
             rollingLabel.append(rolling,document.createTextNode(' Rolling mean'));
             const rollingSizeLabel=document.createElement('label');
             rollingSizeLabel.className='hub-plot-rolling-size-label';
-            rollingSizeLabel.textContent='Samples';
+            rollingSizeLabel.textContent=throughput?'Intervals':'Samples';
             const rollingSize=document.createElement('input');
             rollingSize.className='hub-plot-rolling-size';
             rollingSize.type='number';
@@ -4407,7 +4455,9 @@ document.addEventListener('DOMContentLoaded', () => {
                 globalChartSettings().samples);
             rollingSize.setAttribute('aria-label',
                 'Rolling mean sample count for '+key.slice(7));
-            rollingSize.title='Use the latest 2–256 consecutive retained samples. Early windows use fewer samples; older history may cover more updates because it is downsampled.';
+            rollingSize.title=throughput
+                ?'Use the latest 2–256 retained time intervals. Older history may cover longer intervals because it is downsampled.'
+                :'Use the latest 2–256 consecutive retained samples. Early windows use fewer samples; older history may cover more updates because it is downsampled.';
             rollingSizeLabel.append(rollingSize);
             const rollingControls=document.createElement('div');
             rollingControls.className='hub-plot-rolling-controls';
@@ -4607,16 +4657,28 @@ document.addEventListener('DOMContentLoaded', () => {
             ' by '+axisLabel.toLowerCase()+' for selected runs'+
             (discreteEvaluation
                 ?'; dashed guides connect only measured checkpoints; gaps are not evaluations':''));
-        const usable=p=>hubComparisonAxisValue(p,xKey)!==null&&
-            Number.isFinite(hubMetricValue(p,key))&&
-            (!discreteEvaluation||Boolean(p.evaluation_identity));
         const allSeries=runs.map(run=>({
             ...run,valid:hubComparisonPoints(run),
         }));
         // A Bees interval ratio/mean is a quotient of additive observations.
         // Never give a tiny interval the same weight as thousands of games.
-        const weightedSample=point=>point.metric_weights?.[genericKey]||null;
-        const weighted=allSeries.some(run=>run.valid.some(point=>weightedSample(point)));
+        const throughput=genericKey==='environment_steps_per_second'&&!discreteEvaluation;
+        const throughputWeights=new Map();
+        if(throughput)for(const run of allSeries)
+            for(const [point,weight] of hubThroughputWeights(run.valid))
+                throughputWeights.set(point,weight);
+        const weightedSample=point=>throughput
+            ?throughputWeights.get(point)||null
+            :point.metric_weights?.[genericKey]||null;
+        const pointValue=point=>{
+            if(!throughput)return hubMetricValue(point,key);
+            const weight=weightedSample(point);
+            return weight?weight.numerator/weight.denominator:null;
+        };
+        const usable=p=>hubComparisonAxisValue(p,xKey)!==null&&
+            Number.isFinite(pointValue(p))&&
+            (!discreteEvaluation||Boolean(p.evaluation_identity));
+        const weighted=throughput||allSeries.some(run=>run.valid.some(point=>weightedSample(point)));
         const meanFor=points=>{
             const valid=points.filter(usable);
             if(weighted) {
@@ -4624,7 +4686,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 if(!pairs.length||pairs.length!==valid.length)return null;
                 return pairs.reduce((sum,v)=>sum+v.numerator,0)/pairs.reduce((sum,v)=>sum+v.denominator,0);
             }
-            return valid.length?valid.reduce((sum,p)=>sum+hubMetricValue(p,key),0)/valid.length:null;
+            return valid.length?valid.reduce((sum,p)=>sum+pointValue(p),0)/valid.length:null;
         };
         const visible=run=>comparisonChartRunVisibility.get(
             project+'|'+key+'|'+run.job.id)!==false;
@@ -4642,7 +4704,7 @@ document.addEventListener('DOMContentLoaded', () => {
             swatch.className='hub-plot-legend-swatch';
             swatch.style.borderColor=run.color;
             const unit=units[0]||'';
-            const samples=run.valid.filter(usable).map(p=>hubMetricValue(p,key));
+            const samples=run.valid.filter(usable).map(p=>pointValue(p));
             const mean=meanFor(run.valid);
             const formatted=value=>unit==='ratio'
                 ?(value*100).toFixed(2)+'%'
@@ -4657,7 +4719,7 @@ document.addEventListener('DOMContentLoaded', () => {
                         .map(point=>hubEvaluationRuntimeLabel(displayIdentity.runtimeShas,
                             point.evaluation_identity?.runtime_sha256)))].join(', '):''):'')+
                 (showAverage&&mean!==null?' · mean '+formatted(mean):'')+
-                (showRolling?' · '+(weighted?'sample-weighted ':'')+'rolling up to '+rollingSamples+' intervals':'')));
+                (showRolling?' · '+(throughput?'elapsed-time-weighted ':weighted?'sample-weighted ':'')+'rolling up to '+rollingSamples+' intervals':'')));
             checkbox.addEventListener('change',()=>{
                 const visibilityKey=project+'|'+key+'|'+run.job.id;
                 if(checkbox.checked)comparisonChartRunVisibility.delete(visibilityKey);
@@ -4673,7 +4735,7 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         const values=series.flatMap(r=>r.valid
             .filter(usable)
-            .map(p=>({x:hubComparisonAxisValue(p,xKey),y:hubMetricValue(p,key)})));
+            .map(p=>({x:hubComparisonAxisValue(p,xKey),y:pointValue(p)})));
         if(!values.length) {
             node('text',{x:width/2,y:160,'text-anchor':'middle'},
                 series.length
@@ -4793,7 +4855,10 @@ document.addEventListener('DOMContentLoaded', () => {
                     if(point.break_before)reset();
                     // Metrics can be published less often than CPU/host telemetry.
                     // An unrelated observation is not a discontinuity for this series.
-                    if(!valid)continue;
+                    if(!valid) {
+                        if(throughput&&!point.evaluation_identity)reset();
+                        continue;
+                    }
                     if(lastStep!==null&&
                         (step<lastStep||!Number.isFinite(axis)||axis<lastAxis||
                          !weighted&&(step===lastStep||axis===lastAxis)))
@@ -4803,7 +4868,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     // N-sample mean must not restart at those boundaries:
                     // only invalid metrics, explicit segment breaks and
                     // non-increasing progress are discontinuities.
-                    const value=hubMetricValue(point,key);
+                    const value=pointValue(point);
                     const weight=weighted?weightedSample(point):{numerator:value,denominator:1};
                     if(!weight||!(weight.denominator>0)){reset();continue;}
                     samples.push(weight);
@@ -4815,7 +4880,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     // The first valid pair starts the rolling curve.
                     // While fewer than N samples exist, use the available
                     // consecutive samples and display their actual count.
-                    if(samples.length>=2) {
+                    if(samples.length>=(throughput?1:2)) {
                         const rollingValue=sum/denominatorSum;
                         rollingByPoint.set(point,{
                             value:rollingValue,count:samples.length,
@@ -4836,7 +4901,7 @@ document.addEventListener('DOMContentLoaded', () => {
                         node('path',{d:segment.map((point,i)=>
                             (i?'L':'M')+
                             x(hubComparisonAxisValue(point,xKey)).toFixed(1)+' '+
-                            y(hubMetricValue(point,key)).toFixed(1)).join(' '),
+                            y(pointValue(point)).toFixed(1)).join(' '),
                             fill:'none',stroke:run.color,
                             'stroke-width':2,'stroke-dasharray':'6 5',
                             class:'plot-evaluation-guide'});
@@ -4856,7 +4921,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 // visible even on saturated 100% and all-zero plots.
                 for(const point of recorded) {
                     const cx=x(hubComparisonAxisValue(point,xKey));
-                    const cy=y(hubMetricValue(point,key));
+                    const cy=y(pointValue(point));
                     const runtime=runtimeIndex(point);
                     // Distinct runtime shapes use the same run colour.
                     // Full fingerprint remains in the checkpoint inspector.
@@ -4878,11 +4943,11 @@ document.addEventListener('DOMContentLoaded', () => {
                 if(part.length>1)
                     node('path',{d:part.map((p,i)=>(i?'L':'M')+
                         x(hubComparisonAxisValue(p,xKey)).toFixed(1)+' '+
-                        y(hubMetricValue(p,key)).toFixed(1)).join(' '),
+                        y(pointValue(p)).toFixed(1)).join(' '),
                         stroke:run.color,class:'plot-line'});
                 else if(part.length===1&&!showPoints)
                     node('circle',{cx:x(hubComparisonAxisValue(part[0],xKey)),
-                        cy:y(hubMetricValue(part[0],key)),r:3.5,
+                        cy:y(pointValue(part[0])),r:3.5,
                         fill:run.color,class:'plot-point'});
                 part=[];
             };
@@ -4892,13 +4957,16 @@ document.addEventListener('DOMContentLoaded', () => {
                 // Connect consecutive *recorded values for this metric*, not
                 // adjacent multi-metric Hub observations. Missing values are
                 // not interpolated; explicit segment breaks remain separate.
-                if(!usable(point))continue;
-                if(previousX!==null&&currentX<=previousX)flush();
+                if(!usable(point)) {
+                    if(throughput&&!point.evaluation_identity){flush();previousX=null;}
+                    continue;
+                }
+                if(previousX!==null&&(currentX<previousX||(!throughput&&currentX===previousX)))flush();
                 previousX=currentX;
                 part.push(point);
                 if(showPoints)
                     node('circle',{cx:x(hubComparisonAxisValue(point,xKey)),
-                        cy:y(hubMetricValue(point,key)),
+                        cy:y(pointValue(point)),
                         r:3.5,fill:run.color,class:'plot-point'});
             }
             flush();
@@ -4914,8 +4982,8 @@ document.addEventListener('DOMContentLoaded', () => {
             run,
             points:run.valid.filter(usable).map(point=>({
                 point,cx:x(hubComparisonAxisValue(point,xKey)),
-                cy:y(hubMetricValue(point,key)),
-                value:hubMetricValue(point,key),
+                cy:y(pointValue(point)),
+                value:pointValue(point),
                 axis:hubComparisonAxisValue(point,xKey),
             })),
         }));
@@ -4933,7 +5001,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     configuration_name:run.job.configuration_name,x_axis:xKey,x_value:axis,
                     steps_completed:point.steps_completed,source_modified_at:point.source_modified_at,
                     segment_id:point.segment_id,break_before:Boolean(point.break_before),
-                    value,unit:point.metrics?.[genericKey]?.unit,
+                    value,unit:throughput?'rate':point.metrics?.[genericKey]?.unit,
                     numerator:weight?.numerator,denominator:weight?.denominator,
                     sample_mean:showAverage?summary?.mean:null,
                     rolling_mean:showRolling?rolling?.value:null,
@@ -5106,13 +5174,13 @@ document.addEventListener('DOMContentLoaded', () => {
                 }else line('Segment: '+(closest.point.segment_id||'unknown'));
                 const summary=stats.get(run);
                 if(showAverage&&summary?.mean!==null&&summary?.mean!==undefined)
-                    line('Sample mean: '+formattedValue(summary.mean));
+                    line((throughput?'Elapsed-time mean: ':'Sample mean: ')+formattedValue(summary.mean));
                 if(showRolling) {
                     const rolling=summary?.rollingByPoint.get(closest.point);
-                    line('Rolling mean ('+
-                        (rolling?.count||0)+' / '+rollingSamples+' samples): '+
+                    line((throughput?'Rolling throughput (':'Rolling mean (')+
+                        (rolling?.count||0)+' / '+rollingSamples+(throughput?' intervals): ':' samples): ')+
                         (rolling===undefined
-                            ?'Unavailable (needs 2 consecutive recorded samples)'
+                            ?'Unavailable (needs consecutive recorded samples)'
                             :formattedValue(rolling.value)));
                 }
                 return item;
@@ -12399,6 +12467,8 @@ document.addEventListener('DOMContentLoaded', () => {
     selectTab(tab);
     reload();
     setInterval(()=>{
+        // Chart polling is independent of the larger state/catalog refresh.
+        if(tab==='compare')loadComparison();
         reload();
         if(tab==='train')loadBeesControl();
         if(tab==='monitor'&&project==='bees')loadMonitorBees();

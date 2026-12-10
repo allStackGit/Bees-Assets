@@ -827,6 +827,9 @@ internal sealed class RlOneVsOneTrainingRuntimeGuard : MonoBehaviour
 {
     private Stage _stage;
     private bool _cameraInitialized;
+    private float _framedExtent;
+    private float _framedAspect;
+    private Vector2 _framedCenter;
 
     internal void Configure(Stage stage)
     {
@@ -863,15 +866,39 @@ internal sealed class RlOneVsOneTrainingRuntimeGuard : MonoBehaviour
             return;
         }
 
-        // Establish the visible training view exactly once. After initialization the camera is left
-        // alone so an operator can move or zoom it freely while observing training.
-        if (_cameraInitialized)
+        // Keep the existing initialization for non-observer training.
+        if (!RlOneVsOneTrainingBootstrap.ObserveRealtimeRequested)
         {
+            if (!_cameraInitialized)
+            {
+                _stage.Camera.orthographicSize = RlOneVsOneArenaMapSizeState.GetMapSize(_stage.PrimaryLevel) / 2f;
+                _stage.Camera.transform.position = new Vector3(0f, 0f, -10f);
+                _cameraInitialized = true;
+            }
             return;
         }
 
-        _stage.Camera.orthographicSize = RlOneVsOneArenaMapSizeState.GetMapSize(_stage.PrimaryLevel) / 2f;
-        _stage.Camera.transform.position = new Vector3(0f, 0f, -10f);
+        // A new episode can resize its arena, and the Editor Game View
+        // can change shape while playing. Fit both axes and the full border.
+        // Preserve manual pan/zoom until the arena or viewport changes.
+        Camera camera = _stage.Camera;
+        float aspect = camera.aspect;
+        if (aspect <= 0f || float.IsNaN(aspect) || float.IsInfinity(aspect))
+        {
+            return;
+        }
+        float extent = RlOneVsOneArenaMapSizeState.GetOuterMapHalfExtent(_stage.PrimaryLevel);
+        Vector2 center = _stage.PrimaryLevel.GetPosition();
+        if (_cameraInitialized && Mathf.Approximately(extent, _framedExtent) &&
+            Mathf.Approximately(aspect, _framedAspect) && center == _framedCenter)
+        {
+            return;
+        }
+        camera.orthographicSize = extent * 1.02f / Mathf.Min(1f, aspect);
+        camera.transform.position = new Vector3(center.x, center.y, -10f);
+        _framedExtent = extent;
+        _framedAspect = aspect;
+        _framedCenter = center;
         _cameraInitialized = true;
     }
 
