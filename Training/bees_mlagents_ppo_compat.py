@@ -6964,7 +6964,16 @@ def _poca_unique_team_rows(size, groups):
     representative = np.arange(size,dtype=np.int64)
     representative[candidates] = candidates[first[inverse]]
     keep = representative==np.arange(size)
-    return np.flatnonzero(keep),np.cumsum(keep,dtype=np.int64)[representative]-1
+    representatives = np.flatnonzero(keep)
+    inverse = np.cumsum(keep,dtype=np.int64)[representative]-1
+    # Direct row-major gather from the unique projected observations.
+    # Store only the representatives, with -1 for absent members.
+    members = np.full((len(representatives),len(groups)+1),-1,dtype=np.int64)
+    members[:,0] = representatives
+    for position,(rows,ids) in enumerate(groups,1):
+        chosen = keep[rows]
+        members[inverse[rows[chosen]],position] = ids[chosen]
+    return representatives,inverse,members
 
 
 def _poca_unique_group_action_rows(size, groups, unique_observations,
@@ -11794,7 +11803,34 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 result = encoder(None, values)
             return restore_members(result,indices,width)
 
+        # The value attention is permutation invariant; the action-
+        # conditioned baseline is not. Apply the same admission contract
+        # whether representatives are gathered before or after expansion.
+        def reusable_team_rows(reference, width):
+            if (graph_plan is not None or dedup_plan is None or obs
+                    or valid_rows is None or len(obs_only)!=len(valid_rows)+1
+                    or type(self) is not MultiAgentNetworkBody or self.use_lstm
+                    or reference.device.type!="cuda" or reference.dtype!=torch.float32
+                    or torch.onnx.is_in_onnx_export()):
+                return None
+            from mlagents.trainers.torch_entities.attention import ResidualSelfAttention
+            from mlagents.trainers.torch_entities.layers import LinearEncoder,LayerNorm
+            attention = self.self_attn
+            if (type(attention) is ResidualSelfAttention
+                    and type(self.linear_encoder) is LinearEncoder
+                    and type(attention.embedding_norm) is LayerNorm
+                    and type(attention.residual_norm) is LayerNorm
+                    and attention.max_num_ent in (None,width)
+                    and attention.attention.embedding_size==reference.shape[-1]
+                    and all(type(layer) is torch.nn.Linear and layer.bias is not None
+                            for layer in (attention.fc_q,attention.fc_k,attention.fc_v))):
+                return dedup_plan.get("team_rows")
+            return None
+
+        team_selection = None
+
         def project_unique_observations(mappings, member_rows):
+            nonlocal team_selection
             """Reuse the row-wise observation projection, not only its input encoding.
 
             Each exact observation has the same observation-only embedding
@@ -11844,6 +11880,24 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     batch_size if rows is None else len(rows))
                     for mapping, rows in zip(mappings, member_rows)):
                 return None
+            teams = reusable_team_rows(projected,len(member_rows))
+            if teams is not None:
+                # The authoritative CPU team plan refers to exactly these
+                # unique rows (the direct compact plan has identity focal
+                # mapping). Avoid materializing the duplicate teams at all.
+                import numpy as np
+                representatives,inverse,members = teams
+                # Reserve index zero as the inert absent-member embedding.
+                packed = transfer_tensor(torch.from_numpy(np.concatenate((
+                    representatives,inverse,members.reshape(-1)+1))),
+                    projected.device,non_blocking=True)
+                selected,team_inverse,member_ids = packed.split(
+                    (len(representatives),batch_size,members.size))
+                padded = torch.cat((projected.new_zeros((1,projected.shape[-1])),projected),dim=0)
+                result = padded.index_select(0,member_ids).reshape(
+                    len(representatives),len(member_rows),projected.shape[-1])
+                team_selection = (teams,selected,team_inverse)
+                return result
             compact = compact_dedup_members(projected,mappings,member_rows)
             if compact is not None:
                 values,indices = compact
@@ -11996,44 +12050,28 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         combined_mask = (self_attn_masks[0].contiguous() if len(self_attn_masks) == 1
                          else torch.cat(self_attn_masks, dim=1))
 
-        # Only the observation-only value is shared. The counterfactual
-        # baseline conditions on the focal ship and its teammates' actions
-        # and must keep every original row. Captures keep static shapes.
         team_rows = None
         team_inverse = None
         attention_batch_size = batch_size
-        if (graph_plan is None and dedup_plan is not None and not obs
-                and valid_rows is not None and len(obs_only)==len(valid_rows)+1
-                and type(self) is MultiAgentNetworkBody and not self.use_lstm
-                and encoded_entity.device.type=="cuda"
-                and not torch.onnx.is_in_onnx_export()):
-            from mlagents.trainers.torch_entities.attention import ResidualSelfAttention
-            from mlagents.trainers.torch_entities.layers import LinearEncoder,LayerNorm
-            attention = self.self_attn
-            if (type(attention) is ResidualSelfAttention
-                    and type(self.linear_encoder) is LinearEncoder
-                    and type(attention.embedding_norm) is LayerNorm
-                    and type(attention.residual_norm) is LayerNorm
-                    and attention.max_num_ent in (None,encoded_entity.shape[1])
-                    and attention.attention.embedding_size==encoded_entity.shape[-1]
-                    and encoded_entity.dtype==torch.float32
-                    and all(type(layer) is torch.nn.Linear and layer.bias is not None
-                            for layer in (attention.fc_q,attention.fc_k,attention.fc_v))):
-                team_rows = dedup_plan.get("team_rows")
-                if team_rows is not None:
-                    representatives,inverse = team_rows
-                    # One upload for the forward gather and inverse fanout.
-                    import numpy as np
-                    index = transfer_tensor(torch.from_numpy(
-                        np.concatenate((representatives,inverse))),
-                        encoded_entity.device,non_blocking=True)
-                    attention_batch_size = len(representatives)
-                    selected,team_inverse = index.split((attention_batch_size,batch_size))
-                    encoded_entity = encoded_entity.index_select(0,selected)
-                    combined_mask = combined_mask.index_select(0,selected)
-                    from bees_hub_live_metrics import record_critic_reuse
-                    record_critic_reuse("team_value",batch_size-attention_batch_size,
-                                        training=torch.is_grad_enabled())
+        if team_selection is not None:
+            team_rows,selected,team_inverse = team_selection
+            attention_batch_size = len(team_rows[0])
+        else:
+            team_rows = reusable_team_rows(encoded_entity,encoded_entity.shape[1])
+            if team_rows is not None:
+                representatives,inverse,_ = team_rows
+                import numpy as np
+                index = transfer_tensor(torch.from_numpy(
+                    np.concatenate((representatives,inverse))),
+                    encoded_entity.device,non_blocking=True)
+                attention_batch_size = len(representatives)
+                selected,team_inverse = index.split((attention_batch_size,batch_size))
+                encoded_entity = encoded_entity.index_select(0,selected)
+        if team_rows is not None:
+            combined_mask = combined_mask.index_select(0,selected)
+            from bees_hub_live_metrics import record_critic_reuse
+            record_critic_reuse("team_value",batch_size-attention_batch_size,
+                                training=torch.is_grad_enabled())
 
         # The vendor ResidualSelfAttention computes Q/K/V for every padded group slot,
         # even though padded keys are forced to -1e6 and padded queries are discarded
