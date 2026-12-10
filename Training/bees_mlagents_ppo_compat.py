@@ -12522,8 +12522,28 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         plan = getattr(trainer,"_bees_poca_next_cache",None)
         return (int(not plan[2].done())+int(not plan[3].done())) if plan else 0
 
+    def _retire_poca_next_cache(trainer, plan):
+        """Release an unusable preview, retaining only outstanding lane ownership."""
+        _,_,prepared_future,union = plan
+        prepared_future.cancel()
+        # A running numerical worker may be waiting for the union.
+        if prepared_future.cancelled():
+            union.cancel()
+        trainer._bees_poca_next_cache = (
+            (None,None,prepared_future,union)
+            if not prepared_future.done() or not union.done() else None
+        )
+
+    def _invalidate_poca_next_cache(trainer):
+        plan = getattr(trainer,"_bees_poca_next_cache",None)
+        if plan and plan[0] is not None:
+            _retire_poca_next_cache(trainer,plan)
+
     def _schedule_poca_next_cache(trainer):
         """Prepare one complete upcoming native update on an existing CPU lane."""
+        if _poca_profile_pending():
+            # This one-off synchronous update bypasses async cache admission.
+            return
         plan = getattr(trainer,"_bees_poca_next_cache",None)
         if plan is False:
             return
@@ -13020,6 +13040,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 valid = cohorts[identity]
             if not valid:
                 trajectory.mark_discarded()
+                _invalidate_poca_next_cache(trainer)
             return valid
 
         def flush_pending():
@@ -13052,6 +13073,11 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                         accepted[index] = trajectory.apply_consumption(
                             lag, delivered=False, ghost=False,
                         )
+            if not all(accepted):
+                # A rejected FIFO row makes the preview unusable. Release
+                # its metadata before draining more trajectories, rather
+                # than retaining an entire invalid batch until freeze.
+                _invalidate_poca_next_cache(trainer)
             current = [record for record, keep in zip(pending, accepted) if keep]
             buffers = [record[1] for record in current]
             prepared_value_input = _take_poca_value_input(trainer, buffers)
@@ -13197,16 +13223,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 if not prepared_future.done() or not union.done():
                     trainer._bees_poca_next_cache = (None,None,prepared_future,union)
             else:
-                # A running invalidated plan may finish on its original lane,
-                # but do not start a second preview until it has retired.
-                prepared_future.cancel()
-                # If numerical preparation is running, it may already
-                # be awaiting the union; only cancel a queued union when
-                # its consumer has also been canceled.
-                if prepared_future.cancelled():
-                    union.cancel()
-                if not prepared_future.done() or not union.done():
-                    trainer._bees_poca_next_cache = (None,None,prepared_future,union)
+                _retire_poca_next_cache(trainer,plan)
                 if parts is not None:
                     print("[Bees PPO lookahead] accepted prefix changed; using normal preparation",flush=True)
         trainer.update_buffer = AgentBuffer()
