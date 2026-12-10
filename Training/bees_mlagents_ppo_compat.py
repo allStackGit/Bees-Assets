@@ -2480,6 +2480,9 @@ def _poca_compact_group_action_cache(chunks,size,counts):
         for array,destination in table_spans():
             destination[:] = array
     return {"lookup":torch.from_numpy(lookup),
+            # The existing host lookup is also the exact action identity
+            # metadata for CPU minibatch planning. No action payload copy.
+            "lookup_cpu":lookup,
             "continuous":torch.from_numpy(continuous),
             "discrete":torch.from_numpy(discrete)}
 
@@ -6835,7 +6838,7 @@ def _poca_plan_from_presence(presence, indices, factions=None):
     }
 
 
-def _poca_dual_plan_source(cache, indices, device):
+def _poca_dual_plan_source(cache, indices, device, *, group_action_arrays=None):
     """Snapshot only immutable CPU metadata, never a device tensor or model."""
     source, local = _poca_resolve_forward_source(cache, indices, device)
     group = source.get("groupmate_obs")
@@ -6855,7 +6858,9 @@ def _poca_dual_plan_source(cache, indices, device):
             getattr(source["current_obs"][0], "weapon_index", None),
             bool(isinstance(group, _PocaPackedGroupObs)
                  and all(p is None or p.values is source["current_obs"][0]
-                         for field in group.fields for p in field)))
+                         for field in group.fields for p in field)),
+            (cache.get("compact_group_actions") or {}).get("lookup_cpu"),
+            indices,group_action_arrays)
 
 
 def _poca_unique_team_rows(size, groups):
@@ -6904,6 +6909,60 @@ def _poca_unique_team_rows(size, groups):
     return np.flatnonzero(keep),np.cumsum(keep,dtype=np.int64)[representative]-1
 
 
+def _poca_unique_group_action_rows(size, groups, unique_observations,
+                                   action_lookup, source_rows, action_arrays):
+    """Reuse only bit-identical observation/action pairs in the baseline.
+
+    Native PPO already has exact action table identities. For trajectory
+    value batches, verify duplicate actions against the original numerical
+    arrays. Never read back GPU actions to discover duplicates.
+    """
+    import numpy as np
+
+    total = sum(len(rows) for rows,_ in groups)
+    minimum = max(64,(total+3)//4)
+    if (total<128 or total-unique_observations<minimum
+            or (action_lookup is None and action_arrays is None)):
+        return None
+    width = len(groups)
+    source_rows = np.asarray(source_rows,dtype=np.int64)
+    if len(source_rows)!=size:
+        return None
+    observations = np.concatenate([ids for _,ids in groups])
+    destinations = np.concatenate([rows*width+i for i,(rows,_) in enumerate(groups)])
+    if action_lookup is not None:
+        if action_lookup.ndim!=2 or action_lookup.shape[0]<width:
+            return None
+        actions = np.concatenate([action_lookup[i,source_rows[rows]]
+                                  for i,(rows,_) in enumerate(groups)])
+        if (actions<=0).any() or observations.max(initial=0)>=2**32:
+            return None
+        keys = (observations.astype(np.uint64)<<np.uint64(32)) | actions.astype(np.uint64)
+        _,first,inverse = np.unique(keys,return_index=True,return_inverse=True)
+    else:
+        # The value lookahead already owns the padded, position-major
+        # numerical columns. Compare only repeated observations' actions.
+        if (len(action_arrays)!=2 or not all(isinstance(v,np.ndarray)
+                and v.ndim==3 and v.shape[0]==width and v.shape[2]==11
+                and v.shape[1]>source_rows.max(initial=-1) for v in action_arrays)
+                or action_arrays[0].dtype!=np.float32 or action_arrays[1].dtype!=np.int64):
+            return None
+        _,first,inverse = np.unique(observations,return_index=True,return_inverse=True)
+        repeated = np.arange(total)!=first[inverse]
+        left = destinations[repeated]
+        right = destinations[first[inverse[repeated]]]
+        for values in action_arrays:
+            a = values[left%width,source_rows[left//width]]
+            b = values[right%width,source_rows[right//width]]
+            if not np.array_equal(a.view(np.uint8),b.view(np.uint8)):
+                return None
+    if total-len(first)<minimum:
+        return None
+    # First select each pair, then fan its projection out to every original
+    # group position. Focal-conditioned baseline attention is still per row.
+    return destinations[first],observations[first],inverse,destinations
+
+
 def _poca_dual_input_plan(snapshot):
     """Construct exact packing/dedup indices without using either GPU."""
     import numpy as np
@@ -6911,6 +6970,7 @@ def _poca_dual_input_plan(snapshot):
     focal_ids = shared[0] if shared else None
     weapon_index = shared[1] if len(shared) > 1 else None
     common_backing = bool(shared[2]) if len(shared) > 2 else False
+    action_lookup,source_rows,action_arrays = shared[3:] if len(shared)==6 else (None,None,None)
     counts = counts[local]
     actor_plan = _poca_plan_from_presence(presence, local, factions)
     if weapon_index is not None:
@@ -6991,7 +7051,12 @@ def _poca_dual_input_plan(snapshot):
     plan["dedup"] = {
         "pools":tuple((p["position"],p["ids"]) for p in pools.values() if len(p["ids"])),
         "groups":groups,
-        "team_rows":_poca_unique_team_rows(len(local),groups) if common_backing else None,
+        "team_rows":(_poca_unique_team_rows(len(local),groups)
+                     if common_backing and packed_plan is not None else None),
+        "group_action_rows":(_poca_unique_group_action_rows(
+            len(local),groups,sum(len(p["all_ids"]) for p in pools.values()),
+            action_lookup,source_rows,action_arrays)
+            if common_backing and packed_plan is not None else None),
         "packed_entity_plan":packed_plan, "input_rows":input_rows, "unique_rows":offset,
     }
     return plan
@@ -7170,6 +7235,7 @@ def _poca_materialize_forward_plan(source, local, device, plan):
             "unique_obs": [unique], "current_inverse": torch.arange(n, device=device),
             "group_inverse": mappings, "packed_entity_plan": bind(packed_plan, features),
             "team_rows": dedup.get("team_rows"),
+            "group_action_rows":dedup.get("group_action_rows"),
             "valid_rows": [rows for rows,_ in dedup["groups"]],
             "input_rows": dedup["input_rows"], "unique_rows": dedup["unique_rows"],
         }
@@ -11713,22 +11779,41 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         if obs:
             obs_attn_mask = (shared_mask[:, len(obs_only):] if shared_mask is not None
                              else self._get_masks_from_nans(obs))
-            encoded_obs = encode_members(
-                obs,
-                valid_rows[: len(obs)],
-                (
-                    group_dedup_mappings[: len(obs)]
-                    if group_dedup_mappings is not None
-                    else None
-                ),
-            )
-            # Groupmate action flattening is a major small-kernel hotspot in
-            # ML-Agents 1.1.0: AgentAction.to_flat() one-hots every branch for
-            # every group position independently. Stack the group dimension first
-            # so each discrete branch needs one one-hot kernel, not one per agent.
-            encoded_tensor = torch.stack(encoded_obs, dim=1)
-            member_indices = projection_indices(valid_rows[:len(obs)], encoded_tensor)
-            encoded_tensor = select_members(encoded_tensor, member_indices)
+            pair_inverse = pair_destinations = None
+            pair_plan = (dedup_plan.get("group_action_rows")
+                         if graph_plan is None and dedup_plan is not None
+                         and len(obs)==len(valid_rows)
+                         and tuple(self.action_spec.discrete_branches)==BEES_DISCRETE_BRANCHES
+                         else None)
+            unique = None
+            if pair_plan is not None:
+                from mlagents.trainers.torch_entities.attention import EntityEmbedding
+                from mlagents.trainers.torch_entities.layers import LinearEncoder
+                encoder = self.obs_action_encoder
+                if (type(encoder) is EntityEmbedding and encoder.self_size==0
+                        and encoder.entity_num_max_elements<0
+                        and type(encoder.self_ent_encoder) is LinearEncoder
+                        and reference_members[0][0].device.type=="cuda"
+                        and not torch.onnx.is_in_onnx_export()):
+                    unique = dedup_unique_encoding()
+            if unique is not None:
+                import numpy as np
+                source,observations,inverse,destinations = pair_plan
+                packed = transfer_tensor(torch.from_numpy(np.concatenate(pair_plan)),
+                                         unique.device,non_blocking=True)
+                member_indices,observation_indices,pair_inverse,pair_destinations = packed.split(
+                    (len(source),len(observations),len(inverse),len(destinations)))
+                encoded_tensor = unique.index_select(0,observation_indices).unsqueeze(1)
+            else:
+                encoded_obs = encode_members(
+                    obs,valid_rows[:len(obs)],
+                    group_dedup_mappings[:len(obs)] if group_dedup_mappings is not None else None)
+                encoded_tensor = torch.stack(encoded_obs,dim=1)
+                member_indices = projection_indices(valid_rows[:len(obs)],encoded_tensor)
+                encoded_tensor = select_members(encoded_tensor,member_indices)
+            # Groupmate action flattening is a major small-kernel hotspot.
+            # The same one-hot operations now consume either unique pairs or
+            # the original member rows, preserving the action ABI.
             continuous_actions = select_members(torch.stack(
                 [action.continuous_tensor for action in actions],
                 dim=1,
@@ -11765,9 +11850,16 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 dim=2,
             )
             self_attn_masks.append(obs_attn_mask)
-            self_attn_inputs.append(project_members(
-                self.obs_action_encoder, f_inp, member_indices, len(obs)
-            ))
+            projected = project_members(self.obs_action_encoder,f_inp,
+                                        None if pair_inverse is not None else member_indices,len(obs))
+            if pair_inverse is not None:
+                rows = projected.squeeze(1).index_select(0,pair_inverse)
+                projected = rows.new_zeros((batch_size*len(obs),rows.shape[-1])).index_copy(
+                    0,pair_destinations,rows).reshape(batch_size,len(obs),rows.shape[-1])
+                from bees_hub_live_metrics import record_critic_reuse
+                record_critic_reuse("group_action_projection",len(pair_destinations)-len(source),
+                                    training=torch.is_grad_enabled())
+            self_attn_inputs.append(projected)
 
         if obs_only:
             obs_only_attn_mask = (shared_mask[:, :len(obs_only)] if shared_mask is not None
@@ -11849,9 +11941,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     selected,team_inverse = index.split((attention_batch_size,batch_size))
                     encoded_entity = encoded_entity.index_select(0,selected)
                     combined_mask = combined_mask.index_select(0,selected)
-                    from bees_hub_live_metrics import record_kernel_dispatch
-                    record_kernel_dispatch("poca_team_value_reuse",encoded_entity.device)
-                    _poca_record_timing("team_value_saved_rows",batch_size-attention_batch_size)
+                    from bees_hub_live_metrics import record_critic_reuse
+                    record_critic_reuse("team_value",batch_size-attention_batch_size,
+                                        training=torch.is_grad_enabled())
 
         # The vendor ResidualSelfAttention computes Q/K/V for every padded group slot,
         # even though padded keys are forced to -1e6 and padded queries are discarded
@@ -12336,7 +12428,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                           (indices[-rows:],torch.device("cuda",1))) if rows else ((indices,primary),)
             built = []
             for ids,device in selections:
-                snapshot = _poca_dual_plan_source(source,ids,device)
+                snapshot = _poca_dual_plan_source(source,ids,device,
+                    group_action_arrays=group_actions if not share else None)
                 plan = _poca_dual_input_plan(snapshot)
                 # The direct compact forward would gather this same union
                 # into pinned storage on the learner thread. Do that single

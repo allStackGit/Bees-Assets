@@ -44,6 +44,21 @@ _update_phases = {"cpu_preparation_seconds": 0.0,
 _completed_ppo = (0, 0, 0)
 _failed = False
 _kernel_dispatches = {}
+_critic_reuse_rows = {}
+
+
+def record_critic_reuse(name, saved_rows, *, training):
+    # Distinguish work removed in PPO from no-grad trajectory evaluation.
+    # Thread-local keys avoid a shared read/modify/write between owners.
+    key = (("ppo_" if training else "trajectory_")+name,threading.get_ident())
+    _critic_reuse_rows[key] = _critic_reuse_rows.get(key,0)+int(saved_rows)
+
+
+def critic_reuse_counts():
+    totals = {}
+    for (name,_),count in tuple(_critic_reuse_rows.items()):
+        totals[name] = totals.get(name,0)+count
+    return totals
 
 
 def record_kernel_dispatch(name, device):
@@ -251,6 +266,7 @@ def publish_ppo_update(seconds: float, materialize_seconds: float,
             and type(value) in (int, float) and math.isfinite(value)
         },
         "kernel_python_dispatches": kernel_dispatch_counts(),
+        "critic_reuse_saved_rows": critic_reuse_counts(),
         **{"total_" + key: value for key, value in _optimizer_work.items() if key in cache},
         **phases, **{"total_" + key: _update_phases[key] for key in phases}, **cache,
         **{"total_" + key: value for key, value in _secondary_work.items()},
