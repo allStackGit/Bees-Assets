@@ -7072,7 +7072,8 @@ class ExperimentHub {
         });
         // Initialize GPU admission only on a new, explicitly Bees-enrolled worker.
         // Existing/manual budgets and explicit empty bindings are never replaced.
-        if(machine.bootstrap_projects?.includes('bees')&&
+        if((machine.bootstrap_projects?.includes('bees')||
+            this.state.machine_software_requests?.[machine.id]?.includes('bees'))&&
             !machine.bees_gpu_inventory_initialized&&!machine.gpus?.length&&
             report.native_preflight_passed===true&&report.gpu_projects?.includes('bees_rollout')&&
             report.gpu_devices.length>0) {
@@ -8441,12 +8442,25 @@ class ExperimentHub {
                         job.project_id==='bees_native'&&host.design_catalog?.bees_native?.docker_gpu_start===true)continue;
                     const proof=job.gpu_qualification;
                     if(proof?.lease_id===job.lease_id) {
-                        if(proof.current||proof.status==='requested'&&!proof.automation_paused)continue;
+                        // A verified proof can temporarily lose freshness while
+                        // the same enrolled agent reconnects. Let the existing
+                        // heartbeat/lease barrier recover it without retrying.
+                        if(proof.status==='verified'||proof.status==='requested'&&!proof.automation_paused)continue;
                         failedProof=job;break;
                     }
                     const lease=snapshot.reservations.find(l=>l.id===job.lease_id);
-                    if(!gpuProbeBlock(job,lease,host))
-                        this.requestGpuQualification({job_id:job.id,confirm_qualify:true});
+                    if(!gpuProbeBlock(job,lease,host)) {
+                        try {this.requestGpuQualification({job_id:job.id,confirm_qualify:true});}
+                        catch(error) {
+                            // A receipt may expire between the two snapshots.
+                            // Keep the authorization pending; no new Start was issued.
+                            if(!gpuProbeBlock(job,this.snapshot().reservations.find(l=>l.id===job.lease_id),
+                                this.snapshot().machines.find(m=>m.id===job.assigned_machine_id))) {
+                                halt('needs_review','Could not request GPU proof: '+String(error.message||error).slice(0,140));
+                                failedProof=job;break;
+                            }
+                        }
+                    }
                 }
                 if(failedProof) {
                     halt('needs_review','GPU qualification needs review on '+failedProof.assigned_machine_id+': '+

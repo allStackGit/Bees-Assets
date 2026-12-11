@@ -768,7 +768,10 @@ async function apply(root,envFile,previous,changes,confirmReplacement=null,rollo
     }
     let beesActivation=null;
     if(changes.bees) {
-        if(selected.has('bees_native')||localEnv.EXPERIMENT_HUB_BEES_ASSETS_ROOT||localEnv.EXPERIMENT_HUB_BEES_ADDON_ROLES)
+        const managedUnityRoot=path.join(root,'Software','BeesUnity');
+        if(selected.has('bees_native')||localEnv.EXPERIMENT_HUB_BEES_ASSETS_ROOT||localEnv.EXPERIMENT_HUB_BEES_ADDON_ROLES||
+            Object.keys(localEnv).some(key=>key.startsWith('EXPERIMENT_HUB_BEES_WAN_SSH_'))||
+            localEnv.EXPERIMENT_HUB_BEES_WORKER_INSTALL_ROOT&&localEnv.EXPERIMENT_HUB_BEES_WORKER_INSTALL_ROOT!==managedUnityRoot)
             throw Error('Existing locally owned Bees installation requires local approval.');
         const credential=rolloutKeys.bees;
         if(!credential||!HASH.test(credential.key||'')||!HASH.test(credential.releaseSha||'')||
@@ -783,7 +786,7 @@ async function apply(root,envFile,previous,changes,confirmReplacement=null,rollo
             if(fs.readFileSync(target,'utf8').trim()!==credential.key)
                 throw Error('Existing Bees rollout key differs; refusing silent rotation.');
         }else save(target,credential.key+'\n');
-        const installRoot=path.join(root,'Software','BeesUnity');
+        const installRoot=managedUnityRoot;
         const installer=path.join(__dirname,'bees_hub_worker_install.py');
         const marker=path.join(installRoot,'current.json');
         const receipt=JSON.parse(exec(runtime.python,['-B',installer,'install','--root',installRoot,
