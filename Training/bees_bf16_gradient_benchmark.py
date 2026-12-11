@@ -19,10 +19,14 @@ def main():
     args = parser.parse_args()
     if args.repeats < 3:
         parser.error("--repeats must be at least 3")
+    import os
     import torch
-    from bees_mlagents_structured_policy import _small_mlp_parameter_gradients
     if not torch.cuda.is_available():
         raise RuntimeError("A ROCm/CUDA device is required.")
+    # The native launcher enables this before importing the policy module.
+    # Standalone qualification must enable the same kernel definitions.
+    os.environ["BEES_PACKED_ATTENTION_TRITON"] = "1"
+    from bees_mlagents_structured_policy import _small_mlp_parameter_gradients
     device = torch.device("cuda",args.device)
     torch.cuda.set_device(device)
     torch.manual_seed(321)
