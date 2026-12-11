@@ -228,7 +228,15 @@ def install_checkpoint_publisher():
             else:
                 if exported.is_symlink() or not exported.is_file():
                     raise RuntimeError("Completed checkpoint lacks an ONNX export.")
-                shutil.copyfile(exported, model)
+                if os.environ.get("BEES_NATIVE_CHECKPOINT_STORAGE") == "1":
+                    # The native saver publishes by atomic replacement, so
+                    # same-step final saves cannot overwrite a queued inode.
+                    try:
+                        os.link(exported, model)
+                    except OSError:
+                        shutil.copyfile(exported, model)
+                else:
+                    shutil.copyfile(exported, model)
             if not model.is_file() or model.is_symlink() or model.stat().st_size < 1:
                 raise RuntimeError("Empty Bees checkpoint export.")
             sha = digest(model)

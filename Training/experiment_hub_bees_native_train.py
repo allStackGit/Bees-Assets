@@ -653,6 +653,17 @@ def stage_parent_checkpoint(root: Path, job: dict) -> bool:
         ):
             item = temporary / Path(receipt[field]).relative_to(source)
             require_file(item, job[digest])
+        # ML-Agents persists absolute checkpoint filenames in this status
+        # file. The new job must never prune a historical parent's exports.
+        # ELO, curriculum and metadata remain unchanged.
+        status = temporary / "training_status.json"
+        if status.is_file():
+            state = json.loads(status.read_text(encoding="utf-8"))
+            for value in state.values():
+                if isinstance(value, dict):
+                    value.pop("checkpoints", None)
+                    value.pop("final_checkpoint", None)
+            status.write_text(json.dumps(state, indent=4), encoding="utf-8")
         target.parent.mkdir(mode=0o700, parents=True, exist_ok=False)
         os.replace(temporary, target)
         print("[Bees native Hub] Verified checkpoint continuation staging in "+
@@ -1895,6 +1906,7 @@ def main():
         *(["--env-args",*environment_args] if environment_args else []),
     ]
     child_env = os.environ.copy()
+    child_env["BEES_NATIVE_CHECKPOINT_STORAGE"] = "1"
     child_env.pop('BEES_WAN_TAILNET_BIND', None)
     if native_wan and job.get('wan_tailnet_host'):
         child_env['BEES_WAN_TAILNET_BIND'] = job['wan_tailnet_host']

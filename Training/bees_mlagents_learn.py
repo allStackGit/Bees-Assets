@@ -24,6 +24,7 @@ import json
 import logging
 import os
 import re
+import shutil
 from pathlib import Path
 import signal
 import sys
@@ -1898,6 +1899,94 @@ def _handle_model_snapshot_request(trainer, request_path: Path, response_path: P
     return True
 
 
+def _install_native_checkpoint_storage():
+    """Write one optimizer archive; keep recovery and policy history separate.
+
+    Only the Hub's private native learner opts in. Versioned files are
+    published by rename, never modified in place, so queued evaluations and
+    sealed job archives can safely share their immutable inode.
+    """
+    if os.environ.get("BEES_NATIVE_CHECKPOINT_STORAGE") != "1":
+        return None
+    from mlagents.trainers.model_saver.torch_model_saver import TorchModelSaver
+    from mlagents.trainers.policy.checkpoint_manager import ModelCheckpointManager
+    from mlagents.torch_utils import torch
+
+    original_save = TorchModelSaver.save_checkpoint
+    original_final = TorchModelSaver.copy_final_model
+    numbered = re.compile(r"BeesRL1v1-([0-9]+)\.pt")
+
+    def link_or_copy(source, destination):
+        try:
+            os.link(source, destination)
+        except OSError:
+            # Filesystems without hard links retain the ordinary copy path.
+            shutil.copyfile(source, destination)
+
+    def save(self, behavior_name, step):
+        if behavior_name != "BeesRL1v1":
+            return original_save(self, behavior_name, step)
+        root = Path(self.model_path)
+        root.mkdir(parents=True, exist_ok=True)
+        name = f"{behavior_name}-{step}"
+        optimizer = root / (name + ".pt")
+        policy = root / (name + ".onnx")
+        with tempfile.TemporaryDirectory(prefix=".checkpoint-", dir=root) as scratch:
+            scratch = Path(scratch)
+            staged_optimizer = scratch / optimizer.name
+            staged_policy = scratch / policy.name
+            state = {name: module.state_dict() for name, module in self.modules.items()}
+            torch.save(state, str(staged_optimizer))
+            self.export(str(scratch / name), behavior_name)
+            if not staged_policy.is_file() or staged_policy.stat().st_size == 0:
+                raise RuntimeError("Bees checkpoint export is missing")
+            canonical = scratch / "checkpoint.pt"
+            link_or_copy(staged_optimizer, canonical)
+            # Save/export failures leave the preceding recovery state intact.
+            # Replacements also protect readers holding the previous inode.
+            os.replace(staged_policy, policy)
+            os.replace(staged_optimizer, optimizer)
+            os.replace(canonical, root / "checkpoint.pt")
+
+        # ML-Agents can save twice at one step (interval and final). Its
+        # retention queue must not later unlink the replacement at that path.
+        rows = ModelCheckpointManager.get_checkpoints(behavior_name)
+        rows[:] = [row for row in rows if
+                   int(row["steps"]) != int(step)]
+
+        # Keep the newest two complete optimizer checkpoints for local
+        # recovery. The separate ONNX policy history retains its configured
+        # ML-Agents cadence/window, and evaluation snapshots own their paths.
+        candidates = []
+        for p in root.iterdir():
+            match = numbered.fullmatch(p.name)
+            if match and p.is_file() and not p.is_symlink():
+                candidates.append((int(match.group(1)), p))
+        for _, p in sorted(candidates, reverse=True)[2:]:
+            p.unlink()
+        return str(policy), [str(optimizer)]
+
+    def final(self, source_nn_path):
+        source = Path(source_nn_path)
+        if source.parent != Path(self.model_path) or not re.fullmatch(
+                r"BeesRL1v1-[0-9]+\.onnx", source.name):
+            return original_final(self, source_nn_path)
+        target = Path(str(self.model_path) + ".onnx")
+        with tempfile.TemporaryDirectory(prefix=".final-model-", dir=target.parent) as scratch:
+            staged = Path(scratch) / target.name
+            link_or_copy(source, staged)
+            os.replace(staged, target)
+
+    TorchModelSaver.save_checkpoint = save
+    TorchModelSaver.copy_final_model = final
+
+    def restore():
+        TorchModelSaver.save_checkpoint = original_save
+        TorchModelSaver.copy_final_model = original_final
+
+    return restore
+
+
 def _install_model_snapshot_requests():
     """Service bundle snapshot requests from the trainer thread without stopping training."""
 
@@ -2213,6 +2302,7 @@ def main() -> None:
     )
     original_maybe_save_model = _install_model_snapshot_requests()
     from bees_hub_checkpoint_evaluation import install_checkpoint_publisher
+    checkpoint_storage = _install_native_checkpoint_storage()
     checkpoint_publisher = install_checkpoint_publisher()
     original_trainer_advance = _install_managed_learner_progress_marker()
     torch_utils.torch.load = device_safe_torch_load
@@ -2233,6 +2323,8 @@ def main() -> None:
             signal.signal(signal.SIGBREAK, previous_sigbreak_handler)
         if checkpoint_publisher is not None:
             checkpoint_publisher()
+        if checkpoint_storage is not None:
+            checkpoint_storage()
         if original_maybe_save_model is not None:
             from mlagents.trainers.trainer.rl_trainer import RLTrainer
             RLTrainer._maybe_save_model = original_maybe_save_model
