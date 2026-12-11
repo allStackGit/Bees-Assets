@@ -230,7 +230,7 @@ function boundedReport(value) {
     const devices=value.gpu_devices==null?[]:value.gpu_devices;
     if(!['none','amdgpu-sysfs-v1','nvidia-smi-v1'].includes(gpuSource)||
         (gpuSource==='amdgpu-sysfs-v1'&&value.platform!=='linux')||
-        (gpuSource==='nvidia-smi-v1'&&value.platform!=='win32')||
+        (gpuSource==='nvidia-smi-v1'&&!['linux','win32'].includes(value.platform))||
         !Array.isArray(devices)||devices.length>32||
         (gpuSource==='none'&&devices.length)||
         devices.some(g=>!object(g)||!PCI.test(String(g.pci_address||''))||

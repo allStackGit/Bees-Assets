@@ -3,12 +3,16 @@
 
 // ExecStartPre runs in the same device cgroup as the trusted workload.
 const {execFileSync}=require('node:child_process');
-const {resolveRocmDevices,deviceIdentity}=require('./experiment_hub_linux_gpu_devices');
+const {resolveGpuDevices,deviceIdentity}=require('./experiment_hub_linux_gpu_devices');
 const {probe,canOpen}=require('./experiment_hub_linux_gpu_probe');
 
 function verify(argv) {
     let bindings,expected,executable,args;
-    if(argv[0]==='--multi') {
+    if(argv[0]==='--cuda') {
+        const [,id,pci,vramMb,uuid,hash,program,...rest]=argv;
+        bindings=[{id,pci_address:pci,vram_mb:Number(vramMb),cuda_uuid:uuid}];
+        expected=hash;executable=program;args=rest;
+    }else if(argv[0]==='--multi') {
         const count=Number(argv[1]);
         if(!Number.isSafeInteger(count)||count<2||count>8||
             argv.length<2+3*count+2)
@@ -23,7 +27,7 @@ function verify(argv) {
         bindings=[{id,pci_address:pci,vram_mb:Number(vramMb)}];
         expected=hash;executable=program;args=rest;
     }
-    const plan=resolveRocmDevices(bindings);
+    const plan=resolveGpuDevices(bindings);
     if(deviceIdentity(plan)!==expected)
         throw Error('GPU topology changed before native workload startup.');
     let access;
@@ -31,7 +35,7 @@ function verify(argv) {
         // The supervisor has already checked denial using the excluded
         // peers, or by withholding the only render node in a control unit.
         access=probe(plan.kfd.node,plan.selected[0].node,
-            ...plan.unselected.map(device=>device.node));
+            ...plan.unselected.map(device=>device.node).sort());
     }else{
         // Each member already passed its own separately restricted
         // allow/deny preflight. The combined service must open every
@@ -65,7 +69,7 @@ function verify(argv) {
     if(!Array.isArray(result?.pci_addresses)||
         result.pci_addresses.length!==bindings.length||
         result.pci_addresses.some((pci,i)=>pci!==bindings[i].pci_address))
-        throw Error('Adapter HIP runtime did not expose exactly the leased ROCm GPU set.');
+        throw Error('Adapter runtime did not expose exactly the leased GPU set.');
     // Never accept device inventory alone as evidence of a working
     // runtime or kernel-filtered owner. Verifier also runs a tiny compute
     // sample on every physical GPU before training begins.

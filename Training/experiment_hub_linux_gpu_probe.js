@@ -15,12 +15,14 @@ function canOpen(device) {
 }
 function probe(kfd,allowed,...denied) {
     const denySelected=allowed==='--deny-selected';
-    if(kfd!=='/dev/kfd'||(denySelected?denied.length!==1:!RENDER.test(allowed))||
+    const cuda=kfd==='/dev/nvidiactl';
+    const device=cuda?/^\/dev\/nvidia(?:0|[1-9][0-9]{0,2})$/:RENDER;
+    if((!cuda&&kfd!=='/dev/kfd')||(denySelected?denied.length!==1:!device.test(allowed))||
         denied.length>31||new Set(denied).size!==denied.length||
-        denied.some(node=>!RENDER.test(node)||node===allowed))
+        denied.some(node=>!device.test(node)||node===allowed))
         throw Error('Invalid trusted Linux GPU probe devices.');
     const result={kfd,allowed,denied,
-        kfd_access:canOpen(kfd),
+        kfd_access:canOpen(kfd)&&(!cuda||canOpen('/dev/nvidia-uvm')),
         allowed_access:denySelected?null:canOpen(allowed),
         denied_access:denied.map(canOpen)};
     if(!result.kfd_access||(!denySelected&&!result.allowed_access)||result.denied_access.some(Boolean))

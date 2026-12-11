@@ -264,7 +264,8 @@ function createBeesAdapters(approvedBeesRelease) {
             ...beesTrainingArchive(),
             enableWindowsCuda:process.platform==='win32'&&
                 process.env.EXPERIMENT_HUB_BEES_WAN_CUDA==='1',
-            enableLinuxRocm:process.env.EXPERIMENT_HUB_BEES_WAN_ROCM!=='0',
+            enableLinuxCuda:process.platform==='linux'&&process.env.EXPERIMENT_HUB_BEES_WAN_CUDA==='1',
+            enableLinuxRocm:process.env.EXPERIMENT_HUB_BEES_WAN_ROCM!=='0'&&process.env.EXPERIMENT_HUB_BEES_WAN_CUDA!=='1',
             directForward:directIp?{tailnetIp:directIp,learnerMachineId:directLearner}:null,
             sshForward:sshEnabled?{
                 learnerMachineId:required('EXPERIMENT_HUB_BEES_WAN_LEARNER_MACHINE'),

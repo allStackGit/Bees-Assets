@@ -101,11 +101,59 @@ function resolveRocmDevices(bindings,options={}) {
         ],
     };
 }
+// NVIDIA kernel metadata is available inside the same restrictive cgroup;
+// nvidia-smi is not, because it may attempt to open an excluded device.
+const CUDA_UUID=/^GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+function resolveCudaDevices(bindings,{fsApi=fs}={}) {
+    if(!Array.isArray(bindings)||bindings.length!==1||
+        !GPU_ID.test(String(bindings[0]?.id||''))||
+        !PCI.test(String(bindings[0]?.pci_address||''))||
+        !CUDA_UUID.test(String(bindings[0]?.cuda_uuid||''))||
+        !Number.isSafeInteger(bindings[0].vram_mb)||bindings[0].vram_mb<1)
+        throw Error('CUDA requires one exclusive PCI/UUID lease.');
+    const b=bindings[0],root='/proc/driver/nvidia/gpus';
+    const names=fsApi.readdirSync(root);
+    if(!names.length||names.length>32||names.some(p=>!PCI.test(p)))
+        throw Error('Unsupported NVIDIA kernel GPU inventory.');
+    const kfd={node:'/dev/nvidiactl',...characterDevice(fsApi,'/dev/nvidiactl')};
+    const shared=[{node:'/dev/nvidia-uvm',...characterDevice(fsApi,'/dev/nvidia-uvm')}];
+    const devices=names.map(pci=>{
+        const info=fsApi.readFileSync(path.join(root,pci,'information'),'utf8');
+        if(info.length>8192)throw Error('Unbounded NVIDIA GPU metadata.');
+        const uuid=/^GPU UUID:\s*(GPU-[0-9a-f-]+)\s*$/im.exec(info)?.[1];
+        const minor=Number(/^Device Minor:\s*([0-9]+)\s*$/m.exec(info)?.[1]);
+        if(!CUDA_UUID.test(uuid||'')||!Number.isSafeInteger(minor)||minor<0||minor>255)
+            throw Error('Missing NVIDIA physical UUID or device minor.');
+        const node='/dev/nvidia'+minor;
+        const dev=characterDevice(fsApi,node);
+        if(dev.major!==195||dev.minor!==minor)
+            throw Error('NVIDIA GPU character device differs from kernel identity.');
+        return {pci_address:pci,cuda_uuid:uuid,node,...dev};
+    });
+    const gpuNodes=fsApi.readdirSync('/dev').filter(name=>/^nvidia[0-9]+$/.test(name));
+    if(new Set(devices.map(g=>g.node)).size!==devices.length||
+        new Set(devices.map(g=>g.cuda_uuid.toLowerCase())).size!==devices.length||
+        gpuNodes.length!==devices.length||gpuNodes.some(name=>!devices.some(g=>g.node==='/dev/'+name)))
+        throw Error('Ambiguous NVIDIA device inventory; refusing GPU access.');
+    const chosen=devices.find(g=>g.pci_address===b.pci_address&&
+        g.cuda_uuid.toLowerCase()===b.cuda_uuid.toLowerCase());
+    if(!chosen)throw Error('NVIDIA device no longer matches the leased PCI/UUID.');
+    return {kfd,shared,cuda:true,selected:[{...b,...chosen}],
+        unselected:devices.filter(g=>g!==chosen),device_properties:[
+            'DevicePolicy=closed',...([kfd,...shared,chosen].map(g=>'DeviceAllow='+g.node+' rw')),
+        ]};
+}
+function resolveGpuDevices(bindings,options={}) {
+    return bindings.some(b=>b?.cuda_uuid!==undefined)
+        ?resolveCudaDevices(bindings,options):resolveRocmDevices(bindings,options);
+}
 function deviceIdentity(plan) {
     const identity=device=>[device.pci_address||null,device.node,device.major,device.minor];
     return require('node:crypto').createHash('sha256').update(JSON.stringify([
         identity(plan.kfd),plan.selected.map(identity),
         plan.unselected.map(identity).sort((a,b)=>a[1].localeCompare(b[1])),
+        ...(plan.cuda?[plan.shared.map(identity),plan.selected.map(g=>g.cuda_uuid.toLowerCase()),
+            plan.unselected.map(g=>[g.pci_address,g.cuda_uuid.toLowerCase()]).sort()]:[]),
     ])).digest('hex');
 }
-module.exports={resolveRocmDevices,majorMinor,deviceIdentity};
+module.exports={resolveRocmDevices,resolveCudaDevices,resolveGpuDevices,majorMinor,deviceIdentity};

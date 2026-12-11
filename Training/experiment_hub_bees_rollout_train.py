@@ -238,14 +238,12 @@ def inspect_job(filename: Path) -> dict:
             job["expected_gpu_pci"],
         ):
             raise ValueError("Bees WAN CUDA/ROCm actor requires a physical GPU lease.")
-        if os.name == "nt":
+        if os.name == "nt" or job["expected_gpu_cuda_uuid"] is not None:
             if not isinstance(job["expected_gpu_cuda_uuid"], str) or not re.fullmatch(
                 r"GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}",
                 job["expected_gpu_cuda_uuid"], re.IGNORECASE,
             ):
-                raise ValueError("Windows CUDA simulation needs the exact leased device UUID.")
-        elif job["expected_gpu_cuda_uuid"] is not None:
-            raise ValueError("Linux ROCm actor cannot claim a Windows CUDA UUID.")
+                raise ValueError("CUDA simulation needs the exact leased device UUID.")
     elif (job["expected_gpu_pci"] is not None or
           job["expected_gpu_cuda_uuid"] is not None):
         raise ValueError("Bees CPU-only actor cannot claim GPU resources.")
@@ -299,6 +297,9 @@ def main(argv=None) -> int:
                 torch.cuda.device_count() != 1
             ):
                 raise RuntimeError("Windows Bees CUDA actor cannot see exactly its leased GPU.")
+        elif job["expected_gpu_cuda_uuid"] is not None:
+            from experiment_hub_bees_cuda_verify import verify_runtime_device
+            verify_runtime_device(job["expected_gpu_pci"], job["expected_gpu_cuda_uuid"])
         else:
             from experiment_hub_tinybrains_rocm_verify import verify_runtime_device
             verify_runtime_device(job["expected_gpu_pci"])

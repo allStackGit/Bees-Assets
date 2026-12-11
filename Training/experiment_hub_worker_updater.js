@@ -636,8 +636,8 @@ function prepareBeesPython(root) {
         UV_CACHE_DIR:path.join(root,'Tooling','Cache'),UV_NO_CONFIG:'1',UV_NO_PROGRESS:'1'};
     const backends=[];
     try {
-        if(windows&&discoverNvidiaGpus().length)backends.push('cu128');
         if(!windows&&fs.existsSync('/dev/kfd')&&discoverAmdGpus().length)backends.push('rocm6.4');
+        if(discoverNvidiaGpus().length)backends.push('cu128');
     }catch(error){console.warn('Bees GPU inventory: '+error.message);}
     backends.push('cpu');
     for(const backend of backends) {

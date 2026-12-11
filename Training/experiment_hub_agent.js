@@ -76,11 +76,13 @@ function observations(machineId) {
     const platform=os.platform();
     // Missing or temporarily unreadable GPU telemetry blocks new GPU
     // claims, but must not disconnect healthy CPU-only native services.
-    let gpus=[];
-    if(platform==='linux') {
+    let gpus=[],gpuSource='none';
+    if(platform==='linux'&&process.env.EXPERIMENT_HUB_BEES_WAN_CUDA!=='1') {
+        gpuSource='amdgpu-sysfs-v1';
         try{gpus=discoverAmdGpus();}
         catch{gpus=[];}
-    }else if(platform==='win32') {
+    }else if(platform==='win32'||platform==='linux') {
+        gpuSource='nvidia-smi-v1';
         try{gpus=discoverNvidiaGpus();}
         catch(error){
             gpus=[];
@@ -96,8 +98,7 @@ function observations(machineId) {
         platform,
         execution:inspectHost(),
         // Both inventories are physical observations, not execution quotas.
-        gpu_inventory_source:platform==='linux'?'amdgpu-sysfs-v1':
-            platform==='win32'?'nvidia-smi-v1':'none',
+        gpu_inventory_source:gpuSource,
         gpu_devices:gpus,
     };
 }
