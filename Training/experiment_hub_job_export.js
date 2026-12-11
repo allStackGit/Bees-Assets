@@ -163,6 +163,30 @@ class JobExporter {
         this.pythonExecutable=pythonExecutable;
         this.sessions=new Map();
     }
+    reapExpiredExports() {
+        // Completed export sessions normally expire by timer. A restart loses
+        // those timers. Reap only old, private, unredirected export directories
+        // not owned by a live session in this coordinator.
+        const active=new Set([...this.sessions.values()].map(item=>item.dir));
+        const cutoff=Date.now()-KEEP_MS;
+        for(const entry of fs.readdirSync(this.dataRoot,{withFileTypes:true})) {
+            if(!entry.isDirectory()||!/^job-export-[A-Za-z0-9]{6}$/.test(entry.name))continue;
+            const dir=path.join(this.dataRoot,entry.name);
+            if(active.has(dir)||trustedRoot(dir)!==dir)continue;
+            try {
+                const stat=fs.lstatSync(dir);
+                if(stat.mtimeMs>=cutoff)continue;
+                // Directory mtime can precede ongoing writes to a ZIP part.
+                // Require every direct child to be old and a regular file.
+                const children=fs.readdirSync(dir,{withFileTypes:true});
+                if(children.some(child=>!child.isFile()||
+                    fs.lstatSync(path.join(dir,child.name)).mtimeMs>=cutoff))continue;
+                fs.rmSync(dir,{recursive:true,force:true});
+            }catch(error) {
+                console.warn('[hub-export] Could not reap expired export: '+String(error.message||error).slice(0,180));
+            }
+        }
+    }
     start(value) {
         if(!value||typeof value!=='object'||Array.isArray(value)||
             Object.keys(value).some(key=>![
@@ -183,6 +207,7 @@ class JobExporter {
             throw Error('Choose distinct managed jobs and valid metric names (up to 64 KiB).');
         if([...this.sessions.values()].some(item=>item.status==='preparing'))
             throw Error('Another complete job export is already in progress.');
+        this.reapExpiredExports();
         const project=value.project_id;
         const legacy=project==='bees'&&this.legacyBees;
         const configured=legacy?null:loadRoots(this.dataRoot);

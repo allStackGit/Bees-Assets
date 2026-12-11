@@ -491,7 +491,7 @@ LOCAL_TO_WAN_CONTINUATION = True
 
 
 def stage_parent_checkpoint(root: Path, job: dict) -> bool:
-    """Resume by copying an immutable parent ML-Agents state into this job.
+    """Resume from a private copy of the parent ML-Agents optimizer state.
 
     Each Hub job gets a distinct private artifact owner; the ML-Agents run ID
     remains the initial lineage ID so its checkpoint is a real optimizer
@@ -596,6 +596,30 @@ def stage_parent_checkpoint(root: Path, job: dict) -> bool:
         require_file(item, job[digest])
         if item.resolve() != item:
             raise ValueError("Parent Bees checkpoint has a redirected path component.")
+    # ML-Agents resumes from checkpoint.pt, not its historical numbered
+    # exports. Keep the parent boundary pair for final-model/recovery checks;
+    # older exports remain owned by the jobs that produced them. Never link
+    # mutable files into a new training job.
+    behavior = source / "BeesRL1v1"
+    boundary = f"BeesRL1v1-{checkpoint_step}"
+    for extension in (".pt", ".onnx"):
+        item = behavior / (boundary + extension)
+        if item.is_symlink() or not item.is_file() or item.resolve() != item:
+            raise ValueError("Parent Bees checkpoint boundary pair is missing or redirected.")
+    if sha256_file(behavior / (boundary + ".onnx")) != job["expected_parent_model_sha256"]:
+        raise ValueError("Parent Bees boundary export differs from its frozen model.")
+
+    def skip_file(directory, name):
+        if name.startswith("events.out.tfevents."):
+            return True
+        if Path(directory) != behavior:
+            return False
+        candidate = Path(name)
+        return (candidate.suffix in (".pt", ".onnx") and
+                candidate.stem.startswith("BeesRL1v1-") and
+                candidate.stem.removeprefix("BeesRL1v1-").isdecimal() and
+                candidate.stem != boundary)
+
     total, count = 0, 0
     for directory, dirs, files in os.walk(source, followlinks=False):
         for name in [*dirs, *files]:
@@ -604,7 +628,7 @@ def stage_parent_checkpoint(root: Path, job: dict) -> bool:
                 candidate.is_dir() if name in dirs else candidate.is_file()
             ):
                 raise ValueError("Parent Bees checkpoint contains a symlink or special file.")
-            if name in files:
+            if name in files and not skip_file(directory, name):
                 total += candidate.stat().st_size
                 count += 1
                 if count > 100000 or total > 128 * 1024 ** 3:
@@ -620,7 +644,7 @@ def stage_parent_checkpoint(root: Path, job: dict) -> bool:
         shutil.copytree(
             source, temporary, copy_function=clone_or_copy,
             ignore=lambda directory, names: {
-                name for name in names if name.startswith("events.out.tfevents.")
+                name for name in names if skip_file(directory, name)
             },
         )
         for field, digest in (
@@ -633,7 +657,7 @@ def stage_parent_checkpoint(root: Path, job: dict) -> bool:
         os.replace(temporary, target)
         print("[Bees native Hub] Verified checkpoint continuation staging in "+
               f"{time.monotonic()-began:.2f}s; "+
-              f"{count} source files checked.", flush=True)
+              f"{count} state files copied; historical exports remain in their owning jobs.", flush=True)
     finally:
         if temporary.exists():
             shutil.rmtree(temporary)
