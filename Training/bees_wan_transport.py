@@ -4806,8 +4806,6 @@ class UploadEncoding:
             and size*self.wire_seconds_per_byte<timeout/3)]
         if not options:
             return "zlib"
-        # A sample from a very different batch size is not a reason to
-        # start a multi-hundred-MiB speculative raw transfer.
         unseen = [c for c in options if c not in self.codec_cost]
         if unseen:
             return unseen[0]

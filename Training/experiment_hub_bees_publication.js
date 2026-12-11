@@ -36,6 +36,19 @@ async function verify(file,name,bytes,digest,limit) {
     return {name,sha256:digest,bytes,path:file,mtime:after.mtimeMs,ino:after.ino,limit};
 }
 function publicFile({name,sha256,bytes}){return {name,sha256,bytes};}
+function unchanged(item) {
+    try {
+        const st=regular(item.path,item.limit);
+        return st.size===item.bytes&&st.mtimeMs===item.mtime&&st.ino===item.ino;
+    }catch{return false;}
+}
+function activeCatalog(report) {
+    const catalog=report?.design_catalog?.bees_native;
+    const age=Date.now()-report?.received_ms;
+    return catalog&&report.native_preflight_passed===true&&age>=0&&age<45000&&
+        HASH.test(catalog.wan_release_sha256||'')&&HASH.test(catalog.wan_key_fingerprint||'')&&
+        (!catalog.activation_status||catalog.activation_status==='active')?catalog:null;
+}
 class BeesPublication {
     constructor(options={}) {
         this.installRoot=options.installRoot||process.env.EXPERIMENT_HUB_BEES_WORKER_INSTALL_ROOT||
@@ -49,14 +62,9 @@ class BeesPublication {
         this.entries={};this.files=new Map();this.identity=null;
     }
     async refresh(hub) {
-        const report=hub.agentReports.get(this.learner);
-        const catalog=report?.design_catalog?.bees_native;
+        const catalog=activeCatalog(hub.agentReports.get(this.learner));
         // No remote release is offered until the actual learner adopted it.
-        if(!catalog||report.native_preflight_passed!==true||
-            Date.now()-report.received_ms<0||Date.now()-report.received_ms>=45000||
-            !HASH.test(catalog.wan_release_sha256||'')||
-            !HASH.test(catalog.wan_key_fingerprint||'')||
-            catalog.activation_status&&catalog.activation_status!=='active') {
+        if(!catalog) {
             this.clear();return;
         }
         if(catalog.wan_tailnet_host!==process.env.EXPERIMENT_HUB_AGENT_TAILNET_IP||
@@ -82,7 +90,9 @@ class BeesPublication {
             !/^[A-Za-z0-9._-]{1,160}$/.test(selected.build_id||''))
             throw Error('Invalid active learner Unity receipt.');
         const identity=JSON.stringify([release,secret.fingerprint,this.learner,this.port,catalog.wan_tailnet_host]);
-        if(this.identity===identity)return;
+        if(this.identity===identity&&[...this.files.values()].every(unchanged)&&
+            Object.values(this.entries).every(e=>e.runtime_version===catalog.runtime_version&&
+                e.trainer_sha256===catalog.trainer_sha256))return;
         this.clear();
         const directory=path.join(this.buildRoot,selected.build_id);
         const manifest=path.join(directory,'worker-build-manifest.json');
@@ -120,10 +130,12 @@ class BeesPublication {
         }
         // Reject a publication that crossed a local activation boundary.
         const after=JSON.parse(fs.readFileSync(marker,'utf8'));
-        const current=hub.agentReports.get(this.learner)?.design_catalog?.bees_native;
+        const current=activeCatalog(hub.agentReports.get(this.learner));
         if(after.release_sha256!==release||current?.wan_release_sha256!==release||
             current?.wan_key_fingerprint!==secret.fingerprint||current?.wan_tailnet_host!==catalog.wan_tailnet_host||
-            current?.wan_broker_port!==this.port)return;
+            current?.wan_broker_port!==this.port||current?.runtime_version!==catalog.runtime_version||
+            current?.trainer_sha256!==catalog.trainer_sha256||after.build_id!==selected.build_id||
+            ![...files.values()].every(unchanged))return;
         this.entries=entries;this.files=files;this.identity=identity;
     }
     clear(){this.entries={};this.files=new Map();this.identity=null;}
@@ -132,9 +144,10 @@ class BeesPublication {
         const entry=this.manifest(platform);
         if(!entry?.files.some(file=>file.sha256===sha))throw Error('Unknown approved Bees worker file.');
         const item=this.files.get(sha);
-        const st=regular(item.path,item.limit);
-        if(st.size!==item.bytes||st.mtimeMs!==item.mtime||st.ino!==item.ino)
+        if(!unchanged(item)) {
+            this.clear();
             throw Error('Published Bees worker file changed; rebuild the release.');
+        }
         return {path:item.path,bytes:item.bytes};
     }
     key(platform) {

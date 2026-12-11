@@ -4527,10 +4527,15 @@ class BrokerClient:
                     # exact same frame compressed, without a new receipt.
                     retry_codec = next((c for c in self._network_codecs if c!="raw"),"zlib")
                     retry_started = time.perf_counter()
-                    retry_body = compress_trajectory_parts(body,retry_codec)
-                    if len(retry_body)<=wan.MAX_COMPRESSED_PAYLOAD_BYTES:
-                        local.encoded_cohort = (payload,retry_body,False,size,encode_seconds,
-                            retry_codec,time.perf_counter()-retry_started,numeric)
+                    try:
+                        retry_body = compress_trajectory_parts(body,retry_codec)
+                        if len(retry_body)<=wan.MAX_COMPRESSED_PAYLOAD_BYTES:
+                            local.encoded_cohort = (payload,retry_body,False,size,encode_seconds,
+                                retry_codec,time.perf_counter()-retry_started,numeric)
+                    except Exception:
+                        # This is an optional retry optimization. Preserve the
+                        # original cohort if the alternate encoding fails.
+                        pass
             if raw:
                 local.encoding.raw_failed()
             raise

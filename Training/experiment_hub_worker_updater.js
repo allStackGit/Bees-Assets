@@ -7,6 +7,8 @@
 const fs=require('node:fs');
 const path=require('node:path');
 const http=require('node:http');
+const {Transform}=require('node:stream');
+const {pipeline}=require('node:stream/promises');
 const crypto=require('node:crypto');
 const {spawnSync}=require('node:child_process');
 const net=require('node:net');
@@ -90,42 +92,42 @@ function request(base,env,method,route,query=null,body=null,max=65536) {
         req.end(payload);
     });
 }
-function download(base,env,entry,destination) {
-    return new Promise((resolve,reject)=>{
-        const url=new URL('/api/hub/agent/releases/bundle',base);
-        for(const [key,val] of Object.entries({
-            machine_id:env.EXPERIMENT_HUB_MACHINE_ID,
-            component:entry.component,sha256:entry.sha256
-        }))url.searchParams.set(key,val);
-        const hash=crypto.createHash('sha256');
-        let bytes=0,done=false;
-        const fail=error=>{
-            if(done)return;done=true;
-            try{fs.unlinkSync(destination);}catch{}
-            reject(error);
-        };
+async function download(base,env,entry,destination) {
+    const url=new URL('/api/hub/agent/releases/bundle',base);
+    for(const [key,val] of Object.entries({
+        machine_id:env.EXPERIMENT_HUB_MACHINE_ID,
+        component:entry.component,sha256:entry.sha256
+    }))url.searchParams.set(key,val);
+    const response=await new Promise((resolve,reject)=>{
         const req=http.get(url,{timeout:120000,headers:{
-            'x-hub-agent-token':env.EXPERIMENT_HUB_AGENT_TOKEN}},res=>{
-            if(res.statusCode!==200)return fail(Error('Release bundle HTTP '+res.statusCode));
-            const stream=fs.createWriteStream(destination,{flags:'wx',mode:0o600});
-            stream.on('error',fail);
-            res.on('data',part=>{
-                bytes+=part.length;
-                if(bytes>(entry.component==='bees'?16*1024*1024*1024:MAX)||bytes>entry.bytes){req.destroy();return fail(Error('Release size exceeds manifest.'));}
-                hash.update(part);
-            });
-            res.pipe(stream);
-            stream.on('finish',()=>{
-                if(done)return;
-                if(bytes!==entry.bytes||hash.digest('hex')!==entry.sha256)
-                    return fail(Error('Release archive SHA-256/length mismatch.'));
-                done=true;resolve();
-            });
-            res.on('error',fail);
-        });
+            'x-hub-agent-token':env.EXPERIMENT_HUB_AGENT_TOKEN}},resolve);
         req.on('timeout',()=>req.destroy(Error('Release download timed out.')));
-        req.on('error',fail);
+        req.on('error',reject);
     });
+    if(response.statusCode!==200) {
+        response.destroy();
+        throw Error('Release bundle HTTP '+response.statusCode);
+    }
+    const hash=crypto.createHash('sha256');
+    const limit=Math.min(entry.bytes,entry.component==='bees'?16*1024**3:MAX);
+    let bytes=0,created=false;
+    const meter=new Transform({transform(part,encoding,callback){
+        bytes+=part.length;
+        if(bytes>limit)return callback(Error('Release size exceeds manifest.'));
+        hash.update(part);callback(null,part);
+    }});
+    const stream=fs.createWriteStream(destination,{flags:'wx',mode:0o600});
+    stream.once('open',()=>{created=true;});
+    try {
+        await pipeline(response,meter,stream);
+        if(bytes!==entry.bytes||hash.digest('hex')!==entry.sha256)
+            throw Error('Release archive SHA-256/length mismatch.');
+    }catch(error) {
+        // pipeline has closed the streams before we remove the partial file.
+        // In particular, Windows cannot unlink a still-open download.
+        if(created)try{fs.unlinkSync(destination);}catch{}
+        throw error;
+    }
 }
 async function status(base,env,entry,state,message='') {
     try {
