@@ -1,7 +1,7 @@
-"""Compare production split BF16 gradients with native GEMM, off-line.
+"""Qualify BF16 weight-gradient implementations on the learner GPU.
 
-Run on the learner GPU with training stopped. No policy, checkpoint or
-runtime selection is changed. Shapes span narrow and grouped encoder work.
+Run with training stopped. Production retains its existing 16x16 split
+geometry until measurements establish a better choice.
 """
 from __future__ import annotations
 
@@ -14,7 +14,8 @@ from time import perf_counter
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device",type=int,default=0)
-    parser.add_argument("--repeats",type=int,default=20)
+    parser.add_argument("--repeats",type=int,default=20,
+                        help="consecutive operations in each of five timing blocks")
     args = parser.parse_args()
     if args.repeats < 3:
         parser.error("--repeats must be at least 3")
@@ -35,52 +36,84 @@ def main():
     def split(left,right):
         return _small_mlp_parameter_gradients(left,right,True,True)
 
+    def split32_2(left,right):
+        return _small_mlp_parameter_gradients(left,right,True,True,tile=32,warps=2)
+
+    def split32_4(left,right):
+        return _small_mlp_parameter_gradients(left,right,True,True,tile=32,warps=4)
+
+    start = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
+
     def measure(method,left,right):
-        start = torch.cuda.Event(enable_timing=True)
-        end = torch.cuda.Event(enable_timing=True)
+        # One synchronization per block, not one per reduction. Include
+        # dispatch and allocation in wall timing without charging an
+        # artificial per-operation host synchronization.
+        torch.cuda.synchronize()
         began = perf_counter()
         start.record()
-        result = method(left,right)
+        for _ in range(args.repeats):
+            method(left,right)
         end.record()
         end.synchronize()
-        return start.elapsed_time(end),(perf_counter()-began)*1000,result
+        return (start.elapsed_time(end)/args.repeats,
+                (perf_counter()-began)*1000/args.repeats)
+
+    def relative_l2(x,y):
+        return float((x-y).norm()/y.norm().clamp_min(1e-12))
 
     print(json.dumps({"gpu":torch.cuda.get_device_name(device),
-                      "torch":torch.__version__,"hip":torch.version.hip}))
+                      "torch":torch.__version__,"hip":torch.version.hip,
+                      "repeats":args.repeats,"blocks":5}),flush=True)
+    # Actual eligible encoder (groups, hidden width, input width) shapes:
+    # weapon common, entity base, ally communication, self weapon specific,
+    # self weapon fuse, mining, map object, collision and grouped fixed fields.
+    encoders = ((1,32,5),(1,64,16),(1,16,4),(1,32,13),(1,64,64),
+                (1,48,7),(1,64,12),(1,64,11),(3,32,24))
+    shapes = sorted({(g,h,k,False) for g,h,k in encoders}
+                    | {(g,h,h,True) for g,h,k in encoders})
     with torch.no_grad():
-        for groups in (1,3):
+        for groups,lh,rh,hidden in shapes:
             for rows in (2048,8192,32768,65536):
-                for lh,rh in ((16,7),(32,16),(32,32),(32,45),(64,32),(64,64)):
-                    shape = () if groups==1 else (groups,)
-                    left = torch.randn((*shape,rows,lh),device=device,dtype=torch.bfloat16)
-                    # First layer consumes FP32 features; second consumes BF16.
-                    for dtype in (torch.float32,torch.bfloat16):
-                        right = torch.randn((*shape,rows,rh),device=device,dtype=dtype)
-                        for method in (split,native):
-                            for _ in range(3):
-                                method(left,right)
-                            torch.cuda.synchronize()
-                        samples = {"split":[],"native":[]}
-                        for i in range(args.repeats):
-                            order = (("split",split),("native",native))
-                            if i%2:
-                                order = order[::-1]
-                            for name,method in order:
-                                gpu,wall,_ = measure(method,left,right)
-                                samples[name].append((gpu,wall))
-                        weight,bias = split(left,right)
-                        reference,reference_bias = native(left,right)
-                        # Compare against the shared BF16 output contract.
-                        error = lambda x,y: float((x-y).norm()/y.norm().clamp_min(1e-12))
-                        report = {"groups":groups,"rows":rows,"lh":lh,"rh":rh,
-                                  "right_dtype":str(dtype),
-                                  "weight_relative_l2":error(weight,reference),
-                                  "bias_relative_l2":error(bias,reference_bias),
-                                  "finite":bool(torch.isfinite(weight).all() and torch.isfinite(bias).all())}
-                        for name,times in samples.items():
-                            report[name+"_gpu_ms"] = median(x[0] for x in times)
-                            report[name+"_wall_ms"] = median(x[1] for x in times)
-                        print(json.dumps(report),flush=True)
+                shape = () if groups==1 else (groups,)
+                left = torch.randn((*shape,rows,lh),device=device,dtype=torch.bfloat16)
+                dtype = torch.bfloat16 if hidden else torch.float32
+                right = torch.randn((*shape,rows,rh),device=device,dtype=dtype)
+                methods = {"split16":split,"native":native}
+                if max(lh,rh)>16:
+                    methods.update(split32_2=split32_2,split32_4=split32_4)
+                # Reference: FP32 accumulation on the BF16 operands, with
+                # the same final BF16 rounding as the production kernel.
+                l = left.float()
+                r = right.to(torch.bfloat16).float()
+                ref_weight = (torch.bmm(l.transpose(1,2),r)
+                              if groups>1 else l.T@r).to(torch.bfloat16).float()
+                ref_bias = l.sum(dim=-2).to(torch.bfloat16).float()
+                del l,r
+                torch.cuda.synchronize()
+                report = {"groups":groups,"rows":rows,"lh":lh,"rh":rh,
+                          "right_dtype":str(dtype),"methods":{}}
+                for name,method in methods.items():
+                    for _ in range(3):
+                        method(left,right)
+                    torch.cuda.synchronize()
+                    weight,bias = method(left,right)
+                    report["methods"][name] = {
+                        "weight_relative_l2":relative_l2(weight,ref_weight),
+                        "bias_relative_l2":relative_l2(bias,ref_bias),
+                        "finite":bool(torch.isfinite(weight).all() and torch.isfinite(bias).all())}
+                    del weight,bias
+                samples = {name:[] for name in methods}
+                order = list(methods)
+                for block in range(5):
+                    # Rotate order to reduce clock and thermal bias.
+                    for name in order[block%len(order):]+order[:block%len(order)]:
+                        samples[name].append(measure(methods[name],left,right))
+                for name,times in samples.items():
+                    report["methods"][name].update(
+                        gpu_ms=median(x[0] for x in times),
+                        wall_ms=median(x[1] for x in times))
+                print(json.dumps(report),flush=True)
     return 0
 
 

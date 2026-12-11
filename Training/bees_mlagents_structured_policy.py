@@ -729,7 +729,7 @@ if _PACKED_ATTENTION_TRITON:
             tl.store(Bias+group*LH+feature-SIZE,result,
                      (feature>=SIZE)&(feature<stride))
 
-    def _small_mlp_parameter_gradients(left,right,need_weight,need_bias):
+    def _small_mlp_parameter_gradients(left,right,need_weight,need_bias,*,tile=16,warps=1):
         if not need_weight:
             return None,left.sum(dim=-2).float() if need_bias else None
         grouped = left.ndim==3
@@ -742,7 +742,7 @@ if _PACKED_ATTENTION_TRITON:
             return weight,left.sum(dim=-2).float() if need_bias else None
         # Split the long reduction dimension independently of the tiny
         # output matrix. Keep scratch bounded by roughly 256 output tiles.
-        tiles = triton.cdiv(lh,16)*triton.cdiv(rh,16)
+        tiles = triton.cdiv(lh,tile)*triton.cdiv(rh,tile)
         target_parts = max(1,triton.cdiv(256,tiles*groups))
         chunk = max(32,triton.next_power_of_2(triton.cdiv(rows,target_parts)))
         parts = triton.cdiv(rows,chunk)
@@ -755,7 +755,7 @@ if _PACKED_ATTENTION_TRITON:
         rs = right.stride() if grouped else (0,*right.stride())
         with torch.cuda.device(left.device):
             _small_weight_grad_partials[(tiles,parts,groups)](
-                left,right,partial,rows,parts,*ls,*rs,lh,rh,chunk,16,32,need_bias,num_warps=1)
+                left,right,partial,rows,parts,*ls,*rs,lh,rh,chunk,tile,32,need_bias,num_warps=warps)
             _small_weight_grad_reduce[(triton.cdiv(stride,16),groups)](
                 partial,out,bias if need_bias else out,parts,lh*rh,lh,
                 triton.next_power_of_2(parts),16,need_bias,num_warps=4)
