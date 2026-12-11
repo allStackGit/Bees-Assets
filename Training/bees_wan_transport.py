@@ -247,6 +247,7 @@ def is_current_self_play_behavior(behavior_id):
 # retain private mappings of immutable local frames through exported arrays.
 _FRAME_MAGIC = b"BEESBUF1"
 _ALIGNED_FRAME_MAGIC = b"BEESBUF2"
+_NUMERIC_FRAME_MAGIC = b"BEESNUM2"
 _FRAME_HEADER = struct.Struct("!8sQQ")
 _FRAME_LENGTH = struct.Struct("!Q")
 _MIN_EXTERNAL_BUFFER = 4096
@@ -2620,6 +2621,25 @@ class LocalTrajectoryParts:
     def close(self):
         self.parts = ()
 
+    def network_chunks(self):
+        # Coalesce tiny alignment/header writes without joining large
+        # immutable NumPy extents or copying an entire raw frame.
+        pending = bytearray()
+        for part in self.parts:
+            if pending:
+                take = min(4096-len(pending),len(part))
+                pending.extend(part[:take])
+                part = part[take:]
+                if len(pending)==4096:
+                    yield bytes(pending)
+                    pending.clear()
+            if len(part)>=4096:
+                yield part
+            elif len(part):
+                pending.extend(part)
+        if pending:
+            yield bytes(pending)
+
     def write_to(self,fd,offset):
         import os
         import itertools
@@ -3008,7 +3028,7 @@ class _LocalPublicationWriter:
         view = memoryview(value).cast("B") if value.nbytes else None
         external = (value.nbytes>=_MIN_EXTERNAL_BUFFER or
                     (value.nbytes>=_MIN_SCATTER_BUFFER
-                     and self.storage.describe(view) is not None))
+                     and self.storage is not None and self.storage.describe(view) is not None))
         # Focal and group action fields can name the exact same immutable
         # allocation through distinct NumPy slice objects. Publish a single
         # descriptor for identical external spans. The original array entry
@@ -3208,6 +3228,8 @@ class _LocalPublicationReader:
         self.arrays = [None]
         self.tables = []
         self.action_tables = []
+        self.network = isinstance(data,_NumericalWireView)
+        self.action_copies = {}
 
     def take(self,count):
         end = self.pos+count
@@ -3357,18 +3379,29 @@ class _LocalPublicationReader:
             return None
         return self.table().row(self.u32())
 
+    def action_array(self):
+        value = self.array()
+        if self.network and value is not None:
+            # A small action slice must not retain an entire remote
+            # observation slab. Preserve deduplication of team tables.
+            key = id(value)
+            if key not in self.action_copies:
+                self.action_copies[key] = value.copy()
+            return self.action_copies[key]
+        return value
+
     def field(self,key,keys,rows,field_type):
         code = self.u8()
         state = {"padding_value":self.scalar()}
         if code==1:
-            return _restore_learner_typed_action_field(field_type,state,self.array(),self.array())
+            return _restore_learner_typed_action_field(field_type,state,self.action_array(),self.action_array())
         if code==2:
-            arrays = tuple(self.array() for _ in range(self.count(_MAX_SCATTER_EXTENTS)))
+            arrays = tuple(self.action_array() for _ in range(self.count(_MAX_SCATTER_EXTENTS)))
             return _restore_learner_chunked_action_field(field_type,state,arrays)
         if code==3:
             return _restore_local_indexed_group_action_field(
-                field_type,state,self.array(),self.array(),self.array())
-        if code==6 and key in (keys[11],keys[12]):
+                field_type,state,self.action_array(),self.action_array(),self.action_array())
+        if code==6 and not self.network and key in (keys[11],keys[12]):
             table,indices,lengths = self.action_table(),self.array(),self.array()
             expected = self.np.dtype(self.np.float32 if key==keys[11] else self.np.int64)
             if table.dtype!=expected:
@@ -3429,7 +3462,7 @@ class _LocalPublicationReader:
         return value
 
 
-def _encode_local_numeric_publication(payload,reductions,storage):
+def _encode_local_numeric_publication(payload,reductions,storage,*,network=False):
     from mlagents.trainers.buffer import AgentBuffer,AgentBufferField
     trajectories = payload.get("trajectories")
     if (not isinstance(trajectories,list) or not trajectories or len(trajectories)>256
@@ -3442,7 +3475,11 @@ def _encode_local_numeric_publication(payload,reductions,storage):
         keys = _local_prepared_field_keys()
         for value in trajectories:
             writer.trajectory(value,reductions,keys,AgentBuffer,AgentBufferField)
-        if not writer.chunks or len(writer.data)>_LOCAL_MANIFEST_LIMIT:
+        if len(writer.data)>_LOCAL_MANIFEST_LIMIT:
+            return None
+        if network:
+            return _wire_parts(bytes(writer.data),writer.chunks,_NUMERIC_FRAME_MAGIC)
+        if not writer.chunks:
             return None
         frame = LocalScatterUpload.create(bytes(writer.data),writer.chunks,storage)
         if frame is not None:
@@ -3473,11 +3510,30 @@ def _decode_local_numeric_publication(data):
         raise ValueError("Malformed local numerical publication.") from exc
 
 
+def _wire_parts(metadata,chunks,magic):
+    table = b"".join(_FRAME_LENGTH.pack(chunk.nbytes) for chunk in chunks)
+    parts = [_FRAME_HEADER.pack(magic,len(metadata),len(chunks)),table,metadata]
+    offset = _FRAME_HEADER.size+len(table)+len(metadata)
+    for chunk in chunks:
+        padding = (-offset)&7
+        if padding:
+            parts.append(bytes(padding))
+        parts.append(chunk)
+        offset += padding+chunk.nbytes
+    return LocalTrajectoryParts(parts)
+
+
+class _NumericalWireView(NamedTuple):
+    metadata: Any
+    buffers: Any
+
+
 def encode_trajectory_frame(payload, *, typed_actions=False, typed_observations=False,
                             typed_observation_fields=False, local_frame=False,
                             native_blocks=None,native_metadata=False,aligned_buffers=False,
                             local_slab=False,shared_storage=None,indexed_group_actions=False,
-                            local_numeric=False,segmented_group_actions=False):
+                            local_numeric=False,segmented_group_actions=False,
+                            network_numeric=False,network_parts=False):
     if native_blocks is None:
         native_blocks = local_frame
     numeric_enabled = (local_numeric and local_frame and shared_storage is not None
@@ -3496,6 +3552,11 @@ def encode_trajectory_frame(payload, *, typed_actions=False, typed_observations=
             reductions.update(_typed_observation_reductions(
                 payload,typed_fields=typed_observation_fields,local_blocks=native_blocks,
                 native_metadata=native_metadata,storage=shared_storage,team_plan=team_plan))
+
+    if network_numeric and not local_frame and typed_actions and typed_observations and typed_observation_fields:
+        numeric = _encode_local_numeric_publication(payload,reductions,None,network=True)
+        if numeric is not None:
+            return numeric if network_parts else b"".join(numeric.parts)
 
     if numeric_enabled:
         numeric = _encode_local_numeric_publication(payload,reductions,shared_storage)
@@ -3582,7 +3643,7 @@ def encode_trajectory_frame(payload, *, typed_actions=False, typed_observations=
                 return upload
             return LocalTrajectoryFrame.create(upload.parts)
         return LocalTrajectoryFrame.create(parts)
-    return b"".join(parts)
+    return LocalTrajectoryParts(parts) if network_parts else b"".join(parts)
 
 
 def decode_trajectory_frame(data, *, own_buffers=False, preserve_compact=False,
@@ -3670,15 +3731,18 @@ def decode_trajectory_frame(data, *, own_buffers=False, preserve_compact=False,
         return value
     view = memoryview(data)
     if len(view)<len(_FRAME_MAGIC) or bytes(view[:len(_FRAME_MAGIC)]) not in (
-            _FRAME_MAGIC,_ALIGNED_FRAME_MAGIC):
+            _FRAME_MAGIC,_ALIGNED_FRAME_MAGIC,_NUMERIC_FRAME_MAGIC):
         return loads(view)
     if len(view) < _FRAME_HEADER.size:
         raise ValueError("Truncated WAN trajectory frame.")
     magic, metadata_bytes, count = _FRAME_HEADER.unpack_from(view)
-    aligned = magic==_ALIGNED_FRAME_MAGIC
+    numeric = magic==_NUMERIC_FRAME_MAGIC
+    if numeric and (not borrow_local or metadata_bytes>_LOCAL_MANIFEST_LIMIT or count>_MAX_SCATTER_EXTENTS):
+        raise ValueError("Numerical WAN frames require bounded direct learner ingress.")
+    aligned = magic in (_ALIGNED_FRAME_MAGIC,_NUMERIC_FRAME_MAGIC)
     table_end = _FRAME_HEADER.size + count * _FRAME_LENGTH.size
     data_start = table_end + metadata_bytes
-    if not count or not metadata_bytes or data_start > len(view):
+    if (not count and not numeric) or not metadata_bytes or data_start > len(view):
         raise ValueError("Invalid WAN trajectory frame header.")
     # Validate the complete frame before invoking pickle. No length-driven
     # allocations are made until the total is known to fit the received body.
@@ -3706,6 +3770,11 @@ def decode_trajectory_frame(data, *, own_buffers=False, preserve_compact=False,
             offset += size
 
     external = buffers()
+    if numeric:
+        metadata = view[table_end:data_start]
+        if bytes(metadata[:len(_LOCAL_NUMERIC_MAGIC)]) != _LOCAL_NUMERIC_MAGIC:
+            raise ValueError("Invalid numerical WAN manifest.")
+        return _decode_local_numeric_publication(_NumericalWireView(metadata,external))
     value = loads(view[table_end:data_start], buffers=external)
     if next(external, None) is not None:
         raise ValueError("Unused external buffers in WAN trajectory frame.")
@@ -4585,6 +4654,136 @@ def supports_full_team_returns(settings):
     return set(signals) == {"extrinsic"} and float(signals["extrinsic"].gamma) == 1.0
 
 
+def available_trajectory_codecs():
+    codecs = ["zlib"]
+    try:
+        import zstandard
+        codecs[:0] = ["zstd1","zstd5"]
+    except (ImportError,OSError):
+        pass
+    try:
+        import lz4.frame
+        codecs.insert(1,"lz4")
+    except (ImportError,OSError):
+        pass
+    return tuple(codecs)
+
+
+def compress_trajectory_parts(frame, codec):
+    """Stream existing numerical extents; retain only immutable wire chunks."""
+    import zlib
+    parts = frame.parts if isinstance(frame,LocalTrajectoryParts) else (memoryview(frame),)
+    if codec == "raw":
+        return frame
+    if codec.startswith("zstd"):
+        import zstandard
+        compressor = zstandard.ZstdCompressor(level=int(codec[-1]),write_checksum=True).compressobj(size=len(frame))
+        output = []
+    elif codec == "lz4":
+        import lz4.frame
+        compressor = lz4.frame.LZ4FrameCompressor(compression_level=0,content_checksum=True)
+        output = [compressor.begin(source_size=len(frame))]
+    elif codec == "zlib":
+        compressor = zlib.compressobj(1)
+        output = []
+    else:
+        raise ValueError("Unknown WAN trajectory compression.")
+    for part in parts:
+        # Bound each codec's temporary output even for very large arrays.
+        for offset in range(0,len(part),1024*1024):
+            chunk = compressor.compress(part[offset:offset+1024*1024])
+            if chunk:
+                output.append(chunk)
+    tail = compressor.flush()
+    if tail:
+        output.append(tail)
+    return LocalTrajectoryParts(output)
+
+
+def decompress_trajectory_into(data, codec, destination):
+    """Decode to owned learner storage, never a full intermediate raw bytes."""
+    import zlib
+    view = memoryview(destination).cast("B")
+    if codec.startswith("zstd"):
+        import zstandard
+        try:
+            params = zstandard.get_frame_parameters(data)
+            if (params.content_size!=len(view) or not params.has_checksum
+                    or params.dict_id or params.window_size>64*1024**2):
+                raise ValueError("Invalid Zstandard frame parameters.")
+            # stream_reader may return an empty read at a truncated frame
+            # boundary. Check the single frame's extent before decoding.
+            # RFC 8878: a three-byte little-endian block header, followed
+            # by its payload (one byte for RLE), and the four-byte checksum.
+            cursor = zstandard.frame_header_size(data)
+            limit = len(data)-4
+            while True:
+                if cursor+3>limit:
+                    raise ValueError("Truncated Zstandard block.")
+                block = int.from_bytes(data[cursor:cursor+3],"little")
+                kind,size = (block>>1)&3,block>>3
+                if kind==3 or size>128*1024:
+                    raise ValueError("Invalid Zstandard block.")
+                cursor += 3+(1 if kind==1 else size)
+                if cursor>limit:
+                    raise ValueError("Truncated Zstandard block.")
+                if block&1:
+                    if cursor!=limit:
+                        raise ValueError("Unexpected trailing Zstandard data.")
+                    break
+            with zstandard.ZstdDecompressor(max_window_size=65536).stream_reader(data,read_across_frames=False) as reader:
+                offset = 0
+                while offset < len(view):
+                    count = reader.readinto(view[offset:])
+                    if not count:
+                        raise ValueError("Truncated Zstandard experience.")
+                    offset += count
+                if reader.read(1):
+                    raise ValueError("Zstandard experience exceeds its reserved extent.")
+        except zstandard.ZstdError as exc:
+            raise ValueError("Invalid Zstandard experience.") from exc
+        return destination
+    lz4 = codec == "lz4"
+    if lz4:
+        import lz4.frame
+        decoder = lz4.frame.LZ4FrameDecompressor()
+    elif codec == "zlib":
+        decoder = zlib.decompressobj()
+    else:
+        raise ValueError("Unknown WAN trajectory compression.")
+    offset = 0
+    source = memoryview(data)
+    try:
+        for start in range(0,len(source),256*1024):
+            pending = source[start:start+256*1024]
+            if decoder.eof:
+                raise ValueError("Unexpected trailing compressed experience.")
+            while True:
+                chunk = decoder.decompress(pending,min(256*1024,len(view)-offset+1))
+                end = offset+len(chunk)
+                if end>len(view):
+                    raise ValueError("Compressed experience exceeds its reserved extent.")
+                view[offset:end] = chunk
+                offset = end
+                if decoder.eof:
+                    if decoder.unused_data or start+len(source[start:start+256*1024]) != len(source):
+                        raise ValueError("Unexpected trailing compressed experience.")
+                    break
+                if lz4:
+                    if decoder.needs_input:
+                        break
+                    pending = b""
+                else:
+                    pending = decoder.unconsumed_tail
+                    if not pending:
+                        break
+        if not decoder.eof or offset!=len(view):
+            raise ValueError("Incomplete compressed experience.")
+    except (RuntimeError,zlib.error) as exc:
+        raise ValueError("Invalid compressed experience.") from exc
+    return destination
+
+
 class UploadEncoding:
     def __init__(self):
         self.cost = {}
@@ -4592,6 +4791,77 @@ class UploadEncoding:
         self.wire_seconds_per_byte = None
         self.successes = 0
         self.raw_cooldown_until = 0
+        self.codec_cost = {}
+        self.codec_ratio = {}
+        self.codec_compress = {}
+        self.codec_decode = {}
+        self.codec_samples = 0
+        self.batch_steps = 512
+        self.batch_rtt = 0.01
+
+    def choose_codec(self, codecs, size, limit, timeout):
+        options = [c for c in codecs if c!="raw" or (
+            size<=limit and self.wire_seconds_per_byte is not None
+            and self.successes>=self.raw_cooldown_until
+            and size*self.wire_seconds_per_byte<timeout/3)]
+        if not options:
+            return "zlib"
+        unseen = [c for c in options if c not in self.codec_cost]
+        if unseen:
+            return unseen[0]
+        scores = {c:(self.codec_compress[c]+self.codec_decode[c]+
+                     self.wire_seconds_per_byte*self.codec_ratio[c]
+                     if c in self.codec_decode and self.wire_seconds_per_byte is not None
+                     else self.codec_cost[c]) for c in options}
+        best = min(scores.values())
+        # Use the current link estimate for every codec, rather than
+        # attributing a past broker queue delay to its compressor.
+        preferred = min((c for c in options if scores[c]<=best*1.1),
+                        key=lambda c:self.codec_ratio[c])
+        if self.codec_samples%32==31 and len(options)>1:
+            alternatives = [c for c in options if c!=preferred]
+            return alternatives[(self.codec_samples//32)%len(alternatives)]
+        return preferred
+
+    def observe_codec(self, codec, size, wire, compress_seconds, request_seconds, headers):
+        if min(size,wire,request_seconds)<=0:
+            return
+        self.codec_samples += 1
+        self.successes += 1
+        def update(target,key,value):
+            target[key] = value if key not in target else 0.8*target[key]+0.2*value
+        update(self.codec_cost,codec,(compress_seconds+request_seconds)/size)
+        update(self.codec_ratio,codec,wire/size)
+        update(self.codec_compress,codec,compress_seconds/size)
+        try:
+            read_seconds = float(headers["X-Bees-Upload-Body-Read-Ms"])/1000
+            decode_seconds = float(headers["X-Bees-Upload-Decode-Ms"])/1000
+            if not (math.isfinite(read_seconds) and math.isfinite(decode_seconds)
+                    and read_seconds>=0 and decode_seconds>=0):
+                raise ValueError()
+            update(self.codec_decode,codec,decode_seconds/size)
+            link = max(read_seconds,0.000001)/wire
+        except (KeyError,TypeError,ValueError):
+            link = request_seconds/wire
+        previous = self.wire_seconds_per_byte
+        self.wire_seconds_per_byte = link if previous is None else 0.8*previous+0.2*link
+
+    def observe_batch(self,steps,request_seconds,headers):
+        # Estimate the bytes-in-flight needed to amortize the observed
+        # round trip, excluding broker service and validation. Express
+        # that byte target as experiences using this accepted cohort.
+        try:
+            read_seconds = float(headers["X-Bees-Upload-Body-Read-Ms"])/1000
+            server_seconds = float(headers["X-Bees-Upload-Server-Ms"])/1000
+        except (KeyError,ValueError,TypeError):
+            return
+        if steps<=0 or not (math.isfinite(read_seconds) and math.isfinite(server_seconds)
+                           and read_seconds>=0 and server_seconds>=0):
+            return
+        rtt = max(0.001,request_seconds-server_seconds)
+        target = max(256,min(2048,math.ceil(2*rtt*steps/max(0.001,read_seconds))))
+        self.batch_steps = int(0.75*self.batch_steps+0.25*target)
+        self.batch_rtt = 0.75*self.batch_rtt+0.25*rtt
 
     def choose_raw(self, size, limit, timeout):
         if size <= 0 or size > limit or self.wire_seconds_per_byte is None:

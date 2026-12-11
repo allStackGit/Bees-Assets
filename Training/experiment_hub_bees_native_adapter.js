@@ -13,7 +13,7 @@ const trainerSettings=require('./experiment_hub_bees_hyperparameters');
 const {SUITES:BEES_FINAL_SUITES,validateDefinition,validateHistoricalOpponents,
     canonicalConditions,casesFor,hasPendingExternalEvaluation}=require('./experiment_hub_bees_evaluation');
 const {prepare: prepareImmutableRuntime}=require('./experiment_hub_bees_immutable_runtime');
-const {privateKey,brokerPort}=require('./experiment_hub_bees_wan_identity');
+const {privateKey,brokerPort,localTailnetIPv4}=require('./experiment_hub_bees_wan_identity');
 const {unityWorkerTreeSha256,pinnedWorkerRelease}=
     require('./experiment_hub_bees_worker_identity');
 
@@ -423,6 +423,9 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
     const hyperFields=trainerSettings.fields(protocol,defaults);
     const key=wanKeyPath?privateKey(wanKeyPath):null;
     const port=brokerPort(wanBrokerPort);
+    // Only a verified frozen runtime and a machine-local Tailscale interface
+    // can expose a second listener. Local-only training remains loopback-only.
+    const tailnetHost=key&&runnerSource.includes('BEES_WAN_TAILNET_BIND')?localTailnetIPv4():null;
     const release=releaseManifestPath?
         pinnedWorkerRelease(releaseManifestPath,worker):null;
     const payload=release?.worker_payload_sha256??unityWorkerTreeSha256(worker);
@@ -811,7 +814,8 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
             ...(curriculumSampling?{curriculum_experience_sampling:true}:{}),
             ...(curriculumEvaluation?{curriculum_opponent_pools:true}:{}),
             ...(key?{wan_key_fingerprint:key.fingerprint,
-                wan_release_sha256:approved.wan_release_sha256}:{}),
+                wan_release_sha256:approved.wan_release_sha256,
+                ...(tailnetHost?{wan_tailnet_host:tailnetHost,wan_broker_port:port}:{})}:{}),
             fields:[...DESIGN_FIELDS,...hyperFields,...(curriculumOpponents?[
                 {key:'curriculum_training_opponents',label:'Automatic curriculum training opponent limit (0 = manual)',
                     section:'training',type:'integer',default:0,min:0,max:64},
@@ -1249,6 +1253,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                     wan_actor_capacity:frozen.wanActorCapacity,
                     wan_release_sha256:approved.wan_release_sha256,
                     wan_broker_port:port,
+                    ...(tailnetHost?{wan_tailnet_host:tailnetHost}:{}),
                     wan_key_file:key.path,
                     wan_key_fingerprint:key.fingerprint}:{}),
                 evaluation_profile:frozen.profile,

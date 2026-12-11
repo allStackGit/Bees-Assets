@@ -8,6 +8,7 @@ const os=require('node:os');
 const crypto=require('node:crypto');
 const {spawn,spawnSync}=require('node:child_process');
 const {pipeline}=require('node:stream/promises');
+const {BeesPublication}=require('./experiment_hub_bees_publication');
 const COMPONENTS=['worker','bees','tinybrains','courier'];
 // These browser-only assets never execute in the coordinator or an agent.
 // A change limited to these files is not a new worker runtime release.
@@ -31,7 +32,7 @@ async function workerChangedPaths(repo,base,head) {
 // code. Unknown runtime modules are conservatively shared between processes.
 const COORDINATOR_ONLY=new Set([
     'experiment_hub_standalone.js','experiment_hub_core.js',
-    'experiment_hub_admin.js','experiment_hub_releases.js',
+    'experiment_hub_admin.js','experiment_hub_releases.js','experiment_hub_bees_publication.js',
     'experiment_hub_local_services.js','experiment_hub_job_export.js',
     'experiment_hub_curriculum_opponents.js',
     'experiment_hub_history.js','experiment_hub_evaluation_history.js',
@@ -244,6 +245,7 @@ class ReleaseStore {
         this.bootVersions={};
         this.pending=null;
         this.workerReleaseActivationReady=false;
+        this.beesPublication=new BeesPublication();
         fs.mkdirSync(this.root,{recursive:true,mode:0o700});
     }
     async publish(name,source) {
@@ -358,11 +360,11 @@ class ReleaseStore {
         this.pending=run().finally(()=>{this.pending=null;});
         return this.pending;
     }
-    manifest(installedProjects) {
+    manifest(installedProjects,platform=null) {
         const projects=new Set(installedProjects||[]);
         const components={};
         for(const [name,entry] of Object.entries(this.latest))
-            if(name==='worker'||projects.has(name))components[name]={
+            if(name==='worker'||name!=='bees'&&projects.has(name))components[name]={
                 ...entry,
                 // Remote activation waits until both the local checkout and
                 // coordinator generation were refreshed after a safe restart.
@@ -371,7 +373,18 @@ class ReleaseStore {
                         entry.source_commit===this.bootVersions.worker
                     :entry.source_commit===this.bootVersions[name],
             };
+        if(projects.has('bees')) {
+            const bees=this.beesPublication.manifest(platform);
+            if(bees)components.bees=bees;
+        }
         return components;
+    }
+    async refreshBees(hub) {
+        try {await this.beesPublication.refresh(hub);delete this.failures.bees;}
+        catch(error) {
+            this.beesPublication.clear();
+            this.failures.bees=String(error.message||error).slice(0,250);
+        }
     }
     async applyLocalWhenIdle(hub,allowWorkerOverride=false,allowLocalSimulation=false) {
         // Ordinary learner/simulation revisions require an idle native-job

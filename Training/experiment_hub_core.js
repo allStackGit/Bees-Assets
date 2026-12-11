@@ -230,7 +230,7 @@ function boundedReport(value) {
     const devices=value.gpu_devices==null?[]:value.gpu_devices;
     if(!['none','amdgpu-sysfs-v1','nvidia-smi-v1'].includes(gpuSource)||
         (gpuSource==='amdgpu-sysfs-v1'&&value.platform!=='linux')||
-        (gpuSource==='nvidia-smi-v1'&&value.platform!=='win32')||
+        (gpuSource==='nvidia-smi-v1'&&!['linux','win32'].includes(value.platform))||
         !Array.isArray(devices)||devices.length>32||
         (gpuSource==='none'&&devices.length)||
         devices.some(g=>!object(g)||!PCI.test(String(g.pci_address||''))||
@@ -1606,6 +1606,15 @@ function distributedVersionBlock(snapshot,job) {
     }
     return null;
 }
+function beesWanRouteMatches(pin,owner) {
+    if(!pin||!owner)return false;
+    if(pin.wan_forward_managed===true&&pin.wan_target_machine_id!==owner.id)return false;
+    if(pin.wan_direct_host) {
+        const learner=owner.design_catalog?.bees_native;
+        return learner?.wan_tailnet_host===pin.wan_direct_host&&learner.wan_broker_port===pin.wan_direct_port;
+    }
+    return true;
+}
 function beesWanGroupBlock(snapshot,job) {
     if(job?.project_id!=='bees_rollout'&&
         !(job?.project_id==='bees_native'&&
@@ -1656,9 +1665,8 @@ function beesWanGroupBlock(snapshot,job) {
             item.issued_by==='experiment-hub');
         if(!host||host.status!=='connected'||host.local_executor_enabled!==true||
             host.native_preflight_passed!==true||
-            (host.design_catalog?.bees_rollout?.wan_forward_managed===true&&
-                host.design_catalog.bees_rollout.wan_target_machine_id!==
-                    learner.assigned_machine_id)||
+            !beesWanRouteMatches(host.design_catalog?.bees_rollout,
+                snapshot.machines.find(m=>m.id===learner.assigned_machine_id))||
             !supportsJobRuntime(host,actor)||!lease||
             nativeResourceBlock(actor,lease)||gpuStartBlock(actor,lease,host))
             return 'Every Bees remote actor needs its original live owner, exact Unity source and acknowledged resource/GPU proof.';
@@ -2798,14 +2806,16 @@ class ExperimentHub {
         if(!object(value)||value.confirm_install!==true||
             !ID.test(String(value.machine_id||''))||
             !Array.isArray(value.projects)||value.projects.length<1||
-            value.projects.length>2||
-            value.projects.some(p=>!['tinybrains','courier'].includes(p))||
+            value.projects.length>3||
+            value.projects.some(p=>!['tinybrains','courier','bees'].includes(p))||
             new Set(value.projects).size!==value.projects.length)
-            throw Error('Choose one or two approved simulation releases and confirm installation.');
+            throw Error('Choose approved simulation releases and confirm installation.');
         const machine=this.snapshot().machines.find(m=>m.id===value.machine_id);
         if(!machine||machine.status!=='connected'||machine.agent_enrolled!==true||
             machine.local_executor_enabled!==true)
             throw Error('Simulation installation needs a connected enrolled native worker.');
+        if(value.projects.includes('bees')&&machine.installed_projects?.includes('bees_native'))
+            throw Error('Do not replace the locally managed Bees learner with a remote actor.');
         const next=copy(this.state);
         next.machine_software_requests=next.machine_software_requests||{};
         const projects=new Set(next.machine_software_requests[value.machine_id]||[]);
@@ -6324,7 +6334,7 @@ class ExperimentHub {
                 const distributedLearner=
                     job.project_id==='courier'&&job.distributed_courier_managed===true||
                     job.project_id==='tinybrains'&&job.distributed_rollout_managed===true;
-                const groupStillReady=!distributedLearner||
+                const groupStillReady=!(distributedLearner||job.project_id==='bees_rollout')||
                     nativeStartReadiness(snapshot,{...job,status:'waiting_adapter'}).eligible;
                 const automationValid=!job.automation_start_session_id||
                     (this.automation.enabled&&
@@ -6499,7 +6509,9 @@ class ExperimentHub {
             }:g;
         });
         const next=copy(this.state);
-        next.machines.find(m=>m.id===machine.id).gpus=retained;
+        const target=next.machines.find(m=>m.id===machine.id);
+        target.gpus=retained;
+        target.bees_gpu_inventory_initialized=true;
         this.commit(next);
         return {machine_id:machine.id,gpus:copy(retained)};
     }
@@ -7057,6 +7069,21 @@ class ExperimentHub {
         this.agentReports.set(machine.id,{
             ...report,instance_id:instance||null,received_ms:received,
         });
+        // Initialize GPU admission only on a new, explicitly Bees-enrolled worker.
+        // Existing/manual budgets and explicit empty bindings are never replaced.
+        if((machine.bootstrap_projects?.includes('bees')||
+            this.state.machine_software_requests?.[machine.id]?.includes('bees'))&&
+            !machine.bees_gpu_inventory_initialized&&!machine.gpus?.length&&
+            report.native_preflight_passed===true&&report.gpu_projects?.includes('bees_rollout')&&
+            report.gpu_devices.length>0) {
+            const next=copy(this.state);
+            const target=next.machines.find(m=>m.id===machine.id);
+            target.gpus=configuredGpus(report.gpu_devices.map((gpu,index)=>({
+                id:'gpu'+index,pci_address:gpu.pci_address,vram_mb:gpu.vram_mb,
+            })),true);
+            target.bees_gpu_inventory_initialized=true;
+            this.commit(next);
+        }
         if(this.updateRecovery.has(machine.id)&&
             report.local_executor===true&&report.native_preflight_passed===true) {
             if(this.automation.enabled&&
@@ -7784,7 +7811,7 @@ class ExperimentHub {
                     !pin||(pin.activation_status&&pin.activation_status!=='active')||
                     ['wan_release_sha256','trainer_sha256','runtime_version','wan_key_fingerprint']
                         .some(key=>pin[key]!==parameters[key])||
-                    pin.wan_forward_managed===true&&pin.wan_target_machine_id!==owner.id||
+                    !beesWanRouteMatches(pin,owner)||
                     snapshot.jobs.some(job=>job.project_id==='bees_rollout'&&
                         job.assigned_machine_id===machine.id&&(!job.capacity_released_at||
                             !['finished','stopped','failed','cancelled'].includes(job.status))))
@@ -7843,9 +7870,10 @@ class ExperimentHub {
                 };
                 const allowed=['cpu'];
                 if(value.allow_actor_gpus===true&&machine.gpu_projects?.includes('bees_rollout')&&
-                    (machine.agent_platform==='win32'?
-                        pin.cuda_enabled===true&&machine.gpu_inventory_source==='nvidia-smi-v1':
-                        linuxGpuQualificationSupported(machine,1)))
+                    (machine.gpu_inventory_source==='nvidia-smi-v1'?pin.cuda_enabled===true&&
+                        (machine.agent_platform==='win32'||linuxGpuQualificationSupported(machine,1)):
+                        machine.agent_platform==='linux'&&machine.gpu_inventory_source==='amdgpu-sysfs-v1'&&
+                            linuxGpuQualificationSupported(machine,1)))
                     allowed.push('cuda');
                 const options=[];
                 for(const device of allowed) {
@@ -8009,8 +8037,7 @@ class ExperimentHub {
                 machine.design_catalog.bees_rollout.wan_key_fingerprint!==key||
                 ['wan_release_sha256','trainer_sha256','runtime_version'].some(field=>
                     machine.design_catalog.bees_rollout[field]!==configRow.parameters[field])||
-                machine.design_catalog.bees_rollout.wan_forward_managed===true&&
-                    machine.design_catalog.bees_rollout.wan_target_machine_id!==owner.id)
+                !beesWanRouteMatches(machine.design_catalog.bees_rollout,owner))
                 throw Error('Bees WAN actor '+actor.machine_id+
                     ' does not approve the learner Unity, PPO runtime or private broker key.');
         }
@@ -8055,7 +8082,7 @@ class ExperimentHub {
             if(actor.envs>budget.cpus||
                 (actor.device==='cuda'
                     ?budget.gpu_count!==1||budget.gpu_mode!=='exclusive'||
-                        (machine.agent_platform==='win32'&&
+                        (machine.gpu_inventory_source==='nvidia-smi-v1'&&
                             machine.design_catalog?.bees_rollout?.cuda_enabled!==true)
                     :budget.gpu_count!==0))
                 throw Error('Bees WAN actor environment count/GPU mode differs from its CPU and GPU resource lease.');
@@ -8400,6 +8427,45 @@ class ExperimentHub {
                     plan.agent_instances[job.assigned_machine_id])) {
                 halt('disarmed','An authenticated GPU machine agent was replaced; fresh operator approval is required.');
                 continue;
+            }
+            // The explicit GPU group approval covers the existing bounded
+            // Linux per-lease proof. Do not require another manual click on
+            // every remote worker or silently retry a failed qualification.
+            if(plan.gpu_approval&&members[0]?.project_id==='bees_native'&&
+                members.slice(1).every(job=>job.project_id==='bees_rollout')) {
+                let failedProof=null;
+                for(const job of members) {
+                    if(!job.resources?.gpu_count)continue;
+                    const host=snapshot.machines.find(m=>m.id===job.assigned_machine_id);
+                    if(host?.agent_platform!=='linux'||
+                        job.project_id==='bees_native'&&host.design_catalog?.bees_native?.docker_gpu_start===true)continue;
+                    const proof=job.gpu_qualification;
+                    if(proof?.lease_id===job.lease_id) {
+                        // A verified proof can temporarily lose freshness while
+                        // the same enrolled agent reconnects. Let the existing
+                        // heartbeat/lease barrier recover it without retrying.
+                        if(proof.status==='verified'||proof.status==='requested'&&!proof.automation_paused)continue;
+                        failedProof=job;break;
+                    }
+                    const lease=snapshot.reservations.find(l=>l.id===job.lease_id);
+                    if(!gpuProbeBlock(job,lease,host)) {
+                        try {this.requestGpuQualification({job_id:job.id,confirm_qualify:true});}
+                        catch(error) {
+                            // A receipt may expire between the two snapshots.
+                            // Keep the authorization pending; no new Start was issued.
+                            if(!gpuProbeBlock(job,this.snapshot().reservations.find(l=>l.id===job.lease_id),
+                                this.snapshot().machines.find(m=>m.id===job.assigned_machine_id))) {
+                                halt('needs_review','Could not request GPU proof: '+String(error.message||error).slice(0,140));
+                                failedProof=job;break;
+                            }
+                        }
+                    }
+                }
+                if(failedProof) {
+                    halt('needs_review','GPU qualification needs review on '+failedProof.assigned_machine_id+': '+
+                        String(failedProof.gpu_qualification?.diagnostic||failedProof.gpu_qualification?.status||'stale proof').slice(0,140));
+                    continue;
+                }
             }
             if(!members.every(job=>nativeStartReadiness(snapshot,job).eligible))
                 continue;

@@ -305,7 +305,7 @@ def rebuild(branch, node):
     if rebuild_local_changes(assets):
         raise RuntimeError("Unity changed tracked files again during preparation. Close the editor and retry.")
     command("git", "-C", assets, "switch", "--detach", "FETCH_HEAD")
-    command(node, "Training/bees_build_workers.js", "--platform", "linux",
+    command(node, "Training/bees_build_workers.js", "--platform", "both",
             "--unity-editor", EDITOR, "--install-root", INSTALL_ROOT, "--activate", cwd=assets)
     print("Worker release selected. The Hub agent adopts it at a safe idle boundary.",
           "\nThe Hub's normal release publisher updates its own checkout and services;",

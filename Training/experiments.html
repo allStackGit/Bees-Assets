@@ -1515,6 +1515,10 @@ label.hub-toggle-row > input[type="checkbox"] {
     <div id="hub-machine-readiness" class="hub-notice" role="status"></div>
   </div>
   <div class="hub-standalone">
+    <h3>Bees remote worker installer</h3>
+    <p class="muted">Download one file, transfer it to the remote PC, and run it. Approve the Tailscale login and local installation prompts. The authenticated updater installs the matching Unity player and Python runtime automatically. GPU use requires qualified hardware and the GPU option when reserving actors.</p>
+    <p><a href="/api/hub/bees-worker/windows" download>Download Windows installer (.cmd)</a> · <a href="/api/hub/bees-worker/linux" download>Download Linux installer (.sh)</a></p>
+    <p class="muted">Windows: run the CMD. Linux (x86-64 Debian/Ubuntu): run <code>bash bees-worker.sh</code>. The coordinator must have the matching learner key, a published worker build, and a private Tailscale broker route.</p>
     <h3>Machine agent enrollment</h3>
     <p class="muted">Enroll a registered machine once, then configure its agent with its machine ID and enrollment token. Rotate invalidates the previous token. Revoke disables access. Only the issued response shows the token; routine dashboard refreshes cannot retrieve it. Run Training/experiment_hub_agent.js on the machine using the restricted agent-only localhost port 7149 (or a trusted SSH tunnel forwarding that port). Never forward the privileged dashboard port 7148 to workers. Agent heartbeats report CPU, memory, and operating system, not physical GPU isolation.</p>
     <p id="hub-enrollment-message" class="hub-notice" role="status">No enrollment token issued in this session.</p>

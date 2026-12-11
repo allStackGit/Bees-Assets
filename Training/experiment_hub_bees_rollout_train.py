@@ -49,7 +49,7 @@ SSH_FIELDS = {
 
 def inspect_forward(job: dict) -> dict | None:
     plan = job.get("ssh_forward")
-    if job["schema_version"] == 1:
+    if job["schema_version"] in (1, 3):
         return None
     if job["schema_version"] != 2 or not isinstance(plan, dict) or (
         set(plan) != SSH_FIELDS
@@ -200,9 +200,15 @@ def inspect_job(filename: Path) -> dict:
         job.get("schema_version") == 1 and set(job) != expected
     ) or (
         job.get("schema_version") == 2 and set(job) != expected | {"ssh_forward"}
-    ) or job.get("schema_version") not in (1, 2):
+    ) or (
+        job.get("schema_version") == 3 and set(job) != expected | {"tailnet_host"}
+    ) or job.get("schema_version") not in (1, 2, 3):
         raise ValueError("Unexpected Bees remote job schema.")
     inspect_forward(job)
+    if job['schema_version'] == 3:
+        host = ipaddress.ip_address(job['tailnet_host'])
+        if str(host) != job['tailnet_host'] or host not in ipaddress.ip_network('100.64.0.0/10'):
+            raise ValueError('Invalid direct tailnet broker address.')
     for field in ("job_id", "learner_job_id", "lineage_root_id"):
         item = job[field]
         if not isinstance(item, str) or str(uuid.UUID(item)) != item:
@@ -232,14 +238,12 @@ def inspect_job(filename: Path) -> dict:
             job["expected_gpu_pci"],
         ):
             raise ValueError("Bees WAN CUDA/ROCm actor requires a physical GPU lease.")
-        if os.name == "nt":
+        if os.name == "nt" or job["expected_gpu_cuda_uuid"] is not None:
             if not isinstance(job["expected_gpu_cuda_uuid"], str) or not re.fullmatch(
                 r"GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}",
                 job["expected_gpu_cuda_uuid"], re.IGNORECASE,
             ):
-                raise ValueError("Windows CUDA simulation needs the exact leased device UUID.")
-        elif job["expected_gpu_cuda_uuid"] is not None:
-            raise ValueError("Linux ROCm actor cannot claim a Windows CUDA UUID.")
+                raise ValueError("CUDA simulation needs the exact leased device UUID.")
     elif (job["expected_gpu_pci"] is not None or
           job["expected_gpu_cuda_uuid"] is not None):
         raise ValueError("Bees CPU-only actor cannot claim GPU resources.")
@@ -275,27 +279,71 @@ def inspect_job(filename: Path) -> dict:
     return job
 
 
+def qualify_remote_inference(job):
+    """Select optional inference-only kernels once for the leased worker.
+
+    Keep CUDA/ROCm and graph replay usable even if an optional compiler is
+    absent, unsupported, slow, or fails numerical qualification. The
+    disposable subprocess contains compiler/driver failures.
+    """
+    import importlib.util
+    requested = os.environ.get("BEES_PACKED_ATTENTION_TRITON", "1")
+    os.environ.update({
+        "BEES_PACKED_ATTENTION_TRITON": "0",
+        "BEES_LEARNER_BF16": "0",
+        "BEES_LEARNER_FUSED_LOSSES": "0",
+        "BEES_LEARNER_SDPA": "0",
+        "BEES_LEARNER_CUDA_GRAPHS": "0",
+    })
+    if job["device"] != "cuda" or requested == "0":
+        return
+    if importlib.util.find_spec("triton") is None:
+        print("[Bees remote inference] Optional Triton compiler unavailable; retaining packed FP32 CUDA/ROCm inference and graph replay.", flush=True)
+        return
+    env = {**os.environ, "BEES_PACKED_ATTENTION_TRITON": "1",
+           "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"}
+    try:
+        result = subprocess.run([sys.executable, "-B", str(Path(__file__).with_name("bees_inference_qualification.py")),
+            "--remote-kernel-probe", job["trainer_source"]], env=env,
+            capture_output=True, text=True, timeout=300, check=True)
+        evidence = json.loads(result.stdout.strip().splitlines()[-1])
+        if (not isinstance(evidence, dict) or evidence.get("remote_fp32_qualification") != "passed"
+                or not evidence.get("kernel_dispatches")
+                or not 0 < evidence["fused_seconds"] <= evidence["baseline_seconds"]*0.95):
+            raise RuntimeError("Optional FP32 kernels did not demonstrate parity and a measurable inference advantage.")
+        os.environ["BEES_PACKED_ATTENTION_TRITON"] = "1"
+        print("[Bees remote inference] Qualified optional FP32 kernels: " +
+              json.dumps(evidence, sort_keys=True), flush=True)
+    except (OSError, subprocess.SubprocessError, ValueError, RuntimeError, KeyError,
+            IndexError, TypeError) as exc:
+        detail = getattr(exc, "stderr", None) or str(exc)
+        print("[Bees remote inference] Optional FP32 kernel qualification declined; "
+              "retaining packed FP32 inference and graph replay: " + str(detail)[-1200:], flush=True)
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--job", required=True)
     args = parser.parse_args(argv)
     job = inspect_job(Path(args.job).absolute())
     if job["device"] == "cuda":
+        # A launcher can supervise several CPU collectors and one GPU
+        # owner for the entire lease. Do not retain a CUDA/HIP context in
+        # that launcher just to prove the inherited physical device.
         if os.name == "nt":
-            # The Windows native Job Object helper isolates exactly the
-            # lease UUID before launching this interpreter. Verify the
-            # inherited selector rather than silently using CUDA device 0.
             selected = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
             if selected.lower() != job["expected_gpu_cuda_uuid"].lower():
                 raise RuntimeError("Windows Bees CUDA selector differs from the reserved GPU UUID.")
-            import torch
-            if not torch.version.cuda or not torch.cuda.is_available() or (
-                torch.cuda.device_count() != 1
-            ):
-                raise RuntimeError("Windows Bees CUDA actor cannot see exactly its leased GPU.")
+            command = ["-c", "import torch; "
+                       "assert torch.version.cuda and not torch.version.hip; "
+                       "assert torch.cuda.is_available() and torch.cuda.device_count()==1"]
+        elif job["expected_gpu_cuda_uuid"] is not None:
+            command = [str(Path(__file__).with_name("experiment_hub_bees_cuda_verify.py")),
+                       job["expected_gpu_pci"], job["expected_gpu_cuda_uuid"]]
         else:
-            from experiment_hub_tinybrains_rocm_verify import verify_runtime_device
-            verify_runtime_device(job["expected_gpu_pci"])
+            command = [str(Path(__file__).with_name("experiment_hub_tinybrains_rocm_verify.py")),
+                       job["expected_gpu_pci"]]
+        subprocess.run([sys.executable,"-B",*command],check=True,timeout=120)
 
     build, trainer, runtime = (
         job["wan_release_sha256"], job["trainer_sha256"], job["runtime_version"]
@@ -320,6 +368,22 @@ def main(argv=None) -> int:
     grpc_site = prepare_unity_grpc(root.parent / "_unity_grpc")
     os.environ[RUNTIME_ENV] = str(grpc_site)
     print("[Bees WAN] Verified private Unity gRPC 1.50.0 runtime.", flush=True)
+    # Share one host-native packer between all actors/communicators in this
+    # job, without extending the immutable release or its Python environment.
+    # Never honor an inherited library path from a previous job.
+    os.environ.pop("BEES_NATIVE_PACK_LIBRARY", None)
+    from bees_native_observation_pack import compile_native_library, available
+    try:
+        library = compile_native_library(root / "_native_pack")
+        if library is None:
+            raise RuntimeError("No supported C compiler.")
+        os.environ["BEES_NATIVE_PACK_LIBRARY"] = str(library)
+        if not available():
+            raise RuntimeError("Native library did not load with the required ABI.")
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        os.environ["BEES_NATIVE_PACK_LIBRARY"] = "0"
+        print("[Bees WAN] Native packing unavailable; using NumPy: " + str(exc)[:300], flush=True)
+    qualify_remote_inference(job)
     adaptive = job.get("auto_envs") is True
     # The Hub's environment count remains a physical Unity player count.
     # Automatic reservations choose a conservative initial population;
@@ -414,6 +478,13 @@ def main(argv=None) -> int:
                         ("upload_wire_bytes_total","actor_upload_wire_bytes","count"),
                         ("upload_admission_checks_total","actor_upload_admission_checks","count"),
                         ("upload_admission_deferrals_total","actor_upload_admission_deferrals","count"),
+                        ("network_numeric_upload_requests_total","actor_network_numeric_upload_requests","count"),
+                        ("network_pickle_upload_requests_total","actor_network_pickle_upload_requests","count"),
+                        ("network_sent_bytes_total","actor_network_sent_bytes","count"),
+                        ("network_received_bytes_total","actor_network_received_bytes","count"),
+                        *(("upload_codec_"+codec+"_"+field+"_total",
+                           "actor_upload_codec_"+codec+"_"+field,"count")
+                          for codec in ("raw","zlib","lz4","zstd1","zstd5") for field in ("requests","wire_bytes")),
                         ("adaptive_local_accepted_steps_per_sec","actor_local_discovery_steps_per_second","rate"),
                     ):
                         value=report.get(source)
@@ -461,19 +532,21 @@ def main(argv=None) -> int:
             "--envs", str(initial_envs),
             "--env-capacity", str(env_capacity),
             "--actors", str(job.get("actor_processes", 1)),
-            "--broker-host", "127.0.0.1",
+            "--broker-host", job.get("tailnet_host", "127.0.0.1"),
             "--broker-port", str(job["broker_port"]),
             "--env", str(live_binary),
             "--auth-token-file", job["auth_token_file"],
             "--local-base-port", str(base_port),
             "--torch-device", job["device"],
         ]
-        if adaptive:
-            # The frozen thread count remains a valid startup hint, not an
-            # explicit restriction on automatic worker capacity discovery.
-            actor_argv.extend(["--upload-workers",str(min(4,job["cpu_quota"]))])
-        else:
+        # Both fixed and adaptive remote workers share the same bounded
+        # upload lane budget; fixed population does not fix the network.
+        actor_argv.extend(["--upload-workers",str(min(4,job["cpu_quota"]))])
+        if not adaptive:
             actor_argv.extend(["--torch-threads",str(job["torch_threads"])])
+        if job['schema_version'] == 3:
+            from bees_elastic_wan_actor_worker import main as run_actor
+            return run_actor(actor_argv)
         managed = inspect_forward(job)
         if managed is not None:
             return owned_forward(job, managed, actor_argv)

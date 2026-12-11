@@ -112,7 +112,7 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
         super().start()
 
     def session_payload(self):
-        from bees_wan_transport import LocalExperienceMailbox
+        from bees_wan_transport import LocalExperienceMailbox,available_trajectory_codecs
         scatter = (self._local_listener is not None
                    and getattr(self,"retain_decoded_trajectories",False)
                    and getattr(self,"_experience_slabs",None) is not None)
@@ -127,7 +127,11 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
                     local_small_scatter_extents=scatter,
                     local_numeric_publication=scatter,
                     local_segmented_group_actions=scatter,
-                    local_scatter_mailbox=scatter and LocalExperienceMailbox.supported())
+                    local_scatter_mailbox=scatter and LocalExperienceMailbox.supported(),
+                    network_numeric_publication=bool(getattr(self,"retain_decoded_trajectories",False)),
+                    network_direct_receive=bool(getattr(self,"retain_decoded_trajectories",False)),
+                    network_upload_credits=bool(getattr(self,"retain_decoded_trajectories",False)),
+                    network_trajectory_codecs=available_trajectory_codecs() if getattr(self,"retain_decoded_trajectories",False) else ())
 
     def _accept_local_uploads(self):
         from multiprocessing import AuthenticationError
@@ -665,24 +669,25 @@ class _DirectExperienceWanBroker(_SharedMemoryWanBroker):
         self._direct_ingress = {"local_calls":0,"remote_calls":0,"decode_seconds":0.0}
         self._direct_ingress_started = time.perf_counter()
 
-    def store_direct_experience(self,raw):
-        # Remote receive uses the identical canonical storage and lease
-        # lifecycle. The network/decompression destination may still
-        # require one copy; oversized bodies use one owned allocation.
+    def allocate_direct_experience(self,size):
+        # Receive into the same allocation retained by decoded PPO arrays.
         from bees_wan_transport import LOCAL_EXPERIENCE_SLAB_BYTES
         pool = self._experience_slabs
-        if pool is not None and 0<len(raw)<=LOCAL_EXPERIENCE_SLAB_BYTES:
+        if pool is not None and 0<size<=LOCAL_EXPERIENCE_SLAB_BYTES:
             try:
-                lease = pool.reserve(len(raw))
+                lease = pool.reserve(size)
             except OSError:
-                return bytearray(raw)
+                return bytearray(size)
             try:
-                view = lease.borrow()
-                view[:] = raw
-                return view
+                return lease.borrow()
             finally:
                 lease.cancel()
-        return bytearray(raw)
+        return bytearray(size)
+
+    def store_direct_experience(self,raw):
+        view = self.allocate_direct_experience(len(raw))
+        view[:] = raw
+        return view
 
     def observe_direct_ingress(self,seconds,*,local):
         with self._direct_ingress_lock:
@@ -754,7 +759,8 @@ class IsolatedElasticWanBroker:
         self._manager = None
         if (self._compact_learner_rows and int(local_envs)==0
                 and sys.platform.startswith("linux")
-                and os.environ.get("BEES_LOCAL_UPLOAD_SOCKET")
+                and (os.environ.get("BEES_LOCAL_UPLOAD_SOCKET")
+                     or os.environ.get("BEES_WAN_TAILNET_BIND"))
                 and self._retain_local_mappings):
             direct = _DirectExperienceWanBroker(
                 options,run_options,auth_token,int(local_envs),

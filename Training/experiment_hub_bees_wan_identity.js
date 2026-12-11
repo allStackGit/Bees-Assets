@@ -46,4 +46,15 @@ function brokerPort(value) {
         throw Error('Bees WAN broker/forward port must be 1024–65535.');
     return number;
 }
-module.exports={identity,privateKey,brokerPort,PREFIX,MAX_NATIVE_REMOTE_ENVS};
+function isTailnetIPv4(value) {
+    if(typeof value!=='string'||require('node:net').isIP(value)!==4)return false;
+    const [a,b]=value.split('.').map(Number);
+    return a===100&&b>=64&&b<=127;
+}
+function localTailnetIPv4(interfaces=require('node:os').networkInterfaces()) {
+    const addresses=Object.entries(interfaces).filter(([name])=>/^tailscale/i.test(name))
+        .flatMap(([,rows])=>rows||[]).filter(row=>row.family==='IPv4'&&
+            !row.internal&&isTailnetIPv4(row.address)).map(row=>row.address);
+    return addresses.length===1?addresses[0]:null;
+}
+module.exports={identity,privateKey,brokerPort,isTailnetIPv4,localTailnetIPv4,PREFIX,MAX_NATIVE_REMOTE_ENVS};

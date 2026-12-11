@@ -1306,6 +1306,12 @@ def _slot_limit(name: str, full_count: int) -> int:
     return max(1, min(full_count, value))
 
 
+def _cpu_inference_plan_active():
+    binding = _TRAINING_PACKED_ENTITY_PLAN.get()
+    return bool(binding is not None and isinstance(binding[0], Mapping)
+                and binding[0].get("cpu_inference", False))
+
+
 def _gpu_inference_plan_active():
     binding = _TRAINING_PACKED_ENTITY_PLAN.get()
     return bool(binding is not None and isinstance(binding[0], Mapping)
@@ -1566,6 +1572,9 @@ class _NativeCompactGraphPlan:
             size=math.prod(shape)
             features[name]=fv[offset:offset+size].reshape(shape)
             offset+=size
+        if self.device.type == "cpu":
+            scope.pop("graph_padded", None)
+            return (self.device,scope,arrays,segments,features,False,True,None,None,None)
         return (self.device,scope,arrays,segments,features,True,False,
                 self.indices,self.flat,self.layout)
 
@@ -1574,12 +1583,14 @@ def _native_compact_graph_plan(device,parts,batch_size,action_mask,host_buffers,
                                dense=False,layout_selector=None):
     from bees_native_observation_pack import prepare_graph_parts,prepare_mapped_graph_parts
     pack=prepare_mapped_graph_parts if dense else prepare_graph_parts
+    cpu = device.type == "cpu"
     kwargs=(dict(width=BEES_OBSERVATION_SIZE,ranges=_NORMALIZED_FIXED_RANGES,
+                 exact=cpu,
                  self_weapon_start=SELF_WEAPON_START,self_weapon_slots=BEES_WEAPON_SLOTS,
                  self_weapon_width=SELF_WEAPON_SIZE,faction_start=FACTION_INDEX)
             if dense else {})
     result=pack(parts,families=_INFERENCE_ENTITY_FAMILIES,
-        batch=batch_size,quantum=max(4,batch_size+1),attention=_PACKED_ATTENTION_TRITON,
+        batch=batch_size,quantum=max(4,batch_size+1),attention=_PACKED_ATTENTION_TRITON and not cpu,
         weapon_start=ENTITY_BASE_SIZE,weapon_end=ENEMY_SIZE,weapon_stride=OBSERVED_WEAPON_SIZE,
         action_mask=action_mask,
         pinned=lambda ni,nf:(pinned("indices",ni,torch.int64),
@@ -1600,12 +1611,13 @@ def prepare_packed_inference(policy, observations, *, compact=False, graph_bucke
                              compact_parts=None, mapped_parts=None,layout_selector=None):
     """Construct the host plan; optional caller-owned storage survives until D2H."""
     def pinned(name, size, dtype):
+        pin = device.type == "cuda"
         if host_buffers is None:
-            return torch.empty(size,dtype=dtype,device="cpu",pin_memory=True)
+            return torch.empty(size,dtype=dtype,device="cpu",pin_memory=pin)
         storage=host_buffers.get(name)
         if storage is None or storage.numel()<size or storage.dtype!=dtype:
             capacity=1 << max(0,(size-1).bit_length()) if size else 1
-            storage=torch.empty(capacity,dtype=dtype,device="cpu",pin_memory=True)
+            storage=torch.empty(capacity,dtype=dtype,device="cpu",pin_memory=pin)
             host_buffers[name]=storage
         return storage[:size]
     import numpy as np
@@ -1642,7 +1654,7 @@ def prepare_packed_inference(policy, observations, *, compact=False, graph_bucke
     # sentinel contributes nothing to an inference-only encoder.
     graph_buckets = bool(graph_buckets and compact and device.type == "cuda")
     if mapped_parts is not None:
-        if not graph_buckets or host_buffers is None:
+        if (not graph_buckets and device.type != "cpu") or host_buffers is None:
             return None
         return _native_compact_graph_plan(device,mapped_parts,batch_size,action_mask,
                                           host_buffers,pinned,dense=True,
@@ -1715,7 +1727,7 @@ def prepare_packed_inference(policy, observations, *, compact=False, graph_bucke
         scope[name] = {"batch_size":batch_size, "slot_count":count,
                        "single_occupied":bool(
                            (len(rows)<2 or np.all(rows[1:]!=rows[:-1]))
-                           and (not graph_buckets or np.all(selected[:,0]==1.0)))}
+                           and (not (graph_buckets or device.type == "cpu") or np.all(selected[:,0]==1.0)))}
         if _PACKED_ATTENTION_TRITON and device.type == "cuda" and name != "parent" and len(rows):
             counts = np.bincount(rows,minlength=batch_size)
             offsets = np.empty(batch_size+1,dtype=np.int64)
@@ -1737,7 +1749,9 @@ def prepare_packed_inference(policy, observations, *, compact=False, graph_bucke
             weapons.append(selected[:,ENTITY_BASE_SIZE:ENEMY_SIZE:OBSERVED_WEAPON_SIZE])
     # Graphs use the dense five-weapon encoder. Validate the real weapon
     # rows without building a concatenated array of padded weapon slots.
-    if graph_buckets:
+    if graph_buckets or device.type == "cpu":
+        # CPU entity weapon encoding does not consume the GPU sparse weapon
+        # plan. Do not concatenate/scan a disposable merged weapon matrix.
         if any(not np.isfinite(part).all() for part in weapons):
             return None
     else:
@@ -1912,7 +1926,7 @@ def packed_gpu_inference(policy, observations, *, compact=False, graph_buckets=F
                 scope["features"][name] = flat[offset:offset+value.size].view(value.shape)
                 offset += value.size
             packed_input = scope["features"]["faction"]
-    plan = {"full":scope,"gpu_inference":device.type == "cuda"}
+    plan = {"full":scope,"gpu_inference":device.type == "cuda", "cpu_inference":cpu_direct}
     if graph_buckets:
         plan["graph_inputs"] = (indices,flat)
         if graph_key is not None:
@@ -2506,6 +2520,14 @@ class _MaskedAttentionPool(nn.Module):
                 entities, offsets, output, width, triton.next_power_of_2(width),
                 num_warps=4)
             return output
+
+        if (entities.device.type == "cpu" and not padded and single_occupied
+                and _cpu_inference_plan_active() and not torch.is_grad_enabled()):
+            # Both native and NumPy CPU plans prove binary presence and at
+            # most one occupied entity per row. Its attention weight is one.
+            rows = flat_indices if slot_count == 1 else torch.div(
+                flat_indices, slot_count, rounding_mode="floor")
+            return entities.new_zeros((batch_size, entities.shape[1])).index_copy_(0, rows, entities)
 
         q = (learner_linear(query, self.query.weight, self.query.bias)
              if projected_query is None else projected_query)

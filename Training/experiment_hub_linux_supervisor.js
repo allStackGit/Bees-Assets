@@ -10,11 +10,11 @@ const crypto=require('node:crypto');
 const {promisify}=require('node:util');
 const {execFile}=require('node:child_process');
 const {inspectHost,availableMemoryMb}=require('./experiment_hub_host');
-const {discoverAmdGpus}=require('./experiment_hub_gpu_inventory');
+const {discoverAmdGpus,discoverNvidiaGpus}=require('./experiment_hub_gpu_inventory');
 const {matchingLeaseBudget,startHeadroom,ensureLocalCpuRamCapacity}=
     require('./experiment_hub_resources');
 const {verifyKernelLimits}=require('./experiment_hub_linux_cgroup');
-const {resolveRocmDevices,deviceIdentity}=require('./experiment_hub_linux_gpu_devices');
+const {resolveGpuDevices,deviceIdentity}=require('./experiment_hub_linux_gpu_devices');
 const runDefault=promisify(execFile);
 // Use known system binaries, not the agent's PATH.
 const SYSTEMD_RUN='/usr/bin/systemd-run';
@@ -80,6 +80,10 @@ function gpuRuntimeProof(adapter,parameters,context) {
     // leased set under the kernel device filter, like its existing dual
     // mode. Courier's independently owned PPO devices instead use a
     // separately pinned ROCr UUID selector for every device.
+    const cudaUuid=context.gpu_cuda_uuid??null;
+    const cuda=adapter.linux_cuda_execution===true;
+    if(cuda?(!single||!/^GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(cudaUuid||'')):
+        cudaUuid!==null)throw Error('GPU lease backend does not match local runtime.');
     const rocrUuid=multi&&adapter.gpu_multi_execution==='independent-ppo'
         ?ids.map(p=>adapter.rocr_gpu_uuids?.[p])
         :multi||dual?null:Object.hasOwn(adapter.rocr_gpu_uuids||{},context.gpu_pci_address)
@@ -100,7 +104,7 @@ function gpuRuntimeProof(adapter,parameters,context) {
         artifact_lineage_root_id:context.artifact_lineage_root_id,
         continuation_of_job_id:context.continuation_of_job_id||null,
         ...(dual||multi?{gpu_pci_addresses:ids.slice()}:
-            {gpu_pci_address:context.gpu_pci_address}),
+            {gpu_pci_address:context.gpu_pci_address,...(cuda?{gpu_cuda_uuid:cudaUuid}:{})}),
     });
     // Every selected GPU is qualified alone while the other GPUs must be
     // denied by the kernel device filter. Only then may the trusted native
@@ -111,9 +115,15 @@ function gpuRuntimeProof(adapter,parameters,context) {
     return {executable:adapter.executable,
         verifyArgs:checkedAdapterArgs(adapter,adapter.gpu_verify_args,
             parameters,verifierContext),
-        rocrUuid,...(singleProofs?{singleProofs}:{})};
+        rocrUuid,...(cuda?{cudaUuid}:{}),...(singleProofs?{singleProofs}:{})};
 }
-function gpuSelectorArgs(rocrUuid) {
+function gpuSelectorArgs(rocrUuid,cudaUuid=null) {
+    if(cudaUuid!==null) {
+        if(rocrUuid!==null&&rocrUuid!==undefined||!/^GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(cudaUuid))
+            throw Error('Invalid CUDA selector.');
+        return ['--setenv=CUDA_VISIBLE_DEVICES='+cudaUuid,
+            '--property=UnsetEnvironment=HIP_VISIBLE_DEVICES ROCR_VISIBLE_DEVICES GPU_DEVICE_ORDINAL'];
+    }
     const selectors=Array.isArray(rocrUuid)?rocrUuid:rocrUuid?[rocrUuid]:[];
     if(selectors.length>8||
         new Set(selectors).size!==selectors.length||
@@ -224,6 +234,7 @@ function validateLocalInput(job,lease,machineId,adapters,hostOs=os,gpuEnabled=fa
             ?{gpu_pci_addresses:bindings.map(bound=>bound.pci_address),
                 gpu_mode:'exclusive'}
             :{gpu_pci_address:binding.pci_address,
+                ...(binding.cuda_uuid?{gpu_cuda_uuid:binding.cuda_uuid}:{}),
                 gpu_mode:r.gpu_mode,
                 gpu_vram_mb:r.gpu_mode==='shared'?r.gpu_vram_mb:0,
                 gpu_compute_pct:r.gpu_mode==='shared'?r.gpu_compute_pct:100,
@@ -289,7 +300,7 @@ function sharedGpuAdmission(records, gpuPlan, requested, knownVramMb) {
     return {peers:coTenants.length,compute_pct:compute,vram_mb:vram};
 }
 function verifyUnconfinedDeviceAccess(plan,fsApi) {
-    for(const device of [plan.kfd,...plan.selected,...plan.unselected]) {
+    for(const device of [plan.kfd,...(plan.shared||[]),...plan.selected,...plan.unselected]) {
         let fd;
         try{fd=fsApi.openSync(device.node,'r+');}
         catch{throw Error('GPU probe baseline cannot open device '+device.node);}
@@ -336,17 +347,17 @@ function launchArguments(record,invocation,gpuPlan) {
             ?['--property=SuccessExitStatus=130']:[]),
         '--property=CPUAccounting=yes','--property=MemoryAccounting=yes'];
     if(gpuPlan) {
-        const {bindings,verifyArgs,rocrUuid}=invocation.gpu;
+        const {bindings,verifyArgs,rocrUuid,cudaUuid}=invocation.gpu;
         const check=path.join(__dirname,'experiment_hub_linux_gpu_launch_check.js');
         if(!SAFE_ARG.test(process.execPath)||!SAFE_ARG.test(check))
             throw Error('GPU pre-start verifier requires unambiguous local executable paths.');
-        const physical=bindings.length===1
+        const physical=gpuPlan.cuda?['--cuda',bindings[0].id,bindings[0].pci_address,bindings[0].vram_mb,bindings[0].cuda_uuid]:bindings.length===1
             ?[bindings[0].id,bindings[0].pci_address,bindings[0].vram_mb]
             :['--multi',bindings.length,...bindings.flatMap(binding=>
                 [binding.id,binding.pci_address,binding.vram_mb])];
         args.push(...gpuPlan.device_properties.map(p=>'--property='+p),
             '--property=TimeoutStartSec='+(bindings.length>1?'45s':'25s'),
-            ...gpuSelectorArgs(rocrUuid),
+            ...gpuSelectorArgs(rocrUuid,cudaUuid),
             '--property=ExecStartPre='+[process.execPath,check,...physical,
                 deviceIdentity(gpuPlan),invocation.executable,...verifyArgs].join(' '));
     }else {
@@ -538,7 +549,7 @@ class LinuxSupervisor {
                     result.selected[0]!==bindings[i].pci_address)
                     throw Error('An individual leased GPU did not pass HIP device isolation.');
             }
-            const full=resolveRocmDevices(bindings,{fsApi:this.fs});
+            const full=resolveGpuDevices(bindings,{fsApi:this.fs});
             if(full.selected.length!==bindings.length||
                 full.selected.some((g,i)=>g.pci_address!==bindings[i].pci_address))
                 throw Error('Combined native GPU set changed after isolation qualification.');
@@ -562,14 +573,14 @@ class LinuxSupervisor {
             !Number.isSafeInteger(runtimeProof.ram_mb)||
             runtimeProof.ram_mb<128||runtimeProof.ram_mb>1000000))
             throw Error('Invalid trusted Linux GPU runtime qualification request.');
-        const plan=resolveRocmDevices(bindings,{fsApi:this.fs});
-        if(plan.selected.length!==1)
-            throw Error('GPU access qualification needs one selected AMD render node.');
+        const plan=resolveGpuDevices(bindings,{fsApi:this.fs});
+        if(plan.selected.length!==1||plan.cuda&&(!runtimeProof||runtimeProof.cudaUuid?.toLowerCase()!==bindings[0].cuda_uuid.toLowerCase()))
+            throw Error('GPU access qualification needs one selected GPU and matching runtime.');
         verifyUnconfinedDeviceAccess(plan,this.fs);
         if(!plan.unselected.length)
             await this.runGpuDeviceProbe(plan,bindings[0],null,{denySelected:true});
         await this.runGpuDeviceProbe(plan,bindings[0],runtimeProof);
-        const observed=resolveRocmDevices(bindings,{fsApi:this.fs});
+        const observed=resolveGpuDevices(bindings,{fsApi:this.fs});
         if(deviceIdentity(plan)!==deviceIdentity(observed))
             throw Error('GPU device identity changed during the access probe.');
         return {qualified_at:new Date().toISOString(),
@@ -585,9 +596,9 @@ class LinuxSupervisor {
         const selected=plan.selected[0].node;
         const allowed=denySelected?'--deny-selected':selected;
         const denied=denySelected?[selected]:plan.unselected.map(device=>device.node).sort();
-        const deviceProperties=denySelected?['DevicePolicy=closed','DeviceAllow=/dev/kfd rw']:
-            plan.device_properties;
-        const proofArgs=runtimeProof===null?[]:gpuSelectorArgs(runtimeProof.rocrUuid);
+        const deviceProperties=denySelected?['DevicePolicy=closed',
+            ...[plan.kfd,...(plan.shared||[])].map(g=>'DeviceAllow='+g.node+' rw')]:plan.device_properties;
+        const proofArgs=runtimeProof===null?[]:gpuSelectorArgs(runtimeProof.rocrUuid,runtimeProof.cudaUuid);
         const nonce=crypto.randomUUID(),unit=
             'experiment-hub-gpu-preflight-'+nonce.replace(/-/g,'')+'.service';
         const description='Experiment Hub GPU device preflight '+nonce;
@@ -621,7 +632,8 @@ class LinuxSupervisor {
                 ?[path.join(__dirname,'experiment_hub_linux_gpu_probe.js'),
                     plan.kfd.node,allowed,...denied]
                 :[path.join(__dirname,'experiment_hub_linux_gpu_launch_check.js'),
-                    binding.id,binding.pci_address,binding.vram_mb,
+                    ...(plan.cuda?['--cuda',binding.id,binding.pci_address,binding.vram_mb,binding.cuda_uuid]:
+                        [binding.id,binding.pci_address,binding.vram_mb]),
                     deviceIdentity(plan),runtimeProof.executable,...runtimeProof.verifyArgs])];
         let failure=null;
         try {
@@ -952,7 +964,7 @@ class LinuxSupervisor {
         if(existing.unit_exists!==false)
             throw Error('A matching systemd unit already exists without a local ownership record.');
         const gpuPlan=invocation.gpu
-            ?resolveRocmDevices(invocation.gpu.bindings,{fsApi:this.fs}):null;
+            ?resolveGpuDevices(invocation.gpu.bindings,{fsApi:this.fs}):null;
         if(gpuPlan?.selected.length===1&&!gpuPlan.unselected.length) {
             // Recheck denial before accepting local ownership. ExecStartPre
             // will verify the topology and HIP PCI in the actual job unit.
@@ -960,7 +972,7 @@ class LinuxSupervisor {
             await this.runGpuDeviceProbe(
                 gpuPlan,invocation.gpu.bindings[0],null,{denySelected:true});
             if(deviceIdentity(gpuPlan)!==deviceIdentity(
-                resolveRocmDevices(invocation.gpu.bindings,{fsApi:this.fs})))
+                resolveGpuDevices(invocation.gpu.bindings,{fsApi:this.fs})))
                 throw Error('GPU device identity changed before native workload startup.');
         }
         if(this.state.records.some(r=>r.job_id===job.id))
@@ -979,8 +991,11 @@ class LinuxSupervisor {
             throw Error('GPU launch requires completed device qualification.');
         if(gpuPlan)verifyUnconfinedDeviceAccess(gpuPlan,this.fs);
         if(gpuPlan) {
-            const physical=discoverAmdGpus({fsApi:this.fs}).find(device=>
+            const physical=(gpuPlan.cuda?discoverNvidiaGpus():discoverAmdGpus({fsApi:this.fs})).find(device=>
                 device.pci_address===gpuPlan.selected[0].pci_address);
+            if(gpuPlan.cuda&&(!physical||physical.cuda_uuid.toLowerCase()!==invocation.gpu.bindings[0].cuda_uuid.toLowerCase()||
+                physical.vram_mb<invocation.gpu.bindings[0].vram_mb))
+                throw Error('CUDA device inventory differs from the exclusive GPU lease.');
             if(job.resources.gpu_mode==='shared') {
                 const approvedVram=invocation.gpu.bindings[0].vram_mb;
                 if(!physical||!Number.isSafeInteger(physical.vram_mb)||

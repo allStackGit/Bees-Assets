@@ -43,13 +43,16 @@ function createBeesRolloutAdapter({
     projectRoot,pythonPath,workerExecutable,artifactRoot,
     keyPath,forwardPort,sshForward=null,releaseManifestPath=null,
     runtimeArchive=null,runtimeSha256=null,runtimeVersion=null,runtimeBuildId=null,
-    enableWindowsCuda=false,
+    enableWindowsCuda=false,enableLinuxCuda=false,enableLinuxRocm=true,directForward=null,
 }) {
     if(!['linux','win32'].includes(process.platform))
         throw Error('Bees WAN remote actors require Linux or Windows native supervision.');
     if(typeof enableWindowsCuda!=='boolean'||
         enableWindowsCuda&&process.platform!=='win32')
         throw Error('Bees CUDA actors require an explicitly opted-in Windows GPU runtime.');
+    if(typeof enableLinuxCuda!=='boolean'||enableLinuxCuda&&(process.platform!=='linux'||enableLinuxRocm))
+        throw Error('Linux CUDA requires an exclusive CUDA runtime selection.');
+    const enableCuda=enableWindowsCuda||enableLinuxCuda;
     const project=fs.realpathSync(projectRoot);
     const artifacts=fs.realpathSync(artifactRoot);
     if(!safeLocal(project)||!safeLocal(artifacts)||
@@ -69,6 +72,15 @@ function createBeesRolloutAdapter({
     // Machine operator owns SSH enrollment; no Hub job can select remote
     // peers, credentials, transport flags, broker ports, or executable.
     let approvedForward=null;
+    if(typeof enableLinuxRocm!=='boolean')throw Error('Invalid ROCm capability');
+    let approvedDirect=null;
+    if(directForward!==null){
+        if(sshForward!==null||!directForward||
+            !/^[a-z][a-z0-9_-]{0,47}$/.test(String(directForward.learnerMachineId||''))||
+            !TAILNET.test(String(directForward.tailnetIp||''))||
+            directForward.tailnetIp.split('.').some(x=>Number(x)>255))throw Error('Invalid direct tailnet broker');
+        approvedDirect=Object.freeze({learner_machine_id:directForward.learnerMachineId,tailnet_ip:directForward.tailnetIp});
+    }
     if(sshForward!==null) {
         if(!sshForward||typeof sshForward!=='object'||Array.isArray(sshForward)||
             Object.keys(sshForward).some(k=>![
@@ -137,13 +149,13 @@ function createBeesRolloutAdapter({
     if(py.error||py.status!==0)
         throw Error('Bees remote Python probe failed: '+
             String(py.error?.message||py.stderr||py.stdout||py.status).trim().slice(-1600));
-    if(enableWindowsCuda) {
+    if(enableCuda) {
         const gpu=spawnSync(python,['-B','-c',
             'import torch; assert torch.version.cuda and torch.cuda.is_available()'],{
             cwd:project,encoding:'utf8',windowsHide:true,timeout:20000,maxBuffer:16384,
         });
         if(gpu.error||gpu.status!==0)
-            throw Error('Bees Windows CUDA actor needs a functioning installed PyTorch CUDA backend.');
+            throw Error('Bees CUDA actor needs a functioning installed PyTorch CUDA backend.');
     }
     const runtime=Object.freeze({
         training:source('bees_mlagents_learn.py'),
@@ -154,9 +166,14 @@ function createBeesRolloutAdapter({
         actor:source('bees_elastic_wan_actor_worker.py'),
         runner:source('experiment_hub_bees_rollout_train.py'),
     });
+    if(enableLinuxCuda&&!fs.readFileSync(runtime.runner,'utf8').includes('experiment_hub_bees_cuda_verify'))
+        throw Error('Rebuild the Bees runtime with Linux CUDA support.');
+    if(approvedDirect&&!fs.readFileSync(runtime.runner,'utf8').includes('tailnet_host'))
+        throw Error('Rebuild the Bees learner/worker release with direct tailnet support.');
     return {
         executable:python,cwd:project,stop_policy:'terminate-group',
-        ...(enableWindowsCuda?{gpu_execution:'cuda'}:{}),
+        ...(enableCuda?{gpu_execution:'cuda'}:{}),
+        ...(enableLinuxCuda?{linux_cuda_execution:true}:{}),
         design_catalog:{bees_rollout:{
             version:1,fields:[],
             ...(fs.readFileSync(runtime.runner,'utf8').includes('from bees_hub_episode_metrics import EpisodeMetrics')&&
@@ -183,20 +200,26 @@ function createBeesRolloutAdapter({
             trainer_sha256:approved.trainer_sha256,
             runtime_version:approved.runtime_version,
             wan_key_fingerprint:approved.wan_key_fingerprint,
-            wan_forward_managed:Boolean(approvedForward),
-            cuda_enabled:enableWindowsCuda,
-            ...(approvedForward?{
-                wan_target_machine_id:approvedForward.learner_machine_id,
+            wan_forward_managed:Boolean(approvedForward||approvedDirect),
+            ...(approvedDirect?{wan_direct_host:approvedDirect.tailnet_ip,wan_direct_port:tunnelPort}:{}),
+            cuda_enabled:enableCuda,
+            ...((approvedForward||approvedDirect)?{
+                wan_target_machine_id:(approvedForward||approvedDirect).learner_machine_id,
             }:{}),
         }},
         bees_rollout_versions:{...approved},
-        gpu_verify_args(parameters,context) {
+        ...(process.platform==='linux'&&(enableLinuxRocm||enableLinuxCuda)?{gpu_verify_args(parameters,context) {
             if(process.platform!=='linux'||parameters?.device!=='cuda'||
                 !PCI.test(String(context?.gpu_pci_address||'')))
-                throw Error('Bees remote ROCm actor requires one exclusive physical GPU lease.');
+                throw Error('Bees remote actor requires one exclusive physical GPU lease.');
+            if(enableLinuxCuda) {
+                if(!CUDA_UUID.test(String(context.gpu_cuda_uuid||'')))throw Error('Missing leased CUDA UUID.');
+                return ['-B',path.join(__dirname,'experiment_hub_bees_cuda_verify.py'),
+                    context.gpu_pci_address,context.gpu_cuda_uuid];
+            }
             return ['-B',path.join(__dirname,'experiment_hub_tinybrains_rocm_verify.py'),
                 context.gpu_pci_address];
-        },
+        }}:{}),
         args(parameters,context) {
             if(!parameters||typeof parameters!=='object'||Array.isArray(parameters)||
                 Object.keys(parameters).some(key=>![
@@ -225,10 +248,9 @@ function createBeesRolloutAdapter({
                     ?!PCI.test(String(context.gpu_pci_address||''))||
                         context.gpu_mode!=='exclusive'||
                         context.gpu_pci_addresses!==undefined||
-                        (process.platform==='win32'
-                            ?!enableWindowsCuda||
-                                !CUDA_UUID.test(String(context.gpu_cuda_uuid||''))
-                            :context.gpu_cuda_uuid!==undefined)
+                        (enableCuda
+                            ?!CUDA_UUID.test(String(context.gpu_cuda_uuid||''))
+                            :process.platform!=='linux'||!enableLinuxRocm||context.gpu_cuda_uuid!==undefined)
                     :context.gpu_pci_address!==undefined||
                         context.gpu_cuda_uuid!==undefined||
                         context.gpu_pci_addresses!==undefined))
@@ -260,7 +282,7 @@ function createBeesRolloutAdapter({
                 process.platform!=='win32'&&(fs.statSync(root).mode&0o077))
                 throw Error('Bees remote job artifact owner must be private and unredirected.');
             const job={
-                schema_version:approvedForward?2:1,job_id:context.job_id,
+                schema_version:approvedDirect?3:approvedForward?2:1,job_id:context.job_id,
                 learner_job_id:parameters.learner_job_id,
                 lineage_root_id:parameters.lineage_root_id,
                 slot:parameters.slot,
@@ -292,6 +314,7 @@ function createBeesRolloutAdapter({
                 auth_token_fingerprint:secret.fingerprint,
                 broker_port:tunnelPort,
                 ...(approvedForward?{ssh_forward:approvedForward}:{}),
+                ...(approvedDirect?{tailnet_host:approvedDirect.tailnet_ip}:{}),
             };
             const frozen=path.join(root,'job.json');
             fs.writeFileSync(frozen,JSON.stringify(job,null,2)+'\n',{

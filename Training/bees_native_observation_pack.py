@@ -9,6 +9,7 @@ from functools import lru_cache
 import threading
 import ctypes as ct
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -702,25 +703,66 @@ _I64 = ct.c_int64
 _INT = ct.c_int
 
 
+def compile_native_library(directory):
+    """Compile the frozen runtime's C source for this host, once per WAN job."""
+    import importlib.util
+    windows = os.name == "nt"
+    if not windows and not sys.platform.startswith("linux"):
+        return None
+    compiler = None if windows else shutil.which("cc") or shutil.which("gcc")
+    if compiler:
+        command = [compiler]
+    elif importlib.util.find_spec("ziglang") is not None:
+        command = [sys.executable, "-m", "ziglang", "cc"]
+        if windows:
+            import platform
+            if platform.machine().lower() not in ("amd64", "x86_64"):
+                return None
+            command += ["-target", "x86_64-windows-gnu"]
+    else:
+        return None
+    root = Path(directory).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    source = root / "pack.c"
+    library = root / ("pack.dll" if windows else "pack.so")
+    code = _SOURCE
+    if windows:
+        # Explicit exports are required for ctypes on PE/COFF. The C ABI
+        # and algorithms are the same on both platforms.
+        code = re.sub(r"(?m)^(void|int|int64_t) (\w+\()", r"__declspec(dllexport) \1 \2", code)
+    source.write_text(code, encoding="ascii")
+    subprocess.run(command + ["-O3", "-std=c11", "-shared"] +
+                   ([] if windows else ["-fPIC"]) +
+                   [str(source), "-o", str(library)],
+                   check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                   timeout=180)
+    return library
+
+
 @lru_cache(maxsize=1)
 def _library():
-    compiler=shutil.which("cc") or shutil.which("gcc")
-    if not sys.platform.startswith("linux") or not compiler:
+    # The WAN launcher builds one DLL/so before spawning its actors. No
+    # process attempts to unlink a loaded Windows DLL, and siblings do not
+    # spend their startup CPU budgets compiling identical source.
+    selected = os.environ.get("BEES_NATIVE_PACK_LIBRARY")
+    if selected == "0":
         return None
     try:
-        # Hub jobs provide a private directory on the executable artifact
-        # mount; container scratch (/tmp) may be mounted noexec.
-        with tempfile.TemporaryDirectory(prefix="bees-observation-pack-",
-                dir=os.environ.get("BEES_NATIVE_PACK_BUILD_DIR") or None) as directory:
-            root=Path(directory)
-            source=root/"pack.c"
-            library=root/"pack.so"
-            source.write_text(_SOURCE,encoding="ascii")
-            subprocess.run([compiler,"-O3","-std=c11","-shared","-fPIC",
-                            str(source),"-o",str(library)],
-                           check=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
-                           timeout=30)
-            native=ct.CDLL(str(library))
+        if selected:
+            library = Path(selected)
+            if not library.is_absolute():
+                raise ValueError("Native observation library path must be absolute.")
+            native = ct.CDLL(str(library))
+        elif sys.platform.startswith("linux"):
+            # Preserve the existing standalone Linux path.
+            with tempfile.TemporaryDirectory(prefix="bees-observation-pack-",
+                    dir=os.environ.get("BEES_NATIVE_PACK_BUILD_DIR") or None) as directory:
+                library = compile_native_library(directory)
+                if library is None:
+                    return None
+                native = ct.CDLL(str(library))
+        else:
+            return None
         native.scan.argtypes=[_PTR,_I64,_I64,_PTR,_INT,_PTR,_PTR]
         native.scan.restype=None
         native.pack.argtypes=[_PTR,_I64,_I64,_I64,_PTR,_INT,_PTR,_PTR,_PTR,_PTR,
@@ -771,7 +813,7 @@ def _library():
         native.compact_focal_moments.restype=_INT
         print("[Bees native packing] C observation packer enabled.",flush=True)
         return native
-    except (OSError,subprocess.SubprocessError) as exc:
+    except (OSError, AttributeError, ValueError, subprocess.SubprocessError) as exc:
         print("[Bees native packing] using NumPy: "+str(exc)[:300],flush=True)
         return None
 
@@ -1308,13 +1350,14 @@ def graph_family_capacity(active,batch,slots,quantum,*,coarse=False):
 
 
 def _graph_destinations(families,batch,quantum,attention,meta,fixed_shapes,
-                        action_mask,scratch,layout_selector=None):
+                        action_mask,scratch,layout_selector=None,*,exact=False):
     nf=len(families)
     dest=_graph_scratch(scratch,"dest",(nf,5),np.int64)
     capacities=[]
     singleton=[]
     for f,(_,_,slots,_) in enumerate(families):
-        capacities.append(graph_family_capacity(int(meta[f,0]),batch,slots,quantum,
+        active = int(meta[f,0])
+        capacities.append(active if exact else graph_family_capacity(active,batch,slots,quantum,
                                                 coarse=True))
         singleton.append(bool(meta[f,1]))
     if layout_selector is not None:
@@ -1364,8 +1407,11 @@ def prepare_mapped_graph_parts(parts, *, width, families, ranges, batch, quantum
                               attention, weapon_start, weapon_end, weapon_stride,
                               self_weapon_start, self_weapon_slots, self_weapon_width,
                               faction_start, action_mask, pinned, scratch,
-                              layout_selector=None):
-    """Build the same graph layout directly from borrowed dense or sparse rows."""
+                              layout_selector=None,exact=False):
+    """Build compact inputs directly from borrowed dense or sparse rows.
+
+    Exact CPU batches have no sentinel rows, graph capacity, or padding.
+    """
     native=_library()
     if native is None or not parts or weapon_stride<=0:
         return None
@@ -1396,7 +1442,8 @@ def prepare_mapped_graph_parts(parts, *, width, families, ranges, batch, quantum
             return None
     n=sum(counts_list)
     nf=len(families)
-    if (not 0<n<=batch or any(not 1<=slots<=64 or size<1 or start<0
+    if (not 0<n<=batch or (exact and (n!=batch or attention or layout_selector is not None))
+            or any(not 1<=slots<=64 or size<1 or start<0
                              or start+slots*size>width
                              or (f<3 and not 0<=weapon_start<=weapon_end<=size)
                              for f,(_,start,slots,size) in enumerate(families))
@@ -1423,7 +1470,7 @@ def prepare_mapped_graph_parts(parts, *, width, families, ranges, batch, quantum
     fixed_shapes=((sum(size for _,size in ranges),),
                   (self_weapon_slots,self_weapon_width),(1,))
     plan=_graph_destinations(families,batch,quantum,attention,meta,fixed_shapes,
-                             action_mask,scratch,layout_selector)
+                             action_mask,scratch,layout_selector,exact=exact)
     if plan is None:
         return None
     dest,fixed_dest,capacities,singleton,segments,index_size,feature_size,mask_size=plan

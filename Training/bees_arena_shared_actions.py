@@ -115,6 +115,22 @@ class IndexedObservationRow:
         return out
 
 
+def _make_windows_sparse(fd):
+    """Never reserve an entire multi-arena mapping on a non-sparse volume."""
+    import msvcrt
+    from ctypes import wintypes
+    device_io = ctypes.WinDLL("kernel32", use_last_error=True).DeviceIoControl
+    device_io.argtypes = (wintypes.HANDLE, wintypes.DWORD, wintypes.LPVOID,
+                          wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD,
+                          ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID)
+    device_io.restype = wintypes.BOOL
+    returned = wintypes.DWORD()
+    # FSCTL_SET_SPARSE with a null input buffer marks the file sparse.
+    if not device_io(msvcrt.get_osfhandle(fd), 0x900C4, None, 0,
+                     None, 0, ctypes.byref(returned), None):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
 class ActionMemory:
     def __init__(self, path, mapping, *, owned=False):
         self.path, self.mapping, self.owned = Path(path), mapping, owned
@@ -128,17 +144,20 @@ class ActionMemory:
         fd, name = tempfile.mkstemp(prefix="arena-actions-", dir=directory)
         mapping = None
         try:
-            os.ftruncate(fd, FILE_BYTES)
-            mapping = mmap.mmap(fd, FILE_BYTES, access=mmap.ACCESS_WRITE)
-            struct.pack_into("<4sIII", mapping, 0, MAGIC, arena_count, CAPACITY, WIDTH)
-            return cls(name, mapping, owned=True)
+            try:
+                if os.name == "nt":
+                    _make_windows_sparse(fd)
+                os.ftruncate(fd, FILE_BYTES)
+                mapping = mmap.mmap(fd, FILE_BYTES, access=mmap.ACCESS_WRITE)
+                struct.pack_into("<4sIII", mapping, 0, MAGIC, arena_count, CAPACITY, WIDTH)
+                return cls(name, mapping, owned=True)
+            finally:
+                os.close(fd)
         except BaseException:
             if mapping is not None:
                 mapping.close()
             os.unlink(name)
             raise
-        finally:
-            os.close(fd)
 
     @classmethod
     def open(cls, directory, name):

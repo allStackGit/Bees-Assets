@@ -40,6 +40,7 @@ param(
     [string]$CourierKeyFile='',
     [string]$TinyBrainsRoot='',
     [string]$CourierRoot='',
+    [switch]$Bees,
     [switch]$Start
 )
 Set-StrictMode -Version Latest
@@ -404,7 +405,7 @@ $Enrollment=$null
 if($Command -eq 'install'){
     $stats=Get-CimInstance -ClassName Win32_ComputerSystem
     $payload=@{
-        projects=@()
+        projects=@($(if($Bees){'bees'}))
         cpus=[Environment]::ProcessorCount
         ram_mb=[int][Math]::Floor([double]$stats.TotalPhysicalMemory/1MB)
     } | ConvertTo-Json -Compress

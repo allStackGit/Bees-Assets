@@ -127,11 +127,14 @@ function createAgentServer(getHub,bindHost=AGENT_HOST,releases=null,bootstrapRoo
                     keys.length===1&&Number(req.headers['content-length']||0)===0) {
                     const live=hub.agentReports.get(identity);
                     return respond(res,200,{
-                        components:releases.manifest(approvedReleaseProjects(hub,identity)),
+                        components:releases.manifest(approvedReleaseProjects(hub,identity),live?.platform),
                         mode:hub.machineUpdatePolicy(identity),
                         agent_instance_id:live?.instance_id||null,
                         agent_preflight_passed:live?.native_preflight_passed===true,
                         agent_installed_projects:live?.installed_projects||[],
+                        ...(approvedReleaseProjects(hub,identity).includes('bees')?{
+                            agent_bees_release:live?.design_catalog?.bees_rollout||null,
+                        }:{}),
                         agent_report_age_ms:live?Date.now()-live.received_ms:null,
                         pending_native_jobs:hub.state.jobs.filter(job=>
                             job.assigned_machine_id===identity&&job.dispatch_id&&
@@ -149,7 +152,9 @@ function createAgentServer(getHub,bindHost=AGENT_HOST,releases=null,bootstrapRoo
                     if(component!=='worker'&&
                         !approvedReleaseProjects(hub,identity).includes(component))
                         return respond(res,403,{error:'Project not enrolled on this worker.'});
-                    const archive=releases.archive(component,sha);
+                    const archive=component==='bees'
+                        ?releases.beesPublication.archive(hub.agentReports.get(identity)?.platform,sha)
+                        :releases.archive(component,sha);
                     res.writeHead(200,{
                         'Content-Type':'application/x-tar',
                         'Content-Length':archive.bytes,
@@ -166,12 +171,14 @@ function createAgentServer(getHub,bindHost=AGENT_HOST,releases=null,bootstrapRoo
                     keys.length===2&&keys.includes('machine_id')&&
                     keys.includes('component')&&bootstrapRoot) {
                     const component=url.searchParams.get('component');
-                    if(!['tinybrains','courier'].includes(component)||
+                    if(!['tinybrains','courier','bees'].includes(component)||
                         !approvedReleaseProjects(hub,identity).includes(component))
                         return respond(res,403,{error:'Simulation is not approved for this machine.'});
                     // The private simulation key is obtained only over the
                     // machine-token-authenticated agent port, never via UI.
-                    return respond(res,200,{component,key:keyFile(bootstrapRoot,component)});
+                    return respond(res,200,component==='bees'
+                        ?releases.beesPublication.key(hub.agentReports.get(identity)?.platform)
+                        :{component,key:keyFile(bootstrapRoot,component)});
                 }
                 if(req.method==='POST'&&pathname==='/api/hub/agent/releases/status'&&
                     keys.length===1) {

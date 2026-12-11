@@ -16,8 +16,11 @@ import argparse
 import collections
 import copy
 from functools import lru_cache
+from contextlib import contextmanager
 import hashlib
+import hmac
 import http.client
+import ipaddress
 import io
 import json
 import math
@@ -871,13 +874,33 @@ def _wait_inference_event(event):
         delay = min(0.0001,delay*2)
 
 
+def _remote_inference_limits(total, free, compute_units, *, concurrent):
+    """Budget captures against actual free VRAM and physical GPU size.
+
+    Remote devices may also own the desktop. Do not extrapolate the
+    four-lane, 32-GiB learner-host allocation to a small graphics card.
+    """
+    gib = 1024**3
+    lanes = (min(4, max(1, free // (4*gib)), max(1, compute_units // 24))
+             if concurrent else 1)
+    min_free = max(512*1024**2, total//8)
+    # Keep at least half of currently free VRAM for policy/workspace,
+    # allocator slack and graphics; a graph cache never owns the whole GPU.
+    budget = max(0, min(24*gib, total*3//4, free//2, free-min_free))
+    if not concurrent:
+        budget = min(budget, 4*gib, total//8)
+    entries = min(384 if concurrent else 64, max(8, budget//(64*1024**2)))
+    return lanes, budget, min_free, entries
+
+
 class _InferenceGraphCache:
     """Bounded replay cache for immutable feed-forward actors on the inference GPU."""
-    def __init__(self, torch, *, overflow=False, concurrent=False):
+    def __init__(self, torch, *, overflow=False, concurrent=False, remote=False):
         self.torch = torch
         self.overflow = overflow
-        _,total = torch.cuda.mem_get_info()
+        free,total = torch.cuda.mem_get_info()
         lanes = min(4,max(1,total//(4*1024**3))) if concurrent and not overflow else 1
+        self.remote = remote and not overflow
         self.dedicated = concurrent and not overflow
         self.max_entries = 24 if overflow else 384 if self.dedicated else 64
         # A dedicated inference GPU can spend most of its VRAM on
@@ -887,6 +910,10 @@ class _InferenceGraphCache:
                              min(4096*1024**2,total//8))
         self.min_free = max(512*1024**2,total//8) if self.dedicated else (
             (1024 if overflow else 512)*1024**2)
+        if self.remote:
+            props = torch.cuda.get_device_properties(torch.cuda.current_device())
+            lanes, self.max_reserved, self.min_free, self.max_entries = _remote_inference_limits(
+                total, free, props.multi_processor_count, concurrent=self.dedicated)
         if overflow:
             # Private graph pools consume reserved VRAM even when their
             # live tensor allocation is tiny. Use at most half of the
@@ -910,7 +937,7 @@ class _InferenceGraphCache:
         self.output_slots = queue.SimpleQueue()
         for _ in range(max(4, 4*len(self.streams))):
             self.output_slots.put({})
-        self.enabled = True
+        self.enabled = not self.remote or self.max_reserved > 0
         self.captures = self.replays = self.eager = self.failures = 0
         self.snapshot_reuses = 0
         self.evictions = self.memory_skips = self.admission_skips = 0
@@ -1207,7 +1234,21 @@ class _InferenceGraphCache:
             with torch.cuda.graph(graph,stream=self.stream,capture_error_mode="thread_local"):
                 output = forward(packed,masks)
         except torch.cuda.OutOfMemoryError:
-            raise
+            if not self.remote or torch.cuda.is_current_stream_capturing():
+                raise
+            # Admission occurs only after all outstanding owner work has
+            # retired. Discard optional graph pools, not policy weights.
+            del graph
+            self.failures += 1
+            self.enabled = False
+            self.synchronize()
+            self.entries.clear()
+            self.candidates.clear()
+            self.layout_choices.clear()
+            torch.cuda.empty_cache()
+            print("[Bees remote inference] Graph capture exhausted VRAM; using eager inference.", flush=True)
+            self.eager += 1
+            return forward(packed,masks),None
         except RuntimeError as exc:
             message = str(exc).lower()
             if not any(word in message for word in ("captur","graph","not permitted")):
@@ -1279,6 +1320,57 @@ class _MappedInferenceCohort:
 
     def __len__(self):
         return self.count
+
+
+def prepare_cpu_inference_cohort(policy, entries, host_buffers):
+    """Borrow retained observations; pack directly into unpadded CPU inputs."""
+    from bees_native_observation_pack import available
+    from bees_arena_shared_actions import IndexedObservationRow
+    from bees_lightweight_unity_communicator import (
+        _RetainedObservationBatch, _InferenceOnlyObservationBatch)
+    from bees_wan_transport import CollectorBitmapObservation, CollectorBlockObservation
+    if not _structured_graph_eligible(policy) or not available():
+        return None
+    parts = []
+    for _, steps in entries:
+        if len(steps.obs) != 1:
+            return None
+        matrix = steps.obs[0]
+        if isinstance(matrix, _InferenceOnlyObservationBatch) and matrix.dense is None:
+            refs = matrix.matrix.mapped_references()
+            if refs is None:
+                return None
+            parts.extend(matrix.memory.observation_parts(matrix.boundary.arena, refs))
+            continue
+        if isinstance(matrix, _RetainedObservationBatch) and not isinstance(matrix, _InferenceOnlyObservationBatch):
+            rows = matrix.rows
+        elif isinstance(matrix, _InferenceOnlyObservationBatch):
+            parts.append(matrix.dense)
+            continue
+        elif isinstance(matrix, np.ndarray):
+            # Retained block backing avoids reading inactive dense slots.
+            rows = getattr(steps, "_bees_received_blocks", {}).get(0)
+            if rows is None:
+                parts.append(matrix)
+                continue
+        else:
+            return None
+        for row in rows:
+            if isinstance(row, CollectorBitmapObservation):
+                parts.append(np.frombuffer(row.record, dtype=np.uint8))
+            elif isinstance(row, CollectorBlockObservation):
+                positions, values = row.block_arrays()
+                parts.append(IndexedObservationRow(positions, values))
+            else:
+                return None
+    if sum(len(part) if part.ndim == 2 else 1 for part in parts) != sum(len(steps) for _, steps in entries):
+        return None
+    cohort = _MappedInferenceCohort(tuple((steps, None, None) for _, steps in entries))
+    prepared = _prepare_structured_inference(policy, cohort, allow_cpu=True,
+                                             host_buffers=host_buffers, mapped_parts=tuple(parts))
+    # The host plan owns only compact features. Borrowed Unity rows never
+    # survive into action publication. Leave the vendor fallback untouched.
+    return (cohort, prepared) if prepared is not None and prepared[2] is not None else None
 
 
 def _prepare_structured_inference(policy, decisions, graph_cache=None, *, allow_cpu=False,
@@ -1571,6 +1663,33 @@ def _finish_structured_inference(policy, count, output, host, *, defer, independ
     return decode(output.detach().cpu().numpy())
 
 
+def _inference_broker_check(remote_group, *, managed):
+    """Only the owner launcher, never an IPC message, selects its WAN peer."""
+    loopback = ("127.0.0.1", "localhost", "::1")
+    if remote_group:
+        host = os.environ["BEES_REMOTE_INFERENCE_BROKER_HOST"]
+        port = int(os.environ["BEES_REMOTE_INFERENCE_BROKER_PORT"])
+        token = wan.load_auth_token(os.environ["BEES_REMOTE_INFERENCE_BROKER_KEY_FILE"])
+        if not host or not 1 <= port <= 65535:
+            raise RuntimeError("Missing trusted remote inference broker endpoint.")
+        if managed and host not in loopback:
+            address = ipaddress.ip_address(host)
+            if str(address) != host or address not in ipaddress.ip_network("100.64.0.0/10"):
+                raise RuntimeError("Managed inference broker must be a pinned tailnet IPv4 address.")
+
+    def allowed(address):
+        if (not isinstance(address, (tuple, list)) or len(address) != 3
+                or not isinstance(address[0], str) or type(address[1]) is not int
+                or not 1 <= address[1] <= 65535 or not isinstance(address[2], str)):
+            return False
+        if not remote_group:
+            return address[0] in loopback
+        return (address[0] == host and address[1] == port
+                and hmac.compare_digest(address[2].encode("utf-8"), token.encode("utf-8")))
+
+    return allowed
+
+
 def run_local_inference_owner(directory: Path) -> int:
     """One GPU model/cache/launch owner, batching only identical frozen policies.
 
@@ -1584,7 +1703,9 @@ def run_local_inference_owner(directory: Path) -> int:
     if torch.get_num_interop_threads() != 1:
         torch.set_num_interop_threads(1)
     remote_group = os.environ.get("BEES_REMOTE_GROUP_INFERENCE") == "1"
-    legacy_group = remote_group and os.environ.get("BEES_HUB_REMOTE_LEASE") != "1"
+    managed = os.environ.get("BEES_HUB_REMOTE_LEASE") == "1"
+    legacy_group = remote_group and not managed
+    broker_allowed = _inference_broker_check(remote_group, managed=managed)
     if not torch.cuda.is_available() or (not legacy_group and torch.cuda.device_count() != 1):
         raise RuntimeError("Shared local GPU inference requires exactly one visible leased CUDA/ROCm device.")
     torch.set_default_device("cuda")
@@ -1665,7 +1786,13 @@ def run_local_inference_owner(directory: Path) -> int:
     shared_primary = bool(os.environ.get("BEES_PRIMARY_INFERENCE_GPU_LOCK"))
     # Both owners can replay. The borrower retains smaller, admission-
     # bounded graph pools and never executes outside its learner-priority lock.
-    graph_cache = _InferenceGraphCache(torch,overflow=overflow,concurrent=not overflow)
+    graph_cache = _InferenceGraphCache(torch,overflow=overflow,concurrent=not overflow,
+                                       remote=remote_group)
+    if remote_group:
+        print("[Bees remote inference] "
+              f"streams={len(graph_cache.streams)} graph_entries={graph_cache.max_entries} "
+              f"graph_budget_mib={graph_cache.max_reserved//(1024**2)} "
+              f"min_free_mib={graph_cache.min_free//(1024**2)}", flush=True)
     address, family, key = local_inference_endpoint(directory)
     listener = Listener(address, family=family, backlog=16, authkey=key)
 
@@ -2057,6 +2184,8 @@ def run_local_inference_owner(directory: Path) -> int:
             "graph_budget_bytes": graph_cache.max_reserved,
             "graph_min_free_bytes": graph_cache.min_free,
             "graph_entry_limit": graph_cache.max_entries,
+            "inference_streams": len(graph_cache.streams),
+            "fused_fp32_inference": os.environ.get("BEES_PACKED_ATTENTION_TRITON") == "1",
             "graph_candidate_entries": len(graph_cache.candidates),
             "graph_memory_skips": graph_cache.memory_skips,
             "graph_admission_skips": graph_cache.admission_skips,
@@ -2849,8 +2978,8 @@ def run_local_inference_owner(directory: Path) -> int:
                     if command == "prefetch":
                         _, generation, broker_address = message
                         session_id, behavior, version = generation
-                        if overflow or broker_address[0] not in ("127.0.0.1", "localhost", "::1"):
-                            raise RuntimeError("Policy prefetch requires the private primary inference owner.")
+                        if overflow or not broker_allowed(broker_address):
+                            raise RuntimeError("Policy prefetch requires the owner's pinned private broker.")
                         identity = (tuple(broker_address), session_id, behavior)
                         cached = prefetched_snapshots.get(identity)
                         if (any(key[:3] == generation for key in policies)
@@ -2883,9 +3012,8 @@ def run_local_inference_owner(directory: Path) -> int:
                         if binding:
                             _, generation, spec, options, seed, broker_address, digest = message
                             session_id, behavior, version = generation
-                            host, port, token = broker_address
-                            if host not in ("127.0.0.1", "localhost", "::1"):
-                                raise RuntimeError("Shared local inference requires a local broker.")
+                            if not broker_allowed(broker_address):
+                                raise RuntimeError("Shared inference rejected a broker outside its pinned endpoint.")
                             cached = next((key for key in policies
                                            if key[:3] == generation and
                                            (digest is None or digest == key[3])), None)
@@ -3481,11 +3609,59 @@ class BrokerBackpressure(RuntimeError):
     pass
 
 
+@contextmanager
+def _policy_cache_lock(directory,timeout):
+    """One downloader per job-local cache, released by the OS on process exit."""
+    path = directory / "download.lock"
+    with path.open("a+b") as handle:
+        if handle.tell()==0:
+            handle.write(b"\0")
+            handle.flush()
+        deadline = time.monotonic()+timeout
+        if os.name=="nt":
+            import msvcrt
+            def acquire():
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(),msvcrt.LK_NBLCK,1)
+            def release():
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(),msvcrt.LK_UNLCK,1)
+        else:
+            import fcntl
+            def acquire():
+                fcntl.flock(handle.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
+            def release():
+                fcntl.flock(handle.fileno(),fcntl.LOCK_UN)
+        while True:
+            try:
+                acquire()
+                break
+            except OSError:
+                if time.monotonic()>=deadline:
+                    raise BrokerUnavailable("Waiting for the machine's policy download.")
+                time.sleep(0.025)
+        try:
+            yield
+        finally:
+            release()
+
+
+class _PrivateBrokerRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # The managed learner address is pinned, including its credentials.
+        # Never forward an authenticated request to a different endpoint.
+        return None
+
+
 class BrokerClient:
     def __init__(self, host: str, port: int, token: str, timeout: float = 30.0):
         self.base = f"http://{host}:{port}"
         self._host = host
         self._port = port
+        self._opener = None
+        if os.environ.get("BEES_HUB_REMOTE_LEASE") == "1":
+            self._opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({}), _PrivateBrokerRedirect())
         # Every uploader thread owns its own persistent connection. State/control
         # long polls use their independent urllib connections.
         self._upload_connections = threading.local()
@@ -3495,6 +3671,12 @@ class BrokerClient:
         self._collector_shared_storage = None
         self._local_scatter_mailbox = False
         self._local_numeric_publication = False
+        self._network_numeric_publication = False
+        self._network_direct_receive = False
+        self._network_upload_credits = False
+        self._network_codecs = ()
+        cache = os.environ.get("BEES_REMOTE_POLICY_CACHE")
+        self._policy_cache = Path(cache) if cache else None
         self._local_segmented_group_actions = False
         self._adaptive_trajectory_upload = False
         self._upload_receipts_enabled = False
@@ -3514,6 +3696,11 @@ class BrokerClient:
         self._encoding_session = None
         self._encoding_lock = threading.Lock()
         self._encoding_totals = {"raw_upload_requests_total":0,
+                                 "network_numeric_upload_requests_total":0,
+                                 "network_pickle_upload_requests_total":0,
+                                 **{"upload_codec_"+codec+"_"+field+"_total":0
+                                    for codec in ("raw","zlib","lz4","zstd1","zstd5")
+                                    for field in ("requests","wire_bytes")},
                                  "compressed_upload_requests_total":0,
                                  "local_shared_upload_requests_total":0,
                                  "local_shared_upload_bytes_total":0,
@@ -3654,7 +3841,12 @@ class BrokerClient:
             profiler = getattr(self, "_rollout_profiler", None)
             if profiler is not None:
                 profiler.observe("upload_connection_created", 0.0)
-        connection.request(method, path, body=body, headers=dict(headers))
+        from bees_wan_transport import LocalTrajectoryParts
+        headers = dict(headers)
+        if isinstance(body,LocalTrajectoryParts):
+            headers["Content-Length"] = str(len(body))
+            body = body.network_chunks()
+        connection.request(method, path, body=body, headers=headers)
         response = connection.getresponse()
         raw = response.read()
         status = int(response.status)
@@ -3678,6 +3870,8 @@ class BrokerClient:
         payload: Any = None,
         encoded_upload: Optional[bytes] = None,
         raw_upload: bool = False,
+        upload_codec: Optional[str] = None,
+        upload_raw_size: int = 0,
         upload_steps: Optional[int] = None,
         request_timeout: Optional[float] = None,
     ) -> Tuple[int, Mapping[str, str], bytes]:
@@ -3701,7 +3895,11 @@ class BrokerClient:
             "Authorization": "Bearer " + self.token,
             "Content-Type": "application/octet-stream",
         }
-        if raw_upload:
+        if upload_codec is not None:
+            headers["X-Bees-Trajectory-Encoding"] = upload_codec
+            headers["X-Bees-Trajectory-Raw-Bytes"] = str(upload_raw_size)
+            headers["X-Bees-Upload-Diagnostics"] = "1"
+        elif raw_upload:
             headers["X-Bees-Trajectory-Encoding"] = "raw"
         if upload_steps is not None:
             headers["X-Bees-Trajectory-Steps"] = str(upload_steps)
@@ -3760,14 +3958,32 @@ class BrokerClient:
                 method=method,
                 headers=headers,
             )
-            with urllib.request.urlopen(
+            open_request = (self._opener.open if self._opener is not None
+                            else urllib.request.urlopen)
+            with open_request(
                 request, timeout=self.timeout if request_timeout is None else request_timeout,
             ) as response:
-                raw = response.read()
+                length = response.headers.get("Content-Length")
+                if length is not None and not 0<=int(length)<=wan.MAX_COMPRESSED_PAYLOAD_BYTES:
+                    raise RuntimeError("WAN broker response exceeds the protocol limit.")
+                raw = response.read() if length is not None else response.read(wan.MAX_COMPRESSED_PAYLOAD_BYTES+1)
+                if len(raw)>wan.MAX_COMPRESSED_PAYLOAD_BYTES:
+                    raise RuntimeError("WAN broker response exceeds the protocol limit.")
                 self._record_traffic(received=len(raw))
                 return int(response.status), dict(response.headers.items()), raw
         except urllib.error.HTTPError as exc:
-            raw = exc.read()
+            try:
+                with exc:
+                    length = exc.headers.get("Content-Length")
+                    if length is not None and not 0<=int(length)<=65536:
+                        raise RuntimeError("WAN broker error response exceeds the protocol limit.")
+                    raw = exc.read() if length is not None else exc.read(65537)
+                if len(raw)>65536:
+                    raise RuntimeError("WAN broker error response exceeds the protocol limit.")
+            except (TimeoutError, ConnectionError, http.client.HTTPException, OSError) as read_error:
+                if upload_stream:
+                    self._close_upload_connection()
+                raise BrokerUnavailable(str(read_error)) from read_error
             self._record_traffic(received=len(raw))
             code = "http-error"
             message = raw.decode("utf-8", errors="replace")
@@ -3831,6 +4047,14 @@ class BrokerClient:
         self._local_scatter_mailbox = (scatter and value.get("local_scatter_mailbox") is True
                                        and LocalExperienceMailbox.supported())
         self._local_numeric_publication = scatter and value.get("local_numeric_publication") is True
+        remote = (os.environ.get("BEES_HUB_REMOTE_LEASE")=="1"
+                  or self._host not in ("127.0.0.1","localhost","::1"))
+        self._network_numeric_publication = remote and value.get("network_numeric_publication") is True
+        self._network_direct_receive = remote and value.get("network_direct_receive") is True
+        self._network_upload_credits = remote and value.get("network_upload_credits") is True
+        from bees_wan_transport import available_trajectory_codecs
+        self._network_codecs = tuple(c for c in available_trajectory_codecs()
+            if c in value.get("network_trajectory_codecs",())) + (("raw",) if self._network_direct_receive else ())
         self._local_segmented_group_actions = (self._local_numeric_publication
                                              and value.get("local_segmented_group_actions") is True)
         self._external_trajectory_buffers = value.get("external_trajectory_buffers") is True
@@ -3852,7 +4076,7 @@ class BrokerClient:
         # Once congested, probe before retransmitting the multi-MiB body.
         # Healthy upload paths still incur no extra round trip.
         self._demand_admission = (value.get("demand_upload_admission") is True
-                                  and (self._raw_trajectory_upload
+                                  and (self._raw_trajectory_upload or self._network_upload_credits
                                        or os.environ.get("BEES_HUB_REMOTE_LEASE") == "1"))
         self._admission_pressure = False
         self._adaptive_trajectory_upload = (
@@ -3894,7 +4118,54 @@ class BrokerClient:
                     self._admission_pressure = True
         return value
 
-    def policy(self, session_id: str, behavior: str, version: int) -> Optional[Mapping[str, Any]]:
+    def policy(self, session_id: str, behavior: str, version: int, *,
+               expected_digest=None, expected_version=None) -> Optional[Mapping[str, Any]]:
+        directory = self._policy_cache
+        snapshot = None
+        if (directory is not None and type(expected_version) is int and expected_version>=0
+                and isinstance(expected_digest,str) and len(expected_digest)==64
+                and all(c in "0123456789abcdef" for c in expected_digest)):
+            # Serialize only immutable wire acquisition/publication, not
+            # decompression or model deserialization in each CPU actor.
+            try:
+                session_key = hashlib.sha256(session_id.encode("utf-8")).hexdigest()
+                directory = directory / session_key
+                directory.mkdir(mode=0o700,exist_ok=True)
+                path = directory / (expected_digest+".wire")
+                with _policy_cache_lock(directory,self.timeout):
+                    if path.is_file() and path.stat().st_size<=wan.MAX_COMPRESSED_PAYLOAD_BYTES:
+                        body = path.read_bytes()
+                        if hashlib.sha256(body).hexdigest()==expected_digest:
+                            snapshot = body,expected_version,expected_digest
+                            os.utime(path,None)
+                        else:
+                            path.unlink()
+                    if snapshot is None:
+                        snapshot = self._download_policy(session_id,behavior,version)
+                        if snapshot is not None and snapshot[1:]==(expected_version,expected_digest):
+                            fd,name = tempfile.mkstemp(prefix="download-",dir=directory)
+                            try:
+                                with os.fdopen(fd,"wb") as stream:
+                                    stream.write(snapshot[0])
+                                os.replace(name,path)
+                            finally:
+                                if os.path.exists(name):
+                                    os.unlink(name)
+                            entries = sorted(directory.glob("*.wire"),key=lambda p:p.stat().st_mtime_ns)
+                            while len(entries)>4 or sum(p.stat().st_size for p in entries)>2*wan.MAX_COMPRESSED_PAYLOAD_BYTES:
+                                if len(entries)==1:
+                                    break
+                                entries.pop(0).unlink()
+            except OSError:
+                # A cache error cannot invalidate already verified wire
+                # bytes or require their second download.
+                if snapshot is None:
+                    snapshot = self._download_policy(session_id,behavior,version)
+        else:
+            snapshot = self._download_policy(session_id,behavior,version)
+        return None if snapshot is None else self._decode_policy(*snapshot)
+
+    def _download_policy(self,session_id,behavior,version):
         status, headers, body = self._request(
             "GET",
             "/policy",
@@ -3908,17 +4179,19 @@ class BrokerClient:
         actual_hash = hashlib.sha256(body).hexdigest()
         if expected_hash and actual_hash != expected_hash:
             raise RuntimeError("WAN policy payload failed transport SHA-256 verification")
-        value = wan.decode_payload(body)
-        if not isinstance(value, Mapping):
-            raise RuntimeError("WAN broker policy payload is malformed")
-        # The broker returns the current immutable snapshot, not a historical
-        # lookup. Preserve its actual wire version to detect publication races.
+        # Preserve the actual snapshot version to detect publication races.
         try:
             actual_version = int(headers["X-Bees-Policy-Version"])
         except (KeyError, ValueError) as exc:
             raise RuntimeError("WAN policy response lacks its version identity.") from exc
-        return {**value, "_bees_wire_version": actual_version,
-                "_bees_wire_sha256": actual_hash}
+        return body,actual_version,actual_hash
+
+    @staticmethod
+    def _decode_policy(body,version,digest):
+        value = wan.decode_payload(body)
+        if not isinstance(value,Mapping):
+            raise RuntimeError("WAN broker policy payload is malformed")
+        return {**value,"_bees_wire_version":version,"_bees_wire_sha256":digest}
 
     def control(self, session_id: str, epoch: int) -> Optional[Mapping[str, Any]]:
         status, _headers, body = self._request(
@@ -3956,38 +4229,45 @@ class BrokerClient:
         return result
 
     def _check_upload_demand(self, payload):
-        # A separate RTT on every upload penalizes a healthy WAN. Use the
-        # existing state stream to detect pressure and probe only while
-        # congested. One lane probes for the client; the others keep their
-        # original cohorts instead of serializing or retransmitting them.
-        if not self._demand_admission or not self._admission_pressure:
+        # Healthy uploads do not require an extra round trip. Exact credits
+        # belong to individual TCP lanes, so only legacy advisory probes
+        # share a lock. The broker already bounds aggregate reservations.
+        local = self._upload_connections
+        if not self._demand_admission or not (self._admission_pressure or
+                getattr(local,"needs_credit",False)):
             return
-        # Wait for the single active lane's actual admission response
-        # rather than repeatedly waking every uploader on a 25 ms timer.
-        if not self._admission_lock.acquire(timeout=min(1.0,self.timeout/4)):
-            with self._encoding_lock:
-                self._encoding_totals["upload_admission_deferrals_total"] += 1
-            raise BrokerBackpressure("Awaiting learner experience capacity.")
+        cached = getattr(local,"encoded_cohort",None)
+        body_bytes = len(cached[1]) if cached is not None and cached[0] is payload else 0
+        credit = self._network_upload_credits and body_bytes>0
+        locked = False
+        if not credit:
+            locked = self._admission_lock.acquire(timeout=min(1.0,self.timeout/4))
+            if not locked:
+                with self._encoding_lock:
+                    self._encoding_totals["upload_admission_deferrals_total"] += 1
+                raise BrokerBackpressure("Awaiting learner experience capacity.")
         try:
-            if not self._admission_pressure:
+            if not credit and not (self._admission_pressure or getattr(local,"needs_credit",False)):
                 return
             with self._encoding_lock:
                 self._encoding_totals["upload_admission_checks_total"] += 1
-            cached = getattr(self._upload_connections,"encoded_cohort",None)
-            body_bytes = len(cached[1]) if cached is not None and cached[0] is payload else 0
+            decoded_bytes = (cached[3] if credit and cached[5] not in (None,"raw") else 0)
             self._request("GET", "/upload-ready", query={
                 "session": payload["session_id"],
                 "steps": _trajectory_step_count(payload["trajectories"]),
                 "bytes": body_bytes,
                 "wait": min(2.0, self.timeout / 4),
+                **({"credit":1,"decoded_bytes":decoded_bytes} if credit else {}),
             })
-            self._admission_pressure = False
+            if not credit:
+                self._admission_pressure = False
         except BrokerBackpressure:
             with self._encoding_lock:
                 self._encoding_totals["upload_admission_deferrals_total"] += 1
             raise
         finally:
-            self._admission_lock.release()
+            if locked:
+                self._admission_lock.release()
 
     def _submit_local_frame(self,payload,frame):
         from multiprocessing.connection import Client
@@ -4107,21 +4387,23 @@ class BrokerClient:
         raise RuntimeError("Local trajectory upload rejected: "+str(detail))
 
     def trajectories(self, payload: Mapping[str, Any]) -> None:
-        if not self._local_shared_trajectory_upload:
+        if not self._local_shared_trajectory_upload and not self._network_upload_credits:
             self._check_upload_demand(payload)
         # Each uploader retains its immutable wire request across retries.
-        from bees_wan_transport import UploadEncoding,_LOCAL_NUMERIC_MAGIC
+        from bees_wan_transport import (UploadEncoding,_LOCAL_NUMERIC_MAGIC,_NUMERIC_FRAME_MAGIC,
+                                        LocalTrajectoryParts,compress_trajectory_parts)
 
         local = self._upload_connections
         if getattr(local,"encoding_session",None)!=self._encoding_session:
             local.encoding_session = self._encoding_session
             local.encoding = UploadEncoding()
             local.encoded_cohort = None
+            local.needs_credit = False
         if not hasattr(local,"encoding"):
             local.encoding = UploadEncoding()
         cached = getattr(local,"encoded_cohort",None)
         if cached is not None and cached[0] is payload:
-            body,raw,size,encode_seconds = cached[1:]
+            body,raw,size,encode_seconds,codec,compress_seconds,numeric = cached[1:]
         else:
             local.encoded_cohort = None
             started = time.perf_counter()
@@ -4161,7 +4443,9 @@ class BrokerClient:
                         shared_storage=self._collector_shared_storage,
                         indexed_group_actions=self._indexed_group_actions,
                         local_numeric=self._local_numeric_publication,
-                        segmented_group_actions=self._local_segmented_group_actions)
+                        segmented_group_actions=self._local_segmented_group_actions,
+                        network_numeric=self._network_numeric_publication,
+                        network_parts=self._network_direct_receive and not self._local_shared_trajectory_upload)
                 return pickle.dumps(wire,protocol=pickle.HIGHEST_PROTOCOL)
 
             # Both paths carry the same block ABI. Only a cohort that
@@ -4174,22 +4458,56 @@ class BrokerClient:
                 native_blocks = False
                 serialized = serialize(False)
             size = len(serialized)
+            if not self._local_shared_trajectory_upload and size>wan.MAX_DECOMPRESSED_PAYLOAD_BYTES:
+                raise ValueError("WAN trajectory exceeds decoded size limit.")
+            numeric = (isinstance(serialized,LocalTrajectoryParts) and bool(serialized.parts)
+                       and bytes(serialized.parts[0][:8])==_NUMERIC_FRAME_MAGIC)
             raw = self._local_shared_trajectory_upload or (
                 size<=wan.MAX_COMPRESSED_PAYLOAD_BYTES and (
                 self._raw_trajectory_upload or (self._adaptive_trajectory_upload and
                     local.encoding.choose_raw(size,wan.MAX_COMPRESSED_PAYLOAD_BYTES,self.timeout))))
-            if raw:
+            codec = None
+            compress_seconds = 0.0
+            if self._network_direct_receive and not self._local_shared_trajectory_upload:
+                codec = local.encoding.choose_codec(self._network_codecs,size,
+                    wan.MAX_COMPRESSED_PAYLOAD_BYTES,self.timeout)
+                compress_started = time.perf_counter()
+                body = compress_trajectory_parts(serialized,codec)
+                if len(body)>wan.MAX_COMPRESSED_PAYLOAD_BYTES:
+                    if size<=wan.MAX_COMPRESSED_PAYLOAD_BYTES:
+                        codec,body = "raw",serialized
+                    else:
+                        if codec!="zlib":
+                            codec = "zlib"
+                            body = compress_trajectory_parts(serialized,codec)
+                        if len(body)>wan.MAX_COMPRESSED_PAYLOAD_BYTES and native_blocks:
+                            # Preserve the original block-to-scalar fallback
+                            # for exceptional high-density large cohorts.
+                            del body,serialized
+                            serialized = serialize(False)
+                            size = len(serialized)
+                            if size>wan.MAX_DECOMPRESSED_PAYLOAD_BYTES:
+                                raise ValueError("WAN trajectory exceeds decoded size limit.")
+                            numeric = (isinstance(serialized,LocalTrajectoryParts)
+                                       and bool(serialized.parts)
+                                       and bytes(serialized.parts[0][:8])==_NUMERIC_FRAME_MAGIC)
+                            body = compress_trajectory_parts(serialized,codec)
+                        if len(body)>wan.MAX_COMPRESSED_PAYLOAD_BYTES:
+                            raise ValueError("WAN trajectory exceeds compressed size limit.")
+                compress_seconds = time.perf_counter()-compress_started
+                raw = codec=="raw"
+            elif raw:
                 body = serialized
             else:
                 try:
-                    body = wan._compress_payload(serialized)
+                    body = wan._compress_payload(b"".join(serialized.parts) if hasattr(serialized,"parts") else serialized)
                 except ValueError:
                     if not native_blocks:
                         raise
                     del serialized
                     serialized = serialize(False)
                     size = len(serialized)
-                    body = wan._compress_payload(serialized)
+                    body = wan._compress_payload(b"".join(serialized.parts) if hasattr(serialized,"parts") else serialized)
             # The immutable request is retained for retries, not the
             # prepared trajectory arrays or the uncompressed copy.
             del serialized,wire
@@ -4197,20 +4515,49 @@ class BrokerClient:
             profiler = getattr(self,"_rollout_profiler",None)
             if profiler is not None:
                 profiler.observe("upload_encode",encode_seconds)
-            local.encoded_cohort = (payload,body,raw,size,encode_seconds)
+            local.encoded_cohort = (payload,body,raw,size,encode_seconds,codec,compress_seconds,numeric)
         started = time.perf_counter()
         try:
             if self._local_shared_trajectory_upload:
                 local_route = self._submit_local_frame(payload,body)
             else:
-                self._request("POST","/trajectories",encoded_upload=body,raw_upload=raw,
+                if self._network_upload_credits:
+                    self._check_upload_demand(payload)
+                started = time.perf_counter()
+                _,upload_headers,_ = self._request("POST","/trajectories",encoded_upload=body,raw_upload=raw,
+                              upload_codec=codec,upload_raw_size=size if codec is not None else 0,
                               upload_steps=(_trajectory_step_count(payload["trajectories"])
                                             if self._demand_admission else None))
         except BrokerBackpressure:
             if self._demand_admission:
                 self._admission_pressure = True
+                if self._network_upload_credits:
+                    local.needs_credit = True
             raise
         except BrokerUnavailable:
+            # A broker rejecting a body before reading it may close the
+            # TCP stream while sendall is still active. That is a transport
+            # exception rather than a readable HTTP 429 on the sender.
+            # Reconnect and claim capacity before retransmitting the same
+            # immutable cohort; do not re-encode or advance its receipt.
+            if self._network_upload_credits and self._demand_admission:
+                local.needs_credit = True
+                if codec=="raw" and isinstance(body,LocalTrajectoryParts):
+                    # The receipt identifies the decoded immutable cohort,
+                    # not the compression format. A slow raw upload can time
+                    # out repeatedly after link conditions change. Retry the
+                    # exact same frame compressed, without a new receipt.
+                    retry_codec = next((c for c in self._network_codecs if c!="raw"),"zlib")
+                    retry_started = time.perf_counter()
+                    try:
+                        retry_body = compress_trajectory_parts(body,retry_codec)
+                        if len(retry_body)<=wan.MAX_COMPRESSED_PAYLOAD_BYTES:
+                            local.encoded_cohort = (payload,retry_body,False,size,encode_seconds,
+                                retry_codec,time.perf_counter()-retry_started,numeric)
+                    except Exception:
+                        # This is an optional retry optimization. Preserve the
+                        # original cohort if the alternate encoding fails.
+                        pass
             if raw:
                 local.encoding.raw_failed()
             raise
@@ -4219,7 +4566,16 @@ class BrokerClient:
             raise
         else:
             if not self._local_shared_trajectory_upload:
-                local.encoding.observe(raw,size,len(body),encode_seconds,time.perf_counter()-started)
+                if codec is not None:
+                    request_seconds = time.perf_counter()-started
+                    local.encoding.observe_codec(codec,size,len(body),compress_seconds,
+                                                 request_seconds,upload_headers)
+                    local.encoding.observe_batch(_trajectory_step_count(payload["trajectories"]),
+                                                 request_seconds,upload_headers)
+                    local.needs_credit = upload_headers.get("X-Bees-Upload-Pressure")=="1"
+                    self._admission_pressure = local.needs_credit
+                else:
+                    local.encoding.observe(raw,size,len(body),encode_seconds,time.perf_counter()-started)
             with self._encoding_lock:
                 if self._local_shared_trajectory_upload:
                     self._encoding_totals["local_shared_upload_requests_total"] += 1
@@ -4238,6 +4594,11 @@ class BrokerClient:
                     key = "raw_upload_requests_total" if raw else "compressed_upload_requests_total"
                     self._encoding_totals[key] += 1
                     self._encoding_totals["upload_wire_bytes_total"] += len(body)
+                    if codec is not None:
+                        self._encoding_totals["upload_codec_"+codec+"_requests_total"] += 1
+                        self._encoding_totals["upload_codec_"+codec+"_wire_bytes_total"] += len(body)
+                        self._encoding_totals["network_numeric_upload_requests_total" if numeric
+                                              else "network_pickle_upload_requests_total"] += 1
                 self._encoding_totals["upload_serialized_bytes_total"] += size
             local.encoded_cohort = None
 
@@ -6113,7 +6474,10 @@ class ActorSession:
             self.manager = create_manager(factory, options, self.env_count,
                                           WORKER_TIMER_SAMPLE_STEPS,
                                           arena_count=self.arenas_per_process if tagged == "1" else 0,
-                                          observation_store=observation_store)
+                                          observation_store=observation_store,
+                                          local_cpu_mapping=(tagged == "1" and self.torch_device == "cpu"
+                                              and self._local_inference is None
+                                              and os.environ.get("BEES_HUB_REMOTE_LEASE") == "1"))
             print("[Bees WAN actor] Using " + ("tagged arena" if tagged == "1" else "lightweight")
                   + " spawned Unity communicators.", flush=True)
         else:
@@ -6242,10 +6606,16 @@ class ActorSession:
             self.manager.set_agent_manager(behavior_id, manager)
             self.manager.set_policy(behavior_id, template)
 
-        if self._local_inference is not None and hasattr(self.manager.step_queue,"inference_only_behaviors"):
+        remote_cpu = (self._local_inference is None and self.torch_device == "cpu"
+                      and os.environ.get("BEES_HUB_REMOTE_LEASE") == "1")
+        if (self._local_inference is not None or remote_cpu) and hasattr(self.manager.step_queue,"inference_only_behaviors"):
             self.manager.step_queue.inference_only_behaviors = frozenset(
                 behavior for behavior,manager in self.manager.agent_managers.items()
                 if getattr(manager,"_direct_prepared",False) and not manager._retain_training)
+        if remote_cpu and hasattr(self.manager.step_queue, "retained_behaviors"):
+            self.manager.step_queue.retained_behaviors = frozenset(
+                behavior for behavior,manager in self.manager.agent_managers.items()
+                if getattr(manager, "_direct_prepared", False))
         if getattr(self.manager.step_queue,"observation_store",None) is not None:
             self.manager.step_queue.stored_behaviors = frozenset(
                 behavior for behavior,manager in self.manager.agent_managers.items()
@@ -6333,7 +6703,11 @@ class ActorSession:
                 if cached is not None:
                     self._snapshot_payloads.move_to_end(digest)
                     return {**cached, "_bees_wire_version": version}
-        payload = self.client.policy(self.session_id, behavior, -1)
+        if getattr(self.client,"_policy_cache",None) is not None:
+            payload = self.client.policy(self.session_id,behavior,-1,
+                                         expected_digest=digest,expected_version=version)
+        else:
+            payload = self.client.policy(self.session_id,behavior,-1)
         if payload is not None and payload.get("_bees_wire_version") == version:
             actual = payload.get("_bees_wire_sha256")
             if digest is not None and actual != digest:
@@ -6817,9 +7191,16 @@ class ActorSession:
                                    if local_frames else
                                    min(0.05,max(0.005,recent_upload_seconds*0.5)))
                 target_steps = 1024 if local_frames else 512
+                measured = getattr(self.client._upload_connections,"encoding",None)
+                network_batch = self.client._network_direct_receive and not local_frames and measured is not None
+                if network_batch:
+                    target_steps = measured.batch_steps
+                    coalesce_window = min(0.05,max(0.005,measured.batch_rtt))
                 batch_limit = 64 if local_frames else MAX_COALESCED_UPLOAD_BATCHES
                 coalesce_deadline = time.monotonic() + coalesce_window
                 while len(batches) < batch_limit:
+                    if network_batch and steps>=target_steps:
+                        break
                     try:
                         candidate = self._upload_queue.get_nowait()
                         self._promote_deferred_uploads()

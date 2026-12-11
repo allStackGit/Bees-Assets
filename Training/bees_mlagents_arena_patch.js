@@ -720,8 +720,23 @@ const RPC=`
             string filename = Environment.GetEnvironmentVariable("BEES_ARENA_ACTION_MEMORY");
             if (String.IsNullOrEmpty(filename))
                 throw new InvalidOperationException("Missing shared arena action memory.");
-            m_BeesActionMemory = System.IO.MemoryMappedFiles.MemoryMappedFile.CreateFromFile(
-                filename, System.IO.FileMode.Open, null, 0, System.IO.MemoryMappedFiles.MemoryMappedFileAccess.ReadWrite);
+            if (Environment.OSVersion.Platform == PlatformID.Win32NT)
+            {
+                // Python holds a writable mapping throughout this player
+                // generation. The default path overload denies sharing writes.
+                var file = new System.IO.FileStream(filename, System.IO.FileMode.Open,
+                    System.IO.FileAccess.ReadWrite, System.IO.FileShare.ReadWrite);
+                try
+                {
+                    m_BeesActionMemory = System.IO.MemoryMappedFiles.MemoryMappedFile.CreateFromFile(
+                        file, null, 0, System.IO.MemoryMappedFiles.MemoryMappedFileAccess.ReadWrite,
+                        System.IO.HandleInheritability.None, false);
+                }
+                catch { file.Dispose(); throw; }
+            }
+            else
+                m_BeesActionMemory = System.IO.MemoryMappedFiles.MemoryMappedFile.CreateFromFile(
+                    filename, System.IO.FileMode.Open, null, 0, System.IO.MemoryMappedFiles.MemoryMappedFileAccess.ReadWrite);
             m_BeesActionView = m_BeesActionMemory.CreateViewAccessor(0, BeesSharedFileBytes);
             if (m_BeesActionView.Capacity != BeesSharedFileBytes ||
                 m_BeesActionView.ReadUInt32(0) != 0x384D4142u ||
@@ -752,8 +767,11 @@ const RPC=`
 
         private void BeesWaitSharedProgress(uint observed, bool rpcPending)
         {
-            // Only invoked when a completed control reply is waiting on
-            // mapped actions, a mode negotiated on Linux x86-64.
+            // Early asynchronous publication is only negotiated on Linux.
+            // A normal RPC reply follows the collector's commit; it must
+            // never wait for a POSIX futex on a Windows player.
+            if (Environment.OSVersion.Platform == PlatformID.Win32NT)
+                throw new InvalidOperationException("Shared actions were not committed before the RPC reply.");
             var timeout = new BeesFutexTimeout { Seconds = 0,
                 Nanoseconds = rpcPending ? 250000 : 20000000 };
             var address = new IntPtr(m_BeesActionView.SafeMemoryMappedViewHandle

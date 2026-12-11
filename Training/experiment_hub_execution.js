@@ -157,10 +157,14 @@ class LocalExecution {
                 (!this.supervisor.gpuProjects||this.supervisor.gpuProjects.includes(project))&&
                 (this.supervisor.gpuExecution==='cuda'
                     ?this.supervisor.adapters?.[project]?.gpu_execution==='cuda'
-                    :typeof this.supervisor.adapters?.[project]?.gpu_verify_args==='function')),
+                    :typeof this.supervisor.adapters?.[project]?.gpu_verify_args==='function'&&
+                        (this.supervisor.adapters?.bees_rollout?.linux_cuda_execution===true
+                            ?this.supervisor instanceof LinuxSupervisor&&project==='bees_rollout'
+                            :true))),
             gpu_shared_projects:this.projects.filter(project=>
                 this.supervisor.gpuEnabled===true&&
                 (!this.supervisor.gpuProjects||this.supervisor.gpuProjects.includes(project))&&
+                this.supervisor.adapters?.bees_rollout?.linux_cuda_execution!==true&&
                 this.supervisor.adapters?.[project]?.gpu_sharing==='cooperative-pytorch'&&
                 (this.supervisor.gpuExecution==='cuda'
                     ?this.supervisor.adapters?.[project]?.gpu_execution==='cuda'
@@ -260,7 +264,8 @@ class LocalExecution {
                         continuation_of_job_id:job.continuation_of_job_id||null,
                         ...(dual||multi
                             ?{gpu_pci_addresses:lease.gpu_bindings.map(b=>b.pci_address)}
-                            :{gpu_pci_address:lease.gpu_bindings[0].pci_address}),
+                            :{gpu_pci_address:lease.gpu_bindings[0].pci_address,
+                                ...(lease.gpu_bindings[0].cuda_uuid?{gpu_cuda_uuid:lease.gpu_bindings[0].cuda_uuid}:{})}),
                     }));
                 const result=await this.supervisor.qualifyGpuDeviceAccess(
                     lease.gpu_bindings,{...runtime,ram_mb:job.resources.ram_mb,
@@ -705,7 +710,8 @@ function fromEnvironment(env=process.env,options={}) {
                 throw Error('Unresolved Docker GPU proof blocks native backend activation.');
         }
         const local={root,machineId,adapters,
-            gpuEnabled:env.EXPERIMENT_HUB_ENABLE_ROCM==='1',
+            gpuEnabled:env.EXPERIMENT_HUB_ENABLE_ROCM==='1'||
+                (!docker&&!mixed&&adapters.bees_rollout?.linux_cuda_execution===true),
             dockerSudo:(docker||mixed)&&env.EXPERIMENT_HUB_DOCKER_SUDO==='1'};
         supervisor=options.createSupervisor
             ?options.createSupervisor(local)

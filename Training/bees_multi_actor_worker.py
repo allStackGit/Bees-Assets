@@ -56,6 +56,9 @@ def _sum_metrics(values: list[Mapping[str, Any]], actor_count: int) -> dict[str,
         "raw_upload_requests_total","compressed_upload_requests_total",
         "upload_serialized_bytes_total","upload_wire_bytes_total",
         "upload_admission_checks_total","upload_admission_deferrals_total",
+        "network_numeric_upload_requests_total","network_pickle_upload_requests_total",
+        *("upload_codec_"+codec+"_"+field+"_total"
+          for codec in ("raw","zlib","lz4","zstd1","zstd5") for field in ("requests","wire_bytes")),
     )
     floats = (
         "accepted_steps_per_sec", "staged_steps_per_sec",
@@ -367,11 +370,14 @@ def run_group(args: Any) -> int:
     try:
         state_directory = tempfile.TemporaryDirectory(prefix="bees-wan-actors-")
         state_root = Path(state_directory.name)
+        policy_cache = state_root / "policies"
+        policy_cache.mkdir(mode=0o700)
         # One visible accelerator has one model/inference owner, not one
         # CUDA context and policy copy per independent Unity actor.
-        shared_gpu = args.torch_device.lower() == "cuda" and args.broker_host in (
-            "127.0.0.1", "localhost", "::1",
-        )
+        # The inference endpoint is machine-local regardless of where
+        # the authenticated learner broker lives. All siblings use the
+        # exact same leased device and immutable policy identities.
+        shared_gpu = args.torch_device.lower() == "cuda"
         inference_directory = None
         if shared_gpu:
             inference_directory = state_root / "inference"
@@ -385,6 +391,9 @@ def run_group(args: Any) -> int:
                 "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1",
                 "OPENBLAS_NUM_THREADS": "1", "BEES_HUB_EVAL_THREADS": "1",
                 "BEES_REMOTE_GROUP_INFERENCE": "1",
+                "BEES_REMOTE_INFERENCE_BROKER_HOST": args.broker_host,
+                "BEES_REMOTE_INFERENCE_BROKER_PORT": str(args.broker_port),
+                "BEES_REMOTE_INFERENCE_BROKER_KEY_FILE": str(Path(args.auth_token_file).expanduser().resolve()),
                 "BEES_LOCAL_INFERENCE_METRICS_PATH": str(inference_directory / "metrics.json"),
                 "BEES_HUB_WAN_JOB_ID": os.environ.get("BEES_HUB_WAN_JOB_ID", str(args.actor_key)),
             })
@@ -416,6 +425,8 @@ def run_group(args: Any) -> int:
                 f"{args.actor_key}:actor:{index}".encode("utf-8")
             ).hexdigest()[:32])
             child_env = os.environ.copy()
+            if not shared_gpu:
+                child_env["BEES_REMOTE_POLICY_CACHE"] = str(policy_cache)
             child_cpus = cpu_budget(index, count)
             child_env["BEES_ACTOR_CPU_BUDGET"] = str(child_cpus)
             if child_env.get("BEES_REMOTE_ADAPT_RAM_MB"):
@@ -429,6 +440,7 @@ def run_group(args: Any) -> int:
                     worker.LOCAL_INFERENCE_ENV: str(inference_directory),
                     "CUDA_VISIBLE_DEVICES": "", "HIP_VISIBLE_DEVICES": "",
                     "ROCR_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": "1",
+                    "BEES_PACKED_ATTENTION_TRITON": "0",
                     "BEES_REMOTE_SHARED_INFERENCE_METRICS": str(inference_directory / "metrics.json"),
                     "MKL_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1",
                 })

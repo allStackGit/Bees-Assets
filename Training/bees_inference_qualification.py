@@ -196,7 +196,7 @@ def group_run(root, fixture, mode, clients, count, iterations):
                 "--local-inference-owner", str(owner_dir),
             ], env=owner_env)
             deadline = time.monotonic() + 90
-            while not (owner_dir / "inference.sock").exists():
+            while not (owner_dir / "ready").is_file():
                 if owner.poll() is not None or time.monotonic() >= deadline:
                     raise RuntimeError("Shared inference owner failed qualification startup.")
                 time.sleep(0.1)
@@ -409,7 +409,136 @@ def simulation_run(root, job, options, population, duration):
             lock.close()
 
 
+def remote_kernel_probe(trainer):
+    """Qualify optional FP32 kernels on the actual leased runtime.
+
+    This disposable process has no learner connection and writes no model
+    or training data. Compare the actual packed policy path, not an
+    unrelated GEMM microbenchmark, with the unfused FP32 implementation.
+    """
+    limit_threads()
+    import numpy as np
+    import yaml
+    from mlagents.trainers.settings import RunOptions
+    from mlagents.plugins.trainer_type import register_trainer_plugins
+    from mlagents_envs.base_env import (ActionSpec, BehaviorSpec, DecisionSteps,
+        DimensionProperty, ObservationSpec, ObservationType)
+    from bees_wan_actor_worker import (_build_template_policy, _evaluate_structured_inference,
+        _InferenceGraphCache, _structured_graph_eligible)
+    from bees_hub_live_metrics import kernel_dispatch_counts
+    import bees_mlagents_structured_policy as structured
+
+    if not structured._PACKED_ATTENTION_TRITON:
+        raise RuntimeError("FP32 kernel probe requires the actual optional Triton implementation.")
+    register_trainer_plugins()
+    options = RunOptions.from_dict(yaml.safe_load(Path(trainer).read_text(encoding="utf-8")))
+    behavior = "BeesRL1v1?team=0"
+    options.behaviors["BeesRL1v1"].network_settings.deterministic = True
+    torch = configure_torch(options, "cuda")
+    torch.manual_seed(42)
+    spec = BehaviorSpec(observation_specs=[ObservationSpec(
+        shape=(structured.BEES_OBSERVATION_SIZE,),
+        dimension_property=(DimensionProperty.NONE,),
+        observation_type=ObservationType.DEFAULT, name="bees")],
+        action_spec=ActionSpec(structured.BEES_CONTINUOUS_ACTIONS,
+                               structured.BEES_DISCRETE_BRANCHES))
+    policy = _build_template_policy(behavior, spec, options, 42)
+    if not _structured_graph_eligible(policy):
+        raise RuntimeError("Kernel qualification requires the exact structured actor ABI.")
+    rng = np.random.default_rng(42)
+
+    def make_batch(count, dense):
+        obs = np.zeros((count, structured.BEES_OBSERVATION_SIZE), dtype=np.float32)
+        for start, width in structured._NORMALIZED_FIXED_RANGES:
+            obs[:, start:start+width] = rng.uniform(-0.5, 0.5, (count, width))
+        obs[:, structured.FACTION_INDEX] = np.where(np.arange(count)%2, -1, 1)
+        for _, start, slots, width in structured._INFERENCE_ENTITY_FAMILIES:
+            for i in range(min(slots, 3 if dense else 1)):
+                obs[:, start+i*width:start+(i+1)*width] = rng.uniform(-0.3, 0.3, (count, width))
+                obs[:, start+i*width] = 1.0
+            if count > 1:
+                obs[::3, start:start+slots*width] = 0.0
+        start = structured.SELF_WEAPON_START
+        width = structured.SELF_WEAPON_SIZE
+        obs[:, start:start+width] = rng.uniform(-0.3, 0.3, (count, width))
+        obs[:, start] = 1.0
+        masks = [np.zeros((count, width), dtype=bool)
+                 for width in structured.BEES_DISCRETE_BRANCHES]
+        for mask in masks:
+            mask[::2, -1] = True
+        zeros = np.zeros(count, dtype=np.float32)
+        return DecisionSteps(obs=[obs], reward=zeros, agent_id=np.arange(count, dtype=np.int32),
+            action_mask=masks, group_id=np.zeros(count, dtype=np.int32), group_reward=zeros.copy())
+
+    samples = [make_batch(count, dense) for count in (1, 8, 64) for dense in (False, True)]
+
+    def evaluate(decisions, cache):
+        with torch.inference_mode(), torch.cuda.stream(cache.stream):
+            result = _evaluate_structured_inference(policy, decisions,
+                list(range(len(decisions))), cache, raw_rows=True)
+        if not isinstance(result, tuple) or result[:3] != ("action-rows", 11, 11):
+            raise RuntimeError("Kernel probe did not execute the packed action path.")
+        rows = result[3].copy()
+        if rows.shape != (len(decisions), 56) or not np.isfinite(rows).all():
+            raise RuntimeError("Kernel probe produced malformed action/log-probability rows.")
+        actions = rows[:, 22:33].astype(np.int64)
+        for index, mask in enumerate(decisions.action_mask):
+            if ((actions[:, index] < 0).any() or (actions[:, index] >= mask.shape[1]).any()
+                    or mask[np.arange(len(decisions)), actions[:, index]].any()):
+                raise RuntimeError("Kernel probe selected a masked discrete action.")
+        return rows
+
+    def exercise(enabled, reference=None):
+        structured._PACKED_ATTENTION_TRITON = enabled
+        cache = _InferenceGraphCache(torch, remote=True)
+        cache.capture_visits = 2
+        outputs = []
+        try:
+            for sample in samples:
+                for _ in range(3):
+                    result = evaluate(sample, cache)
+                    if reference is not None:
+                        wanted = reference[len(outputs)]
+                        np.testing.assert_array_equal(result[:, 22:33], wanted[:, 22:33])
+                        np.testing.assert_allclose(result, wanted, rtol=5e-4, atol=5e-5)
+                outputs.append(result)
+            started = time.perf_counter()
+            for _ in range(5):
+                for sample in samples:
+                    evaluate(sample, cache)
+            elapsed = time.perf_counter()-started
+            return outputs, elapsed, cache.replays
+        finally:
+            cache.synchronize()
+            cache.entries.clear()
+            cache.candidates.clear()
+            torch.cuda.empty_cache()
+
+    reference, baseline_seconds, baseline_replays = exercise(False)
+    _, fused_seconds, fused_replays = exercise(True, reference)
+    # The production action head samples; deterministic parity alone does
+    # not compile the stochastic circular/categorical code path.
+    policy.actor.action_model._deterministic = False
+    stochastic_cache = _InferenceGraphCache(torch, remote=True)
+    stochastic_cache.capture_visits = 2
+    for sample in samples:
+        draws = [evaluate(sample, stochastic_cache) for _ in range(4)]
+        if np.array_equal(draws[-1][:, :11], draws[-2][:, :11]):
+            raise RuntimeError("Stochastic kernel/graph repeated its entire action draw.")
+    stochastic_cache.synchronize()
+    dispatches = kernel_dispatch_counts()
+    if not any(name.startswith("fused_") for name in dispatches):
+        raise RuntimeError("Optional fused kernels were not exercised.")
+    print(json.dumps({"remote_fp32_qualification": "passed",
+        "device": torch.cuda.get_device_name(0), "baseline_seconds": baseline_seconds,
+        "fused_seconds": fused_seconds, "baseline_graph_replays": baseline_replays,
+        "fused_graph_replays": fused_replays, "kernel_dispatches": dispatches}), flush=True)
+    return 0
+
+
 def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--remote-kernel-probe":
+        return remote_kernel_probe(sys.argv[2])
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--job", required=True, type=Path, help="Existing frozen job.json, read only")
     parser.add_argument("--clients", type=int, default=4)
