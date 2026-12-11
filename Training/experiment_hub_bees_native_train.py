@@ -1906,18 +1906,30 @@ def main():
     if learner_gpu_env:
         child_env.pop('CUDA_VISIBLE_DEVICES', None)
         child_env.update(learner_gpu_env)
-    # Keep PPO on its dedicated device. For adaptive two-device jobs,
-    # qualify inference-only borrowing against measured learner throughput.
-    # Never lend the dedicated inference device to PPO in this search.
+    # Keep optimizer steps on the dedicated learner GPU. The independent
+    # frozen trajectory critic can use the inference GPU between its
+    # existing bounded leases; it never participates in Adam or PPO shards.
     dual_enabled = bool(dual_learner_env and actor_pipeline)
+    frozen_critic_enabled = (
+        dual_enabled and job.get("inference_device")=="separate"
+        and sys.platform.startswith("linux")
+        and behavior["network_settings"].get("memory") is None
+        and behavior["hyperparameters"].get("lambd")==1
+        and set(behavior["reward_signals"])=={"extrinsic"}
+        and behavior["reward_signals"]["extrinsic"].get("gamma")==1)
     overflow_enabled = (dual_enabled and bool(job.get("auto_envs"))
                         and job.get("inference_device")=="separate"
                         and sys.platform.startswith("linux"))
     gpu_lock = root/"learner-gpu"
+    inference_gpu_lock = root/"inference-gpu"
     secondary_share_path = root/"secondary-learner-share"
     for key in ("BEES_LEARNER_GPU_LOCK","BEES_SECONDARY_LEARNER_GPU_LOCK",
                 "BEES_SECONDARY_LEARNER_SHARE","BEES_PRIMARY_INFERENCE_GPU_LOCK"):
         child_env.pop(key,None)
+    if frozen_critic_enabled:
+        child_env.update(dual_learner_env)
+        child_env["BEES_SECONDARY_LEARNER_GPU_LOCK"]=str(inference_gpu_lock)
+        log("[Bees GPU allocation] frozen trajectory critic on inference GPU",flush=True)
     if dual_enabled:
         secondary_share_path.write_text("0\n",encoding="ascii")
         if overflow_enabled:
@@ -2193,6 +2205,8 @@ def main():
                 owner_env.update({"OMP_NUM_THREADS":"1","MKL_NUM_THREADS":"1",
                                   "OPENBLAS_NUM_THREADS":"1","BEES_HUB_EVAL_THREADS":"1",
                                   "BEES_LOCAL_INFERENCE_METRICS_PATH":str(root/metric_file)})
+                if frozen_critic_enabled and not borrow:
+                    owner_env["BEES_PRIMARY_INFERENCE_GPU_LOCK"]=str(inference_gpu_lock)
                 if borrow:
                     owner_env["BEES_INFERENCE_GPU_LOCK"]=str(gpu_lock)
                     owner_env["BEES_INFERENCE_GPU_MEMORY_FRACTION"]="0.10"

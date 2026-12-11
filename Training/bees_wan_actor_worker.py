@@ -886,6 +886,11 @@ class _InferenceGraphCache:
                              min(4096*1024**2,total//8))
         self.min_free = max(512*1024**2,total//8) if self.dedicated else (
             (1024 if overflow else 512)*1024**2)
+        if self.dedicated and os.environ.get("BEES_PRIMARY_INFERENCE_GPU_LOCK"):
+            # Reserve capacity before capturing graphs, not by evicting
+            # useful graphs on each frozen-critic request. Inference keeps
+            # its four execution lanes and the existing renewal policy.
+            self.min_free = max(self.min_free,total//3)
         if overflow:
             # Private graph pools consume reserved VRAM even when their
             # live tensor allocation is tiny. Use at most half of the
