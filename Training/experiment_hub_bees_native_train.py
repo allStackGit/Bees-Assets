@@ -556,8 +556,16 @@ def stage_parent_checkpoint(root: Path, job: dict) -> bool:
             f"Bees checkpoint continuation cannot rewrite curriculum stages already experienced "
             f"at step {checkpoint_step}. Future stages may be changed."
         )
-    if previous.get("hyperparameters", {}) != job["hyperparameters"]:
-        raise ValueError("Parent Bees PPO hyperparameters changed across exact checkpoint continuation.")
+    # Keep all optimizer overrides identical except entropy coefficients.
+    # The resumed learner reads those from the new job, not the checkpoint.
+    entropy_keys = {"beta", *("beta_" + group for group in ENTROPY_GROUPS)}
+    previous_hyperparameters = previous.get("hyperparameters", {})
+    current_hyperparameters = job["hyperparameters"]
+    if not isinstance(previous_hyperparameters, dict) or not isinstance(current_hyperparameters, dict) or (
+        {key: value for key, value in previous_hyperparameters.items() if key not in entropy_keys}
+        != {key: value for key, value in current_hyperparameters.items() if key not in entropy_keys}
+    ):
+        raise ValueError("Parent Bees PPO hyperparameters changed across exact checkpoint continuation (only entropy changes are allowed).")
     source = parent / "results" / lineage
     target = root / "results" / lineage
     if source.is_symlink() or not source.is_dir() or (

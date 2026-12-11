@@ -611,9 +611,8 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
         if(!curriculumExtends(parent.curriculum??null,frozen.curriculum??null,checkpointStep))
             throw Error('Bees checkpoint continuation cannot rewrite curriculum stages already experienced at step '+checkpointStep+'. Future stages may be changed.');
         const previous=parent.hyperparameters||{};
-        if([...new Set([...Object.keys(previous),...Object.keys(frozen.hyperparameters)])]
-            .some(key=>previous[key]!==frozen.hyperparameters[key]))
-            throw Error('Bees optimizer hyperparameters changed across exact checkpoint continuation.');
+        if(!trainerSettings.preservesContinuationSettings(previous,frozen.hyperparameters))
+            throw Error('Bees optimizer hyperparameters changed across exact checkpoint continuation (only entropy changes are allowed).');
         return {
             parent_id:parentId,
             model_sha256:receipt.sha256,

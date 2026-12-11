@@ -1,7 +1,7 @@
 'use strict';
 
-// Non-architectural trainer settings only. Changing these settings requires
-// an independent optimizer lineage, not an implicit checkpoint migration.
+// Non-architectural trainer settings only. Exact continuations may change
+// entropy pressure, but must preserve all other trainer overrides.
 const SCHEMA=[
   [
     "batch_size",
@@ -207,4 +207,10 @@ function supports(catalog,overrides={}) {
         return true;
     }catch{return false;}
 }
-module.exports={SCHEMA,GROUP_SCHEMA,fields,validate,supports};
+// Entropy coefficients are read from the new job, not restored Adam state.
+const CONTINUATION_ENTROPY_KEYS=new Set(['beta',...GROUP_SCHEMA.map(row=>row[0])]);
+function preservesContinuationSettings(previous,current) {
+    return [...new Set([...Object.keys(previous),...Object.keys(current)])]
+        .every(key=>CONTINUATION_ENTROPY_KEYS.has(key)||previous[key]===current[key]);
+}
+module.exports={SCHEMA,GROUP_SCHEMA,fields,validate,supports,preservesContinuationSettings};

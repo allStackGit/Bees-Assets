@@ -1353,14 +1353,12 @@ function validateBeesContinuation(parent,frozen,machines=[]) {
         if(parent.frozen_parameters?.[key]!==frozen[key])
             throw Error('Bees checkpoint continuation must preserve the trainer and seed: '+key);
     }
-    // An inherited optimizer can retain its previous effective
-    // learning-rate and momentum state. Do not advertise a new
-    // PPO configuration as an exact checkpoint continuation.
+    // Preserve optimizer settings except entropy pressure, which is
+    // independently applied by the new job's learner configuration.
     const previous=parent.frozen_parameters?.hyperparameters||{};
     const current=frozen.hyperparameters||{};
-    const hyperKeys=new Set([...Object.keys(previous),...Object.keys(current)]);
-    if([...hyperKeys].some(key=>previous[key]!==current[key]))
-        throw Error('Bees checkpoint continuation must preserve PPO hyperparameters. Queue a new independent trial to change optimizer settings.');
+    if(!beesTrainerSettings.preservesContinuationSettings(previous,current))
+        throw Error('Bees checkpoint continuation must preserve PPO hyperparameters other than entropy coefficients. Queue a new independent trial to change optimizer settings.');
 }
 function beesWinnerOptimizer(parent,value) {
     if(value.inherit_winner_optimizer!==true)return undefined;
