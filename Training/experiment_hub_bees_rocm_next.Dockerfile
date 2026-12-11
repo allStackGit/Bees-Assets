@@ -111,7 +111,7 @@ RUN set -e; for package in /tmp/mlagents-wheels/unpacked/*; do \
     && python -m pip install --no-cache-dir --only-binary=grpcio,protobuf \
         /tmp/mlagents-wheels/compatible/*.whl 'numpy==1.23.5' 'grpcio==1.53.2' \
         'onnxruntime==1.19.2' 'tensorboard==2.14.1' 'protobuf==4.25.8' \
-        'h5py==3.11.0' 'huggingface-hub==0.23.5' psutil 'setuptools<81' \
+        'h5py==3.11.0' 'huggingface-hub==0.23.5' psutil 'setuptools<81' 'zstandard==0.23.0' 'lz4==4.3.3' \
         "torch==$BEES_TORCH_VERSION" \
     && python -m pip check \
     && python -c 'import importlib, pkgutil; from google.protobuf.internal import api_implementation; from mlagents_envs import communicator_objects as co; from mlagents_envs.communicator_objects.observation_pb2 import ObservationProto; assert api_implementation.Type()=="upb"; [importlib.import_module(co.__name__+"."+m.name) for m in pkgutil.iter_modules(co.__path__) if m.name.endswith("_pb2")]; obs=ObservationProto(shape=[4]); obs.float_data.data.extend([1.,2.,3.,4.]); assert ObservationProto.FromString(obs.SerializeToString())==obs; print("Native Unity protobuf backend verified:",api_implementation.Type())' \

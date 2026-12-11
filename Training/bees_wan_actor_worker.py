@@ -4055,6 +4055,10 @@ class BrokerClient:
         from bees_wan_transport import available_trajectory_codecs
         self._network_codecs = tuple(c for c in available_trajectory_codecs()
             if c in value.get("network_trajectory_codecs",())) + (("raw",) if self._network_direct_receive else ())
+        if remote:
+            print("[Bees WAN transport] numeric=%s direct=%s credits=%s codecs=%s" % (
+                self._network_numeric_publication,self._network_direct_receive,
+                self._network_upload_credits,",".join(self._network_codecs) or "legacy"),flush=True)
         self._local_segmented_group_actions = (self._local_numeric_publication
                                              and value.get("local_segmented_group_actions") is True)
         self._external_trajectory_buffers = value.get("external_trajectory_buffers") is True
@@ -5235,14 +5239,15 @@ def _full_team_agent_manager_type():
 
     class Columns:
         """Collector-owned, learner-ready columns, not AgentExperience objects."""
-        def __init__(self, retain,storage=None):
+        def __init__(self, retain,storage=None,numeric_rewards=False):
             self.storage = storage
+            self.numeric_rewards = numeric_rewards
             self.buffer = AgentBuffer() if retain else None
             self.count = 0
             self.terminal = None
             if retain:
-                self.numeric = storage is not None and storage.numeric_rewards
-                self.team_refs = ([] if self.numeric and storage.reusable else None)
+                self.numeric = numeric_rewards or (storage is not None and storage.numeric_rewards)
+                self.team_refs = ([] if self.numeric and storage is not None and storage.reusable else None)
                 self.lists = tuple(self.buffer[key] for key in
                                    (list_keys[:1] if self.team_refs is not None else
                                     list_keys if self.numeric else list_keys+scalar_keys))
@@ -5262,7 +5267,7 @@ def _full_team_agent_manager_type():
             return self.count
 
         def clear(self):
-            self.__init__(self.buffer is not None,self.storage)
+            self.__init__(self.buffer is not None,self.storage,self.numeric_rewards)
 
         def append(self, obs, mask, status, probs, index, team, excluded, group_reward, interrupted,
                    action_ref=None):
@@ -5325,13 +5330,14 @@ def _full_team_agent_manager_type():
 
     class FullTeamAgentManager(AgentManager):
         def __init__(self, *args, versions, retain_training=True, record_discard=None,
-                     direct_prepared=False, shared_storage=None, **kwargs):
+                     direct_prepared=False, shared_storage=None, numeric_rewards=False, **kwargs):
             super().__init__(*args, **kwargs)
             self._versions = versions
             self._sealed_versions = None
             self._retain_training = retain_training
             self._direct_prepared = direct_prepared
             self._shared_storage = shared_storage
+            self._numeric_rewards = numeric_rewards
             self._direct_action_retention = (direct_prepared and retain_training
                 and shared_storage is not None and shared_storage.reusable)
             self._action_streams = {}
@@ -5545,7 +5551,8 @@ def _full_team_agent_manager_type():
                         continue
                     columns = self._experience_buffers.get(agent)
                     if columns is None:
-                        columns = self._experience_buffers[agent] = Columns(retain,self._shared_storage)
+                        columns = self._experience_buffers[agent] = Columns(
+                            retain,self._shared_storage,self._numeric_rewards)
                     if retain:
                         prior_obs,prior_mask,index = prior
                         probs = None if action_ref is not None else self._training_log_probs(take)
@@ -6598,6 +6605,7 @@ class ActorSession:
                         and spec.action_spec.discrete_size==11
                         and supports_full_team_returns(trainer_settings)),
                     "shared_storage": self.client._collector_shared_storage,
+                    "numeric_rewards": self.client._network_numeric_publication,
                     "record_discard": self._record_collector_discard,
                 } if full_team_returns else {}),
             )

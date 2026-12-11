@@ -2524,11 +2524,19 @@ document.addEventListener('DOMContentLoaded', () => {
                     if(gpu==='1'&&host?.agent_platform==='win32'&&
                         host.design_catalog?.bees_rollout?.cuda_enabled!==true)
                         throw Error('Selected Windows Bees actor has not enrolled a CUDA-enabled runtime.');
+                    const resources=budget(row.querySelector('.hub-bees-wan-cpus').value,
+                        row.querySelector('.hub-bees-wan-ram').value,gpu);
+                    const requested=Number(row.querySelector('.hub-bees-wan-envs').value);
+                    const adaptive=row.querySelector('.hub-bees-wan-adaptive').checked;
+                    // Match automatic reservation's conservative starting
+                    // population, then let the existing worker search tune it.
+                    const density=resources.ram_mb>=4096?Math.min(8,Math.max(1,Math.floor(resources.cpus/2))):1;
+                    const safeStart=Math.min(resources.cpus,Math.floor((resources.ram_mb-2048)/2048));
+                    if(adaptive&&safeStart<1)throw Error('Adaptive actor requires sufficient CPU and RAM capacity.');
                     return {
-                        machine_id,
-                        resources:budget(row.querySelector('.hub-bees-wan-cpus').value,
-                            row.querySelector('.hub-bees-wan-ram').value,gpu),
-                        envs:Number(row.querySelector('.hub-bees-wan-envs').value),
+                        machine_id,resources,
+                        envs:adaptive?Math.min(requested,Math.max(1,Math.ceil(safeStart/density))):requested,
+                        ...(adaptive?{auto_envs:true}:{}),
                         device:gpu==='1'?'cuda':'cpu',
                     };
                 });
@@ -2562,7 +2570,8 @@ document.addEventListener('DOMContentLoaded', () => {
         const row=document.createElement('div');
         row.className='hub-pipeline-stage';
         row.innerHTML='<label>Remote machine <select class="hub-bees-wan-machine"></select></label>'+
-            '<label>Unity environments <input class="hub-bees-wan-envs" type="number" min="1" max="512" value="4"></label>'+
+            '<label>Unity players (initial maximum if adaptive) <input class="hub-bees-wan-envs" type="number" min="1" max="512" value="4"></label>'+
+            '<label><input class="hub-bees-wan-adaptive" type="checkbox" checked> Adaptive arena and actor capacity</label>'+
             '<label>CPUs <input class="hub-bees-wan-cpus" type="number" min="1" value="4"></label>'+
             '<label>RAM (MiB) <input class="hub-bees-wan-ram" type="number" min="128" value="8192"></label>'+
             '<label>GPU <select class="hub-bees-wan-gpus"><option value="0">CPU</option>'+

@@ -15,7 +15,7 @@ RUN python3.10 -m venv /opt/bees-venv \
         --index-url "$BEES_TORCH_INDEX" "torch==$BEES_TORCH_VERSION" \
     && /opt/bees-venv/bin/python -m pip install --no-cache-dir \
         'numpy==1.23.5' 'mlagents==1.1.0' 'mlagents-envs==1.1.0' \
-        'onnxruntime==1.19.2' tensorboard psutil 'setuptools<82' \
+        'onnxruntime==1.19.2' tensorboard psutil 'setuptools<82' 'zstandard==0.23.0' 'lz4==4.3.3' \
     && /opt/bees-venv/bin/python -m pip check \
     && /opt/bees-venv/bin/python -c 'import sys, torch, mlagents, mlagents_envs, yaml, tensorboard, onnxruntime; assert sys.version_info[:2]==(3,10) and torch.version.hip'
 ENV PATH=/opt/bees-venv/bin:$PATH PYTHONDONTWRITEBYTECODE=1

@@ -813,6 +813,7 @@ def _shared_team_column_reductions(trajectories,storage,*,segmented=False,team_p
              (BufferKey.GROUP_DISCRETE_ACTION,3,np.int64),
              (BufferKey.GROUPMATE_REWARDS,1,np.float32),
              (BufferKey.GROUP_DONES,4,np.bool_))
+    empty = np.empty if storage is None else storage.empty
     teams,selected = {},[]
     reductions = {}
     count = 0
@@ -839,7 +840,7 @@ def _shared_team_column_reductions(trajectories,storage,*,segmented=False,team_p
                        for rows in zip(*fields) for focal in rows[:1]):
                 continue
             references = [(row.team,row.excluded) for row in first]
-        lengths = storage.empty(len(references),dtype=np.int32)
+        lengths = empty(len(references),dtype=np.int32)
         lengths[:] = [len(team.rows)-1 for team,_ in references]
         total = int(lengths.sum(dtype=np.int64))
         if not total:
@@ -867,7 +868,7 @@ def _shared_team_column_reductions(trajectories,storage,*,segmented=False,team_p
     sample = next(iter(teams)).rows[0]
     borrowed = _segmented_team_action_tables(teams,count,storage) if segmented else None
     scalar_specs = specs[2:] if borrowed is not None else specs
-    copied = tuple(storage.empty((count,*np.shape(sample[column])),dtype=dtype)
+    copied = tuple(empty((count,*np.shape(sample[column])),dtype=dtype)
                    for _,column,dtype in scalar_specs)
     for team,start in teams.items():
         stop = start+len(team.rows)
@@ -876,7 +877,7 @@ def _shared_team_column_reductions(trajectories,storage,*,segmented=False,team_p
     tables = (*borrowed,*copied) if borrowed is not None else copied
     ordinal = np.arange(count,dtype=np.int32)
     for fields,references,lengths,total in selected:
-        indices = storage.empty(total,dtype=np.int32)
+        indices = empty(total,dtype=np.int32)
         cursor = 0
         for team,excluded in references:
             start = teams[team]
@@ -900,14 +901,14 @@ def _shared_team_column_reductions(trajectories,storage,*,segmented=False,team_p
 
 
 def _typed_action_reductions(payload,*,indexed_groups=False,storage=None,segmented=False,
-                             team_plan=None):
+                             team_plan=None,network_numeric=False):
     import numpy as np
     from mlagents.trainers.buffer import BufferKey, AgentBufferField
 
     trajectories = [t for t in payload.get("trajectories",())
                     if isinstance(t,PreparedPocaTrajectory)]
     reductions = {}
-    numeric = storage is not None and storage.numeric_rewards
+    numeric = network_numeric or (storage is not None and storage.numeric_rewards)
     if indexed_groups:
         if numeric:
             reductions.update(_shared_team_column_reductions(
@@ -965,9 +966,12 @@ def _typed_action_reductions(payload,*,indexed_groups=False,storage=None,segment
             rows = [item for row in field for item in row] if key in ragged else field
             if not rows:
                 continue
-            if key == BufferKey.MASKS:
-                # Feed-forward loss masks are scalar and immutable.
-                array = np.asarray(rows,dtype=np.bool_)
+            if key == BufferKey.MASKS or (numeric and key in (
+                    BufferKey.GROUP_REWARD,BufferKey.ENVIRONMENT_REWARDS,BufferKey.DONE)):
+                # Network and shared-memory paths use the same final scalar
+                # ABI, even when the producer supplied a legacy list.
+                dtype = np.bool_ if key in (BufferKey.MASKS,BufferKey.DONE) else np.float32
+                array = np.asarray(rows,dtype=dtype)
                 if array.ndim!=1:
                     continue
             else:
@@ -3546,7 +3550,7 @@ def encode_trajectory_frame(payload, *, typed_actions=False, typed_observations=
         team_plan = {} if typed_actions and typed_observation_fields and indexed_group_actions else None
         reductions = (_typed_action_reductions(payload,indexed_groups=indexed_group_actions,
                                                 storage=shared_storage,segmented=segmented,
-                                                team_plan=team_plan)
+                                                team_plan=team_plan,network_numeric=network_numeric)
                       if typed_actions else {})
         if typed_observations:
             reductions.update(_typed_observation_reductions(
