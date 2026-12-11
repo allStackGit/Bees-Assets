@@ -2143,8 +2143,16 @@ def _poca_cuda_timing_begin(label):
 
         if not torch.cuda.is_available():
             return None
-        start = torch.cuda.Event(enable_timing=True)
-        end = torch.cuda.Event(enable_timing=True)
+        device = torch.cuda.current_device()
+        pools = getattr(_POCA_TIMING_STATE, "cuda_timing_pool", None)
+        if pools is None:
+            pools = _POCA_TIMING_STATE.cuda_timing_pool = {}
+        available = pools.setdefault(device, [])
+        if available:
+            start, end = available.pop()
+        else:
+            start = torch.cuda.Event(enable_timing=True)
+            end = torch.cuda.Event(enable_timing=True)
         start.record()
     except (AttributeError, RuntimeError):
         return None
@@ -2182,6 +2190,11 @@ def _poca_flush_cuda_timings():
                 f"cuda_{label}",
                 float(start.elapsed_time(end)) / 1000.0,
             )
+            # The update barrier and successful elapsed_time guarantee
+            # completion. Re-record these pairs next update on their own
+            # device; no allocation/destruction per measured operation.
+            pool = _POCA_TIMING_STATE.cuda_timing_pool[start.device.index]
+            pool.append((start, end))
     except (AttributeError, RuntimeError):
         pass
     finally:
@@ -3218,6 +3231,17 @@ def _evaluate_poca_trajectory_batch(
         _POCA_GROUP_BATCH_STATE.encoded_cache = None
 
 
+def _poca_finish_episode_reward_stats(trainer, agent_id):
+    """Stock episode statistics retain zero entries for retired episode IDs."""
+    from mlagents.trainers.trainer.rl_trainer import RLTrainer
+    trainer._update_end_episode_stats(agent_id, trainer.optimizer)
+    # Preserve the contract of custom hooks. The stock dictionaries are
+    # defaultdicts; the next episode starts from zero even if an ID repeats.
+    if getattr(trainer._update_end_episode_stats, "__func__", None) is RLTrainer._update_end_episode_stats:
+        for rewards in trainer.collected_rewards.values():
+            rewards.pop(agent_id, None)
+
+
 def _complete_poca_trajectory(
     trainer,
     trajectory,
@@ -3410,7 +3434,7 @@ def _complete_poca_trajectory(
         segments.append((before, after, collected))
 
     if trajectory.done_reached:
-        trainer._update_end_episode_stats(agent_id, trainer.optimizer)
+        _poca_finish_episode_reward_stats(trainer, agent_id)
         if not trajectory.all_group_dones_reached:
             trainer.collected_group_rewards.pop(agent_id)
 
@@ -3837,15 +3861,13 @@ def _try_complete_prepared_mc_cohort(trainer, trajectories, buffers, values,
                 # admitted single stock extrinsic reward provider.
                 environment_rewards = trainer.collected_rewards["environment"]
                 extrinsic_rewards = trainer.collected_rewards["extrinsic"]
-                environment_reward = environment_rewards.get(agent_id, 0)
+                environment_reward = environment_rewards.pop(agent_id, 0)
                 environment_samples.append(environment_reward)
-                reward_samples.append(extrinsic_rewards.get(agent_id, 0))
+                reward_samples.append(extrinsic_rewards.pop(agent_id, 0))
                 trainer.cumulative_returns_since_policy_update.append(environment_reward)
                 trainer.reward_buffer.appendleft(environment_reward)
-                environment_rewards[agent_id] = 0
-                extrinsic_rewards[agent_id] = 0
             else:
-                trainer._update_end_episode_stats(agent_id, trainer.optimizer)
+                _poca_finish_episode_reward_stats(trainer, agent_id)
             if not trajectory.all_group_dones_reached:
                 trainer.collected_group_rewards.pop(agent_id)
             else:
@@ -13810,6 +13832,10 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             from bees_hub_live_metrics import completed_ppo_work, native_heap_sample
             if completed_ppo_work()["completed_ppo_updates"] % 10 == 0:
                 cache_metrics.update(native_heap_sample())
+                cache_metrics["host_episode_reward_entries"] = sum(
+                    len(rewards) for rewards in self.collected_rewards.values())
+                cache_metrics["host_timing_event_pairs"] = sum(
+                    len(pairs) for pairs in getattr(_POCA_TIMING_STATE,"cuda_timing_pool",{}).values())
         total_seconds = time.perf_counter() - update_started
         _record_poca_update_busy_seconds(total_seconds)
         publish_ppo_update(total_seconds, materialize_seconds,
