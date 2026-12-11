@@ -327,24 +327,23 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     job = inspect_job(Path(args.job).absolute())
     if job["device"] == "cuda":
+        # A launcher can supervise several CPU collectors and one GPU
+        # owner for the entire lease. Do not retain a CUDA/HIP context in
+        # that launcher just to prove the inherited physical device.
         if os.name == "nt":
-            # The Windows native Job Object helper isolates exactly the
-            # lease UUID before launching this interpreter. Verify the
-            # inherited selector rather than silently using CUDA device 0.
             selected = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
             if selected.lower() != job["expected_gpu_cuda_uuid"].lower():
                 raise RuntimeError("Windows Bees CUDA selector differs from the reserved GPU UUID.")
-            import torch
-            if not torch.version.cuda or not torch.cuda.is_available() or (
-                torch.cuda.device_count() != 1
-            ):
-                raise RuntimeError("Windows Bees CUDA actor cannot see exactly its leased GPU.")
+            command = ["-c", "import torch; "
+                       "assert torch.version.cuda and not torch.version.hip; "
+                       "assert torch.cuda.is_available() and torch.cuda.device_count()==1"]
         elif job["expected_gpu_cuda_uuid"] is not None:
-            from experiment_hub_bees_cuda_verify import verify_runtime_device
-            verify_runtime_device(job["expected_gpu_pci"], job["expected_gpu_cuda_uuid"])
+            command = [str(Path(__file__).with_name("experiment_hub_bees_cuda_verify.py")),
+                       job["expected_gpu_pci"], job["expected_gpu_cuda_uuid"]]
         else:
-            from experiment_hub_tinybrains_rocm_verify import verify_runtime_device
-            verify_runtime_device(job["expected_gpu_pci"])
+            command = [str(Path(__file__).with_name("experiment_hub_tinybrains_rocm_verify.py")),
+                       job["expected_gpu_pci"]]
+        subprocess.run([sys.executable,"-B",*command],check=True,timeout=120)
 
     build, trainer, runtime = (
         job["wan_release_sha256"], job["trainer_sha256"], job["runtime_version"]
@@ -359,7 +358,6 @@ def main(argv=None) -> int:
         "BEES_TRAINING_ENVIRONMENT_ID": build,
         "BEES_HUB_REMOTE_LEASE": "1",
     })
-    qualify_remote_inference(job)
     # Lock one machine-local communicator port block for the actor lifetime.
     root = Path(job["output_root"])
     # Install the small platform-specific wheel in the machine's private
@@ -385,6 +383,7 @@ def main(argv=None) -> int:
     except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
         os.environ["BEES_NATIVE_PACK_LIBRARY"] = "0"
         print("[Bees WAN] Native packing unavailable; using NumPy: " + str(exc)[:300], flush=True)
+    qualify_remote_inference(job)
     adaptive = job.get("auto_envs") is True
     # The Hub's environment count remains a physical Unity player count.
     # Automatic reservations choose a conservative initial population;
