@@ -566,6 +566,7 @@ function createAdminServer(hub,{frontend,dataRoot,releases=null,runtime=null,
                             activated_commit:releases.bootVersions[name]||null,
                             latest_commit:releases.latest[name]?.source_commit||null,
                         }])),
+                    bees_platforms:releases?.beesPublication?.entries||{},
                     errors:releases?.failures||{},
                     machine_update_policies:hub.state.machine_update_policies||{},
                 });
@@ -721,6 +722,7 @@ async function main(argv=process.argv.slice(2)) {
         releaseBusy=true;
         try {
             await releases.refresh();
+            if(tailnet)await releases.refreshBees(hub);
             const candidate=releases.workerSourceCommit||
                 releases.latest.worker?.source_commit;
             const publishedImpact=workerActivationImpact(candidate&&
