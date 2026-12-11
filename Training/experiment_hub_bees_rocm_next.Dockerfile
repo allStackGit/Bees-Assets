@@ -176,4 +176,9 @@ with tempfile.TemporaryDirectory(prefix="bees-grpc-") as temporary:
     subprocess.run([sys.executable, "-m", "pip", "check"], check=True)
     subprocess.run([sys.executable, "-c", "import grpc; assert grpc.__version__ == '1.53.2'"], check=True)
 PY
+# Optional learner diagnostics use a bounded native allocation-site sample.
+# Keep this separate from the expensive ROCm/gRPC build layers.
+RUN python -m pip install --no-cache-dir --only-binary=:all: memray==1.19.3 \
+    && python -m pip check \
+    && python -c 'import memray; assert hasattr(memray.FileFormat,"AGGREGATED_ALLOCATIONS") and hasattr(memray.FileReader,"get_leaked_allocation_records")'
 ENTRYPOINT []
