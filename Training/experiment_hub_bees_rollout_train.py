@@ -56,6 +56,7 @@ from bees_unity_port_reservation import reserve_base_port
 from bees_runtime_capacity import MAX_NATIVE_REMOTE_ENVS
 from bees_unity_worker_runtime import StagedUnityPlayer
 from bees_hub_episode_metrics import EpisodeMetrics
+from bees_process_safety import atomic_write_text
 
 SHA = re.compile(r"^[0-9a-f]{64}$")
 FIELDS = {
@@ -540,9 +541,8 @@ def main(argv=None) -> int:
                         # Actor episode count is not the learner's environment step count.
                         "steps_completed": episode_metrics.total, "metrics": metrics,
                     }
-                    temp = root / "progress.tmp"
-                    temp.write_text(json.dumps(report, allow_nan=False), encoding="utf-8")
-                    os.replace(temp, root / "progress.json")
+                    atomic_write_text(root / "progress.json",
+                                      json.dumps(report, allow_nan=False), encoding="utf-8")
             except (OSError, ValueError, RuntimeError) as error:
                 print("[Bees actor telemetry] " + str(error), file=sys.stderr, flush=True)
             if telemetry_stop.is_set():
