@@ -2107,6 +2107,7 @@ def run_local_inference_owner(directory: Path) -> int:
             "graph_min_free_bytes": graph_cache.min_free,
             "graph_entry_limit": graph_cache.max_entries,
             "inference_streams": len(graph_cache.streams),
+            "fused_fp32_inference": os.environ.get("BEES_PACKED_ATTENTION_TRITON") == "1",
             "graph_candidate_entries": len(graph_cache.candidates),
             "graph_memory_skips": graph_cache.memory_skips,
             "graph_admission_skips": graph_cache.admission_skips,

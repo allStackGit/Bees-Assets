@@ -279,6 +279,47 @@ def inspect_job(filename: Path) -> dict:
     return job
 
 
+def qualify_remote_inference(job):
+    """Select optional inference-only kernels once for the leased worker.
+
+    Keep CUDA/ROCm and graph replay usable even if an optional compiler is
+    absent, unsupported, slow, or fails numerical qualification. The
+    disposable subprocess contains compiler/driver failures.
+    """
+    import importlib.util
+    requested = os.environ.get("BEES_PACKED_ATTENTION_TRITON", "1")
+    os.environ.update({
+        "BEES_PACKED_ATTENTION_TRITON": "0",
+        "BEES_LEARNER_BF16": "0",
+        "BEES_LEARNER_FUSED_LOSSES": "0",
+        "BEES_LEARNER_SDPA": "0",
+        "BEES_LEARNER_CUDA_GRAPHS": "0",
+    })
+    if job["device"] != "cuda" or requested == "0":
+        return
+    if importlib.util.find_spec("triton") is None:
+        print("[Bees remote inference] Optional Triton compiler unavailable; retaining packed FP32 CUDA/ROCm inference and graph replay.", flush=True)
+        return
+    env = {**os.environ, "BEES_PACKED_ATTENTION_TRITON": "1",
+           "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"}
+    try:
+        result = subprocess.run([sys.executable, "-B", str(Path(__file__).with_name("bees_inference_qualification.py")),
+            "--remote-kernel-probe", job["trainer_source"]], env=env,
+            capture_output=True, text=True, timeout=300, check=True)
+        evidence = json.loads(result.stdout.strip().splitlines()[-1])
+        if (evidence.get("remote_fp32_qualification") != "passed"
+                or not evidence.get("kernel_dispatches")
+                or not 0 < evidence["fused_seconds"] <= evidence["baseline_seconds"]*1.05):
+            raise RuntimeError("Optional FP32 kernels did not demonstrate parity and competitive inference time.")
+        os.environ["BEES_PACKED_ATTENTION_TRITON"] = "1"
+        print("[Bees remote inference] Qualified optional FP32 kernels: " +
+              json.dumps(evidence, sort_keys=True), flush=True)
+    except (OSError, subprocess.SubprocessError, ValueError, RuntimeError, KeyError) as exc:
+        detail = getattr(exc, "stderr", None) or str(exc)
+        print("[Bees remote inference] Optional FP32 kernel qualification declined; "
+              "retaining packed FP32 inference and graph replay: " + str(detail)[-1200:], flush=True)
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--job", required=True)
@@ -317,6 +358,7 @@ def main(argv=None) -> int:
         "BEES_TRAINING_ENVIRONMENT_ID": build,
         "BEES_HUB_REMOTE_LEASE": "1",
     })
+    qualify_remote_inference(job)
     # Lock one machine-local communicator port block for the actor lifetime.
     root = Path(job["output_root"])
     # Install the small platform-specific wheel in the machine's private
