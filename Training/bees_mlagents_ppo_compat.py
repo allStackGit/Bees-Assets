@@ -2523,7 +2523,7 @@ def _poca_prepare_group_action_batch(buffers):
     return tuple(result)
 
 
-def _poca_group_actions_from_arrays(arrays,*,device,start=0,stop=None,maximum=None):
+def _poca_group_actions_from_arrays(arrays,*,device,start=0,stop=None,maximum=None,packed=None):
     """Move prepared numerical rows directly to their consuming device.
 
     Split discrete branches only after the complete row matrix arrives.
@@ -2540,7 +2540,12 @@ def _poca_group_actions_from_arrays(arrays,*,device,start=0,stop=None,maximum=No
             # A position-major allocation has one backing. Pack only
             # this shard and submit one transfer, not one per teammate.
             source = torch.from_numpy(np.ascontiguousarray(arrays[:maximum,start:stop]))
-            return transfer_tensor(source,device,dtype=dtype,non_blocking=True).unbind(0)
+            received = transfer_tensor(source,device,dtype=dtype,non_blocking=True)
+            if packed is not None:
+                packed.append(received)
+            return received.unbind(0)
+        if packed is not None:
+            packed.append(None)
         return [transfer_tensor(torch.from_numpy(array[start:stop]),device,
                                 dtype=dtype,non_blocking=True)
                 for array in arrays[:maximum]]
@@ -3084,18 +3089,23 @@ def _evaluate_poca_trajectory_batch(
                     current_counts, slot_limits, packed_groups=current_packed,
                     primary_observations=normalized_current, compact_source=compact_source,
                     forward_plans=forward_plans,group_action_arrays=direct_group_arrays)
+            packed_group_actions = []
             if shared_values is None and direct_group_arrays is not None:
-                # A rejected secondary placement still has the original
-                # CPU arrays. Upload exactly once to the primary fallback.
+                # Retain the original transferred position-major tensors,
+                # not another stacked copy of their AgentAction views.
                 groupmate_actions = _poca_group_actions_from_arrays(
-                    direct_group_arrays,device=primary_device)
+                    direct_group_arrays,device=primary_device,
+                    packed=packed_group_actions if compact_source is not None else None)
             if shared_values is not None:
                 value_estimates, baseline_estimates = shared_values
             elif compact_source is not None:
                 with learner_stage("trajectory.current_observations"):
                     current_obs, groupmate_obs, plan, dedup = _poca_dual_forward_inputs(
                         compact_source, np.arange(merged.num_experiences, dtype=np.int64),
-                        primary_device,plan=None if forward_plans is None else forward_plans["full"])
+                        primary_device,plan=None if forward_plans is None else forward_plans["full"],
+                        group_action_arrays=direct_group_arrays)
+                    if dedup is not None and dedup.get("group_action_rows") is not None:
+                        dedup["trajectory_action_tensors"] = packed_group_actions
                 prior_dedup = getattr(_POCA_GROUP_BATCH_STATE, "dedup_plan", None)
                 token = set_training_packed_entity_plan(plan, current_obs[0])
                 _POCA_GROUP_BATCH_STATE.dedup_plan = dedup
@@ -3984,8 +3994,9 @@ def _poca_normalize_staged_focal(parts, vectors, *, prepared_moments=None):
                     if device not in device_moments:
                         # Only two ABI-width vectors, rather than the entire
                         # batch of 7,743-channel observations, cross PCIe.
-                        device_moments[device] = torch.from_numpy(
-                            moments).to(device=device,dtype=torch.float32)
+                        device_moments[device] = transfer_tensor(
+                            torch.from_numpy(moments.astype(np.float32,copy=False)),
+                            device,non_blocking=True)
                     batch_mean, batch_m2 = device_moments[device]
                     steps = normalizer.normalization_steps + size
                     delta = batch_mean-normalizer.running_mean
@@ -7232,7 +7243,7 @@ def _poca_stage_dual_plan_cpu(plan, snapshot, budget):
     return bytes_used
 
 
-def _poca_dual_forward_inputs(cache, indices, device, plan=None):
+def _poca_dual_forward_inputs(cache, indices, device, plan=None, *, group_action_arrays=None):
     """Materialize one admitted shard using an exact, optionally prefetched plan."""
     import numpy as np
     from mlagents.torch_utils import torch
@@ -7240,7 +7251,8 @@ def _poca_dual_forward_inputs(cache, indices, device, plan=None):
     source, local = _poca_resolve_forward_source(cache, indices, device)
     if (plan is None or plan["source_id"] != id(source)
             or not np.array_equal(plan["local"], local)):
-        plan = _poca_dual_input_plan(_poca_dual_plan_source(cache, indices, device))
+        plan = _poca_dual_input_plan(_poca_dual_plan_source(
+            cache, indices, device, group_action_arrays=group_action_arrays))
     ready = plan.pop("primary_ready", None)
     if ready is not None:
         stream = torch.cuda.current_stream(device)
@@ -12006,10 +12018,28 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                         and reference_members[0][0].device.type=="cuda"
                         and not torch.onnx.is_in_onnx_export()):
                     unique = dedup_unique_encoding()
+            direct_actions = None
             if unique is not None:
                 import numpy as np
                 source,observations,inverse,destinations = pair_plan
-                packed = transfer_tensor(torch.from_numpy(np.concatenate(pair_plan)),
+                # A trajectory upload has already transferred both
+                # position-major action matrices. Gather the representative
+                # pairs directly instead of stacking all padded members
+                # and discrete branches back into new device allocations.
+                original = dedup_plan.get("trajectory_action_tensors")
+                if (not torch.is_grad_enabled() and original and len(original)==2
+                        and all(t is not None and t.is_contiguous()
+                                and t.device==unique.device
+                                and t.shape[:2]==(len(obs),batch_size) for t in original)
+                        and original[0].dtype==torch.float32
+                        and original[1].dtype==torch.long
+                        and original[1].shape[-1]==len(BEES_DISCRETE_BRANCHES)):
+                    direct_actions = original
+                    action_indices = source%len(obs)*batch_size+source//len(obs)
+                else:
+                    action_indices = source
+                packed = transfer_tensor(torch.from_numpy(np.concatenate((
+                    action_indices,observations,inverse,destinations))),
                                          unique.device,non_blocking=True)
                 member_indices,observation_indices,pair_inverse,pair_destinations = packed.split(
                     (len(source),len(observations),len(inverse),len(destinations)))
@@ -12021,18 +12051,21 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             # Groupmate action flattening is a major small-kernel hotspot.
             # The same one-hot operations now consume either unique pairs or
             # the original member rows, preserving the action ABI.
-            continuous_actions = select_members(torch.stack(
-                [action.continuous_tensor for action in actions],
-                dim=1,
-            ), member_indices)
+            continuous_actions = (
+                select_members(direct_actions[0],member_indices) if direct_actions is not None else
+                select_members(torch.stack(
+                    [action.continuous_tensor for action in actions],dim=1),member_indices))
             if tuple(self.action_spec.discrete_branches) == BEES_DISCRETE_BRANCHES:
                 # One stack and two one-hot operations irrespective of
                 # fleet size. Preserve the vendor's invalid-index checks.
-                discrete = torch.stack([
-                    branch.reshape(batch_size)
-                    for action in actions for branch in action.discrete_list
-                ], dim=1).reshape(batch_size, len(actions), len(BEES_DISCRETE_BRANCHES)).long()
-                discrete = select_members(discrete, member_indices)
+                if direct_actions is not None:
+                    discrete = select_members(direct_actions[1],member_indices)
+                else:
+                    discrete = torch.stack([
+                        branch.reshape(batch_size)
+                        for action in actions for branch in action.discrete_list
+                    ], dim=1).reshape(batch_size, len(actions), len(BEES_DISCRETE_BRANCHES)).long()
+                    discrete = select_members(discrete, member_indices)
                 fire = torch.nn.functional.one_hot(discrete[:, :, :-1], 2).flatten(start_dim=2)
                 special = torch.nn.functional.one_hot(discrete[:, :, -1], 5)
                 flat_actions = torch.cat((
