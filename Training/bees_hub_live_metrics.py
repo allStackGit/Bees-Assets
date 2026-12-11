@@ -235,8 +235,29 @@ def native_heap_sample():
             # empty. Do not publish a misleading zero heap measurement.
             if not arena and not mapped:
                 return {}
-            return {"host_heap_arena_bytes":arena,"host_heap_free_bytes":cached,
-                    "host_heap_mmap_bytes":mapped,"host_heap_in_use_bytes":max(0,arena-cached)+mapped}
+            sample = {"host_heap_arena_bytes":arena,"host_heap_free_bytes":cached,
+                      "host_heap_mmap_bytes":mapped,"host_heap_in_use_bytes":max(0,arena-cached)+mapped,
+                      "host_heap_arena_count":len(root.findall("./heap"))}
+            if hasattr(sys,"getallocatedblocks"):
+                sample["host_python_allocated_blocks"] = sys.getallocatedblocks()
+            # Distinguish allocator activity from Python object growth.
+            # These optional counters must not invalidate the heap sample.
+            try:
+                from mlagents.torch_utils import torch, default_device
+                if default_device().type == "cuda" and torch.cuda.is_available():
+                    stats = torch.cuda.memory_stats()
+                    for key, metric in (
+                        ("num_device_alloc","host_gpu_device_allocations"),
+                        ("num_device_free","host_gpu_device_frees"),
+                        ("num_alloc_retries","host_gpu_allocation_retries"),
+                        ("segment.all.current","host_gpu_allocator_segments"),
+                        ("inactive_split_bytes.all.current","host_gpu_inactive_split_bytes"),
+                    ):
+                        if key in stats:
+                            sample[metric] = int(stats[key])
+            except (ImportError,AttributeError,RuntimeError,NotImplementedError):
+                pass
+            return sample
         finally:
             if buf.value:
                 free(buf)
@@ -274,6 +295,10 @@ def publish_ppo_update(seconds: float, materialize_seconds: float,
                     "primary_prefetch_headroom_rejected", "primary_prefetch_input_rejected",
                     "primary_prefetch_oom", "host_heap_arena_bytes", "host_heap_free_bytes",
                     "host_heap_mmap_bytes", "host_heap_in_use_bytes",
+                    "host_heap_arena_count", "host_python_allocated_blocks",
+                    "host_gpu_device_allocations", "host_gpu_device_frees",
+                    "host_gpu_allocation_retries", "host_gpu_allocator_segments",
+                    "host_gpu_inactive_split_bytes",
                     "host_episode_reward_entries", "host_timing_event_pairs",
                     "host_pinned_allocated_bytes",
                     "host_pinned_reserved_bytes", "host_pinned_allocations", "host_pinned_frees",

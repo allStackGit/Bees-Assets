@@ -6108,11 +6108,15 @@ def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
         and group_cache_bytes > 0
     )
     requested = cache_bytes + (group_cache_bytes if group_candidate else 0)
-    # Do not destroy a useful allocator cache on every update. If releasing
-    # unused blocks could admit an otherwise excluded cache, query physical
-    # free memory again after doing so. Never count virtual reserved bytes
-    # as physical VRAM, especially on Windows/WDDM.
-    if (not isinstance(group_cache, _PocaRaggedGroupObs)
+    # Eager Linux allocations can reuse this process's cached blocks,
+    # just as the primary lookahead does. Do not repeatedly release the
+    # whole allocator solely because its warm workspace is not counted as
+    # driver-free memory. Keep the existing physical-VRAM rule for graph
+    # private pools and WDDM; those reserved bytes may not be reusable.
+    reuse_allocator = (sys.platform.startswith("linux")
+                       and not _POCA_OPTIMIZATIONS.cuda_graphs)
+    if (not reuse_allocator
+            and not isinstance(group_cache, _PocaRaggedGroupObs)
             and requested + reserve_bytes > free_bytes
             and allocator_reusable_bytes > 0
             and (cache_bytes + reserve_bytes <= free_bytes + allocator_reusable_bytes)):
@@ -6125,7 +6129,8 @@ def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
         allocator_reusable_bytes = max(0, reserved_bytes - allocated_bytes)
     result["driver_free_before"] = int(free_bytes)
     result["allocator_reusable_before"] = int(allocator_reusable_bytes)
-    result["free_before"] = int(free_bytes)
+    admission_free = free_bytes + (allocator_reusable_bytes if reuse_allocator else 0)
+    result["free_before"] = int(admission_free)
     result["reserve"] = int(reserve_bytes)
 
     # A ragged group cache means this update is already large enough that the
@@ -6137,7 +6142,7 @@ def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
         result["fixed_cache_reason"] = "ragged-group-reserve"
         return cache, result
 
-    if cache_bytes > max(0, int(free_bytes) - int(reserve_bytes)):
+    if cache_bytes > max(0, int(admission_free) - int(reserve_bytes)):
         # A wide compact pool need not force the small action, return and
         # mask tensors back through PCIe every epoch. Preserve the immutable
         # CPU observation pool and its group aliases; promote only fixed
@@ -6150,7 +6155,7 @@ def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
                 "movement_activity", "compact_group_actions", "dimension_mask", "sample_weights",
             ) if key in cache}
             fixed_bytes = _poca_tensor_cache_nbytes(fixed)
-            if 0 < fixed_bytes <= max(0, int(free_bytes) - int(reserve_bytes)):
+            if 0 < fixed_bytes <= max(0, int(admission_free) - int(reserve_bytes)):
                 started = time.perf_counter()
                 try:
                     resident = _poca_promote_cache(fixed, device,critic_spans=critic_spans)
@@ -6201,7 +6206,11 @@ def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
     elif group_candidate:
         group_free, _ = torch.cuda.mem_get_info(device_index)
         result["group_driver_free_before"] = int(group_free)
-        if group_cache_bytes + reserve_bytes <= group_free:
+        group_reusable = (max(0,torch.cuda.memory_reserved(device_index)
+                              -torch.cuda.memory_allocated(device_index))
+                          if reuse_allocator else 0)
+        result["group_allocator_reusable_before"] = int(group_reusable)
+        if group_cache_bytes + reserve_bytes <= group_free + group_reusable:
             group_started = time.perf_counter()
             try:
                 promoted["groupmate_obs"] = _move_poca_packed_group_obs(group_cache, device)
@@ -7393,6 +7402,7 @@ class _PocaDualPlanPrefetcher:
         self.executor = PocaExecutor()
         self.optimizer = optimizer
         self.stream = None
+        self.fence = None
         self.pending = None
         self.hits = self.misses = 0
         self.wait_seconds = 0.0
@@ -7442,8 +7452,22 @@ class _PocaDualPlanPrefetcher:
                 self.primary_headroom_rejected += 1
             else:
                 if self.stream is None:
-                    self.stream = torch.cuda.Stream(device=devices[0])
-                self.stream.wait_stream(torch.cuda.current_stream(devices[0]))
+                    # The allocator caches freed blocks by stream. Keep the
+                    # same stream across completed updates instead of cycling
+                    # through the CUDA stream pool and warming a new allocator
+                    # working set each time. This scope still owns the only
+                    # outstanding prefetch future.
+                    pair = getattr(self.optimizer,"_bees_primary_prefetch_pair",None)
+                    if pair is None or pair[0].device != devices[0]:
+                        with torch.cuda.device(devices[0]):
+                            pair = (torch.cuda.Stream(device=devices[0]),torch.cuda.Event())
+                        self.optimizer._bees_primary_prefetch_pair = pair
+                    self.stream,self.fence = pair
+                # wait_stream() creates a new event every call. A consumed
+                # or discarded future has joined its previous prefetch, so
+                # its producer fence can be recorded again safely.
+                self.fence.record(torch.cuda.current_stream(devices[0]))
+                self.stream.wait_event(self.fence)
                 gpu_source = (source, local, devices[0], self.stream, room)
         self.pending = self.executor.submit(self._build, snapshots, budget, gpu_source)
 
@@ -14115,7 +14139,12 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     getattr(self.optimizer,"_bees_single_device_workspace",None),
                     workspace_shape,total)
                 if comparable:
-                    device_cache["bytes"] += pool.prepare_resident_feature_lookup(max(0,free-reserve))
+                    reusable = (max(0,torch.cuda.memory_reserved(pool.device)
+                                    -torch.cuda.memory_allocated(pool.device))
+                                if sys.platform.startswith("linux")
+                                and not _POCA_OPTIMIZATIONS.cuda_graphs else 0)
+                    device_cache["bytes"] += pool.prepare_resident_feature_lookup(
+                        max(0,free+reusable-reserve))
         workspace_baseline = None
         if workspace_shape is not None and default_device().type == "cuda":
             workspace_baseline = int(torch.cuda.memory_allocated())
