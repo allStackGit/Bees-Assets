@@ -1533,8 +1533,15 @@ def _install_fast_env_manager(stage_profiler=None):
                 step_workers.add(step.worker_id)
             return False
 
+        # The WAN session, not this manager, owns live resize and control
+        # reconciliation. When all arenas are parked (e.g. supply throttling
+        # during a resize), it must be able to retire/admit players even if
+        # no existing player can produce another observation.
+        interrupted = getattr(self, "_bees_rollout_interrupted", None)
+        idle_deadline = time.monotonic()+0.25 if interrupted is not None else None
         while not worker_steps:
-            interrupted = getattr(self, "_bees_rollout_interrupted", None)
+            if idle_deadline is not None and time.monotonic() >= idle_deadline:
+                return []
             if interrupted is not None and interrupted():
                 # A parked collector must return to its session owner even
                 # if there are no Unity or inference responses to wake it.
