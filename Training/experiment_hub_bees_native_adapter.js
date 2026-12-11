@@ -221,8 +221,6 @@ const DESIGN_FIELDS=Object.freeze([
         type:'enum',default:'cuda',options:['cuda','cpu']},
     {key:'batch_inference',label:'Batch policy inference across Unity environments',
         section:'training',type:'boolean',default:true},
-    {key:'wan_actors',label:'Remote WAN simulation actor machines',
-        section:'environment',type:'integer',default:0,min:0,max:64},
     {key:'evaluation_profile',label:'Independent evaluation profile',section:'training',
         type:'enum',default:'off',options:['off','scripted-maps-v1','scripted-coverage-v2']},
     {key:'evaluation_matches',label:'Matches per evaluation scenario',section:'training',

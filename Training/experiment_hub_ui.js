@@ -2450,7 +2450,7 @@ document.addEventListener('DOMContentLoaded', () => {
         panel.innerHTML='<h4>Bees Unity — distributed WAN training</h4>'+
             '<p class="muted">Reserve one authoritative MA-POCA learner and 1–64 independently leased Unity actors. '+
             'Automatically provisioned actors connect directly over Tailnet; previously enrolled actors may use a pinned SSH forward. '+
-            'Uses the Run name, Continue previous job and metric selection from the Train form above. Reserving does not start any workload.</p>'+
+            'Uses the Run name, Continue previous job and metric selection from the Train form above. The number of remote actor rows determines this job’s actor count, not the saved Design. Reserving does not start any workload.</p>'+
             '<div class="hub-controls">'+
             '<label>Saved WAN learner <select id="hub-bees-wan-config"></select></label>'+
             '<label>Learner machine <select id="hub-bees-wan-learner"></select></label>'+
@@ -2478,10 +2478,12 @@ document.addEventListener('DOMContentLoaded', () => {
                 const machine_id=$('hub-bees-wan-learner').value;
                 if(!config||!machine_id)throw Error('Select a saved WAN learner and machine.');
                 const learner=wanLearnerSelection(config,machine_id);
-                if(!confirm(wanLineageConfirmation(config,learner)+'Automatically select and reserve '+config.parameters.wan_actors+
+                const actorCount=$('hub-bees-wan-actors').children.length;
+                if(actorCount<1||actorCount>64)throw Error('Add 1–64 remote actor rows for this job.');
+                if(!confirm(wanLineageConfirmation(config,learner)+'Automatically select and reserve '+actorCount+
                     ' compatible actor machines using their available resources and the selected GPU permission? No jobs will start.'))return;
                 const result=await action('hub/distributed/bees',{
-                    confirm_queue:true,auto_cpu_actors:true,
+                    confirm_queue:true,auto_cpu_actors:true,actor_count:actorCount,
                     allow_actor_gpus:$('hub-bees-wan-auto-gpus').checked,
                     learner:{...learner,
                         resources:{cpus:Number($('hub-bees-wan-learner-cpus').value),
@@ -2506,9 +2508,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 const config=state.configurations.find(c=>c.active!==false&&c.id===$('hub-bees-wan-config').value);
                 const learnerMachine=$('hub-bees-wan-learner').value;
                 const rows=[...$('hub-bees-wan-actors').children];
-                if(!config||!learnerMachine||!rows.length||rows.length>64||
-                    config.parameters.wan_actors!==rows.length)
-                    throw Error('Choose a WAN learner whose saved remote actor count equals the selected machine count.');
+                if(!config||!learnerMachine||!rows.length||rows.length>64)
+                    throw Error('Choose a saved Bees learner and 1–64 remote machines for this job.');
                 const budget=(cpu,ram,gpu)=>({
                     cpus:Number(cpu),ram_mb:Number(ram),gpu_count:Number(gpu),
                 });
@@ -2573,6 +2574,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if(host?.agent_platform==='win32'&&
                 host.design_catalog?.bees_rollout?.cuda_enabled!==true)
                 row.querySelector('.hub-bees-wan-gpus').value='0';
+            renderBeesWanGroup();
         });
         row.querySelector('.hub-bees-wan-remove').addEventListener('click',()=>{
             row.remove();renderBeesWanGroup();
@@ -2584,12 +2586,10 @@ document.addEventListener('DOMContentLoaded', () => {
         const panel=$('hub-bees-wan-group');
         panel.hidden=project!=='bees_native';
         if(panel.hidden)return;
-        const configs=(state?.configurations||[]).filter(c=>c.active!==false&&
-            c.project_id==='bees_native'&&Number.isSafeInteger(c.parameters?.wan_actors)&&
-            c.parameters.wan_actors>=1&&c.parameters.wan_actors<=64);
+        const configs=(state?.configurations||[]).filter(c=>c.active!==false&&c.project_id==='bees_native');
         const selected=$('hub-bees-wan-config'),previous=selected.value;
         refreshSelectOptions(selected,configs.map(c=>
-            new Option(c.name+' · revision '+c.revision+' · '+c.parameters.wan_actors+' WAN actors',c.id)));
+            new Option(c.name+' · revision '+c.revision,c.id)));
         const trainConfig=$('hub-job-configuration').value;
         if(configs.some(c=>c.id===trainConfig))selected.value=trainConfig;
         else if(configs.some(c=>c.id===previous))selected.value=previous;
@@ -2649,9 +2649,10 @@ document.addEventListener('DOMContentLoaded', () => {
             .map(machine=>[machine,actorUnavailable(machine)]);
         const notes=[...learnerNotes,...actorNotes].filter(([,reason])=>reason)
             .map(([machine,reason])=>machine.name+': '+reason);
-        $('hub-bees-wan-availability').textContent=!config?'Save a Design with at least one WAN actor.':
+        const actorCount=$('hub-bees-wan-actors').children.length;
+        $('hub-bees-wan-availability').textContent=!config?'Save a Bees Design first.':
             (!learners.length?'No compatible learner. Use the current Unity build in Design and save. ':'' )+
-            (actors.length<config.parameters.wan_actors?'Eligible actors: '+actors.length+' of '+config.parameters.wan_actors+' required. ':'')+
+            (actors.length<actorCount?'Eligible actors: '+actors.length+' of '+actorCount+' requested for this job. ':'')+
             notes.join(' · ');
         for(const row of $('hub-bees-wan-actors').children) {
             const input=row.querySelector('.hub-bees-wan-machine');
@@ -2669,9 +2670,12 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         $('hub-bees-wan-add').disabled=
             $('hub-bees-wan-actors').children.length>=64;
-        $('hub-bees-wan-reserve').disabled=
-            !config||!owner||actors.length<config.parameters.wan_actors;
-        $('hub-bees-wan-auto').disabled=!config||!learner.value||actors.length<config.parameters.wan_actors;
+        const selectedIds=[...$('hub-bees-wan-actors').children].map(row=>row.querySelector('.hub-bees-wan-machine').value);
+        $('hub-bees-wan-reserve').disabled=!config||!owner||actorCount<1||
+            actors.length<actorCount||new Set(selectedIds).size!==actorCount||
+            !selectedIds.every(id=>actors.some(machine=>machine.id===id));
+        $('hub-bees-wan-auto').disabled=!config||!owner||actorCount<1||actors.length<actorCount;
+        $('hub-bees-wan-auto').textContent='Auto-reserve '+actorCount+' actor'+(actorCount===1?'':'s');
     }
     function addResourceBundleMember() {
         const container=$('hub-resource-bundle-rows');
@@ -6207,6 +6211,7 @@ document.addEventListener('DOMContentLoaded', () => {
         // Older, empty native drafts can be upgraded without discarding their
         // saved unknown fields or altering any explicit trusted identities.
         if(project==='bees_native') {
+            for(const key of ['wan_actors','wan_actor_slots','wan_actor_capacity'])delete parameters[key];
             parameters.worker_sha256??=choice.entry.worker_sha256;
             parameters.trainer_sha256??=choice.entry.trainer_sha256;
             parameters.worker_payload_sha256??=choice.entry.worker_payload_sha256;
@@ -6228,6 +6233,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const legacyEntropy=parameters.hyperparameters?.beta??
             choice.entry.fields.find(field=>field.key==='hyperparameters.beta')?.default;
         for(const field of choice.entry.fields) {
+            if(project==='bees_native'&&['wan_actors','wan_actor_slots','wan_actor_capacity'].includes(field.key))continue;
             const input=controls.find(el=>el.dataset.designKey===field.key);
             if(!input)throw Error('Reload Design: a project parameter field is missing.');
             let value;
@@ -6642,6 +6648,7 @@ document.addEventListener('DOMContentLoaded', () => {
             return value;
         };
         for(const field of entry.fields) {
+            if(project==='bees_native'&&['wan_actors','wan_actor_slots','wan_actor_capacity'].includes(field.key))continue;
             const label=document.createElement('label');
             const input=document.createElement('input');
             input.dataset.designKey=field.key;
@@ -6745,8 +6752,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const parameters=JSON.parse($('hub-config-json').value);
             const fields=['worker_sha256','trainer_sha256','runtime_version',
                 'worker_payload_sha256','wan_release_sha256','wan_key_fingerprint'];
-            if(parameters.wan_actors>0&&!choice.entry.wan_key_fingerprint)
-                throw Error('The current Unity learner does not approve WAN training.');
+            for(const key of ['wan_actors','wan_actor_slots','wan_actor_capacity'])delete parameters[key];
             if(!confirm('Use the current Unity worker and trainer on '+choice.machine.id+
                 '? Training settings are preserved. This only changes the draft; save it before creating new runs. Checkpoints from an incompatible older build cannot resume.'))return;
             for(const field of fields) {

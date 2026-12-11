@@ -606,6 +606,13 @@ function tinyBrainsDesignParameters(parameters) {
     delete result.rollout_action_weights;
     return result;
 }
+// Remote actor topology belongs to the execution request, not the Design.
+// Read old Designs without rewriting their stored revisions or existing jobs.
+function beesDesignParameters(parameters) {
+    const result=config(parameters);
+    for(const key of ['wan_actors','wan_actor_slots','wan_actor_capacity'])delete result[key];
+    return result;
+}
 // Validate the persisted capability pin at configuration save and job freeze,
 // not only during placement. A stale Design page must not queue jobs that can
 // never be admitted by a worker supporting the requested PPO overrides.
@@ -7439,7 +7446,8 @@ class ExperimentHub {
         }
         if(project.id==='ants')throw Error('Ants-v2 Hub integration is retired.');
         const params = project.id==='tinybrains'
-            ?tinyBrainsDesignParameters(value.parameters):config(value.parameters);
+            ?tinyBrainsDesignParameters(value.parameters):project.id==='bees_native'
+                ?beesDesignParameters(value.parameters):config(value.parameters);
         if(project.id==='bees_native') {
             params.evaluation_seed??=42;
             if(params.environment_args!==undefined)
@@ -7790,16 +7798,16 @@ class ExperimentHub {
         const snapshot=this.snapshot();
         if(value?.auto_cpu_actors===true) {
             if(value.confirm_queue!==true||Object.keys(value).some(key=>
-                !['confirm_queue','learner','auto_cpu_actors','allow_actor_gpus'].includes(key))||
+                !['confirm_queue','learner','auto_cpu_actors','allow_actor_gpus','actor_count'].includes(key))||
                 (value.allow_actor_gpus!==undefined&&typeof value.allow_actor_gpus!=='boolean'))
                 throw Error('Confirm the automatic actor reservation and permitted GPU use.');
             const selected=next.configurations.find(row=>row.id===value.learner?.configuration_id);
+            const actorCount=value.actor_count;
             const parameters=selected?.parameters;
             const owner=snapshot.machines.find(machine=>machine.id===value.learner?.machine_id);
             if(selected?.project_id!=='bees_native'||selected.active===false||!owner||
-                !Number.isSafeInteger(parameters?.wan_actors)||parameters.wan_actors<1||
-                parameters.wan_actors>64)
-                throw Error('Select an enrolled Bees WAN learner configuration and machine.');
+                !Number.isSafeInteger(actorCount)||actorCount<1||actorCount>64)
+                throw Error('Select an enrolled Bees WAN learner and request 1–64 remote actor machines for this job.');
             const choices=[];
             for(const machine of snapshot.machines) {
                 const pin=machine.design_catalog?.bees_rollout;
@@ -7932,7 +7940,7 @@ class ExperimentHub {
             // Historical process counts are preferred starts, not a new
             // hard requirement. Keep the global slot budget feasible when
             // several large machines are selected together.
-            const selectedChoices=choices.slice(0,parameters.wan_actors);
+            const selectedChoices=choices.slice(0,actorCount);
             let slots=selectedChoices.length;
             for(const choice of selectedChoices) {
                 const desired=choice.actor.actor_processes??1;
@@ -7940,8 +7948,8 @@ class ExperimentHub {
                 if(choice.actor.actor_processes!==undefined)choice.actor.actor_processes=granted;
                 slots+=granted-1;
             }
-            if(choices.length<parameters.wan_actors)
-                throw Error('Insufficient compatible idle machines for the saved WAN actor count.');
+            if(choices.length<actorCount)
+                throw Error('Only '+choices.length+' compatible idle actor machines are available; requested '+actorCount+'.');
             value={confirm_queue:true,learner:value.learner,
                 actors:selectedChoices.map(choice=>choice.actor)};
         }
@@ -8005,9 +8013,8 @@ class ExperimentHub {
                 owner.id+' (job '+existingWan.id+'). Reconcile and release its capacity before reserving another WAN group.');
         const configRow=next.configurations.find(item=>
             item.id===value.learner.configuration_id);
-        if(!configRow||configRow.active===false||configRow.project_id!=='bees_native'||
-            (configRow.parameters?.wan_actors??0)!==value.actors.length)
-            throw Error('Saved Bees native learner must request exactly the selected number of WAN actor machines.');
+        if(!configRow||configRow.active===false||configRow.project_id!=='bees_native')
+            throw Error('Select an active saved Bees native learner configuration.');
         const learnerBudget=resourceRequest(value.learner.resources);
         const checkRam=(machine,budget)=>{
             const available=machine.reported_available_ram_mb;
@@ -8028,8 +8035,9 @@ class ExperimentHub {
                 owner.design_catalog?.bees_native?.local_to_wan_continuation!==true)
                 throw Error('Rebuild and activate a Bees learner runtime supporting local-to-WAN checkpoint continuation before reserving.');
         }
-        const resolvedLearner=resolveBeesResources({...configRow.parameters,...learnerOverrides},
-            learnerBudget,next.jobs,owner.id);
+        const resolvedLearner=resolveBeesResources({
+            ...beesDesignParameters(configRow.parameters),...learnerOverrides,wan_actors:value.actors.length,
+        },learnerBudget,next.jobs,owner.id);
         if(!supportsJobRuntime(owner,{
             project_id:'bees_native',frozen_parameters:resolvedLearner,resources:learnerBudget,
         })||!owner.design_catalog?.bees_native?.wan_key_fingerprint)
@@ -8087,7 +8095,8 @@ class ExperimentHub {
                 Math.max(count,Math.min(8,resourceRequest(actor.resources).cpus)):count);
         },0));
         const learner=this.queueIn(next,value.learner,{
-            ...learnerOverrides,wan_actor_slots:processSlots,wan_actor_capacity:actorCapacity,
+            ...learnerOverrides,wan_actors:value.actors.length,
+            wan_actor_slots:processSlots,wan_actor_capacity:actorCapacity,
         },false,true);
         if(learner.project_id!=='bees_native'||learner.status!=='waiting_adapter'||
             learner.frozen_parameters.wan_actors!==value.actors.length)
@@ -9457,20 +9466,21 @@ class ExperimentHub {
             (Object.hasOwn(selected.parameters,'import_checkpoint')||
                 Object.hasOwn(selected.parameters,'import_checkpoint_sha256')))
             throw Error('Candidate winner continuation needs a TinyBrains configuration without an external checkpoint import.');
-        const reuseWan=jobs[0].project_id==='bees_native'&&selected.parameters.wan_actors>0;
+        const reuseWan=jobs[0].project_id==='bees_native'&&jobs.some(j=>j.frozen_parameters?.wan_actors>0);
         if(Boolean(value.reuse_wan_group)!==Boolean(reuseWan))
             throw Error('Explicitly confirm reuse of the original WAN actor group for a distributed Bees continuation.');
         if(jobs[0].project_id==='bees_native') {
             for(const candidate of jobs) {
                 const budget=resourceRequest(value.resources);
                 const parameters=resolveBeesResources(
-                    {...selected.parameters,...beesWinnerOptimizer(candidate,value)},budget,
+                    {...beesDesignParameters(selected.parameters),...beesWinnerOptimizer(candidate,value),
+                        ...(reuseWan?{wan_actors:candidate.frozen_parameters.wan_actors}: {})},budget,
                     this.state.jobs,candidate.assigned_machine_id);
                 validateBeesNativeDefinition('bees_native',parameters,budget);
                 validateBeesContinuation(candidate,parameters,this.snapshot().machines);
                 if(reuseWan) {
-                    if(candidate.frozen_parameters.wan_actors!==selected.parameters.wan_actors)
-                        throw Error('Every WAN candidate must have the same actor count as the continuation configuration.');
+                    if(!(candidate.frozen_parameters.wan_actors>0))
+                        throw Error('WAN winner continuation requires all candidates to have an original remote actor group.');
                     beesCandidateWanRequest(this.state,candidate,value);
                 }
             }
@@ -9569,7 +9579,8 @@ class ExperimentHub {
         // Freeze the exact input and resources. No executable, shell snippet,
         // directory, or process arguments can be supplied in the job request.
         const frozen = project.id==='tinybrains'
-            ?tinyBrainsDesignParameters(selected.parameters):config(selected.parameters);
+            ?tinyBrainsDesignParameters(selected.parameters):project.id==='bees_native'
+                ?beesDesignParameters(selected.parameters):config(selected.parameters);
         if(project.id==='bees_native') {
             frozen.evaluation_seed??=42;
             // Only the confirmed candidate-promotion path supplies winner
