@@ -56,6 +56,7 @@ DEFAULT_STATE_WAIT_SECONDS = 20.0
 MAX_TRAJECTORIES_PER_UPLOAD = 256
 MAX_UNITY_SEED = (1 << 31) - 1
 STEP_STALL_DIAGNOSTIC_SECONDS = 30.0
+STEP_STALL_RECOVERY_SECONDS = 120.0
 THROUGHPUT_METRICS_ENV = "BEES_TRAINING_THROUGHPUT_FILE"
 TRAINING_RUN_ID_ENV = "BEES_TRAINING_RUN_ID"
 NETWORK_TRAFFIC_STATE_FILE = "worker-network-traffic.json"
@@ -6039,6 +6040,11 @@ class ActorSession:
                 file=sys.stderr,
                 flush=True,
             )
+            # Capture the blocked Python frame as well as worker flags.
+            # The flags alone cannot distinguish a transport read, GPU
+            # reply, queue lock or resize handshake.
+            import faulthandler
+            faulthandler.dump_traceback(file=sys.stderr, all_threads=True)
             with self._step_wait_lock:
                 if self._step_wait_sequence == sequence:
                     self._step_stall_reported_sequence = sequence
@@ -7540,6 +7546,7 @@ class ActorSession:
                     break
 
     def run(self) -> None:
+        last_step_progress = time.monotonic()
         while not self.stop.is_set():
             self._raise_thread_error()
             if self._session_changed.is_set():
@@ -7572,6 +7579,22 @@ class ActorSession:
                 # A bounded idle return also allows resize reconciliation
                 # while all players are parked. Never publish synthetic
                 # progress or submit another wave against unprocessed steps.
+                # An intentionally parked experience producer is healthy.
+                # If admitted workers can advance but never do, let the
+                # existing session owner close/rebuild/reclaim them.
+                if not self._rollout_interrupted():
+                    now = time.monotonic()
+                    blocked = self._upload_blocked_snapshot()
+                    retiring = getattr(self.manager,"_bees_retiring_worker_id",None)
+                    runnable = any(w.worker_id != retiring and w.worker_id not in blocked
+                                   for w in self.manager.env_workers)
+                    if not runnable or self._pool_supply_quarters == 0:
+                        last_step_progress = now
+                    elif now-last_step_progress >= max(
+                            STEP_STALL_RECOVERY_SECONDS,
+                            float(self.central_run_options.env_settings.timeout_wait)):
+                        raise TimeoutError("WAN rollout made no Unity progress with "
+                                           "admitted workers: "+self._unity_worker_diagnostics())
                 continue
             process_started = time.perf_counter()
             try:
@@ -7589,6 +7612,7 @@ class ActorSession:
                 self._rollout_profiler.observe(
                     "trajectory_processing", time.perf_counter() - process_started
                 )
+            last_step_progress = time.monotonic()
             self._report_runtime_progress()
             # Publish completed cohorts before dispatching the next STEP.
             # This no longer waits for queue capacity: only workers owning
