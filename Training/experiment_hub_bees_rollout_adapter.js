@@ -163,6 +163,8 @@ function createBeesRolloutAdapter({
         actor:source('bees_elastic_wan_actor_worker.py'),
         runner:source('experiment_hub_bees_rollout_train.py'),
     });
+    if(approvedDirect&&!fs.readFileSync(runtime.runner,'utf8').includes('tailnet_host'))
+        throw Error('Rebuild the Bees learner/worker release with direct tailnet support.');
     return {
         executable:python,cwd:project,stop_policy:'terminate-group',
         ...(enableWindowsCuda?{gpu_execution:'cuda'}:{}),

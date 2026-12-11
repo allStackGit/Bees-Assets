@@ -40,6 +40,7 @@ param(
     [string]$CourierKeyFile='',
     [string]$TinyBrainsRoot='',
     [string]$CourierRoot='',
+    [switch]$Bees,
     [switch]$Start
 )
 Set-StrictMode -Version Latest
@@ -59,7 +60,7 @@ function Assert-Exit([string]$Task) {
     if($LASTEXITCODE -ne 0){throw "$Task failed (exit $LASTEXITCODE)."}
 }
 function Assert-TailnetIP([string]$Value) {
-    if($Value -notmatch '^([0-9]{1,3}\.){3}[0-9]{1,3}$') {
+    if($Value -notmatch '^([0-9]{1,3}\.){3}[0-9]{1,3}) {
         throw 'Hub address must be a literal Tailscale IPv4 in 100.64.0.0/10.'
     }
     $parts=@($Value.Split('.') | ForEach-Object { [int]$_ })
@@ -83,8 +84,8 @@ function Install-HubRelease([string]$Component,[string]$Name) {
     }
     $hash=[string]$entry.sha256
     $bytes=[long]$entry.bytes
-    if([string]$entry.version -cnotmatch '^[0-9a-f]{40}$' -or
-        $hash -cnotmatch '^[0-9a-f]{64}$' -or $bytes -le 0 -or $bytes -gt 536870912){
+    if([string]$entry.version -cnotmatch '^[0-9a-f]{40} -or
+        $hash -cnotmatch '^[0-9a-f]{64} -or $bytes -le 0 -or $bytes -gt 536870912){
         throw 'Invalid approved software release manifest.'
     }
     # A rerun after a completed source extraction must not require cleanup.
@@ -267,7 +268,7 @@ if($Command -eq 'install' -and $hasEnrollment -and $existing) {
         $configuration.EnvironmentFile -ne $EnvFile -or
         $configuration.TrainingDirectory -ne (Join-Path $SourceRoot 'Bees-Assets\Training') -or
         $saved['EXPERIMENT_HUB_LOCAL_ROOT'] -ne $NativeRoot -or
-        $saved['EXPERIMENT_HUB_AGENT_TOKEN'] -cnotmatch '^[0-9a-f]{64}$' -or
+        $saved['EXPERIMENT_HUB_AGENT_TOKEN'] -cnotmatch '^[0-9a-f]{64} -or
         -not (Test-Path -LiteralPath ([string]$configuration.NodePath) -PathType Leaf)) {
         throw 'Existing worker configuration does not match this root. No changes were made.'
     }
@@ -275,8 +276,8 @@ if($Command -eq 'install' -and $hasEnrollment -and $existing) {
     # launcher. The broken previous updater cannot be trusted to self-repair.
     # This never rotates enrollment or stops the running native agent.
     $storedUrl=[string]$saved['EXPERIMENT_HUB_URL']
-    $urlIdentity=[regex]::Match($storedUrl,'^http://(100\.[0-9.]+):7149$')
-    if($saved['EXPERIMENT_HUB_MACHINE_ID'] -cnotmatch '^[a-z][a-z0-9_-]{0,47}$' -or
+    $urlIdentity=[regex]::Match($storedUrl,'^http://(100\.[0-9.]+):7149)
+    if($saved['EXPERIMENT_HUB_MACHINE_ID'] -cnotmatch '^[a-z][a-z0-9_-]{0,47} -or
         -not $urlIdentity.Success){
         throw 'Existing worker enrollment has no valid Hub Tailscale endpoint.'
     }
@@ -357,7 +358,7 @@ if($Command -eq 'update'){
     $Projects=[string]$saved['EXPERIMENT_HUB_WORKER_PROJECTS']
     if(-not $HubTailnetIp){
         $oldUrl=$saved['EXPERIMENT_HUB_URL']
-        if($oldUrl -match '^http://(100\.[0-9.]+):7149$'){
+        if($oldUrl -match '^http://(100\.[0-9.]+):7149){
             $HubTailnetIp=$Matches[1]
         }else{
             throw 'Supply -HubTailnetIp to migrate the saved SSH-forwarded worker endpoint.'
@@ -404,15 +405,15 @@ $Enrollment=$null
 if($Command -eq 'install'){
     $stats=Get-CimInstance -ClassName Win32_ComputerSystem
     $payload=@{
-        projects=@()
+        projects=@($(if($Bees){'bees'}))
         cpus=[Environment]::ProcessorCount
         ram_mb=[int][Math]::Floor([double]$stats.TotalPhysicalMemory/1MB)
     } | ConvertTo-Json -Compress
     $Enrollment=Invoke-RestMethod -Method Post -ContentType 'application/json' `
         -Uri "http://$($HubTailnetIp):7149/api/hub/agent/bootstrap" -Body $payload
     $MachineId=[string]$Enrollment.machine_id
-    if($MachineId -cnotmatch '^[a-z][a-z0-9_-]{0,47}$' -or
-        [string]$Enrollment.agent_token -cnotmatch '^[0-9a-f]{64}$'){
+    if($MachineId -cnotmatch '^[a-z][a-z0-9_-]{0,47} -or
+        [string]$Enrollment.agent_token -cnotmatch '^[0-9a-f]{64}){
         throw 'Invalid authenticated Hub enrollment response.'
     }
 }

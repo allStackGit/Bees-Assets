@@ -85,8 +85,8 @@ function bootstrap(hub,root,ip,request) {
         Object.keys(request).some(k=>!['projects','cpus','ram_mb'].includes(k)))
         throw Error('Invalid bootstrap request.');
     const projects=request.projects;
-    if(!Array.isArray(projects)||projects.length>2||
-        projects.some(p=>!['tinybrains','courier'].includes(p))||
+    if(!Array.isArray(projects)||projects.length>3||
+        projects.some(p=>!['tinybrains','courier','bees'].includes(p))||
         new Set(projects).size!==projects.length)
         throw Error('Unknown worker project selection.');
     const cpus=request.cpus,ram=request.ram_mb;
@@ -94,7 +94,7 @@ function bootstrap(hub,root,ip,request) {
         !Number.isInteger(ram)||ram<128||ram>100000000)
         throw Error('Invalid reported machine capacity.');
     const peer=authenticatedPeer(ip);
-    const secrets=Object.fromEntries(projects.map(p=>[p,keyFile(root,p)]));
+    const secrets=Object.fromEntries(projects.filter(p=>p!=='bees').map(p=>[p,keyFile(root,p)]));
     let registered=hub.state.machines.find(m=>m.id===peer.machineId);
     if(registered) {
         const blocked=machineReinstallBlock(hub,peer.machineId);

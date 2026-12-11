@@ -5,6 +5,7 @@ set -euo pipefail
 
 MODE=install
 PROJECTS=""
+BOOT_PROJECTS=""
 ROOT="${HOME}/ai/experiment-hub-worker"
 MACHINE_ID=""
 HUB_IP="100.97.43.98"
@@ -38,6 +39,7 @@ if [[ ${1:-} == install || ${1:-} == update || ${1:-} == status || ${1:-} == rep
 fi
 while (( $# )); do
     case "$1" in
+        --bees) BOOT_PROJECTS=bees; shift;;
         --projects) echo "Simulation selection belongs to Experiment Hub, not the base installer." >&2; exit 2;;
         --root) ROOT=$2; shift 2;;
         --machine-id) MACHINE_ID=$2; shift 2;;
@@ -113,6 +115,9 @@ install_dependencies() {
     fi
     sudo apt-get update
     sudo apt-get install -y curl ca-certificates nodejs
+    if [[ "$BOOT_PROJECTS" == bees ]]; then
+        sudo apt-get install -y libatomic1 libnuma1 libgomp1 libgl1 libvulkan1 libx11-6 libxext6 libxrandr2 libxcursor1 libxi6 libxinerama1 libxrender1 libnss3 libfontconfig1 libdbus-1-3 libudev1
+    fi
     if ! command -v tailscale >/dev/null; then
         curl -fsSL https://tailscale.com/install.sh | sudo sh
     fi
@@ -151,7 +156,7 @@ if [[ "$MODE" == install ]]; then
     BOOT_BODY=$(node -e '
       const os=require("node:os");const projects=process.argv[1]?process.argv[1].split(","):[];
       process.stdout.write(JSON.stringify({projects,cpus:os.cpus().length,
-        ram_mb:Math.floor(os.totalmem()/1048576)}));' "$PROJECTS")
+        ram_mb:Math.floor(os.totalmem()/1048576)}));' "$BOOT_PROJECTS")
     BOOT_REPLY=$(curl --noproxy '*' -fsS --max-time 30 -H 'Content-Type: application/json' \
         --data "$BOOT_BODY" "$HUB_URL/api/hub/agent/bootstrap")
     bootstrap_value() {
@@ -171,7 +176,7 @@ if [[ "$MODE" == install ]]; then
         { echo "Invalid coordinator enrollment response." >&2; exit 1; }
     if has_project tinybrains; then bootstrap_value tinybrains > "$PRIVATE/tinybrains-rollout.key"; fi
     if has_project courier; then bootstrap_value courier > "$PRIVATE/courier-rollout.key"; fi
-    chmod 600 "$PRIVATE/"*rollout.key
+    for keyfile in "$PRIVATE/"*rollout.key; do [[ ! -f "$keyfile" ]] || chmod 600 "$keyfile"; done
     unset BOOT_REPLY BOOT_BODY
 fi
 

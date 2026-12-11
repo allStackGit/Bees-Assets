@@ -10,7 +10,7 @@ const http=require('node:http');
 const crypto=require('node:crypto');
 const {spawnSync}=require('node:child_process');
 const net=require('node:net');
-const {discoverNvidiaGpus}=require('./experiment_hub_gpu_inventory');
+const {discoverNvidiaGpus,discoverAmdGpus}=require('./experiment_hub_gpu_inventory');
 const isTailnetIPv4=value=>{
     if(net.isIP(value)!==4)return false;
     const octets=value.split('.').map(Number);
@@ -111,7 +111,7 @@ function download(base,env,entry,destination) {
             stream.on('error',fail);
             res.on('data',part=>{
                 bytes+=part.length;
-                if(bytes>MAX||bytes>entry.bytes){req.destroy();return fail(Error('Release size exceeds manifest.'));}
+                if(bytes>(entry.component==='bees'?16*1024*1024*1024:MAX)||bytes>entry.bytes){req.destroy();return fail(Error('Release size exceeds manifest.'));}
                 hash.update(part);
             });
             res.pipe(stream);
@@ -224,7 +224,29 @@ function initialVersion(root,name,env) {
         return SHA.test(sha)?sha:null;
     }catch{return null;}
 }
+async function stageBees(base,env,root,entry) {
+    const player=process.platform==='win32'?'rl-windows.zip':'rl-linux.zip';
+    const limits={'worker-build-manifest.json':32768,'bees-runtime.zip':MAX,[player]:16*1024*1024*1024};
+    if(entry.platform!==process.platform||!Array.isArray(entry.files)||entry.files.length!==3||
+        new Set(entry.files.map(f=>f.name)).size!==3||entry.files.some(f=>
+        !Object.hasOwn(limits,f.name)||!HASH.test(f.sha256||'')||
+        !Number.isSafeInteger(f.bytes)||f.bytes<1||f.bytes>limits[f.name])||
+        !entry.files.some(f=>f.name==='worker-build-manifest.json'&&f.sha256===entry.sha256&&f.bytes===entry.bytes))
+        throw Error('Invalid platform-specific Bees publication.');
+    const directory=path.join(root,'Software','Releases','bees',entry.version);
+    if(fs.existsSync(path.join(directory,'.verified-'+entry.sha256)))return directory;
+    const temp=directory+'.'+process.pid+'.staging';
+    fs.mkdirSync(temp,{recursive:true,mode:0o700});
+    try {
+        for(const file of entry.files)
+            await download(base,env,{...file,component:'bees'},path.join(temp,file.name));
+        save(path.join(temp,'.verified-'+entry.sha256),'verified\n');
+        fs.renameSync(temp,directory);
+        return directory;
+    }finally{fs.rmSync(temp,{recursive:true,force:true});}
+}
 async function stage(base,env,root,name,entry) {
+    if(name==='bees')return stageBees(base,env,root,entry);
     const directory=path.join(root,'Software','Releases',name,entry.version);
     const verified=path.join(directory,'.verified-'+entry.sha256);
     if(fs.existsSync(verified))return directory;
@@ -607,7 +629,47 @@ function preparePythonRuntimes(root,changes) {
     }
     return pythonPaths;
 }
-async function confirmAgentReplacement(base,env,priorInstance) {
+function prepareBeesPython(root) {
+    const windows=process.platform==='win32';
+    const uv=windows?windowsUv(root):linuxUv(root);
+    const env={...process.env,UV_PYTHON_INSTALL_DIR:path.join(root,'Tooling','Python'),
+        UV_CACHE_DIR:path.join(root,'Tooling','Cache'),UV_NO_CONFIG:'1',UV_NO_PROGRESS:'1'};
+    const backends=[];
+    try {
+        if(windows&&discoverNvidiaGpus().length)backends.push('cu128');
+        if(!windows&&fs.existsSync('/dev/kfd')&&discoverAmdGpus().length)backends.push('rocm6.4');
+    }catch(error){console.warn('Bees GPU inventory: '+error.message);}
+    backends.push('cpu');
+    for(const backend of backends) {
+        const venv=path.join(root,'Software','Venvs','bees','torch28-'+backend);
+        const python=path.join(venv,windows?'Scripts/python.exe':'bin/python');
+        const marker=path.join(venv,'.bees-runtime-v1');
+        const probe=['import torch, mlagents, mlagents_envs, numpy, onnxruntime, tensorboard, psutil',
+            'assert torch.__version__.split("+")[0]=="2.8.0"',
+            ...(backend==='cpu'?['assert torch.ones(16).sum().item()==16']:
+                [backend.startsWith('rocm')?'assert torch.version.hip':'assert torch.version.cuda',
+                'assert torch.cuda.is_available()','assert torch.ones(16, device="cuda").sum().item()==16','torch.cuda.synchronize()'])].join('; ');
+        try {
+            if(!fs.existsSync(marker)) {
+                fs.mkdirSync(path.dirname(venv),{recursive:true,mode:0o700});
+                if(!fs.existsSync(python))exec(uv,['venv','--python','3.10','--managed-python',venv],{env});
+                exec(uv,['pip','install','--python',python,'--index-url',
+                    'https://download.pytorch.org/whl/'+backend,'torch==2.8.0+'+backend],{env,timeout:1200000});
+                exec(uv,['pip','install','--python',python,'numpy==1.23.5','mlagents==1.1.0',
+                    'mlagents-envs==1.1.0','onnxruntime==1.19.2','tensorboard','psutil','setuptools<82'],{env,timeout:600000});
+                exec(uv,['pip','check','--python',python],{env});
+            }
+            exec(python,['-B','-c',probe],{env,timeout:120000});
+            if(!fs.existsSync(marker))save(marker,'verified\n');
+            return {python,backend};
+        }catch(error) {
+            if(backend==='cpu')throw error;
+            console.warn('Bees '+backend+' qualification failed; trying CPU: '+error.message);
+        }
+    }
+    throw Error('No qualified Bees runtime.');
+}
+async function confirmAgentReplacement(base,env,priorInstance,requiredProject=null) {
     let diagnostic='No authenticated replacement agent has reported yet.';
     for(let attempt=0;attempt<24;attempt++) {
         try {
@@ -619,6 +681,7 @@ async function confirmAgentReplacement(base,env,priorInstance) {
                     // qualify yet; keep its authenticated recovery agent.
                     Array.isArray(observed.agent_installed_projects)&&
                     observed.agent_installed_projects.length===0)&&
+                (!requiredProject||observed.agent_installed_projects?.includes(requiredProject))&&
                 Number.isFinite(observed.agent_report_age_ms)&&
                 observed.agent_report_age_ms>=0&&observed.agent_report_age_ms<45000)
                 return;
@@ -634,7 +697,7 @@ async function apply(root,envFile,previous,changes,confirmReplacement=null,rollo
     const hasWorker=changes.worker;
     const localEnv=config(envFile);
     const managedAdapters=managedAdapterPath(root,localEnv.EXPERIMENT_HUB_LOCAL_ADAPTERS);
-    if(!managedAdapters&&(changes.tinybrains||changes.courier))
+    if(!managedAdapters&&(changes.tinybrains||changes.courier||changes.bees))
         throw Error('Custom native adapter owns simulation source and Python paths; update its approved runtime locally instead of replacing enrollment.');
     const entries={};
     let nativeServiceBinary=null;
@@ -668,7 +731,7 @@ async function apply(root,envFile,previous,changes,confirmReplacement=null,rollo
             path.join(changes.tinybrains,'Ants-MAPOCA');
     if(changes.courier)
         entries.EXPERIMENT_HUB_COURIER_PROJECT_ROOT=changes.courier;
-    if(changes.bees)entries.EXPERIMENT_HUB_BEES_PROJECT_ROOT=changes.bees;
+
     // Install only the coordinator-requested simulations, retaining all
     // previously installed components. Private keys are never stored in
     // published source archives or replaced silently.
@@ -693,7 +756,45 @@ async function apply(root,envFile,previous,changes,confirmReplacement=null,rollo
             entries.EXPERIMENT_HUB_TINYBRAINS_THREAD_LIMIT=
                 String(require('node:os').availableParallelism());
     }
-    if(changes.tinybrains||changes.courier)
+    let beesActivation=null;
+    if(changes.bees) {
+        if(selected.has('bees_native')||localEnv.EXPERIMENT_HUB_BEES_ASSETS_ROOT||localEnv.EXPERIMENT_HUB_BEES_ADDON_ROLES)
+            throw Error('Existing locally owned Bees installation requires local approval.');
+        const credential=rolloutKeys.bees;
+        if(!credential||!HASH.test(credential.key||'')||!HASH.test(credential.releaseSha||'')||
+            !ID.test(credential.learner_machine_id||'')||credential.learner_machine_id===localEnv.EXPERIMENT_HUB_MACHINE_ID||
+            !Number.isInteger(credential.broker_port)||credential.broker_port<1||credential.broker_port>65535)
+            throw Error('Invalid machine-authorized Bees enrollment.');
+        const runtime=prepareBeesPython(root);
+        const target=path.join(privateDir,'bees-rollout.key');
+        if(fs.existsSync(target)) {
+            if(fs.readFileSync(target,'utf8').trim()!==credential.key)
+                throw Error('Existing Bees rollout key differs; refusing silent rotation.');
+        }else save(target,credential.key+'\n');
+        const installRoot=path.join(root,'Software','BeesUnity');
+        const installer=path.join(__dirname,'bees_hub_worker_install.py');
+        const marker=path.join(installRoot,'current.json');
+        const receipt=JSON.parse(exec(runtime.python,['-B',installer,'install','--root',installRoot,
+            '--manifest',path.join(changes.bees,'worker-build-manifest.json'),
+            '--archive',path.join(changes.bees,process.platform==='win32'?'rl-windows.zip':'rl-linux.zip')],
+            {timeout:1200000}));
+        if(receipt.release_sha256!==credential.releaseSha)throw Error('Installed Bees release differs from publication.');
+        beesActivation={marker,original:fs.existsSync(marker)?fs.readFileSync(marker):null,
+            activate:()=>exec(runtime.python,['-B',installer,'activate','--root',installRoot,'--release',credential.releaseSha],{timeout:1200000})};
+        selected.add('bees_rollout');
+        Object.assign(entries,{
+            EXPERIMENT_HUB_BEES_WORKER_INSTALL_ROOT:installRoot,
+            EXPERIMENT_HUB_BEES_PYTHON:runtime.python,
+            EXPERIMENT_HUB_BEES_WAN_KEY:target,
+            EXPERIMENT_HUB_BEES_WAN_FORWARD_PORT:String(credential.broker_port),
+            EXPERIMENT_HUB_BEES_WAN_DIRECT_IP:new URL(localEnv.EXPERIMENT_HUB_URL).hostname,
+            EXPERIMENT_HUB_BEES_WAN_DIRECT_LEARNER:credential.learner_machine_id,
+            EXPERIMENT_HUB_BEES_WAN_CUDA:runtime.backend.startsWith('cu')?'1':'0',
+            EXPERIMENT_HUB_BEES_WAN_ROCM:runtime.backend.startsWith('rocm')?'1':'0',
+            ...(runtime.backend.startsWith('rocm')?{EXPERIMENT_HUB_ENABLE_ROCM:'1'}:{})
+        });
+    }
+    if(changes.tinybrains||changes.courier||changes.bees)
         entries.EXPERIMENT_HUB_WORKER_PROJECTS=[...selected].sort().join(',');
     // Prepare a separate dependency environment before any service is stopped.
     // Previously running jobs keep their old Python executable and imports.
@@ -710,6 +811,7 @@ async function apply(root,envFile,previous,changes,confirmReplacement=null,rollo
         if(wasRunning)stopService();
         if(hasWorker)rollbackService=configureService(root,
             path.join(changes.worker,'Training'),nativeServiceBinary);
+        if(beesActivation)beesActivation.activate();
         original=updateEnv(envFile,entries);
         if(shouldStart)startService();
         if(shouldStart&&!runningService())throw Error('Updated agent did not restart.');
@@ -719,6 +821,10 @@ async function apply(root,envFile,previous,changes,confirmReplacement=null,rollo
             // A newly launched but unqualified agent is not a successful
             // installation. Stop it before restoring the old service path.
             if(runningService())stopService();
+            if(beesActivation) {
+                if(beesActivation.original!==null)save(beesActivation.marker,beesActivation.original);
+                else fs.rmSync(beesActivation.marker,{force:true});
+            }
             if(original!==null)save(envFile,original);
             if(rollbackService)rollbackService();
             if(shouldStart&&!runningService())startService();
@@ -812,7 +918,10 @@ async function main(argv=process.argv.slice(2)) {
                     'Installed release verified by local updater.');
                 continue;
             }
-            const directory=await stage(base,env,root,name,entry);
+            let directory;
+            try{directory=await stage(base,env,root,name,entry);}catch(error){
+                await status(base,env,entry,'failed',error.message);throw error;
+            }
             dirty=true;
             await status(base,env,entry,'staged');
             if(!entry.activation_ready) {
@@ -820,7 +929,7 @@ async function main(argv=process.argv.slice(2)) {
                     'Coordinator has not yet activated matching learner/worker source.');
                 continue;
             }
-            if(['tinybrains','courier'].includes(name)&&
+            if(['tinybrains','courier','bees'].includes(name)&&
                 !managedAdapterPath(root,env.EXPERIMENT_HUB_LOCAL_ADAPTERS)) {
                 await status(base,env,entry,'waiting',
                     'Machine has a locally owned custom simulation adapter; its runtime pins require local approval.');
@@ -881,8 +990,17 @@ async function main(argv=process.argv.slice(2)) {
                     throw Error('Coordinator refused '+name+' rollout credential.');
                 rolloutKeys[name]=credential.key;
             }
+            if(changes.bees) {
+                const expected=plan.bees.entry;
+                const credential=await request(base,env,'GET','/rollout-key',{component:'bees'});
+                if(credential?.component!=='bees'||!HASH.test(credential.key||'')||
+                    crypto.createHash('sha256').update(credential.key).digest('hex')!==expected.wan_key_fingerprint||
+                    credential.learner_machine_id!==expected.learner_machine_id||credential.broker_port!==expected.broker_port)
+                    throw Error('Coordinator Bees enrollment differs from publication.');
+                rolloutKeys.bees={...credential,releaseSha:expected.sha256};
+            }
             await apply(root,envFile,active,changes,()=>{
-                return confirmAgentReplacement(base,env,manifest.agent_instance_id||null);
+                return confirmAgentReplacement(base,env,manifest.agent_instance_id||null,changes.bees?'bees_rollout':null);
             },rolloutKeys);
             for(const [name,item] of Object.entries(plan)) {
                 active[name]={version:item.entry.version,
