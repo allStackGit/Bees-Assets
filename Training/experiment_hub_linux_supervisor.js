@@ -81,7 +81,7 @@ function gpuRuntimeProof(adapter,parameters,context) {
     // mode. Courier's independently owned PPO devices instead use a
     // separately pinned ROCr UUID selector for every device.
     const cudaUuid=context.gpu_cuda_uuid??null;
-    const cuda=adapter.gpu_execution==='cuda';
+    const cuda=adapter.linux_cuda_execution===true;
     if(cuda?(!single||!/^GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(cudaUuid||'')):
         cudaUuid!==null)throw Error('GPU lease backend does not match local runtime.');
     const rocrUuid=multi&&adapter.gpu_multi_execution==='independent-ppo'

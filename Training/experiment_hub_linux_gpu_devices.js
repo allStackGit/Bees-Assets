@@ -117,6 +117,7 @@ function resolveCudaDevices(bindings,{fsApi=fs}={}) {
         throw Error('Unsupported NVIDIA kernel GPU inventory.');
     const kfd={node:'/dev/nvidiactl',...characterDevice(fsApi,'/dev/nvidiactl')};
     const shared=[{node:'/dev/nvidia-uvm',...characterDevice(fsApi,'/dev/nvidia-uvm')}];
+    if(kfd.major!==195||kfd.minor!==255)throw Error('NVIDIA control device has unexpected kernel identity.');
     const devices=names.map(pci=>{
         const info=fsApi.readFileSync(path.join(root,pci,'information'),'utf8');
         if(info.length>8192)throw Error('Unbounded NVIDIA GPU metadata.');

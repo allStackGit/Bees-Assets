@@ -1608,6 +1608,15 @@ function distributedVersionBlock(snapshot,job) {
     }
     return null;
 }
+function beesWanRouteMatches(pin,owner) {
+    if(!pin||!owner)return false;
+    if(pin.wan_forward_managed===true&&pin.wan_target_machine_id!==owner.id)return false;
+    if(pin.wan_direct_host) {
+        const learner=owner.design_catalog?.bees_native;
+        return learner?.wan_tailnet_host===pin.wan_direct_host&&learner.wan_broker_port===pin.wan_direct_port;
+    }
+    return true;
+}
 function beesWanGroupBlock(snapshot,job) {
     if(job?.project_id!=='bees_rollout'&&
         !(job?.project_id==='bees_native'&&
@@ -1658,9 +1667,8 @@ function beesWanGroupBlock(snapshot,job) {
             item.issued_by==='experiment-hub');
         if(!host||host.status!=='connected'||host.local_executor_enabled!==true||
             host.native_preflight_passed!==true||
-            (host.design_catalog?.bees_rollout?.wan_forward_managed===true&&
-                host.design_catalog.bees_rollout.wan_target_machine_id!==
-                    learner.assigned_machine_id)||
+            !beesWanRouteMatches(host.design_catalog?.bees_rollout,
+                snapshot.machines.find(m=>m.id===learner.assigned_machine_id))||
             !supportsJobRuntime(host,actor)||!lease||
             nativeResourceBlock(actor,lease)||gpuStartBlock(actor,lease,host))
             return 'Every Bees remote actor needs its original live owner, exact Unity source and acknowledged resource/GPU proof.';
@@ -7803,7 +7811,7 @@ class ExperimentHub {
                     !pin||(pin.activation_status&&pin.activation_status!=='active')||
                     ['wan_release_sha256','trainer_sha256','runtime_version','wan_key_fingerprint']
                         .some(key=>pin[key]!==parameters[key])||
-                    pin.wan_forward_managed===true&&pin.wan_target_machine_id!==owner.id||
+                    !beesWanRouteMatches(pin,owner)||
                     snapshot.jobs.some(job=>job.project_id==='bees_rollout'&&
                         job.assigned_machine_id===machine.id&&(!job.capacity_released_at||
                             !['finished','stopped','failed','cancelled'].includes(job.status))))
@@ -7862,9 +7870,10 @@ class ExperimentHub {
                 };
                 const allowed=['cpu'];
                 if(value.allow_actor_gpus===true&&machine.gpu_projects?.includes('bees_rollout')&&
-                    (machine.agent_platform==='win32'?
-                        pin.cuda_enabled===true&&machine.gpu_inventory_source==='nvidia-smi-v1':
-                        linuxGpuQualificationSupported(machine,1)))
+                    (machine.gpu_inventory_source==='nvidia-smi-v1'?pin.cuda_enabled===true&&
+                        (machine.agent_platform==='win32'||linuxGpuQualificationSupported(machine,1)):
+                        machine.agent_platform==='linux'&&machine.gpu_inventory_source==='amdgpu-sysfs-v1'&&
+                            linuxGpuQualificationSupported(machine,1)))
                     allowed.push('cuda');
                 const options=[];
                 for(const device of allowed) {
@@ -8028,8 +8037,7 @@ class ExperimentHub {
                 machine.design_catalog.bees_rollout.wan_key_fingerprint!==key||
                 ['wan_release_sha256','trainer_sha256','runtime_version'].some(field=>
                     machine.design_catalog.bees_rollout[field]!==configRow.parameters[field])||
-                machine.design_catalog.bees_rollout.wan_forward_managed===true&&
-                    machine.design_catalog.bees_rollout.wan_target_machine_id!==owner.id)
+                !beesWanRouteMatches(machine.design_catalog.bees_rollout,owner))
                 throw Error('Bees WAN actor '+actor.machine_id+
                     ' does not approve the learner Unity, PPO runtime or private broker key.');
         }
@@ -8074,7 +8082,7 @@ class ExperimentHub {
             if(actor.envs>budget.cpus||
                 (actor.device==='cuda'
                     ?budget.gpu_count!==1||budget.gpu_mode!=='exclusive'||
-                        (machine.agent_platform==='win32'&&
+                        (machine.gpu_inventory_source==='nvidia-smi-v1'&&
                             machine.design_catalog?.bees_rollout?.cuda_enabled!==true)
                     :budget.gpu_count!==0))
                 throw Error('Bees WAN actor environment count/GPU mode differs from its CPU and GPU resource lease.');

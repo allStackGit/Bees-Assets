@@ -227,7 +227,8 @@ function initialVersion(root,name,env) {
 async function stageBees(base,env,root,entry) {
     const player=process.platform==='win32'?'rl-windows.zip':'rl-linux.zip';
     const limits={'worker-build-manifest.json':32768,'bees-runtime.zip':MAX,[player]:16*1024*1024*1024};
-    if(entry.platform!==process.platform||!Array.isArray(entry.files)||entry.files.length!==3||
+    if(entry.platform!==process.platform||!['runtime_version','trainer_sha256','worker_payload_sha256','wan_key_fingerprint'].every(key=>HASH.test(entry[key]||''))||
+        !isTailnetIPv4(entry.broker_host)||!Array.isArray(entry.files)||entry.files.length!==3||
         new Set(entry.files.map(f=>f.name)).size!==3||entry.files.some(f=>
         !Object.hasOwn(limits,f.name)||!HASH.test(f.sha256||'')||
         !Number.isSafeInteger(f.bytes)||f.bytes<1||f.bytes>limits[f.name])||
@@ -670,7 +671,15 @@ function prepareBeesPython(root) {
     }
     throw Error('No qualified Bees runtime.');
 }
-async function confirmAgentReplacement(base,env,priorInstance,requiredProject=null) {
+function matchingBeesRelease(observed,entry) {
+    const pin=observed.agent_bees_release;
+    return pin?.activation_status==='active'&&pin.wan_release_sha256===entry.sha256&&
+        pin.worker_payload_sha256===entry.worker_payload_sha256&&pin.runtime_version===entry.runtime_version&&
+        pin.trainer_sha256===entry.trainer_sha256&&pin.wan_key_fingerprint===entry.wan_key_fingerprint&&
+        pin.wan_target_machine_id===entry.learner_machine_id&&pin.wan_direct_host===entry.broker_host&&
+        pin.wan_direct_port===entry.broker_port;
+}
+async function confirmAgentReplacement(base,env,priorInstance,beesEntry=null) {
     let diagnostic='No authenticated replacement agent has reported yet.';
     for(let attempt=0;attempt<24;attempt++) {
         try {
@@ -682,7 +691,7 @@ async function confirmAgentReplacement(base,env,priorInstance,requiredProject=nu
                     // qualify yet; keep its authenticated recovery agent.
                     Array.isArray(observed.agent_installed_projects)&&
                     observed.agent_installed_projects.length===0)&&
-                (!requiredProject||observed.agent_installed_projects?.includes(requiredProject))&&
+                (!beesEntry||observed.agent_installed_projects?.includes('bees_rollout')&&matchingBeesRelease(observed,beesEntry))&&
                 Number.isFinite(observed.agent_report_age_ms)&&
                 observed.agent_report_age_ms>=0&&observed.agent_report_age_ms<45000)
                 return;
@@ -917,6 +926,10 @@ async function main(argv=process.argv.slice(2)) {
                 // "activating" and block every new lease indefinitely.
                 // Reaffirm locally verified active versions on each
                 // scheduled updater cycle. Reporting is idempotent.
+                if(name==='bees'&&(!manifest.agent_preflight_passed||!matchingBeesRelease(manifest,entry))) {
+                    await status(base,env,entry,'waiting','Installed Bees release awaits authenticated matching native capability.');
+                    continue;
+                }
                 await status(base,env,entry,'active',
                     'Installed release verified by local updater.');
                 continue;
@@ -1004,7 +1017,7 @@ async function main(argv=process.argv.slice(2)) {
                 rolloutKeys.bees={...credential,releaseSha:expected.sha256};
             }
             await apply(root,envFile,active,changes,()=>{
-                return confirmAgentReplacement(base,env,manifest.agent_instance_id||null,changes.bees?'bees_rollout':null);
+                return confirmAgentReplacement(base,env,manifest.agent_instance_id||null,plan.bees?.entry||null);
             },rolloutKeys);
             for(const [name,item] of Object.entries(plan)) {
                 active[name]={version:item.entry.version,

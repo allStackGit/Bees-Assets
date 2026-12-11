@@ -10172,11 +10172,12 @@ document.addEventListener('DOMContentLoaded', () => {
                 const catalog=m.design_catalog?.bees_rollout;
                 const learner=state.machines.find(other=>other.id===catalog?.wan_target_machine_id)?.design_catalog?.bees_native;
                 const compatible=learner&&['wan_release_sha256','runtime_version','trainer_sha256','wan_key_fingerprint']
-                    .every(key=>catalog[key]===learner[key]);
+                    .every(key=>catalog[key]===learner[key])&&(!catalog.wan_direct_host||
+                        catalog.wan_direct_host===learner.wan_tailnet_host&&catalog.wan_direct_port===learner.wan_broker_port);
                 const ready=m.status==='connected'&&m.native_preflight_passed===true&&
                     m.software_update_blocked!==true&&catalog?.activation_status==='active'&&compatible;
                 status.append(Object.assign(document.createElement('div'),{className:'hub-secondary',
-                    textContent:ready?'Bees actor qualified; matching learner release':
+                    textContent:ready?'Bees actor ready for reservation (GPU lease proof at Start)':
                         'Bees actor installed; awaiting matching release or native qualification'}));
             }
             for(const name of names) {

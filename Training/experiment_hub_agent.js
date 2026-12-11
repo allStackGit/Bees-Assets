@@ -6,6 +6,7 @@
 // it cannot accept executable paths or shell commands from the Hub.
 const http = require('node:http');
 const os = require('node:os');
+const fs=require('node:fs');
 const crypto=require('node:crypto');
 const {inspectHost,availableMemoryMb}=require('./experiment_hub_host');
 const {discoverAmdGpus,discoverNvidiaGpus}=require('./experiment_hub_gpu_inventory');
@@ -81,6 +82,11 @@ function observations(machineId) {
         gpuSource='amdgpu-sysfs-v1';
         try{gpus=discoverAmdGpus();}
         catch{gpus=[];}
+        // Report hardware even when Bees fell back to CPU. Preserve AMD
+        // inventory for ROCm hosts; the selected CUDA runtime uses NVIDIA.
+        if(!gpus.length&&fs.existsSync('/proc/driver/nvidia/gpus')) {
+            try{gpus=discoverNvidiaGpus();gpuSource='nvidia-smi-v1';}catch{}
+        }
     }else if(platform==='win32'||platform==='linux') {
         gpuSource='nvidia-smi-v1';
         try{gpus=discoverNvidiaGpus();}

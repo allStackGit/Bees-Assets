@@ -48,6 +48,7 @@ REQUIRED_RUNTIME_FILES = (
     "bees_runtime_capacity.py",
     "bees_wan_transport.py",
     "bees_capacity_search.py",
+    "experiment_hub_bees_cuda_verify.py",
     "bees_poca_device_exchange.py",
     "bees_poca_compact_observations.py",
     "bees_poca_fused_losses.py",

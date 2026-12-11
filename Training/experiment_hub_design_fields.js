@@ -365,6 +365,10 @@ function validateCatalog(raw,installed=[],approved={}) {
             entry.wan_forward_managed!==true&&
                 entry.wan_target_machine_id!==undefined)
             throw Error('Bees WAN actor SSH forward must have one pinned learner machine.');
+        if((entry.wan_direct_host!==undefined||entry.wan_direct_port!==undefined)&&
+            (entry.wan_forward_managed!==true||!isTailnetIPv4(entry.wan_direct_host)||
+             brokerPort(entry.wan_direct_port)!==entry.wan_direct_port))
+            throw Error('Bees actor direct broker must have one pinned tailnet address and port.');
         result.bees_rollout={...validateFields(entry),...unityActivation(entry),
             worker_sha256:entry.worker_sha256,
             worker_payload_sha256:entry.worker_payload_sha256,
@@ -373,6 +377,7 @@ function validateCatalog(raw,installed=[],approved={}) {
             runtime_version:entry.runtime_version,
             wan_key_fingerprint:entry.wan_key_fingerprint,
             wan_forward_managed:entry.wan_forward_managed===true,
+            ...(entry.wan_direct_host?{wan_direct_host:entry.wan_direct_host,wan_direct_port:entry.wan_direct_port}:{}),
             cuda_enabled:entry.cuda_enabled===true,
             metric_catalog:metricCatalog(entry.metric_catalog),
             ...(entry.wan_forward_managed===true

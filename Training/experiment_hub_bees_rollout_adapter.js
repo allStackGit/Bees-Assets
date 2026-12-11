@@ -173,6 +173,7 @@ function createBeesRolloutAdapter({
     return {
         executable:python,cwd:project,stop_policy:'terminate-group',
         ...(enableCuda?{gpu_execution:'cuda'}:{}),
+        ...(enableLinuxCuda?{linux_cuda_execution:true}:{}),
         design_catalog:{bees_rollout:{
             version:1,fields:[],
             ...(fs.readFileSync(runtime.runner,'utf8').includes('from bees_hub_episode_metrics import EpisodeMetrics')&&
@@ -200,6 +201,7 @@ function createBeesRolloutAdapter({
             runtime_version:approved.runtime_version,
             wan_key_fingerprint:approved.wan_key_fingerprint,
             wan_forward_managed:Boolean(approvedForward||approvedDirect),
+            ...(approvedDirect?{wan_direct_host:approvedDirect.tailnet_ip,wan_direct_port:tunnelPort}:{}),
             cuda_enabled:enableCuda,
             ...((approvedForward||approvedDirect)?{
                 wan_target_machine_id:(approvedForward||approvedDirect).learner_machine_id,
@@ -209,7 +211,7 @@ function createBeesRolloutAdapter({
         ...(process.platform==='linux'&&(enableLinuxRocm||enableLinuxCuda)?{gpu_verify_args(parameters,context) {
             if(process.platform!=='linux'||parameters?.device!=='cuda'||
                 !PCI.test(String(context?.gpu_pci_address||'')))
-                throw Error('Bees remote ROCm actor requires one exclusive physical GPU lease.');
+                throw Error('Bees remote actor requires one exclusive physical GPU lease.');
             if(enableLinuxCuda) {
                 if(!CUDA_UUID.test(String(context.gpu_cuda_uuid||'')))throw Error('Missing leased CUDA UUID.');
                 return ['-B',path.join(__dirname,'experiment_hub_bees_cuda_verify.py'),

@@ -113,7 +113,9 @@ class BeesPublication {
             entries[platform]={component:'bees',version,source_commit:doc.source_commit,
                 sha256:release,bytes:common.bytes,activation_ready:true,
                 platform,learner_machine_id:this.learner,broker_port:this.port,broker_host:catalog.wan_tailnet_host,
-                wan_key_fingerprint:secret.fingerprint,files:parts.map(publicFile)};
+                wan_key_fingerprint:secret.fingerprint,runtime_version:catalog.runtime_version,
+                trainer_sha256:catalog.trainer_sha256,worker_payload_sha256:artifact.player_tree_sha256,
+                files:parts.map(publicFile)};
             for(const item of parts)files.set(item.sha256,item);
         }
         // Reject a publication that crossed a local activation boundary.

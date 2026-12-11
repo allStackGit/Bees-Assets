@@ -158,11 +158,13 @@ class LocalExecution {
                 (this.supervisor.gpuExecution==='cuda'
                     ?this.supervisor.adapters?.[project]?.gpu_execution==='cuda'
                     :typeof this.supervisor.adapters?.[project]?.gpu_verify_args==='function'&&
-                        (!(this.supervisor instanceof LinuxSupervisor)||
-                         this.supervisor.adapters?.bees_rollout?.gpu_execution!=='cuda'||project==='bees_rollout'))),
+                        (this.supervisor.adapters?.bees_rollout?.linux_cuda_execution===true
+                            ?this.supervisor instanceof LinuxSupervisor&&project==='bees_rollout'
+                            :true))),
             gpu_shared_projects:this.projects.filter(project=>
                 this.supervisor.gpuEnabled===true&&
                 (!this.supervisor.gpuProjects||this.supervisor.gpuProjects.includes(project))&&
+                this.supervisor.adapters?.bees_rollout?.linux_cuda_execution!==true&&
                 this.supervisor.adapters?.[project]?.gpu_sharing==='cooperative-pytorch'&&
                 (this.supervisor.gpuExecution==='cuda'
                     ?this.supervisor.adapters?.[project]?.gpu_execution==='cuda'
@@ -709,7 +711,7 @@ function fromEnvironment(env=process.env,options={}) {
         }
         const local={root,machineId,adapters,
             gpuEnabled:env.EXPERIMENT_HUB_ENABLE_ROCM==='1'||
-                (!docker&&!mixed&&adapters.bees_rollout?.gpu_execution==='cuda'),
+                (!docker&&!mixed&&adapters.bees_rollout?.linux_cuda_execution===true),
             dockerSudo:(docker||mixed)&&env.EXPERIMENT_HUB_DOCKER_SUDO==='1'};
         supervisor=options.createSupervisor
             ?options.createSupervisor(local)
