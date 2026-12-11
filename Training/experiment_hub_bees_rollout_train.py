@@ -370,6 +370,21 @@ def main(argv=None) -> int:
     grpc_site = prepare_unity_grpc(root.parent / "_unity_grpc")
     os.environ[RUNTIME_ENV] = str(grpc_site)
     print("[Bees WAN] Verified private Unity gRPC 1.50.0 runtime.", flush=True)
+    # Share one host-native packer between all actors/communicators in this
+    # job, without extending the immutable release or its Python environment.
+    # Never honor an inherited library path from a previous job.
+    os.environ.pop("BEES_NATIVE_PACK_LIBRARY", None)
+    from bees_native_observation_pack import compile_native_library, available
+    try:
+        library = compile_native_library(root / "_native_pack")
+        if library is None:
+            raise RuntimeError("No supported C compiler.")
+        os.environ["BEES_NATIVE_PACK_LIBRARY"] = str(library)
+        if not available():
+            raise RuntimeError("Native library did not load with the required ABI.")
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        os.environ["BEES_NATIVE_PACK_LIBRARY"] = "0"
+        print("[Bees WAN] Native packing unavailable; using NumPy: " + str(exc)[:300], flush=True)
     adaptive = job.get("auto_envs") is True
     # The Hub's environment count remains a physical Unity player count.
     # Automatic reservations choose a conservative initial population;

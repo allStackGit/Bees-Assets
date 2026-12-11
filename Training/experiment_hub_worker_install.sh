@@ -116,7 +116,7 @@ install_dependencies() {
     sudo apt-get update
     sudo apt-get install -y curl ca-certificates nodejs
     if [[ "$BOOT_PROJECTS" == bees ]]; then
-        sudo apt-get install -y libatomic1 libnuma1 libgomp1 libgl1 libvulkan1 libx11-6 libxext6 libxrandr2 libxcursor1 libxi6 libxinerama1 libxrender1 libnss3 libfontconfig1 libdbus-1-3 libudev1
+        sudo apt-get install -y gcc libc6-dev libatomic1 libnuma1 libgomp1 libgl1 libvulkan1 libx11-6 libxext6 libxrandr2 libxcursor1 libxi6 libxinerama1 libxrender1 libnss3 libfontconfig1 libdbus-1-3 libudev1
     fi
     if ! command -v tailscale >/dev/null; then
         curl -fsSL https://tailscale.com/install.sh | sudo sh

@@ -662,6 +662,19 @@ function prepareBeesPython(root) {
                 exec(uv,['pip','check','--python',python],{env});
             }
             exec(python,['-B','-c',probe],{env,timeout:120000});
+            // Existing Linux workers may not have a compiler and cannot
+            // elevate from the periodic updater. Zig is a self-contained
+            // native compiler, including the Windows headers and linker.
+            if(windows||!['cc','gcc'].some(name=>
+                (process.env.PATH||'').split(path.delimiter).some(dir=>
+                    fs.existsSync(path.join(dir,name))))) {
+                try {
+                    exec(python,['-B','-c','import importlib.metadata as m; assert m.version("ziglang")=="0.13.0.post1"'],{env});
+                } catch {
+                    try{exec(uv,['pip','install','--python',python,'ziglang==0.13.0.post1'],{env,timeout:600000});}
+                    catch(error){console.warn('Native Bees CPU packing unavailable; NumPy fallback: '+error.message);}
+                }
+            }
             if(!fs.existsSync(marker))save(marker,'verified\n');
             return {python,backend};
         }catch(error) {
