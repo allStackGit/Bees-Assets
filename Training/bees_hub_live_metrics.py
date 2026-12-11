@@ -265,6 +265,77 @@ def native_heap_sample():
         return {}
 
 
+# A single bounded allocation-site capture, at comparable completed-update
+# boundaries after startup. The trainer thread owns the tracker; Memray also
+# observes allocations on the optimizer and preparation threads.
+_native_heap_capture = None
+_native_heap_capture_attempted = False
+
+
+def native_heap_profile_boundary():
+    """Attribute surviving native allocations, not merely arena residency."""
+    global _native_heap_capture, _native_heap_capture_attempted
+    import sys
+    import heapq
+    if not configured() or not sys.platform.startswith("linux"):
+        return
+    updates = completed_ppo_work()["completed_ppo_updates"]
+    if _native_heap_capture is None:
+        if _native_heap_capture_attempted or updates < 80:
+            return
+        _native_heap_capture_attempted = True
+        directory = None
+        try:
+            import memray
+            directory = tempfile.TemporaryDirectory(prefix="bees-native-heap-")
+            path = Path(directory.name) / "allocations.bin"
+            before = native_heap_sample().get("host_heap_in_use_bytes", 0)
+            tracker = memray.Tracker(
+                str(path), native_traces=True,
+                file_format=memray.FileFormat.AGGREGATED_ALLOCATIONS,
+                follow_fork=False,
+            )
+            tracker.__enter__()
+            _native_heap_capture = (tracker, directory, path, updates, before)
+            print(f"[Bees native heap] allocation capture started after update {updates}", flush=True)
+        except Exception as exc:
+            if directory is not None:
+                directory.cleanup()
+            print(f"[Bees native heap] capture unavailable: {type(exc).__name__}: {exc}", flush=True)
+        return
+    tracker, directory, path, start, before = _native_heap_capture
+    if updates < start + 2:
+        return
+    _native_heap_capture = None
+    try:
+        tracker.__exit__(None, None, None)
+        after = native_heap_sample().get("host_heap_in_use_bytes", 0)
+        reader = memray_reader(path)
+        total = 0
+        def records():
+            nonlocal total
+            for record in reader.get_leaked_allocation_records(merge_threads=True):
+                total += record.size
+                yield record
+        largest = heapq.nlargest(25, records(), key=lambda record: record.size)
+        print(f"[Bees native heap] updates={start}..{updates} glibc_before={before} "
+              f"glibc_after={after} tracked_surviving_bytes={total}", flush=True)
+        for record in largest:
+            frames = record.hybrid_stack_trace()[:12]
+            stack = " <- ".join(f"{name} ({filename}:{line})" for name, filename, line in frames)
+            print(f"[Bees native heap] bytes={record.size} allocations={record.n_allocations} {stack}", flush=True)
+        print("[Bees native heap] capture complete; surviving allocations are not necessarily leaks", flush=True)
+    except Exception as exc:
+        print(f"[Bees native heap] report unavailable: {type(exc).__name__}: {exc}", flush=True)
+    finally:
+        directory.cleanup()
+
+
+def memray_reader(path):
+    import memray
+    return memray.FileReader(str(path))
+
+
 def publish_ppo_update(seconds: float, materialize_seconds: float,
                        minibatches: int, experiences: int, *,
                        cpu_preparation_seconds=None, gpu_wait_seconds=None,
