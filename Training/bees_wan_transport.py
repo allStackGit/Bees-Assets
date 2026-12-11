@@ -2621,6 +2621,25 @@ class LocalTrajectoryParts:
     def close(self):
         self.parts = ()
 
+    def network_chunks(self):
+        # Coalesce tiny alignment/header writes without joining large
+        # immutable NumPy extents or copying an entire raw frame.
+        pending = bytearray()
+        for part in self.parts:
+            if pending:
+                take = min(4096-len(pending),len(part))
+                pending.extend(part[:take])
+                part = part[take:]
+                if len(pending)==4096:
+                    yield bytes(pending)
+                    pending.clear()
+            if len(part)>=4096:
+                yield part
+            elif len(part):
+                pending.extend(part)
+        if pending:
+            yield bytes(pending)
+
     def write_to(self,fd,offset):
         import os
         import itertools
@@ -3209,6 +3228,8 @@ class _LocalPublicationReader:
         self.arrays = [None]
         self.tables = []
         self.action_tables = []
+        self.network = isinstance(data,_NumericalWireView)
+        self.action_copies = {}
 
     def take(self,count):
         end = self.pos+count
@@ -3358,18 +3379,29 @@ class _LocalPublicationReader:
             return None
         return self.table().row(self.u32())
 
+    def action_array(self):
+        value = self.array()
+        if self.network and value is not None:
+            # A small action slice must not retain an entire remote
+            # observation slab. Preserve deduplication of team tables.
+            key = id(value)
+            if key not in self.action_copies:
+                self.action_copies[key] = value.copy()
+            return self.action_copies[key]
+        return value
+
     def field(self,key,keys,rows,field_type):
         code = self.u8()
         state = {"padding_value":self.scalar()}
         if code==1:
-            return _restore_learner_typed_action_field(field_type,state,self.array(),self.array())
+            return _restore_learner_typed_action_field(field_type,state,self.action_array(),self.action_array())
         if code==2:
-            arrays = tuple(self.array() for _ in range(self.count(_MAX_SCATTER_EXTENTS)))
+            arrays = tuple(self.action_array() for _ in range(self.count(_MAX_SCATTER_EXTENTS)))
             return _restore_learner_chunked_action_field(field_type,state,arrays)
         if code==3:
             return _restore_local_indexed_group_action_field(
-                field_type,state,self.array(),self.array(),self.array())
-        if code==6 and key in (keys[11],keys[12]):
+                field_type,state,self.action_array(),self.action_array(),self.action_array())
+        if code==6 and not self.network and key in (keys[11],keys[12]):
             table,indices,lengths = self.action_table(),self.array(),self.array()
             expected = self.np.dtype(self.np.float32 if key==keys[11] else self.np.int64)
             if table.dtype!=expected:
@@ -4627,12 +4659,12 @@ def available_trajectory_codecs():
     try:
         import zstandard
         codecs[:0] = ["zstd1","zstd5"]
-    except ImportError:
+    except (ImportError,OSError):
         pass
     try:
         import lz4.frame
         codecs.insert(1,"lz4")
-    except ImportError:
+    except (ImportError,OSError):
         pass
     return tuple(codecs)
 
@@ -4675,9 +4707,31 @@ def decompress_trajectory_into(data, codec, destination):
     if codec.startswith("zstd"):
         import zstandard
         try:
-            if zstandard.frame_content_size(data) != len(view):
-                raise ValueError("Zstandard frame size differs from reserved experience.")
-            with zstandard.ZstdDecompressor(max_window_size=65536).stream_reader(data,read_across_frames=True) as reader:
+            params = zstandard.get_frame_parameters(data)
+            if (params.content_size!=len(view) or not params.has_checksum
+                    or params.dict_id or params.window_size>64*1024**2):
+                raise ValueError("Invalid Zstandard frame parameters.")
+            # stream_reader may return an empty read at a truncated frame
+            # boundary. Check the single frame's extent before decoding.
+            # RFC 8878: a three-byte little-endian block header, followed
+            # by its payload (one byte for RLE), and the four-byte checksum.
+            cursor = zstandard.frame_header_size(data)
+            limit = len(data)-4
+            while True:
+                if cursor+3>limit:
+                    raise ValueError("Truncated Zstandard block.")
+                block = int.from_bytes(data[cursor:cursor+3],"little")
+                kind,size = (block>>1)&3,block>>3
+                if kind==3 or size>128*1024:
+                    raise ValueError("Invalid Zstandard block.")
+                cursor += 3+(1 if kind==1 else size)
+                if cursor>limit:
+                    raise ValueError("Truncated Zstandard block.")
+                if block&1:
+                    if cursor!=limit:
+                        raise ValueError("Unexpected trailing Zstandard data.")
+                    break
+            with zstandard.ZstdDecompressor(max_window_size=65536).stream_reader(data,read_across_frames=False) as reader:
                 offset = 0
                 while offset < len(view):
                     count = reader.readinto(view[offset:])
@@ -4755,9 +4809,14 @@ class UploadEncoding:
         unseen = [c for c in options if c not in self.codec_cost]
         if unseen:
             return unseen[0]
-        best = min(self.codec_cost[c] for c in options)
-        # Where service costs are essentially equal, prefer fewer bytes.
-        preferred = min((c for c in options if self.codec_cost[c]<=best*1.1),
+        scores = {c:(self.codec_compress[c]+self.codec_decode[c]+
+                     self.wire_seconds_per_byte*self.codec_ratio[c]
+                     if c in self.codec_decode and self.wire_seconds_per_byte is not None
+                     else self.codec_cost[c]) for c in options}
+        best = min(scores.values())
+        # Use the current link estimate for every codec, rather than
+        # attributing a past broker queue delay to its compressor.
+        preferred = min((c for c in options if scores[c]<=best*1.1),
                         key=lambda c:self.codec_ratio[c])
         if self.codec_samples%32==31 and len(options)>1:
             alternatives = [c for c in options if c!=preferred]

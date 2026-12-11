@@ -516,6 +516,7 @@ class WanActorBroker:
             # actor upload connection can remain open across trajectory batches.
             protocol_version = "HTTP/1.1"
             disable_nagle_algorithm = True
+            timeout = 120
 
             def setup(self):
                 self._upload_credit = None
@@ -525,7 +526,10 @@ class WanActorBroker:
                 credit,self._upload_credit = self._upload_credit,None
                 if credit is not None:
                     broker.release_upload_body(credit[1])
-                    self.connection.settimeout(credit[3])
+                    try:
+                        self.connection.settimeout(credit[3])
+                    except OSError:
+                        pass
 
             def _consume_upload_credit(self,steps,reservation):
                 credit = self._upload_credit
@@ -534,8 +538,8 @@ class WanActorBroker:
                 if credit[:2] != (steps,reservation) or time.monotonic()>credit[2]:
                     self._release_upload_credit()
                     return False
-                self._upload_credit = None
                 self.connection.settimeout(credit[3])
+                self._upload_credit = None
                 return True
 
             def finish(self):
@@ -637,7 +641,7 @@ class WanActorBroker:
             def _decode_body(
                 self, data: bytes, timings: Optional[Dict[str, float]] = None,
                 *, return_serialized: bool = False, raw_trajectory: bool = False,
-                owned_direct: bool = False,
+                owned_direct: bool = False, decompress_seconds: float = 0.0,
             ) -> Any:
                 # Both wire formats use the same authenticated pickle contract
                 # and the same bounded Content-Length and decoder admission.
@@ -661,7 +665,7 @@ class WanActorBroker:
                                              admission_only=compact_admission and not direct,
                                              direct_storage=storage)
                 if direct:
-                    broker.observe_direct_ingress(time.perf_counter()-decode_started,local=False)
+                    broker.observe_direct_ingress(time.perf_counter()-decode_started+decompress_seconds,local=False)
                 if timings is not None:
                     timings["decode"] = time.perf_counter() - decode_started
                 return payload
@@ -854,6 +858,7 @@ class WanActorBroker:
                         payload, serialized_payload = self._decode_body(
                             compressed, timings, return_serialized=True,
                             raw_trajectory=encoding == "raw" or owned_direct,owned_direct=owned_direct,
+                            decompress_seconds=decompress_seconds,
                         )
                         if timings is not None:
                             timings["decode"] += decompress_seconds

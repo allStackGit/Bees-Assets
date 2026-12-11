@@ -479,6 +479,13 @@ def main(argv=None) -> int:
                         ("upload_wire_bytes_total","actor_upload_wire_bytes","count"),
                         ("upload_admission_checks_total","actor_upload_admission_checks","count"),
                         ("upload_admission_deferrals_total","actor_upload_admission_deferrals","count"),
+                        ("network_numeric_upload_requests_total","actor_network_numeric_upload_requests","count"),
+                        ("network_pickle_upload_requests_total","actor_network_pickle_upload_requests","count"),
+                        ("network_sent_bytes_total","actor_network_sent_bytes","count"),
+                        ("network_received_bytes_total","actor_network_received_bytes","count"),
+                        *(("upload_codec_"+codec+"_"+field+"_total",
+                           "actor_upload_codec_"+codec+"_"+field,"count")
+                          for codec in ("raw","zlib","lz4","zstd1","zstd5") for field in ("requests","wire_bytes")),
                         ("adaptive_local_accepted_steps_per_sec","actor_local_discovery_steps_per_second","rate"),
                     ):
                         value=report.get(source)

@@ -3687,6 +3687,11 @@ class BrokerClient:
         self._encoding_session = None
         self._encoding_lock = threading.Lock()
         self._encoding_totals = {"raw_upload_requests_total":0,
+                                 "network_numeric_upload_requests_total":0,
+                                 "network_pickle_upload_requests_total":0,
+                                 **{"upload_codec_"+codec+"_"+field+"_total":0
+                                    for codec in ("raw","zlib","lz4","zstd1","zstd5")
+                                    for field in ("requests","wire_bytes")},
                                  "compressed_upload_requests_total":0,
                                  "local_shared_upload_requests_total":0,
                                  "local_shared_upload_bytes_total":0,
@@ -3831,7 +3836,7 @@ class BrokerClient:
         headers = dict(headers)
         if isinstance(body,LocalTrajectoryParts):
             headers["Content-Length"] = str(len(body))
-            body = body.parts
+            body = body.network_chunks()
         connection.request(method, path, body=body, headers=headers)
         response = connection.getresponse()
         raw = response.read()
@@ -4015,9 +4020,11 @@ class BrokerClient:
         self._local_scatter_mailbox = (scatter and value.get("local_scatter_mailbox") is True
                                        and LocalExperienceMailbox.supported())
         self._local_numeric_publication = scatter and value.get("local_numeric_publication") is True
-        self._network_numeric_publication = value.get("network_numeric_publication") is True
-        self._network_direct_receive = value.get("network_direct_receive") is True
-        self._network_upload_credits = value.get("network_upload_credits") is True
+        remote = (os.environ.get("BEES_HUB_REMOTE_LEASE")=="1"
+                  or self._host not in ("127.0.0.1","localhost","::1"))
+        self._network_numeric_publication = remote and value.get("network_numeric_publication") is True
+        self._network_direct_receive = remote and value.get("network_direct_receive") is True
+        self._network_upload_credits = remote and value.get("network_upload_credits") is True
         from bees_wan_transport import available_trajectory_codecs
         self._network_codecs = tuple(c for c in available_trajectory_codecs()
             if c in value.get("network_trajectory_codecs",())) + (("raw",) if self._network_direct_receive else ())
@@ -4094,6 +4101,7 @@ class BrokerClient:
         # The authenticated state ties each role/version to the exact wire
         # digest. The cache is private to this job, not to a global user
         # directory; a different broker session cannot reuse its metadata.
+        payload = None
         try:
             session_key = hashlib.sha256(session_id.encode("utf-8")).hexdigest()
             directory = directory / session_key
@@ -4126,8 +4134,9 @@ class BrokerClient:
                         entries.pop(0).unlink()
                 return payload
         except OSError:
-            # A full/unsupported cache filesystem must not stop collection.
-            return self._download_policy(session_id,behavior,version)[0]
+            # If publication failed after downloading, keep the verified
+            # payload rather than downloading it a second time.
+            return payload if payload is not None else self._download_policy(session_id,behavior,version)[0]
 
     def _download_policy(self,session_id,behavior,version):
         status, headers, body = self._request(
@@ -4353,7 +4362,8 @@ class BrokerClient:
         if not self._local_shared_trajectory_upload and not self._network_upload_credits:
             self._check_upload_demand(payload)
         # Each uploader retains its immutable wire request across retries.
-        from bees_wan_transport import UploadEncoding,_LOCAL_NUMERIC_MAGIC,compress_trajectory_parts
+        from bees_wan_transport import (UploadEncoding,_LOCAL_NUMERIC_MAGIC,_NUMERIC_FRAME_MAGIC,
+                                        LocalTrajectoryParts,compress_trajectory_parts)
 
         local = self._upload_connections
         if getattr(local,"encoding_session",None)!=self._encoding_session:
@@ -4364,7 +4374,7 @@ class BrokerClient:
             local.encoding = UploadEncoding()
         cached = getattr(local,"encoded_cohort",None)
         if cached is not None and cached[0] is payload:
-            body,raw,size,encode_seconds,codec,compress_seconds = cached[1:]
+            body,raw,size,encode_seconds,codec,compress_seconds,numeric = cached[1:]
         else:
             local.encoded_cohort = None
             started = time.perf_counter()
@@ -4419,6 +4429,10 @@ class BrokerClient:
                 native_blocks = False
                 serialized = serialize(False)
             size = len(serialized)
+            if not self._local_shared_trajectory_upload and size>wan.MAX_DECOMPRESSED_PAYLOAD_BYTES:
+                raise ValueError("WAN trajectory exceeds decoded size limit.")
+            numeric = (isinstance(serialized,LocalTrajectoryParts) and bool(serialized.parts)
+                       and bytes(serialized.parts[0][:8])==_NUMERIC_FRAME_MAGIC)
             raw = self._local_shared_trajectory_upload or (
                 size<=wan.MAX_COMPRESSED_PAYLOAD_BYTES and (
                 self._raw_trajectory_upload or (self._adaptive_trajectory_upload and
@@ -4459,7 +4473,7 @@ class BrokerClient:
             profiler = getattr(self,"_rollout_profiler",None)
             if profiler is not None:
                 profiler.observe("upload_encode",encode_seconds)
-            local.encoded_cohort = (payload,body,raw,size,encode_seconds,codec,compress_seconds)
+            local.encoded_cohort = (payload,body,raw,size,encode_seconds,codec,compress_seconds,numeric)
         started = time.perf_counter()
         try:
             if self._local_shared_trajectory_upload:
@@ -4515,8 +4529,10 @@ class BrokerClient:
                     self._encoding_totals[key] += 1
                     self._encoding_totals["upload_wire_bytes_total"] += len(body)
                     if codec is not None:
-                        key = "upload_codec_"+codec+"_requests_total"
-                        self._encoding_totals[key] = self._encoding_totals.get(key,0)+1
+                        self._encoding_totals["upload_codec_"+codec+"_requests_total"] += 1
+                        self._encoding_totals["upload_codec_"+codec+"_wire_bytes_total"] += len(body)
+                        self._encoding_totals["network_numeric_upload_requests_total" if numeric
+                                              else "network_pickle_upload_requests_total"] += 1
                 self._encoding_totals["upload_serialized_bytes_total"] += size
             local.encoded_cohort = None
 
