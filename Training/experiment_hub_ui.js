@@ -2532,7 +2532,6 @@ document.addEventListener('DOMContentLoaded', () => {
                     // population, then let the existing worker search tune it.
                     const density=resources.ram_mb>=4096?Math.min(8,Math.max(1,Math.floor(resources.cpus/2))):1;
                     const safeStart=Math.min(resources.cpus,Math.floor((resources.ram_mb-2048)/2048));
-                    if(adaptive&&safeStart<1)throw Error('Adaptive actor requires sufficient CPU and RAM capacity.');
                     const original=row._duplicatedWanActor;
                     // Preserve the exact frozen initial layout until the
                     // operator changes a capacity or device control.
@@ -2540,6 +2539,7 @@ document.addEventListener('DOMContentLoaded', () => {
                         original.envs===requested&&original.adaptive===adaptive&&
                         original.cpus===resources.cpus&&original.ram_mb===resources.ram_mb&&
                         original.gpu_count===resources.gpu_count;
+                    if(!same&&adaptive&&safeStart<1)throw Error('Adaptive actor requires sufficient CPU and RAM capacity.');
                     return {
                         machine_id,resources,
                         envs:same?original.envs:adaptive?
