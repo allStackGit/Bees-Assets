@@ -237,7 +237,7 @@ class ElasticActorSession(worker.ActorSession):
         self._before_worker_restart()
         self._cleanup_worker_agent_state(self.worker_offset + identifier)
         old = manager.env_workers[identifier]
-        self._retire_unmanaged_scale_up_worker(old, identifier)
+        self._retire_unmanaged_scale_up_worker(old, identifier, reason="failed player recovery")
         gathered[:] = [response for response in gathered if response.worker_id != identifier]
         candidate = None
         buffered = []
@@ -284,7 +284,7 @@ class ElasticActorSession(worker.ActorSession):
                   "healthy player generations retained.", flush=True)
         except BaseException:
             if candidate is not None:
-                self._retire_unmanaged_scale_up_worker(candidate, identifier)
+                self._retire_unmanaged_scale_up_worker(candidate, identifier, reason="failed replacement startup")
             raise
         finally:
             for response in buffered:
@@ -601,8 +601,8 @@ class ElasticActorSession(worker.ActorSession):
         # but never allow a live capacity probe to block rollout indefinitely.
         return max(15.0, timeout_wait + 10.0)
 
-    def _retire_unmanaged_scale_up_worker(self, candidate, local_worker_id: int) -> None:
-        """Retire a failed candidate that was never admitted to manager.env_workers."""
+    def _retire_unmanaged_scale_up_worker(self, candidate, local_worker_id: int, *, reason="failed live resize") -> None:
+        """Reclaim a detached worker generation after removal, rejection or failure."""
 
         manager = self.manager
         try:
@@ -618,7 +618,7 @@ class ElasticActorSession(worker.ActorSession):
             candidate.process.join(timeout=2.0)
         if candidate.process.is_alive():
             raise RuntimeError(
-                f"Unity worker {local_worker_id} did not stop after failed live scale-up"
+                f"Unity worker {local_worker_id} did not stop during {reason}"
             )
 
         # A failed ML-Agents subprocess publishes ENV_EXITED/CLOSED on the shared
@@ -654,7 +654,7 @@ class ElasticActorSession(worker.ActorSession):
             worker._terminate_detached_actor_unity(
                 env_path,
                 local_base_port + local_worker_id,
-                reason=f"failed live resize worker {local_worker_id}",
+                reason=f"{reason} worker {local_worker_id}",
                 port_count=1,
             )
 
@@ -841,7 +841,7 @@ class ElasticActorSession(worker.ActorSession):
             return False
         # The removed worker no longer receives steps. Reclaim its process,
         # detached player and queued notifications before reusing its port.
-        self._retire_unmanaged_scale_up_worker(target, pending["id"])
+        self._retire_unmanaged_scale_up_worker(target, pending["id"], reason="live resize retirement")
         self.manager._bees_resize_candidate_id = None
         self._pending_retirement = None
         return True
