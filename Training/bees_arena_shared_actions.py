@@ -409,9 +409,8 @@ MAPPED_HEADER = struct.Struct("<IIII")
 
 
 class MappedArenaRequest:
-    def __init__(self, data):
+    def __init__(self, data, *, control_only=False):
         from bees_arena_rpc import ArenaProtocolError
-        from mlagents_envs.communicator_objects.unity_message_pb2 import UnityMessageProto
         if len(data) < MAPPED_HEADER.size:
             raise ArenaProtocolError("Truncated mapped arena metadata.")
         count, names, side_bytes, vendor_bytes = MAPPED_HEADER.unpack_from(data)
@@ -421,6 +420,13 @@ class MappedArenaRequest:
         self.rows = np.frombuffer(data, MAPPED_AGENT, count=count, offset=MAPPED_HEADER.size)
         self.names = []
         stop = len(data)-side_bytes-vendor_bytes
+        self.side_channel = data[stop:stop+side_bytes]
+        self.vendor = None
+        # Direct frames only need row counts and side channels in the
+        # communicator. The collector validates the full original request
+        # before inference. Vendor registrations retain the full decoder.
+        if control_only and not vendor_bytes:
+            return
         for _ in range(names):
             if cursor+4 > stop:
                 raise ArenaProtocolError("Truncated mapped behavior name.")
@@ -437,9 +443,8 @@ class MappedArenaRequest:
                 or np.any(((self.rows["flags"] & 16)!=0)&((self.rows["flags"] & 12)!=0))
                 or np.any(self.rows["mask_count"] > 64)):
             raise ArenaProtocolError("Invalid mapped arena agent records.")
-        self.side_channel = data[cursor:cursor+side_bytes]
-        self.vendor = None
         if vendor_bytes:
+            from mlagents_envs.communicator_objects.unity_message_pb2 import UnityMessageProto
             self.vendor = UnityMessageProto()
             self.vendor.ParseFromString(data[-vendor_bytes:])
             if (self.vendor.header.status != 200 or
@@ -491,7 +496,8 @@ class MappedArenaServer:
                     or not 0 < size <= REQUEST_BYTES):
                 raise ArenaProtocolError("Invalid mapped arena request boundary.")
             start = offset+CONTROL_HEADER
-            request = MappedArenaRequest(self.memory.mapping[start:start+size])
+            request = MappedArenaRequest(self.memory.mapping[start:start+size],
+                                         control_only=True)
             boundary = ArenaBoundary(arena,epoch,sequence)
             previous = self.pending.get(arena)
             if previous is not None:

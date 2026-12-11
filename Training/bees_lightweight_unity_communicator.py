@@ -825,10 +825,10 @@ def _run_arena_frames(conn, steps, env, stats, frame, server, worker_id,
                         # Only publish the boundary and infrequent schema
                         # changes. The collector reads the original agent
                         # records in the Unity mapping, not a pickled copy.
-                        current_specs = dict(env._env_specs)
-                        updated_specs = current_specs if sent_specs != current_specs else None
-                        if updated_specs is not None:
-                            sent_specs = current_specs
+                        current_specs = env._env_specs
+                        updated_specs = None
+                        if sent_specs != current_specs:
+                            sent_specs = updated_specs = dict(current_specs)
                         packets.append(("ARENA_STEP_MAPPED",
                             (generation,boundary,updated_specs,tree,env_stats)))
                     else:
@@ -1130,12 +1130,24 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0, ob
         def has_buffered(self):
             return bool(self.local or self.ready)
 
-        def get(self, block=True, timeout=None):
+        def has_buffered_for(self, eligible):
+            return bool(self.ready or any(eligible(row) for row in self.local))
+
+        def get(self, block=True, timeout=None, *, eligible=None):
             import time
             deadline = None if timeout is None else time.monotonic()+max(0.,timeout)
             while True:
                 if self.local:
-                    return self.local.popleft()
+                    if eligible is None:
+                        return self.local.popleft()
+                    # An early-released arena can publish before its action
+                    # record arrives. Leave it in this same bounded buffer
+                    # and serve the next eligible independent arena.
+                    for _ in range(len(self.local)):
+                        row = self.local.popleft()
+                        if eligible(row):
+                            return row
+                        self.local.append(row)
                 if not self.ready:
                     if not self.connections:
                         raise Empty
@@ -1198,8 +1210,11 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0, ob
                                 worker_id,self.stored_behaviors)
                         decoded.append(ArenaStepResponse(EnvironmentCommand.STEP, worker_id,
                                            StepResponse(*frame), boundary, generation))
-                    self.local.extend(decoded[1:])
-                    return decoded[0]
+                    if eligible is None:
+                        self.local.extend(decoded[1:])
+                        return decoded[0]
+                    self.local.extend(decoded)
+                    continue
                 if name == "STEP_SHARED":
                     token, metadata, descriptors = payload
                     current = self.shared.get(worker_id)
@@ -1228,8 +1243,8 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0, ob
                     response = ("CLOSED", worker_id, None)
                 return decode(response)
 
-        def get_nowait(self):
-            return self.get(False)
+        def get_nowait(self, *, eligible=None):
+            return self.get(False, eligible=eligible)
 
         def put(self, response):
             # Requeued resize/recovery messages already belong to the

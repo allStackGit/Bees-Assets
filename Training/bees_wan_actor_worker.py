@@ -405,7 +405,7 @@ class LocalInferencePool:
                 client.submit("infer-async",wave_id,cohorts)
         return wave_id
 
-    def wait_activity(self, step_queue, timeout, wake_reader=None):
+    def wait_activity(self, step_queue, timeout, wake_reader=None, *, eligible=None):
         """Wait on Unity's multiprocessing queue and outstanding GPU sockets.
 
         No receiver thread touches manager state. Return False for an
@@ -421,7 +421,8 @@ class LocalInferencePool:
             readers = (reader,)
         active = [client.reply_ready for client in (self.primary,self.secondary)
                   if client is not None and self._owner_pending(client)]
-        buffered = bool(getattr(step_queue,"has_buffered",False))
+        buffered = (step_queue.has_buffered_for(eligible) if eligible is not None
+                    else bool(getattr(step_queue,"has_buffered",False)))
         wakes = [wake_reader] if wake_reader is not None else []
         if buffered:
             return not any(conn.poll(0) for conn in (*active,*wakes))

@@ -1172,8 +1172,6 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                 self._bees_finish_inference = lambda: finish_inference(self,dispatch=False)
                 self._bees_dispatch_ready_inference = lambda: (
                     poll_inference(self) if self._bees_async_inference_allowed() else None)
-                self._bees_retire_early_action = lambda: poll_inference(
-                    self,wait=True,dispatch=self._bees_async_inference_allowed())
             if client is not self._bees_inference_client:
                 raise RuntimeError("Collector inference owner changed without a session boundary.")
             # Fully mapped waves may authorize Unity before the forward
@@ -1455,10 +1453,27 @@ def _install_fast_env_manager(stage_profiler=None):
         def scheduling_workers():
             return self.env_workers if slot_provider is None else slot_provider()
 
+        def candidate_response(step):
+            return (step.worker_id == getattr(self, "_bees_resize_candidate_id", None)
+                    or step.worker_id in getattr(self,"_bees_resize_candidate_ids",()))
+
+        def response_eligible(step):
+            if step.cmd != EnvironmentCommand.STEP or candidate_response(step):
+                return True
+            slot = response_slot(step)
+            if not getattr(slot,"early_pending",False):
+                return True
+            if not getattr(self,"_bees_inference_waves",None):
+                raise RuntimeError("Early arena action lost its inference record.")
+            return False
+
+        # Ordinary control drains use the unfiltered queue after inference
+        # drains; only normal owned-arena scheduling selects ready records.
+        queue_options = {"eligible":response_eligible} if response_slot is not None else {}
+
         def accept_response(step) -> bool:
             """Return True when a worker failure caused a manager restart."""
-            if (step.worker_id == getattr(self, "_bees_resize_candidate_id", None)
-                    or step.worker_id in getattr(self,"_bees_resize_candidate_ids",())):
+            if candidate_response(step):
                 # The pending Unity process is not an active environment.
                 # Its private RESET/spec handshake and cleanup are owned
                 # by the elastic actor, never normal manager restart logic.
@@ -1492,13 +1507,8 @@ def _install_fast_env_manager(stage_profiler=None):
             if response_slot is not None:
                 slot = response_slot(step)
                 key = slot._bees_schedule_key
-                # The simulator can finish its next tick before the
-                # completion socket has been consumed. Retire the old
-                # action record before accepting that next observation.
-                while getattr(slot,"early_pending",False):
-                    if not getattr(self,"_bees_inference_waves",None):
-                        raise RuntimeError("Early arena action lost its inference record.")
-                    self._bees_retire_early_action()
+                if getattr(slot,"early_pending",False):
+                    raise RuntimeError("Accepted arena observation before its action record.")
                 if key in step_workers:
                     raise RuntimeError("Duplicate arena response in a collector batch.")
                 # _postprocess_steps validates and releases this slot.
@@ -1559,12 +1569,13 @@ def _install_fast_env_manager(stage_profiler=None):
                     if inference_pending:
                         client = self._bees_inference_client
                         activity = client.wait_activity(self.step_queue,0.05,
-                            getattr(self,"_bees_upload_wake_reader",None))
+                            getattr(self,"_bees_upload_wake_reader",None), **queue_options)
                         if activity is False:
                             # Leave the wait timer before dispatching newly
                             # ready GPU actions or submitting another wave.
                             raise EmptyQueueException
-                        first_step = self.step_queue.get(timeout=0.001)
+                        first_step = (self.step_queue.get_nowait(**queue_options)
+                                      if queue_options else self.step_queue.get(timeout=0.001))
                     else:
                         wake = getattr(self,"_bees_upload_wake_reader",None)
                         if wake is not None:
@@ -1579,9 +1590,9 @@ def _install_fast_env_manager(stage_profiler=None):
                                 ready = wait([*readers,wake],timeout=0.05)
                                 if wake in ready or not ready:
                                     raise EmptyQueueException
-                            first_step = self.step_queue.get(timeout=0.001)
+                            first_step = self.step_queue.get(timeout=0.001, **queue_options)
                         else:
-                            first_step = self.step_queue.get()
+                            first_step = self.step_queue.get(**queue_options)
             except EmptyQueueException:
                 first_step = None
             finally:
@@ -1612,8 +1623,15 @@ def _install_fast_env_manager(stage_profiler=None):
             # when another GPU result can unblock their next actions.
             gather_seconds=float(getattr(self,"_bees_ready_gather_seconds",0.0))
             gather_deadline=time.monotonic()+gather_seconds if gather_seconds>0 else 0.0
+            # Return collected observations for inference before a busy
+            # player population can monopolize the rollout thread. Shared
+            # inference already coalesces requests across collectors.
+            dispatch_deadline = time.monotonic()+0.001 if queue_options else None
             with hierarchical_timer("BeesEnv.drain_ready_workers"):
                 while True:
+                    if (dispatch_deadline is not None and worker_steps
+                            and (len(worker_steps)>=16 or time.monotonic()>=dispatch_deadline)):
+                        break
                     # Only poll already-issued inference waves here. New
                     # submissions must wait until the freshly collected
                     # worker's previous_step has been postprocessed.
@@ -1626,7 +1644,7 @@ def _install_fast_env_manager(stage_profiler=None):
                         # are independent. Do not fragment an already ready
                         # batch merely because another arena received actions.
                     try:
-                        step = self.step_queue.get_nowait()
+                        step = self.step_queue.get_nowait(**queue_options)
                     except EmptyQueueException:
                         remaining=gather_deadline-time.monotonic() if gather_deadline else 0
                         if remaining<=0 or not any(worker.waiting for worker in scheduling_workers()):
@@ -1635,7 +1653,7 @@ def _install_fast_env_manager(stage_profiler=None):
                             if getattr(self,"_bees_inference_waves",None):
                                 activity = self._bees_inference_client.wait_activity(
                                     self.step_queue,remaining,
-                                    getattr(self,"_bees_upload_wake_reader",None))
+                                    getattr(self,"_bees_upload_wake_reader",None), **queue_options)
                                 if activity is False:
                                     dispatch = getattr(self,"_bees_dispatch_ready_inference",None)
                                     if (dispatch is not None
@@ -1643,9 +1661,9 @@ def _install_fast_env_manager(stage_profiler=None):
                                         dispatch()
                                         continue
                                     break
-                                step = self.step_queue.get(timeout=max(0.0,gather_deadline-time.monotonic()))
+                                step = self.step_queue.get(timeout=max(0.0,gather_deadline-time.monotonic()), **queue_options)
                             else:
-                                step=self.step_queue.get(timeout=remaining)
+                                step=self.step_queue.get(timeout=remaining, **queue_options)
                         except EmptyQueueException:
                             break
                     if accept_response(step):
