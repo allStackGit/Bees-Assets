@@ -4742,6 +4742,8 @@ class UploadEncoding:
         self.codec_compress = {}
         self.codec_decode = {}
         self.codec_samples = 0
+        self.batch_steps = 512
+        self.batch_rtt = 0.01
 
     def choose_codec(self, codecs, size, limit, timeout):
         options = [c for c in codecs if c!="raw" or (
@@ -4784,6 +4786,23 @@ class UploadEncoding:
             link = request_seconds/wire
         previous = self.wire_seconds_per_byte
         self.wire_seconds_per_byte = link if previous is None else 0.8*previous+0.2*link
+
+    def observe_batch(self,steps,request_seconds,headers):
+        # Estimate the bytes-in-flight needed to amortize the observed
+        # round trip, excluding broker service and validation. Express
+        # that byte target as experiences using this accepted cohort.
+        try:
+            read_seconds = float(headers["X-Bees-Upload-Body-Read-Ms"])/1000
+            server_seconds = float(headers["X-Bees-Upload-Server-Ms"])/1000
+        except (KeyError,ValueError,TypeError):
+            return
+        if steps<=0 or not (math.isfinite(read_seconds) and math.isfinite(server_seconds)
+                           and read_seconds>=0 and server_seconds>=0):
+            return
+        rtt = max(0.001,request_seconds-server_seconds)
+        target = max(256,min(2048,math.ceil(2*rtt*steps/max(0.001,read_seconds))))
+        self.batch_steps = int(0.75*self.batch_steps+0.25*target)
+        self.batch_rtt = 0.75*self.batch_rtt+0.25*rtt
 
     def choose_raw(self, size, limit, timeout):
         if size <= 0 or size > limit or self.wire_seconds_per_byte is None:

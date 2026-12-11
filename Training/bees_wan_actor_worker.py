@@ -3626,6 +3626,7 @@ class BrokerClient:
         self._local_numeric_publication = False
         self._network_numeric_publication = False
         self._network_direct_receive = False
+        self._network_upload_credits = False
         self._network_codecs = ()
         self._local_segmented_group_actions = False
         self._adaptive_trajectory_upload = False
@@ -3976,6 +3977,7 @@ class BrokerClient:
         self._local_numeric_publication = scatter and value.get("local_numeric_publication") is True
         self._network_numeric_publication = value.get("network_numeric_publication") is True
         self._network_direct_receive = value.get("network_direct_receive") is True
+        self._network_upload_credits = value.get("network_upload_credits") is True
         from bees_wan_transport import available_trajectory_codecs
         self._network_codecs = tuple(c for c in available_trajectory_codecs()
             if c in value.get("network_trajectory_codecs",())) + (("raw",) if self._network_direct_receive else ())
@@ -4108,7 +4110,9 @@ class BrokerClient:
         # existing state stream to detect pressure and probe only while
         # congested. One lane probes for the client; the others keep their
         # original cohorts instead of serializing or retransmitting them.
-        if not self._demand_admission or not self._admission_pressure:
+        local = self._upload_connections
+        if not self._demand_admission or not (self._admission_pressure or
+                getattr(local,"needs_credit",False)):
             return
         # Wait for the single active lane's actual admission response
         # rather than repeatedly waking every uploader on a 25 ms timer.
@@ -4117,17 +4121,20 @@ class BrokerClient:
                 self._encoding_totals["upload_admission_deferrals_total"] += 1
             raise BrokerBackpressure("Awaiting learner experience capacity.")
         try:
-            if not self._admission_pressure:
+            if not (self._admission_pressure or getattr(local,"needs_credit",False)):
                 return
             with self._encoding_lock:
                 self._encoding_totals["upload_admission_checks_total"] += 1
             cached = getattr(self._upload_connections,"encoded_cohort",None)
             body_bytes = len(cached[1]) if cached is not None and cached[0] is payload else 0
+            credit = self._network_upload_credits and body_bytes>0
+            decoded_bytes = (cached[3] if credit and cached[5] not in (None,"raw") else 0)
             self._request("GET", "/upload-ready", query={
                 "session": payload["session_id"],
                 "steps": _trajectory_step_count(payload["trajectories"]),
                 "bytes": body_bytes,
                 "wait": min(2.0, self.timeout / 4),
+                **({"credit":1,"decoded_bytes":decoded_bytes} if credit else {}),
             })
             self._admission_pressure = False
         except BrokerBackpressure:
@@ -4255,7 +4262,7 @@ class BrokerClient:
         raise RuntimeError("Local trajectory upload rejected: "+str(detail))
 
     def trajectories(self, payload: Mapping[str, Any]) -> None:
-        if not self._local_shared_trajectory_upload:
+        if not self._local_shared_trajectory_upload and not self._network_upload_credits:
             self._check_upload_demand(payload)
         # Each uploader retains its immutable wire request across retries.
         from bees_wan_transport import UploadEncoding,_LOCAL_NUMERIC_MAGIC,compress_trajectory_parts
@@ -4370,6 +4377,9 @@ class BrokerClient:
             if self._local_shared_trajectory_upload:
                 local_route = self._submit_local_frame(payload,body)
             else:
+                if self._network_upload_credits:
+                    self._check_upload_demand(payload)
+                started = time.perf_counter()
                 _,upload_headers,_ = self._request("POST","/trajectories",encoded_upload=body,raw_upload=raw,
                               upload_codec=codec,upload_raw_size=size if codec is not None else 0,
                               upload_steps=(_trajectory_step_count(payload["trajectories"])
@@ -4377,6 +4387,8 @@ class BrokerClient:
         except BrokerBackpressure:
             if self._demand_admission:
                 self._admission_pressure = True
+                if self._network_upload_credits:
+                    local.needs_credit = True
             raise
         except BrokerUnavailable:
             if raw:
@@ -4388,8 +4400,12 @@ class BrokerClient:
         else:
             if not self._local_shared_trajectory_upload:
                 if codec is not None:
+                    request_seconds = time.perf_counter()-started
                     local.encoding.observe_codec(codec,size,len(body),compress_seconds,
-                                                 time.perf_counter()-started,upload_headers)
+                                                 request_seconds,upload_headers)
+                    local.encoding.observe_batch(_trajectory_step_count(payload["trajectories"]),
+                                                 request_seconds,upload_headers)
+                    local.needs_credit = upload_headers.get("X-Bees-Upload-Pressure")=="1"
                 else:
                     local.encoding.observe(raw,size,len(body),encode_seconds,time.perf_counter()-started)
             with self._encoding_lock:
@@ -7001,9 +7017,16 @@ class ActorSession:
                                    if local_frames else
                                    min(0.05,max(0.005,recent_upload_seconds*0.5)))
                 target_steps = 1024 if local_frames else 512
+                measured = getattr(self.client._upload_connections,"encoding",None)
+                network_batch = self.client._network_direct_receive and not local_frames and measured is not None
+                if network_batch:
+                    target_steps = measured.batch_steps
+                    coalesce_window = min(0.05,max(0.005,measured.batch_rtt))
                 batch_limit = 64 if local_frames else MAX_COALESCED_UPLOAD_BATCHES
                 coalesce_deadline = time.monotonic() + coalesce_window
                 while len(batches) < batch_limit:
+                    if network_batch and steps>=target_steps:
+                        break
                     try:
                         candidate = self._upload_queue.get_nowait()
                         self._promote_deferred_uploads()

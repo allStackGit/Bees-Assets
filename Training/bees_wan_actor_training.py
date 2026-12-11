@@ -515,6 +515,34 @@ class WanActorBroker:
             # Every response is framed with Content-Length, so the dedicated
             # actor upload connection can remain open across trajectory batches.
             protocol_version = "HTTP/1.1"
+            disable_nagle_algorithm = True
+
+            def setup(self):
+                self._upload_credit = None
+                super().setup()
+
+            def _release_upload_credit(self):
+                credit,self._upload_credit = self._upload_credit,None
+                if credit is not None:
+                    broker.release_upload_body(credit[1])
+                    self.connection.settimeout(credit[3])
+
+            def _consume_upload_credit(self,steps,reservation):
+                credit = self._upload_credit
+                if credit is None:
+                    return False
+                if credit[:2] != (steps,reservation) or time.monotonic()>credit[2]:
+                    self._release_upload_credit()
+                    return False
+                self._upload_credit = None
+                self.connection.settimeout(credit[3])
+                return True
+
+            def finish(self):
+                try:
+                    self._release_upload_credit()
+                finally:
+                    super().finish()
 
             def log_message(self, _format: str, *_args: Any) -> None:
                 return
@@ -644,6 +672,7 @@ class WanActorBroker:
                 )
 
             def do_GET(self) -> None:
+                self._release_upload_credit()
                 if not self._authorized():
                     self._error(401, "unauthorized", "WAN actor authentication failed.")
                     return
@@ -663,11 +692,28 @@ class WanActorBroker:
                         body_bytes = int(query.get("bytes", ["0"])[0])
                         if not 0 <= body_bytes <= MAX_COMPRESSED_PAYLOAD_BYTES:
                             raise ValueError("Invalid requested upload size.")
-                        rejection = broker.wait_upload_admission(steps, wait_seconds, body_bytes)
+                        credit = query.get("credit",["0"])[0]=="1"
+                        decoded_bytes = int(query.get("decoded_bytes",["0"])[0])
+                        if not 0<=decoded_bytes<=MAX_DECOMPRESSED_PAYLOAD_BYTES or (
+                                credit and (not body_bytes or not getattr(broker,"retain_decoded_trajectories",False))):
+                            raise ValueError("Invalid upload credit request.")
+                        reservation = body_bytes+decoded_bytes
+                        rejection = broker.wait_upload_admission(steps, wait_seconds, reservation)
+                        if rejection is None and credit:
+                            if broker.reserve_upload_body(reservation):
+                                # One exact credit belongs to this persistent
+                                # lane, consumed by its next POST or released
+                                # on idle timeout, disconnect or another GET.
+                                self._upload_credit = (steps,reservation,time.monotonic()+10,
+                                                       self.connection.gettimeout())
+                                self.connection.settimeout(10)
+                            else:
+                                rejection = "body_budget"
                         if rejection is not None:
                             self._error(429, "backpressure", f"Broker upload admission: {rejection}.")
                         else:
-                            self._binary(b"", status=204)
+                            self._binary(b"", status=204,
+                                         headers={"X-Bees-Upload-Credit":"1"} if credit else None)
                         return
                     if parsed.path == "/state":
                         policy_epoch = int(query.get("policy_epoch", ["-1"])[0])
@@ -707,16 +753,21 @@ class WanActorBroker:
                     self._error(400, "invalid-request", str(exc))
 
             def do_POST(self) -> None:
+                request_started = time.perf_counter()
                 if not self._authorized():
-                    self._error(401, "unauthorized", "WAN actor authentication failed.")
+                    self._release_upload_credit()
+                    self._error(401, "unauthorized", "WAN actor authentication failed.",close=True)
                     return
                 parsed = urllib.parse.urlparse(self.path)
+                if parsed.path!="/trajectories":
+                    self._release_upload_credit()
                 timings = (
                     {} if parsed.path == "/trajectories"
                     and self.headers.get("X-Bees-Upload-Diagnostics") == "1"
                     else None
                 )
                 body_reservation = 0
+                body_consumed = False
                 decoder_reserved = False
                 decode_admission = None
                 try:
@@ -738,26 +789,27 @@ class WanActorBroker:
                             self.close_connection = True
                             raise ValueError("Invalid reserved experience size.")
                         reservation = body_length + (raw_size if encoding!="raw" else 0)
-                        # The advisory upload-ready response can race another
-                        # lane taking the last queue slot. Wait briefly on the
-                        # real capacity condition before rejecting the POST;
-                        # do not reserve decoder or body memory while waiting.
-                        rejection = broker.wait_upload_admission(
-                            incoming_steps,
-                            2.0 if incoming_steps and getattr(broker,"threaded_mode",False) else 0.0,
-                            reservation)
-                        if rejection is not None:
-                            broker.observe_upload_rejection(rejection)
-                            self._error(429, "backpressure", f"Broker upload admission: {rejection}.", close=True)
-                            return
-                        if not broker.reserve_upload_body(reservation):
-                            broker.observe_upload_rejection("body_budget")
-                            self._error(429, "backpressure", "Broker upload body memory is full.", close=True)
-                            return
+                        # Healthy lanes keep the single-RTT upload. Under
+                        # pressure, consume the already-reserved exact credit
+                        # rather than racing every other sender for memory.
+                        if not self._consume_upload_credit(incoming_steps,reservation):
+                            rejection = broker.wait_upload_admission(
+                                incoming_steps,
+                                2.0 if incoming_steps and getattr(broker,"threaded_mode",False) else 0.0,
+                                reservation)
+                            if rejection is not None:
+                                broker.observe_upload_rejection(rejection)
+                                self._error(429, "backpressure", f"Broker upload admission: {rejection}.", close=True)
+                                return
+                            if not broker.reserve_upload_body(reservation):
+                                broker.observe_upload_rejection("body_budget")
+                                self._error(429, "backpressure", "Broker upload body memory is full.", close=True)
+                                return
                         body_reservation = reservation
                         owned_direct = encoding=="raw" and direct
                         compressed = (self._read_into(broker.allocate_direct_experience(body_length),timings)
                                       if owned_direct else self._read_body(body_length,timings))
+                        body_consumed = True
                         # A fully arrived body already owns a bounded byte
                         # reservation. Briefly retain those bytes when
                         # experience capacity changes during arrival, instead
@@ -808,6 +860,7 @@ class WanActorBroker:
                         del compressed
                     else:
                         payload = self._read_payload(timings)
+                        body_consumed = True
                     if not isinstance(payload, Mapping):
                         raise ValueError("WAN actor request payload must be a mapping")
                     if payload.get("session_id") != broker.session_id:
@@ -857,6 +910,9 @@ class WanActorBroker:
                                     "X-Bees-Upload-Decode-Ms": f"{timings['decode'] * 1000:.3f}",
                                     "X-Bees-Upload-Submit-Ms": f"{timings['submit'] * 1000:.3f}",
                                     "X-Bees-Upload-Queue-Ms": f"{timings['queue'] * 1000:.3f}",
+                                    "X-Bees-Upload-Server-Ms": f"{(time.perf_counter()-request_started)*1000:.3f}",
+                                    "X-Bees-Upload-Pressure": "1" if broker.wait_upload_admission(
+                                        incoming_steps,0.0,reservation) is not None else "0",
                                 },
                             )
                         return
@@ -872,8 +928,9 @@ class WanActorBroker:
                 except queue.Full:
                     self._error(429, "backpressure", "Central learner trajectory queue is full.")
                 except (ValueError, RuntimeError) as exc:
-                    self._error(400, "invalid-request", str(exc))
+                    self._error(400, "invalid-request", str(exc),close=not body_consumed)
                 finally:
+                    self._release_upload_credit()
                     if decode_admission is not None:
                         broker.release_decode_admission(decode_admission)
                     if decoder_reserved:

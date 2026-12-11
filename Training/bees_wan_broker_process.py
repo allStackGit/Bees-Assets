@@ -130,6 +130,7 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
                     local_scatter_mailbox=scatter and LocalExperienceMailbox.supported(),
                     network_numeric_publication=bool(getattr(self,"retain_decoded_trajectories",False)),
                     network_direct_receive=bool(getattr(self,"retain_decoded_trajectories",False)),
+                    network_upload_credits=bool(getattr(self,"retain_decoded_trajectories",False)),
                     network_trajectory_codecs=available_trajectory_codecs() if getattr(self,"retain_decoded_trajectories",False) else ())
 
     def _accept_local_uploads(self):
