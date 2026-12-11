@@ -307,14 +307,15 @@ def qualify_remote_inference(job):
             "--remote-kernel-probe", job["trainer_source"]], env=env,
             capture_output=True, text=True, timeout=300, check=True)
         evidence = json.loads(result.stdout.strip().splitlines()[-1])
-        if (evidence.get("remote_fp32_qualification") != "passed"
+        if (not isinstance(evidence, dict) or evidence.get("remote_fp32_qualification") != "passed"
                 or not evidence.get("kernel_dispatches")
-                or not 0 < evidence["fused_seconds"] <= evidence["baseline_seconds"]*1.05):
-            raise RuntimeError("Optional FP32 kernels did not demonstrate parity and competitive inference time.")
+                or not 0 < evidence["fused_seconds"] <= evidence["baseline_seconds"]*0.95):
+            raise RuntimeError("Optional FP32 kernels did not demonstrate parity and a measurable inference advantage.")
         os.environ["BEES_PACKED_ATTENTION_TRITON"] = "1"
         print("[Bees remote inference] Qualified optional FP32 kernels: " +
               json.dumps(evidence, sort_keys=True), flush=True)
-    except (OSError, subprocess.SubprocessError, ValueError, RuntimeError, KeyError) as exc:
+    except (OSError, subprocess.SubprocessError, ValueError, RuntimeError, KeyError,
+            IndexError, TypeError) as exc:
         detail = getattr(exc, "stderr", None) or str(exc)
         print("[Bees remote inference] Optional FP32 kernel qualification declined; "
               "retaining packed FP32 inference and graph replay: " + str(detail)[-1200:], flush=True)
