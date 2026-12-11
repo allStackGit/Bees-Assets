@@ -367,6 +367,8 @@ def run_group(args: Any) -> int:
     try:
         state_directory = tempfile.TemporaryDirectory(prefix="bees-wan-actors-")
         state_root = Path(state_directory.name)
+        policy_cache = state_root / "policies"
+        policy_cache.mkdir(mode=0o700)
         # One visible accelerator has one model/inference owner, not one
         # CUDA context and policy copy per independent Unity actor.
         # The inference endpoint is machine-local regardless of where
@@ -420,6 +422,8 @@ def run_group(args: Any) -> int:
                 f"{args.actor_key}:actor:{index}".encode("utf-8")
             ).hexdigest()[:32])
             child_env = os.environ.copy()
+            if not shared_gpu:
+                child_env["BEES_REMOTE_POLICY_CACHE"] = str(policy_cache)
             child_cpus = cpu_budget(index, count)
             child_env["BEES_ACTOR_CPU_BUDGET"] = str(child_cpus)
             if child_env.get("BEES_REMOTE_ADAPT_RAM_MB"):

@@ -92,6 +92,9 @@ class ElasticActorSession(worker.ActorSession):
         self._pending_retirement = None
         ram = os.environ.get("BEES_REMOTE_ADAPT_RAM_MB")
         self._remote_capacity = None
+        self._fixed_upload_sample = None
+        self._fixed_upload_trial = None
+        self._fixed_upload_retry = 0.0
         self._group_capacity = os.environ.get("BEES_REMOTE_GROUP_ADAPT") == "1"
         self._parallel_supply = self.session.get("parallel_supply_discovery") is True
         self._supply_group = os.environ.get("BEES_REMOTE_SUPPLY_GROUP")
@@ -110,6 +113,9 @@ class ElasticActorSession(worker.ActorSession):
             if limit <= 0:
                 raise ValueError("Invalid remote adaptive RAM lease.")
             self._remote_capacity = self._new_remote_capacity(limit)
+            self._active_upload_workers=1
+        elif (os.environ.get("BEES_HUB_REMOTE_LEASE")=="1"
+                and self.client._network_direct_receive and not self.client._local_shared_trajectory_upload):
             self._active_upload_workers=1
 
 
@@ -1641,11 +1647,69 @@ class ElasticActorSession(worker.ActorSession):
             set_axis(candidate)
             capacity["local_reason"]="measuring worker supply"
 
+    def _adapt_fixed_upload_lanes(self,state):
+        """Fixed simulation allocations still tune transport within their CPU lease."""
+        if (os.environ.get("BEES_HUB_REMOTE_LEASE")!="1"
+                or not self.client._network_direct_receive
+                or self.client._local_shared_trajectory_upload
+                or self._allocation is not None or self._group_capacity):
+            return
+        from bees_runtime_capacity import broker_supply_has_capacity
+        now = time.monotonic()
+        upper = min(self.upload_workers,self._effective_actor_cpus or 1)
+        active = self._active_upload_workers
+        if upper<=1:
+            return
+        trial = self._fixed_upload_trial
+        if broker_supply_has_capacity(state) is not True:
+            if trial is not None:
+                self._active_upload_workers = trial[0]
+            self._fixed_upload_trial = self._fixed_upload_sample = None
+            self._fixed_upload_retry = now+60
+            return
+        if self._upload_inflight>active:
+            self._fixed_upload_sample = None
+            return
+        with self._throughput_lock:
+            accepted = self._accepted_steps_total
+        with self._upload_pending_lock:
+            backlog = self._upload_pending>active
+        signature = (state.get("control_epoch"),state.get("learning_team_epoch"),
+                     state.get("topology_epoch"),active)
+        previous = self._fixed_upload_sample
+        if previous is None or previous[0]!=signature or now-previous[1]>90:
+            self._fixed_upload_sample = (signature,now,accepted,backlog)
+            return
+        if now-previous[1]<30:
+            return
+        rate = (accepted-previous[2])/max(1,now-previous[1])
+        self._fixed_upload_sample = (signature,now,accepted,backlog)
+        if trial is not None:
+            previous_lanes,baseline,original_signature = trial
+            self._fixed_upload_trial = None
+            if signature[:3]!=original_signature or rate<baseline*1.05:
+                self._active_upload_workers = previous_lanes
+                self._fixed_upload_retry = now+120
+            else:
+                self._fixed_upload_retry = now+30
+            self._fixed_upload_sample = None
+        elif not backlog and not previous[3] and active>1:
+            # Unused lanes do not need to consume CPU budget or memory.
+            self._active_upload_workers = active-1
+            self._fixed_upload_sample = None
+            self._fixed_upload_retry = now+60
+        elif (now>=self._fixed_upload_retry and backlog and previous[3]
+                and active<upper and rate>0):
+            self._fixed_upload_trial = (active,rate,signature[:3])
+            self._active_upload_workers = active+1
+            self._fixed_upload_sample = None
+
     def _adapt_remote_capacity(self, state: Mapping[str, Any]) -> None:
         """Independent supply discovery, then exclusive coupled throughput tuning."""
         self._refresh_managed_allocation()
         capacity = self._remote_capacity
         if capacity is None:
+            self._adapt_fixed_upload_lanes(state)
             return
         paused = self._allocation is not None and self._allocation["paused"]
         now = time.monotonic()

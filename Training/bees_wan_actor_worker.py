@@ -16,6 +16,7 @@ import argparse
 import collections
 import copy
 from functools import lru_cache
+from contextlib import contextmanager
 import hashlib
 import hmac
 import http.client
@@ -3610,6 +3611,43 @@ class BrokerBackpressure(RuntimeError):
     pass
 
 
+@contextmanager
+def _policy_cache_lock(directory,timeout):
+    """One downloader per job-local cache, released by the OS on process exit."""
+    path = directory / "download.lock"
+    with path.open("a+b") as handle:
+        if handle.tell()==0:
+            handle.write(b"\0")
+            handle.flush()
+        deadline = time.monotonic()+timeout
+        if os.name=="nt":
+            import msvcrt
+            def acquire():
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(),msvcrt.LK_NBLCK,1)
+            def release():
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(),msvcrt.LK_UNLCK,1)
+        else:
+            import fcntl
+            def acquire():
+                fcntl.flock(handle.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
+            def release():
+                fcntl.flock(handle.fileno(),fcntl.LOCK_UN)
+        while True:
+            try:
+                acquire()
+                break
+            except OSError:
+                if time.monotonic()>=deadline:
+                    raise BrokerUnavailable("Waiting for the machine's policy download.")
+                time.sleep(0.025)
+        try:
+            yield
+        finally:
+            release()
+
+
 class BrokerClient:
     def __init__(self, host: str, port: int, token: str, timeout: float = 30.0):
         self.base = f"http://{host}:{port}"
@@ -3628,6 +3666,8 @@ class BrokerClient:
         self._network_direct_receive = False
         self._network_upload_credits = False
         self._network_codecs = ()
+        cache = os.environ.get("BEES_REMOTE_POLICY_CACHE")
+        self._policy_cache = Path(cache) if cache else None
         self._local_segmented_group_actions = False
         self._adaptive_trajectory_upload = False
         self._upload_receipts_enabled = False
@@ -4044,31 +4084,79 @@ class BrokerClient:
                     self._admission_pressure = True
         return value
 
-    def policy(self, session_id: str, behavior: str, version: int) -> Optional[Mapping[str, Any]]:
+    def policy(self, session_id: str, behavior: str, version: int, *,
+               expected_digest=None, expected_version=None) -> Optional[Mapping[str, Any]]:
+        directory = self._policy_cache
+        if (directory is None or type(expected_version) is not int or expected_version<0
+                or not isinstance(expected_digest,str) or len(expected_digest)!=64
+                or any(c not in "0123456789abcdef" for c in expected_digest)):
+            return self._download_policy(session_id,behavior,version)[0]
+        # The authenticated state ties each role/version to the exact wire
+        # digest. The cache is private to this job, not to a global user
+        # directory; a different broker session cannot reuse its metadata.
+        try:
+            session_key = hashlib.sha256(session_id.encode("utf-8")).hexdigest()
+            directory = directory / session_key
+            directory.mkdir(mode=0o700,exist_ok=True)
+            path = directory / (expected_digest+".wire")
+            with _policy_cache_lock(directory,self.timeout):
+                if path.is_file() and path.stat().st_size<=wan.MAX_COMPRESSED_PAYLOAD_BYTES:
+                    body = path.read_bytes()
+                    if hashlib.sha256(body).hexdigest()==expected_digest:
+                        os.utime(path,None)
+                        return self._decode_policy(body,expected_version,expected_digest)
+                    path.unlink()
+                payload,body = self._download_policy(session_id,behavior,version)
+                if (payload is not None and payload.get("_bees_wire_version")==expected_version
+                        and payload.get("_bees_wire_sha256")==expected_digest):
+                    fd,name = tempfile.mkstemp(prefix="download-",dir=directory)
+                    try:
+                        with os.fdopen(fd,"wb") as stream:
+                            stream.write(body)
+                        os.replace(name,path)
+                    finally:
+                        if os.path.exists(name):
+                            os.unlink(name)
+                    # The lock also serializes eviction and reads. Only a
+                    # few recent versions are needed during a policy race.
+                    entries = sorted(directory.glob("*.wire"),key=lambda p:p.stat().st_mtime_ns)
+                    while len(entries)>4 or sum(p.stat().st_size for p in entries)>2*wan.MAX_COMPRESSED_PAYLOAD_BYTES:
+                        if len(entries)==1:
+                            break
+                        entries.pop(0).unlink()
+                return payload
+        except OSError:
+            # A full/unsupported cache filesystem must not stop collection.
+            return self._download_policy(session_id,behavior,version)[0]
+
+    def _download_policy(self,session_id,behavior,version):
         status, headers, body = self._request(
             "GET",
             "/policy",
             query={"session": session_id, "behavior": behavior, "version": version},
         )
         if status == 204:
-            return None
+            return None,None
         if status != 200:
             raise RuntimeError(f"Unexpected WAN broker policy status {status}")
         expected_hash = headers.get("X-Bees-Policy-Sha256")
         actual_hash = hashlib.sha256(body).hexdigest()
         if expected_hash and actual_hash != expected_hash:
             raise RuntimeError("WAN policy payload failed transport SHA-256 verification")
-        value = wan.decode_payload(body)
-        if not isinstance(value, Mapping):
-            raise RuntimeError("WAN broker policy payload is malformed")
         # The broker returns the current immutable snapshot, not a historical
         # lookup. Preserve its actual wire version to detect publication races.
         try:
             actual_version = int(headers["X-Bees-Policy-Version"])
         except (KeyError, ValueError) as exc:
             raise RuntimeError("WAN policy response lacks its version identity.") from exc
-        return {**value, "_bees_wire_version": actual_version,
-                "_bees_wire_sha256": actual_hash}
+        return self._decode_policy(body,actual_version,actual_hash),body
+
+    @staticmethod
+    def _decode_policy(body,version,digest):
+        value = wan.decode_payload(body)
+        if not isinstance(value,Mapping):
+            raise RuntimeError("WAN broker policy payload is malformed")
+        return {**value,"_bees_wire_version":version,"_bees_wire_sha256":digest}
 
     def control(self, session_id: str, epoch: int) -> Optional[Mapping[str, Any]]:
         status, _headers, body = self._request(
@@ -6533,7 +6621,11 @@ class ActorSession:
                 if cached is not None:
                     self._snapshot_payloads.move_to_end(digest)
                     return {**cached, "_bees_wire_version": version}
-        payload = self.client.policy(self.session_id, behavior, -1)
+        if getattr(self.client,"_policy_cache",None) is not None:
+            payload = self.client.policy(self.session_id,behavior,-1,
+                                         expected_digest=digest,expected_version=version)
+        else:
+            payload = self.client.policy(self.session_id,behavior,-1)
         if payload is not None and payload.get("_bees_wire_version") == version:
             actual = payload.get("_bees_wire_sha256")
             if digest is not None and actual != digest:

@@ -533,11 +533,10 @@ def main(argv=None) -> int:
             "--local-base-port", str(base_port),
             "--torch-device", job["device"],
         ]
-        if adaptive:
-            # The frozen thread count remains a valid startup hint, not an
-            # explicit restriction on automatic worker capacity discovery.
-            actor_argv.extend(["--upload-workers",str(min(4,job["cpu_quota"]))])
-        else:
+        # Both fixed and adaptive remote workers share the same bounded
+        # upload lane budget; fixed population does not fix the network.
+        actor_argv.extend(["--upload-workers",str(min(4,job["cpu_quota"]))])
+        if not adaptive:
             actor_argv.extend(["--torch-threads",str(job["torch_threads"])])
         if job['schema_version'] == 3:
             from bees_elastic_wan_actor_worker import main as run_actor
