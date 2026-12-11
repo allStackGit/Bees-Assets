@@ -17,7 +17,9 @@ import collections
 import copy
 from functools import lru_cache
 import hashlib
+import hmac
 import http.client
+import ipaddress
 import io
 import json
 import math
@@ -1614,6 +1616,33 @@ def _finish_structured_inference(policy, count, output, host, *, defer, independ
     return decode(output.detach().cpu().numpy())
 
 
+def _inference_broker_check(remote_group, *, managed):
+    """Only the owner launcher, never an IPC message, selects its WAN peer."""
+    loopback = ("127.0.0.1", "localhost", "::1")
+    if remote_group:
+        host = os.environ["BEES_REMOTE_INFERENCE_BROKER_HOST"]
+        port = int(os.environ["BEES_REMOTE_INFERENCE_BROKER_PORT"])
+        token = wan.load_auth_token(os.environ["BEES_REMOTE_INFERENCE_BROKER_KEY_FILE"])
+        if not host or not 1 <= port <= 65535:
+            raise RuntimeError("Missing trusted remote inference broker endpoint.")
+        if managed and host not in loopback:
+            address = ipaddress.ip_address(host)
+            if str(address) != host or address not in ipaddress.ip_network("100.64.0.0/10"):
+                raise RuntimeError("Managed inference broker must be a pinned tailnet IPv4 address.")
+
+    def allowed(address):
+        if (not isinstance(address, (tuple, list)) or len(address) != 3
+                or not isinstance(address[0], str) or type(address[1]) is not int
+                or not 1 <= address[1] <= 65535 or not isinstance(address[2], str)):
+            return False
+        if not remote_group:
+            return address[0] in loopback
+        return (address[0] == host and address[1] == port
+                and hmac.compare_digest(address[2].encode("utf-8"), token.encode("utf-8")))
+
+    return allowed
+
+
 def run_local_inference_owner(directory: Path) -> int:
     """One GPU model/cache/launch owner, batching only identical frozen policies.
 
@@ -1627,7 +1656,9 @@ def run_local_inference_owner(directory: Path) -> int:
     if torch.get_num_interop_threads() != 1:
         torch.set_num_interop_threads(1)
     remote_group = os.environ.get("BEES_REMOTE_GROUP_INFERENCE") == "1"
-    legacy_group = remote_group and os.environ.get("BEES_HUB_REMOTE_LEASE") != "1"
+    managed = os.environ.get("BEES_HUB_REMOTE_LEASE") == "1"
+    legacy_group = remote_group and not managed
+    broker_allowed = _inference_broker_check(remote_group, managed=managed)
     if not torch.cuda.is_available() or (not legacy_group and torch.cuda.device_count() != 1):
         raise RuntimeError("Shared local GPU inference requires exactly one visible leased CUDA/ROCm device.")
     torch.set_default_device("cuda")
@@ -2900,8 +2931,8 @@ def run_local_inference_owner(directory: Path) -> int:
                     if command == "prefetch":
                         _, generation, broker_address = message
                         session_id, behavior, version = generation
-                        if overflow or broker_address[0] not in ("127.0.0.1", "localhost", "::1"):
-                            raise RuntimeError("Policy prefetch requires the private primary inference owner.")
+                        if overflow or not broker_allowed(broker_address):
+                            raise RuntimeError("Policy prefetch requires the owner's pinned private broker.")
                         identity = (tuple(broker_address), session_id, behavior)
                         cached = prefetched_snapshots.get(identity)
                         if (any(key[:3] == generation for key in policies)
@@ -2934,9 +2965,8 @@ def run_local_inference_owner(directory: Path) -> int:
                         if binding:
                             _, generation, spec, options, seed, broker_address, digest = message
                             session_id, behavior, version = generation
-                            host, port, token = broker_address
-                            if host not in ("127.0.0.1", "localhost", "::1"):
-                                raise RuntimeError("Shared local inference requires a local broker.")
+                            if not broker_allowed(broker_address):
+                                raise RuntimeError("Shared inference rejected a broker outside its pinned endpoint.")
                             cached = next((key for key in policies
                                            if key[:3] == generation and
                                            (digest is None or digest == key[3])), None)

@@ -456,7 +456,8 @@ def remote_kernel_probe(trainer):
             for i in range(min(slots, 3 if dense else 1)):
                 obs[:, start+i*width:start+(i+1)*width] = rng.uniform(-0.3, 0.3, (count, width))
                 obs[:, start+i*width] = 1.0
-            obs[::3, start:start+slots*width] = 0.0
+            if count > 1:
+                obs[::3, start:start+slots*width] = 0.0
         start = structured.SELF_WEAPON_START
         width = structured.SELF_WEAPON_SIZE
         obs[:, start:start+width] = rng.uniform(-0.3, 0.3, (count, width))
@@ -526,7 +527,7 @@ def remote_kernel_probe(trainer):
             raise RuntimeError("Stochastic kernel/graph repeated its entire action draw.")
     stochastic_cache.synchronize()
     dispatches = kernel_dispatch_counts()
-    if not dispatches:
+    if not any(name.startswith("fused_") for name in dispatches):
         raise RuntimeError("Optional fused kernels were not exercised.")
     print(json.dumps({"remote_fp32_qualification": "passed",
         "device": torch.cuda.get_device_name(0), "baseline_seconds": baseline_seconds,

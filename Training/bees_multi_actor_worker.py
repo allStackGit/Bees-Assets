@@ -386,6 +386,9 @@ def run_group(args: Any) -> int:
                 "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1",
                 "OPENBLAS_NUM_THREADS": "1", "BEES_HUB_EVAL_THREADS": "1",
                 "BEES_REMOTE_GROUP_INFERENCE": "1",
+                "BEES_REMOTE_INFERENCE_BROKER_HOST": args.broker_host,
+                "BEES_REMOTE_INFERENCE_BROKER_PORT": str(args.broker_port),
+                "BEES_REMOTE_INFERENCE_BROKER_KEY_FILE": str(Path(args.auth_token_file).expanduser().resolve()),
                 "BEES_LOCAL_INFERENCE_METRICS_PATH": str(inference_directory / "metrics.json"),
                 "BEES_HUB_WAN_JOB_ID": os.environ.get("BEES_HUB_WAN_JOB_ID", str(args.actor_key)),
             })
