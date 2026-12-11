@@ -3624,6 +3624,8 @@ class BrokerClient:
         self._collector_shared_storage = None
         self._local_scatter_mailbox = False
         self._local_numeric_publication = False
+        self._network_numeric_publication = False
+        self._network_direct_receive = False
         self._local_segmented_group_actions = False
         self._adaptive_trajectory_upload = False
         self._upload_receipts_enabled = False
@@ -3783,7 +3785,12 @@ class BrokerClient:
             profiler = getattr(self, "_rollout_profiler", None)
             if profiler is not None:
                 profiler.observe("upload_connection_created", 0.0)
-        connection.request(method, path, body=body, headers=dict(headers))
+        from bees_wan_transport import LocalTrajectoryParts
+        headers = dict(headers)
+        if isinstance(body,LocalTrajectoryParts):
+            headers["Content-Length"] = str(len(body))
+            body = body.parts
+        connection.request(method, path, body=body, headers=headers)
         response = connection.getresponse()
         raw = response.read()
         status = int(response.status)
@@ -3960,6 +3967,8 @@ class BrokerClient:
         self._local_scatter_mailbox = (scatter and value.get("local_scatter_mailbox") is True
                                        and LocalExperienceMailbox.supported())
         self._local_numeric_publication = scatter and value.get("local_numeric_publication") is True
+        self._network_numeric_publication = value.get("network_numeric_publication") is True
+        self._network_direct_receive = value.get("network_direct_receive") is True
         self._local_segmented_group_actions = (self._local_numeric_publication
                                              and value.get("local_segmented_group_actions") is True)
         self._external_trajectory_buffers = value.get("external_trajectory_buffers") is True
@@ -4290,7 +4299,9 @@ class BrokerClient:
                         shared_storage=self._collector_shared_storage,
                         indexed_group_actions=self._indexed_group_actions,
                         local_numeric=self._local_numeric_publication,
-                        segmented_group_actions=self._local_segmented_group_actions)
+                        segmented_group_actions=self._local_segmented_group_actions,
+                        network_numeric=self._network_numeric_publication,
+                        network_parts=self._network_direct_receive and not self._local_shared_trajectory_upload)
                 return pickle.dumps(wire,protocol=pickle.HIGHEST_PROTOCOL)
 
             # Both paths carry the same block ABI. Only a cohort that
@@ -4311,14 +4322,14 @@ class BrokerClient:
                 body = serialized
             else:
                 try:
-                    body = wan._compress_payload(serialized)
+                    body = wan._compress_payload(b"".join(serialized.parts) if hasattr(serialized,"parts") else serialized)
                 except ValueError:
                     if not native_blocks:
                         raise
                     del serialized
                     serialized = serialize(False)
                     size = len(serialized)
-                    body = wan._compress_payload(serialized)
+                    body = wan._compress_payload(b"".join(serialized.parts) if hasattr(serialized,"parts") else serialized)
             # The immutable request is retained for retries, not the
             # prepared trajectory arrays or the uncompressed copy.
             del serialized,wire

@@ -584,6 +584,19 @@ class WanActorBroker:
                     raise ValueError("payload length is outside WAN actor bounds")
                 return length
 
+            def _read_into(self, destination, timings=None):
+                started = time.perf_counter()
+                view = memoryview(destination)
+                offset = 0
+                while offset < len(view):
+                    received = self.rfile.readinto(view[offset:])
+                    if not received:
+                        raise ValueError("request body ended before Content-Length")
+                    offset += received
+                if timings is not None:
+                    timings["body_read"] = time.perf_counter()-started
+                return destination
+
             def _read_body(self, length: int, timings: Optional[Dict[str, float]] = None) -> bytes:
                 read_started = time.perf_counter() if timings is not None else 0.0
                 data = self.rfile.read(length)
@@ -596,6 +609,7 @@ class WanActorBroker:
             def _decode_body(
                 self, data: bytes, timings: Optional[Dict[str, float]] = None,
                 *, return_serialized: bool = False, raw_trajectory: bool = False,
+                owned_direct: bool = False,
             ) -> Any:
                 # Both wire formats use the same authenticated pickle contract
                 # and the same bounded Content-Length and decoder admission.
@@ -607,7 +621,7 @@ class WanActorBroker:
                 storage = broker.store_direct_experience if direct else None
                 if raw_trajectory:
                     from bees_wan_transport import decode_trajectory_frame
-                    if storage is not None:
+                    if storage is not None and not owned_direct:
                         data = storage(data)
                     value = decode_trajectory_frame(
                         data, preserve_compact=compact_admission,
@@ -728,7 +742,14 @@ class WanActorBroker:
                             self._error(429, "backpressure", "Broker upload body memory is full.", close=True)
                             return
                         body_reservation = body_length
-                        compressed = self._read_body(body_length, timings)
+                        encoding = self.headers.get("X-Bees-Trajectory-Encoding", "zlib")
+                        if encoding not in ("zlib", "raw"):
+                            self.close_connection = True
+                            raise ValueError("Unknown trajectory upload encoding")
+                        owned_direct = (encoding == "raw" and
+                            getattr(broker,"retain_decoded_trajectories",False))
+                        compressed = (self._read_into(broker.allocate_direct_experience(body_length),timings)
+                                      if owned_direct else self._read_body(body_length,timings))
                         # A fully arrived body already owns a bounded byte
                         # reservation. Briefly retain those bytes when
                         # experience capacity changes during arrival, instead
@@ -757,16 +778,13 @@ class WanActorBroker:
                             broker.observe_upload_rejection(rejection)
                             self._error(429, "backpressure", f"Broker upload admission: {rejection}.")
                             return
-                        encoding = self.headers.get("X-Bees-Trajectory-Encoding", "zlib")
-                        if encoding not in ("zlib", "raw"):
-                            raise ValueError("Unknown trajectory upload encoding")
                         # Keep both reservations until validation/admission finishes.
                         # Releasing a decoder immediately after unpickling permits
                         # arbitrarily many expanded Python graphs to wait for the
                         # broker lock while new HTTP bodies consume more memory.
                         payload, serialized_payload = self._decode_body(
                             compressed, timings, return_serialized=True,
-                            raw_trajectory=encoding == "raw",
+                            raw_trajectory=encoding == "raw",owned_direct=owned_direct,
                         )
                         del compressed
                     else:

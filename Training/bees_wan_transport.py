@@ -247,6 +247,7 @@ def is_current_self_play_behavior(behavior_id):
 # retain private mappings of immutable local frames through exported arrays.
 _FRAME_MAGIC = b"BEESBUF1"
 _ALIGNED_FRAME_MAGIC = b"BEESBUF2"
+_NUMERIC_FRAME_MAGIC = b"BEESNUM2"
 _FRAME_HEADER = struct.Struct("!8sQQ")
 _FRAME_LENGTH = struct.Struct("!Q")
 _MIN_EXTERNAL_BUFFER = 4096
@@ -3008,7 +3009,7 @@ class _LocalPublicationWriter:
         view = memoryview(value).cast("B") if value.nbytes else None
         external = (value.nbytes>=_MIN_EXTERNAL_BUFFER or
                     (value.nbytes>=_MIN_SCATTER_BUFFER
-                     and self.storage.describe(view) is not None))
+                     and self.storage is not None and self.storage.describe(view) is not None))
         # Focal and group action fields can name the exact same immutable
         # allocation through distinct NumPy slice objects. Publish a single
         # descriptor for identical external spans. The original array entry
@@ -3429,7 +3430,7 @@ class _LocalPublicationReader:
         return value
 
 
-def _encode_local_numeric_publication(payload,reductions,storage):
+def _encode_local_numeric_publication(payload,reductions,storage,*,network=False):
     from mlagents.trainers.buffer import AgentBuffer,AgentBufferField
     trajectories = payload.get("trajectories")
     if (not isinstance(trajectories,list) or not trajectories or len(trajectories)>256
@@ -3442,7 +3443,11 @@ def _encode_local_numeric_publication(payload,reductions,storage):
         keys = _local_prepared_field_keys()
         for value in trajectories:
             writer.trajectory(value,reductions,keys,AgentBuffer,AgentBufferField)
-        if not writer.chunks or len(writer.data)>_LOCAL_MANIFEST_LIMIT:
+        if len(writer.data)>_LOCAL_MANIFEST_LIMIT:
+            return None
+        if network:
+            return _wire_parts(bytes(writer.data),writer.chunks,_NUMERIC_FRAME_MAGIC)
+        if not writer.chunks:
             return None
         frame = LocalScatterUpload.create(bytes(writer.data),writer.chunks,storage)
         if frame is not None:
@@ -3473,11 +3478,30 @@ def _decode_local_numeric_publication(data):
         raise ValueError("Malformed local numerical publication.") from exc
 
 
+def _wire_parts(metadata,chunks,magic):
+    table = b"".join(_FRAME_LENGTH.pack(chunk.nbytes) for chunk in chunks)
+    parts = [_FRAME_HEADER.pack(magic,len(metadata),len(chunks)),table,metadata]
+    offset = _FRAME_HEADER.size+len(table)+len(metadata)
+    for chunk in chunks:
+        padding = (-offset)&7
+        if padding:
+            parts.append(bytes(padding))
+        parts.append(chunk)
+        offset += padding+chunk.nbytes
+    return LocalTrajectoryParts(parts)
+
+
+class _NumericalWireView(NamedTuple):
+    metadata: Any
+    buffers: Any
+
+
 def encode_trajectory_frame(payload, *, typed_actions=False, typed_observations=False,
                             typed_observation_fields=False, local_frame=False,
                             native_blocks=None,native_metadata=False,aligned_buffers=False,
                             local_slab=False,shared_storage=None,indexed_group_actions=False,
-                            local_numeric=False,segmented_group_actions=False):
+                            local_numeric=False,segmented_group_actions=False,
+                            network_numeric=False,network_parts=False):
     if native_blocks is None:
         native_blocks = local_frame
     numeric_enabled = (local_numeric and local_frame and shared_storage is not None
@@ -3496,6 +3520,11 @@ def encode_trajectory_frame(payload, *, typed_actions=False, typed_observations=
             reductions.update(_typed_observation_reductions(
                 payload,typed_fields=typed_observation_fields,local_blocks=native_blocks,
                 native_metadata=native_metadata,storage=shared_storage,team_plan=team_plan))
+
+    if network_numeric and not local_frame and typed_actions and typed_observations and typed_observation_fields:
+        numeric = _encode_local_numeric_publication(payload,reductions,None,network=True)
+        if numeric is not None:
+            return numeric if network_parts else b"".join(numeric.parts)
 
     if numeric_enabled:
         numeric = _encode_local_numeric_publication(payload,reductions,shared_storage)
@@ -3582,7 +3611,7 @@ def encode_trajectory_frame(payload, *, typed_actions=False, typed_observations=
                 return upload
             return LocalTrajectoryFrame.create(upload.parts)
         return LocalTrajectoryFrame.create(parts)
-    return b"".join(parts)
+    return LocalTrajectoryParts(parts) if network_parts else b"".join(parts)
 
 
 def decode_trajectory_frame(data, *, own_buffers=False, preserve_compact=False,
@@ -3670,15 +3699,18 @@ def decode_trajectory_frame(data, *, own_buffers=False, preserve_compact=False,
         return value
     view = memoryview(data)
     if len(view)<len(_FRAME_MAGIC) or bytes(view[:len(_FRAME_MAGIC)]) not in (
-            _FRAME_MAGIC,_ALIGNED_FRAME_MAGIC):
+            _FRAME_MAGIC,_ALIGNED_FRAME_MAGIC,_NUMERIC_FRAME_MAGIC):
         return loads(view)
     if len(view) < _FRAME_HEADER.size:
         raise ValueError("Truncated WAN trajectory frame.")
     magic, metadata_bytes, count = _FRAME_HEADER.unpack_from(view)
-    aligned = magic==_ALIGNED_FRAME_MAGIC
+    numeric = magic==_NUMERIC_FRAME_MAGIC
+    if numeric and (not borrow_local or metadata_bytes>_LOCAL_MANIFEST_LIMIT or count>_MAX_SCATTER_EXTENTS):
+        raise ValueError("Numerical WAN frames require bounded direct learner ingress.")
+    aligned = magic in (_ALIGNED_FRAME_MAGIC,_NUMERIC_FRAME_MAGIC)
     table_end = _FRAME_HEADER.size + count * _FRAME_LENGTH.size
     data_start = table_end + metadata_bytes
-    if not count or not metadata_bytes or data_start > len(view):
+    if (not count and not numeric) or not metadata_bytes or data_start > len(view):
         raise ValueError("Invalid WAN trajectory frame header.")
     # Validate the complete frame before invoking pickle. No length-driven
     # allocations are made until the total is known to fit the received body.
@@ -3706,6 +3738,11 @@ def decode_trajectory_frame(data, *, own_buffers=False, preserve_compact=False,
             offset += size
 
     external = buffers()
+    if numeric:
+        metadata = view[table_end:data_start]
+        if bytes(metadata[:len(_LOCAL_NUMERIC_MAGIC)]) != _LOCAL_NUMERIC_MAGIC:
+            raise ValueError("Invalid numerical WAN manifest.")
+        return _decode_local_numeric_publication(_NumericalWireView(metadata,external))
     value = loads(view[table_end:data_start], buffers=external)
     if next(external, None) is not None:
         raise ValueError("Unused external buffers in WAN trajectory frame.")
