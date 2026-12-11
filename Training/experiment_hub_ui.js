@@ -2462,6 +2462,7 @@ document.addEventListener('DOMContentLoaded', () => {
             '<button type="button" id="hub-bees-wan-reserve">Reserve Bees WAN group</button>'+
             '<button type="button" id="hub-bees-wan-auto">Auto-reserve actors</button>'+
             '<label><input type="checkbox" id="hub-bees-wan-auto-gpus"> Allow qualified remote GPUs</label></div>'+
+            '<p id="hub-bees-wan-availability" class="muted" role="status"></p>'+
             '<p id="hub-bees-wan-result" class="hub-notice" role="status"></p>'+
             '<h4>Reserved Bees WAN groups — start, stop or cancel</h4>'+
             '<p id="hub-bees-wan-bundle-message" class="hub-notice" role="status"></p>'+
@@ -2593,29 +2594,65 @@ document.addEventListener('DOMContentLoaded', () => {
         if(configs.some(c=>c.id===trainConfig))selected.value=trainConfig;
         else if(configs.some(c=>c.id===previous))selected.value=previous;
         const config=configs.find(c=>c.id===selected.value);
-        const members=(state?.machines||[]).filter(machine=>
-            machine.status==='connected'&&
-            ['linux','win32'].includes(machine.agent_platform)&&
-            machine.local_executor_enabled===true&&machine.native_preflight_passed===true);
-        const supports=(machine,role)=>config&&machine.installed_projects?.includes(role)&&
-            (role==='bees_native'?
+        const members=state?.machines||[];
+        const unavailable=(machine,role)=>{
+            if(!config)return 'Select a saved WAN Design.';
+            if(machine.status!=='connected')return 'Offline';
+            if(!['linux','win32'].includes(machine.agent_platform)||
+                role==='bees_native'&&machine.agent_platform!=='linux')return 'Unsupported OS for this role';
+            if(machine.local_executor_enabled!==true)return 'Native execution unavailable';
+            if(!machine.installed_projects?.includes(role))return 'Bees runtime not installed';
+            if(machine.software_update_blocked===true)return 'Software update in progress';
+            if(machine.native_preflight_passed!==true)return machine.native_preflight_reason||'Native preflight incomplete';
+            if(machine.agent_platform==='linux'&&(
+                machine.execution_capabilities?.cgroup_v2_detected!==true||
+                !['cpu','memory'].every(cap=>machine.execution_capabilities?.cgroup_controllers?.includes(cap))))
+                return 'CPU/RAM isolation unavailable';
+            const pin=machine.design_catalog?.[role];
+            if(!pin)return 'No trusted Bees runtime advertised';
+            if(pin.activation_status&&pin.activation_status!=='active')return 'Unity activation '+pin.activation_status;
+            const fields=role==='bees_native'?
                 ['worker_sha256','worker_payload_sha256','wan_release_sha256',
                     'trainer_sha256','runtime_version','wan_key_fingerprint']:
-                ['wan_release_sha256','trainer_sha256','runtime_version',
-                    'wan_key_fingerprint']).every(key=>
-                machine.design_catalog?.[role]?.[key]===config.parameters[key]);
+                ['wan_release_sha256','trainer_sha256','runtime_version','wan_key_fingerprint'];
+            if(fields.some(key=>pin[key]!==config.parameters[key]))
+                return 'Runtime differs from saved Design (Design '+String(config.parameters.wan_release_sha256||'unassigned').slice(0,12)+
+                    ', installed '+String(pin.wan_release_sha256||'unassigned').slice(0,12)+')';
+            return '';
+        };
         const learner=$('hub-bees-wan-learner'),prior=learner.value;
-        const learners=members.filter(machine=>machine.agent_platform==='linux'&&
-            supports(machine,'bees_native'));
+        const learners=members.filter(machine=>!unavailable(machine,'bees_native'));
         const ramLabel=machine=>Number.isSafeInteger(machine.reported_available_ram_mb)
             ?' · '+machine.reported_available_ram_mb.toLocaleString()+' MiB available':'';
         refreshSelectOptions(learner,learners.map(machine=>
             new Option(machine.name+' ('+machine.id+ramLabel(machine)+')',machine.id)));
         if(learners.some(machine=>machine.id===prior))learner.value=prior;
-        const actors=members.filter(machine=>supports(machine,'bees_rollout')&&
-            machine.id!==learner.value&&
-            (machine.design_catalog.bees_rollout.wan_forward_managed!==true||
-                machine.design_catalog.bees_rollout.wan_target_machine_id===learner.value));
+        const owner=learners.find(machine=>machine.id===learner.value);
+        const actorUnavailable=machine=>{
+            const reason=unavailable(machine,'bees_rollout');
+            if(reason)return reason;
+            if(!owner)return 'Select a compatible learner first';
+            if(machine.id===owner.id)return 'Selected learner';
+            const pin=machine.design_catalog.bees_rollout;
+            if(pin.wan_forward_managed===true&&pin.wan_target_machine_id!==owner.id||
+                pin.wan_direct_host&&(pin.wan_direct_host!==owner.design_catalog.bees_native.wan_tailnet_host||
+                    pin.wan_direct_port!==owner.design_catalog.bees_native.wan_broker_port))
+                return 'Broker route differs from selected learner';
+            return '';
+        };
+        const actors=members.filter(machine=>!actorUnavailable(machine));
+        const learnerNotes=members.filter(machine=>machine.installed_projects?.includes('bees_native')||
+            machine.design_catalog?.bees_native).map(machine=>[machine,unavailable(machine,'bees_native')]);
+        const actorNotes=members.filter(machine=>machine.id!==owner?.id&&
+            (machine.installed_projects?.includes('bees_rollout')||machine.design_catalog?.bees_rollout||
+                state?.machine_software_requests?.[machine.id]?.includes('bees')))
+            .map(machine=>[machine,actorUnavailable(machine)]);
+        const notes=[...learnerNotes,...actorNotes].filter(([,reason])=>reason)
+            .map(([machine,reason])=>machine.name+': '+reason);
+        $('hub-bees-wan-availability').textContent=!config?'Save a Design with at least one WAN actor.':
+            (!learners.length?'No compatible learner. Use the current Unity build in Design and save. ':'' )+
+            (actors.length<config.parameters.wan_actors?'Eligible actors: '+actors.length+' of '+config.parameters.wan_actors+' required. ':'')+
+            notes.join(' · ');
         for(const row of $('hub-bees-wan-actors').children) {
             const input=row.querySelector('.hub-bees-wan-machine');
             const value=input.value;
@@ -2633,7 +2670,7 @@ document.addEventListener('DOMContentLoaded', () => {
         $('hub-bees-wan-add').disabled=
             $('hub-bees-wan-actors').children.length>=64;
         $('hub-bees-wan-reserve').disabled=
-            !config||!learner.value||!actors.length;
+            !config||!owner||actors.length<config.parameters.wan_actors;
         $('hub-bees-wan-auto').disabled=!config||!learner.value||actors.length<config.parameters.wan_actors;
     }
     function addResourceBundleMember() {
