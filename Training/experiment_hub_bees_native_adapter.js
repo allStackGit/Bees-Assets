@@ -812,6 +812,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
             trainer_sha256:approved.trainer_sha256,
             worker_payload_sha256:approved.worker_payload_sha256,
             compatible_opponent_runtimes:[...compatibleOpponentRuntimes].sort(),
+            ...(runnerSource.includes('LOCAL_TO_WAN_CONTINUATION = True')?{local_to_wan_continuation:true}:{}),
             ...(historicalCheckpointPool?{historical_checkpoint_pool:true}:{}),
             ...(factionEvaluation?{faction_balanced_evaluation:true}:{}),
             ...(curriculumSampling?{curriculum_experience_sampling:true}:{}),

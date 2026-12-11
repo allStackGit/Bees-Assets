@@ -8024,6 +8024,9 @@ class ExperimentHub {
                 parent.assigned_machine_id!==owner.id||
                 !SHA256.test(String(parent.checkpoint_model_sha256||'')))
                 throw Error('WAN continuation requires a released, verified Bees checkpoint on the selected original learner.');
+            if(!(parent.frozen_parameters?.wan_actors>0)&&
+                owner.design_catalog?.bees_native?.local_to_wan_continuation!==true)
+                throw Error('Rebuild and activate a Bees learner runtime supporting local-to-WAN checkpoint continuation before reserving.');
         }
         const resolvedLearner=resolveBeesResources({...configRow.parameters,...learnerOverrides},
             learnerBudget,next.jobs,owner.id);

@@ -2423,6 +2423,10 @@ document.addEventListener('DOMContentLoaded', () => {
             if(!parent?.capacity_released_at||parent.assigned_machine_id!==machine_id||
                 !/^[a-f0-9]{64}$/.test(String(parent.checkpoint_model_sha256||'')))
                 throw Error('Select a verified released predecessor on the original learner machine.');
+            const host=state.machines.find(m=>m.id===machine_id);
+            if(!(parent.frozen_parameters?.wan_actors>0)&&
+                host?.design_catalog?.bees_native?.local_to_wan_continuation!==true)
+                throw Error('Rebuild and activate the current Bees runtime before continuing a local checkpoint as a WAN group.');
         }
         return {configuration_id:config.id,expected_revision:config.revision,machine_id,
             metric_selection:selectedJobMetrics(),
@@ -8936,8 +8940,13 @@ document.addEventListener('DOMContentLoaded', () => {
         const displayedTrialBatches=new Set();
         for(const j of hubVisibleJobs(records,50)) {
             const tr=document.createElement('tr');
-            cell(tr,projectJobLabel(j)+trialBatchLabel(j));
-            cell(tr,j.configuration_revision);
+            const actorLearner=j.project_id==='bees_rollout'
+                ?state.jobs.find(job=>job.id===j.frozen_parameters?.learner_job_id):null;
+            const nameCell=cell(tr,projectJobLabel(j)+trialBatchLabel(j));
+            if(actorLearner)nameCell.append(Object.assign(document.createElement('div'),{
+                className:'hub-secondary',textContent:'Learner: '+(actorLearner.run_name||actorLearner.configuration_name)+
+                    ' · curriculum revision '+actorLearner.configuration_revision}));
+            cell(tr,actorLearner?j.configuration_revision+' (actor)':j.configuration_revision);
             const provenanceLease=state.reservations.find(l=>l.id===j.lease_id);
             const linked=provenanceLease&&
                 ['offered','acknowledged'].includes(provenanceLease.status)

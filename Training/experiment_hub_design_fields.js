@@ -310,6 +310,8 @@ function validateCatalog(raw,installed=[],approved={}) {
         if(entry.native_job_protocol!==undefined&&
             (!Number.isSafeInteger(entry.native_job_protocol)||entry.native_job_protocol<0))
             throw Error('Invalid Bees native job protocol.');
+        if(entry.local_to_wan_continuation!==undefined&&typeof entry.local_to_wan_continuation!=='boolean')
+            throw Error('Invalid local-to-WAN Bees continuation capability.');
         if(entry.docker_gpu_start!==undefined&&typeof entry.docker_gpu_start!=='boolean')
             throw Error('Invalid Bees Docker GPU Start capability.');
         if(entry.historical_checkpoint_pool!==undefined&&typeof entry.historical_checkpoint_pool!=='boolean')
@@ -333,6 +335,7 @@ function validateCatalog(raw,installed=[],approved={}) {
             ...(entry.curriculum_opponent_pools===true?{curriculum_opponent_pools:true}:{}),
             ...(entry.historical_checkpoint_pool===true?{historical_checkpoint_pool:true}:{}),
             ...(entry.docker_gpu_start===true?{docker_gpu_start:true}:{}),
+            ...(entry.local_to_wan_continuation===true?{local_to_wan_continuation:true}:{}),
             native_job_protocol:entry.native_job_protocol??0,
             worker_sha256:entry.worker_sha256,
             trainer_sha256:entry.trainer_sha256,
