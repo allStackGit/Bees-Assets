@@ -253,14 +253,14 @@ def decode_payload(data: bytes, *, return_serialized: bool = False,
     if not isinstance(data, (bytes, bytearray)) or len(data) > MAX_COMPRESSED_PAYLOAD_BYTES:
         raise ValueError("WAN actor payload exceeds compressed size limit")
     decompressor = zlib.decompressobj()
-    raw = decompressor.decompress(bytes(data), MAX_DECOMPRESSED_PAYLOAD_BYTES + 1)
-    if len(raw) > MAX_DECOMPRESSED_PAYLOAD_BYTES:
+    try:
+        raw = decompressor.decompress(data, MAX_DECOMPRESSED_PAYLOAD_BYTES + 1)
+    except zlib.error as exc:
+        raise ValueError("Invalid compressed WAN actor payload") from exc
+    if len(raw) > MAX_DECOMPRESSED_PAYLOAD_BYTES or decompressor.unconsumed_tail:
         raise ValueError("WAN actor payload exceeds decompressed size limit")
-    if decompressor.unconsumed_tail:
-        raise ValueError("WAN actor payload exceeds decompressed size limit")
-    raw += decompressor.flush()
-    if len(raw) > MAX_DECOMPRESSED_PAYLOAD_BYTES:
-        raise ValueError("WAN actor payload exceeds decompressed size limit")
+    if not decompressor.eof or decompressor.unused_data:
+        raise ValueError("Truncated or trailing compressed WAN actor payload")
     if return_serialized:
         from bees_wan_transport import decode_trajectory_frame
         if direct_storage is not None:

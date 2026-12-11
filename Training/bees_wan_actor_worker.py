@@ -4097,49 +4097,49 @@ class BrokerClient:
     def policy(self, session_id: str, behavior: str, version: int, *,
                expected_digest=None, expected_version=None) -> Optional[Mapping[str, Any]]:
         directory = self._policy_cache
-        if (directory is None or type(expected_version) is not int or expected_version<0
-                or not isinstance(expected_digest,str) or len(expected_digest)!=64
-                or any(c not in "0123456789abcdef" for c in expected_digest)):
-            return self._download_policy(session_id,behavior,version)[0]
-        # The authenticated state ties each role/version to the exact wire
-        # digest. The cache is private to this job, not to a global user
-        # directory; a different broker session cannot reuse its metadata.
-        payload = None
-        try:
-            session_key = hashlib.sha256(session_id.encode("utf-8")).hexdigest()
-            directory = directory / session_key
-            directory.mkdir(mode=0o700,exist_ok=True)
-            path = directory / (expected_digest+".wire")
-            with _policy_cache_lock(directory,self.timeout):
-                if path.is_file() and path.stat().st_size<=wan.MAX_COMPRESSED_PAYLOAD_BYTES:
-                    body = path.read_bytes()
-                    if hashlib.sha256(body).hexdigest()==expected_digest:
-                        os.utime(path,None)
-                        return self._decode_policy(body,expected_version,expected_digest)
-                    path.unlink()
-                payload,body = self._download_policy(session_id,behavior,version)
-                if (payload is not None and payload.get("_bees_wire_version")==expected_version
-                        and payload.get("_bees_wire_sha256")==expected_digest):
-                    fd,name = tempfile.mkstemp(prefix="download-",dir=directory)
-                    try:
-                        with os.fdopen(fd,"wb") as stream:
-                            stream.write(body)
-                        os.replace(name,path)
-                    finally:
-                        if os.path.exists(name):
-                            os.unlink(name)
-                    # The lock also serializes eviction and reads. Only a
-                    # few recent versions are needed during a policy race.
-                    entries = sorted(directory.glob("*.wire"),key=lambda p:p.stat().st_mtime_ns)
-                    while len(entries)>4 or sum(p.stat().st_size for p in entries)>2*wan.MAX_COMPRESSED_PAYLOAD_BYTES:
-                        if len(entries)==1:
-                            break
-                        entries.pop(0).unlink()
-                return payload
-        except OSError:
-            # If publication failed after downloading, keep the verified
-            # payload rather than downloading it a second time.
-            return payload if payload is not None else self._download_policy(session_id,behavior,version)[0]
+        snapshot = None
+        if (directory is not None and type(expected_version) is int and expected_version>=0
+                and isinstance(expected_digest,str) and len(expected_digest)==64
+                and all(c in "0123456789abcdef" for c in expected_digest)):
+            # Serialize only immutable wire acquisition/publication, not
+            # decompression or model deserialization in each CPU actor.
+            try:
+                session_key = hashlib.sha256(session_id.encode("utf-8")).hexdigest()
+                directory = directory / session_key
+                directory.mkdir(mode=0o700,exist_ok=True)
+                path = directory / (expected_digest+".wire")
+                with _policy_cache_lock(directory,self.timeout):
+                    if path.is_file() and path.stat().st_size<=wan.MAX_COMPRESSED_PAYLOAD_BYTES:
+                        body = path.read_bytes()
+                        if hashlib.sha256(body).hexdigest()==expected_digest:
+                            snapshot = body,expected_version,expected_digest
+                            os.utime(path,None)
+                        else:
+                            path.unlink()
+                    if snapshot is None:
+                        snapshot = self._download_policy(session_id,behavior,version)
+                        if snapshot is not None and snapshot[1:]==(expected_version,expected_digest):
+                            fd,name = tempfile.mkstemp(prefix="download-",dir=directory)
+                            try:
+                                with os.fdopen(fd,"wb") as stream:
+                                    stream.write(snapshot[0])
+                                os.replace(name,path)
+                            finally:
+                                if os.path.exists(name):
+                                    os.unlink(name)
+                            entries = sorted(directory.glob("*.wire"),key=lambda p:p.stat().st_mtime_ns)
+                            while len(entries)>4 or sum(p.stat().st_size for p in entries)>2*wan.MAX_COMPRESSED_PAYLOAD_BYTES:
+                                if len(entries)==1:
+                                    break
+                                entries.pop(0).unlink()
+                return None if snapshot is None else self._decode_policy(*snapshot)
+            except OSError:
+                # A cache error cannot invalidate already verified wire
+                # bytes or require their second download.
+                if snapshot is not None:
+                    return self._decode_policy(*snapshot)
+        snapshot = self._download_policy(session_id,behavior,version)
+        return None if snapshot is None else self._decode_policy(*snapshot)
 
     def _download_policy(self,session_id,behavior,version):
         status, headers, body = self._request(
@@ -4148,20 +4148,19 @@ class BrokerClient:
             query={"session": session_id, "behavior": behavior, "version": version},
         )
         if status == 204:
-            return None,None
+            return None
         if status != 200:
             raise RuntimeError(f"Unexpected WAN broker policy status {status}")
         expected_hash = headers.get("X-Bees-Policy-Sha256")
         actual_hash = hashlib.sha256(body).hexdigest()
         if expected_hash and actual_hash != expected_hash:
             raise RuntimeError("WAN policy payload failed transport SHA-256 verification")
-        # The broker returns the current immutable snapshot, not a historical
-        # lookup. Preserve its actual wire version to detect publication races.
+        # Preserve the actual snapshot version to detect publication races.
         try:
             actual_version = int(headers["X-Bees-Policy-Version"])
         except (KeyError, ValueError) as exc:
             raise RuntimeError("WAN policy response lacks its version identity.") from exc
-        return self._decode_policy(body,actual_version,actual_hash),body
+        return body,actual_version,actual_hash
 
     @staticmethod
     def _decode_policy(body,version,digest):
@@ -4206,28 +4205,28 @@ class BrokerClient:
         return result
 
     def _check_upload_demand(self, payload):
-        # A separate RTT on every upload penalizes a healthy WAN. Use the
-        # existing state stream to detect pressure and probe only while
-        # congested. One lane probes for the client; the others keep their
-        # original cohorts instead of serializing or retransmitting them.
+        # Healthy uploads do not require an extra round trip. Exact credits
+        # belong to individual TCP lanes, so only legacy advisory probes
+        # share a lock. The broker already bounds aggregate reservations.
         local = self._upload_connections
         if not self._demand_admission or not (self._admission_pressure or
                 getattr(local,"needs_credit",False)):
             return
-        # Wait for the single active lane's actual admission response
-        # rather than repeatedly waking every uploader on a 25 ms timer.
-        if not self._admission_lock.acquire(timeout=min(1.0,self.timeout/4)):
-            with self._encoding_lock:
-                self._encoding_totals["upload_admission_deferrals_total"] += 1
-            raise BrokerBackpressure("Awaiting learner experience capacity.")
+        cached = getattr(local,"encoded_cohort",None)
+        body_bytes = len(cached[1]) if cached is not None and cached[0] is payload else 0
+        credit = self._network_upload_credits and body_bytes>0
+        locked = False
+        if not credit:
+            locked = self._admission_lock.acquire(timeout=min(1.0,self.timeout/4))
+            if not locked:
+                with self._encoding_lock:
+                    self._encoding_totals["upload_admission_deferrals_total"] += 1
+                raise BrokerBackpressure("Awaiting learner experience capacity.")
         try:
-            if not (self._admission_pressure or getattr(local,"needs_credit",False)):
+            if not credit and not (self._admission_pressure or getattr(local,"needs_credit",False)):
                 return
             with self._encoding_lock:
                 self._encoding_totals["upload_admission_checks_total"] += 1
-            cached = getattr(self._upload_connections,"encoded_cohort",None)
-            body_bytes = len(cached[1]) if cached is not None and cached[0] is payload else 0
-            credit = self._network_upload_credits and body_bytes>0
             decoded_bytes = (cached[3] if credit and cached[5] not in (None,"raw") else 0)
             self._request("GET", "/upload-ready", query={
                 "session": payload["session_id"],
@@ -4236,8 +4235,6 @@ class BrokerClient:
                 "wait": min(2.0, self.timeout / 4),
                 **({"credit":1,"decoded_bytes":decoded_bytes} if credit else {}),
             })
-            # A grant belongs to this lane only. Do not clear a shared
-            # congestion signal until an upload is actually acknowledged.
             if not credit:
                 self._admission_pressure = False
         except BrokerBackpressure:
@@ -4245,7 +4242,8 @@ class BrokerClient:
                 self._encoding_totals["upload_admission_deferrals_total"] += 1
             raise
         finally:
-            self._admission_lock.release()
+            if locked:
+                self._admission_lock.release()
 
     def _submit_local_frame(self,payload,frame):
         from multiprocessing.connection import Client
