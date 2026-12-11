@@ -8688,8 +8688,10 @@ def _poca_prepare_parallel_max_agents(optimizer, groupmate_counts) -> None:
     counts = np.asarray(groupmate_counts, dtype=np.int32)
     batch_max = 1 + (int(counts.max()) if counts.size else 0)
     with torch.no_grad():
-        candidate = current.new_tensor(batch_max)
-        current.copy_(torch.maximum(current, candidate))
+        # The maximum is a host scalar. Pass it as a kernel argument
+        # instead of allocating and synchronously uploading a CUDA tensor
+        # after the critic forward has already queued its work.
+        current.clamp_min_(batch_max)
 
 
 def _poca_dual_options_compatible():
