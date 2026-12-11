@@ -21,7 +21,35 @@ from datetime import datetime, timezone
 from pathlib import Path
 import re
 import sys
+import traceback
 import uuid
+
+
+def capture_job_output():
+    # The native owner supplies a private, immutable job.json path. Do
+    # not trust an output path from the JSON before inspect_job validates it.
+    if len(sys.argv) != 3 or sys.argv[1] != "--job":
+        return
+    job_file = Path(sys.argv[2])
+    root = job_file.parent
+    if (not job_file.is_absolute() or job_file.name != "job.json"
+            or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}",root.name)
+            or not job_file.is_file() or job_file.resolve() != job_file):
+        return
+    destination = root / "rollout-live.log"
+    if destination.is_symlink():
+        raise RuntimeError("Rollout log path is redirected.")
+    fd = os.open(destination,os.O_WRONLY|os.O_CREAT|os.O_APPEND|
+                 getattr(os,"O_NOFOLLOW",0),0o600)
+    stream = os.fdopen(fd,"a",encoding="utf-8",errors="backslashreplace",buffering=1)
+    if os.name != "nt":
+        os.dup2(stream.fileno(),1)
+        os.dup2(stream.fileno(),2)
+    sys.stdout = sys.stderr = stream
+
+
+if __name__ == "__main__":
+    capture_job_output()
 
 from experiment_hub_bees_native_train import require_file, verify_pinned_runtime
 from bees_unity_port_reservation import reserve_base_port
@@ -343,7 +371,9 @@ def main(argv=None) -> int:
         else:
             command = [str(Path(__file__).with_name("experiment_hub_tinybrains_rocm_verify.py")),
                        job["expected_gpu_pci"]]
-        subprocess.run([sys.executable,"-B",*command],check=True,timeout=120)
+        subprocess.run([sys.executable,"-B",*command],check=True,timeout=120,
+                       **({"stdout":sys.stdout,"stderr":sys.stderr}
+                          if os.name == "nt" and sys.stdout is not None else {}))
 
     build, trainer, runtime = (
         job["wan_release_sha256"], job["trainer_sha256"], job["runtime_version"]
@@ -581,6 +611,6 @@ def main(argv=None) -> int:
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except (OSError, ValueError, RuntimeError, TypeError, KeyError) as error:
-        print("[Bees remote Hub] " + str(error), file=sys.stderr, flush=True)
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError):
+        traceback.print_exc()
         raise SystemExit(2)

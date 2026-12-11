@@ -339,7 +339,9 @@ class JobExporter {
                 const synced=path.join(this.dataRoot,'hub-remote-artifacts',child.id);
                 if(fs.existsSync(synced)&&!trustedRoot(synced))
                     throw Error('Received collector artifacts were redirected or unowned.');
-                const collectorRoot=root||(fs.existsSync(synced)?synced:null);
+                const mountedJob=root?path.join(root,child.id):null;
+                const collectorRoot=mountedJob&&fs.existsSync(mountedJob)?mountedJob:
+                    (fs.existsSync(synced)?synced:null);
                 return [
                     {
                         job_id:learner.id,label:'collector_'+labelId+'_src',
@@ -349,7 +351,7 @@ class JobExporter {
                         path:path.join(archive,child.id+'-resources.jsonl')},
                     ...(collectorRoot?[{
                         job_id:learner.id,label:'collector_'+labelId+'_logs',
-                        path:root?path.join(root,child.id):collectorRoot,
+                        path:collectorRoot,
                     }]:[]),
                 ];
             });

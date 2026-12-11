@@ -158,6 +158,16 @@ def run_group(args: Any) -> int:
     process_target_value = os.environ.get("BEES_REMOTE_PROCESS_TARGET_FILE", "").strip()
     process_target = Path(process_target_value) if process_target_value else None
     dynamic = process_target is not None
+    log_value = os.environ.get("BEES_TRAINING_LOG_DIR","").strip()
+    log_root = Path(log_value).resolve() if log_value else None
+
+    def launch_logged(command, label, **kwargs):
+        if log_root is None or os.environ.get("BEES_HUB_REMOTE_LEASE") != "1":
+            return popen_owned(command,**kwargs)
+        # Keep process-specific streams in the permanent job artifacts,
+        # not the temporary per-process coordination directory.
+        with (log_root / (label+".log")).open("ab") as stream:
+            return popen_owned(command,stdout=stream,stderr=subprocess.STDOUT,**kwargs)
 
     children: list[dict[str, Any]] = []
     inference_owner = None
@@ -386,6 +396,8 @@ def run_group(args: Any) -> int:
                 if os.name != "nt":
                     os.chmod(handle.name, 0o600)
                 handle.write(secrets.token_bytes(32))
+            owner_metrics = (parent_metrics.parent / "remote-inference.json"
+                             if parent_metrics is not None else inference_directory / "metrics.json")
             owner_env = os.environ.copy()
             owner_env.update({
                 "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1",
@@ -394,13 +406,13 @@ def run_group(args: Any) -> int:
                 "BEES_REMOTE_INFERENCE_BROKER_HOST": args.broker_host,
                 "BEES_REMOTE_INFERENCE_BROKER_PORT": str(args.broker_port),
                 "BEES_REMOTE_INFERENCE_BROKER_KEY_FILE": str(Path(args.auth_token_file).expanduser().resolve()),
-                "BEES_LOCAL_INFERENCE_METRICS_PATH": str(inference_directory / "metrics.json"),
+                "BEES_LOCAL_INFERENCE_METRICS_PATH": str(owner_metrics),
                 "BEES_HUB_WAN_JOB_ID": os.environ.get("BEES_HUB_WAN_JOB_ID", str(args.actor_key)),
             })
-            inference_owner = popen_owned([
+            inference_owner = launch_logged([
                 sys.executable, "-u", str(Path(worker.__file__).resolve()),
                 "--local-inference-owner", str(inference_directory),
-            ], env=owner_env, start_new_session=(os.name != "nt"))
+            ], "inference-owner", env=owner_env, start_new_session=(os.name != "nt"))
             deadline = time.monotonic() + 90
             while not (inference_directory / "ready").is_file():
                 if inference_owner.poll() is not None or time.monotonic() >= deadline:
@@ -441,7 +453,7 @@ def run_group(args: Any) -> int:
                     "CUDA_VISIBLE_DEVICES": "", "HIP_VISIBLE_DEVICES": "",
                     "ROCR_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": "1",
                     "BEES_PACKED_ATTENTION_TRITON": "0",
-                    "BEES_REMOTE_SHARED_INFERENCE_METRICS": str(inference_directory / "metrics.json"),
+                    "BEES_REMOTE_SHARED_INFERENCE_METRICS": str(owner_metrics),
                     "MKL_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1",
                 })
             elif args.torch_device.lower() == "cpu":
@@ -489,8 +501,8 @@ def run_group(args: Any) -> int:
                 command.extend(["--torch-threads", str(args.torch_threads)])
             if args.graphics:
                 command.append("--graphics")
-            process = popen_owned(
-                command, env=child_env, start_new_session=(os.name != "nt")
+            process = launch_logged(
+                command, f"actor-{index}", env=child_env, start_new_session=(os.name != "nt")
             )
             children.append({
                 "process": process, "health_file": health_file,

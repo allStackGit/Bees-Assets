@@ -10,7 +10,7 @@ const {safeLogPath,MAX_CHUNK,MAX_FILE}=
     require('./experiment_hub_artifact_sync');
 const TERMINAL=new Set(['finished','failed','stopped']);
 const MAX_CYCLE=32*1024*1024;
-function filesForJob(folder,allowBeesCandidate=false) {
+function filesForJob(folder,allowBeesCandidate=false,rolloutOnly=false) {
     const root=path.resolve(folder);
     const stat=fs.lstatSync(root);
     if(!stat.isDirectory()||stat.isSymbolicLink()||fs.realpathSync(root)!==root)
@@ -26,6 +26,12 @@ function filesForJob(folder,allowBeesCandidate=false) {
         for(const item of found) {
             const relative=next.prefix+item.name;
             if(item.isSymbolicLink())continue;
+            // Rollout jobs contain private compiler and coordination caches.
+            // Only mirror the trainer's permanent diagnostics and player logs.
+            if(rolloutOnly&&next.depth===0&&
+                !(item.isDirectory()&&item.name==='rollout-logs')&&
+                !(item.isFile()&&(/\.log$/i.test(item.name)||
+                    /^(?:progress|actor-throughput|remote-inference|worker-session-failures|worker-network-traffic)\.json$/.test(item.name))))continue;
             if(item.isDirectory()&&next.depth<7) {
                 if(safeLogPath(relative+'/ignored.log',allowBeesCandidate)&&
                     fs.realpathSync(path.join(next.folder,item.name))===
@@ -112,23 +118,36 @@ function remoteCall(endpoint,machineId,token,jobId,file,snapshot,offset,bytes) {
         request.end(bytes);
     });
 }
-async function syncArtifacts(executor,endpoint,machineId,token,cache=new Map()) {
+async function syncArtifacts(executor,endpoint,machineId,token,cache=new Map(),{beesOnly=false}={}) {
     if(!executor?.supervisor?.snapshot)return {bytes:0,files:0};
     let sent=0,completed=0;
     // Native ownership is local and durable. The coordinator cannot give
     // the agent a filename or a new file root through a heartbeat.
-    for(const record of executor.supervisor.snapshot()) {
-        if(!TERMINAL.has(record.state))continue;
-        const project=record.project_id,adapter=executor.supervisor.adapters?.[project];
+    const records=executor.supervisor.snapshot();
+    // Live Bees diagnostics take priority over old completed jobs. Keep
+    // other projects on their existing terminal-only, explicit opt-in path.
+    records.sort((a,b)=>Number(TERMINAL.has(a.state))-Number(TERMINAL.has(b.state)));
+    for(const record of records) {
+        const project=record.project_id,rollout=project==='bees_rollout';
+        const live=!TERMINAL.has(record.state);
+        if(beesOnly&&!rollout||live&&(!rollout||record.state!=='running'))continue;
+        const adapter=executor.supervisor.adapters?.[project];
         if(typeof adapter?.artifact_export_dir!=='function')continue;
         if(!executor.projects.includes(project))continue;
         const root=adapter.artifact_export_dir(record.job_id);
         if(typeof root!=='string'||!path.isAbsolute(root))continue;
         if(!fs.existsSync(root))continue;
-        for(const relative of filesForJob(root,project==='bees_native')) {
+        for(const relative of filesForJob(root,project==='bees_native',rollout)) {
+            // Do not compete with experience uploads by repeatedly
+            // re-sending growing episode histories during training.
+            // Full eligible histories are mirrored after termination.
+            if(live&&!/\.(?:log|json)$/i.test(relative))continue;
+            const cycleLimit=live?8*1024*1024:MAX_CYCLE;
+            if(sent>=cycleLimit)return {bytes:sent,files:completed};
             const file=path.join(root,...relative.split('/'));
             let st;
             try{st=fs.lstatSync(file);}catch{continue;}
+            if(live&&st.size>4*1024*1024)continue;
             const key=record.job_id+':'+relative;
             const cached=cache.get(key);
             const unchanged=cached&&st.isFile()&&st.dev===cached.dev&&
@@ -146,7 +165,7 @@ async function syncArtifacts(executor,endpoint,machineId,token,cache=new Map()) 
                 cache.set(key,{...proof,mtimeMs:st.mtimeMs,complete:true});
                 completed++;continue;
             }
-            if(sent>=MAX_CYCLE)return {bytes:sent,files:completed};
+            if(sent>=cycleLimit)return {bytes:sent,files:completed};
             // Each chunk is bounded, resumable by its exact destination
             // offset and tied to a complete source snapshot SHA-256.
             const fd=fs.openSync(file,fs.constants.O_RDONLY|
@@ -156,9 +175,9 @@ async function syncArtifacts(executor,endpoint,machineId,token,cache=new Map()) 
                 if(!opened.isFile()||opened.nlink!==1||
                     opened.dev!==proof.dev||opened.ino!==proof.ino||
                     opened.size<proof.size)continue;
-                while(response.offset<snapshot.size&&sent<MAX_CYCLE) {
+                while(response.offset<snapshot.size&&sent<cycleLimit) {
                     const length=Math.min(MAX_CHUNK,snapshot.size-response.offset,
-                        MAX_CYCLE-sent);
+                        cycleLimit-sent);
                     const block=Buffer.allocUnsafe(length);
                     if(fs.readSync(fd,block,0,length,response.offset)!==length)
                         throw Error('Job log shortened during transfer.');
