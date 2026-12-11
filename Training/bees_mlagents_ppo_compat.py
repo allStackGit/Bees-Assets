@@ -3139,7 +3139,9 @@ def _evaluate_poca_trajectory_batch(
                         compact_source, np.arange(merged.num_experiences, dtype=np.int64),
                         primary_device,plan=None if forward_plans is None else forward_plans["full"],
                         group_action_arrays=direct_group_arrays)
-                    if dedup is not None and dedup.get("group_action_rows") is not None:
+                    if dedup is not None:
+                        # Even cohorts without enough identical pairs for
+                        # deduplication already own these numerical matrices.
                         dedup["trajectory_action_tensors"] = packed_group_actions
                 prior_dedup = getattr(_POCA_GROUP_BATCH_STATE, "dedup_plan", None)
                 token = set_training_packed_entity_plan(plan, current_obs[0])
@@ -12077,22 +12079,26 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                         and not torch.onnx.is_in_onnx_export()):
                     unique = dedup_unique_encoding()
             direct_actions = None
+            # The compact trajectory path already transferred position-major
+            # action matrices. Reuse them for both ordinary and deduplicated
+            # baseline projection; never restack their branch views.
+            original = (dedup_plan.get("trajectory_action_tensors")
+                        if dedup_plan is not None else None)
+            if (graph_plan is None and not torch.is_grad_enabled()
+                    and tuple(self.action_spec.discrete_branches)==BEES_DISCRETE_BRANCHES
+                    and original and len(original)==2
+                    and all(t is not None and t.ndim==3 and t.is_contiguous()
+                            and t.device==reference_members[0][0].device
+                            and t.shape[:2]==(len(obs),batch_size) for t in original)
+                    and original[0].dtype==torch.float32
+                    and original[1].dtype==torch.long
+                    and original[1].shape[-1]==len(BEES_DISCRETE_BRANCHES)):
+                direct_actions = original
+            action_indices = None
             if unique is not None:
                 import numpy as np
                 source,observations,inverse,destinations = pair_plan
-                # A trajectory upload has already transferred both
-                # position-major action matrices. Gather the representative
-                # pairs directly instead of stacking all padded members
-                # and discrete branches back into new device allocations.
-                original = dedup_plan.get("trajectory_action_tensors")
-                if (not torch.is_grad_enabled() and original and len(original)==2
-                        and all(t is not None and t.is_contiguous()
-                                and t.device==unique.device
-                                and t.shape[:2]==(len(obs),batch_size) for t in original)
-                        and original[0].dtype==torch.float32
-                        and original[1].dtype==torch.long
-                        and original[1].shape[-1]==len(BEES_DISCRETE_BRANCHES)):
-                    direct_actions = original
+                if direct_actions is not None:
                     action_indices = source%len(obs)*batch_size+source//len(obs)
                 else:
                     action_indices = source
@@ -12102,22 +12108,36 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 member_indices,observation_indices,pair_inverse,pair_destinations = packed.split(
                     (len(source),len(observations),len(inverse),len(destinations)))
                 encoded_tensor = unique.index_select(0,observation_indices).unsqueeze(1)
+                if direct_actions is not None:
+                    action_indices = member_indices
             else:
                 encoded_tensor,member_indices = member_projection_inputs(
                     obs,valid_rows[:len(obs)],
                     group_dedup_mappings[:len(obs)] if group_dedup_mappings is not None else None)
+                if direct_actions is not None and member_indices is not None:
+                    # Projection indices address the logical [row,member]
+                    # output. Translate once to the existing [member,row]
+                    # storage for both numerical action matrices.
+                    action_indices = (member_indices.remainder(len(obs))*batch_size
+                                      + member_indices.div(len(obs),rounding_mode="floor"))
+
+            def trajectory_actions(tensor):
+                if action_indices is None:
+                    return tensor.transpose(0,1)
+                return select_members(tensor,action_indices)
+
             # Groupmate action flattening is a major small-kernel hotspot.
             # The same one-hot operations now consume either unique pairs or
             # the original member rows, preserving the action ABI.
             continuous_actions = (
-                select_members(direct_actions[0],member_indices) if direct_actions is not None else
+                trajectory_actions(direct_actions[0]) if direct_actions is not None else
                 select_members(torch.stack(
                     [action.continuous_tensor for action in actions],dim=1),member_indices))
             if tuple(self.action_spec.discrete_branches) == BEES_DISCRETE_BRANCHES:
                 # One stack and two one-hot operations irrespective of
                 # fleet size. Preserve the vendor's invalid-index checks.
                 if direct_actions is not None:
-                    discrete = select_members(direct_actions[1],member_indices)
+                    discrete = trajectory_actions(direct_actions[1])
                 else:
                     discrete = torch.stack([
                         branch.reshape(batch_size)
