@@ -969,15 +969,16 @@ class ElasticActorSession(worker.ActorSession):
     def _apply_central_throughput(self, state: Mapping[str, Any]) -> None:
         if self._experience_pool_memory is not None:
             paused=state.get("experience_pool_supply_paused",0)
+            quarters=state.get("experience_pool_supply_quarters",0 if paused else 4)
             stamp=state.get("sampled_monotonic_ns")
-            if type(paused) is int and paused in (0,1) and type(stamp) is int:
+            if type(quarters) is int and 0<=quarters<=4 and type(stamp) is int:
                 with self._upload_pending_lock:
                     # Synchronization and the watcher may overlap. Never let
                     # an older broker snapshot reassert a cleared pause.
                     if stamp>self._pool_supply_sample_ns:
                         self._pool_supply_sample_ns=stamp
-                        if bool(paused)!=self._pool_supply_paused:
-                            self._pool_supply_paused=bool(paused)
+                        if quarters!=self._pool_supply_quarters:
+                            self._pool_supply_quarters=quarters
                             self._signal_upload_space_locked()
         cycle = state.get("policy_cycle")
         if (
@@ -1045,6 +1046,7 @@ class ElasticActorSession(worker.ActorSession):
             ("experience_pool_capacity_bytes", "broker_experience_pool_capacity_bytes"),
             ("experience_pool_memory_pressure", "broker_experience_pool_memory_pressure"),
             ("experience_pool_supply_paused", "broker_experience_pool_supply_paused"),
+            ("experience_pool_supply_quarters", "broker_experience_pool_supply_quarters"),
             ("experience_pool_supply_target_steps", "broker_experience_pool_supply_target_steps"),
             ("experience_pool_handoff_target_steps", "broker_experience_pool_handoff_target_steps"),
             ("upload_rejected_pool_full_total", "broker_upload_rejected_pool_full_total"),
@@ -1962,7 +1964,7 @@ class ElasticActorSession(worker.ActorSession):
                     self.session_id,
                     self.policy_epoch,
                     self.control_epoch,
-                    2.0 if self._pool_supply_paused else worker.DEFAULT_STATE_WAIT_SECONDS,
+                    2.0 if self._pool_supply_quarters<4 else worker.DEFAULT_STATE_WAIT_SECONDS,
                 )
                 remote_control_epoch = int(state.get("control_epoch", -1))
                 self._apply_central_throughput(state)

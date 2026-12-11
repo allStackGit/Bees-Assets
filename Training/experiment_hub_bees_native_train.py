@@ -2866,6 +2866,15 @@ def main():
             rates,count,collectors,upper,search_direction,
             min_relative_gain=0.03,refinement_floor=max(1,best_count//20))
         state["direction"]=direction
+        # The smallest measured point may still be on the throughput
+        # plateau even when the absolute best is an interior point.
+        lowest=min(rates)
+        if (target is None and lowest>collectors
+                and rates[lowest]>=0.95*rates[best_count]):
+            lower=max(collectors,lowest-max(1,lowest//4))
+            if lower<=upper:
+                set_count(lower,"measure lower edge of sustainable throughput plateau")
+                return
         if target is None:
             # Retain the smallest qualified population within the existing
             # five-percent throughput tolerance. Extra arenas consume CPU

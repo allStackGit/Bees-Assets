@@ -5511,7 +5511,7 @@ class ActorSession:
         if session.get("experience_pool") is True:
             from bees_runtime_capacity import ExperiencePoolMemory
             self._experience_pool_memory = ExperiencePoolMemory.create()
-        self._pool_supply_paused = False
+        self._pool_supply_quarters = 4
         self._pool_supply_sample_ns = -1
         self._pool_blocked_workers = frozenset()
         self._pool_blocked_worker_seconds = 0.0
@@ -6951,14 +6951,22 @@ class ActorSession:
                 self._pool_blocked_worker_seconds += (
                     max(0.,now-self._pool_blocked_sample_at)*len(self._pool_blocked_workers))
                 self._pool_blocked_sample_at = now
-                # Central supply saturation means the learner already owns
-                # multiple update buffers, so stop new decisions even with
-                # an empty local upload queue. For physical memory pressure
-                # alone, preserve the existing drainable-cohort safeguard.
-                # Already issued inference/STEP work and uploads still finish.
-                self._pool_blocked_workers = (frozenset(w.worker_id for w in self.manager.env_workers)
-                    if self._pool_supply_paused or (pressure and self._upload_pending)
-                    else frozenset())
+                # Only withhold new decisions, never in-flight inference or
+                # uploads. Rotate the allowed workers by policy cycle so
+                # sustained partial throttling cannot strand an arena.
+                quarters = self._pool_supply_quarters
+                if pressure and self._upload_pending:
+                    quarters = 0
+                if quarters == 4:
+                    self._pool_blocked_workers = frozenset()
+                else:
+                    ids = sorted(w.worker_id for w in self.manager.env_workers)
+                    count = len(ids)
+                    allowed = (count*quarters+3)//4
+                    start = getattr(self,'policy_cycle',self.policy_epoch) % max(1,count)
+                    self._pool_blocked_workers = frozenset(
+                        worker for index,worker in enumerate(ids)
+                        if (index-start)%count >= allowed)
                 return self._pool_blocked_workers
             return frozenset(self._upload_blocked_since)
 

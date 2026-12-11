@@ -628,9 +628,8 @@ class ElasticWanBroker(base.WanActorBroker):
         self._pending_experience_limit = 2 * max(buffer_sizes, default=16384)
         self._curriculum_window_size = max(buffer_sizes, default=16384)
         # Retain a bounded working reservoir, not every available RAM byte.
-        # Pause new simulator work at four PPO buffers and resume at two;
-        # already-issued decisions and admitted uploads must finish normally.
-        self._pool_supply_paused = False
+        # Gradually withhold new simulator work between two and four PPO
+        # buffers; already-issued decisions and admitted uploads finish.
         self._pool_supply_target_steps = 4 * self._curriculum_window_size
         self._pool_supply_resume_steps = 2 * self._curriculum_window_size
         self._pool_memory = None
@@ -1020,10 +1019,9 @@ class ElasticWanBroker(base.WanActorBroker):
             initial_learning_team_epoch = self._learning_team_epoch
             initial_curriculum_stage = self._curriculum_stage
             initial_curriculum_probability = self._curriculum_replay_probability
-            initial_pool_paused = self._pool_supply_paused_locked()
-            # A client may have started this long poll just after the pause
-            # boundary. Bound its refresh delay even if no other epoch changes.
-            if initial_pool_paused:
+            initial_supply = self._pool_supply_quarters_locked()
+            # A throttled client must refresh even without another epoch.
+            if initial_supply < 4:
                 deadline = min(deadline, time.monotonic()+2.0)
             while (
                 not self._closed
@@ -1034,7 +1032,7 @@ class ElasticWanBroker(base.WanActorBroker):
                 and initial_learning_team_epoch == self._learning_team_epoch
                 and initial_curriculum_stage == self._curriculum_stage
                 and initial_curriculum_probability == self._curriculum_replay_probability
-                and initial_pool_paused == self._pool_supply_paused_locked()
+                and initial_supply == self._pool_supply_quarters_locked()
                 and wait_seconds > 0
             ):
                 remaining = deadline - time.monotonic()
@@ -1434,15 +1432,15 @@ class ElasticWanBroker(base.WanActorBroker):
         handed_off = max(0, self._pending_experiences-queued_steps)
         return max(0, self._pool_handoff_target_steps-handed_off)
 
-    def _pool_supply_paused_locked(self):
+    def _pool_supply_quarters_locked(self):
         if self._pool_memory is None:
-            return False
+            return 4
         _, queued, _ = self._trajectory_batches.usage()
-        if queued >= self._pool_supply_target_steps:
-            self._pool_supply_paused = True
-        elif queued <= self._pool_supply_resume_steps:
-            self._pool_supply_paused = False
-        return self._pool_supply_paused
+        remaining = self._pool_supply_target_steps-queued
+        span = self._pool_supply_target_steps-self._pool_supply_resume_steps
+        # Round up so at least a fraction of workers may run below the
+        # hard high-water limit. No binary pause/resume hysteresis.
+        return max(0,min(4,(4*remaining+span-1)//span))
 
     def _pool_metrics_locked(self):
         if self._pool_memory is None:
@@ -1451,6 +1449,7 @@ class ElasticWanBroker(base.WanActorBroker):
         headroom = self._pool_memory.sample()
         capacity = used + max(0, headroom-self._pool_memory.reserve)
         pressure = headroom <= self._pool_memory.reserve
+        supply = self._pool_supply_quarters_locked()
         return {
             "experience_pool_enabled": 1,
             "experience_pool_queued_bytes": used,
@@ -1458,7 +1457,8 @@ class ElasticWanBroker(base.WanActorBroker):
             "experience_pool_headroom_bytes": headroom,
             "experience_pool_reserve_bytes": self._pool_memory.reserve,
             "experience_pool_queued_steps": queued,
-            "experience_pool_supply_paused": int(self._pool_supply_paused_locked()),
+            "experience_pool_supply_paused": int(supply == 0),
+            "experience_pool_supply_quarters": supply,
             "experience_pool_supply_target_steps": self._pool_supply_target_steps,
             "experience_pool_supply_resume_steps": self._pool_supply_resume_steps,
             "experience_pool_handoff_steps": max(0, self._pending_experiences-queued),

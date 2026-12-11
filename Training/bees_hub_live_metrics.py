@@ -193,6 +193,57 @@ def record_secondary_value_batch(rows: int) -> None:
         _secondary_values = (batches + 1, previous_rows + rows)
 
 
+def native_heap_sample():
+    """Sample glibc's entire arena heap, not just the calling thread's arena."""
+    import sys
+    if not sys.platform.startswith("linux"):
+        return {}
+    import ctypes as c
+    import xml.etree.ElementTree as ET
+    try:
+        libc = c.CDLL(None)
+        buf = c.c_void_p()
+        size = c.c_size_t()
+        stream_open = libc.open_memstream
+        stream_open.argtypes = [c.POINTER(c.c_void_p),c.POINTER(c.c_size_t)]
+        stream_open.restype = c.c_void_p
+        info = libc.malloc_info
+        info.argtypes = [c.c_int,c.c_void_p]
+        info.restype = c.c_int
+        close = libc.fclose
+        close.argtypes = [c.c_void_p]
+        close.restype = c.c_int
+        free = libc.free
+        free.argtypes = [c.c_void_p]
+        free.restype = None
+        stream = stream_open(c.byref(buf),c.byref(size))
+        if not stream:
+            return {}
+        try:
+            try:
+                status = info(0,stream)
+            finally:
+                close(stream)
+            if status or not buf.value:
+                return {}
+            root = ET.fromstring(c.string_at(buf,size.value))
+            arena = int(root.find("./system[@type='current']").attrib["size"])
+            cached = sum(int(root.find("./total[@type='%s']" % kind).attrib["size"])
+                         for kind in ("fast","rest"))
+            mapped = int(root.find("./total[@type='mmap']").attrib["size"])
+            # A preloaded non-glibc allocator can leave these counters
+            # empty. Do not publish a misleading zero heap measurement.
+            if not arena and not mapped:
+                return {}
+            return {"host_heap_arena_bytes":arena,"host_heap_free_bytes":cached,
+                    "host_heap_mmap_bytes":mapped,"host_heap_in_use_bytes":max(0,arena-cached)+mapped}
+        finally:
+            if buf.value:
+                free(buf)
+    except (AttributeError,OSError,ValueError,KeyError,ET.ParseError):
+        return {}
+
+
 def publish_ppo_update(seconds: float, materialize_seconds: float,
                        minibatches: int, experiences: int, *,
                        cpu_preparation_seconds=None, gpu_wait_seconds=None,
@@ -219,7 +270,10 @@ def publish_ppo_update(seconds: float, materialize_seconds: float,
                     "secondary_resident_rows", "secondary_resident_bytes",
                     "secondary_plan_prefetch_hits", "secondary_plan_prefetch_misses",
                     "secondary_plan_prefetch_wait_seconds", "secondary_plan_prefetch_staged_bytes",
-                    "primary_plan_prefetch_ready", "host_pinned_allocated_bytes",
+                    "primary_plan_prefetch_ready", "primary_prefetch_workspace_rejected",
+                    "primary_prefetch_headroom_rejected", "primary_prefetch_input_rejected",
+                    "primary_prefetch_oom", "host_heap_arena_bytes", "host_heap_free_bytes",
+                    "host_heap_mmap_bytes", "host_heap_in_use_bytes", "host_pinned_allocated_bytes",
                     "host_pinned_reserved_bytes", "host_pinned_allocations", "host_pinned_frees",
                     "compact_observation_dense_bytes",
                     "compact_observation_packed_bytes", "compact_observation_unique_rows",

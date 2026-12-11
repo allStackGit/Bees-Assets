@@ -7364,6 +7364,10 @@ class _PocaDualPlanPrefetcher:
         self.wait_seconds = 0.0
         self.staged_bytes = 0
         self.primary_ready = 0
+        self.primary_workspace_rejected = 0
+        self.primary_headroom_rejected = 0
+        self.primary_input_rejected = 0
+        self.primary_oom = 0
 
     def submit(self, cache, indices, rows, *, alignment=1):
         from mlagents.torch_utils import torch
@@ -7377,9 +7381,12 @@ class _PocaDualPlanPrefetcher:
         devices = tuple(torch.device("cuda", i) for i in range(len(selections)))
         snapshots = tuple(_poca_dual_plan_source(cache, ids, device)
                           for ids, device in zip(selections, devices))
-        _, available = _poca_cpu_resources()
-        budget = 0 if available is None else min(512*1024**2, max(
-            0, available-POCA_PACKED_GROUP_CACHE_MIN_RAM_RESERVE_BYTES))
+        budget = 0
+        if any(t is not None for snapshot in snapshots for fields in snapshot[6:8]
+               for t in fields):
+            _, available = _poca_cpu_resources()
+            budget = 0 if available is None else min(512*1024**2, max(
+                0, available-POCA_PACKED_GROUP_CACHE_MIN_RAM_RESERVE_BYTES))
         gpu_source = None
         # No concurrent CUDA submissions during capture setup. Primary
         # staging also needs a comparable measured full eager workspace.
@@ -7389,8 +7396,17 @@ class _PocaDualPlanPrefetcher:
             previous = getattr(self.optimizer, "_bees_single_device_workspace", None)
             free, total = torch.cuda.mem_get_info(0)
             reserve, comparable = _poca_workspace_reserve(previous, shape, total)
-            room = min(2*1024**3, max(0, free-reserve))
-            if comparable and room >= len(local) * (BEES_OBSERVATION_SIZE * 4 + 4096):
+            # On Linux the caching allocator's unused device blocks can
+            # satisfy this same process's next allocation. Keep the full
+            # measured workspace reserve; never flush the cache for lookahead.
+            reusable = (max(0,torch.cuda.memory_reserved(0)-torch.cuda.memory_allocated(0))
+                        if sys.platform.startswith("linux") else 0)
+            room = max(0,free+reusable-reserve)
+            if not comparable:
+                self.primary_workspace_rejected += 1
+            elif room <= 0:
+                self.primary_headroom_rejected += 1
+            else:
                 if self.stream is None:
                     self.stream = torch.cuda.Stream(device=devices[0])
                 self.stream.wait_stream(torch.cuda.current_stream(devices[0]))
@@ -7405,6 +7421,7 @@ class _PocaDualPlanPrefetcher:
         for plan, snapshot in zip(plans, snapshots):
             if budget > used:
                 used += _poca_stage_dual_plan_cpu(plan, snapshot, budget-used)
+        rejection = None
         if gpu_source is not None:
             source, local, device, stream, room = gpu_source
             counts = source["groupmate_counts"][local]
@@ -7439,7 +7456,10 @@ class _PocaDualPlanPrefetcher:
                     plans[0]["primary_ready"] = ready
                 except torch.cuda.OutOfMemoryError:
                     stream.synchronize()
-        return plans, used
+                    rejection = "oom"
+            else:
+                rejection = "input"
+        return plans, used, rejection
 
     def consume(self, cache, indices, rows):
         import numpy as np
@@ -7448,7 +7468,9 @@ class _PocaDualPlanPrefetcher:
         if future is None:
             return None
         started = time.perf_counter()
-        plans, staged_bytes = future.result()
+        plans, staged_bytes, rejection = future.result()
+        self.primary_input_rejected += int(rejection == "input")
+        self.primary_oom += int(rejection == "oom")
         self.wait_seconds += time.perf_counter()-started
         selections = (indices[:-rows], indices[-rows:]) if rows else (indices,)
         if len(plans) != len(selections):
@@ -13784,6 +13806,10 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                             cache_metrics[metric] = int(stats[key])
                 except (AttributeError,RuntimeError,NotImplementedError):
                     pass
+        if diagnostics_enabled:
+            from bees_hub_live_metrics import completed_ppo_work, native_heap_sample
+            if completed_ppo_work()["completed_ppo_updates"] % 10 == 0:
+                cache_metrics.update(native_heap_sample())
         total_seconds = time.perf_counter() - update_started
         _record_poca_update_busy_seconds(total_seconds)
         publish_ppo_update(total_seconds, materialize_seconds,
@@ -14865,6 +14891,10 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             "secondary_plan_prefetch_wait_seconds": dual_prefetcher.wait_seconds if dual_prefetcher is not None else 0.0,
             "secondary_plan_prefetch_staged_bytes": dual_prefetcher.staged_bytes if dual_prefetcher is not None else 0,
             "primary_plan_prefetch_ready": dual_prefetcher.primary_ready if dual_prefetcher is not None else 0,
+            **({"primary_prefetch_workspace_rejected":dual_prefetcher.primary_workspace_rejected,
+                "primary_prefetch_headroom_rejected":dual_prefetcher.primary_headroom_rejected,
+                "primary_prefetch_input_rejected":dual_prefetcher.primary_input_rejected,
+                "primary_prefetch_oom":dual_prefetcher.primary_oom} if dual_prefetcher is not None else {}),
             "compact_observation_dense_bytes": (tensor_cache or {}).get("compact_observation_dense_bytes"),
             "compact_observation_packed_bytes": (tensor_cache or {}).get("compact_observation_packed_bytes"),
             "compact_observation_unique_rows": (tensor_cache or {}).get("compact_observation_unique_rows"),
