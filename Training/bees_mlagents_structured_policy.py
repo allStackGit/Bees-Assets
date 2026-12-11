@@ -729,7 +729,14 @@ if _PACKED_ATTENTION_TRITON:
             tl.store(Bias+group*LH+feature-SIZE,result,
                      (feature>=SIZE)&(feature<stride))
 
-    def _small_mlp_parameter_gradients(left,right,need_weight,need_bias,*,tile=16,warps=1):
+    @lru_cache(maxsize=8)
+    def _wide_weight_gradient_device(device):
+        if not torch.version.hip:
+            return False
+        props = torch.cuda.get_device_properties(device)
+        return getattr(props,"gcnArchName","").split(":")[0]=="gfx1201"
+
+    def _small_mlp_parameter_gradients(left,right,need_weight,need_bias,*,tile=None,warps=1):
         if not need_weight:
             return None,left.sum(dim=-2).float() if need_bias else None
         grouped = left.ndim==3
@@ -740,6 +747,20 @@ if _PACKED_ATTENTION_TRITON:
             right = right.to(torch.bfloat16)
             weight = (torch.bmm(left.transpose(1,2),right) if grouped else left.T@right).float()
             return weight,left.sum(dim=-2).float() if need_bias else None
+        # Halifax's gfx1201 qualification favors larger tiles for long,
+        # wide reductions. Keep the established geometry for short or
+        # narrow shapes and for other devices. Explicit tiles are used
+        # only by the standalone comparison benchmark.
+        if tile is None:
+            tile = 16
+            if (rows>=32768
+                    and (lh==64
+                         or (lh==48 and rh==48)
+                         or (groups==3 and lh==32 and rh in (24,32))
+                         or (rows>=65536 and ((lh==48 and rh==7)
+                                              or (lh==32 and rh==32))))
+                    and _wide_weight_gradient_device(left.device)):
+                tile,warps = 32,4
         # Split the long reduction dimension independently of the tiny
         # output matrix. Keep scratch bounded by roughly 256 output tiles.
         tiles = triton.cdiv(lh,tile)*triton.cdiv(rh,tile)

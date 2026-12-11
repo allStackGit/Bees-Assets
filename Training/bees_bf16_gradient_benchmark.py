@@ -1,7 +1,7 @@
 """Qualify BF16 weight-gradient implementations on the learner GPU.
 
-Run with training stopped. Production retains its existing 16x16 split
-geometry until measurements establish a better choice.
+Run with training stopped. Explicit tile settings keep comparisons
+independent of production's device-specific geometry selection.
 """
 from __future__ import annotations
 
@@ -38,7 +38,7 @@ def main():
         return weight,left.sum(dim=-2).float()
 
     def split(left,right):
-        return _small_mlp_parameter_gradients(left,right,True,True)
+        return _small_mlp_parameter_gradients(left,right,True,True,tile=16,warps=1)
 
     def split32_2(left,right):
         return _small_mlp_parameter_gradients(left,right,True,True,tile=32,warps=2)
