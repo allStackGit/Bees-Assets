@@ -337,6 +337,25 @@ class ReleaseStore {
         this.files.set(name+':'+info.sha256,filename);
         return record;
     }
+    reapUnservedArchives() {
+        // Only archives not advertised or registered by this coordinator are
+        // eligible. After a restart old unregistered archives cannot be served
+        // by archive(), and worker Git bundles can be rebuilt from source.
+        // Preserve recently generated archives and three rollback generations.
+        const protectedFiles=new Set(this.files.values());
+        const cutoff=Date.now()-7*24*60*60*1000;
+        const entries=fs.readdirSync(this.root,{withFileTypes:true})
+            .filter(item=>item.isFile()&&/^worker-[0-9a-f]{40}\.tar$/.test(item.name))
+            .map(item=>{
+                const file=path.join(this.root,item.name);
+                return {file,stat:fs.lstatSync(file)};
+            }).sort((a,b)=>b.stat.mtimeMs-a.stat.mtimeMs);
+        for(const {file,stat} of entries.slice(3)) {
+            if(protectedFiles.has(file)||stat.mtimeMs>=cutoff||
+                !stat.isFile()||fs.realpathSync(file)!==file)continue;
+            fs.unlinkSync(file);
+        }
+    }
     async refresh() {
         if(this.pending)return this.pending;
         const run=async()=>{
@@ -375,6 +394,10 @@ class ReleaseStore {
                     this.activeWorker=null;
                     this.failures.worker='Active worker archive: '+String(error.message||error).slice(0,210);
                 }
+            }
+            try {this.reapUnservedArchives();}
+            catch(error) {
+                console.warn('[hub-updates] Archive cleanup: '+String(error.message||error).slice(0,180));
             }
         };
         this.pending=run().finally(()=>{this.pending=null;});
