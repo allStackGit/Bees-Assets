@@ -1897,6 +1897,9 @@ def main():
         "--seed="+str(job["seed"]),
         "--no-graphics","--resume" if resume else "--force",
         *(["--bees-batch-inference"] if job["batch_inference"] else []),
+        # Capture one bounded diagnostic sample on the authoritative GPU
+        # learner only. The existing profiler then resumes async PPO.
+        *(["--bees-ppo-profile"] if job["device"]=="cuda" else []),
         *(["--bees-wan-actors",str(actor_slots),
             "--bees-wan-min-actors",str(collectors),
             "--bees-wan-broker-port",str(broker_port),

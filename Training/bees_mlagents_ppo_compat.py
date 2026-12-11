@@ -314,17 +314,47 @@ def _finish_poca_one_update_profile(profiler) -> None:
     try:
         profiler.__exit__(None, None, None)
         averages = profiler.key_averages(group_by_input_shape=True)
-        print(
+        report = [
             "[Bees PPO profile] top CUDA operators\n"
             + averages.table(sort_by="self_cuda_time_total", row_limit=30),
-            flush=True,
-        )
-        print(
             "[Bees PPO profile] top CPU operators\n"
             + averages.table(sort_by="self_cpu_time_total", row_limit=20),
-            flush=True,
-        )
-        print("[Bees PPO profile] sample complete", flush=True)
+        ]
+        # The operator table can aggregate several GPU launches into one
+        # CPU operator. Also report the actual device event names from
+        # this same capture, without saving an unbounded trace.
+        try:
+            from mlagents.torch_utils import torch
+            kernels = {}
+            for event in profiler.events():
+                if event.device_type != torch.autograd.DeviceType.CUDA:
+                    continue
+                duration = event.time_range.elapsed_us()
+                total, count = kernels.get(event.name, (0.0, 0))
+                kernels[event.name] = (total + duration, count + 1)
+            lines = ["[Bees PPO profile] top GPU device events (summed duration; may overlap)",
+                     "total_ms    calls    mean_us    event"]
+            for name, (total, count) in sorted(
+                    kernels.items(), key=lambda item: item[1][0], reverse=True)[:40]:
+                lines.append(f"{total/1000:9.3f} {count:8d} {total/count:10.3f}    {name}")
+            if not kernels:
+                lines.append("No GPU device events available from this capture.")
+            report.append("\n".join(lines))
+        except Exception as exc:
+            report.append(f"[Bees PPO profile] device event summary unavailable: {type(exc).__name__}: {exc}")
+        report.append("[Bees PPO profile] sample complete")
+        output = "\n\n".join(report) + "\n"
+        # Preserve the sample independently of the rotating/category-filtered
+        # learner console. The existing job export includes this text file.
+        root = os.environ.get("BEES_TRAINING_LOG_DIR")
+        if root:
+            try:
+                from pathlib import Path
+                destination = Path(root) / "ppo-operator-profile.txt"
+                destination.write_text(output, encoding="utf-8")
+            except OSError as exc:
+                print(f"[Bees PPO profile] report write failed: {exc}", flush=True)
+        print(output, end="", flush=True)
     except Exception as exc:
         print(
             "[Bees PPO profile] reporting failed: "
