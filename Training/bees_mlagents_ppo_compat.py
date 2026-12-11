@@ -6048,6 +6048,16 @@ def _poca_workspace_shape(cache, batch_size):
     }
 
 
+def _poca_workspace_covers(measured, current):
+    return (
+        current["batch_size"] <= measured["batch_size"]
+        and current["max_groupmates"] <= measured["max_groupmates"]
+        and bool(current["slot_limits"])
+        and all(value <= measured["slot_limits"].get(key, -1)
+                for key, value in current["slot_limits"].items())
+    )
+
+
 def _poca_workspace_reserve(previous, current, total_bytes):
     reserve = max(
         POCA_GPU_CACHE_MIN_RESERVE_BYTES,
@@ -6059,13 +6069,7 @@ def _poca_workspace_reserve(previous, current, total_bytes):
     # A previously observed workspace is not a universal bound. Only use
     # it to admit a group cache when the new batch has no larger structural
     # envelope; retain at least 50% measured workspace margin and 2 GiB.
-    comparable = (
-        current["batch_size"] <= previous["batch_size"]
-        and current["max_groupmates"] <= previous["max_groupmates"]
-        and bool(current["slot_limits"])
-        and all(value <= previous["slot_limits"].get(key, -1)
-                for key, value in current["slot_limits"].items())
-    )
+    comparable = _poca_workspace_covers(previous, current)
     reserve = max(reserve, int(1.5 * peak) + POCA_GPU_CACHE_MIN_RESERVE_BYTES)
     return reserve, comparable and peak > 0
 
@@ -7752,6 +7756,11 @@ def _select_poca_update_tensor_cache(
         continuous,discrete = gather("continuous"),gather("discrete")
         group_actions = [AgentAction(c,[d[...,i] for i in range(d.shape[-1])])
                          for c,d in zip(continuous,discrete)]
+        if dedup_plan is not None and not (cache["group_continuous"] or cache["group_discrete"]):
+            # The baseline consumes these exact immutable action targets.
+            # Preserve the original matrices instead of rebuilding them from
+            # their AgentAction branch views during every PPO minibatch.
+            dedup_plan["trajectory_action_tensors"] = (continuous, discrete)
     group_count = min(
         max_groupmates,
         max(
@@ -12086,10 +12095,11 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             # baseline projection; never restack their branch views.
             original = (dedup_plan.get("trajectory_action_tensors")
                         if dedup_plan is not None else None)
-            if (graph_plan is None and not torch.is_grad_enabled()
+            if (graph_plan is None
                     and tuple(self.action_spec.discrete_branches)==BEES_DISCRETE_BRANCHES
                     and original and len(original)==2
                     and all(t is not None and t.ndim==3 and t.is_contiguous()
+                            and not t.requires_grad
                             and t.device==reference_members[0][0].device
                             and t.shape[:2]==(len(obs),batch_size) for t in original)
                     and original[0].dtype==torch.float32
@@ -14975,8 +14985,13 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             if getattr(_POCA_UPDATE_CACHE_STATE, "dual_minibatches", 0)==0:
                 previous = getattr(self.optimizer, "_bees_single_device_workspace", None)
                 previous_peak = int(previous["peak_extra_bytes"]) if previous else 0
+                # A smaller subsequent buffer must not erase a previously
+                # measured larger envelope. Keep the actual dominating shape,
+                # never synthesize a larger unmeasured combination of maxima.
+                measured = (previous if previous and _poca_workspace_covers(previous, workspace_shape)
+                            else workspace_shape)
                 self.optimizer._bees_single_device_workspace = {
-                    **workspace_shape, "peak_extra_bytes": max(previous_peak, peak_workspace),
+                    **measured, "peak_extra_bytes": max(previous_peak, peak_workspace),
                 }
         # Optional BC runs after the normal optimizer barrier. Even in a
         # single-GPU job, completion must include its device work.
