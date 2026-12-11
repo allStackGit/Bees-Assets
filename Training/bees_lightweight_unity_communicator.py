@@ -1068,11 +1068,11 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0, ob
             self.inference_only_behaviors = frozenset()
             self.retained_behaviors = frozenset()
             self.cpu_mapping = None
-            if arena_count and local_cpu_mapping and sys.platform.startswith("linux"):
+            if arena_count and local_cpu_mapping and (os.name == "nt" or sys.platform.startswith("linux")):
                 from bees_arena_shared_actions import early_release_available
-                if early_release_available():
-                    # The same actor owns both inference and the mappings;
-                    # no IPC inference server or duplicate model is needed.
+                if os.name == "nt" or early_release_available():
+                    # CPU actors own their mappings directly. Windows keeps
+                    # the ordered RPC control reply (no POSIX futex/FIFO).
                     self.cpu_mapping = tempfile.TemporaryDirectory(prefix="bees-cpu-arenas-")
             self.observation_store = observation_store
             self.stored_behaviors = frozenset()
@@ -1094,13 +1094,25 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0, ob
             inference = os.environ.get("BEES_LOCAL_INFERENCE_DIRECTORY")
             reader, writer = ctx.Pipe(duplex=False)
             try:
-                if arena_count and (inference or self.cpu_mapping is not None) and sys.platform.startswith("linux"):
+                if arena_count and ((inference and sys.platform.startswith("linux"))
+                                    or self.cpu_mapping is not None):
                     from bees_arena_shared_actions import ActionMemory
                     directory = Path(inference).parent if inference else Path(self.cpu_mapping.name)
-                    memory = self.action_memory[worker_id] = ActionMemory.create(directory, arena_count)
-                    if self.observation_store is not None:
-                        for arena in range(arena_count):
-                            self.observation_store.offer_chunk((worker_id,arena),memory)
+                    try:
+                        memory = ActionMemory.create(directory, arena_count)
+                    except (OSError, MemoryError) as exc:
+                        if self.cpu_mapping is None:
+                            raise
+                        # A sparse mapping may be unavailable on a Windows
+                        # filesystem. Retain the existing lightweight RPC
+                        # transport for this player, not a dense file.
+                        print("[Bees CPU arenas] Shared mapping unavailable; using RPC: "
+                              + str(exc)[:300], flush=True)
+                    else:
+                        self.action_memory[worker_id] = memory
+                        if self.observation_store is not None:
+                            for arena in range(arena_count):
+                                self.observation_store.offer_chunk((worker_id,arena),memory)
             except BaseException:
                 self.retire_action_memory(worker_id)
                 reader.close()

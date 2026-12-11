@@ -1615,7 +1615,7 @@ def prepare_packed_inference(policy, observations, *, compact=False, graph_bucke
         if host_buffers is None:
             return torch.empty(size,dtype=dtype,device="cpu",pin_memory=pin)
         storage=host_buffers.get(name)
-        if storage is None or storage.numel()<size or storage.dtype!=dtype or storage.is_pinned()!=pin:
+        if storage is None or storage.numel()<size or storage.dtype!=dtype:
             capacity=1 << max(0,(size-1).bit_length()) if size else 1
             storage=torch.empty(capacity,dtype=dtype,device="cpu",pin_memory=pin)
             host_buffers[name]=storage
