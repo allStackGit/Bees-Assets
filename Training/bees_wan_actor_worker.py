@@ -3732,11 +3732,17 @@ class BrokerClient:
         self._traffic_lock = threading.Lock()
         self._traffic_run_id = os.environ.get(TRAINING_RUN_ID_ENV, "").strip()
         throughput_path = os.environ.get(THROUGHPUT_METRICS_ENV, "").strip()
-        self._traffic_state_path = (
-            Path(throughput_path).expanduser().resolve().with_name(NETWORK_TRAFFIC_STATE_FILE)
-            if throughput_path and self._traffic_run_id and self._traffic_enabled
-            else None
-        )
+        self._traffic_state_path = None
+        if throughput_path and self._traffic_run_id and self._traffic_enabled:
+            metrics_path = Path(throughput_path).expanduser().resolve()
+            # Local collector reports are siblings in the learner's artifact
+            # root. A single shared counter file mixes their independent
+            # HTTP clients, and restarting one collector inherits another's
+            # traffic. Keep the original filename for isolated WAN actors.
+            state_name = (metrics_path.stem + "-network-traffic.json"
+                          if os.environ.get("BEES_LOCAL_TRAJECTORY_UPLOAD") == "1"
+                          else NETWORK_TRAFFIC_STATE_FILE)
+            self._traffic_state_path = metrics_path.with_name(state_name)
         self._traffic_sent_bytes = 0
         self._traffic_received_bytes = 0
         self._traffic_last_sample_time = time.monotonic()
