@@ -245,6 +245,7 @@ class ReleaseStore {
         this.bootVersions={};
         this.pending=null;
         this.workerReleaseActivationReady=false;
+        this.activeWorker=null;
         this.beesPublication=new BeesPublication();
         fs.mkdirSync(this.root,{recursive:true,mode:0o700});
     }
@@ -285,6 +286,9 @@ class ReleaseStore {
             })).digest('hex'):releaseCommit;
         const previous=this.latest[name];
         if(previous?.version===version)return;
+        this.latest[name]=await this.buildRelease(name,repo,version,releaseCommit,sha);
+    }
+    async buildRelease(name,repo,version,releaseCommit,sha=releaseCommit) {
         const filename=path.join(this.root,name+'-'+version+'.tar');
         if(!fs.existsSync(filename)) {
             const temp=filename+'.'+process.pid+'.tmp';
@@ -327,7 +331,7 @@ class ReleaseStore {
         const record={component:name,version,source_commit:releaseCommit,
             sha256:info.sha256,bytes:info.bytes};
         this.files.set(name+':'+info.sha256,filename);
-        this.latest[name]=record;
+        return record;
     }
     async refresh() {
         if(this.pending)return this.pending;
@@ -356,11 +360,23 @@ class ReleaseStore {
                         String(error.message||error).slice(0,190);
                 }
             }
+            // Bootstrap clients may use the running generation while the
+            // normal updater continues to stage the newer pending release.
+            const active=this.bootVersions.worker;
+            if(active&&this.activeWorker?.source_commit!==active) {
+                try {
+                    this.activeWorker=worker?.source_commit===active?worker:
+                        await this.buildRelease('worker',this.sources.worker.path,active,active);
+                }catch(error) {
+                    this.activeWorker=null;
+                    this.failures.worker='Active worker archive: '+String(error.message||error).slice(0,210);
+                }
+            }
         };
         this.pending=run().finally(()=>{this.pending=null;});
         return this.pending;
     }
-    manifest(installedProjects,platform=null) {
+    manifest(installedProjects,platform=null,bootstrap=false) {
         const projects=new Set(installedProjects||[]);
         const components={};
         for(const [name,entry] of Object.entries(this.latest))
@@ -373,6 +389,8 @@ class ReleaseStore {
                         entry.source_commit===this.bootVersions.worker
                     :entry.source_commit===this.bootVersions[name],
             };
+        if(bootstrap&&!components.worker?.activation_ready&&this.activeWorker)
+            components.worker={...this.activeWorker,activation_ready:true};
         if(projects.has('bees')) {
             const bees=this.beesPublication.manifest(platform);
             if(bees)components.bees=bees;

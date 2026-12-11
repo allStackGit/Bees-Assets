@@ -1,5 +1,5 @@
-# One machine-local Hub agent for independent TinyBrains/Courier CPU collectors.
-# Run from elevated PowerShell. Original Bees actor installers are unchanged.
+# One machine-local Hub agent. Simulation runtimes are assigned by the Hub.
+# Run from elevated PowerShell. Existing native job owners are untouched.
 [CmdletBinding()]
 param(
     [ValidateSet('install','update','status')][string]$Command='install',
@@ -43,13 +43,16 @@ function Assert-TailnetIP([string]$Value) {
 }
 # Download immutable private software from Halifax after tailnet enrollment.
 # Initial installation never needs private-repository Git credentials.
-function Install-HubRelease([string]$Component,[string]$Name) {
+function Install-HubRelease([string]$Component,[string]$Name,[switch]$Bootstrap) {
     if($null -eq $Enrollment){throw 'Worker bootstrap must complete before downloading software.'}
     $destination=Join-Path $SourceRoot $Name
     $headers=@{ 'x-hub-agent-token'=[string]$Enrollment.agent_token }
     $base="http://$($HubTailnetIp):7149"
-    $manifest=Invoke-RestMethod -Uri "$base/api/hub/agent/releases?machine_id=$MachineId" -Headers $headers
-    $entry=$manifest.components.PSObject.Properties[$Component].Value
+    $query="machine_id=$MachineId"
+    if($Bootstrap){$query+="&bootstrap=1"}
+    $manifest=Invoke-RestMethod -Uri "$base/api/hub/agent/releases?$query" -Headers $headers
+    $property=$manifest.components.PSObject.Properties[$Component]
+    $entry=if($null -ne $property){$property.Value}else{$null}
     if($null -eq $entry -or $entry.activation_ready -ne $true){
         throw "Hub has not published an active $Component release."
     }
@@ -219,12 +222,22 @@ if($Command -eq 'install' -and $hasEnrollment -and $existing) {
     # Preserve machine token, running service and any native job ownership.
     $configFile=Join-Path $Private 'agent-service.json'
     $updater=Join-Path $InstallRoot 'Update\experiment_hub_worker_updater.js'
-    $serviceBinary=Join-Path $InstallRoot 'Binaries\Service\ExperimentHubWindowsService.exe'
     $service=Get-CimInstance -ClassName Win32_Service -Filter "Name='$ServiceName'"
-    if(-not $service -or
-        -not ([string]$service.PathName).StartsWith(
-            '"'+$serviceBinary+'" --service "',
-            [StringComparison]::OrdinalIgnoreCase) -or
+    $serviceCommand=if($service){[string]$service.PathName}else{''}
+    $serviceMatch=[regex]::Match($serviceCommand,'^"([^"]+)" --service "([^"]+)"$')
+    $serviceBinary=$serviceMatch.Groups[1].Value
+    $legacyBinary=Join-Path $InstallRoot 'Binaries\Service\ExperimentHubWindowsService.exe'
+    $versionedBase=Join-Path $InstallRoot 'Software\Binaries'
+    $versionedPattern='^'+[regex]::Escape($versionedBase+'\')+'([0-9a-f]{40})'+[regex]::Escape('\Service\ExperimentHubWindowsService.exe')+'$'
+    $versionedMatch=[regex]::Match($serviceBinary,$versionedPattern,[System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    $expectedTraining=Join-Path $SourceRoot 'Bees-Assets\Training'
+    if($versionedMatch.Success){
+        $expectedTraining=Join-Path $InstallRoot ('Software\Releases\worker\'+$versionedMatch.Groups[1].Value+'\Training')
+    }
+    if(-not $serviceMatch.Success -or
+        $serviceMatch.Groups[2].Value -ne $configFile -or
+        ($serviceBinary -ne $legacyBinary -and -not $versionedMatch.Success) -or
+        -not (Test-Path -LiteralPath $serviceBinary -PathType Leaf) -or
         -not (Test-Path -LiteralPath $configFile -PathType Leaf) -or
         -not (Test-Path -LiteralPath $updater -PathType Leaf)) {
         throw 'Existing worker installation is incomplete or belongs to another root. No changes were made.'
@@ -237,7 +250,8 @@ if($Command -eq 'install' -and $hasEnrollment -and $existing) {
     }
     if($configuration.Name -ne $ServiceName -or
         $configuration.EnvironmentFile -ne $EnvFile -or
-        $configuration.TrainingDirectory -ne (Join-Path $SourceRoot 'Bees-Assets\Training') -or
+        $configuration.TrainingDirectory -ne $expectedTraining -or
+        -not (Test-Path -LiteralPath $expectedTraining -PathType Container) -or
         $saved['EXPERIMENT_HUB_LOCAL_ROOT'] -ne $NativeRoot -or
         $saved['EXPERIMENT_HUB_AGENT_TOKEN'] -cnotmatch '^[0-9a-f]{64}$' -or
         -not (Test-Path -LiteralPath ([string]$configuration.NodePath) -PathType Leaf)) {
@@ -405,7 +419,7 @@ Service-Permissions $ServiceState
 Service-Permissions $CacheRoot
 # Python and uv are installed by the machine-local updater only when
 # a specific TinyBrains or Courier simulation is requested.
-$assets=if($Command -eq 'install'){Install-HubRelease 'worker' 'Bees-Assets'}
+$assets=if($Command -eq 'install'){Install-HubRelease 'worker' 'Bees-Assets' -Bootstrap}
     else {Join-Path $SourceRoot 'Bees-Assets'}
 $Training=Join-Path $assets 'Training'
 # Build both reviewed native owners locally; never download unpinned

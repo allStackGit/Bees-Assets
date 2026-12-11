@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Install/update one trusted, CPU-only Experiment Hub worker for TinyBrains
-# and/or Courier. Existing Bees workers and native Hub owners are untouched.
+# Install/update one trusted Experiment Hub worker. Simulation runtimes
+# are assigned by the Hub; existing native job owners are untouched.
 set -euo pipefail
 
 MODE=install
@@ -32,7 +32,7 @@ Usage: bash Training/experiment_hub_worker_install.sh [install|update|status|rep
 Run the file, follow the Tailscale sign-in link if prompted, and the worker
 enrolls automatically. No SSH tunnel, GitHub password, copied secrets, Hub
 registration form, or separate enrollment token.
-'HELP'
+HELP
 }
 if [[ ${1:-} == install || ${1:-} == update || ${1:-} == status || ${1:-} == repair-updater ]]; then
     MODE=$1; shift
@@ -183,11 +183,13 @@ fi
 # Immutable SHA-256-checked archives come only from the Hub release publisher.
 # Worker GitHub credentials are never needed.
 install_release() {
-    local component=$1 dest=$2 manifest version sha bytes archive actual stage
+    local component=$1 dest=$2 bootstrap=${3:-0} manifest version sha bytes archive actual stage
+    local query="machine_id=$MACHINE_ID"
+    if [[ "$bootstrap" == 1 ]]; then query+="&bootstrap=1"; fi
     manifest=$(curl --noproxy '*' -fsS --max-time 30 \
         -H "x-hub-agent-token: $TOKEN" \
-        "$HUB_URL/api/hub/agent/releases?machine_id=$MACHINE_ID")
-    read -r version sha bytes < <(printf '%s' "$manifest" | node -e '
+        "$HUB_URL/api/hub/agent/releases?$query")
+    if ! read -r version sha bytes < <(printf '%s' "$manifest" | node -e '
       let data="";process.stdin.on("data",x=>data+=x);
       process.stdin.on("end",()=>{
         const v=JSON.parse(data).components?.[process.argv[1]];
@@ -196,7 +198,10 @@ install_release() {
            !Number.isSafeInteger(v.bytes)||v.bytes<1||v.bytes>536870912)
           process.exitCode=1;
         else process.stdout.write(v.version+" "+v.sha256+" "+v.bytes+"\n");
-      });' "$component")
+      });' "$component"); then
+        echo "Published $component release is unavailable or not activation-ready. Check Hub software status." >&2
+        return 1
+    fi
     [[ "$version" =~ ^[0-9a-f]{40}$ && "$sha" =~ ^[0-9a-f]{64}$ &&
        "$bytes" =~ ^[0-9]+$ ]] ||
         { echo "Published $component release is unavailable." >&2; return 1; }
@@ -301,7 +306,7 @@ if [[ "$MODE" == repair-updater ]]; then
     exit 0
 fi
 if [[ "$MODE" == install ]]; then
-    install_release worker "$SRC/Bees-Assets"
+    install_release worker "$SRC/Bees-Assets" 1
 fi
 if [[ "$MODE" == install ]]; then
     [[ "$MACHINE_ID" =~ ^[a-z][a-z0-9_-]{0,47}$ && "$TOKEN" =~ ^[0-9a-f]{64}$ ]] ||

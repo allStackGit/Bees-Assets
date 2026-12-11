@@ -124,10 +124,12 @@ function createAgentServer(getHub,bindHost=AGENT_HOST,releases=null,bootstrapRoo
                 const hub=getHub();
                 hub.authenticateAgent(identity,req.headers['x-hub-agent-token']);
                 if(req.method==='GET'&&pathname==='/api/hub/agent/releases'&&
-                    keys.length===1&&Number(req.headers['content-length']||0)===0) {
+                    (keys.length===1||keys.length===2&&url.searchParams.get('bootstrap')==='1')&&
+                    Number(req.headers['content-length']||0)===0) {
                     const live=hub.agentReports.get(identity);
                     return respond(res,200,{
-                        components:releases.manifest(approvedReleaseProjects(hub,identity),live?.platform),
+                        components:releases.manifest(approvedReleaseProjects(hub,identity),live?.platform,
+                            url.searchParams.get('bootstrap')==='1'),
                         mode:hub.machineUpdatePolicy(identity),
                         agent_instance_id:live?.instance_id||null,
                         agent_preflight_passed:live?.native_preflight_passed===true,
