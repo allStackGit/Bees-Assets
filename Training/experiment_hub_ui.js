@@ -2533,10 +2533,20 @@ document.addEventListener('DOMContentLoaded', () => {
                     const density=resources.ram_mb>=4096?Math.min(8,Math.max(1,Math.floor(resources.cpus/2))):1;
                     const safeStart=Math.min(resources.cpus,Math.floor((resources.ram_mb-2048)/2048));
                     if(adaptive&&safeStart<1)throw Error('Adaptive actor requires sufficient CPU and RAM capacity.');
+                    const original=row._duplicatedWanActor;
+                    // Preserve the exact frozen initial layout until the
+                    // operator changes a capacity or device control.
+                    const same=original&&original.machine_id===machine_id&&
+                        original.envs===requested&&original.adaptive===adaptive&&
+                        original.cpus===resources.cpus&&original.ram_mb===resources.ram_mb&&
+                        original.gpu_count===resources.gpu_count;
                     return {
                         machine_id,resources,
-                        envs:adaptive?Math.min(requested,Math.max(1,Math.ceil(safeStart/density))):requested,
+                        envs:same?original.envs:adaptive?
+                            Math.min(requested,Math.max(1,Math.ceil(safeStart/density))):requested,
                         ...(adaptive?{auto_envs:true}:{}),
+                        ...(same&&Number.isSafeInteger(original.actor_processes)?
+                            {actor_processes:original.actor_processes}:{}),
                         device:gpu==='1'?'cuda':'cpu',
                     };
                 });
@@ -2589,6 +2599,101 @@ document.addEventListener('DOMContentLoaded', () => {
             row.remove();renderBeesWanGroup();
         });
         parent.append(row);
+        return row;
+    }
+    // Keep a requested machine visible during release activation, even
+    // if its current catalog is not eligible. Never substitute a host.
+    function wanMachineOptions(options,requested) {
+        if(requested&&!options.some(option=>option.value===requested)) {
+            const machine=state?.machines?.find(m=>m.id===requested);
+            const unavailable=new Option((machine?.name||requested)+' ('+requested+' · unavailable)',requested);
+            unavailable.disabled=true;
+            options.push(unavailable);
+        }
+        return options;
+    }
+    function duplicateBeesWanGroup(learner) {
+        selectTab('train');
+        try {
+            const bundle=learner.resource_bundle;
+            const members=(state.jobs||[]).filter(j=>bundle?.id&&j.resource_bundle?.id===bundle.id)
+                .sort((a,b)=>a.resource_bundle.index-b.resource_bundle.index);
+            const actors=members.slice(1);
+            if(members[0]?.id!==learner.id||learner.project_id!=='bees_native'||
+                !actors.length||actors.length>64||members.length!==bundle.size||
+                !members.every((j,i)=>j.resource_bundle.index===i+1&&j.resource_bundle.size===bundle.size)||
+                actors.some(j=>j.project_id!=='bees_rollout'||j.frozen_parameters?.learner_job_id!==learner.id))
+                throw Error('The original WAN group is incomplete; its allocation cannot be duplicated.');
+            const config=state.configurations.find(c=>c.id===learner.configuration_id&&
+                c.project_id==='bees_native'&&c.active!==false);
+            if(!config)throw Error('The original saved Design is no longer available. Select a saved Bees Design and reserve manually.');
+            const ids=members.map(j=>j.assigned_machine_id||j.continuation_machine_id);
+            if(ids.some(id=>!id)||new Set(ids).size!==members.length||
+                members.some(j=>!Number.isSafeInteger(j.resources?.cpus)||
+                    !Number.isSafeInteger(j.resources?.ram_mb)||!Number.isSafeInteger(j.resources?.gpu_count))||
+                actors.some(j=>!Number.isSafeInteger(j.frozen_parameters?.envs)))
+                throw Error('The original WAN machine or resource allocation is incomplete.');
+            const trainConfig=$('hub-job-configuration');
+            if(![...trainConfig.options].some(o=>o.value===config.id))
+                throw Error('The original Design is not available in Train.');
+            trainConfig.value=config.id;
+            for(const option of [...trainConfig.options])
+                if(option.value.startsWith('frozen-job:'))option.remove();
+            $('hub-job-run-name').value='';
+            $('hub-job-resources').value=JSON.stringify(learner.resources,null,2);
+            const preferred=$('hub-job-machine');
+            preferred.value=[...preferred.options].some(o=>o.value===ids[0])?ids[0]:'';
+            const predecessor=learner.continuation_of_job_id||learner.after_job_id;
+            const parent=state.jobs.find(j=>j.id===predecessor);
+            const parentSelect=$('hub-job-predecessor');
+            const reusable=parent?.capacity_released_at&&parent.assigned_machine_id===ids[0]&&
+                /^[a-f0-9]{64}$/.test(String(parent.checkpoint_model_sha256||''))&&
+                [...parentSelect.options].some(o=>o.value===predecessor);
+            parentSelect.value=reusable?predecessor:'';
+            jobMetricChoicesByProject.set(project,new Set(learner.metric_selection||[]));
+            saveView();
+            renderJobMetricSelection(true);
+            renderCurriculumChoice();
+            renderDistributedGroup();
+            beesWanGroupUi();
+            const owner=$('hub-bees-wan-learner');
+            $('hub-bees-wan-config').value=config.id;
+            $('hub-bees-wan-learner-cpus').value=learner.resources.cpus;
+            $('hub-bees-wan-learner-ram').value=learner.resources.ram_mb;
+            $('hub-bees-wan-learner-gpus').value=learner.resources.gpu_count;
+            $('hub-bees-wan-auto-gpus').checked=actors.some(j=>j.resources.gpu_count>0);
+            $('hub-bees-wan-actors').replaceChildren();
+            refreshSelectOptions(owner,wanMachineOptions([...owner.options].filter(o=>!o.disabled),ids[0]),true);
+            owner.value=ids[0];
+            for(const [index,actor] of actors.entries()) {
+                const row=addBeesWanActor(),p=actor.frozen_parameters,b=actor.resources;
+                const original={machine_id:ids[index+1],envs:p.envs,adaptive:p.auto_envs===true,
+                    cpus:b.cpus,ram_mb:b.ram_mb,gpu_count:b.gpu_count,actor_processes:p.actor_processes};
+                row._duplicatedWanActor=original;
+                const machine=row.querySelector('.hub-bees-wan-machine');
+                machine.append(...wanMachineOptions([],original.machine_id));
+                machine.value=original.machine_id;
+                row.querySelector('.hub-bees-wan-envs').value=original.envs;
+                row.querySelector('.hub-bees-wan-adaptive').checked=original.adaptive;
+                row.querySelector('.hub-bees-wan-cpus').value=original.cpus;
+                row.querySelector('.hub-bees-wan-ram').value=original.ram_mb;
+                row.querySelector('.hub-bees-wan-gpus').value=original.gpu_count;
+            }
+            renderBeesWanGroup();
+            const message='Duplicated WAN group '+bundle.id.slice(-8)+' into Train. No resources reserved or jobs started. '+
+                (config.revision!==learner.configuration_revision?
+                    'Design revision changed from '+learner.configuration_revision+' to '+config.revision+
+                    '; review the current saved Design before reserving. ':'')+
+                (predecessor&&!reusable?'Original predecessor is unavailable; select a verified checkpoint to continue. ':
+                    reusable?'Original predecessor selected; select a newer verified checkpoint if continuing the latest run. ':'')+
+                'Enter a run name and review the restored allocation.';
+            feedback('hub-job-message',message);
+            feedback('hub-bees-wan-result',message);
+            $('hub-bees-wan-group').scrollIntoView({block:'start'});
+        }catch(error){
+            feedback('hub-job-message',String(error.message||error));
+            feedback('hub-bees-wan-result',String(error.message||error));
+        }
     }
     function renderBeesWanGroup() {
         if(!beesWanUiReady)return;
@@ -2633,9 +2738,9 @@ document.addEventListener('DOMContentLoaded', () => {
         const learners=members.filter(machine=>!unavailable(machine,'bees_native'));
         const ramLabel=machine=>Number.isSafeInteger(machine.reported_available_ram_mb)
             ?' · '+machine.reported_available_ram_mb.toLocaleString()+' MiB available':'';
-        refreshSelectOptions(learner,learners.map(machine=>
-            new Option(machine.name+' ('+machine.id+ramLabel(machine)+')',machine.id)));
-        if(learners.some(machine=>machine.id===prior))learner.value=prior;
+        refreshSelectOptions(learner,wanMachineOptions(learners.map(machine=>
+            new Option(machine.name+' ('+machine.id+ramLabel(machine)+')',machine.id)),prior));
+        if(prior&&[...learner.options].some(option=>option.value===prior))learner.value=prior;
         const owner=learners.find(machine=>machine.id===learner.value);
         const actorUnavailable=machine=>{
             const reason=unavailable(machine,'bees_rollout');
@@ -2666,7 +2771,7 @@ document.addEventListener('DOMContentLoaded', () => {
         for(const row of $('hub-bees-wan-actors').children) {
             const input=row.querySelector('.hub-bees-wan-machine');
             const value=input.value;
-            refreshSelectOptions(input,actors.map(machine=>
+            refreshSelectOptions(input,wanMachineOptions(actors.map(machine=>
                 new Option(machine.name+' ('+machine.id+' · '+
                     (machine.agent_platform==='win32'
                         ?machine.design_catalog.bees_rollout.cuda_enabled
@@ -2674,8 +2779,8 @@ document.addEventListener('DOMContentLoaded', () => {
                         :'Linux')+' · '+
                     (machine.design_catalog.bees_rollout.wan_direct_host
                         ?'direct Tailnet':machine.design_catalog.bees_rollout.wan_forward_managed
-                        ?'managed SSH':'manual forward')+ramLabel(machine)+')',machine.id)));
-            if(actors.some(machine=>machine.id===value))input.value=value;
+                        ?'managed SSH':'manual forward')+ramLabel(machine)+')',machine.id)),value));
+            if(value&&[...input.options].some(option=>option.value===value))input.value=value;
         }
         $('hub-bees-wan-add').disabled=
             $('hub-bees-wan-actors').children.length>=64;
@@ -2825,6 +2930,8 @@ document.addEventListener('DOMContentLoaded', () => {
             const ready=members.filter(job=>job.status==='waiting_adapter'&&!job.dispatch_id&&
                 job.native_start_readiness?.eligible===true);
             const learner=members[0];
+            if(beesPanel&&complete&&elasticBees&&members.length>1)
+                row.append(button('Duplicate WAN group',()=>duplicateBeesWanGroup(learner)));
             const canStart=complete&&!unresolvedLaunch&&(elasticBees
                 ?ready.length>0&&(ready.includes(learner)||Boolean(learner.dispatch_id)&&
                     ['start_requested','launch_requested','running'].includes(learner.status))
@@ -9559,6 +9666,8 @@ document.addEventListener('DOMContentLoaded', () => {
                         feedback('hub-job-message',String(error.message||error));
                     }
                 }));
+            if(j.project_id==='bees_native'&&j.frozen_parameters?.wan_actors>0&&j.resource_bundle)
+                actions.append(button('Duplicate WAN group',()=>duplicateBeesWanGroup(j)));
             actions.append(button('Rename run',async()=>{
                 const entered=prompt('Run name (optional; blank restores the configuration name):',
                     j.run_name||'');
