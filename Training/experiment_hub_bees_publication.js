@@ -10,7 +10,8 @@ const crypto=require('node:crypto');
 const {privateKey,brokerPort}=require('./experiment_hub_bees_wan_identity');
 
 const HASH=/^[0-9a-f]{64}$/;
-const SHA=/^[0-9a-f]{40}$/;
+// Offline worker builds record git rev-parse --short=12, not a full commit ID.
+const SHA=/^[0-9a-f]{12,40}$/;
 const ID=/^[a-z][a-z0-9_-]{0,47}$/;
 const ARCHIVES={linux:['LinuxPlayer','rl-linux.zip'],win32:['WindowsPlayer','rl-windows.zip']};
 const MAX=16*1024**3;

@@ -21,7 +21,7 @@ COURIER_BRANCH=feat/hub-independent-courier-ppo-20261119
 usage() {
     cat <<'HELP'
 Usage: bash Training/experiment_hub_worker_install.sh [install|update|status|repair-updater]
-       [--root ABSOLUTE_PATH]
+       [--root ABSOLUTE_PATH] [--bees]
        [--machine-id EXISTING_HUB_MACHINE_ID]
        [--hub-tailnet-ip HALIFAX_TAILSCALE_IPV4]
        [--tinybrains-key EXISTING_PRIVATE_ROLLOUT_KEY]
@@ -404,6 +404,9 @@ if command -v loginctl >/dev/null 2>&1; then
 fi
 systemctl --user daemon-reload
 systemctl --user enable --now bees-experiment-hub-worker-update.timer
+if [[ "$BOOT_PROJECTS" == bees ]]; then
+    systemctl --user start --no-block bees-experiment-hub-worker-update.service
+fi
 
 echo "Worker prepared. No native experiment was started."
 echo "Project runtimes are installed separately by Experiment Hub when assigned."

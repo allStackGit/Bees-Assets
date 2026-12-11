@@ -641,10 +641,11 @@ function prepareBeesPython(root) {
     }catch(error){console.warn('Bees GPU inventory: '+error.message);}
     backends.push('cpu');
     for(const backend of backends) {
-        const venv=path.join(root,'Software','Venvs','bees','torch28-'+backend);
+        const venv=path.join(root,'Software','Venvs','bees','py31012-torch28-'+backend);
         const python=path.join(venv,windows?'Scripts/python.exe':'bin/python');
         const marker=path.join(venv,'.bees-runtime-v1');
-        const probe=['import torch, mlagents, mlagents_envs, numpy, onnxruntime, tensorboard, psutil',
+        const probe=['import sys, torch, mlagents, mlagents_envs, numpy, onnxruntime, tensorboard, psutil',
+            'assert sys.version_info[:3]==(3,10,12)',
             'assert torch.__version__.split("+")[0]=="2.8.0"',
             ...(backend==='cpu'?['assert torch.ones(16).sum().item()==16']:
                 [backend.startsWith('rocm')?'assert torch.version.hip':'assert torch.version.cuda',
@@ -652,7 +653,7 @@ function prepareBeesPython(root) {
         try {
             if(!fs.existsSync(marker)) {
                 fs.mkdirSync(path.dirname(venv),{recursive:true,mode:0o700});
-                if(!fs.existsSync(python))exec(uv,['venv','--python','3.10','--managed-python',venv],{env});
+                if(!fs.existsSync(python))exec(uv,['venv','--python','3.10.12','--managed-python',venv],{env});
                 exec(uv,['pip','install','--python',python,'--index-url',
                     'https://download.pytorch.org/whl/'+backend,'torch==2.8.0+'+backend],{env,timeout:1200000});
                 exec(uv,['pip','install','--python',python,'numpy==1.23.5','mlagents==1.1.0',
@@ -765,6 +766,8 @@ async function apply(root,envFile,previous,changes,confirmReplacement=null,rollo
             !ID.test(credential.learner_machine_id||'')||credential.learner_machine_id===localEnv.EXPERIMENT_HUB_MACHINE_ID||
             !Number.isInteger(credential.broker_port)||credential.broker_port<1||credential.broker_port>65535)
             throw Error('Invalid machine-authorized Bees enrollment.');
+        if(!isTailnetIPv4(new URL(localEnv.EXPERIMENT_HUB_URL).hostname))
+            throw Error('Automatically provisioned Bees actors require the actual Hub tailnet address.');
         const runtime=prepareBeesPython(root);
         const target=path.join(privateDir,'bees-rollout.key');
         if(fs.existsSync(target)) {
