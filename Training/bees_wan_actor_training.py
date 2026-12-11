@@ -460,7 +460,7 @@ class WanActorBroker:
             self._upload_buffered_body_bytes += length
             return True
 
-    def release_upload_body(self, length: int) -> None:
+    def release_upload_body(self, length: int, *, retained_bytes: int = 0) -> None:
         with self._condition:
             self._upload_buffered_body_bytes -= length
             self._condition.notify_all()
@@ -910,6 +910,7 @@ class WanActorBroker:
                         # before writing the response or testing the next
                         # upload's headroom. Otherwise the pressure hint
                         # counts the just-accepted reservation twice.
+                        retained_bytes = len(serialized_payload) if serialized_payload is not None else 0
                         del payload,serialized_payload
                         if decode_admission is not None:
                             broker.release_decode_admission(decode_admission)
@@ -918,7 +919,7 @@ class WanActorBroker:
                             broker._upload_decode_slots.release()
                             decoder_reserved = False
                         if body_reservation:
-                            broker.release_upload_body(body_reservation)
+                            broker.release_upload_body(body_reservation,retained_bytes=retained_bytes)
                             body_reservation = 0
                         if timings is None:
                             self._json({"status": "accepted", "trajectories": accepted})

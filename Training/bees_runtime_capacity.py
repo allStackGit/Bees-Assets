@@ -194,6 +194,13 @@ class ExperiencePoolMemory:
             return None
         return cls(limit, available)
 
+    def account_retained(self, size):
+        # The caller holds the broker admission lock. A receipt must not
+        # create new apparent headroom before the cached OS measurement
+        # catches up. A later sample replaces (rather than compounds) this
+        # conservative debit, including any already-drained experience.
+        self.available = max(0, self.available-int(size))
+
     def sample(self):
         import time
         now = time.monotonic()

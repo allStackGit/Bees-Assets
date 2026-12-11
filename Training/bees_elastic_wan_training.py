@@ -1518,6 +1518,14 @@ class ElasticWanBroker(base.WanActorBroker):
                 self._condition.wait(min(0.25, remaining))
             return False
 
+    def release_upload_body(self, length, *, retained_bytes=0):
+        with self._condition:
+            if self._pool_memory is not None and retained_bytes:
+                # Transfer the outstanding reservation into conservatively
+                # accounted resident experience until the next OS sample.
+                self._pool_memory.account_retained(retained_bytes)
+            super().release_upload_body(length,retained_bytes=retained_bytes)
+
     def upload_admission_failure(self, incoming_steps=0) -> Optional[str]:
         with self._condition:
             if self._closed:
