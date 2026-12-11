@@ -242,6 +242,9 @@ function createBeesAdapters(approvedBeesRelease) {
             'EXPERIMENT_HUB_BEES_WAN_SSH_IDENTITY_FILE',
             'EXPERIMENT_HUB_BEES_WAN_SSH_KNOWN_HOSTS_FILE',
             'EXPERIMENT_HUB_BEES_WAN_LEARNER_MACHINE'];
+        const directIp=process.env.EXPERIMENT_HUB_BEES_WAN_DIRECT_IP;
+        const directLearner=process.env.EXPERIMENT_HUB_BEES_WAN_DIRECT_LEARNER;
+        if(Boolean(directIp)!==Boolean(directLearner))throw Error('Incomplete Bees direct broker configuration');
         const sshEnabled=sshKeys.some(key=>process.env[key]!==undefined);
         if(sshEnabled&&sshKeys.some(key=>!process.env[key]))
             throw Error('Bees managed WAN SSH forwarding needs all five locally enrolled learner and credential settings.');
@@ -261,6 +264,8 @@ function createBeesAdapters(approvedBeesRelease) {
             ...beesTrainingArchive(),
             enableWindowsCuda:process.platform==='win32'&&
                 process.env.EXPERIMENT_HUB_BEES_WAN_CUDA==='1',
+            enableLinuxRocm:process.env.EXPERIMENT_HUB_BEES_WAN_ROCM!=='0',
+            directForward:directIp?{tailnetIp:directIp,learnerMachineId:directLearner}:null,
             sshForward:sshEnabled?{
                 learnerMachineId:required('EXPERIMENT_HUB_BEES_WAN_LEARNER_MACHINE'),
                 tailnetIp:required('EXPERIMENT_HUB_BEES_WAN_SSH_TAILNET_IP'),

@@ -49,7 +49,7 @@ SSH_FIELDS = {
 
 def inspect_forward(job: dict) -> dict | None:
     plan = job.get("ssh_forward")
-    if job["schema_version"] == 1:
+    if job["schema_version"] in (1, 3):
         return None
     if job["schema_version"] != 2 or not isinstance(plan, dict) or (
         set(plan) != SSH_FIELDS
@@ -200,9 +200,15 @@ def inspect_job(filename: Path) -> dict:
         job.get("schema_version") == 1 and set(job) != expected
     ) or (
         job.get("schema_version") == 2 and set(job) != expected | {"ssh_forward"}
-    ) or job.get("schema_version") not in (1, 2):
+    ) or (
+        job.get("schema_version") == 3 and set(job) != expected | {"tailnet_host"}
+    ) or job.get("schema_version") not in (1, 2, 3):
         raise ValueError("Unexpected Bees remote job schema.")
     inspect_forward(job)
+    if job['schema_version'] == 3:
+        host = ipaddress.ip_address(job['tailnet_host'])
+        if str(host) != job['tailnet_host'] or host not in ipaddress.ip_network('100.64.0.0/10'):
+            raise ValueError('Invalid direct tailnet broker address.')
     for field in ("job_id", "learner_job_id", "lineage_root_id"):
         item = job[field]
         if not isinstance(item, str) or str(uuid.UUID(item)) != item:
@@ -461,7 +467,7 @@ def main(argv=None) -> int:
             "--envs", str(initial_envs),
             "--env-capacity", str(env_capacity),
             "--actors", str(job.get("actor_processes", 1)),
-            "--broker-host", "127.0.0.1",
+            "--broker-host", job.get("tailnet_host", "127.0.0.1"),
             "--broker-port", str(job["broker_port"]),
             "--env", str(live_binary),
             "--auth-token-file", job["auth_token_file"],
@@ -474,6 +480,9 @@ def main(argv=None) -> int:
             actor_argv.extend(["--upload-workers",str(min(4,job["cpu_quota"]))])
         else:
             actor_argv.extend(["--torch-threads",str(job["torch_threads"])])
+        if job['schema_version'] == 3:
+            from bees_elastic_wan_actor_worker import main as run_actor
+            return run_actor(actor_argv)
         managed = inspect_forward(job)
         if managed is not None:
             return owned_forward(job, managed, actor_argv)

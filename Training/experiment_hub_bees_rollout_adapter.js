@@ -43,7 +43,7 @@ function createBeesRolloutAdapter({
     projectRoot,pythonPath,workerExecutable,artifactRoot,
     keyPath,forwardPort,sshForward=null,releaseManifestPath=null,
     runtimeArchive=null,runtimeSha256=null,runtimeVersion=null,runtimeBuildId=null,
-    enableWindowsCuda=false,
+    enableWindowsCuda=false,enableLinuxRocm=true,directForward=null,
 }) {
     if(!['linux','win32'].includes(process.platform))
         throw Error('Bees WAN remote actors require Linux or Windows native supervision.');
@@ -69,6 +69,15 @@ function createBeesRolloutAdapter({
     // Machine operator owns SSH enrollment; no Hub job can select remote
     // peers, credentials, transport flags, broker ports, or executable.
     let approvedForward=null;
+    if(typeof enableLinuxRocm!=='boolean')throw Error('Invalid ROCm capability');
+    let approvedDirect=null;
+    if(directForward!==null){
+        if(sshForward!==null||!directForward||
+            !/^[a-z][a-z0-9_-]{0,47}$/.test(String(directForward.learnerMachineId||''))||
+            !TAILNET.test(String(directForward.tailnetIp||''))||
+            directForward.tailnetIp.split('.').some(x=>Number(x)>255))throw Error('Invalid direct tailnet broker');
+        approvedDirect=Object.freeze({learner_machine_id:directForward.learnerMachineId,tailnet_ip:directForward.tailnetIp});
+    }
     if(sshForward!==null) {
         if(!sshForward||typeof sshForward!=='object'||Array.isArray(sshForward)||
             Object.keys(sshForward).some(k=>![
@@ -183,20 +192,20 @@ function createBeesRolloutAdapter({
             trainer_sha256:approved.trainer_sha256,
             runtime_version:approved.runtime_version,
             wan_key_fingerprint:approved.wan_key_fingerprint,
-            wan_forward_managed:Boolean(approvedForward),
+            wan_forward_managed:Boolean(approvedForward||approvedDirect),
             cuda_enabled:enableWindowsCuda,
-            ...(approvedForward?{
-                wan_target_machine_id:approvedForward.learner_machine_id,
+            ...((approvedForward||approvedDirect)?{
+                wan_target_machine_id:(approvedForward||approvedDirect).learner_machine_id,
             }:{}),
         }},
         bees_rollout_versions:{...approved},
-        gpu_verify_args(parameters,context) {
+        ...(process.platform==='linux'&&enableLinuxRocm?{gpu_verify_args(parameters,context) {
             if(process.platform!=='linux'||parameters?.device!=='cuda'||
                 !PCI.test(String(context?.gpu_pci_address||'')))
                 throw Error('Bees remote ROCm actor requires one exclusive physical GPU lease.');
             return ['-B',path.join(__dirname,'experiment_hub_tinybrains_rocm_verify.py'),
                 context.gpu_pci_address];
-        },
+        }}:{}),
         args(parameters,context) {
             if(!parameters||typeof parameters!=='object'||Array.isArray(parameters)||
                 Object.keys(parameters).some(key=>![
@@ -228,7 +237,7 @@ function createBeesRolloutAdapter({
                         (process.platform==='win32'
                             ?!enableWindowsCuda||
                                 !CUDA_UUID.test(String(context.gpu_cuda_uuid||''))
-                            :context.gpu_cuda_uuid!==undefined)
+                            :!enableLinuxRocm||context.gpu_cuda_uuid!==undefined)
                     :context.gpu_pci_address!==undefined||
                         context.gpu_cuda_uuid!==undefined||
                         context.gpu_pci_addresses!==undefined))
@@ -260,7 +269,7 @@ function createBeesRolloutAdapter({
                 process.platform!=='win32'&&(fs.statSync(root).mode&0o077))
                 throw Error('Bees remote job artifact owner must be private and unredirected.');
             const job={
-                schema_version:approvedForward?2:1,job_id:context.job_id,
+                schema_version:approvedDirect?3:approvedForward?2:1,job_id:context.job_id,
                 learner_job_id:parameters.learner_job_id,
                 lineage_root_id:parameters.lineage_root_id,
                 slot:parameters.slot,
@@ -292,6 +301,7 @@ function createBeesRolloutAdapter({
                 auth_token_fingerprint:secret.fingerprint,
                 broker_port:tunnelPort,
                 ...(approvedForward?{ssh_forward:approvedForward}:{}),
+                ...(approvedDirect?{tailnet_host:approvedDirect.tailnet_ip}:{}),
             };
             const frozen=path.join(root,'job.json');
             fs.writeFileSync(frozen,JSON.stringify(job,null,2)+'\n',{
