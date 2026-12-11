@@ -286,7 +286,11 @@ class ReleaseStore {
             })).digest('hex'):releaseCommit;
         const previous=this.latest[name];
         if(previous?.version===version)return;
-        this.latest[name]=await this.buildRelease(name,repo,version,releaseCommit,sha);
+        const record=await this.buildRelease(name,repo,version,releaseCommit,sha);
+        // A previous generation's approval must never leak onto newly
+        // published bytes while the next activation check is outstanding.
+        if(name==='worker')this.workerReleaseActivationReady=false;
+        this.latest[name]=record;
     }
     async buildRelease(name,repo,version,releaseCommit,sha=releaseCommit) {
         const filename=path.join(this.root,name+'-'+version+'.tar');
