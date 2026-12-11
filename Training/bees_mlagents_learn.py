@@ -832,7 +832,8 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
         with torch.cuda.device(device):
             cache = getattr(manager, "_bees_remote_graph_cache", None)
             if cache is None:
-                cache = manager._bees_remote_graph_cache = _InferenceGraphCache(torch)
+                cache = manager._bees_remote_graph_cache = _InferenceGraphCache(
+                    torch, remote=os.environ.get("BEES_HUB_REMOTE_LEASE") == "1")
             if not cache.enabled:
                 return _evaluate_structured_inference(policy, decisions, ids)
             cache.stream.wait_stream(torch.cuda.current_stream(device))

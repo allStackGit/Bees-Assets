@@ -369,9 +369,10 @@ def run_group(args: Any) -> int:
         state_root = Path(state_directory.name)
         # One visible accelerator has one model/inference owner, not one
         # CUDA context and policy copy per independent Unity actor.
-        shared_gpu = args.torch_device.lower() == "cuda" and args.broker_host in (
-            "127.0.0.1", "localhost", "::1",
-        )
+        # The inference endpoint is machine-local regardless of where
+        # the authenticated learner broker lives. All siblings use the
+        # exact same leased device and immutable policy identities.
+        shared_gpu = args.torch_device.lower() == "cuda"
         inference_directory = None
         if shared_gpu:
             inference_directory = state_root / "inference"
@@ -429,6 +430,7 @@ def run_group(args: Any) -> int:
                     worker.LOCAL_INFERENCE_ENV: str(inference_directory),
                     "CUDA_VISIBLE_DEVICES": "", "HIP_VISIBLE_DEVICES": "",
                     "ROCR_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": "1",
+                    "BEES_PACKED_ATTENTION_TRITON": "0",
                     "BEES_REMOTE_SHARED_INFERENCE_METRICS": str(inference_directory / "metrics.json"),
                     "MKL_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1",
                 })

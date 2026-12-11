@@ -871,13 +871,33 @@ def _wait_inference_event(event):
         delay = min(0.0001,delay*2)
 
 
+def _remote_inference_limits(total, free, compute_units, *, concurrent):
+    """Budget captures against actual free VRAM and physical GPU size.
+
+    Remote devices may also own the desktop. Do not extrapolate the
+    four-lane, 32-GiB learner-host allocation to a small graphics card.
+    """
+    gib = 1024**3
+    lanes = (min(4, max(1, free // (4*gib)), max(1, compute_units // 24))
+             if concurrent else 1)
+    min_free = max(512*1024**2, total//8)
+    # Keep at least half of currently free VRAM for policy/workspace,
+    # allocator slack and graphics; a graph cache never owns the whole GPU.
+    budget = max(0, min(24*gib, total*3//4, free//2, free-min_free))
+    if not concurrent:
+        budget = min(budget, 4*gib, total//8)
+    entries = min(384 if concurrent else 64, max(8, budget//(64*1024**2)))
+    return lanes, budget, min_free, entries
+
+
 class _InferenceGraphCache:
     """Bounded replay cache for immutable feed-forward actors on the inference GPU."""
-    def __init__(self, torch, *, overflow=False, concurrent=False):
+    def __init__(self, torch, *, overflow=False, concurrent=False, remote=False):
         self.torch = torch
         self.overflow = overflow
-        _,total = torch.cuda.mem_get_info()
+        free,total = torch.cuda.mem_get_info()
         lanes = min(4,max(1,total//(4*1024**3))) if concurrent and not overflow else 1
+        self.remote = remote and not overflow
         self.dedicated = concurrent and not overflow
         self.max_entries = 24 if overflow else 384 if self.dedicated else 64
         # A dedicated inference GPU can spend most of its VRAM on
@@ -887,6 +907,10 @@ class _InferenceGraphCache:
                              min(4096*1024**2,total//8))
         self.min_free = max(512*1024**2,total//8) if self.dedicated else (
             (1024 if overflow else 512)*1024**2)
+        if self.remote:
+            props = torch.cuda.get_device_properties(torch.cuda.current_device())
+            lanes, self.max_reserved, self.min_free, self.max_entries = _remote_inference_limits(
+                total, free, props.multi_processor_count, concurrent=self.dedicated)
         if self.dedicated and os.environ.get("BEES_PRIMARY_INFERENCE_GPU_LOCK"):
             # Reserve capacity before capturing graphs, not by evicting
             # useful graphs on each frozen-critic request. Inference keeps
@@ -915,7 +939,7 @@ class _InferenceGraphCache:
         self.output_slots = queue.SimpleQueue()
         for _ in range(max(4, 4*len(self.streams))):
             self.output_slots.put({})
-        self.enabled = True
+        self.enabled = not self.remote or self.max_reserved > 0
         self.captures = self.replays = self.eager = self.failures = 0
         self.snapshot_reuses = 0
         self.evictions = self.memory_skips = self.admission_skips = 0
@@ -1212,7 +1236,21 @@ class _InferenceGraphCache:
             with torch.cuda.graph(graph,stream=self.stream,capture_error_mode="thread_local"):
                 output = forward(packed,masks)
         except torch.cuda.OutOfMemoryError:
-            raise
+            if not self.remote or torch.cuda.is_current_stream_capturing():
+                raise
+            # Admission occurs only after all outstanding owner work has
+            # retired. Discard optional graph pools, not policy weights.
+            del graph
+            self.failures += 1
+            self.enabled = False
+            self.synchronize()
+            self.entries.clear()
+            self.candidates.clear()
+            self.layout_choices.clear()
+            torch.cuda.empty_cache()
+            print("[Bees remote inference] Graph capture exhausted VRAM; using eager inference.", flush=True)
+            self.eager += 1
+            return forward(packed,masks),None
         except RuntimeError as exc:
             message = str(exc).lower()
             if not any(word in message for word in ("captur","graph","not permitted")):
@@ -1670,7 +1708,13 @@ def run_local_inference_owner(directory: Path) -> int:
     shared_primary = bool(os.environ.get("BEES_PRIMARY_INFERENCE_GPU_LOCK"))
     # Both owners can replay. The borrower retains smaller, admission-
     # bounded graph pools and never executes outside its learner-priority lock.
-    graph_cache = _InferenceGraphCache(torch,overflow=overflow,concurrent=not overflow)
+    graph_cache = _InferenceGraphCache(torch,overflow=overflow,concurrent=not overflow,
+                                       remote=remote_group)
+    if remote_group:
+        print("[Bees remote inference] "
+              f"streams={len(graph_cache.streams)} graph_entries={graph_cache.max_entries} "
+              f"graph_budget_mib={graph_cache.max_reserved//(1024**2)} "
+              f"min_free_mib={graph_cache.min_free//(1024**2)}", flush=True)
     address, family, key = local_inference_endpoint(directory)
     listener = Listener(address, family=family, backlog=16, authkey=key)
 
@@ -2062,6 +2106,7 @@ def run_local_inference_owner(directory: Path) -> int:
             "graph_budget_bytes": graph_cache.max_reserved,
             "graph_min_free_bytes": graph_cache.min_free,
             "graph_entry_limit": graph_cache.max_entries,
+            "inference_streams": len(graph_cache.streams),
             "graph_candidate_entries": len(graph_cache.candidates),
             "graph_memory_skips": graph_cache.memory_skips,
             "graph_admission_skips": graph_cache.admission_skips,

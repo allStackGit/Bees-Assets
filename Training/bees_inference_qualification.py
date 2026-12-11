@@ -196,7 +196,7 @@ def group_run(root, fixture, mode, clients, count, iterations):
                 "--local-inference-owner", str(owner_dir),
             ], env=owner_env)
             deadline = time.monotonic() + 90
-            while not (owner_dir / "inference.sock").exists():
+            while not (owner_dir / "ready").is_file():
                 if owner.poll() is not None or time.monotonic() >= deadline:
                     raise RuntimeError("Shared inference owner failed qualification startup.")
                 time.sleep(0.1)
