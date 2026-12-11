@@ -17,9 +17,12 @@ namespace Assets.Scripts.UI_Components
         private static readonly Vector2 ButtonSize = new Vector2(76f, 28f);
         private static readonly Vector2 ButtonPosition = new Vector2(-12f, 12f);
 
-        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
         private static void Install()
         {
+            if (global::RlOneVsOneTrainingBootstrap.IsHeadlessTrainingRuntime)
+                return;
+
             GameObject host = new GameObject("Mission Summary Next Button Layout Guard");
             DontDestroyOnLoad(host);
             host.AddComponent<MissionSummaryNextButtonLayoutGuard>();

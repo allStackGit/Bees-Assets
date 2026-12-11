@@ -30,6 +30,9 @@ namespace Assets.Scripts.UIComponents
 
         private static void HandleSceneLoaded(UnityEngine.SceneManagement.Scene scene, LoadSceneMode mode)
         {
+            if (global::RlOneVsOneTrainingBootstrap.IsHeadlessTrainingRuntime)
+                return;
+
             GameObject[] roots = scene.GetRootGameObjects();
             for (int i = 0; i < roots.Length; i++)
             {

@@ -10,9 +10,12 @@ namespace Assets.Scripts.UI_Components
         private const float ScanInterval = 0.1f;
         private float _nextScan;
 
-        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
         private static void Install()
         {
+            if (global::RlOneVsOneTrainingBootstrap.IsHeadlessTrainingRuntime)
+                return;
+
             GameObject host = new GameObject("UI Sizing Compatibility Guard");
             DontDestroyOnLoad(host);
             host.AddComponent<UiSizingCompatibilityGuard>();

@@ -51,9 +51,12 @@ namespace Assets.Scripts.UIComponents
         private int _capturedScreenWidth = -1;
         private int _capturedScreenHeight = -1;
 
-        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
         private static void Install()
         {
+            if (global::RlOneVsOneTrainingBootstrap.IsHeadlessTrainingRuntime)
+                return;
+
             if (GameObject.Find("Initial Design Regression Guard") != null)
             {
                 return;

@@ -41,6 +41,9 @@ namespace Assets.Scripts.UI_Components
 
         private static void HandleSceneLoaded(UnityEngine.SceneManagement.Scene scene, LoadSceneMode mode)
         {
+            if (global::RlOneVsOneTrainingBootstrap.IsHeadlessTrainingRuntime)
+                return;
+
             foreach (GameObject root in scene.GetRootGameObjects())
             {
                 Canvas[] canvases = root.GetComponentsInChildren<Canvas>(true);

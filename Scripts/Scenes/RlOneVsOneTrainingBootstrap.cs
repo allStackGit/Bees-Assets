@@ -488,6 +488,10 @@ internal static class RlOneVsOneTrainingBootstrap
     /// also treated as headless. Editor tests remain on the visible-training path regardless of how
     /// the Editor process itself was launched.
     /// </summary>
+    internal static bool IsHeadlessTrainingRuntime =>
+        !ShouldRenderTraining(Application.isEditor, Application.isBatchMode, SystemInfo.graphicsDeviceType) &&
+        IsDedicatedTrainingRuntime;
+
     internal static bool ShouldRenderTraining(bool isEditor, bool isBatchMode, GraphicsDeviceType graphicsDeviceType)
     {
         if (isEditor)
@@ -744,6 +748,11 @@ internal static class RlOneVsOneTrainingBootstrap
         stage.OverrideHumanShipTypes = new List<ConfigData.ShipTypes>(options.HumanShipTypes);
 
         Debug.Log($"RL training configuration {options.Describe()}");
+
+        // The owned scheduler already performs confinement. Headless
+        // players have no camera to maintain.
+        if (!stage.IsRendering && RlOneVsOneMultiArenaBootstrap.UsesOwnedArenas(stage))
+            return;
 
         RlOneVsOneTrainingRuntimeGuard guard = stage.GetComponent<RlOneVsOneTrainingRuntimeGuard>();
         if (guard == null)

@@ -9,9 +9,12 @@ namespace Assets.Scripts.Scenes
     {
         private Stage _stage;
 
-        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
         private static void Install()
         {
+            if (global::RlOneVsOneTrainingBootstrap.IsHeadlessTrainingRuntime)
+                return;
+
             GameObject host = new GameObject("Campaign Camera Follow Guard");
             DontDestroyOnLoad(host);
             host.AddComponent<CampaignCameraFollowGuard>();

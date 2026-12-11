@@ -61,6 +61,14 @@ internal sealed class RlOneVsOneMultiArenaBootstrap : MonoBehaviour
         // engine frame callbacks over ready arena work, not extra ticks.
         bootstrap._amortizePlayerLoop = protocol == 1f && !Application.isEditor &&
             Application.isBatchMode && stage.Levels.Count > 1;
+        if (!stage.IsRendering)
+        {
+            // Level.Update already yields to the owned clock. Unregister
+            // that empty Unity callback; the scheduler calls gameplay
+            // updates directly and the Level GameObjects remain active.
+            foreach (Level level in stage.Levels)
+                level.enabled = false;
+        }
         Debug.Log(protocol == 1f
             ? "Bees independent tagged arena transport enabled."
             : "Bees independent arena scheduler enabled.");
@@ -143,6 +151,7 @@ internal sealed class RlOneVsOneMultiArenaBootstrap : MonoBehaviour
         RlTrainingStageProfile.Tick();
         if (_scheduler != null)
         {
+            using var schedulerProfile = RlTrainingStageProfile.Measure(RlTrainingStageProfile.Stage.OwnedScheduler);
             try
             {
                 // Preserve the original two-pass pump for other runtimes.
@@ -268,6 +277,8 @@ internal sealed class RlOneVsOneMultiArenaBootstrap : MonoBehaviour
 
     private void FixedUpdate()
     {
+        if (_scheduler != null)
+            return; // All owned worlds are confined inside the scheduler.
         using var profile = RlTrainingStageProfile.Measure(RlTrainingStageProfile.Stage.ArenaConfinement);
         if (!_applied || _stage == null || !RlOneVsOneTrainingBootstrap.IsActiveFor(_stage))
         {
@@ -766,15 +777,19 @@ internal static class RlTrainingStageProfile
     {
         Observations, ActionMask, Actions, AgentFixedUpdate, LevelUpdate, EpisodeUpdate,
         ShipFixedUpdate, TurretFixedUpdate, ProjectileFixedUpdate, ProjectileNearMiss, ArenaConfinement,
-        PhysicsStep, FixedScripts, UpdateScripts, LateScripts
+        PhysicsStep, FixedScripts, UpdateScripts, LateScripts,
+        OwnedScheduler, OwnedPhysics, OwnedFixedScripts
     }
     private static readonly string[] Names =
     {
         "observations", "action_mask", "actions", "agent_fixed_update", "level_update", "episode_update",
         "ship_fixed_update", "turret_fixed_update", "projectile_fixed_update", "projectile_near_miss", "arena_confinement",
-        "physics_step", "fixed_scripts", "update_scripts", "late_scripts"
+        "physics_step", "fixed_scripts", "update_scripts", "late_scripts",
+        "owned_scheduler", "owned_physics", "owned_fixed_scripts"
     };
     private const int FirstLoopStage = (int)Stage.PhysicsStep;
+    private const int LastLoopStage = (int)Stage.LateScripts;
+    private const int FirstOwnedStage = (int)Stage.OwnedScheduler;
     private static readonly long[] Ticks = new long[Names.Length];
     private static readonly long[] Calls = new long[Names.Length];
     private static readonly long[] LoopStarted = new long[Names.Length];
@@ -950,16 +965,27 @@ internal static class RlTrainingStageProfile
     {
         private readonly int _stage;
         private readonly long _started;
+        private readonly long _cpuStarted;
         internal Scope(Stage stage)
         {
             _stage = (int)stage;
             _started = string.IsNullOrEmpty(Root) ? 0 : System.Diagnostics.Stopwatch.GetTimestamp();
+            _cpuStarted = _started != 0 && _stage >= FirstOwnedStage && _threadCpuAvailable
+                ? ThreadCpuNanoseconds() : -1;
         }
         public void Dispose()
         {
             if (_started == 0) return;
             Ticks[_stage] += System.Diagnostics.Stopwatch.GetTimestamp() - _started;
             Calls[_stage]++;
+            if (_cpuStarted >= 0 && _threadCpuAvailable)
+            {
+                long ended = ThreadCpuNanoseconds();
+                if (ended >= _cpuStarted)
+                    LoopCpuNanoseconds[_stage] += ended - _cpuStarted;
+                else
+                    _threadCpuAvailable = false;
+            }
         }
     }
 
@@ -977,11 +1003,26 @@ internal static class RlTrainingStageProfile
             var values = new Dictionary<string, object>();
             for (int i = 0; i < Names.Length; i++)
             {
-                if (i >= FirstLoopStage && !LoopInstalled[i]) continue;
+                if (i >= FirstLoopStage && i <= LastLoopStage && !LoopInstalled[i]) continue;
+                if (i >= FirstOwnedStage && Calls[i] == 0) continue;
                 values[Names[i] + "_seconds"] = Ticks[i] / (double)System.Diagnostics.Stopwatch.Frequency;
                 values[Names[i] + "_calls"] = Calls[i];
                 if (i >= FirstLoopStage && _threadCpuAvailable)
                     values[Names[i] + "_main_thread_cpu_seconds"] = LoopCpuNanoseconds[i] / 1000000000d;
+            }
+            // Tick runs before the next scheduler scope, so both counters
+            // describe completed frames. The scheduler is nested entirely
+            // inside ScriptRunBehaviourUpdate.
+            int update = (int)Stage.UpdateScripts;
+            int scheduler = (int)Stage.OwnedScheduler;
+            if (LoopInstalled[update] && Calls[scheduler] > 0)
+            {
+                values["residual_update_scripts_seconds"] =
+                    Math.Max(0L, Ticks[update] - Ticks[scheduler]) / (double)System.Diagnostics.Stopwatch.Frequency;
+                values["residual_update_scripts_calls"] = Calls[update];
+                if (_threadCpuAvailable)
+                    values["residual_update_scripts_main_thread_cpu_seconds"] =
+                        Math.Max(0L, LoopCpuNanoseconds[update] - LoopCpuNanoseconds[scheduler]) / 1000000000d;
             }
             if (_arenaMeasured)
             {

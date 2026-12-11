@@ -11,9 +11,12 @@ namespace Assets.Scripts.UIComponents
     [DefaultExecutionOrder(30000)]
     internal sealed class PlutoTwoTutorialPresentationGuard : MonoBehaviour
     {
-        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
         private static void Install()
         {
+            if (global::RlOneVsOneTrainingBootstrap.IsHeadlessTrainingRuntime)
+                return;
+
             GameObject host = new GameObject("Pluto II Tutorial Presentation Guard");
             DontDestroyOnLoad(host);
             host.AddComponent<PlutoTwoTutorialPresentationGuard>();

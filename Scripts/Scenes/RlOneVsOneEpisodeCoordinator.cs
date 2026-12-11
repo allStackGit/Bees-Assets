@@ -268,6 +268,8 @@ internal sealed class RlOneVsOneEpisodeCoordinator : MonoBehaviour
         {
             coordinator._stage = level.Stage;
             coordinator._level = level;
+            if (level.HasOwnedSimulationClock && !level.Stage.IsRendering)
+                coordinator.enabled = false; // The scheduler calls AdvanceArenaUpdate directly.
             Coordinators[level] = coordinator;
         }
         return coordinator;

@@ -25,9 +25,12 @@ namespace Assets.Scripts.UIComponents
 
         private float _nextRefresh;
 
-        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
         private static void Install()
         {
+            if (global::RlOneVsOneTrainingBootstrap.IsHeadlessTrainingRuntime)
+                return;
+
             GameObject existing = GameObject.Find("Tutorial Feedback Polish Guard");
             if (existing != null)
             {

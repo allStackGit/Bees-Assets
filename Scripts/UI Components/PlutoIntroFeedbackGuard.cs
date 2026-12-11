@@ -37,9 +37,12 @@ namespace Assets.Scripts.UIComponents
         private Vector3 _attackOnSightBaseScale;
         private GameObject _attackOnSightButton;
 
-        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
         private static void Install()
         {
+            if (global::RlOneVsOneTrainingBootstrap.IsHeadlessTrainingRuntime)
+                return;
+
             if (GameObject.Find("Pluto Intro Feedback Guard") != null)
             {
                 return;

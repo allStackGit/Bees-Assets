@@ -42,7 +42,6 @@ namespace Assets.Scripts.UI_Components
         {
             SceneManager.sceneLoaded -= HandleSceneLoaded;
             SceneManager.sceneLoaded += HandleSceneLoaded;
-            EnsureDiscoveryHost();
         }
 
         private static void EnsureDiscoveryHost()
@@ -60,6 +59,10 @@ namespace Assets.Scripts.UI_Components
 
         private static void HandleSceneLoaded(UnityEngine.SceneManagement.Scene scene, LoadSceneMode mode)
         {
+            if (global::RlOneVsOneTrainingBootstrap.IsHeadlessTrainingRuntime)
+                return;
+
+            EnsureDiscoveryHost();
             foreach (GameObject root in scene.GetRootGameObjects())
             {
                 Canvas[] canvases = root.GetComponentsInChildren<Canvas>(true);

@@ -13,9 +13,12 @@ namespace Assets.Scripts.Scenes
         private bool _hasPlutoOneSpeed;
         private bool _plutoOneSpeedRestored;
 
-        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
         private static void Install()
         {
+            if (global::RlOneVsOneTrainingBootstrap.IsHeadlessTrainingRuntime)
+                return;
+
             GameObject host = new GameObject("Campaign Presentation Guard");
             DontDestroyOnLoad(host);
             host.AddComponent<CampaignPresentationGuard>();

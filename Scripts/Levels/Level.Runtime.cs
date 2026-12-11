@@ -259,11 +259,15 @@ namespace Assets.Scripts.Levels
             AdvanceOwnedSimulationClock();
             if (Stage.PrimaryLevel != this)
                 global::RlOneVsOneMultiArenaBootstrap.ConstrainArena(this);
-            AdvanceArenaFixedScripts();
+            using (global::RlTrainingStageProfile.Measure(global::RlTrainingStageProfile.Stage.OwnedFixedScripts))
+                AdvanceArenaFixedScripts();
             if (Stage.PrimaryLevel == this)
                 global::RlOneVsOneMultiArenaBootstrap.ConstrainArena(this);
-            if (!physics.Simulate(_ownedSimulationDelta))
-                throw new InvalidOperationException("Arena physics step failed.");
+            using (global::RlTrainingStageProfile.Measure(global::RlTrainingStageProfile.Stage.OwnedPhysics))
+            {
+                if (!physics.Simulate(_ownedSimulationDelta))
+                    throw new InvalidOperationException("Arena physics step failed.");
+            }
             global::RlOneVsOneEpisodeCoordinator.AdvanceArenaUpdate(this);
             AdvanceGameplayUpdate();
         }

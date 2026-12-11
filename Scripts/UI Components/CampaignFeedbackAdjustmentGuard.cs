@@ -31,9 +31,12 @@ namespace Assets.Scripts.UIComponents
         private GameObject _squadNumberArrow;
         private bool _plutoThreeTimerAdjusted;
 
-        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
         private static void Install()
         {
+            if (global::RlOneVsOneTrainingBootstrap.IsHeadlessTrainingRuntime)
+                return;
+
             if (GameObject.Find("Campaign Feedback Adjustment Guard") != null)
             {
                 return;
