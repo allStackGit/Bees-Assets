@@ -903,10 +903,11 @@ class _InferenceGraphCache:
         self.remote = remote and not overflow
         self.dedicated = concurrent and not overflow
         self.max_entries = 24 if overflow else 384 if self.dedicated else 64
-        # A dedicated inference GPU can spend most of its VRAM on
-        # useful captures. The learner/overflow allocator keeps its
-        # original conservative reserved-memory limit.
-        self.max_reserved = (min(24*1024**3,3*total//4) if self.dedicated else
+        # Graph-private pools remain reserved even when almost no live
+        # tensors are reported by memory_allocated(). Keep workspace and
+        # other job GPU allocations outside the graph budget. A capture
+        # is indivisible, so the last admission can exceed it by one graph.
+        self.max_reserved = (min(total//2,free//2) if self.dedicated else
                              min(4096*1024**2,total//8))
         self.min_free = max(512*1024**2,total//8) if self.dedicated else (
             (1024 if overflow else 512)*1024**2)
@@ -1099,11 +1100,11 @@ class _InferenceGraphCache:
         return None if layout is None else (id(policy),layout)
 
     def pressure(self):
-        """Distinguish reusable allocator reservation from live capture cost."""
+        """Account for private graph pools, not just live tensor bytes."""
         cuda = self.torch.cuda
         free,_ = cuda.mem_get_info()
-        allocated = cuda.memory_allocated() if self.dedicated else cuda.memory_reserved()
-        return len(self.entries)>=self.max_entries, allocated>=self.max_reserved, free<self.min_free
+        reserved = cuda.memory_reserved()
+        return len(self.entries)>=self.max_entries, reserved>=self.max_reserved, free<self.min_free
 
     def capture_due(self, policy, prepared):
         """Drain only for a frequently used layout that can be admitted."""
@@ -2271,6 +2272,7 @@ def run_local_inference_owner(directory: Path) -> int:
 
     def deliver(group,count,output,started,submitted):
         release_output = getattr(output, "release", None)
+        changed_mappings = set()
         try:
             if callable(output):
                 stage_wall,stage_cpu=time.perf_counter(),time.thread_time()
@@ -2323,9 +2325,15 @@ def run_local_inference_owner(directory: Path) -> int:
                     action = value["action"]
                     if not (np.isfinite(action.continuous).all() and np.isfinite(action.discrete).all()):
                         raise RuntimeError("Nonfinite early arena policy output.")
-                action_mappings.publish_early(steps, packed=packed)
+                action_mappings.publish_early(steps, packed=packed, changed=changed_mappings)
                 replies.append((result,value))
                 offset=end
+            # A completed GPU cohort can contain many arenas from the same
+            # player. Publish all release markers before waking that player
+            # once, rather than issuing a futex wake for every logical reply.
+            for memory in changed_mappings:
+                memory.notify()
+            changed_mappings.clear()
             respond_completed(replies)
             add_stage(reply_split_cpu_seconds=time.thread_time()-stage_cpu)
             account(1,len(group),count,0,started,time.perf_counter())
@@ -2333,8 +2341,13 @@ def run_local_inference_owner(directory: Path) -> int:
             for _,_,result in group:
                 respond(result,error=exc)
         finally:
-            if release_output is not None:
-                release_output()
+            # Also wake any ranges published before a subsequent reply failed.
+            try:
+                for memory in changed_mappings:
+                    memory.notify()
+            finally:
+                if release_output is not None:
+                    release_output()
 
     def retire_wave(*, wait=False):
         # Check each outstanding stream once; an unrelated slow stream
@@ -4225,7 +4238,9 @@ class BrokerClient:
                 result.update(collector_storage_pool_slots=len(storage.fixed),
                               collector_storage_pool_reuses_total=storage.reuses,
                               collector_storage_spills_total=storage.spills,
+                              collector_storage_large_spills_total=storage.large_spills,
                               collector_storage_quarantined_slots=len(storage.quarantined),
+                              collector_numeric_fallback_reasons=dict(storage.numeric_fallbacks),
                               collector_observation_retained_rows_total=storage.observation_retained_rows,
                               collector_observation_segmented_rows_total=storage.observation_segmented_rows,
                               collector_observation_consolidated_rows_total=storage.observation_consolidated_rows,

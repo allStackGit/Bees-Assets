@@ -628,10 +628,12 @@ class ElasticWanBroker(base.WanActorBroker):
         self._pending_experience_limit = 2 * max(buffer_sizes, default=16384)
         self._curriculum_window_size = max(buffer_sizes, default=16384)
         # Retain a bounded working reservoir, not every available RAM byte.
-        # Gradually withhold new simulator work between two and four PPO
-        # buffers; already-issued decisions and admitted uploads finish.
-        self._pool_supply_target_steps = 4 * self._curriculum_window_size
-        self._pool_supply_resume_steps = 2 * self._curriculum_window_size
+        # Gradually withhold new simulator work between one and two PPO
+        # buffers. Keep a full update in reserve without letting additional
+        # accepted trajectories age across several policy publications.
+        # Already-issued decisions and admitted uploads still finish.
+        self._pool_supply_target_steps = 2 * self._curriculum_window_size
+        self._pool_supply_resume_steps = self._curriculum_window_size
         self._pool_memory = None
         self._pool_fd_capacity = 0
         self._pool_handoff_target_steps = max(8192, min(65536, self._curriculum_window_size//4))

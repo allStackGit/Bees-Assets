@@ -769,15 +769,20 @@ class ActionMappings:
             cursor = end
         return complete and cursor == len(rows)
 
-    def publish_early(self, steps, *, packed):
+    def publish_early(self, steps, *, packed, changed=None):
         targets = getattr(steps, "_bees_early_action_targets", ())
-        changed = set()
-        for name, arena, first, start, end, epoch, sequence in targets:
-            memory = self.get(name)
-            memory.publish(arena, first, end-start, epoch, sequence, packed=packed)
-            changed.add(memory)
-        for memory in changed:
-            memory.notify()
+        own_notifications = changed is None
+        if own_notifications:
+            changed = set()
+        try:
+            for name, arena, first, start, end, epoch, sequence in targets:
+                memory = self.get(name)
+                memory.publish(arena, first, end-start, epoch, sequence, packed=packed)
+                changed.add(memory)
+        finally:
+            if own_notifications:
+                for memory in changed:
+                    memory.notify()
 
     def close(self):
         if self.dma is not None:

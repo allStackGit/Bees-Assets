@@ -2024,7 +2024,10 @@ class CollectorSharedStorage:
     last mapped view dies. Recycle only after BOTH lifetimes end.
     """
     SLAB_BYTES = 8 * 1024**2
-    SLOT_COUNT = 32
+    # 32 slots held only 256 MiB per collector. A full-team trajectory
+    # and the learner reservoir can pin many more slabs simultaneously.
+    # Keep the existing mailbox ABI and bounded descriptor ownership.
+    SLOT_COUNT = 96
 
     def __init__(self,reusable=False,numeric_rewards=False,small_scatter_extents=False):
         import threading,os,mmap
@@ -2037,6 +2040,8 @@ class CollectorSharedStorage:
         self.closed = [False]
         self.reuses = 0
         self.spills = 0
+        self.large_spills = 0
+        self.numeric_fallbacks = {}
         self.observation_retained_rows = 0
         self.observation_segmented_rows = 0
         self.observation_consolidated_rows = 0
@@ -2124,6 +2129,7 @@ class CollectorSharedStorage:
         if fd is None:
             fd = self._file(size)
             self.spills += 1
+            self.large_spills += int(size>self.SLAB_BYTES)
         try:
             if pooled:
                 # Persistent mmap owns the reserved address range.
@@ -2972,10 +2978,10 @@ class _LocalPublicationWriter:
 
     def text(self,value):
         if type(value) is not str:
-            raise _UnsupportedLocalPublication()
+            raise _UnsupportedLocalPublication("text_type")
         encoded = value.encode("utf-8")
         if len(encoded)>65536:
-            raise _UnsupportedLocalPublication()
+            raise _UnsupportedLocalPublication("text_length")
         self.u32(len(encoded))
         self.data.extend(encoded)
 
@@ -2996,11 +3002,11 @@ class _LocalPublicationWriter:
             self.u8(5)
             self.text(value)
         else:
-            raise _UnsupportedLocalPublication()
+            raise _UnsupportedLocalPublication("scalar_type")
 
     def mapping(self,value,*,nested=True):
         if not isinstance(value,dict) or len(value)>256:
-            raise _UnsupportedLocalPublication()
+            raise _UnsupportedLocalPublication("mapping_shape")
         self.u32(len(value))
         for key,item in value.items():
             self.text(key)
@@ -3022,12 +3028,12 @@ class _LocalPublicationWriter:
         if (type(value) is not self.np.ndarray or not value.flags.c_contiguous
                 or not value.dtype.isnative or not 1<=value.ndim<=4
                 or any(n>100000000 for n in value.shape)):
-            raise _UnsupportedLocalPublication()
+            raise _UnsupportedLocalPublication("array_layout")
         dtype = value.dtype
         code = self.dtype_codes.get(dtype)
         if code is None:
             if dtype.kind!="V" or dtype.fields is not None or not 0<dtype.itemsize<=65536:
-                raise _UnsupportedLocalPublication()
+                raise _UnsupportedLocalPublication("array_dtype")
             code = _LOCAL_VOID_DTYPE
         view = memoryview(value).cast("B") if value.nbytes else None
         external = (value.nbytes>=_MIN_EXTERNAL_BUFFER or
@@ -3043,7 +3049,7 @@ class _LocalPublicationWriter:
             return
         index = len(self.arrays)+1
         if index>_MAX_SCATTER_EXTENTS:
-            raise _UnsupportedLocalPublication()
+            raise _UnsupportedLocalPublication("array_count")
         self.arrays[identity] = index,value
         if span is not None:
             self.array_spans[span] = index
@@ -3055,7 +3061,7 @@ class _LocalPublicationWriter:
         elif view is not None:
             self.data.extend(view)
         if len(self.data)>_LOCAL_MANIFEST_LIMIT:
-            raise _UnsupportedLocalPublication()
+            raise _UnsupportedLocalPublication("manifest_size")
 
     def array_map(self,mapping):
         self.u32(len(mapping))
@@ -3106,7 +3112,7 @@ class _LocalPublicationWriter:
             for array in (value.occupancy,value.values,value.offsets):
                 self.array(array)
         else:
-            raise _UnsupportedLocalPublication()
+            raise _UnsupportedLocalPublication("observation_table")
 
     def action_table(self,value):
         entry = self.action_tables.get(id(value))
@@ -3128,7 +3134,7 @@ class _LocalPublicationWriter:
             return
         reduction = reductions.get(id(row))
         if reduction is None or reduction[0] is not _restore_typed_observation:
-            raise _UnsupportedLocalPublication()
+            raise _UnsupportedLocalPublication("observation_row")
         table,index = reduction[1]
         self.u8(1)
         self.table(table)
@@ -3144,17 +3150,17 @@ class _LocalPublicationWriter:
                      type(field) is field_type and not set(vars(field))-{"padding_value"}
                      and not any(field))
             if key not in (keys[1],*keys[11:]) or len(field)!=rows or not empty:
-                raise _UnsupportedLocalPublication()
+                raise _UnsupportedLocalPublication("field_missing")
             self.u8(5)
             self.scalar(field.padding_value)
             return
         fn,args = reduction
         kind,state,*values = args
         if kind is not field_type or set(state)-{"padding_value","_bees_group_plan"}:
-            raise _UnsupportedLocalPublication()
+            raise _UnsupportedLocalPublication("field_state")
         code = _LOCAL_FIELD_CODES.get(fn)
         if code is None or (code!=4 and "_bees_group_plan" in state):
-            raise _UnsupportedLocalPublication()
+            raise _UnsupportedLocalPublication("field_code")
         self.u8(code)
         self.scalar(state.get("padding_value",0))
         if code==2:
@@ -3193,12 +3199,12 @@ class _LocalPublicationWriter:
                 or value.observed_team_tail is None
                 or len(value.next_obs)!=1
                 or any(len(group)!=1 for group in value.next_group_obs)):
-            raise _UnsupportedLocalPublication()
+            raise _UnsupportedLocalPublication("trajectory_shape")
         self.text(value.agent_id)
         self.text(value.behavior_id)
         rows = len(value.steps)
         if not 0<rows<=_LOCAL_MAX_TRAJECTORY_ROWS:
-            raise _UnsupportedLocalPublication()
+            raise _UnsupportedLocalPublication("trajectory_rows")
         self.u32(rows)
         for item in (*value.steps.terminal,value.all_group_dones_reached,
                      value.observed_team_tail,value.battle_duration_seconds,
@@ -3207,7 +3213,7 @@ class _LocalPublicationWriter:
         extra = {name:item for name,item in vars(value).items()
                  if name not in PreparedPocaTrajectory.__dataclass_fields__}
         if set(extra)-{"collection_policy_versions"}:
-            raise _UnsupportedLocalPublication()
+            raise _UnsupportedLocalPublication("trajectory_metadata")
         self.mapping(extra)
         self.row(value.next_obs[0],reductions)
         self.u32(len(value.next_group_obs))
@@ -3216,7 +3222,7 @@ class _LocalPublicationWriter:
         self.u32(len(value.buffer))
         for key,field in value.buffer.items():
             if key not in keys:
-                raise _UnsupportedLocalPublication()
+                raise _UnsupportedLocalPublication("unknown_field")
             self.u8(keys.index(key))
             self.field(key,keys,field,reductions,rows,field_type)
 
@@ -3468,10 +3474,15 @@ class _LocalPublicationReader:
 
 def _encode_local_numeric_publication(payload,reductions,storage,*,network=False):
     from mlagents.trainers.buffer import AgentBuffer,AgentBufferField
+    def fallback(reason):
+        if storage is not None:
+            with storage.lock:
+                storage.numeric_fallbacks[reason] = storage.numeric_fallbacks.get(reason,0)+1
+        return None
     trajectories = payload.get("trajectories")
     if (not isinstance(trajectories,list) or not trajectories or len(trajectories)>256
             or not all(type(value) is PreparedPocaTrajectory for value in trajectories)):
-        return None
+        return fallback("trajectory_type_or_count")
     writer = _LocalPublicationWriter(storage)
     try:
         writer.mapping({key:value for key,value in payload.items() if key!="trajectories"})
@@ -3480,19 +3491,20 @@ def _encode_local_numeric_publication(payload,reductions,storage,*,network=False
         for value in trajectories:
             writer.trajectory(value,reductions,keys,AgentBuffer,AgentBufferField)
         if len(writer.data)>_LOCAL_MANIFEST_LIMIT:
-            return None
+            return fallback("manifest_size")
         if network:
             return _wire_parts(bytes(writer.data),writer.chunks,_NUMERIC_FRAME_MAGIC)
         if not writer.chunks:
-            return None
+            return fallback("inline_only")
         frame = LocalScatterUpload.create(bytes(writer.data),writer.chunks,storage)
-        if frame is not None:
-            frame.segmented_group_actions = bool(writer.action_tables)
+        if frame is None:
+            return fallback("scatter_allocation_or_extent_limit")
+        frame.segmented_group_actions = bool(writer.action_tables)
         return frame
-    except _UnsupportedLocalPublication:
+    except _UnsupportedLocalPublication as error:
         # Mixed/legacy observation layouts retain their original encoder.
         # The already prepared numerical reductions can be reused.
-        return None
+        return fallback(str(error))
 
 
 def _decode_local_numeric_publication(data):
