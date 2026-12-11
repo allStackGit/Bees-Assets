@@ -59,6 +59,10 @@ class BeesPublication {
             catalog.activation_status&&catalog.activation_status!=='active') {
             this.clear();return;
         }
+        if(catalog.wan_tailnet_host!==process.env.EXPERIMENT_HUB_AGENT_TAILNET_IP||
+            catalog.wan_broker_port!==this.port) {
+            this.clear();throw Error('Activated Bees learner must advertise the coordinator tailnet address and matching broker port. Rebuild and activate the worker release.');
+        }
         if(!this.keyPath) {
             this.clear();
             throw Error('Configure the coordinator Bees WAN key path to match the enrolled learner.');
@@ -77,7 +81,7 @@ class BeesPublication {
         if(selected.platform!=='LinuxPlayer'||selected.schema_version!==1||
             !/^[A-Za-z0-9._-]{1,160}$/.test(selected.build_id||''))
             throw Error('Invalid active learner Unity receipt.');
-        const identity=JSON.stringify([release,secret.fingerprint,this.learner,this.port]);
+        const identity=JSON.stringify([release,secret.fingerprint,this.learner,this.port,catalog.wan_tailnet_host]);
         if(this.identity===identity)return;
         this.clear();
         const directory=path.join(this.buildRoot,selected.build_id);
@@ -108,7 +112,7 @@ class BeesPublication {
                 .digest('hex').slice(0,40);
             entries[platform]={component:'bees',version,source_commit:doc.source_commit,
                 sha256:release,bytes:common.bytes,activation_ready:true,
-                platform,learner_machine_id:this.learner,broker_port:this.port,
+                platform,learner_machine_id:this.learner,broker_port:this.port,broker_host:catalog.wan_tailnet_host,
                 wan_key_fingerprint:secret.fingerprint,files:parts.map(publicFile)};
             for(const item of parts)files.set(item.sha256,item);
         }
@@ -116,7 +120,8 @@ class BeesPublication {
         const after=JSON.parse(fs.readFileSync(marker,'utf8'));
         const current=hub.agentReports.get(this.learner)?.design_catalog?.bees_native;
         if(after.release_sha256!==release||current?.wan_release_sha256!==release||
-            current?.wan_key_fingerprint!==secret.fingerprint)return;
+            current?.wan_key_fingerprint!==secret.fingerprint||current?.wan_tailnet_host!==catalog.wan_tailnet_host||
+            current?.wan_broker_port!==this.port)return;
         this.entries=entries;this.files=files;this.identity=identity;
     }
     clear(){this.entries={};this.files=new Map();this.identity=null;}
@@ -137,7 +142,7 @@ class BeesPublication {
         if(secret.fingerprint!==entry.wan_key_fingerprint)
             throw Error('Bees WAN key changed after publication.');
         return {component:'bees',key:fs.readFileSync(secret.path,'utf8').trim(),
-            learner_machine_id:entry.learner_machine_id,broker_port:entry.broker_port,
+            learner_machine_id:entry.learner_machine_id,broker_port:entry.broker_port,broker_host:entry.broker_host,
             wan_key_fingerprint:entry.wan_key_fingerprint};
     }
 }

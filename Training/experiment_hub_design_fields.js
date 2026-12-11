@@ -2,6 +2,7 @@
 
 // Trusted adapters expose only scalar configuration controls from their actual
 // installed config. No browser-supplied path, key, or executable is trusted.
+const {isTailnetIPv4,brokerPort}=require('./experiment_hub_bees_wan_identity');
 const BAD_KEYS=new Set(['__proto__','prototype','constructor']);
 const TRAINING=/^(?:model_config\.)?(?:training|optimizer|ppo|trainer|learning|self_play)(?:\.|$)/i;
 function fieldsFor(config,project) {
@@ -302,6 +303,10 @@ function validateCatalog(raw,installed=[],approved={}) {
         if(entry.wan_key_fingerprint!==undefined&&
             !/^[0-9a-f]{64}$/.test(entry.wan_key_fingerprint))
             throw Error('Bees WAN private key identity must be a pinned SHA-256 fingerprint.');
+        if((entry.wan_tailnet_host!==undefined||entry.wan_broker_port!==undefined)&&
+            (!entry.wan_key_fingerprint||!isTailnetIPv4(entry.wan_tailnet_host)||
+             brokerPort(entry.wan_broker_port)!==entry.wan_broker_port))
+            throw Error('Bees WAN direct broker must advertise a trusted tailnet endpoint.');
         if(entry.native_job_protocol!==undefined&&
             (!Number.isSafeInteger(entry.native_job_protocol)||entry.native_job_protocol<0))
             throw Error('Invalid Bees native job protocol.');
@@ -336,7 +341,9 @@ function validateCatalog(raw,installed=[],approved={}) {
                 ?{worker_payload_sha256:entry.worker_payload_sha256}:{}),
             ...(entry.wan_key_fingerprint
                 ?{wan_key_fingerprint:entry.wan_key_fingerprint,
-                    wan_release_sha256:entry.wan_release_sha256}:{}),
+                    wan_release_sha256:entry.wan_release_sha256,
+                    ...(entry.wan_tailnet_host?{wan_tailnet_host:entry.wan_tailnet_host,
+                        wan_broker_port:entry.wan_broker_port}:{})}:{}),
             metric_catalog:metricCatalog(entry.metric_catalog)};
     }
     if(raw.bees_rollout!==undefined) {

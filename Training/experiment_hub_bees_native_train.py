@@ -244,7 +244,7 @@ def inspect_job(filename: Path, *, evaluation_only=False) -> dict:
                 "wan_key_fingerprint", "wan_release_sha256"}
     optional_keys = {"checkpoint_interval", "evaluation_schedule", "evaluation_seed", "evaluation_definition", "evaluation_opponent_environments", "evaluation_outcomes_only", "historical_opponents", "curriculum", "curriculum_training_opponents", "curriculum_evaluation_opponents",
                      "game_payload_sha256", "game_identity_version", "local_collectors",
-                     "inference_device", "max_policy_lag", "cpu_quota", "auto_envs", "wan_actor_slots", "wan_actor_capacity", "metric_logging_mask"}
+                     "inference_device", "max_policy_lag", "cpu_quota", "auto_envs", "wan_actor_slots", "wan_actor_capacity", "metric_logging_mask", "wan_tailnet_host"}
     actual_keys = set(job) - optional_keys if isinstance(job, dict) else set()
     if not isinstance(job, dict) or (
         job.get("schema_version") == 1 and actual_keys != keys
@@ -328,6 +328,11 @@ def inspect_job(filename: Path, *, evaluation_only=False) -> dict:
             any(ch not in "0123456789abcdef" for ch in job["game_payload_sha256"])
         ) or unity_worker_tree_sha256(Path(job["game_binary"])) != job["game_payload_sha256"]:
             raise ValueError("Complete Bees Unity player content differs from its frozen job.")
+    if "wan_tailnet_host" in job:
+        import ipaddress
+        host = ipaddress.ip_address(job["wan_tailnet_host"])
+        if job["schema_version"] != 3 or str(host) != job["wan_tailnet_host"] or host not in ipaddress.ip_network("100.64.0.0/10"):
+            raise ValueError("Bees remote broker requires a pinned tailnet IPv4 address.")
     if job["schema_version"] == 3:
         if not isinstance(job["wan_release_sha256"], str) or (
             len(job["wan_release_sha256"]) != 64 or
@@ -1852,6 +1857,9 @@ def main():
         *(["--env-args",*environment_args] if environment_args else []),
     ]
     child_env = os.environ.copy()
+    child_env.pop('BEES_WAN_TAILNET_BIND', None)
+    if native_wan and job.get('wan_tailnet_host'):
+        child_env['BEES_WAN_TAILNET_BIND'] = job['wan_tailnet_host']
     child_env.pop(CURRICULUM_OPPONENT_ENV, None)
     if curriculum_opponents is not None:
         child_env[CURRICULUM_OPPONENT_ENV] = json.dumps({

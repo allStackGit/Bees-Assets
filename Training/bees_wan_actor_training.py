@@ -22,6 +22,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import http.server
+import ipaddress
 import json
 import os
 import pickle
@@ -413,6 +414,13 @@ class WanActorBroker:
         self._server: Optional[http.server.ThreadingHTTPServer] = None
         self._server_thread: Optional[threading.Thread] = None
         self._server_started_once = False
+        self._tailnet_server = None
+        self._tailnet_thread = None
+        self._tailnet_host = os.environ.get('BEES_WAN_TAILNET_BIND') or None
+        if self._tailnet_host is not None:
+            address = ipaddress.ip_address(self._tailnet_host)
+            if str(address) != self._tailnet_host or address not in ipaddress.ip_network('100.64.0.0/10'):
+                raise ValueError('Bees broker may bind only a literal private tailnet IPv4 address.')
 
     def observe_upload_rejection(self, reason: str) -> None:
         with self._condition:
@@ -497,19 +505,9 @@ class WanActorBroker:
             return self._control_epoch
 
     def start(self) -> None:
-        if (
-            self._server is not None
-            and self._server_thread is not None
-            and self._server_thread.is_alive()
-        ):
+        if self._listeners_alive():
             return
-        if self._server is not None:
-            try:
-                self._server.server_close()
-            except OSError:
-                pass
-            self._server = None
-        self._server_thread = None
+        self._close_listeners()
         broker = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -849,18 +847,44 @@ class WanActorBroker:
             daemon_threads = True
             allow_reuse_address = True
 
-        self._server = Server(("127.0.0.1", self.options.broker_port), Handler)
-        self._server_thread = threading.Thread(
-            target=self._server.serve_forever,
-            name="bees-wan-actor-broker",
-            daemon=True,
-        )
-        self._server_thread.start()
+        # Same authenticated Handler, queue and policy state on both sockets.
+        # Bind before starting either thread so a failed tailnet bind cannot
+        # silently leave a supposedly distributed learner running locally.
+        try:
+            self._server = Server(("127.0.0.1", self.options.broker_port), Handler)
+            if self._tailnet_host:
+                self._tailnet_server = Server((self._tailnet_host, self.options.broker_port), Handler)
+            self._server_thread = threading.Thread(
+                target=self._server.serve_forever, name="bees-wan-actor-broker", daemon=True)
+            self._server_thread.start()
+            if self._tailnet_server is not None:
+                self._tailnet_thread = threading.Thread(
+                    target=self._tailnet_server.serve_forever, name="bees-wan-tailnet-broker", daemon=True)
+                self._tailnet_thread.start()
+        except BaseException:
+            self._close_listeners()
+            raise
         self._server_started_once = True
         log_category("wan-other",
-            f"[Bees WAN] actor broker listening only on 127.0.0.1:{self.options.broker_port}; "
-            "remote machines must use the managed authenticated private forward."
-        )
+            f"[Bees WAN] authenticated broker on 127.0.0.1"
+            f"{' and ' + self._tailnet_host if self._tailnet_host else ''}:{self.options.broker_port}")
+
+    def _listeners_alive(self):
+        return (self._server is not None and self._server_thread is not None
+                and self._server_thread.is_alive() and
+                (not self._tailnet_host or (self._tailnet_server is not None
+                 and self._tailnet_thread is not None and self._tailnet_thread.is_alive())))
+
+    def _close_listeners(self):
+        for server, thread in ((self._server, self._server_thread),
+                               (self._tailnet_server, self._tailnet_thread)):
+            if server is not None:
+                if thread is not None and thread.is_alive():
+                    server.shutdown()
+                    thread.join(timeout=5.0)
+                server.server_close()
+        self._server = self._server_thread = None
+        self._tailnet_server = self._tailnet_thread = None
 
     def ensure_server_alive(self) -> None:
         if self._closed:
@@ -869,14 +893,10 @@ class WanActorBroker:
         # a server that this broker instance previously started.
         if not self._server_started_once:
             return
-        if (
-            self._server is not None
-            and self._server_thread is not None
-            and self._server_thread.is_alive()
-        ):
+        if self._listeners_alive():
             return
         print(
-            "[Bees WAN] broker server thread stopped unexpectedly; restarting loopback broker.",
+            "[Bees WAN] broker server thread stopped unexpectedly; restarting authenticated broker listeners.",
             file=sys.stderr,
             flush=True,
         )
@@ -886,13 +906,7 @@ class WanActorBroker:
         with self._condition:
             self._closed = True
             self._condition.notify_all()
-        if self._server is not None:
-            self._server.shutdown()
-            self._server.server_close()
-            self._server = None
-        if self._server_thread is not None:
-            self._server_thread.join(timeout=5.0)
-            self._server_thread = None
+        self._close_listeners()
 
     def _validate_actor_id(self, value: Any) -> int:
         if not isinstance(value, int) or isinstance(value, bool) or not 0 <= value < self.options.actor_count:

@@ -766,7 +766,7 @@ async function apply(root,envFile,previous,changes,confirmReplacement=null,rollo
             !ID.test(credential.learner_machine_id||'')||credential.learner_machine_id===localEnv.EXPERIMENT_HUB_MACHINE_ID||
             !Number.isInteger(credential.broker_port)||credential.broker_port<1||credential.broker_port>65535)
             throw Error('Invalid machine-authorized Bees enrollment.');
-        if(!isTailnetIPv4(new URL(localEnv.EXPERIMENT_HUB_URL).hostname))
+        if(!isTailnetIPv4(credential.broker_host)||credential.broker_host!==new URL(localEnv.EXPERIMENT_HUB_URL).hostname)
             throw Error('Automatically provisioned Bees actors require the actual Hub tailnet address.');
         const runtime=prepareBeesPython(root);
         const target=path.join(privateDir,'bees-rollout.key');
@@ -790,7 +790,7 @@ async function apply(root,envFile,previous,changes,confirmReplacement=null,rollo
             EXPERIMENT_HUB_BEES_PYTHON:runtime.python,
             EXPERIMENT_HUB_BEES_WAN_KEY:target,
             EXPERIMENT_HUB_BEES_WAN_FORWARD_PORT:String(credential.broker_port),
-            EXPERIMENT_HUB_BEES_WAN_DIRECT_IP:new URL(localEnv.EXPERIMENT_HUB_URL).hostname,
+            EXPERIMENT_HUB_BEES_WAN_DIRECT_IP:credential.broker_host,
             EXPERIMENT_HUB_BEES_WAN_DIRECT_LEARNER:credential.learner_machine_id,
             EXPERIMENT_HUB_BEES_WAN_CUDA:runtime.backend.startsWith('cu')?'1':'0',
             EXPERIMENT_HUB_BEES_WAN_ROCM:runtime.backend.startsWith('rocm')?'1':'0',
@@ -998,7 +998,8 @@ async function main(argv=process.argv.slice(2)) {
                 const credential=await request(base,env,'GET','/rollout-key',{component:'bees'});
                 if(credential?.component!=='bees'||!HASH.test(credential.key||'')||
                     crypto.createHash('sha256').update(credential.key).digest('hex')!==expected.wan_key_fingerprint||
-                    credential.learner_machine_id!==expected.learner_machine_id||credential.broker_port!==expected.broker_port)
+                    credential.learner_machine_id!==expected.learner_machine_id||credential.broker_port!==expected.broker_port||
+                    credential.broker_host!==expected.broker_host)
                     throw Error('Coordinator Bees enrollment differs from publication.');
                 rolloutKeys.bees={...credential,releaseSha:expected.sha256};
             }
