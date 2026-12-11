@@ -1760,6 +1760,7 @@ internal sealed class RlOneVsOneEpisodeCoordinator : MonoBehaviour
             };
             RlProjectileNearMissTelemetry.AppendEpisodeData(level, sideIndex, combat);
             side["combat"] = combat;
+            side["death_causes"] = RlOneVsOneEpisodeDiagnostics.BuildDeathCauseMetrics(level, sideIndex);
             side["projectiles_hit"] = RlOneVsOneCombatTelemetry.GetProjectileHitCount(level, sideIndex);
         }
         if ((categories & (RlEpisodeLogCategory.Aim | RlEpisodeLogCategory.Policy)) != 0)

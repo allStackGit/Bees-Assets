@@ -19,6 +19,7 @@ def count(value):
 
 
 SHIP_TYPES = frozenset(["barge","beacon","beehive","bumblebee","carpenterbee","carrier","cruiser","dreadnought","drone","factory","firebarge","flagship","frigate","gunship","honeybee","hornet","leafcutter","queen","scout","striker","warpgate","wasp","yellowjacket","humantarget"])
+DEATH_CAUSES = ("enemy", "friendly_fire", "static_obstacle_wall", "collision_asteroid", "self", "other")
 SHIP_FIELDS = ["ships","survivors","lifetime_sum","shots","hits","completed_shots","near_misses","damage_dealt","damage_received","aim_samples","aim_error_sum"]
 
 
@@ -131,6 +132,14 @@ class EpisodeMetrics:
                     if values["ships"]:
                         add(prefix + "matches", 1)
                         add(prefix + "wins", int(outcome == side))
+
+            death_causes = data.get("death_causes")
+            if isinstance(death_causes, dict):
+                deaths = {cause: count(death_causes.get(cause)) for cause in DEATH_CAUSES}
+                if all(value is not None for value in deaths.values()):
+                    for cause, value in deaths.items():
+                        add(cause + "_deaths", value)
+                    add("total_deaths", sum(deaths.values()))
 
             combat = data.get("combat")
             if isinstance(combat, dict):

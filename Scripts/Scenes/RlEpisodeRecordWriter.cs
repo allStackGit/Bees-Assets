@@ -25,7 +25,7 @@ internal static class RlEpisodeRecordWriter
     {
         "combat", "damage_by_source", "damage_by_ship_type", "self_damage",
         "friendly_damage", "unattributed_damage", "special_actions",
-        "striker_reloads", "projectiles_hit"
+        "striker_reloads", "projectiles_hit", "death_causes"
     };
     private static readonly string[] EnvironmentSideFields =
     {

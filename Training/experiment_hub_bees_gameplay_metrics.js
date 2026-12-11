@@ -14,6 +14,12 @@ const counts={training_completed_episodes:'episodes',
     bee_losses:'human_wins',human_losses:'bee_wins',
     draw_count:'draw_count',timeout_count:'timeout_count'};
 for(const side of ['bee','human']) {
+    counts[side+'_total_deaths']=side+'_total_deaths';
+    for(const cause of ['enemy','friendly_fire','static_obstacle_wall','collision_asteroid','self','other']) {
+        const key=side+'_'+cause+'_deaths';
+        counts[key]=key;
+        ratios[side+'_'+cause+'_death_share']=[key,side+'_total_deaths','ratio'];
+    }
     counts[side+'_shots']=side+'_shots';
     counts[side+'_hits']=side+'_hits';
     counts[side+'_completed_shots']=side+'_miss_samples';
@@ -81,7 +87,8 @@ function gameplayLoggingMask(selection=null) {
         mask|=128;
         if(SHIP_TYPE_METRICS.includes(name)){mask|=256;continue;}
         const metric=name.replace(/^(bee|human)_/,'');
-        if(/^(shots|hits|hit_rate|miss|near_miss|completed_shots|missed_shots)/.test(metric))
+        if(/^(shots|hits|hit_rate|miss|near_miss|completed_shots|missed_shots)/.test(metric)||
+            /_(?:deaths|death_share)$/.test(metric))
             mask|=1; // Combat.
         else if(!['wins','losses','win_rate','draw_rate','timeout_rate','draw_count',
                   'timeout_count','mean_episode_duration_seconds','training_completed_episodes'].includes(metric)) {

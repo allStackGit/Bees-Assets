@@ -1195,6 +1195,14 @@ function hubMetricDescription(name,units=[]) {
     const faction=/^(bee|human)_(.+)$/.exec(name);
     if(faction) {
         const side=faction[1]==='bee'?'Bee':'Human';
+        const death=/^(enemy|friendly_fire|static_obstacle_wall|collision_asteroid|self|other|total)_(deaths|death_share)$/.exec(faction[2]);
+        if(death) {
+            const causes={enemy:'enemy damage',friendly_fire:'damage from another allied ship',
+                static_obstacle_wall:'static obstacles or map borders',collision_asteroid:'collision asteroids',
+                self:'self-inflicted destruction',other:'other or unattributed causes',total:'all causes'};
+            return side+' training: '+(death[2]==='deaths'?'Number':'Fraction')+
+                ' of ship deaths from '+causes[death[1]]+' in completed episodes in the observation interval. Includes spawned ships; excludes successful warp returns and living ships.';
+        }
         const definitions={
             win_rate:'Wins divided by all completed episodes, including draws and timeouts. Tracks combat success during training, not fixed-opponent performance.',
             shots_per_episode:'Shots fired divided by completed episodes with recorded shot counts. Indicates firing frequency; compare with hit rate to distinguish accuracy from volume.',

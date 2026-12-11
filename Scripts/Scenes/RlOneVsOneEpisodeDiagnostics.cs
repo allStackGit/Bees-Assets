@@ -694,11 +694,35 @@ internal static class RlOneVsOneEpisodeDiagnostics
             : null;
     }
 
+    internal static Dictionary<string, object> BuildDeathCauseMetrics(Level level, int sideIndex)
+    {
+        if (!TryGetState(level, out ArenaState state)) return null;
+        return BuildDeathCauseMetrics(state, sideIndex);
+    }
+
+    private static Dictionary<string, object> BuildDeathCauseMetrics(ArenaState state, int sideIndex)
+    {
+        // DeathCauses already deduplicates ship lifecycles and preserves lethal hazard attribution.
+        CompactShipOutcomes deaths = default;
+        foreach (string cause in state.DeathCauses[sideIndex].Values)
+            deaths.Add(cause, false);
+        return new Dictionary<string, object>
+        {
+            ["enemy"] = deaths.Enemy,
+            ["friendly_fire"] = deaths.Friendly,
+            ["static_obstacle_wall"] = deaths.Static + deaths.Border,
+            ["collision_asteroid"] = deaths.Asteroid,
+            ["self"] = deaths.Self,
+            ["other"] = deaths.Other
+        };
+    }
+
     private static Dictionary<string, object> BuildSideData(ArenaState state, int sideIndex)
     {
         return new Dictionary<string, object>
         {
             ["ships"] = BuildShipOutcomeRows(state, sideIndex),
+            ["death_causes"] = BuildDeathCauseMetrics(state, sideIndex),
             ["damage_by_source"] = state.DamageSources[sideIndex],
             ["damage_by_ship_type"] = state.DamageByShipType[sideIndex],
             ["self_damage"] = state.SelfDamage[sideIndex],
