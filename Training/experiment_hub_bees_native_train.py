@@ -2880,33 +2880,22 @@ def main():
             rates,count,collectors,upper,search_direction,
             min_relative_gain=0.03,refinement_floor=max(1,best_count//20))
         state["direction"]=direction
-        # The smallest measured point may still be on the throughput
-        # plateau even when the absolute best is an interior point.
-        lowest=min(rates)
-        if (target is None and lowest>collectors
-                and rates[lowest]>=0.95*rates[best_count]):
-            lower=max(collectors,lowest-max(1,lowest//4))
-            if lower<=upper:
-                set_count(lower,"measure lower edge of sustainable throughput plateau")
-                return
         if target is None:
-            # Retain the smallest qualified population within the existing
-            # five-percent throughput tolerance. Extra arenas consume CPU
-            # and inference capacity even when they deliver no useful gain.
-            retained=min(n for n, measured in rates.items()
-                         if measured>=0.95*rates[best_count])
-            prior=max((n for n in rates if n<retained),default=None)
-            memory_limited=(pool_enabled and retained==best_count==max(rates)
-                and retained<64*collectors and count+room<=retained
+            # Sustainable throughput already caps completed PPO work by
+            # fresh experience supply. Retain its measured maximum, not
+            # a smaller population that sacrifices up to five percent.
+            # best_population prefers fewer environments on exact ties.
+            prior=max((n for n in rates if n<best_count),default=None)
+            memory_limited=(pool_enabled and best_count==max(rates)
+                and best_count<64*collectors and count+room<=best_count
                 and peak_vram<0.90
-                and (prior is None or rates[retained]>1.03*rates[prior]))
-            state.update(best_count=retained,best_rate=rates[retained],
-                         settled=True,retry_at=now+1800,
+                and (prior is None or rates[best_count]>1.03*rates[prior]))
+            state.update(settled=True,retry_at=now+1800,
                          reason=("RAM headroom deferred expansion" if memory_limited
                                  else "measured neighboring populations exhausted"))
             if memory_limited:
-                state["memory_retry_count"]=retained+1
-            set_count(retained,"retain qualified sustainable population")
+                state["memory_retry_count"]=best_count+1
+            set_count(best_count,"retain highest measured sustainable throughput")
         else:
             set_count(target,"measure coarse-to-fine optimizer throughput")
 
