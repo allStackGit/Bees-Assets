@@ -2758,6 +2758,7 @@ class ExperimentHub {
         // modifying existing project definitions, frozen jobs or leases.
         const withRoles=copy(this.state);
         if(ensureDistributedRoles(withRoles))this.commit(withRoles);
+        this.progressHistory.recover(root,this.state.jobs);
     }
     // Durable transitions are observational. A missing heartbeat cannot
     // authorize native Stop, release capacity, or mark a job terminal.

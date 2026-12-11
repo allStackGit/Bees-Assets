@@ -4785,7 +4785,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     'One evaluated checkpoint update — no trend yet');
         }else for(let i=0;i<=4;i++) {
             const value=xmin+(xmax-xmin)*i/4,xp=x(value);
-            node('text',{x:xp,y:295,'text-anchor':'middle'},
+            node('text',{x:xp,y:295,'text-anchor':i===0?'start':i===4?'end':'middle'},
                 Math.round(value).toLocaleString());
         }
         node('line',{x1:bounds.left,y1:bounds.bottom,
