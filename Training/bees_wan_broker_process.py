@@ -759,7 +759,8 @@ class IsolatedElasticWanBroker:
         self._manager = None
         if (self._compact_learner_rows and int(local_envs)==0
                 and sys.platform.startswith("linux")
-                and os.environ.get("BEES_LOCAL_UPLOAD_SOCKET")
+                and (os.environ.get("BEES_LOCAL_UPLOAD_SOCKET")
+                     or os.environ.get("BEES_WAN_TAILNET_BIND"))
                 and self._retain_local_mappings):
             direct = _DirectExperienceWanBroker(
                 options,run_options,auth_token,int(local_envs),

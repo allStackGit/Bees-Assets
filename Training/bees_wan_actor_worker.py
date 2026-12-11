@@ -4448,8 +4448,21 @@ class BrokerClient:
                     if size<=wan.MAX_COMPRESSED_PAYLOAD_BYTES:
                         codec,body = "raw",serialized
                     else:
-                        codec = "zlib"
-                        body = compress_trajectory_parts(serialized,codec)
+                        if codec!="zlib":
+                            codec = "zlib"
+                            body = compress_trajectory_parts(serialized,codec)
+                        if len(body)>wan.MAX_COMPRESSED_PAYLOAD_BYTES and native_blocks:
+                            # Preserve the original block-to-scalar fallback
+                            # for exceptional high-density large cohorts.
+                            del body,serialized
+                            serialized = serialize(False)
+                            size = len(serialized)
+                            if size>wan.MAX_DECOMPRESSED_PAYLOAD_BYTES:
+                                raise ValueError("WAN trajectory exceeds decoded size limit.")
+                            numeric = (isinstance(serialized,LocalTrajectoryParts)
+                                       and bool(serialized.parts)
+                                       and bytes(serialized.parts[0][:8])==_NUMERIC_FRAME_MAGIC)
+                            body = compress_trajectory_parts(serialized,codec)
                         if len(body)>wan.MAX_COMPRESSED_PAYLOAD_BYTES:
                             raise ValueError("WAN trajectory exceeds compressed size limit.")
                 compress_seconds = time.perf_counter()-compress_started
@@ -4493,6 +4506,13 @@ class BrokerClient:
                     local.needs_credit = True
             raise
         except BrokerUnavailable:
+            # A broker rejecting a body before reading it may close the
+            # TCP stream while sendall is still active. That is a transport
+            # exception rather than a readable HTTP 429 on the sender.
+            # Reconnect and claim capacity before retransmitting the same
+            # immutable cohort; do not re-encode or advance its receipt.
+            if self._network_upload_credits and self._demand_admission:
+                local.needs_credit = True
             if raw:
                 local.encoding.raw_failed()
             raise
