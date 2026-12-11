@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Offline Bees storage maintenance. Dry run unless --apply --offline.
+"""Bees storage maintenance. Dry run unless --apply.
 
-Stop the Hub, agents, learner/collectors, evaluator and release/build tasks
-before applying; no other process may modify these trees during maintenance.
+Live checkpoint deduplication only touches numbered exports in receipt-sealed
+jobs. Full scratch/release cleanup still requires an offline maintenance window.
 Existing checkpoints are never deleted on the basis of filename or step.
 """
 from __future__ import annotations
@@ -15,7 +15,7 @@ import os
 from pathlib import Path
 import re
 import shutil
-import stat
+import tempfile
 import time
 import uuid
 
@@ -90,20 +90,37 @@ def sealed_jobs(root):
             behavior = job / "results" / lineage / "BeesRL1v1"
             if not real_dir(behavior):
                 raise ValueError("Missing or redirected behavior directory")
+            # A receipt is created after the learner exits; the adapter uses
+            # a new artifact owner for each continuation. Validate the actual
+            # receipt before treating its numbered exports as frozen.
+            step = receipt.get("steps_completed")
+            model = behavior.parent / "BeesRL1v1.onnx"
+            checkpoint = behavior / "checkpoint.pt"
+            if (type(step) is not int or step < 0 or
+                    receipt.get("model") != str(model) or
+                    receipt.get("checkpoint") != str(checkpoint)):
+                raise ValueError("Invalid final checkpoint receipt")
+            for p, key in ((model, "sha256"), (checkpoint, "checkpoint_sha256")):
+                if not real_file(p) or hash_file(p, p.stat()) != receipt[key]:
+                    raise ValueError("Final checkpoint differs from receipt")
         except (ValueError, OSError) as exc:
             print(f"SKIP unsealed/invalid job {job.name}: {exc}")
             continue
-        yield behavior
+        yield behavior, step
 
 
-def deduplicate(root, apply):
+def deduplicate(root, apply, scratch):
     groups = defaultdict(list)
-    for behavior in sealed_jobs(root):
+    for behavior, step in sealed_jobs(root):
         for p in behavior.iterdir():
-            if NUMBERED.fullmatch(p.name) and real_file(p):
+            if (NUMBERED.fullmatch(p.name) and real_file(p) and
+                    int(p.stem.removeprefix("BeesRL1v1-")) <= step):
                 s = p.stat()
                 groups[(p.name, metadata(s))].append((p, s))
-    candidates = [items for items in groups.values() if len(items) > 1]
+    candidates = [items for items in groups.values()
+                  if len({(s.st_dev, s.st_ino) for _, s in items}) > 1]
+    candidates.sort(key=lambda items: sum(s.st_blocks for _, s in items),
+                    reverse=True)
     print(f"Candidate numbered checkpoint groups: {len(candidates):,}", flush=True)
     savings = count = 0
     for i, items in enumerate(candidates, 1):
@@ -129,7 +146,9 @@ def deduplicate(root, apply):
                         stable(original.stat()) != stable(old) or
                         stable(p.stat()) != stable(s) or p.stat().st_nlink != 1):
                     raise ValueError(f"Checkpoint changed before replacement: {p}")
-                temp = p.with_name(".storage-link-" + uuid.uuid4().hex)
+                # Do not put transient names in a parent's result tree:
+                # a simultaneous continuation may be walking that tree.
+                temp = scratch / uuid.uuid4().hex
                 try:
                     os.link(original, temp)
                     if (stable(temp.stat()) != stable(old) or
@@ -140,9 +159,10 @@ def deduplicate(root, apply):
                     temp.unlink(missing_ok=True)
             savings += s.st_blocks * 512
             count += 1
-        if i % 250 == 0:
+        if i % 25 == 0:
             print(f"{i}/{len(candidates)} groups; {savings/GIB:.2f} GiB "
-                  f"{'reclaimed' if apply else 'verified redundant'}", flush=True)
+                  f"{'reclaimed' if apply else 'verified redundant'}; "
+                  f"{shutil.disk_usage(root).free/GIB:.2f} GiB free", flush=True)
     print(f"{count:,} files; {savings/GIB:.2f} GiB "
           f"{'reclaimed' if apply else 'verified redundant'}", flush=True)
 
@@ -268,6 +288,8 @@ def main():
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--offline", action="store_true",
                         help="Confirm every writer/reader is stopped before mutation")
+    parser.add_argument("--live", action="store_true",
+                        help="Deduplicate only receipt-verified, sealed numbered checkpoints while training continues")
     parser.add_argument("--cleanup", action="store_true",
                         help="Also prune eligible temporary files and optional worker/build roots")
     parser.add_argument("--cleanup-only", action="store_true",
@@ -278,8 +300,11 @@ def main():
     parser.add_argument("--min-age-days", type=int, default=7)
     parser.add_argument("--keep-releases", type=int, default=3)
     args = parser.parse_args()
-    if args.apply and not args.offline:
-        parser.error("--apply requires --offline after stopping all Bees processes")
+    if args.live and (args.offline or args.cleanup or args.cleanup_only or
+                      args.hub_root or args.worker_root or args.build_root):
+        parser.error("--live is limited to checkpoint deduplication")
+    if args.apply and not (args.offline or args.live):
+        parser.error("--apply requires --live for sealed checkpoints or --offline for full maintenance")
     if args.min_age_days < 1 or args.keep_releases < 2:
         parser.error("Keep at least two releases and one day of grace")
     for p in (args.artifacts, args.hub_root, args.worker_root, args.build_root):
@@ -288,7 +313,27 @@ def main():
     if args.artifacts.name != "bees_native" or args.artifacts.parent.name != "artifacts":
         parser.error("Expected the managed artifacts/bees_native root")
     if not args.cleanup_only:
-        deduplicate(args.artifacts, args.apply)
+        if args.apply:
+            if os.name != "posix" and args.live:
+                parser.error("Live deduplication is supported on POSIX only")
+            if os.name == "posix":
+                import fcntl
+                # Lock the directory inode itself; no persistent lock file or
+                # transient names inside any job's artifact tree.
+                fd = os.open(args.artifacts, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    with tempfile.TemporaryDirectory(prefix="_storage-link-",
+                                                     dir=args.artifacts) as tmp:
+                        deduplicate(args.artifacts, True, Path(tmp))
+                finally:
+                    os.close(fd)
+            else:
+                with tempfile.TemporaryDirectory(prefix="_storage-link-",
+                                                 dir=args.artifacts) as tmp:
+                    deduplicate(args.artifacts, True, Path(tmp))
+        else:
+            deduplicate(args.artifacts, False, None)
     if args.cleanup or args.cleanup_only:
         maintenance(args)
 
