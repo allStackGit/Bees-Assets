@@ -3480,9 +3480,13 @@ def _encode_local_numeric_publication(payload,reductions,storage,*,network=False
                 storage.numeric_fallbacks[reason] = storage.numeric_fallbacks.get(reason,0)+1
         return None
     trajectories = payload.get("trajectories")
-    if (not isinstance(trajectories,list) or not trajectories or len(trajectories)>256
-            or not all(type(value) is PreparedPocaTrajectory for value in trajectories)):
-        return fallback("trajectory_type_or_count")
+    if not isinstance(trajectories,list) or len(trajectories)>256:
+        return fallback("trajectory_count_or_container")
+    if not all(type(value) is PreparedPocaTrajectory for value in trajectories):
+        return fallback("trajectory_type")
+    # A ghost-only publication contains accounting, not training rows.
+    # Its existing numerical manifest and decoder both admit count=0;
+    # the contiguous wire format also admits zero external buffers.
     writer = _LocalPublicationWriter(storage)
     try:
         writer.mapping({key:value for key,value in payload.items() if key!="trajectories"})

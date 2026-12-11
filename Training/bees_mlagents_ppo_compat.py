@@ -314,7 +314,12 @@ def _finish_poca_one_update_profile(profiler) -> None:
     try:
         profiler.__exit__(None, None, None)
         averages = profiler.key_averages(group_by_input_shape=True)
+        from mlagents.torch_utils import torch
         report = [
+            "[Bees PPO profile] backend: torch=%s hip=%s cuda=%s registration=%s auto_registration=%s" % (
+                torch.__version__,torch.version.hip,torch.version.cuda,
+                os.environ.get("ROCPROFILER_REGISTER_LIBRARY","unset"),
+                os.environ.get("ROCPROFILER_SET_ROCPROFILER_REGISTER_LIBRARY","unset")),
             "[Bees PPO profile] top CUDA operators\n"
             + averages.table(sort_by="self_cuda_time_total", row_limit=30),
             "[Bees PPO profile] top CPU operators\n"
@@ -7623,28 +7628,27 @@ def _select_poca_update_tensor_cache(
     device = default_device() if device_override is None else device_override
     if device.type == "cuda" and device.index is None:
         device = torch.device("cuda", torch.cuda.current_device())
-    cache_storage = str(cache.get("storage", "cpu"))
-    index_device = (
-        device if cache_storage == "cuda"
-        else torch.device("cpu")
-    )
-    index_tensor = torch.as_tensor(
-        indices,
-        dtype=torch.long,
-        device=index_device,
-    )
-
-    # Mixed CPU/GPU caches need at most one shuffled row-index tensor per
-    # device, not a synchronous index transfer for every action/reward head.
-    device_indices = {index_device: index_tensor}
+    # Keep one immutable CPU index and stage its GPU copies asynchronously.
+    # torch.as_tensor(numpy, device="cuda") uses a blocking H2D copy,
+    # fencing outstanding kernels even for the 64 KiB shuffled index.
+    cpu = torch.device("cpu")
+    index_tensor = torch.as_tensor(indices, dtype=torch.long, device=cpu)
+    device_indices = {cpu: index_tensor}
+    pinned_index = None
     scalar_pack = cache.get("_resident_scalar_pack")
     selected_scalars = None
 
     def index_on(target):
+        nonlocal pinned_index
         local_index = device_indices.get(target)
         if local_index is None:
-            local_index = device_indices[target] = torch.as_tensor(
-                indices, dtype=torch.long, device=target)
+            if target.type == "cuda":
+                if pinned_index is None:
+                    pinned_index = index_tensor.pin_memory()
+                local_index = transfer_tensor(pinned_index, target, non_blocking=True)
+            else:
+                local_index = transfer_tensor(index_tensor, target)
+            device_indices[target] = local_index
         return local_index
 
     def take(tensor):

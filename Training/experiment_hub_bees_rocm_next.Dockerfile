@@ -115,7 +115,7 @@ RUN set -e; for package in /tmp/mlagents-wheels/unpacked/*; do \
         "torch==$BEES_TORCH_VERSION" \
     && python -m pip check \
     && python -c 'import importlib, pkgutil; from google.protobuf.internal import api_implementation; from mlagents_envs import communicator_objects as co; from mlagents_envs.communicator_objects.observation_pb2 import ObservationProto; assert api_implementation.Type()=="upb"; [importlib.import_module(co.__name__+"."+m.name) for m in pkgutil.iter_modules(co.__path__) if m.name.endswith("_pb2")]; obs=ObservationProto(shape=[4]); obs.float_data.data.extend([1.,2.,3.,4.]); assert ObservationProto.FromString(obs.SerializeToString())==obs; print("Native Unity protobuf backend verified:",api_implementation.Type())' \
-    && python -c 'import sys, torch, triton, mlagents, mlagents_envs, yaml, tensorboard, onnxruntime; from mlagents.trainers.poca.trainer import POCATrainer; from mlagents.trainers.settings import RunOptions; assert sys.version_info[:2]==(3,11) and torch.version.hip; print(sys.version, torch.__version__, torch.version.hip, triton.__version__)' \
+    && python -c 'import zstandard, lz4.frame, sys, torch, triton, mlagents, mlagents_envs, yaml, tensorboard, onnxruntime; from mlagents.trainers.poca.trainer import POCATrainer; from mlagents.trainers.settings import RunOptions; assert sys.version_info[:2]==(3,11) and torch.version.hip; print(sys.version, torch.__version__, torch.version.hip, triton.__version__)' \
     && rm -rf /tmp/mlagents-wheels
 # Release 22 uses the TorchScript exporter (opset and dynamic_axes contract).
 # Torch >=2.9 defaults to dynamo; preserve the original export semantics.

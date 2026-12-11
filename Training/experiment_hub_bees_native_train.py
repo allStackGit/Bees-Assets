@@ -1912,6 +1912,13 @@ def main():
         *(["--env-args",*environment_args] if environment_args else []),
     ]
     child_env = os.environ.copy()
+    if job["device"] == "cuda":
+        # ROCm 10.2+ can inherit forced early profiler registration from
+        # an initialized parent and silently lose every device event.
+        # See pytorch/pytorch#182373. Keep the SDK's normal client
+        # discovery; do this before the new interpreter imports Torch.
+        child_env.pop("ROCPROFILER_REGISTER_LIBRARY", None)
+        child_env.setdefault("ROCPROFILER_SET_ROCPROFILER_REGISTER_LIBRARY", "0")
     child_env["BEES_NATIVE_CHECKPOINT_STORAGE"] = "1"
     child_env.pop('BEES_WAN_TAILNET_BIND', None)
     if native_wan and job.get('wan_tailnet_host'):

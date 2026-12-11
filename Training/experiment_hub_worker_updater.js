@@ -678,9 +678,41 @@ function prepareBeesPython(root) {
                 exec(uv,['pip','check','--python',python],{env});
             }
             exec(python,['-B','-c',probe],{env,timeout:120000});
-            try{exec(python,['-B','-c','import zstandard, lz4.frame'],{env});}
-            catch{try{exec(uv,['pip','install','--python',python,'zstandard==0.23.0','lz4==4.3.3'],{env,timeout:600000});}
-                catch(error){console.warn('Optional WAN codecs unavailable; using zlib: '+error.message);}}
+            // Install and independently re-probe the two native codecs.
+            // One unavailable wheel must not prevent the other from working.
+            for(const [pkg,check] of [
+                ['zstandard==0.23.0','import zstandard as z; assert z.ZstdDecompressor().decompress(z.ZstdCompressor().compress(b"bees"))==b"bees"'],
+                ['lz4==4.3.3','import lz4.frame as z; assert z.decompress(z.compress(b"bees"))==b"bees"'],
+            ]) {
+                try{exec(python,['-B','-c',check],{env});}
+                catch{
+                    try{
+                        exec(uv,['pip','install','--python',python,'--only-binary',':all:',pkg],{env,timeout:600000});
+                        exec(python,['-B','-c',check],{env});
+                    }catch(error){console.warn('Optional WAN codec '+pkg+' unavailable: '+error.message);}
+                }
+            }
+            // Torch 2.8 on Windows does not install Triton. Turing (sm75,
+            // including GTX 1660) requires the last supporting 3.2 series.
+            // Newer CUDA devices use the 3.4 series matching Torch 2.8.
+            // This is optional: the job's disposable FP32 parity/speed
+            // qualification, not import success, authorizes fused kernels.
+            if(windows&&backend==='cu128') {
+                try {
+                    const sm=Number(exec(python,['-B','-c',
+                        'import torch; print(min(10*a+b for a,b in (torch.cuda.get_device_capability(i) for i in range(torch.cuda.device_count()))))'],{env,timeout:120000}));
+                    if(Number.isInteger(sm)&&sm>=75) {
+                        const version=sm<80?'3.2.0.post21':'3.4.0.post21';
+                        const check='import importlib.metadata as m; import triton; assert m.version("triton-windows")=="'+version+'"';
+                        try{exec(python,['-B','-c',check],{env,timeout:120000});}
+                        catch{
+                            exec(uv,['pip','install','--python',python,'--only-binary',':all:',
+                                '--no-deps','triton-windows=='+version],{env,timeout:600000});
+                            exec(python,['-B','-c',check],{env,timeout:120000});
+                        }
+                    }
+                }catch(error){console.warn('Optional Windows Triton unavailable; retaining ordinary CUDA inference: '+error.message);}
+            }
             // Existing Linux workers may not have a compiler and cannot
             // elevate from the periodic updater. Zig is a self-contained
             // native compiler, including the Windows headers and linker.

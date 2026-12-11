@@ -796,7 +796,10 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
         ],
         env:{HOME:'/tmp',XDG_CACHE_HOME:'/tmp/bees-cache',
             XDG_CONFIG_HOME:'/tmp/bees-config',PYTHONDONTWRITEBYTECODE:'1',
-            MPLCONFIGDIR:'/tmp/bees-matplotlib'},
+            MPLCONFIGDIR:'/tmp/bees-matplotlib',
+            // Prevent forced early ROCm SDK registration in the supervisor
+            // and its spawned learner. See pytorch/pytorch#182373.
+            ROCPROFILER_SET_ROCPROFILER_REGISTER_LIBRARY:'0'},
     }:null;
     return {
         executable:docker?'/opt/bees-venv/bin/python':python,

@@ -4066,12 +4066,15 @@ class BrokerClient:
         self._network_direct_receive = remote and value.get("network_direct_receive") is True
         self._network_upload_credits = remote and value.get("network_upload_credits") is True
         from bees_wan_transport import available_trajectory_codecs
-        self._network_codecs = tuple(c for c in available_trajectory_codecs()
-            if c in value.get("network_trajectory_codecs",())) + (("raw",) if self._network_direct_receive else ())
+        local_codecs = available_trajectory_codecs()
+        broker_codecs = value.get("network_trajectory_codecs",())
+        self._network_codecs = tuple(c for c in local_codecs
+            if c in broker_codecs) + (("raw",) if self._network_direct_receive else ())
         if remote:
-            print("[Bees WAN transport] numeric=%s direct=%s credits=%s codecs=%s" % (
+            print("[Bees WAN transport] numeric=%s direct=%s credits=%s codecs=%s local_codecs=%s broker_codecs=%s" % (
                 self._network_numeric_publication,self._network_direct_receive,
-                self._network_upload_credits,",".join(self._network_codecs) or "legacy"),flush=True)
+                self._network_upload_credits,",".join(self._network_codecs) or "legacy",
+                ",".join(local_codecs),",".join(broker_codecs) or "legacy"),flush=True)
         self._local_segmented_group_actions = (self._local_numeric_publication
                                              and value.get("local_segmented_group_actions") is True)
         self._external_trajectory_buffers = value.get("external_trajectory_buffers") is True
