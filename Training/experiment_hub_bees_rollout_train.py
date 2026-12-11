@@ -539,9 +539,11 @@ def main(argv=None) -> int:
             "--local-base-port", str(base_port),
             "--torch-device", job["device"],
         ]
-        # Both fixed and adaptive remote workers share the same bounded
-        # upload lane budget; fixed population does not fix the network.
-        actor_argv.extend(["--upload-workers",str(min(4,job["cpu_quota"]))])
+        # Adaptive jobs carry the full CPU lease; fixed jobs carry only
+        # their environment count, already bounded by the adapter's CPU
+        # lease validation. Both can use the same bounded upload lanes.
+        upload_budget = job["cpu_quota"] if adaptive else initial_envs
+        actor_argv.extend(["--upload-workers", str(min(4, upload_budget))])
         if not adaptive:
             actor_argv.extend(["--torch-threads",str(job["torch_threads"])])
         if job['schema_version'] == 3:
