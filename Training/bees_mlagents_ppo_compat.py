@@ -257,6 +257,10 @@ def _poca_nsight_end(active: bool) -> None:
 def _poca_profile_pending() -> bool:
     if not _POCA_OPTIMIZATIONS.profile_once:
         return False
+    from bees_hub_live_metrics import completed_ppo_work
+    # Initial compilation and library setup are not steady-state PPO costs.
+    if completed_ppo_work()["completed_ppo_updates"] < 8:
+        return False
     with _POCA_PROFILE_LOCK:
         return not _POCA_PROFILE_CLAIMED
 
@@ -265,7 +269,7 @@ def _start_poca_one_update_profile():
     """Profile a representative slice of exactly one PPO update."""
 
     global _POCA_PROFILE_CLAIMED
-    if not _POCA_OPTIMIZATIONS.profile_once:
+    if not _poca_profile_pending():
         return None
     with _POCA_PROFILE_LOCK:
         if _POCA_PROFILE_CLAIMED:
@@ -13441,6 +13445,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             trainer._bees_poca_update_deadline = None
         updated = future.result()
         trainer._bees_poca_update_future = None
+        if updated and _POCA_OPTIMIZATIONS.profile_once:
+            from bees_hub_live_metrics import native_heap_profile_boundary
+            native_heap_profile_boundary()
         boundary_changed = False
         if updated:
             boundary = getattr(trainer, "_bees_curriculum_completed_update", None)
@@ -13626,6 +13633,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             # thread. The normal asynchronous PPO worker has its own CUDA/default-device
             # context and remains the steady-state path after this one diagnostic update.
             if self.threaded and _poca_profile_pending():
+                _invalidate_poca_next_cache(self)
                 print(
                     "[Bees PPO profile] running one synchronous profiled update "
                     "before resuming async PPO",
