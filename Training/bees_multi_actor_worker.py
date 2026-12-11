@@ -198,6 +198,9 @@ def run_group(args: Any) -> int:
         "prefetched_policy_activations_total", "raw_upload_requests_total",
         "compressed_upload_requests_total", "upload_serialized_bytes_total", "upload_wire_bytes_total",
         "upload_admission_checks_total", "upload_admission_deferrals_total",
+        "network_numeric_upload_requests_total", "network_pickle_upload_requests_total",
+        *("upload_codec_"+codec+"_"+field+"_total"
+          for codec in ("raw","zlib","lz4","zstd1","zstd5") for field in ("requests","wire_bytes")),
     )
 
     def observe_counters(child, value):
