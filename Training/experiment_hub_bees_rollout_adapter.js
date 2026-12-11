@@ -20,7 +20,7 @@ const TAILNET=/^100\.(?:6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.(?:0|[1-9][0-9]{0
 const SSH_USER=/^[a-z_][a-z0-9_-]{0,31}$/;
 const PCI=/^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$/;
 const CUDA_UUID=/^GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
-const SAFE=/^[a-zA-Z0-9_./:@=+\-,]+$/;
+const SAFE=/^[a-zA-Z0-9_./:@=+\-, ]+$/;
 const safeLocal=value=>process.platform==='win32'
     ?typeof value==='string'&&value.length>0&&value.length<=1024&&
         !/[\x00-\x1f]/.test(value)
