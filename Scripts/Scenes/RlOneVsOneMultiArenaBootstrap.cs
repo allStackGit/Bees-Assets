@@ -23,6 +23,7 @@ internal sealed class RlOneVsOneMultiArenaBootstrap : MonoBehaviour
     private bool _applied;
     private RlOwnedArenaScheduler _scheduler;
     private RlMlAgentsArenaExchange _exchange;
+    private bool _amortizePlayerLoop;
 
     internal static bool UsesOwnedArenas(Stage stage) =>
         RlOneVsOneTrainingBootstrap.IsActiveFor(stage) &&
@@ -56,6 +57,10 @@ internal sealed class RlOneVsOneMultiArenaBootstrap : MonoBehaviour
             throw new InvalidOperationException("Tagged arena transport population mismatch.");
         bootstrap._exchange = new RlMlAgentsArenaExchange(protocol == 1f ? stage.Levels.Count : 0);
         bootstrap._scheduler = new RlOwnedArenaScheduler(stage.Levels, bootstrap._exchange);
+        // Tagged headless arenas own their simulation clocks. Amortize
+        // engine frame callbacks over ready arena work, not extra ticks.
+        bootstrap._amortizePlayerLoop = protocol == 1f && !Application.isEditor &&
+            Application.isBatchMode && stage.Levels.Count > 1;
         Debug.Log(protocol == 1f
             ? "Bees independent tagged arena transport enabled."
             : "Bees independent arena scheduler enabled.");
@@ -140,37 +145,44 @@ internal sealed class RlOneVsOneMultiArenaBootstrap : MonoBehaviour
         {
             try
             {
-                if (_exchange.PollReset())
-                    _scheduler.ResetBoundaries();
-                if (_exchange.Closed)
-                {
-                    _scheduler = null;
-                    enabled = false;
-                    return;
-                }
-                // Send and poll between bounded arena sweeps rather
-                // than holding completed decisions until two sweeps of
-                // physics have finished. Keep all Unity access on the
-                // main thread and apply a reset only between pumps.
+                // Preserve the original two-pass pump for other runtimes.
+                // In tagged headless players, continue through ready work
+                // before returning to Unity's global frame callbacks. Each
+                // sweep still checks controls and uses the same round-robin
+                // scheduler, action obligations and simulation time.
                 int budget = Math.Max(1, _stage.Levels.Count);
-                int advanced = _scheduler.Pump(budget);
-                _exchange.Flush();
-                if (advanced == 0)
-                    _exchange.WaitForProgress();
-
-                // A completed exchange is runnable work. Apply it in
-                // this Update rather than returning through the entire
-                // Unity player loop before resuming stalled arenas.
-                if (_exchange.PollReset())
-                    _scheduler.ResetBoundaries();
-                if (_exchange.Closed)
+                int passes = _amortizePlayerLoop ? 8 : 2;
+                long deadline = _amortizePlayerLoop
+                    ? System.Diagnostics.Stopwatch.GetTimestamp() +
+                        System.Diagnostics.Stopwatch.Frequency * 12 / 1000
+                    : 0;
+                bool waited = false;
+                for (int pass = 0; pass < passes; pass++)
                 {
-                    _scheduler = null;
-                    enabled = false;
-                    return;
+                    if (_exchange.PollReset())
+                        _scheduler.ResetBoundaries();
+                    if (_exchange.Closed)
+                    {
+                        _scheduler = null;
+                        enabled = false;
+                        return;
+                    }
+                    int advanced = _scheduler.Pump(budget);
+                    _exchange.Flush();
+                    // Always perform the original two passes. Bound extra
+                    // work by time and sweep count, and never spin on a
+                    // stalled exchange or add another blocking wait.
+                    if (pass + 1 == passes ||
+                        (pass >= 1 && System.Diagnostics.Stopwatch.GetTimestamp() >= deadline))
+                        break;
+                    if (advanced == 0)
+                    {
+                        if (waited)
+                            break;
+                        _exchange.WaitForProgress();
+                        waited = true;
+                    }
                 }
-                _scheduler.Pump(budget);
-                _exchange.Flush();
             }
             catch (Exception exception)
             {
