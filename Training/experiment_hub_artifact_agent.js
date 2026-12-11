@@ -10,7 +10,7 @@ const {safeLogPath,MAX_CHUNK,MAX_FILE}=
     require('./experiment_hub_artifact_sync');
 const TERMINAL=new Set(['finished','failed','stopped']);
 const MAX_CYCLE=32*1024*1024;
-function filesForJob(folder,allowBeesCandidate=false,rolloutOnly=false) {
+function filesForJob(folder,allowBeesCandidate=false,rolloutOnly=false,live=false) {
     const root=path.resolve(folder);
     const stat=fs.lstatSync(root);
     if(!stat.isDirectory()||stat.isSymbolicLink()||fs.realpathSync(root)!==root)
@@ -38,7 +38,8 @@ function filesForJob(folder,allowBeesCandidate=false,rolloutOnly=false) {
                         path.join(next.folder,item.name))
                     queue.push({folder:path.join(next.folder,item.name),
                         prefix:relative+'/',depth:next.depth+1});
-            }else if(item.isFile()&&safeLogPath(relative,allowBeesCandidate))names.push(relative);
+            }else if(item.isFile()&&(!live||/\.(?:log|json)$/i.test(relative))&&
+                safeLogPath(relative,allowBeesCandidate))names.push(relative);
             if(names.length>256)throw Error('Job has too many eligible log files.');
         }
     }
@@ -137,11 +138,9 @@ async function syncArtifacts(executor,endpoint,machineId,token,cache=new Map(),{
         const root=adapter.artifact_export_dir(record.job_id);
         if(typeof root!=='string'||!path.isAbsolute(root))continue;
         if(!fs.existsSync(root))continue;
-        for(const relative of filesForJob(root,project==='bees_native',rollout)) {
-            // Do not compete with experience uploads by repeatedly
-            // re-sending growing episode histories during training.
-            // Full eligible histories are mirrored after termination.
-            if(live&&!/\.(?:log|json)$/i.test(relative))continue;
+        // Exclude growing episode histories before applying the live file limit.
+        // Full eligible histories are mirrored after termination.
+        for(const relative of filesForJob(root,project==='bees_native',rollout,live)) {
             const cycleLimit=live?8*1024*1024:MAX_CYCLE;
             if(sent>=cycleLimit)return {bytes:sent,files:completed};
             const file=path.join(root,...relative.split('/'));

@@ -418,6 +418,9 @@ def export(spec: dict, output: Path) -> dict:
         "missing_sources": [],
         "entries_recorded_in_each_part_manifest": True,
         "file_capture_scope": "Each source is captured through its size when opened; later appended bytes are excluded.",
+        "remote_log_scope": ("Agent mirrors are bounded periodic snapshots; "
+                             "remote files may be stale or omitted by transfer limits. "
+                             "A machine mount can provide additional original histories."),
         "files_extended_during_copy_count": 0,
         "files_extended_during_copy": [],
     }

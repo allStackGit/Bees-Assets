@@ -356,7 +356,9 @@ async function main() {
     const artifactCache=new Map();
     let artifactSync=null;
     const collectArtifacts=()=>{
-        if(!(syncLogs||syncBeesRollout)||!executor||active||executingNative||artifactSync)
+        // The mirror has its own single-flight guard. A coincident heartbeat
+        // must not suppress every 60-second mirror tick.
+        if(!(syncLogs||syncBeesRollout)||!executor||executingNative||artifactSync)
             return;
         const work=syncArtifacts(executor,url,id,token,artifactCache,{beesOnly:!syncLogs})
             .catch(error=>console.error('[experiment-hub-agent] Artifact mirror: '+
