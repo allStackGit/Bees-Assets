@@ -527,8 +527,11 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
             regular(latest.file);
             const paired=regular(latest.file.replace(/\.pt$/,'.onnx'));
             const modelSha=fileHash(model),checkpointSha=fileHash(checkpoint);
-            if(fileHash(paired)!==modelSha||
-                job.continuation_of_job_id&&checkpointSha===job.expected_parent_checkpoint_sha256)
+            const parent=job.continuation_of_job_id?
+                checkpointForJob(job.continuation_of_job_id,lineage):null;
+            if(fileHash(paired)!==modelSha||parent&&(
+                checkpointSha===job.expected_parent_checkpoint_sha256||
+                !Number.isSafeInteger(parent.steps_completed)||latest.step<=parent.steps_completed))
                 throw Error('Final Bees export does not match an advanced saved checkpoint.');
             // Torch writes the same state dictionary twice, under different
             // ZIP root names. Compare every member's bytes and validate CRC

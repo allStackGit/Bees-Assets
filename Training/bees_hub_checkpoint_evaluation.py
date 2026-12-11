@@ -140,7 +140,12 @@ def queue_final(root, receipt):
     temporary = root / (".final-" + uuid.uuid4().hex)
     temporary.mkdir(mode=0o700)
     try:
-        shutil.copyfile(source, temporary / "model.onnx")
+        # The receipt seals the job's final policy; no subsequent learner
+        # writes to this owner. Preserve the same bytes without another write.
+        try:
+            os.link(source, temporary / "model.onnx")
+        except OSError:
+            shutil.copyfile(source, temporary / "model.onnx")
         if digest(temporary / "model.onnx") != sha:
             raise ValueError("Final Bees model changed during queueing.")
         (temporary / "snapshot.json").write_text(

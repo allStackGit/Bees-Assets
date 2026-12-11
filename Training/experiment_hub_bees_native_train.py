@@ -656,7 +656,7 @@ def stage_parent_checkpoint(root: Path, job: dict) -> bool:
         # ML-Agents persists absolute checkpoint filenames in this status
         # file. The new job must never prune a historical parent's exports.
         # ELO, curriculum and metadata remain unchanged.
-        status = temporary / "training_status.json"
+        status = temporary / "run_logs" / "training_status.json"
         if status.is_file():
             state = json.loads(status.read_text(encoding="utf-8"))
             for value in state.values():
@@ -1365,12 +1365,15 @@ def record_model(root: Path, job: dict):
     paired = latest.with_suffix(".onnx")
     if paired.is_symlink() or not paired.is_file() or sha256_file(paired) != model_sha:
         raise RuntimeError("Final Bees ONNX does not match the latest saved checkpoint.")
-    if job["continuation_of_job_id"] is not None and (
-        checkpoint_sha == job["expected_parent_checkpoint_sha256"]
-    ):
-        raise RuntimeError(
-            "Resumed Bees optimizer checkpoint did not advance beyond its parent."
-        )
+    if job["continuation_of_job_id"] is not None:
+        parent_receipt = json.loads((root.parent / job["continuation_of_job_id"] /
+                                    "model.json").read_text(encoding="utf-8"))
+        if (checkpoint_sha == job["expected_parent_checkpoint_sha256"] or
+                type(parent_receipt.get("steps_completed")) is not int or
+                saved_step <= parent_receipt["steps_completed"]):
+            raise RuntimeError(
+                "Resumed Bees optimizer checkpoint did not advance beyond its parent."
+            )
     receipt = {
         "schema_version": 1 if job["schema_version"] == 1 else 2,
         "job_id": job_id,
