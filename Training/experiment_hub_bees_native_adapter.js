@@ -594,10 +594,13 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
             (parent.lineage_root_id||parent.job_id)!==context.artifact_lineage_root_id||
             parent.trainer_sha256!==approved.trainer_sha256||
             parent.seed!==frozen.seed||
-            (frozen.wanActors>0||parent.schema_version===3)&&(
-                frozen.wanActors===0||parent.schema_version!==3||
+            parent.schema_version===3&&(
+                frozen.wanActors===0||
                 parent.wan_key_fingerprint!==approved.wan_key_fingerprint))
             throw Error('Bees parent trainer, seed or trusted WAN broker differs from the approved continuation.');
+        if(frozen.wanActors>0&&parent.schema_version!==3&&
+            !runnerSource.includes('LOCAL_TO_WAN_CONTINUATION = True'))
+            throw Error('Activate a Bees runtime supporting local-to-WAN checkpoint continuation before starting this job.');
         const changedRuntime=parent.game_sha256!==approved.worker_sha256||
             parent.game_payload_sha256!==approved.worker_payload_sha256||
             parent.runtime_version!==approved.runtime_version||

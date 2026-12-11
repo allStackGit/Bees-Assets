@@ -2413,6 +2413,30 @@ document.addEventListener('DOMContentLoaded', () => {
     // The Hub's existing resource-bundle controls handle later Start/Stop.
     // No browser field supplies an executable, authentication key or port.
     let beesWanUiReady=false;
+    function wanLearnerSelection(config,machine_id) {
+        if($('hub-job-configuration').value!==config.id)
+            throw Error('Select the same saved WAN learner configuration in the Train form above to review its metrics and checkpoint.');
+        const predecessor=$('hub-job-predecessor').value;
+        const runName=$('hub-job-run-name').value.trim();
+        if(predecessor) {
+            const parent=state.jobs.find(j=>j.id===predecessor);
+            if(!parent?.capacity_released_at||parent.assigned_machine_id!==machine_id||
+                !/^[a-f0-9]{64}$/.test(String(parent.checkpoint_model_sha256||'')))
+                throw Error('Select a verified released predecessor on the original learner machine.');
+        }
+        return {configuration_id:config.id,expected_revision:config.revision,machine_id,
+            metric_selection:selectedJobMetrics(),
+            ...(predecessor?{continuation_of_job_id:predecessor}:{}),
+            ...(runName?{run_name:runName}:{})};
+    }
+    function wanLineageConfirmation(config,learner) {
+        const parent=state.jobs.find(j=>j.id===learner.continuation_of_job_id);
+        return newLineageWarning(learner.continuation_of_job_id,config.parameters)+
+            'Freeze '+config.name+' revision '+config.revision+
+            (learner.run_name?' as run "'+learner.run_name+'"':'')+
+            (parent?' as an exact checkpoint continuation of '+(parent.run_name||parent.configuration_name)+
+                ' ('+parent.id.slice(-8)+'). ':' as a new independent run. ');
+    }
     function beesWanGroupUi() {
         if(beesWanUiReady)return;
         beesWanUiReady=true;
@@ -2421,8 +2445,8 @@ document.addEventListener('DOMContentLoaded', () => {
         panel.className='hub-standalone';
         panel.innerHTML='<h4>Bees Unity — distributed WAN training</h4>'+
             '<p class="muted">Reserve one authoritative MA-POCA learner and 1–64 independently leased Unity actors. '+
-            'Actors can own a private Tailnet SSH forward when enrolled for it; otherwise install a private loopback forward before Start. '+
-            'Reserving does not start any workload.</p>'+
+            'Automatically provisioned actors connect directly over Tailnet; previously enrolled actors may use a pinned SSH forward. '+
+            'Uses the Run name, Continue previous job and metric selection from the Train form above. Reserving does not start any workload.</p>'+
             '<div class="hub-controls">'+
             '<label>Saved WAN learner <select id="hub-bees-wan-config"></select></label>'+
             '<label>Learner machine <select id="hub-bees-wan-learner"></select></label>'+
@@ -2434,7 +2458,10 @@ document.addEventListener('DOMContentLoaded', () => {
             '<button type="button" id="hub-bees-wan-reserve">Reserve Bees WAN group</button>'+
             '<button type="button" id="hub-bees-wan-auto">Auto-reserve actors</button>'+
             '<label><input type="checkbox" id="hub-bees-wan-auto-gpus"> Allow qualified remote GPUs</label></div>'+
-            '<p id="hub-bees-wan-result" class="hub-notice" role="status"></p>';
+            '<p id="hub-bees-wan-result" class="hub-notice" role="status"></p>'+
+            '<h4>Reserved Bees WAN groups — start, stop or cancel</h4>'+
+            '<p id="hub-bees-wan-bundle-message" class="hub-notice" role="status"></p>'+
+            '<div id="hub-bees-wan-bundles"></div>';
         $('hub-resource-bundle-rows').parentElement.insertAdjacentElement('beforebegin',panel);
         $('hub-bees-wan-add').addEventListener('click',()=>{
             addBeesWanActor();
@@ -2445,12 +2472,13 @@ document.addEventListener('DOMContentLoaded', () => {
                 const config=state.configurations.find(c=>c.active!==false&&c.id===$('hub-bees-wan-config').value);
                 const machine_id=$('hub-bees-wan-learner').value;
                 if(!config||!machine_id)throw Error('Select a saved WAN learner and machine.');
-                if(!confirm('Automatically select and reserve '+config.parameters.wan_actors+
+                const learner=wanLearnerSelection(config,machine_id);
+                if(!confirm(wanLineageConfirmation(config,learner)+'Automatically select and reserve '+config.parameters.wan_actors+
                     ' compatible actor machines using their available resources and the selected GPU permission? No jobs will start.'))return;
                 const result=await action('hub/distributed/bees',{
                     confirm_queue:true,auto_cpu_actors:true,
                     allow_actor_gpus:$('hub-bees-wan-auto-gpus').checked,
-                    learner:{configuration_id:config.id,expected_revision:config.revision,machine_id,
+                    learner:{...learner,
                         resources:{cpus:Number($('hub-bees-wan-learner-cpus').value),
                             ram_mb:Number($('hub-bees-wan-learner-ram').value),
                             gpu_count:Number($('hub-bees-wan-learner-gpus').value)}},
@@ -2462,14 +2490,18 @@ document.addEventListener('DOMContentLoaded', () => {
                 feedback('hub-bees-wan-result',String(error.message||error));
             }
         });
-        $('hub-bees-wan-config').addEventListener('change',renderBeesWanGroup);
+        $('hub-bees-wan-config').addEventListener('change',()=>{
+            $('hub-job-configuration').value=$('hub-bees-wan-config').value;
+            $('hub-job-configuration').dispatchEvent(new Event('change'));
+            renderBeesWanGroup();
+        });
         $('hub-bees-wan-learner').addEventListener('change',renderBeesWanGroup);
         $('hub-bees-wan-reserve').addEventListener('click',async()=>{
             try {
                 const config=state.configurations.find(c=>c.active!==false&&c.id===$('hub-bees-wan-config').value);
                 const learnerMachine=$('hub-bees-wan-learner').value;
                 const rows=[...$('hub-bees-wan-actors').children];
-                if(!config||!learnerMachine||!rows.length||rows.length>8||
+                if(!config||!learnerMachine||!rows.length||rows.length>64||
                     config.parameters.wan_actors!==rows.length)
                     throw Error('Choose a WAN learner whose saved remote actor count equals the selected machine count.');
                 const budget=(cpu,ram,gpu)=>({
@@ -2494,14 +2526,14 @@ document.addEventListener('DOMContentLoaded', () => {
                         device:gpu==='1'?'cuda':'cpu',
                     };
                 });
-                if(!confirm('Reserve the selected Bees learner and '+actors.length+
+                const learner=wanLearnerSelection(config,learnerMachine);
+                if(!confirm(wanLineageConfirmation(config,learner)+'Reserve the selected Bees learner and '+actors.length+
                     ' remote Unity actors on '+machines.size+
                     ' machines? The native WAN resource bundle will not Start automatically.'))return;
                 const result=await action('hub/distributed/bees',{
                     confirm_queue:true,
                     learner:{
-                        configuration_id:config.id,expected_revision:config.revision,
-                        machine_id:learnerMachine,
+                        ...learner,
                         resources:budget($('hub-bees-wan-learner-cpus').value,
                             $('hub-bees-wan-learner-ram').value,
                             $('hub-bees-wan-learner-gpus').value),
@@ -2552,8 +2584,10 @@ document.addEventListener('DOMContentLoaded', () => {
             c.parameters.wan_actors>=1&&c.parameters.wan_actors<=64);
         const selected=$('hub-bees-wan-config'),previous=selected.value;
         refreshSelectOptions(selected,configs.map(c=>
-            new Option(c.name+' · '+c.parameters.wan_actors+' WAN actors',c.id)));
-        if(configs.some(c=>c.id===previous))selected.value=previous;
+            new Option(c.name+' · revision '+c.revision+' · '+c.parameters.wan_actors+' WAN actors',c.id)));
+        const trainConfig=$('hub-job-configuration').value;
+        if(configs.some(c=>c.id===trainConfig))selected.value=trainConfig;
+        else if(configs.some(c=>c.id===previous))selected.value=previous;
         const config=configs.find(c=>c.id===selected.value);
         const members=(state?.machines||[]).filter(machine=>
             machine.status==='connected'&&
@@ -2569,8 +2603,10 @@ document.addEventListener('DOMContentLoaded', () => {
         const learner=$('hub-bees-wan-learner'),prior=learner.value;
         const learners=members.filter(machine=>machine.agent_platform==='linux'&&
             supports(machine,'bees_native'));
+        const ramLabel=machine=>Number.isSafeInteger(machine.reported_available_ram_mb)
+            ?' · '+machine.reported_available_ram_mb.toLocaleString()+' MiB available':'';
         refreshSelectOptions(learner,learners.map(machine=>
-            new Option(machine.name+' ('+machine.id+')',machine.id)));
+            new Option(machine.name+' ('+machine.id+ramLabel(machine)+')',machine.id)));
         if(learners.some(machine=>machine.id===prior))learner.value=prior;
         const actors=members.filter(machine=>supports(machine,'bees_rollout')&&
             machine.id!==learner.value&&
@@ -2585,8 +2621,9 @@ document.addEventListener('DOMContentLoaded', () => {
                         ?machine.design_catalog.bees_rollout.cuda_enabled
                             ?'Windows CUDA ready':'Windows CPU only'
                         :'Linux')+' · '+
-                    (machine.design_catalog.bees_rollout.wan_forward_managed
-                        ?'managed SSH':'manual forward')+')',machine.id)));
+                    (machine.design_catalog.bees_rollout.wan_direct_host
+                        ?'direct Tailnet':machine.design_catalog.bees_rollout.wan_forward_managed
+                        ?'managed SSH':'manual forward')+ramLabel(machine)+')',machine.id)));
             if(actors.some(machine=>machine.id===value))input.value=value;
         }
         $('hub-bees-wan-add').disabled=
@@ -2670,7 +2707,10 @@ document.addEventListener('DOMContentLoaded', () => {
         $('hub-resource-bundle-add').disabled=rows.length>=16;
         $('hub-resource-bundle-queue').disabled=rows.length<2||
             !rows.every(row=>row.querySelector('.hub-bundle-machine').value);
-        const container=$('hub-resource-bundle-existing');
+        const beesPanel=project==='bees_native';
+        const container=$(beesPanel?'hub-bees-wan-bundles':'hub-resource-bundle-existing');
+        const bundleMessage=beesPanel?'hub-bees-wan-bundle-message':'hub-resource-bundle-message';
+        if(!container)return;
         container.replaceChildren();
         const groups=new Map();
         for(const job of state?.jobs||[]) {
@@ -2686,7 +2726,9 @@ document.addEventListener('DOMContentLoaded', () => {
             job.status!=='cancelled'&&!job.capacity_released_at));
         const completed=newest.filter(([,members])=>members.every(job=>
             job.status==='cancelled'||job.capacity_released_at));
-        for(const [id,members] of [...pending,...completed].slice(0,32)) {
+        const visible=([,members])=>!beesPanel||members.some(j=>j.project_id==='bees_rollout');
+        for(const [id,members] of [...pending,...completed].filter(visible).slice(0,32)) {
+            members.sort((a,b)=>a.resource_bundle.index-b.resource_bundle.index);
             const row=document.createElement('div');
             row.className='hub-pipeline-stage';
             const launchPlan=(state.bundle_start_plans||[])
@@ -2698,7 +2740,9 @@ document.addEventListener('DOMContentLoaded', () => {
                 (state.reservations||[]).some(lease=>lease.id===j.lease_id&&
                     ['offered','acknowledged'].includes(lease.status)));
             const details=document.createElement('span');
-            details.textContent='Bundle '+id.slice(-8)+' · '+
+            const lead=members[0];
+            const label=beesPanel?(lead.run_name||lead.configuration_name)+' · revision '+lead.configuration_revision+' · ':'';
+            details.textContent=label+'Bundle '+id.slice(-8)+' · '+
                 members.length+' jobs · '+claims.length+' outstanding claims · '+
                 members.map(j=>j.project_id+' on '+
                     (j.assigned_machine_id||'unassigned')+': '+j.status).join('; ')+
@@ -2708,6 +2752,17 @@ document.addEventListener('DOMContentLoaded', () => {
                         ?': '+launchPlan.waiting_reason
                         :launchPlan.reason?': '+launchPlan.reason:''):'');
             row.append(details);
+            if(beesPanel) {
+                const reasons=members.filter(job=>job.status==='waiting_adapter'&&
+                    job.native_start_readiness?.eligible!==true).map(job=>
+                    (job.assigned_machine_id||job.project_id)+': '+(job.native_start_readiness?.reason||'Awaiting native lease receipt'));
+                if(reasons.length) {
+                    const note=document.createElement('p');
+                    note.className='muted';
+                    note.textContent=reasons.join(' · ');
+                    row.append(note);
+                }
+            }
             const complete=members.length===members[0].resource_bundle.size&&
                 members.every((job,index)=>job.resource_bundle.index===index+1);
             const ids=members.map(job=>job.id);
@@ -2762,13 +2817,13 @@ document.addEventListener('DOMContentLoaded', () => {
                             ...(restart?{resume_after_restart:true,
                                 confirm_restart_rearm:true}:{}),
                         });
-                        feedback('hub-resource-bundle-message',
+                        feedback(bundleMessage,
                             plan.status==='authorized'
                                 ?'All '+members.length+' bundle Starts authorized after verifying native readiness.'
                                 :'Unattended bundle launch '+plan.status+'; waiting for fresh machine-local proof.');
                         await reload();
                     }catch(error){
-                        feedback('hub-resource-bundle-message',String(error.message||error));
+                        feedback(bundleMessage,String(error.message||error));
                     }
                 }
             }
@@ -2779,11 +2834,11 @@ document.addEventListener('DOMContentLoaded', () => {
                         await action('hub/resource-bundles/cancel-start-plan',{
                             plan_id:launchPlan.id,confirm_cancel:true,
                         });
-                        feedback('hub-resource-bundle-message',
+                        feedback(bundleMessage,
                             'Unattended Start permission revoked; reserved jobs remain unchanged.');
                         await reload();
                     }catch(error){
-                        feedback('hub-resource-bundle-message',String(error.message||error));
+                        feedback(bundleMessage,String(error.message||error));
                     }
                 }));
             if(canStart)row.append(button(elasticBees?'Start ready Bees bundle members':'Start entire bundle',async()=>{
@@ -2804,14 +2859,14 @@ document.addEventListener('DOMContentLoaded', () => {
                         confirm_start:true,release_on_terminal:autoRelease,
                     });
                     $('hub-native-release-on-terminal').checked=false;
-                    feedback('hub-resource-bundle-message',
+                    feedback(bundleMessage,
                         'Authorized '+result.starts_authorized+
                         ' native Starts together. Each worker must still verify its own process.'+
                         (result.remaining_unstarted?' '+result.remaining_unstarted+
                             ' reserved Bees workers remain unstarted; use Start again when ready.':''));
                     await reload();
                 }catch(error){
-                    feedback('hub-resource-bundle-message',String(error.message||error));
+                    feedback(bundleMessage,String(error.message||error));
                 }
             }));
             const canStop=complete&&members.some(job=>job.dispatch_id)&&
@@ -2826,7 +2881,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     const result=await action('hub/resource-bundles/stop',{
                         bundle_id:id,expected_job_ids:ids,confirm_stop:true,
                     });
-                    feedback('hub-resource-bundle-message',
+                    feedback(bundleMessage,
                         'Bundle shutdown: '+result.stops_requested+
                         ' Stop requests pending, '+result.cancelled+
                         ' unstarted members cancelled, '+result.released+
@@ -2835,7 +2890,7 @@ document.addEventListener('DOMContentLoaded', () => {
                             ?'; '+result.needs_review.length+' members need review.':'.'));
                     await reload();
                 }catch(error){
-                    feedback('hub-resource-bundle-message',String(error.message||error));
+                    feedback(bundleMessage,String(error.message||error));
                 }
             }));
             const canCancel=members.length===members[0].resource_bundle.size&&
@@ -2848,11 +2903,11 @@ document.addEventListener('DOMContentLoaded', () => {
                         bundle_id:id,expected_job_ids:active.map(j=>j.id),
                         confirm_cancel:true,
                     });
-                    feedback('hub-resource-bundle-message',
+                    feedback(bundleMessage,
                         'Cancelled '+result.cancelled_count+' unstarted members in bundle '+id.slice(-8)+'.');
                     await reload();
                 }catch(error){
-                    feedback('hub-resource-bundle-message',String(error.message||error));
+                    feedback(bundleMessage,String(error.message||error));
                 }
             }));
             container.append(row);
@@ -9733,7 +9788,12 @@ document.addEventListener('DOMContentLoaded', () => {
                     }catch(error){feedback('hub-job-message',error.message);}
                     await reload();
                 }));
-            if(j.status==='waiting_adapter'&&!j.pending_install_start&&
+            const wanBundleMember=Boolean(j.resource_bundle)&&
+                (j.project_id==='bees_rollout'||j.project_id==='bees_native'&&j.frozen_parameters?.wan_actors>0);
+            if(j.status==='waiting_adapter'&&wanBundleMember)
+                actions.append(Object.assign(document.createElement('span'),{
+                    className:'hub-secondary',textContent:'Start from the reserved Bees WAN group above.'}));
+            if(j.status==='waiting_adapter'&&!j.pending_install_start&&!wanBundleMember&&
                 (readiness?.eligible===true||
                     ['courier','tinybrains'].includes(j.project_id)&&
                     machine?.status==='connected'&&machine.local_executor_enabled===true&&
@@ -12255,6 +12315,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 if(option.value.startsWith('frozen-job:'))option.remove();
         renderJobMetricSelection();
         renderDistributedGroup();
+        renderBeesWanGroup();
     });
     $('hub-job-resources').addEventListener('change',renderJobMetricSelection);
     distributedMachine.addEventListener('change',renderDistributedGroup);

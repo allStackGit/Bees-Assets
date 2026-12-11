@@ -1343,12 +1343,12 @@ function validateBeesContinuation(parent,frozen,machines=[]) {
     // before staging any resumed optimizer state.
     if(Boolean(previousPins.curriculum)!==Boolean(frozen.curriculum))
         throw Error('Bees checkpoint continuation must preserve curriculum mode.');
-    if((parent.frozen_parameters?.wan_actors||0)>0||
-        (frozen.wan_actors||0)>0) {
-        if(!(parent.frozen_parameters?.wan_actors>0&&frozen.wan_actors>0)||
-            parent.frozen_parameters.wan_key_fingerprint!==frozen.wan_key_fingerprint)
-            throw Error('WAN checkpoint continuation must preserve WAN mode and the trusted broker key.');
-    }
+    // Adding remote collectors changes experience transport, not the optimizer
+    // or lineage. An existing WAN lineage still requires its trusted broker.
+    if((previousPins.wan_actors||0)>0&&
+        (!(frozen.wan_actors>0)||
+            previousPins.wan_key_fingerprint!==frozen.wan_key_fingerprint))
+        throw Error('An existing WAN checkpoint continuation must preserve WAN mode and the trusted broker key.');
     for(const key of ['trainer_sha256','seed']) {
         if(parent.frozen_parameters?.[key]!==frozen[key])
             throw Error('Bees checkpoint continuation must preserve the trainer and seed: '+key);
@@ -7823,7 +7823,7 @@ class ExperimentHub {
                 const capacity=remainingResources(machine,snapshot.reservations);
                 const ram=Math.min(capacity.ram_mb,
                     Number.isSafeInteger(machine.reported_available_ram_mb)
-                        ?machine.reported_available_ram_mb:capacity.ram_mb);
+                        ?Math.max(0,machine.reported_available_ram_mb-2048):0);
                 // Select at most one capacity-owning actor per host. GPU use
                 // requires explicit permission and a qualified native adapter.
                 const prior=snapshot.jobs.filter(job=>job.project_id==='bees_rollout'&&
@@ -7961,7 +7961,7 @@ class ExperimentHub {
             !object(value.learner)||
             Object.keys(value.learner).some(key=>![
                 'configuration_id','expected_revision','resources','machine_id',
-                'continuation_of_job_id','run_name',
+                'continuation_of_job_id','run_name','metric_selection',
             ].includes(key))||
             !ID.test(String(value.learner.machine_id||''))||
             !Array.isArray(value.actors)||value.actors.length<1||
@@ -8009,6 +8009,22 @@ class ExperimentHub {
             (configRow.parameters?.wan_actors??0)!==value.actors.length)
             throw Error('Saved Bees native learner must request exactly the selected number of WAN actor machines.');
         const learnerBudget=resourceRequest(value.learner.resources);
+        const checkRam=(machine,budget)=>{
+            const available=machine.reported_available_ram_mb;
+            if(!Number.isSafeInteger(available))
+                throw Error(machine.name+' has not reported available host memory; refresh Machines before reserving.');
+            const reason=startHeadroom(budget,available);
+            if(reason)throw Error(machine.name+': requested '+budget.ram_mb+
+                ' MiB RAM; only '+available+' MiB currently available. Reduce the RAM allocation.');
+        };
+        checkRam(owner,learnerBudget);
+        if(value.learner.continuation_of_job_id) {
+            const parent=next.jobs.find(job=>job.id===value.learner.continuation_of_job_id);
+            if(!checkpointContinuationComplete(parent)||!parent.capacity_released_at||
+                parent.assigned_machine_id!==owner.id||
+                !SHA256.test(String(parent.checkpoint_model_sha256||'')))
+                throw Error('WAN continuation requires a released, verified Bees checkpoint on the selected original learner.');
+        }
         const resolvedLearner=resolveBeesResources({...configRow.parameters,...learnerOverrides},
             learnerBudget,next.jobs,owner.id);
         if(!supportsJobRuntime(owner,{
@@ -8040,6 +8056,7 @@ class ExperimentHub {
                 !beesWanRouteMatches(machine.design_catalog.bees_rollout,owner))
                 throw Error('Bees WAN actor '+actor.machine_id+
                     ' does not approve the learner Unity, PPO runtime or private broker key.');
+            checkRam(machine,resourceRequest(actor.resources));
         }
         // Machine leases and tunnels remain one per host. Independent
         // actors are implementation slots, not Hub jobs. This conservative
@@ -8072,6 +8089,8 @@ class ExperimentHub {
         if(learner.project_id!=='bees_native'||learner.status!=='waiting_adapter'||
             learner.frozen_parameters.wan_actors!==value.actors.length)
             throw Error('Bees WAN learner is not an unstarted native Hub job.');
+        const predecessor=predecessorBlock({...snapshot,jobs:next.jobs},learner);
+        if(predecessor)throw Error(predecessor);
         const learnerLease=this.claimJobIn(next,learner,owner.id,owner);
         const bundleId=crypto.randomUUID(),jobs=[learner],leases=[learnerLease];
         const root=learner.artifact_lineage_root_id||learner.id;

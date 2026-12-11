@@ -487,6 +487,9 @@ def inspect_job(filename: Path, *, evaluation_only=False) -> dict:
         raise ValueError("CPU-only job cannot request a GPU.")
     return job
 
+LOCAL_TO_WAN_CONTINUATION = True
+
+
 def stage_parent_checkpoint(root: Path, job: dict) -> bool:
     """Resume by copying an immutable parent ML-Agents state into this job.
 
@@ -523,11 +526,14 @@ def stage_parent_checkpoint(root: Path, job: dict) -> bool:
     for field in ("trainer_sha256", "seed"):
         if previous.get(field) != job[field]:
             raise ValueError("Parent Bees trainer or seed differs at continuation: " + field)
-    if (previous.get("schema_version") == 3 or job["schema_version"] == 3) and (
-        previous.get("schema_version") != 3 or job["schema_version"] != 3 or
+    # The transport can acquire remote collectors without changing the
+    # optimizer or checkpoint lineage. Already distributed parents must
+    # retain their pinned WAN broker identity.
+    if previous.get("schema_version") == 3 and (
+        job["schema_version"] != 3 or
         previous.get("wan_key_fingerprint") != job.get("wan_key_fingerprint")
     ):
-        raise ValueError("Bees WAN checkpoint continuation requires the same WAN mode and trusted broker.")
+        raise ValueError("Existing Bees WAN checkpoint continuation requires the same WAN mode and trusted broker.")
     if any(previous.get(field) != job.get(field) for field in (
         "game_sha256", "game_payload_sha256", "runtime_version", "wan_release_sha256"
     )):
