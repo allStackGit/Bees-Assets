@@ -15,7 +15,26 @@ namespace Assets.Scripts.Levels
         {
             float start = Time.realtimeSinceStartup;
 
-            if (!Level.Stage.PathfinderGrids.ContainsKey((Width, Height)))
+            // Owned training maps vary every episode. Do not retain a
+            // mutable object grid for every historical map dimension.
+            // The policy only needs the flat clearance layer until it
+            // actually requests a conventional A* route.
+            bool ownedHeadless = Level.HasOwnedSimulationClock && !Level.Stage.IsRendering;
+            bool deferSearch = ownedHeadless && !HasActivePathWorkers();
+            if (deferSearch)
+            {
+                _grid = null;
+                currentNode = null;
+                Array.Clear(GridNodes, 0, GridNodes.Length);
+                Array.Clear(StartNodes, 0, StartNodes.Length);
+                Array.Clear(EndNodes, 0, EndNodes.Length);
+                Array.Clear(_openHeaps, 0, _openHeaps.Length);
+            }
+            else if (ownedHeadless)
+            {
+                _grid = new Grid(Width, Height, this);
+            }
+            else if (!Level.Stage.PathfinderGrids.ContainsKey((Width, Height)))
             {
                 _grid = new Grid(Width, Height, this);
                 Level.Stage.PathfinderGrids.Add((Width, Height), _grid);
@@ -26,6 +45,12 @@ namespace Assets.Scripts.Levels
                 _grid.Pathfinder = this;
                 _grid.Reset();
             }
+
+            _totalNodes = Width * Height;
+            _baseClearance = new int[_totalNodes];
+            if (deferSearch)
+                Array.Fill(_baseClearance, 1);
+            _staticConnectivityByClearance.Clear();
 
             GameObject[] obstacles = PathfinderObstacleScope.GetActiveObstacleObjects(Level);
 
@@ -66,10 +91,15 @@ namespace Assets.Scripts.Levels
 
                 foreach (int[] point in ObstaclePoints[0][obstacle.MapPointsIndex])
                 {
-                    if (point[0] >= 0 && point[0] < _grid.Width && point[1] >= 0 && point[1] < _grid.Height)
+                    if (point[0] >= 0 && point[0] < Width && point[1] >= 0 && point[1] < Height)
                     {
-                        _grid.Nodes[point[0]][point[1]].Clearance = 0;
-                        _grid.Nodes[point[0]][point[1]].OriginalClearance = 0;
+                        if (deferSearch)
+                            _baseClearance[ToIndex(point[0], point[1])] = 0;
+                        else
+                        {
+                            _grid.Nodes[point[0]][point[1]].Clearance = 0;
+                            _grid.Nodes[point[0]][point[1]].OriginalClearance = 0;
+                        }
                     }
                     else if (obstacle.ObstacleType != ConfigData.ObstacleTypes.MapBorder)
                     {
@@ -77,9 +107,10 @@ namespace Assets.Scripts.Levels
                 }
             }
 
-            CalculateClearance(_grid.Nodes, 0, _grid.Width, 0, _grid.Height, int.MaxValue, false);
-            _totalNodes = Width * Height;
-            _baseClearance = new int[_totalNodes];
+            if (deferSearch)
+                CalculateClearance(_baseClearance, int.MaxValue);
+            else
+                CalculateClearance(_grid.Nodes, 0, Width, 0, Height, int.MaxValue, false);
             _dynamicClearance = new int[_totalNodes];
             _threadClearance = new int[ConfigData.MaxThreads][];
             _costToHere = new int[ConfigData.MaxThreads][];
@@ -90,13 +121,10 @@ namespace Assets.Scripts.Levels
             _closedStamp = new int[ConfigData.MaxThreads][];
             _searchStamp = new int[ConfigData.MaxThreads];
 
-            for (int y = 0; y < Height; y++)
-            {
-                for (int x = 0; x < Width; x++)
-                {
-                    _baseClearance[ToIndex(x, y)] = _grid.Nodes[x][y].Clearance;
-                }
-            }
+            if (!deferSearch)
+                for (int y = 0; y < Height; y++)
+                    for (int x = 0; x < Width; x++)
+                        _baseClearance[ToIndex(x, y)] = _grid.Nodes[x][y].Clearance;
             _staticSignedClearance = BuildStaticSignedClearance(_baseClearance);
             Array.Copy(_baseClearance, _dynamicClearance, _totalNodes);
             _dynamicLayerFrame = StaticDynamicLayerFrame;
@@ -104,35 +132,52 @@ namespace Assets.Scripts.Levels
             for (int i = 0; i < ConfigData.MaxThreads; i++)
             {
                 ObstaclePoints[i] = ObstaclePoints[0].ToList();
-                _threadClearance[i] = new int[_totalNodes];
-                _costToHere[i] = new int[_totalNodes];
-                _totalCost[i] = new int[_totalNodes];
-                _heuristicCost[i] = new int[_totalNodes];
-                _previousIndex[i] = new int[_totalNodes];
-                _openStamp[i] = new int[_totalNodes];
-                _closedStamp[i] = new int[_totalNodes];
-                Array.Copy(_baseClearance, _threadClearance[i], _totalNodes);
-
-                int nodeCount = 0;
-                GridNodes[i] = new MapNode[_grid.Width][];
-                for (int x = 0; x < _grid.Width; x++)
-                {
-                    GridNodes[i][x] = new MapNode[_grid.Height];
-                    for (int y = 0; y < _grid.Height; y++)
-                    {
-                        MapNode original = _grid.Nodes[x][y];
-                        MapNode node = new MapNode(x, y, _grid, nodeCount++);
-                        node.Clearance = original.Clearance;
-                        node.OriginalClearance = original.Clearance;
-                        node.CostToHere = int.MaxValue;
-                        node.TotalCost = int.MaxValue;
-                        node.PreviousNode = MapNode.NullNode;
-                        GridNodes[i][x][y] = node;
-                    }
-                }
+                if (!deferSearch)
+                    EnsureSearchWorkspace(i);
             }
 
             float end = (Time.realtimeSinceStartup - start) * 1000;
+        }
+
+        private void EnsureSearchWorkspace(int i)
+        {
+            if (_threadClearance[i] != null)
+                return;
+
+            if (_grid == null)
+            {
+                // Compatibility nodes are needed by the conventional
+                // path request/debug API, not by clearance observations.
+                _grid = new Grid(Width, Height, this);
+                SyncNodeClearanceFromBase();
+            }
+
+            _threadClearance[i] = new int[_totalNodes];
+            _costToHere[i] = new int[_totalNodes];
+            _totalCost[i] = new int[_totalNodes];
+            _heuristicCost[i] = new int[_totalNodes];
+            _previousIndex[i] = new int[_totalNodes];
+            _openStamp[i] = new int[_totalNodes];
+            _closedStamp[i] = new int[_totalNodes];
+            Array.Copy(_baseClearance, _threadClearance[i], _totalNodes);
+
+            int nodeCount = 0;
+            GridNodes[i] = new MapNode[Width][];
+            for (int x = 0; x < Width; x++)
+            {
+                GridNodes[i][x] = new MapNode[Height];
+                for (int y = 0; y < Height; y++)
+                {
+                    int clearance = _baseClearance[ToIndex(x, y)];
+                    MapNode node = new MapNode(x, y, _grid, nodeCount++);
+                    node.Clearance = clearance;
+                    node.OriginalClearance = clearance;
+                    node.CostToHere = int.MaxValue;
+                    node.TotalCost = int.MaxValue;
+                    node.PreviousNode = MapNode.NullNode;
+                    GridNodes[i][x][y] = node;
+                }
+            }
         }
 
         public int AddObstacle(Obstacle obstacle)
@@ -164,10 +209,10 @@ namespace Assets.Scripts.Levels
                 PathfinderObstacleScope.WorldToLevel(Level, new Vector2(bounds.min.x, bounds.max.y)));
             Vector2Int max = ConvertToMapCoordinates(
                 PathfinderObstacleScope.WorldToLevel(Level, new Vector2(bounds.max.x, bounds.min.y)));
-            int startX = Mathf.Clamp(Mathf.Min(min.x, max.x), 0, _grid.MaxX);
-            int endX = Mathf.Clamp(Mathf.Max(min.x, max.x), 0, _grid.MaxX);
-            int startY = Mathf.Clamp(Mathf.Min(min.y, max.y), 0, _grid.MaxY);
-            int endY = Mathf.Clamp(Mathf.Max(min.y, max.y), 0, _grid.MaxY);
+            int startX = Mathf.Clamp(Mathf.Min(min.x, max.x), 0, Width - 1);
+            int endX = Mathf.Clamp(Mathf.Max(min.x, max.x), 0, Width - 1);
+            int startY = Mathf.Clamp(Mathf.Min(min.y, max.y), 0, Height - 1);
+            int endY = Mathf.Clamp(Mathf.Max(min.y, max.y), 0, Height - 1);
 
             HashSet<int> pointSet = new HashSet<int>();
             List<int[]> points = new List<int[]>();
@@ -178,7 +223,7 @@ namespace Assets.Scripts.Levels
                 {
                     if (DoesColliderTouchNode(collider, x, y, xVelocity, yVelocity))
                     {
-                        int key = (y * _grid.Width) + x;
+                        int key = (y * Width) + x;
                         if (pointSet.Add(key))
                         {
                             points.Add(new int[] { x, y });
@@ -244,10 +289,10 @@ namespace Assets.Scripts.Levels
                 PathfinderObstacleScope.WorldToLevel(Level, new Vector2(bounds.min.x, bounds.max.y)));
             Vector2Int max = ConvertToMapCoordinates(
                 PathfinderObstacleScope.WorldToLevel(Level, new Vector2(bounds.max.x, bounds.min.y)));
-            int startX = Mathf.Clamp(Mathf.Min(min.x, max.x), 0, _grid.MaxX);
-            int endX = Mathf.Clamp(Mathf.Max(min.x, max.x), 0, _grid.MaxX);
-            int startY = Mathf.Clamp(Mathf.Min(min.y, max.y), 0, _grid.MaxY);
-            int endY = Mathf.Clamp(Mathf.Max(min.y, max.y), 0, _grid.MaxY);
+            int startX = Mathf.Clamp(Mathf.Min(min.x, max.x), 0, Width - 1);
+            int endX = Mathf.Clamp(Mathf.Max(min.x, max.x), 0, Width - 1);
+            int startY = Mathf.Clamp(Mathf.Min(min.y, max.y), 0, Height - 1);
+            int endY = Mathf.Clamp(Mathf.Max(min.y, max.y), 0, Height - 1);
 
             for (int x = startX; x <= endX; x++)
             {
@@ -268,6 +313,7 @@ namespace Assets.Scripts.Levels
         public void UpdateMap(int threadIndex, Ship ship)
         {
             UpdateDynamicObstacleLayer();
+            EnsureSearchWorkspace(threadIndex);
             Array.Copy(_dynamicClearance, _threadClearance[threadIndex], _totalNodes);
         }
 
@@ -382,12 +428,14 @@ namespace Assets.Scripts.Levels
             }
 
             CalculateClearance(_baseClearance, int.MaxValue);
+            _staticConnectivityByClearance.Clear();
             _staticSignedClearance = BuildStaticSignedClearance(_baseClearance);
             SyncNodeClearanceFromBase();
             Array.Copy(_baseClearance, _dynamicClearance, _totalNodes);
             for (int i = 0; i < ConfigData.MaxThreads; i++)
             {
-                Array.Copy(_baseClearance, _threadClearance[i], _totalNodes);
+                if (_threadClearance[i] != null)
+                    Array.Copy(_baseClearance, _threadClearance[i], _totalNodes);
             }
             _staticObstacleLayerDirty = false;
             _dynamicLayerFrame = Level.ActivateCollisionAsteroids ? -1 : StaticDynamicLayerFrame;

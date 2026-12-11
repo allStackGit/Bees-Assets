@@ -32,7 +32,7 @@ namespace Assets.Scripts.Levels
                     if (x > 0) distance = Mathf.Min(distance, signedClearance[ToIndex(x - 1, y)] + 1);
                     if (y > 0) distance = Mathf.Min(distance, signedClearance[ToIndex(x, y - 1)] + 1);
                     if (x > 0 && y > 0) distance = Mathf.Min(distance, signedClearance[ToIndex(x - 1, y - 1)] + 1);
-                    if (x < _grid.MaxX && y > 0) distance = Mathf.Min(distance, signedClearance[ToIndex(x + 1, y - 1)] + 1);
+                    if (x < (Width - 1) && y > 0) distance = Mathf.Min(distance, signedClearance[ToIndex(x + 1, y - 1)] + 1);
                     signedClearance[index] = distance;
                 }
             }
@@ -48,10 +48,10 @@ namespace Assets.Scripts.Levels
                     }
 
                     int distance = signedClearance[index];
-                    if (x < _grid.MaxX) distance = Mathf.Min(distance, signedClearance[ToIndex(x + 1, y)] + 1);
-                    if (y < _grid.MaxY) distance = Mathf.Min(distance, signedClearance[ToIndex(x, y + 1)] + 1);
-                    if (x < _grid.MaxX && y < _grid.MaxY) distance = Mathf.Min(distance, signedClearance[ToIndex(x + 1, y + 1)] + 1);
-                    if (x > 0 && y < _grid.MaxY) distance = Mathf.Min(distance, signedClearance[ToIndex(x - 1, y + 1)] + 1);
+                    if (x < (Width - 1)) distance = Mathf.Min(distance, signedClearance[ToIndex(x + 1, y)] + 1);
+                    if (y < (Height - 1)) distance = Mathf.Min(distance, signedClearance[ToIndex(x, y + 1)] + 1);
+                    if (x < (Width - 1) && y < (Height - 1)) distance = Mathf.Min(distance, signedClearance[ToIndex(x + 1, y + 1)] + 1);
+                    if (x > 0 && y < (Height - 1)) distance = Mathf.Min(distance, signedClearance[ToIndex(x - 1, y + 1)] + 1);
                     signedClearance[index] = distance;
                 }
             }
@@ -65,6 +65,8 @@ namespace Assets.Scripts.Levels
 
         private void SyncNodeClearanceFromBase()
         {
+            if (_grid == null)
+                return;
             for (int y = 0; y < Height; y++)
             {
                 for (int x = 0; x < Width; x++)
@@ -579,9 +581,9 @@ namespace Assets.Scripts.Levels
             for (int radius = 1; radius <= maxRadius; radius++)
             {
                 int minX = Mathf.Max(0, startX - radius);
-                int maxX = Mathf.Min(_grid.MaxX, startX + radius);
+                int maxX = Mathf.Min((Width - 1), startX + radius);
                 int minY = Mathf.Max(0, startY - radius);
-                int maxY = Mathf.Min(_grid.MaxY, startY + radius);
+                int maxY = Mathf.Min((Height - 1), startY + radius);
                 for (int x = minX; x <= maxX; x++)
                 {
                     CheckNearestWalkableIndex(ToIndex(x, minY), endIndex, minimumClearance, clearanceMap, ref bestIndex, ref bestCost);
@@ -655,10 +657,10 @@ namespace Assets.Scripts.Levels
             int lifecycleId = ship.PathfindingLifecycleId;
             ship.PathfindingRequestId = requestId;
             ship.IsPathfinding = true;
-            startX = Mathf.Clamp(startX, 0, _grid.MaxX);
-            startY = Mathf.Clamp(startY, 0, _grid.MaxY);
-            endX = Mathf.Clamp(endX, 0, _grid.MaxX);
-            endY = Mathf.Clamp(endY, 0, _grid.MaxY);
+            startX = Mathf.Clamp(startX, 0, (Width - 1));
+            startY = Mathf.Clamp(startY, 0, (Height - 1));
+            endX = Mathf.Clamp(endX, 0, (Width - 1));
+            endY = Mathf.Clamp(endY, 0, (Height - 1));
 
             for (int threadIndex = 0; threadIndex < ConfigData.MaxThreads; threadIndex++)
             {

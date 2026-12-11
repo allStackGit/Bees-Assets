@@ -2446,7 +2446,7 @@ def main():
             return (state["reason"]=="RAM headroom deferred expansion"
                     and wanted is not None and wanted>count and stable
                     and vram_ratio is not None and vram_ratio<0.90
-                    and (wanted-count)*estimated_cost<=ram_room)
+                    and estimated_cost<=ram_room)
 
         def advance_transition(emergency=False):
             planned=state["planned_targets"]
@@ -2588,18 +2588,20 @@ def main():
                 return
             if state["reason"]=="RAM headroom deferred expansion":
                 if memory_retry_ready():
-                    wanted=state.pop("memory_retry_count")
-                    state.update(settled=False,best_rate=None,best_count=None,
-                        rates={},direction=1,start_count=None,reason=None)
+                    wanted=min(state.pop("memory_retry_count"),
+                               count+int(ram_room/estimated_cost))
+                    # Preserve the measured incumbent across admission
+                    # retries; a cancelled expansion must not erase it.
+                    incumbent=state["rates"].get(count)
+                    state.update(settled=False,best_rate=incumbent,
+                        best_count=count if incumbent is not None else None,
+                        rates={count:incumbent} if incumbent is not None else {},
+                        direction=1,start_count=None,reason=None)
                     set_count(wanted,"retry memory-deferred expansion")
                 else:
-                    # Requalify periodically even if the original request
-                    # remains unaffordable: smaller growth may now be useful.
-                    state.pop("memory_retry_count",None)
-                    state.update(settled=False,best_rate=None,best_count=None,
-                        rates={},direction=1,start_count=None,reason=None,
-                        baseline=None,peak_ratio=0.0,peak_vram=0.0,
-                        trial_started=None,deadline=now+30,recheck_rate=None)
+                    # Wait for actual headroom rather than repeatedly
+                    # rediscovering inferior smaller populations.
+                    state["retry_at"]=now+1800
                 return
             # First remeasure the retained population. Model progress can
             # change the cost of a decision even at unchanged topology.
@@ -2876,6 +2878,25 @@ def main():
             search_direction=0
             log("[Bees adaptive collectors] inference contention without sustained gain; "
                 "refine measured populations.",flush=True)
+        # No affordable growth and an empty, unpaused experience pool:
+        # this incumbent is supply constrained, not a surplus population
+        # on a throughput plateau. Avoid a destructive downward probe.
+        supply_constrained=(pool_enabled and count==best_count and room==0
+            and count<64*collectors and peak_vram<0.90
+            and status.get("experience_pool_queued_steps")==0
+            and status.get("experience_pool_supply_paused")==0
+            and status.get("experience_pool_memory_pressure")==0
+            and type(status.get("pending_remote_experiences")) is int
+            and type(status.get("experience_pool_handoff_target_steps")) is int
+            and 0<=status["pending_remote_experiences"]<status["experience_pool_handoff_target_steps"]
+            and supply_rate<=1.03*rows/elapsed)
+        if supply_constrained:
+            state.update(settled=True,retry_at=now+1800,
+                         reason="RAM headroom deferred expansion",
+                         memory_retry_count=count+1)
+            log(f"[Bees adaptive collectors] retain {count} environments: "
+                "experience supply constrained, no RAM for expansion.",flush=True)
+            return
         target,direction=next_population_probe(
             rates,count,collectors,upper,search_direction,
             min_relative_gain=0.03,refinement_floor=max(1,best_count//20))
@@ -3125,8 +3146,10 @@ def main():
             # Do not compare rates from unknown remote topology. Safety
             # pressure is handled independently of optimization evidence.
             adapt_environments(safety_only=True)
-            adaptive_state.update(baseline=None,external_topology=None,settled=False,
-                                  reason="remote topology telemetry unavailable")
+            # Discard the interrupted measurement window, not qualified
+            # evidence. The next known topology is still compared against
+            # the last known identity before any trials resume.
+            adaptive_state.update(baseline=None)
             gpu_trial.update(sample=None)
             release_capacity_trial()
             return

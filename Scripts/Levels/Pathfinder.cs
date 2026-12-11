@@ -112,9 +112,9 @@ namespace Assets.Scripts.Levels
             for (int radius = 0; radius <= maxRadius; radius++)
             {
                 int minX = Mathf.Max(0, center.x - radius);
-                int maxX = Mathf.Min(_grid.MaxX, center.x + radius);
+                int maxX = Mathf.Min((Width - 1), center.x + radius);
                 int minY = Mathf.Max(0, center.y - radius);
-                int maxY = Mathf.Min(_grid.MaxY, center.y + radius);
+                int maxY = Mathf.Min((Height - 1), center.y + radius);
                 bool found = false;
                 float bestDistance = float.MaxValue;
                 Vector2 bestDestination = destination;
@@ -304,7 +304,7 @@ namespace Assets.Scripts.Levels
 
         public void CalculateClearance(MapNode[][] nodes, int startX, int endX, int startY, int endY, int maxClearance, bool isSubSection)
         {
-            int clearanceCap = maxClearance == int.MaxValue ? Mathf.Max(_grid.Width, _grid.Height) : maxClearance;
+            int clearanceCap = maxClearance == int.MaxValue ? Mathf.Max(Width, Height) : maxClearance;
 
             for (y = startY; y < endY; y++)
             {
@@ -314,7 +314,7 @@ namespace Assets.Scripts.Levels
                     if (currentNode.Clearance > 0)
                     {
                         currentNode.Clearance = Mathf.Min(Mathf.Min(clearanceCap, x + 1),
-                            Mathf.Min(y + 1, Mathf.Min(_grid.Width - x, _grid.Height - y)));
+                            Mathf.Min(y + 1, Mathf.Min(Width - x, Height - y)));
                     }
                 }
             }
@@ -333,7 +333,7 @@ namespace Assets.Scripts.Levels
                     if (x > 0) clearance = Mathf.Min(clearance, nodes[x - 1][y].Clearance + 1);
                     if (y > 0) clearance = Mathf.Min(clearance, nodes[x][y - 1].Clearance + 1);
                     if (x > 0 && y > 0) clearance = Mathf.Min(clearance, nodes[x - 1][y - 1].Clearance + 1);
-                    if (x < _grid.MaxX && y > 0) clearance = Mathf.Min(clearance, nodes[x + 1][y - 1].Clearance + 1);
+                    if (x < (Width - 1) && y > 0) clearance = Mathf.Min(clearance, nodes[x + 1][y - 1].Clearance + 1);
                     currentNode.Clearance = clearance;
                 }
             }
@@ -349,10 +349,10 @@ namespace Assets.Scripts.Levels
                     }
 
                     int clearance = currentNode.Clearance;
-                    if (x < _grid.MaxX) clearance = Mathf.Min(clearance, nodes[x + 1][y].Clearance + 1);
-                    if (y < _grid.MaxY) clearance = Mathf.Min(clearance, nodes[x][y + 1].Clearance + 1);
-                    if (x < _grid.MaxX && y < _grid.MaxY) clearance = Mathf.Min(clearance, nodes[x + 1][y + 1].Clearance + 1);
-                    if (x > 0 && y < _grid.MaxY) clearance = Mathf.Min(clearance, nodes[x - 1][y + 1].Clearance + 1);
+                    if (x < (Width - 1)) clearance = Mathf.Min(clearance, nodes[x + 1][y].Clearance + 1);
+                    if (y < (Height - 1)) clearance = Mathf.Min(clearance, nodes[x][y + 1].Clearance + 1);
+                    if (x < (Width - 1) && y < (Height - 1)) clearance = Mathf.Min(clearance, nodes[x + 1][y + 1].Clearance + 1);
+                    if (x > 0 && y < (Height - 1)) clearance = Mathf.Min(clearance, nodes[x - 1][y + 1].Clearance + 1);
                     currentNode.Clearance = clearance;
                     if (!isSubSection)
                     {
@@ -436,7 +436,7 @@ namespace Assets.Scripts.Levels
                     if (column > 0) clearance = Mathf.Min(clearance, clearanceMap[ToIndex(column - 1, row)] + 1);
                     if (row > 0) clearance = Mathf.Min(clearance, clearanceMap[ToIndex(column, row - 1)] + 1);
                     if (column > 0 && row > 0) clearance = Mathf.Min(clearance, clearanceMap[ToIndex(column - 1, row - 1)] + 1);
-                    if (column < _grid.MaxX && row > 0) clearance = Mathf.Min(clearance, clearanceMap[ToIndex(column + 1, row - 1)] + 1);
+                    if (column < (Width - 1) && row > 0) clearance = Mathf.Min(clearance, clearanceMap[ToIndex(column + 1, row - 1)] + 1);
                     clearanceMap[index] = clearance;
                 }
             }
@@ -452,10 +452,10 @@ namespace Assets.Scripts.Levels
                     }
 
                     int clearance = clearanceMap[index];
-                    if (column < _grid.MaxX) clearance = Mathf.Min(clearance, clearanceMap[ToIndex(column + 1, row)] + 1);
-                    if (row < _grid.MaxY) clearance = Mathf.Min(clearance, clearanceMap[ToIndex(column, row + 1)] + 1);
-                    if (column < _grid.MaxX && row < _grid.MaxY) clearance = Mathf.Min(clearance, clearanceMap[ToIndex(column + 1, row + 1)] + 1);
-                    if (column > 0 && row < _grid.MaxY) clearance = Mathf.Min(clearance, clearanceMap[ToIndex(column - 1, row + 1)] + 1);
+                    if (column < (Width - 1)) clearance = Mathf.Min(clearance, clearanceMap[ToIndex(column + 1, row)] + 1);
+                    if (row < (Height - 1)) clearance = Mathf.Min(clearance, clearanceMap[ToIndex(column, row + 1)] + 1);
+                    if (column < (Width - 1) && row < (Height - 1)) clearance = Mathf.Min(clearance, clearanceMap[ToIndex(column + 1, row + 1)] + 1);
+                    if (column > 0 && row < (Height - 1)) clearance = Mathf.Min(clearance, clearanceMap[ToIndex(column - 1, row + 1)] + 1);
                     clearanceMap[index] = clearance;
                 }
             }
