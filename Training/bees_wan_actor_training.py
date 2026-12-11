@@ -725,6 +725,19 @@ class WanActorBroker:
                         if not 0 <= incoming_steps <= 100000000:
                             raise ValueError("Invalid incoming experience count.")
                         body_length = self._payload_length()
+                        encoding = self.headers.get("X-Bees-Trajectory-Encoding","zlib")
+                        raw_size = int(self.headers.get("X-Bees-Trajectory-Raw-Bytes","0"))
+                        direct = bool(getattr(broker,"retain_decoded_trajectories",False))
+                        if encoding not in ("raw","zlib"):
+                            from bees_wan_transport import available_trajectory_codecs
+                            if not direct or encoding not in available_trajectory_codecs() or not raw_size:
+                                self.close_connection = True
+                                raise ValueError("Unknown trajectory upload encoding")
+                        if raw_size and (not direct or not 0<raw_size<=MAX_DECOMPRESSED_PAYLOAD_BYTES
+                                         or encoding=="raw" and raw_size!=body_length):
+                            self.close_connection = True
+                            raise ValueError("Invalid reserved experience size.")
+                        reservation = body_length + (raw_size if encoding!="raw" else 0)
                         # The advisory upload-ready response can race another
                         # lane taking the last queue slot. Wait briefly on the
                         # real capacity condition before rejecting the POST;
@@ -732,22 +745,17 @@ class WanActorBroker:
                         rejection = broker.wait_upload_admission(
                             incoming_steps,
                             2.0 if incoming_steps and getattr(broker,"threaded_mode",False) else 0.0,
-                            body_length)
+                            reservation)
                         if rejection is not None:
                             broker.observe_upload_rejection(rejection)
                             self._error(429, "backpressure", f"Broker upload admission: {rejection}.", close=True)
                             return
-                        if not broker.reserve_upload_body(body_length):
+                        if not broker.reserve_upload_body(reservation):
                             broker.observe_upload_rejection("body_budget")
                             self._error(429, "backpressure", "Broker upload body memory is full.", close=True)
                             return
-                        body_reservation = body_length
-                        encoding = self.headers.get("X-Bees-Trajectory-Encoding", "zlib")
-                        if encoding not in ("zlib", "raw"):
-                            self.close_connection = True
-                            raise ValueError("Unknown trajectory upload encoding")
-                        owned_direct = (encoding == "raw" and
-                            getattr(broker,"retain_decoded_trajectories",False))
+                        body_reservation = reservation
+                        owned_direct = encoding=="raw" and direct
                         compressed = (self._read_into(broker.allocate_direct_experience(body_length),timings)
                                       if owned_direct else self._read_body(body_length,timings))
                         # A fully arrived body already owns a bounded byte
@@ -782,10 +790,21 @@ class WanActorBroker:
                         # Releasing a decoder immediately after unpickling permits
                         # arbitrarily many expanded Python graphs to wait for the
                         # broker lock while new HTTP bodies consume more memory.
+                        decompress_seconds = 0.0
+                        if raw_size and encoding!="raw":
+                            from bees_wan_transport import decompress_trajectory_into
+                            decompress_started = time.perf_counter()
+                            destination = broker.allocate_direct_experience(raw_size)
+                            decompress_trajectory_into(compressed,encoding,destination)
+                            compressed = destination
+                            owned_direct = True
+                            decompress_seconds = time.perf_counter()-decompress_started
                         payload, serialized_payload = self._decode_body(
                             compressed, timings, return_serialized=True,
-                            raw_trajectory=encoding == "raw",owned_direct=owned_direct,
+                            raw_trajectory=encoding == "raw" or owned_direct,owned_direct=owned_direct,
                         )
+                        if timings is not None:
+                            timings["decode"] += decompress_seconds
                         del compressed
                     else:
                         payload = self._read_payload(timings)

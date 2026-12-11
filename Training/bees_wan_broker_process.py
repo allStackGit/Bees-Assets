@@ -112,7 +112,7 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
         super().start()
 
     def session_payload(self):
-        from bees_wan_transport import LocalExperienceMailbox
+        from bees_wan_transport import LocalExperienceMailbox,available_trajectory_codecs
         scatter = (self._local_listener is not None
                    and getattr(self,"retain_decoded_trajectories",False)
                    and getattr(self,"_experience_slabs",None) is not None)
@@ -129,7 +129,8 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
                     local_segmented_group_actions=scatter,
                     local_scatter_mailbox=scatter and LocalExperienceMailbox.supported(),
                     network_numeric_publication=bool(getattr(self,"retain_decoded_trajectories",False)),
-                    network_direct_receive=bool(getattr(self,"retain_decoded_trajectories",False)))
+                    network_direct_receive=bool(getattr(self,"retain_decoded_trajectories",False)),
+                    network_trajectory_codecs=available_trajectory_codecs() if getattr(self,"retain_decoded_trajectories",False) else ())
 
     def _accept_local_uploads(self):
         from multiprocessing import AuthenticationError

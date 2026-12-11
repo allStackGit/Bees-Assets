@@ -662,6 +662,9 @@ function prepareBeesPython(root) {
                 exec(uv,['pip','check','--python',python],{env});
             }
             exec(python,['-B','-c',probe],{env,timeout:120000});
+            try{exec(python,['-B','-c','import zstandard, lz4.frame'],{env});}
+            catch{try{exec(uv,['pip','install','--python',python,'zstandard==0.23.0','lz4==4.3.3'],{env,timeout:600000});}
+                catch(error){console.warn('Optional WAN codecs unavailable; using zlib: '+error.message);}}
             // Existing Linux workers may not have a compiler and cannot
             // elevate from the periodic updater. Zig is a self-contained
             // native compiler, including the Windows headers and linker.

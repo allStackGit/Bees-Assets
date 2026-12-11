@@ -4622,6 +4622,114 @@ def supports_full_team_returns(settings):
     return set(signals) == {"extrinsic"} and float(signals["extrinsic"].gamma) == 1.0
 
 
+def available_trajectory_codecs():
+    codecs = ["zlib"]
+    try:
+        import zstandard
+        codecs[:0] = ["zstd1","zstd5"]
+    except ImportError:
+        pass
+    try:
+        import lz4.frame
+        codecs.insert(1,"lz4")
+    except ImportError:
+        pass
+    return tuple(codecs)
+
+
+def compress_trajectory_parts(frame, codec):
+    """Stream existing numerical extents; retain only immutable wire chunks."""
+    import zlib
+    parts = frame.parts if isinstance(frame,LocalTrajectoryParts) else (memoryview(frame),)
+    if codec == "raw":
+        return frame
+    if codec.startswith("zstd"):
+        import zstandard
+        compressor = zstandard.ZstdCompressor(level=int(codec[-1]),write_checksum=True).compressobj(size=len(frame))
+        output = []
+    elif codec == "lz4":
+        import lz4.frame
+        compressor = lz4.frame.LZ4FrameCompressor(compression_level=0,content_checksum=True)
+        output = [compressor.begin(source_size=len(frame))]
+    elif codec == "zlib":
+        compressor = zlib.compressobj(1)
+        output = []
+    else:
+        raise ValueError("Unknown WAN trajectory compression.")
+    for part in parts:
+        # Bound each codec's temporary output even for very large arrays.
+        for offset in range(0,len(part),1024*1024):
+            chunk = compressor.compress(part[offset:offset+1024*1024])
+            if chunk:
+                output.append(chunk)
+    tail = compressor.flush()
+    if tail:
+        output.append(tail)
+    return LocalTrajectoryParts(output)
+
+
+def decompress_trajectory_into(data, codec, destination):
+    """Decode to owned learner storage, never a full intermediate raw bytes."""
+    import zlib
+    view = memoryview(destination).cast("B")
+    if codec.startswith("zstd"):
+        import zstandard
+        try:
+            if zstandard.frame_content_size(data) != len(view):
+                raise ValueError("Zstandard frame size differs from reserved experience.")
+            with zstandard.ZstdDecompressor(max_window_size=65536).stream_reader(data,read_across_frames=True) as reader:
+                offset = 0
+                while offset < len(view):
+                    count = reader.readinto(view[offset:])
+                    if not count:
+                        raise ValueError("Truncated Zstandard experience.")
+                    offset += count
+                if reader.read(1):
+                    raise ValueError("Zstandard experience exceeds its reserved extent.")
+        except zstandard.ZstdError as exc:
+            raise ValueError("Invalid Zstandard experience.") from exc
+        return destination
+    lz4 = codec == "lz4"
+    if lz4:
+        import lz4.frame
+        decoder = lz4.frame.LZ4FrameDecompressor()
+    elif codec == "zlib":
+        decoder = zlib.decompressobj()
+    else:
+        raise ValueError("Unknown WAN trajectory compression.")
+    offset = 0
+    source = memoryview(data)
+    try:
+        for start in range(0,len(source),256*1024):
+            pending = source[start:start+256*1024]
+            if decoder.eof:
+                raise ValueError("Unexpected trailing compressed experience.")
+            while True:
+                chunk = decoder.decompress(pending,min(256*1024,len(view)-offset+1))
+                end = offset+len(chunk)
+                if end>len(view):
+                    raise ValueError("Compressed experience exceeds its reserved extent.")
+                view[offset:end] = chunk
+                offset = end
+                if decoder.eof:
+                    if decoder.unused_data or start+len(source[start:start+256*1024]) != len(source):
+                        raise ValueError("Unexpected trailing compressed experience.")
+                    break
+                if lz4:
+                    if decoder.needs_input:
+                        break
+                    pending = b""
+                else:
+                    pending = decoder.unconsumed_tail
+                    if not pending:
+                        break
+        if not decoder.eof or offset!=len(view):
+            raise ValueError("Incomplete compressed experience.")
+    except (RuntimeError,zlib.error) as exc:
+        raise ValueError("Invalid compressed experience.") from exc
+    return destination
+
+
 class UploadEncoding:
     def __init__(self):
         self.cost = {}
@@ -4629,6 +4737,53 @@ class UploadEncoding:
         self.wire_seconds_per_byte = None
         self.successes = 0
         self.raw_cooldown_until = 0
+        self.codec_cost = {}
+        self.codec_ratio = {}
+        self.codec_compress = {}
+        self.codec_decode = {}
+        self.codec_samples = 0
+
+    def choose_codec(self, codecs, size, limit, timeout):
+        options = [c for c in codecs if c!="raw" or (
+            size<=limit and self.wire_seconds_per_byte is not None
+            and self.successes>=self.raw_cooldown_until
+            and size*self.wire_seconds_per_byte<timeout/3)]
+        if not options:
+            return "zlib"
+        unseen = [c for c in options if c not in self.codec_cost]
+        if unseen:
+            return unseen[0]
+        best = min(self.codec_cost[c] for c in options)
+        # Where service costs are essentially equal, prefer fewer bytes.
+        preferred = min((c for c in options if self.codec_cost[c]<=best*1.1),
+                        key=lambda c:self.codec_ratio[c])
+        if self.codec_samples%32==31 and len(options)>1:
+            alternatives = [c for c in options if c!=preferred]
+            return alternatives[(self.codec_samples//32)%len(alternatives)]
+        return preferred
+
+    def observe_codec(self, codec, size, wire, compress_seconds, request_seconds, headers):
+        if min(size,wire,request_seconds)<=0:
+            return
+        self.codec_samples += 1
+        self.successes += 1
+        def update(target,key,value):
+            target[key] = value if key not in target else 0.8*target[key]+0.2*value
+        update(self.codec_cost,codec,(compress_seconds+request_seconds)/size)
+        update(self.codec_ratio,codec,wire/size)
+        update(self.codec_compress,codec,compress_seconds/size)
+        try:
+            read_seconds = float(headers["X-Bees-Upload-Body-Read-Ms"])/1000
+            decode_seconds = float(headers["X-Bees-Upload-Decode-Ms"])/1000
+            if not (math.isfinite(read_seconds) and math.isfinite(decode_seconds)
+                    and read_seconds>=0 and decode_seconds>=0):
+                raise ValueError()
+            update(self.codec_decode,codec,decode_seconds/size)
+            link = max(read_seconds,0.000001)/wire
+        except (KeyError,TypeError,ValueError):
+            link = request_seconds/wire
+        previous = self.wire_seconds_per_byte
+        self.wire_seconds_per_byte = link if previous is None else 0.8*previous+0.2*link
 
     def choose_raw(self, size, limit, timeout):
         if size <= 0 or size > limit or self.wire_seconds_per_byte is None:
