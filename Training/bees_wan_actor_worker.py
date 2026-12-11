@@ -7568,9 +7568,10 @@ class ActorSession:
                 self._rollout_profiler.observe(
                     "unity_get_steps", time.perf_counter() - step_started
                 )
-            if not local_steps and self._rollout_interrupted():
-                # No simulation progressed. Return to the control/error
-                # owner rather than crediting a synthetic rollout step.
+            if not local_steps:
+                # A bounded idle return also allows resize reconciliation
+                # while all players are parked. Never publish synthetic
+                # progress or submit another wave against unprocessed steps.
                 continue
             process_started = time.perf_counter()
             try:
