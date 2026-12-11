@@ -4083,112 +4083,6 @@ def _poca_shared_duel_value(critic, group_obs, group_actions, value_memories=Non
     )
 
 
-def _poca_frozen_trajectory_values(prepared, frozen):
-    """Evaluate one closed FIFO cohort on an independent, frozen critic.
-
-    Only this stage task owns the replica. No live trainer parameters,
-    normalizer buffers, optimizer state or bookkeeping are read here.
-    """
-    import numpy as np
-    from mlagents.torch_utils import torch
-    from bees_hub_live_metrics import secondary_gpu_priority
-    from bees_mlagents_structured_policy import (
-        set_training_slot_limits, reset_training_slot_limits,
-        set_training_packed_entity_plan, reset_training_packed_entity_plan,
-    )
-
-    source = prepared["source"]
-    counts = prepared["counts"]
-    actions = prepared["group_actions"]
-    bootstrap = prepared["bootstrap_members"]
-    plans = prepared["forward_plans"]
-    if (source is None or bootstrap is None or plans is None
-            or plans["full"] is None or (counts.any() and actions is None)):
-        frozen["reason"] = "unsupported compact cohort"
-        return None
-    size = len(counts)
-    device = torch.device("cuda",1)
-    shape = {"batch_size":size,"max_groupmates":int(counts.max(initial=0)),
-             "slot_limits":prepared["limits"]}
-    input_bytes = _poca_forward_input_bytes(source,np.arange(size,dtype=np.int64),device)
-    started = time.perf_counter()
-    with torch.cuda.device(device), torch.device(device), torch.no_grad(), secondary_gpu_priority(frozen["lock"]):
-        if not _poca_secondary_memory_admitted(
-                frozen["admission"],shape,input_bytes,release_cache=False):
-            frozen["reason"] = "secondary memory admission"
-            return None
-        try:
-            critic = frozen["replica"]
-            if not frozen["ready"]:
-                critic.to(device)
-                weights = frozen.pop("weights",None)
-                if weights is not None:
-                    for name,tensor in (*critic.named_parameters(),*critic.named_buffers()):
-                        copy_tensor(tensor,weights[name],non_blocking=True)
-                frozen["ready"] = True
-            # The snapshot's vector normalizer is immutable. Reset the
-            # running maximum for every speculative cohort: a rejected
-            # cohort must not change the estimates of another cohort.
-            critic.network_body._current_max_agents.fill_(frozen["initial_max"])
-            token = set_training_slot_limits(prepared["limits"])
-            prior = getattr(_POCA_GROUP_BATCH_STATE,"dedup_plan",None)
-            try:
-                observations,groups,plan,dedup = _poca_dual_forward_inputs(
-                    source,np.arange(size,dtype=np.int64),device,plan=plans["full"],
-                    group_action_arrays=actions)
-                packed_actions = []
-                group_actions = (_poca_group_actions_from_arrays(
-                    actions,device=device,packed=packed_actions) if counts.any() else [])
-                if dedup is not None and dedup.get("group_action_rows") is not None:
-                    dedup["trajectory_action_tensors"] = packed_actions
-                _POCA_GROUP_BATCH_STATE.valid_rows = prepared["valid_rows"]
-                _POCA_GROUP_BATCH_STATE.encoded_cache = {}
-                _POCA_GROUP_BATCH_STATE.dedup_plan = dedup
-                plan_token = set_training_packed_entity_plan(plan,observations[0])
-                try:
-                    values,_ = critic.critic_pass([observations]+groups,memories=None,
-                                                  sequence_length=size)
-                    if _poca_shared_duel_value(critic,groups,group_actions):
-                        baselines = values
-                    else:
-                        baselines,_ = critic.baseline(observations,(groups,group_actions),
-                                                       memories=None,sequence_length=size)
-                    value,baseline = values["extrinsic"],baselines["extrinsic"]
-                    if (value.shape!=(size,) or baseline.shape!=(size,)
-                            or value.dtype!=torch.float32 or baseline.dtype!=torch.float32):
-                        frozen["reason"] = "unexpected critic output"
-                        return None
-                    # Preserve the real maximum for each accepted trajectory,
-                    # not the maximum of a speculative cohort that may later
-                    # be split by a summary or freshness boundary.
-                    body = critic.network_body
-                    cached = _POCA_GROUP_BATCH_STATE.encoded_cache.get(
-                        ("value-attention-mask",id(body)))
-                    mask = (cached[1] if cached is not None else
-                            body._get_masks_from_nans([observations]+groups))
-                    members = (1-mask).sum(dim=1).to(dtype=torch.float32)
-                    host = torch.stack((value,baseline,members)).cpu().numpy()
-                finally:
-                    reset_training_packed_entity_plan(plan_token)
-            finally:
-                _POCA_GROUP_BATCH_STATE.dedup_plan = prior
-                _POCA_GROUP_BATCH_STATE.valid_rows = None
-                _POCA_GROUP_BATCH_STATE.encoded_cache = None
-                reset_training_slot_limits(token)
-            if not np.isfinite(host).all():
-                frozen["reason"] = "nonfinite frozen estimates"
-                return None
-        except torch.cuda.OutOfMemoryError:
-            # The lease joins already submitted work. Do not flush either
-            # device's allocator or retry on the background thread.
-            frozen["replica"] = None
-            frozen["reason"] = "secondary out of memory"
-            return None
-    frozen["rows"] += size
-    frozen["seconds"] += time.perf_counter()-started
-    return host
-
-
 def _poca_normalize_trajectory_for_value(trainer, parts, prepared_current_limits,
                                          current_observations_cpu, prepared_value_input):
     """Apply the existing normalization under the caller's critic GPU lease."""
@@ -4248,12 +4142,6 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers, *, p
             key: max(part["limits"][key] for part in parts)
             for key in parts[0]["limits"]
         }
-    frozen_values = (prepared_value_input or {}).get("frozen_values")
-    if frozen_values is not None and (prepared_current_limits is None or any(
-            getattr(buffer,"_bees_prepared_mc",None) is None for buffer in buffers)):
-        # Only a fully prepared observed-return cohort is eligible.
-        prepared_value_input = None
-        frozen_values = None
     with learner_stage("trajectory.merge_and_normalize"):
         from mlagents.trainers.torch_entities.components.reward_providers.extrinsic_reward_provider import ExtrinsicRewardProvider
         critic_only = (prepared_current_limits is not None
@@ -4261,11 +4149,7 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers, *, p
                        and all(type(provider) is ExtrinsicRewardProvider
                                and getattr(provider.evaluate,"__func__",None) is ExtrinsicRewardProvider.evaluate
                                for provider in trainer.optimizer.reward_signals.values()))
-        if frozen_values is not None:
-            # The accepted cohort already owns its two FP32 critic heads.
-            # No merged observation buffer or device input plan is needed.
-            prepared_group_actions = merged = None
-        elif prepared_value_input is not None:
+        if prepared_value_input is not None:
             prepared_group_actions = prepared_value_input["group_actions"]
             merged = prepared_value_input["merged"]
         else:
@@ -4282,40 +4166,22 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers, *, p
 
     evaluate_started = time.perf_counter()
     with learner_stage("trajectory.value_evaluation"):
-        if frozen_values is not None:
-            from mlagents.torch_utils import torch
-            from bees_hub_live_metrics import learner_gpu_priority, record_secondary_value_batch
-            values,baselines,maximum = frozen_values
-            # Commit normalization and the exact observed max-agent
-            # statistic only for accepted rows, on the authoritative owner.
-            with learner_gpu_priority(), torch.no_grad():
-                _poca_normalize_trajectory_for_value(
-                    trainer,parts,prepared_current_limits,None,prepared_value_input)
-                _poca_prepare_parallel_max_agents(trainer.optimizer,[maximum-1])
-            next_values = {"extrinsic":np.zeros(len(trajectories),dtype=np.float32)}
-            device_values = None
-            record_secondary_value_batch(sum(buffer.num_experiences for buffer in buffers))
-        else:
-            values, baselines, next_values, device_values = _evaluate_poca_trajectory_batch(
-                trainer,
-                merged,
-                trajectories,
-                current_observations_cpu,
-                None,
-                prepared_current_limits,
-                parts if prepared_current_limits is not None else None,
-                prepared_value_input=prepared_value_input,
-                prepared_group_actions=prepared_group_actions,
-                normalize_current=True,
-            )
+        values, baselines, next_values, device_values = _evaluate_poca_trajectory_batch(
+            trainer,
+            merged,
+            trajectories,
+            current_observations_cpu,
+            None,
+            prepared_current_limits,
+            parts if prepared_current_limits is not None else None,
+            prepared_value_input=prepared_value_input,
+            prepared_group_actions=prepared_group_actions,
+            normalize_current=True,
+        )
     for part in parts:
         if part is not None:
             part.pop("normalization_moments", None)
     evaluate_seconds = time.perf_counter() - evaluate_started
-    if frozen_values is not None:
-        evaluate_seconds += prepared_value_input.get("wait_seconds",0.0)
-    cohort_rows = (sum(buffer.num_experiences for buffer in buffers)
-                   if merged is None else merged.num_experiences)
 
     complete_started = time.perf_counter()
     # Exact stock extrinsic evaluation is row-local. Evaluate the complete
@@ -4399,12 +4265,11 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers, *, p
     complete_seconds = time.perf_counter() - complete_started
     _record_poca_trajectory_batch_timing(
         trajectories=len(trajectories),
-        experiences=cohort_rows,
+        experiences=merged.num_experiences,
         prepare_seconds=prepare_seconds,
         evaluate_seconds=evaluate_seconds,
         complete_seconds=complete_seconds,
-        total_seconds=time.perf_counter()-batch_started+
-            (prepared_value_input.get("wait_seconds",0.0) if frozen_values is not None else 0.0),
+        total_seconds=time.perf_counter() - batch_started,
         cohort_completed=cohort_completed,
         cohort_rejection=cohort_rejection,
     )
@@ -9570,7 +9435,7 @@ def _poca_balanced_share(optimizer, limit):
     return balance.share(limit)
 
 
-def _poca_secondary_memory_admitted(optimizer, shape, input_bytes, *, release_cache=True):
+def _poca_secondary_memory_admitted(optimizer, shape, input_bytes):
     """Admit borrowed work using the inference owner's measured memory demand.
 
     The caller owns the secondary GPU slot. Unknown or stale inference
@@ -9626,14 +9491,10 @@ def _poca_secondary_memory_admitted(optimizer, shape, input_bytes, *, release_ca
     if allocated+request_bytes > budget:
         # If a previously borrowed allocator cache is holding back inference,
         # return unused blocks even when this new request cannot be admitted.
-        if release_cache and free < inference_reserve and reserved > allocated:
+        if free < inference_reserve and reserved > allocated:
             torch.cuda.empty_cache()
         return False
     if reserved > budget:
-        if not release_cache:
-            # The asynchronous critic must not flush the active primary
-            # optimizer's allocator merely to admit a speculative cohort.
-            return False
         torch.cuda.empty_cache()
     previous = getattr(optimizer, "_bees_secondary_budget", None)
     if previous != budget:
@@ -12765,16 +12626,14 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         return min(steps) if steps else None
 
     def _prepare_poca_value_input(trajectories, buffers, parts, limits, critic_only, share,
-                                  staging_budget=0, frozen=None):
+                                  staging_budget=0):
         import numpy as np
         # No live model or device state is read on this worker.
         counts = np.concatenate([np.count_nonzero(part["groups"] >= 0, axis=1)
                                  .astype(np.int32, copy=False) for part in parts])
         group_actions = (_poca_prepare_group_action_batch(buffers) if critic_only else None)
-        # Frozen evaluation uses compact inputs directly. Only construct
-        # the legacy merged buffer if its sequential consumer needs it.
-        merged = (None if frozen is not None else _merge_agent_buffers(
-            buffers,critic_only=critic_only,prepared_group_actions=group_actions))
+        merged = _merge_agent_buffers(buffers,critic_only=critic_only,
+                                      prepared_group_actions=group_actions)
         source = _poca_staged_value_source(parts,counts,limits)
         plans = None
         if source is not None:
@@ -12818,34 +12677,12 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             else:
                 full = built[0]
             plans = {"full":full,"secondary_rows":rows,"dual":dual}
-        prepared = {"merged": merged, "counts": counts, "limits": limits,
-                    "source": source, "forward_plans": plans,
-                    "moments": _poca_merge_focal_moments(parts),
-                    "valid_rows": _poca_groupmate_valid_row_indices(counts),
-                    "bootstrap_members": _poca_observed_bootstrap_members(trajectories),
-                    "group_actions":group_actions}
-        if frozen is not None:
-            if all(getattr(buffer,"_bees_prepared_mc",None) is not None for buffer in buffers):
-                evaluated = _poca_frozen_trajectory_values(prepared,frozen)
-                if evaluated is not None:
-                    # Store views per trajectory so summary/checkpoint and
-                    # stale-filter boundaries need not discard valid work.
-                    result = {}
-                    offset = 0
-                    for buffer,bootstrap in zip(buffers,prepared["bootstrap_members"]):
-                        end = offset+buffer.num_experiences
-                        result[id(buffer)] = (evaluated[0,offset:end],
-                            evaluated[1,offset:end],
-                            max(int(evaluated[2,offset:end].max(initial=0)),int(bootstrap)))
-                        offset = end
-                    return {"frozen_by_buffer":result,"frozen_host":evaluated[:2],
-                            "moments":prepared["moments"]}
-            else:
-                frozen["reason"] = "missing observed returns"
-            frozen["enabled"] = False
-            prepared["merged"] = _merge_agent_buffers(
-                buffers,critic_only=critic_only,prepared_group_actions=group_actions)
-        return prepared
+        return {"merged": merged, "counts": counts, "limits": limits,
+                "source": source, "forward_plans": plans,
+                "moments": _poca_merge_focal_moments(parts),
+                "valid_rows": _poca_groupmate_valid_row_indices(counts),
+                "bootstrap_members": _poca_observed_bootstrap_members(trajectories),
+                "group_actions":group_actions}
 
     def _poca_next_cache_lanes(trainer):
         plan = getattr(trainer,"_bees_poca_next_cache",None)
@@ -12900,8 +12737,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             return
         cpus,available = _poca_cpu_resources()
         busy = (len(getattr(trainer,"_bees_poca_preparation",None) or ())
-                +sum(not future.done() for _,future in
-                     (getattr(trainer,"_bees_poca_value_input",None) or ())))
+                +len(getattr(trainer,"_bees_poca_value_input",None) or ()))
         if busy+2>poca_stage_workers(cpus):
             return
         # Only a narrow metadata union and final numerical tensors are
@@ -12957,75 +12793,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         future = executor.submit(_prepare_poca_static_lookahead,trainer.optimizer,source,union)
         trainer._bees_poca_next_cache = (tuple(parts),tuple(actions),future,union)
 
-    def _snapshot_poca_value_critic(trainer):
-        """Refresh a single independent critic before the optimizer mutates it."""
-        from mlagents.torch_utils import torch
-        from mlagents.trainers.poca.optimizer_torch import TorchPOCAOptimizer
-        from mlagents.trainers.torch_entities.networks import MultiAgentNetworkBody
-        from mlagents.trainers.torch_entities.components.reward_providers.extrinsic_reward_provider import ExtrinsicRewardProvider
-        from bees_hub_live_metrics import learner_gpu_priority
-        from types import SimpleNamespace
-        import copy
-
-        lock = os.environ.get("BEES_SECONDARY_LEARNER_GPU_LOCK")
-        critic = trainer.optimizer.critic
-        provider = trainer.optimizer.reward_signals.get("extrinsic")
-        workspace = getattr(trainer.optimizer,"_bees_single_device_workspace",None)
-        if (not lock or os.environ.get("BEES_SECONDARY_LEARNER_SHARE")
-                or not trainer.threaded or not trainer.is_training
-                or not _can_stage_compact_observations(trainer)
-                or torch.cuda.device_count()!=2 or not workspace
-                or next(critic.parameters()).device!=torch.device("cuda",0)
-                or type(critic) is not TorchPOCAOptimizer.POCAValueNetwork
-                or type(critic.network_body) is not MultiAgentNetworkBody
-                or len(trainer.optimizer.reward_signals)!=1
-                or type(provider) is not ExtrinsicRewardProvider
-                or getattr(provider.evaluate,"__func__",None) is not ExtrinsicRewardProvider.evaluate
-                or provider.gamma!=1.0 or trainer.hyperparameters.lambd!=1.0):
-            return None
-        started = time.perf_counter()
-        previous = getattr(trainer,"_bees_poca_frozen_critic",None)
-        replica = (previous["replica"] if previous is not None
-                   and previous["identity"]==id(critic) else None)
-        tensors = dict((*critic.named_parameters(),*critic.named_buffers()))
-        # Pack by dtype so snapshotting does not synchronize the primary
-        # GPU once for every parameter and normalization buffer.
-        groups = {}
-        for name,tensor in tensors.items():
-            groups.setdefault(tensor.dtype,[]).append((name,tensor))
-        weights = {}
-        try:
-            with learner_gpu_priority(), torch.no_grad():
-                for entries in groups.values():
-                    packed = torch.cat([tensor.detach().reshape(-1) for _,tensor in entries]).cpu()
-                    cursor = 0
-                    for name,tensor in entries:
-                        end = cursor+tensor.numel()
-                        weights[name] = packed[cursor:end].view(tensor.shape)
-                        cursor = end
-        except torch.cuda.OutOfMemoryError:
-            # Snapshotting is optional; preserve the authoritative update.
-            return None
-        initial_max = int(weights["network_body._current_max_agents"].item())
-        if replica is None:
-            memo = {id(tensor):(torch.nn.Parameter(weights[name],requires_grad=False)
-                                if isinstance(tensor,torch.nn.Parameter) else weights[name])
-                    for name,tensor in tensors.items()}
-            replica = copy.deepcopy(critic,memo)
-            weights = None
-        else:
-            for source,target in zip(critic.modules(),replica.modules()):
-                target.training = source.training
-        admission = SimpleNamespace(
-            _bees_single_device_workspace=copy.deepcopy(workspace),
-            _bees_secondary_model_bytes=sum(t.numel()*t.element_size() for t in tensors.values()))
-        return {"replica":replica,"identity":id(critic),"initial_max":initial_max,
-                "weights":weights,"admission":admission,"lock":lock,"ready":False,
-                "enabled":True,"rows":0,"seconds":0.0,"reason":"",
-                "snapshot_seconds":time.perf_counter()-started}
-
     def _schedule_poca_value_input(trainer, step, boundary):
-        """Prepare FIFO critic cohorts; overlap frozen values when possible."""
+        """Prepare up to two closed FIFO critic cohorts on spare CPU lanes."""
         if not trainer.threaded or not _can_stage_compact_observations(trainer):
             return
         body = trainer.optimizer.critic.network_body
@@ -13038,21 +12807,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         if pending is None:
             from collections import deque
             pending = trainer._bees_poca_value_input = deque()
-        update = getattr(trainer,"_bees_poca_update_future",None)
-        frozen = (getattr(trainer,"_bees_poca_frozen_critic",None)
-                  if update is not None and not update.done() else None)
-        if frozen is not None and not frozen["enabled"]:
-            frozen = None
-        outstanding = sum(not future.done() for _,future in pending)
-        # Only one replica task can run. Completed frozen cohorts retain
-        # scalar outputs, not plans, so they need not consume CPU lanes.
-        limit = (1-outstanding if frozen is not None else 2-len(pending))
-        if not staged or limit<=0:
+        if not staged or len(pending)>=2:
             return
-        if frozen is not None:
-            # Values belong to the frozen model, not the trainer's summary
-            # cadence. Bookkeeping still splits accepted rows on the owner.
-            boundary = None
 
         # Existing plans are a prefix of the ready deque. Never schedule
         # past a bookkeeping boundary or an unsupported trajectory.
@@ -13087,7 +12843,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 break
             if count and count+rows>POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES:
                 close()
-                if len(candidates)>=limit:
+                if len(pending)+len(candidates)>=2:
                     break
             part = getattr(buffer,"_bees_prepared_observations",None)
             if (getattr(trajectory,"observed_team_tail",None) is None
@@ -13102,7 +12858,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 break
             if count>=POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES:
                 close()
-                if len(candidates)>=limit:
+                if len(pending)+len(candidates)>=2:
                     break
         if not candidates:
             return
@@ -13112,12 +12868,11 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         lanes = poca_stage_workers(cpus)
         preparing = (len(getattr(trainer,"_bees_poca_preparation",()))
                      +_poca_next_cache_lanes(trainer))
-        # Keep at least one lane for trajectory preparation. Only the
-        # ordinary CPU plans retain wide inputs; frozen results are scalars.
+        # Keep at least one lane for trajectory preparation and bound
+        # retained critic plans independently of the PPO buffer size.
         capacity = min(2,lanes-1,max(0,lanes-preparing),
                        available//1024**3 if available is not None else 0)
-        capacity -= outstanding if frozen is not None else len(pending)
-        capacity = min(capacity,limit)
+        capacity -= len(pending)
         if capacity<=0:
             return
         executor = getattr(trainer,"_bees_poca_stage_executor",None)
@@ -13128,81 +12883,27 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                           and getattr(provider.evaluate,"__func__",None) is ExtrinsicRewardProvider.evaluate
                           for provider in trainer.optimizer.reward_signals.values())
         from bees_hub_live_metrics import secondary_learner_share
-        share = 0 if frozen is not None else secondary_learner_share()
+        share = secondary_learner_share()
         for trajectories,buffers,parts in candidates[:capacity]:
             limits = {key:max(part["limits"][key] for part in parts)
                       for key in parts[0]["limits"]}
-            # Bound outstanding pinned staging to 128 MiB, not the number
-            # of already completed scalar cohorts.
+            # At most two plans are retained. Bound their combined pinned
+            # staging to 128 MiB, and leave the existing memory reserve intact.
             staging_budget = min(64*1024**2, max(
                 0,available-POCA_PACKED_GROUP_CACHE_MIN_RAM_RESERVE_BYTES)//2)
             future = executor.submit(_prepare_poca_value_input,trajectories,buffers,parts,limits,
-                                     critic_only,share,staging_budget,frozen)
-            future._bees_frozen_value = frozen is not None
+                                     critic_only,share,staging_budget)
             pending.append((tuple(id(buffer) for buffer in buffers),future))
 
-    def _take_poca_value_input(trainer, buffers, *, consumed=None):
+    def _take_poca_value_input(trainer, buffers):
         pending = getattr(trainer,"_bees_poca_value_input",None)
         if not pending:
             return None
         expected,future = pending[0]
-        if consumed is not None and getattr(future,"_bees_frozen_value",False):
-            import numpy as np
-            wanted = tuple(id(buffer) for buffer in buffers)
-            wanted_ids = set(wanted)
-            retired = tuple(id(buffer) for buffer in consumed)
-            selected = {}
-            wait_seconds = 0.0
-            moments = full_host = None
-            cursor = 0
-            while cursor<len(retired) and pending:
-                expected,future = pending[0]
-                if not getattr(future,"_bees_frozen_value",False):
-                    break
-                count = min(len(expected),len(retired)-cursor)
-                if expected[:count]!=retired[cursor:cursor+count]:
-                    break
-                if future.cancel():
-                    # The unscheduled suffix remains staged and can be
-                    # prepared again; no trajectory is removed here.
-                    pending.popleft()
-                    break
-                started = time.perf_counter()
-                prepared = future.result()
-                wait_seconds += time.perf_counter()-started
-                if "frozen_by_buffer" not in prepared:
-                    # Admission failed. Its ordinary CPU plan is usable
-                    # only when the entire original cohort is consumed.
-                    pending.popleft()
-                    if cursor==0 and expected==retired==wanted:
-                        return prepared
-                    break
-                values = prepared["frozen_by_buffer"]
-                selected.update((identity,values[identity]) for identity in expected[:count]
-                                if identity in wanted_ids)
-                if cursor==0 and expected==retired==wanted and len(values)==len(expected):
-                    moments = prepared["moments"]
-                    full_host = prepared["frozen_host"]
-                cursor += count
-                if count==len(expected):
-                    pending.popleft()
-                else:
-                    pending[0] = (expected[count:],future)
-            if wanted and all(identity in selected for identity in wanted):
-                ordered = [selected[identity] for identity in wanted]
-                value = (full_host[0] if full_host is not None else
-                         ordered[0][0] if len(ordered)==1 else np.concatenate([v[0] for v in ordered]))
-                baseline = (full_host[1] if full_host is not None else
-                            ordered[0][1] if len(ordered)==1 else np.concatenate([v[1] for v in ordered]))
-                return {"frozen_values":({"extrinsic":value},{"extrinsic":baseline},
-                                         max(v[2] for v in ordered)),
-                        "moments":moments,"wait_seconds":wait_seconds}
-            if cursor==len(retired):
-                return None
-            # A partially uncovered drain uses the authoritative fallback.
-            # Discard any unmatched plans before those buffers can mutate.
-        elif expected==tuple(id(buffer) for buffer in buffers):
+        if expected==tuple(id(buffer) for buffer in buffers):
             pending.popleft()
+            # A queued job must not hold the owner behind unrelated CPU
+            # preparation. The existing inline path can take ownership.
             return None if future.cancel() else future.result()
         # A control boundary or stale filtering changed the cohort.
         # Cancel queued plans first, then join running readers before
@@ -13416,8 +13117,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             # pools. Do not serialize the next batch behind active PPO work.
             from bees_runtime_capacity import poca_stage_workers
             lanes = poca_stage_workers(cpus)
-            lookahead = sum(not future.done() for _,future in
-                            (getattr(trainer,"_bees_poca_value_input",None) or ()))
+            lookahead = len(getattr(trainer, "_bees_poca_value_input", None) or ())
             reserved = (max(lookahead,int(bool(staged) and lanes>1))
                         +_poca_next_cache_lanes(trainer))
             width = max(1,lanes-reserved)
@@ -13553,8 +13253,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 _invalidate_poca_next_cache(trainer)
             current = [record for record, keep in zip(pending, accepted) if keep]
             buffers = [record[1] for record in current]
-            prepared_value_input = _take_poca_value_input(
-                trainer,buffers,consumed=[record[1] for record in pending])
+            prepared_value_input = _take_poca_value_input(trainer, buffers)
             if current:
                 trajectories = [record[0] for record in current]
                 next_step = trainer.get_step + sum(len(t.steps) for t in trajectories)
@@ -13622,20 +13321,17 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 and trainer.get_step != 0
                 and trainer.get_step + trajectory_experiences >= boundary
             ):
-                accepted = still_current(trajectory,{})
-                prepared_value_input = _take_poca_value_input(
-                    trainer,[buffer] if accepted else [],consumed=[buffer])
-                if accepted:
-                    if getattr(trajectory,"observed_team_tail",None) is None:
-                        original_poca_process_trajectory(trainer,trajectory)
+                _take_poca_value_input(trainer, ())
+                if still_current(trajectory, {}):
+                    if getattr(trajectory, "observed_team_tail", None) is None:
+                        original_poca_process_trajectory(trainer, trajectory)
                     else:
-                        _process_prepared_poca_trajectory_batch(
-                            trainer,[trajectory],[buffer],prepared_value_input=prepared_value_input)
+                        _process_prepared_poca_trajectory_batch(trainer, [trajectory], [buffer])
                 continue
 
             if not trajectory.steps:
                 flush_pending()
-                _take_poca_value_input(trainer,(),consumed=[buffer])
+                _take_poca_value_input(trainer, ())
                 if still_current(trajectory, {}):
                     original_poca_process_trajectory(trainer, trajectory)
                 continue
@@ -13664,14 +13360,10 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 policy_queue.put(
                     trainer.get_policy(policy_queue.behavior_id)
                 )
-        frozen = getattr(trainer,"_bees_poca_frozen_critic",None)
         print(
             "[Bees PPO pipeline] async update complete "
             f"staged_experiences={int(trainer._bees_poca_staged_experiences)} "
-            f"preparing_experiences={getattr(trainer, '_bees_poca_preparing_experiences', 0)}"
-            + (f" frozen_critic_rows={frozen['rows']} frozen_critic_seconds={frozen['seconds']:.6f}"
-               f" snapshot_seconds={frozen['snapshot_seconds']:.6f} frozen_critic_stop={frozen['reason']!r}"
-               if frozen is not None else ""),
+            f"preparing_experiences={getattr(trainer, '_bees_poca_preparing_experiences', 0)}",
             flush=True,
         )
         return boundary_changed
@@ -13707,11 +13399,6 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 _retire_poca_next_cache(trainer,plan)
                 if parts is not None:
                     print("[Bees PPO lookahead] accepted prefix changed; using normal preparation",flush=True)
-        # No speculative task may survive into another snapshot revision.
-        # An unexpected leftover prefix is invalidated just as in the
-        # existing freshness/control-boundary path.
-        _take_poca_value_input(trainer,())
-        trainer._bees_poca_frozen_critic = _snapshot_poca_value_critic(trainer)
         trainer.update_buffer = AgentBuffer()
         # Stock POCA clears this at update start. No trajectory completion occurs while
         # the async optimizer owns the model, so clearing here preserves that boundary.
@@ -13756,11 +13443,6 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             time.sleep(0.0001)
             return
         futures = ([update] if update is not None else [])
-        value_future = next((future for _,future in
-                             (getattr(trainer,"_bees_poca_value_input",None) or ())
-                             if not future.done()),None)
-        if value_future is not None:
-            futures.append(value_future)
         if preparing:
             # Preparation retires in FIFO order; later futures cannot
             # make progress until the first one completes.
@@ -13910,8 +13592,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         staging_executor = getattr(self, "_bees_poca_stage_executor", None)
         if staging_executor is not None:
             # Keep every admitted trajectory across an intermediate save.
-            # Joining outstanding tasks also retires any independent frozen
-            # critic evaluation before checkpoint export.
+            # Joining the outstanding bounded tasks is sufficient; no model
+            # dependent work is allowed on these CPU workers.
             _collect_poca_preparation(self, wait=True)
             staging_executor.shutdown(wait=True)
             self._bees_poca_stage_executor = None
