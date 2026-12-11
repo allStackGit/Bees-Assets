@@ -184,6 +184,16 @@ function managedAdapterPath(root,adapter) {
     return relative.length===3&&SHA.test(relative[0])&&relative[1]==='Training'&&
         relative[2]==='experiment_hub_worker_adapters.js';
 }
+function beesManagedInstallation(root,env) {
+    const selected=(env.EXPERIMENT_HUB_WORKER_PROJECTS||'').split(',');
+    const managedRoot=path.join(root,'Software','BeesUnity');
+    return managedAdapterPath(root,env.EXPERIMENT_HUB_LOCAL_ADAPTERS)&&
+        !selected.includes('bees_native')&&!env.EXPERIMENT_HUB_BEES_ASSETS_ROOT&&
+        !env.EXPERIMENT_HUB_BEES_ADDON_ROLES&&
+        !Object.keys(env).some(key=>key.startsWith('EXPERIMENT_HUB_BEES_WAN_SSH_'))&&
+        (!env.EXPERIMENT_HUB_BEES_WORKER_INSTALL_ROOT||
+            path.resolve(env.EXPERIMENT_HUB_BEES_WORKER_INSTALL_ROOT)===managedRoot);
+}
 function validRelease(entry,name) {
     if(!entry||entry.component!==name||!SHA.test(entry.version||'')||
         typeof entry.activation_ready!=='boolean'||
@@ -638,20 +648,24 @@ function prepareBeesPython(root) {
     const env={...process.env,UV_PYTHON_INSTALL_DIR:path.join(root,'Tooling','Python'),
         UV_CACHE_DIR:path.join(root,'Tooling','Cache'),UV_NO_CONFIG:'1',UV_NO_PROGRESS:'1'};
     const backends=[];
-    try {
-        if(!windows&&fs.existsSync('/dev/kfd')&&discoverAmdGpus().length)backends.push('rocm6.4');
-        if(discoverNvidiaGpus().length)backends.push('cu128');
-    }catch(error){console.warn('Bees GPU inventory: '+error.message);}
+    if(!windows&&fs.existsSync('/dev/kfd')) {
+        try{if(discoverAmdGpus().length)backends.push('rocm6.4');}
+        catch(error){console.warn('Bees AMD inventory: '+error.message);}
+    }
+    try{if(discoverNvidiaGpus().length)backends.push('cu128');}
+    catch(error){console.warn('Bees NVIDIA inventory: '+error.message);}
     backends.push('cpu');
     for(const backend of backends) {
         const venv=path.join(root,'Software','Venvs','bees','py31012-torch28-'+backend);
         const python=path.join(venv,windows?'Scripts/python.exe':'bin/python');
         const marker=path.join(venv,'.bees-runtime-v1');
         const probe=['import sys, torch, mlagents, mlagents_envs, numpy, onnxruntime, tensorboard, psutil',
+            'from mlagents.trainers.settings import RunOptions',
             'assert sys.version_info[:3]==(3,10,12)',
             'assert torch.__version__.split("+")[0]=="2.8.0"',
-            ...(backend==='cpu'?['assert torch.ones(16).sum().item()==16']:
-                [backend.startsWith('rocm')?'assert torch.version.hip':'assert torch.version.cuda',
+            ...(backend==='cpu'?['assert not torch.version.cuda and not torch.version.hip',
+                'assert torch.ones(16).sum().item()==16']:
+                [backend.startsWith('rocm')?'assert torch.version.hip':'assert torch.version.cuda and not torch.version.hip',
                 'assert torch.cuda.is_available()','assert torch.ones(16, device="cuda").sum().item()==16','torch.cuda.synchronize()'])].join('; ');
         try {
             if(!fs.existsSync(marker)) {
@@ -787,9 +801,7 @@ async function apply(root,envFile,previous,changes,confirmReplacement=null,rollo
     let beesActivation=null;
     if(changes.bees) {
         const managedUnityRoot=path.join(root,'Software','BeesUnity');
-        if(selected.has('bees_native')||localEnv.EXPERIMENT_HUB_BEES_ASSETS_ROOT||localEnv.EXPERIMENT_HUB_BEES_ADDON_ROLES||
-            Object.keys(localEnv).some(key=>key.startsWith('EXPERIMENT_HUB_BEES_WAN_SSH_'))||
-            localEnv.EXPERIMENT_HUB_BEES_WORKER_INSTALL_ROOT&&localEnv.EXPERIMENT_HUB_BEES_WORKER_INSTALL_ROOT!==managedUnityRoot)
+        if(!beesManagedInstallation(root,localEnv))
             throw Error('Existing locally owned Bees installation requires local approval.');
         const credential=rolloutKeys.bees;
         if(!credential||!HASH.test(credential.key||'')||!HASH.test(credential.releaseSha||'')||
@@ -955,6 +967,10 @@ async function main(argv=process.argv.slice(2)) {
                     'Installed release verified by local updater.');
                 continue;
             }
+            if(name==='bees'&&!beesManagedInstallation(root,env)) {
+                await status(base,env,entry,'waiting','Existing locally owned Bees installation requires local approval.');
+                continue;
+            }
             let directory;
             try{directory=await stage(base,env,root,name,entry);}catch(error){
                 await status(base,env,entry,'failed',error.message);throw error;
@@ -1047,6 +1063,12 @@ async function main(argv=process.argv.slice(2)) {
             save(activeFile,JSON.stringify(active,null,2)+'\n');
             for(const item of Object.values(plan))
                 await status(base,env,item.entry,'active');
+            if(plan.bees) {
+                // The immutable installed release owns the player and
+                // runtime now. Staging ZIPs are not referenced by any job.
+                try{fs.rmSync(plan.bees.directory,{recursive:true,force:true});}
+                catch(error){console.warn('Bees staging cleanup: '+error.message);}
+            }
             // The stable scheduler bootstrap retains verified, versioned
             // updater engines and their last-good pointer. Never overwrite the
             // fallback updater in-place from a replaceable updater process.
