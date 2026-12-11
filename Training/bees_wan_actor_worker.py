@@ -6374,11 +6374,13 @@ class ActorSession:
             self.manager.set_agent_manager(behavior_id, manager)
             self.manager.set_policy(behavior_id, template)
 
-        if (self._local_inference is not None or self.torch_device == "cpu") and hasattr(self.manager.step_queue,"inference_only_behaviors"):
+        remote_cpu = (self._local_inference is None and self.torch_device == "cpu"
+                      and os.environ.get("BEES_HUB_REMOTE_LEASE") == "1")
+        if (self._local_inference is not None or remote_cpu) and hasattr(self.manager.step_queue,"inference_only_behaviors"):
             self.manager.step_queue.inference_only_behaviors = frozenset(
                 behavior for behavior,manager in self.manager.agent_managers.items()
                 if getattr(manager,"_direct_prepared",False) and not manager._retain_training)
-        if self.torch_device == "cpu" and hasattr(self.manager.step_queue, "retained_behaviors"):
+        if remote_cpu and hasattr(self.manager.step_queue, "retained_behaviors"):
             self.manager.step_queue.retained_behaviors = frozenset(
                 behavior for behavior,manager in self.manager.agent_managers.items()
                 if getattr(manager, "_direct_prepared", False))
