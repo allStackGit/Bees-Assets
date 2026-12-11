@@ -763,7 +763,6 @@ def _library():
                 native = ct.CDLL(str(library))
         else:
             return None
-        if native is not None:
         native.scan.argtypes=[_PTR,_I64,_I64,_PTR,_INT,_PTR,_PTR]
         native.scan.restype=None
         native.pack.argtypes=[_PTR,_I64,_I64,_I64,_PTR,_INT,_PTR,_PTR,_PTR,_PTR,
@@ -1351,13 +1350,14 @@ def graph_family_capacity(active,batch,slots,quantum,*,coarse=False):
 
 
 def _graph_destinations(families,batch,quantum,attention,meta,fixed_shapes,
-                        action_mask,scratch,layout_selector=None):
+                        action_mask,scratch,layout_selector=None,*,exact=False):
     nf=len(families)
     dest=_graph_scratch(scratch,"dest",(nf,5),np.int64)
     capacities=[]
     singleton=[]
     for f,(_,_,slots,_) in enumerate(families):
-        capacities.append(graph_family_capacity(int(meta[f,0]),batch,slots,quantum,
+        active = int(meta[f,0])
+        capacities.append(active if exact else graph_family_capacity(active,batch,slots,quantum,
                                                 coarse=True))
         singleton.append(bool(meta[f,1]))
     if layout_selector is not None:
@@ -1407,8 +1407,11 @@ def prepare_mapped_graph_parts(parts, *, width, families, ranges, batch, quantum
                               attention, weapon_start, weapon_end, weapon_stride,
                               self_weapon_start, self_weapon_slots, self_weapon_width,
                               faction_start, action_mask, pinned, scratch,
-                              layout_selector=None):
-    """Build the same graph layout directly from borrowed dense or sparse rows."""
+                              layout_selector=None,exact=False):
+    """Build compact inputs directly from borrowed dense or sparse rows.
+
+    Exact CPU batches have no sentinel rows, graph capacity, or padding.
+    """
     native=_library()
     if native is None or not parts or weapon_stride<=0:
         return None
@@ -1439,7 +1442,8 @@ def prepare_mapped_graph_parts(parts, *, width, families, ranges, batch, quantum
             return None
     n=sum(counts_list)
     nf=len(families)
-    if (not 0<n<=batch or any(not 1<=slots<=64 or size<1 or start<0
+    if (not 0<n<=batch or (exact and (n!=batch or attention or layout_selector is not None))
+            or any(not 1<=slots<=64 or size<1 or start<0
                              or start+slots*size>width
                              or (f<3 and not 0<=weapon_start<=weapon_end<=size)
                              for f,(_,start,slots,size) in enumerate(families))
@@ -1466,7 +1470,7 @@ def prepare_mapped_graph_parts(parts, *, width, families, ranges, batch, quantum
     fixed_shapes=((sum(size for _,size in ranges),),
                   (self_weapon_slots,self_weapon_width),(1,))
     plan=_graph_destinations(families,batch,quantum,attention,meta,fixed_shapes,
-                             action_mask,scratch,layout_selector)
+                             action_mask,scratch,layout_selector,exact=exact)
     if plan is None:
         return None
     dest,fixed_dest,capacities,singleton,segments,index_size,feature_size,mask_size=plan

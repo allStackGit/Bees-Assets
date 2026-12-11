@@ -1327,9 +1327,16 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
 
             prepare_started = time.perf_counter() if profiler is not None else 0.0
             with hierarchical_timer("BeesBatch.prepare"):
-                batched_steps = concatenate_decision_steps(
-                    entries, policy.behavior_spec.action_spec
-                )
+                cpu_plan = None
+                if (cpu_actor_cache is None and os.environ.get("BEES_HUB_REMOTE_LEASE") == "1"
+                        and next(policy.actor.parameters()).device.type == "cpu"):
+                    from bees_wan_actor_worker import prepare_cpu_inference_cohort
+                    host_buffers = getattr(self, "_bees_cpu_host_buffers", None)
+                    if host_buffers is None:
+                        self._bees_cpu_host_buffers = host_buffers = {}
+                    cpu_plan = prepare_cpu_inference_cohort(policy, entries, host_buffers)
+                batched_steps = (cpu_plan[0] if cpu_plan is not None else concatenate_decision_steps(
+                    entries, policy.behavior_spec.action_spec))
                 global_agent_ids = []
                 ranges = []
                 start = 0
@@ -1357,7 +1364,11 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                             # rows on both devices and retains the exact
                             # vendor ActionInfo contract for fallback policies.
                             from bees_wan_actor_worker import _structured_graph_eligible
-                            if _structured_graph_eligible(policy):
+                            if cpu_plan is not None:
+                                from bees_wan_actor_worker import _evaluate_structured_inference
+                                run_out = _evaluate_structured_inference(policy, batched_steps,
+                                    global_agent_ids, allow_cpu=True, prepared=cpu_plan[1])
+                            elif _structured_graph_eligible(policy):
                                 run_out = evaluate_remote_structured(
                                     self, policy, batched_steps, global_agent_ids)
                             else:

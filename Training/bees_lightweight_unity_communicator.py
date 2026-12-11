@@ -16,6 +16,7 @@ import os
 import pickle
 import secrets
 import sys
+import tempfile
 from pathlib import Path
 
 import cloudpickle
@@ -394,7 +395,7 @@ class _SharedArenaObservations:
 
 
 def _restore_arena_observations(payload, memory=None, boundary=None, inference_only=(),
-                                store=None, worker=None, stored_behaviors=()):
+                                store=None, worker=None, stored_behaviors=(), retained_behaviors=()):
     result, _, stats = payload
     identity = (worker,boundary.arena) if memory is not None and boundary is not None else None
     producer = store.accept_boundary(identity) if store is not None and identity is not None else None
@@ -434,7 +435,13 @@ def _restore_arena_observations(payload, memory=None, boundary=None, inference_o
                         steps._bees_mapped_observations = (
                             memory.path.name,boundary.arena,references)
                 elif isinstance(matrix,_PackedArenaObservations):
-                    steps.obs[index], packed[index] = matrix.unpack()
+                    if behavior in retained_behaviors:
+                        # These collectors already consume the immutable
+                        # block rows directly for trajectory retention.
+                        retained = matrix.retained()
+                        steps.obs[index], packed[index] = _RetainedObservationBatch(retained), retained
+                    else:
+                        steps.obs[index], packed[index] = matrix.unpack()
             if packed:
                 steps._bees_received_blocks = packed
     if store is not None and identity is not None:
@@ -443,7 +450,7 @@ def _restore_arena_observations(payload, memory=None, boundary=None, inference_o
 
 
 def decode_arena_step_packet(name, payload, shared, generation, arena_count, action_memory=None,
-                             inference_only=(),store=None,worker=None,stored_behaviors=()):
+                             inference_only=(),store=None,worker=None,stored_behaviors=(),retained_behaviors=()):
     """Collector-side decode, retaining independent trajectory-owned arrays."""
     from bees_arena_rpc import ArenaBoundary, MAX_ARENAS
 
@@ -458,7 +465,7 @@ def decode_arena_step_packet(name, payload, shared, generation, arena_count, act
     if name == "ARENA_STEP":
         result, = body
         return boundary, _restore_arena_observations(result, action_memory, boundary,
-            inference_only,store,worker,stored_behaviors)
+            inference_only,store,worker,stored_behaviors,retained_behaviors)
 
     metadata, descriptors = body
     slot_bytes = (_STEP_SHARED_BYTES // arena_count) & ~7
@@ -475,7 +482,7 @@ def decode_arena_step_packet(name, payload, shared, generation, arena_count, act
                    for offset, size in descriptors]
     return boundary, _restore_arena_observations(
         pickle.loads(metadata, buffers=buffers), action_memory, boundary,
-        inference_only,store,worker,stored_behaviors)
+        inference_only,store,worker,stored_behaviors,retained_behaviors)
 
 
 def _install_native_float_observations(shared_writer=None, *, tagged=False):
@@ -1006,7 +1013,8 @@ def communicator(conn, steps, factory_bytes, worker_id, engine_config,
                 steps.close()
 
 
-def create_manager(factory, options, count, timer_interval, *, arena_count=0, observation_store=None):
+def create_manager(factory, options, count, timer_interval, *, arena_count=0, observation_store=None,
+                   local_cpu_mapping=False):
     # This function runs only in the collector. Do not move these imports
     # to module scope: spawn imports this module in the communicator too.
     from typing import NamedTuple
@@ -1058,6 +1066,14 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0, ob
             self.action_memory = {}
             self.mapped_specs = {}
             self.inference_only_behaviors = frozenset()
+            self.retained_behaviors = frozenset()
+            self.cpu_mapping = None
+            if arena_count and local_cpu_mapping and sys.platform.startswith("linux"):
+                from bees_arena_shared_actions import early_release_available
+                if early_release_available():
+                    # The same actor owns both inference and the mappings;
+                    # no IPC inference server or duplicate model is needed.
+                    self.cpu_mapping = tempfile.TemporaryDirectory(prefix="bees-cpu-arenas-")
             self.observation_store = observation_store
             self.stored_behaviors = frozenset()
             self.connections = {}
@@ -1078,9 +1094,10 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0, ob
             inference = os.environ.get("BEES_LOCAL_INFERENCE_DIRECTORY")
             reader, writer = ctx.Pipe(duplex=False)
             try:
-                if arena_count and inference and sys.platform.startswith("linux"):
+                if arena_count and (inference or self.cpu_mapping is not None) and sys.platform.startswith("linux"):
                     from bees_arena_shared_actions import ActionMemory
-                    memory = self.action_memory[worker_id] = ActionMemory.create(Path(inference).parent, arena_count)
+                    directory = Path(inference).parent if inference else Path(self.cpu_mapping.name)
+                    memory = self.action_memory[worker_id] = ActionMemory.create(directory, arena_count)
                     if self.observation_store is not None:
                         for arena in range(arena_count):
                             self.observation_store.offer_chunk((worker_id,arena),memory)
@@ -1202,12 +1219,12 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0, ob
                             result = decode_direct_arena_rows(request,self.mapped_specs[worker_id])
                             frame = _restore_arena_observations((result,tree,stats),memory,boundary,
                                 self.inference_only_behaviors,self.observation_store,
-                                worker_id,self.stored_behaviors)
+                                worker_id,self.stored_behaviors,self.retained_behaviors)
                         else:
                             boundary, frame = decode_arena_step_packet(
                                 kind, packet, current[1], generation, arena_count,memory,
                                 self.inference_only_behaviors,self.observation_store,
-                                worker_id,self.stored_behaviors)
+                                worker_id,self.stored_behaviors,self.retained_behaviors)
                         decoded.append(ArenaStepResponse(EnvironmentCommand.STEP, worker_id,
                                            StepResponse(*frame), boundary, generation))
                     if eligible is None:
@@ -1262,6 +1279,9 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0, ob
                 self.retire_action_memory(worker_id)
             self.ready.clear()
             self.local.clear()
+            if self.cpu_mapping is not None:
+                self.cpu_mapping.cleanup()
+                self.cpu_mapping = None
 
         def join_thread(self):
             # The direct transport has no feeder thread.

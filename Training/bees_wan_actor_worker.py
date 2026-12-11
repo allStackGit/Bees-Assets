@@ -1326,6 +1326,54 @@ class _MappedInferenceCohort:
         return self.count
 
 
+def prepare_cpu_inference_cohort(policy, entries, host_buffers):
+    """Borrow retained observations; pack directly into unpadded CPU inputs."""
+    from bees_native_observation_pack import available
+    from bees_arena_shared_actions import IndexedObservationRow
+    from bees_lightweight_unity_communicator import (
+        _RetainedObservationBatch, _InferenceOnlyObservationBatch)
+    from bees_wan_transport import CollectorBitmapObservation, CollectorBlockObservation
+    if not _structured_graph_eligible(policy) or not available():
+        return None
+    parts = []
+    for _, steps in entries:
+        if len(steps.obs) != 1:
+            return None
+        matrix = steps.obs[0]
+        if isinstance(matrix, _InferenceOnlyObservationBatch) and matrix.dense is None:
+            refs = matrix.matrix.mapped_references()
+            if refs is None:
+                return None
+            parts.extend(matrix.memory.observation_parts(matrix.boundary.arena, refs))
+            continue
+        if isinstance(matrix, _RetainedObservationBatch) and not isinstance(matrix, _InferenceOnlyObservationBatch):
+            rows = matrix.rows
+        elif isinstance(matrix, np.ndarray):
+            # Retained block backing avoids reading inactive dense slots.
+            rows = getattr(steps, "_bees_received_blocks", {}).get(0)
+            if rows is None:
+                parts.append(matrix)
+                continue
+        else:
+            return None
+        for row in rows:
+            if isinstance(row, CollectorBitmapObservation):
+                parts.append(np.frombuffer(row.record, dtype=np.uint8))
+            elif isinstance(row, CollectorBlockObservation):
+                positions, values = row.block_arrays()
+                parts.append(IndexedObservationRow(positions, values))
+            else:
+                return None
+    if sum(len(part) if part.ndim == 2 else 1 for part in parts) != sum(len(steps) for _, steps in entries):
+        return None
+    cohort = _MappedInferenceCohort(tuple((steps, None, None) for _, steps in entries))
+    prepared = _prepare_structured_inference(policy, cohort, allow_cpu=True,
+                                             host_buffers=host_buffers, mapped_parts=tuple(parts))
+    # The host plan owns only compact features. Borrowed Unity rows never
+    # survive into action publication. Leave the vendor fallback untouched.
+    return (cohort, prepared) if prepared is not None and prepared[2] is not None else None
+
+
 def _prepare_structured_inference(policy, decisions, graph_cache=None, *, allow_cpu=False,
                                   host_buffers=None,mapped_parts=None):
     """Build the immutable host inputs before the inference-priority lock."""
@@ -6194,7 +6242,10 @@ class ActorSession:
             self.manager = create_manager(factory, options, self.env_count,
                                           WORKER_TIMER_SAMPLE_STEPS,
                                           arena_count=self.arenas_per_process if tagged == "1" else 0,
-                                          observation_store=observation_store)
+                                          observation_store=observation_store,
+                                          local_cpu_mapping=(tagged == "1" and self.torch_device == "cpu"
+                                              and self._local_inference is None
+                                              and os.environ.get("BEES_HUB_REMOTE_LEASE") == "1"))
             print("[Bees WAN actor] Using " + ("tagged arena" if tagged == "1" else "lightweight")
                   + " spawned Unity communicators.", flush=True)
         else:
@@ -6323,10 +6374,14 @@ class ActorSession:
             self.manager.set_agent_manager(behavior_id, manager)
             self.manager.set_policy(behavior_id, template)
 
-        if self._local_inference is not None and hasattr(self.manager.step_queue,"inference_only_behaviors"):
+        if (self._local_inference is not None or self.torch_device == "cpu") and hasattr(self.manager.step_queue,"inference_only_behaviors"):
             self.manager.step_queue.inference_only_behaviors = frozenset(
                 behavior for behavior,manager in self.manager.agent_managers.items()
                 if getattr(manager,"_direct_prepared",False) and not manager._retain_training)
+        if self.torch_device == "cpu" and hasattr(self.manager.step_queue, "retained_behaviors"):
+            self.manager.step_queue.retained_behaviors = frozenset(
+                behavior for behavior,manager in self.manager.agent_managers.items()
+                if getattr(manager, "_direct_prepared", False))
         if getattr(self.manager.step_queue,"observation_store",None) is not None:
             self.manager.step_queue.stored_behaviors = frozenset(
                 behavior for behavior,manager in self.manager.agent_managers.items()
