@@ -3472,7 +3472,7 @@ class _LocalPublicationReader:
         return value
 
 
-def _encode_local_numeric_publication(payload,reductions,storage,*,network=False):
+def _encode_local_numeric_publication(payload,reductions,storage,*,network=False,local_slab=False):
     from mlagents.trainers.buffer import AgentBuffer,AgentBufferField
     def fallback(reason):
         if storage is not None:
@@ -3494,12 +3494,23 @@ def _encode_local_numeric_publication(payload,reductions,storage,*,network=False
             return fallback("manifest_size")
         if network:
             return _wire_parts(bytes(writer.data),writer.chunks,_NUMERIC_FRAME_MAGIC)
-        if not writer.chunks:
-            return fallback("inline_only")
-        frame = LocalScatterUpload.create(bytes(writer.data),writer.chunks,storage)
-        if frame is None:
-            return fallback("scatter_allocation_or_extent_limit")
-        frame.segmented_group_actions = bool(writer.action_tables)
+        frame = (LocalScatterUpload.create(bytes(writer.data),writer.chunks,storage)
+                 if writer.chunks else None)
+        if frame is not None:
+            frame.segmented_group_actions = bool(writer.action_tables)
+            return frame
+        # The contiguous numerical decoder owns its action arrays and does
+        # not accept segmented action tables. Let the caller retry with
+        # ordinary team columns before selecting the contiguous route.
+        if writer.action_tables:
+            return fallback("segmented_scatter_unavailable")
+        # A valid numerical manifest does not require scatter descriptors.
+        # Reuse it over the existing slab/sealed-frame transport, including
+        # inline-only cohorts, instead of serializing the same rows again.
+        parts = _wire_parts(bytes(writer.data),writer.chunks,_NUMERIC_FRAME_MAGIC)
+        frame = (parts if local_slab and len(parts)<=LOCAL_EXPERIENCE_SLAB_BYTES
+                 else LocalTrajectoryFrame.create(parts.parts))
+        frame.numeric_publication = True
         return frame
     except _UnsupportedLocalPublication as error:
         # Mixed/legacy observation layouts retain their original encoder.
@@ -3575,7 +3586,7 @@ def encode_trajectory_frame(payload, *, typed_actions=False, typed_observations=
             return numeric if network_parts else b"".join(numeric.parts)
 
     if numeric_enabled:
-        numeric = _encode_local_numeric_publication(payload,reductions,shared_storage)
+        numeric = _encode_local_numeric_publication(payload,reductions,shared_storage,local_slab=local_slab)
         if numeric is not None:
             return numeric
         if segmented and any(fn is _restore_segmented_group_action_field
@@ -3591,7 +3602,7 @@ def encode_trajectory_frame(payload, *, typed_actions=False, typed_observations=
                    if fn is _restore_segmented_group_action_field):
                 raise RuntimeError("Segmented group action fallback lost a trajectory field.")
             reductions.update(replacement)
-            numeric = _encode_local_numeric_publication(payload,reductions,shared_storage)
+            numeric = _encode_local_numeric_publication(payload,reductions,shared_storage,local_slab=local_slab)
             if numeric is not None:
                 return numeric
 
@@ -3767,7 +3778,7 @@ def decode_trajectory_frame(data, *, own_buffers=False, preserve_compact=False,
     for (size,) in _FRAME_LENGTH.iter_unpack(lengths):
         if aligned:
             total = (total+7)&~7
-        if size < _MIN_EXTERNAL_BUFFER or total + size > len(view):
+        if size < (_MIN_SCATTER_BUFFER if numeric else _MIN_EXTERNAL_BUFFER) or total + size > len(view):
             raise ValueError("Invalid WAN trajectory external buffer length.")
         total += size
     if total != len(view):

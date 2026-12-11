@@ -4603,7 +4603,8 @@ class BrokerClient:
                         self._encoding_totals["local_scatter_upload_requests_total"] += 1
                     if local_route=="mailbox":
                         self._encoding_totals["local_mailbox_upload_requests_total"] += 1
-                    if getattr(body,"metadata",b"").startswith(_LOCAL_NUMERIC_MAGIC):
+                    if (getattr(body,"numeric_publication",False)
+                            or getattr(body,"metadata",b"").startswith(_LOCAL_NUMERIC_MAGIC)):
                         self._encoding_totals["local_numeric_upload_requests_total"] += 1
                     if getattr(body,"segmented_group_actions",False):
                         self._encoding_totals["local_segmented_group_upload_requests_total"] += 1

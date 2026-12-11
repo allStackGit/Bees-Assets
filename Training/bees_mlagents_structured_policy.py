@@ -3519,8 +3519,10 @@ class BeesStructuredObservationEncoder(nn.Module):
         self_embedding = self.self_encoder(self_obs)
         projected_queries = {}
         if (raw.device.type == "cuda" and raw.dtype == torch.float32
-                and (torch.is_grad_enabled() or (_gpu_inference_plan_active() and raw.shape[0]>=64))
+                and (torch.is_grad_enabled() or
+                     ((features is not None or _gpu_inference_plan_active()) and raw.shape[0]>=64))
                 and not torch.onnx.is_in_onnx_export()):
+            # Compact no-grad critic batches also share this FP32 projection.
             # All pools read the same query input. Select only participating
             # packed families, preserving grad=None for wholly absent pools.
             candidates = (
