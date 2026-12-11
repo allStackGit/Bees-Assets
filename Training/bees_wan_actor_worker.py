@@ -3651,11 +3651,22 @@ def _policy_cache_lock(directory,timeout):
             release()
 
 
+class _PrivateBrokerRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # The managed learner address is pinned, including its credentials.
+        # Never forward an authenticated request to a different endpoint.
+        return None
+
+
 class BrokerClient:
     def __init__(self, host: str, port: int, token: str, timeout: float = 30.0):
         self.base = f"http://{host}:{port}"
         self._host = host
         self._port = port
+        self._opener = None
+        if os.environ.get("BEES_HUB_REMOTE_LEASE") == "1":
+            self._opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({}), _PrivateBrokerRedirect())
         # Every uploader thread owns its own persistent connection. State/control
         # long polls use their independent urllib connections.
         self._upload_connections = threading.local()
@@ -3952,14 +3963,32 @@ class BrokerClient:
                 method=method,
                 headers=headers,
             )
-            with urllib.request.urlopen(
+            open_request = (self._opener.open if self._opener is not None
+                            else urllib.request.urlopen)
+            with open_request(
                 request, timeout=self.timeout if request_timeout is None else request_timeout,
             ) as response:
-                raw = response.read()
+                length = response.headers.get("Content-Length")
+                if length is not None and not 0<=int(length)<=wan.MAX_COMPRESSED_PAYLOAD_BYTES:
+                    raise RuntimeError("WAN broker response exceeds the protocol limit.")
+                raw = response.read() if length is not None else response.read(wan.MAX_COMPRESSED_PAYLOAD_BYTES+1)
+                if len(raw)>wan.MAX_COMPRESSED_PAYLOAD_BYTES:
+                    raise RuntimeError("WAN broker response exceeds the protocol limit.")
                 self._record_traffic(received=len(raw))
                 return int(response.status), dict(response.headers.items()), raw
         except urllib.error.HTTPError as exc:
-            raw = exc.read()
+            try:
+                with exc:
+                    length = exc.headers.get("Content-Length")
+                    if length is not None and not 0<=int(length)<=65536:
+                        raise RuntimeError("WAN broker error response exceeds the protocol limit.")
+                    raw = exc.read() if length is not None else exc.read(65537)
+                if len(raw)>65536:
+                    raise RuntimeError("WAN broker error response exceeds the protocol limit.")
+            except (TimeoutError, ConnectionError, http.client.HTTPException, OSError) as read_error:
+                if upload_stream:
+                    self._close_upload_connection()
+                raise BrokerUnavailable(str(read_error)) from read_error
             self._record_traffic(received=len(raw))
             code = "http-error"
             message = raw.decode("utf-8", errors="replace")
@@ -4132,13 +4161,13 @@ class BrokerClient:
                                 if len(entries)==1:
                                     break
                                 entries.pop(0).unlink()
-                return None if snapshot is None else self._decode_policy(*snapshot)
             except OSError:
                 # A cache error cannot invalidate already verified wire
                 # bytes or require their second download.
-                if snapshot is not None:
-                    return self._decode_policy(*snapshot)
-        snapshot = self._download_policy(session_id,behavior,version)
+                if snapshot is None:
+                    snapshot = self._download_policy(session_id,behavior,version)
+        else:
+            snapshot = self._download_policy(session_id,behavior,version)
         return None if snapshot is None else self._decode_policy(*snapshot)
 
     def _download_policy(self,session_id,behavior,version):
