@@ -25,8 +25,31 @@ def command(*args, **kwargs):
 
 
 def require_closed_editor():
-    if (PROJECT / "Temp/UnityLockfile").exists():
-        raise RuntimeError("Close the Bees Unity Editor first (including any previous observer).")
+    lock = PROJECT / "Temp/UnityLockfile"
+    if not lock.exists():
+        return
+
+    # The editor can leave this file behind after an abnormal exit.
+    # Match the Linux operator build's conservative policy: only remove
+    # it when no Unity Editor process is running, even for other projects.
+    running = []
+    for proc in Path("/proc").iterdir():
+        if not proc.name.isdecimal():
+            continue
+        try:
+            name = (proc / "comm").read_text().strip().lower()
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # The process exited during enumeration.
+        if name in ("unity", "unity.bin"):
+            running.append(proc.name)
+
+    if not lock.exists():
+        return
+    if running:
+        raise RuntimeError("Close the Bees Unity Editor first (including any previous observer). "
+                           "Unity Editor PID(s): " + ", ".join(running))
+    lock.unlink(missing_ok=True)
+    print("Removed stale Unity lock file: " + str(lock), flush=True)
 
 
 def prepare_snapshot(root, work):
