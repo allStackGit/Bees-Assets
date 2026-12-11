@@ -643,8 +643,8 @@ class WanActorBroker:
                 *, return_serialized: bool = False, raw_trajectory: bool = False,
                 owned_direct: bool = False, decompress_seconds: float = 0.0,
             ) -> Any:
-                # Both wire formats use the same authenticated pickle contract
-                # and the same bounded Content-Length and decoder admission.
+                # Numerical frames and the legacy pickle fallback share
+                # authentication, bounded Content-Length and decoder admission.
                 decode_started = time.perf_counter()
                 compact_admission = (return_serialized
                     and getattr(broker, "preserve_compact_admission", False)
@@ -853,6 +853,7 @@ class WanActorBroker:
                             destination = broker.allocate_direct_experience(raw_size)
                             decompress_trajectory_into(compressed,encoding,destination)
                             compressed = destination
+                            del destination
                             owned_direct = True
                             decompress_seconds = time.perf_counter()-decompress_started
                         payload, serialized_payload = self._decode_body(
@@ -904,6 +905,21 @@ class WanActorBroker:
                             serialized_payload=serialized_payload,
                             decode_admission=decode_admission,
                         )
+                        # Accepted trajectories now own their storage. Drop
+                        # this request's temporary reservation and decoder
+                        # before writing the response or testing the next
+                        # upload's headroom. Otherwise the pressure hint
+                        # counts the just-accepted reservation twice.
+                        del payload,serialized_payload
+                        if decode_admission is not None:
+                            broker.release_decode_admission(decode_admission)
+                            decode_admission = None
+                        if decoder_reserved:
+                            broker._upload_decode_slots.release()
+                            decoder_reserved = False
+                        if body_reservation:
+                            broker.release_upload_body(body_reservation)
+                            body_reservation = 0
                         if timings is None:
                             self._json({"status": "accepted", "trajectories": accepted})
                         else:

@@ -1349,6 +1349,9 @@ def prepare_cpu_inference_cohort(policy, entries, host_buffers):
             continue
         if isinstance(matrix, _RetainedObservationBatch) and not isinstance(matrix, _InferenceOnlyObservationBatch):
             rows = matrix.rows
+        elif isinstance(matrix, _InferenceOnlyObservationBatch):
+            parts.append(matrix.dense)
+            continue
         elif isinstance(matrix, np.ndarray):
             # Retained block backing avoids reading inactive dense slots.
             rows = getattr(steps, "_bees_received_blocks", {}).get(0)
@@ -4049,7 +4052,7 @@ class BrokerClient:
         # Once congested, probe before retransmitting the multi-MiB body.
         # Healthy upload paths still incur no extra round trip.
         self._demand_admission = (value.get("demand_upload_admission") is True
-                                  and (self._raw_trajectory_upload
+                                  and (self._raw_trajectory_upload or self._network_upload_credits
                                        or os.environ.get("BEES_HUB_REMOTE_LEASE") == "1"))
         self._admission_pressure = False
         self._adaptive_trajectory_upload = (
@@ -4233,7 +4236,10 @@ class BrokerClient:
                 "wait": min(2.0, self.timeout / 4),
                 **({"credit":1,"decoded_bytes":decoded_bytes} if credit else {}),
             })
-            self._admission_pressure = False
+            # A grant belongs to this lane only. Do not clear a shared
+            # congestion signal until an upload is actually acknowledged.
+            if not credit:
+                self._admission_pressure = False
         except BrokerBackpressure:
             with self._encoding_lock:
                 self._encoding_totals["upload_admission_deferrals_total"] += 1
@@ -4370,6 +4376,7 @@ class BrokerClient:
             local.encoding_session = self._encoding_session
             local.encoding = UploadEncoding()
             local.encoded_cohort = None
+            local.needs_credit = False
         if not hasattr(local,"encoding"):
             local.encoding = UploadEncoding()
         cached = getattr(local,"encoded_cohort",None)
@@ -4513,6 +4520,17 @@ class BrokerClient:
             # immutable cohort; do not re-encode or advance its receipt.
             if self._network_upload_credits and self._demand_admission:
                 local.needs_credit = True
+                if codec=="raw" and isinstance(body,LocalTrajectoryParts):
+                    # The receipt identifies the decoded immutable cohort,
+                    # not the compression format. A slow raw upload can time
+                    # out repeatedly after link conditions change. Retry the
+                    # exact same frame compressed, without a new receipt.
+                    retry_codec = next((c for c in self._network_codecs if c!="raw"),"zlib")
+                    retry_started = time.perf_counter()
+                    retry_body = compress_trajectory_parts(body,retry_codec)
+                    if len(retry_body)<=wan.MAX_COMPRESSED_PAYLOAD_BYTES:
+                        local.encoded_cohort = (payload,retry_body,False,size,encode_seconds,
+                            retry_codec,time.perf_counter()-retry_started,numeric)
             if raw:
                 local.encoding.raw_failed()
             raise
@@ -4528,6 +4546,7 @@ class BrokerClient:
                     local.encoding.observe_batch(_trajectory_step_count(payload["trajectories"]),
                                                  request_seconds,upload_headers)
                     local.needs_credit = upload_headers.get("X-Bees-Upload-Pressure")=="1"
+                    self._admission_pressure = local.needs_credit
                 else:
                     local.encoding.observe(raw,size,len(body),encode_seconds,time.perf_counter()-started)
             with self._encoding_lock:

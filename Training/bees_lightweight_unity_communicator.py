@@ -335,7 +335,7 @@ class _SharedArenaObservations:
             return tuple(data for _,data in self.rows)
         return None
 
-    def unpack(self, memory, boundary, store=None, identity=None):
+    def unpack(self, memory, boundary, store=None, identity=None, *, retained_only=False):
         import numpy as np
         if memory is None:
             raise RuntimeError("Shared observation arrived without its player mapping.")
@@ -346,8 +346,16 @@ class _SharedArenaObservations:
             if store is not None:
                 retained = store.retain_dense(identity,_PackedArenaObservations.WIDTH,parts)
                 return _RetainedObservationBatch(retained),retained
-            # Preserve the collector's vendor DecisionSteps contract and
-            # retain PPO blocks directly from the original dense rows.
+            if retained_only:
+                # CPU prepared collectors consume the retained block rows.
+                # Never allocate a dense wave solely to discard it in inference.
+                retained = []
+                for part in parts:
+                    if not np.isfinite(part).all():
+                        raise ValueError("Nonfinite mapped arena observation.")
+                    retained.extend(CollectorBlockObservation.pack_rows(part))
+                return _RetainedObservationBatch(retained),retained
+            # Preserve the vendor DecisionSteps contract for legacy callers.
             dense = np.concatenate(parts,axis=0) if len(parts)>1 else parts[0].copy()
             if not np.isfinite(dense).all():
                 raise ValueError("Nonfinite mapped arena observation.")
@@ -387,8 +395,8 @@ class _SharedArenaObservations:
                     retained.extend(store.retain(identity,_PackedArenaObservations.WIDTH,sources))
             return _RetainedObservationBatch(retained),retained
         packed=_PackedArenaObservations.from_rows(rows)
-        if references and all((kind=="compact" and bytes(data[:4])==b"BBO2")
-                              or kind=="dense" for kind,data in rows):
+        if retained_only or (references and all((kind=="compact" and bytes(data[:4])==b"BBO2")
+                              or kind=="dense" for kind,data in rows)):
             retained=packed.retained()
             return _RetainedObservationBatch(retained),retained
         return packed.unpack()
@@ -418,7 +426,8 @@ def _restore_arena_observations(payload, memory=None, boundary=None, inference_o
                                 retained.extend(producer.producer_row(data) for _,data in rows)
                             else:
                                 _,fallback = _SharedArenaObservations(rows).unpack(
-                                    memory,boundary,store if behavior in stored_behaviors else None,identity)
+                                    memory,boundary,store if behavior in stored_behaviors else None,identity,
+                                    retained_only=True)
                                 retained.extend(fallback)
                         steps.obs[index] = _RetainedObservationBatch(retained)
                         packed[index] = retained
@@ -430,7 +439,7 @@ def _restore_arena_observations(payload, memory=None, boundary=None, inference_o
                     else:
                         steps.obs[index], packed[index] = matrix.unpack(
                             memory,boundary,store if behavior in stored_behaviors else None,
-                            identity)
+                            identity,retained_only=behavior in retained_behaviors)
                     if steps is decision and len(steps.obs)==1 and references:
                         steps._bees_mapped_observations = (
                             memory.path.name,boundary.arena,references)
