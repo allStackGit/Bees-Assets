@@ -6335,7 +6335,7 @@ class ExperimentHub {
                 const distributedLearner=
                     job.project_id==='courier'&&job.distributed_courier_managed===true||
                     job.project_id==='tinybrains'&&job.distributed_rollout_managed===true;
-                const groupStillReady=!distributedLearner||
+                const groupStillReady=!(distributedLearner||job.project_id==='bees_rollout')||
                     nativeStartReadiness(snapshot,{...job,status:'waiting_adapter'}).eligible;
                 const automationValid=!job.automation_start_session_id||
                     (this.automation.enabled&&
@@ -8427,6 +8427,32 @@ class ExperimentHub {
                     plan.agent_instances[job.assigned_machine_id])) {
                 halt('disarmed','An authenticated GPU machine agent was replaced; fresh operator approval is required.');
                 continue;
+            }
+            // The explicit GPU group approval covers the existing bounded
+            // Linux per-lease proof. Do not require another manual click on
+            // every remote worker or silently retry a failed qualification.
+            if(plan.gpu_approval&&members[0]?.project_id==='bees_native'&&
+                members.slice(1).every(job=>job.project_id==='bees_rollout')) {
+                let failedProof=null;
+                for(const job of members) {
+                    if(!job.resources?.gpu_count)continue;
+                    const host=snapshot.machines.find(m=>m.id===job.assigned_machine_id);
+                    if(host?.agent_platform!=='linux'||
+                        job.project_id==='bees_native'&&host.design_catalog?.bees_native?.docker_gpu_start===true)continue;
+                    const proof=job.gpu_qualification;
+                    if(proof?.lease_id===job.lease_id) {
+                        if(proof.current||proof.status==='requested'&&!proof.automation_paused)continue;
+                        failedProof=job;break;
+                    }
+                    const lease=snapshot.reservations.find(l=>l.id===job.lease_id);
+                    if(!gpuProbeBlock(job,lease,host))
+                        this.requestGpuQualification({job_id:job.id,confirm_qualify:true});
+                }
+                if(failedProof) {
+                    halt('needs_review','GPU qualification needs review on '+failedProof.assigned_machine_id+': '+
+                        String(failedProof.gpu_qualification?.diagnostic||failedProof.gpu_qualification?.status||'stale proof').slice(0,140));
+                    continue;
+                }
             }
             if(!members.every(job=>nativeStartReadiness(snapshot,job).eligible))
                 continue;
