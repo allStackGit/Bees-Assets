@@ -526,6 +526,25 @@ function createAdminServer(hub,{frontend,dataRoot,releases=null,runtime=null,
                 return sendFile(res,assets.beesUi,'text/javascript; charset=utf-8');
             if(req.method==='GET'&&route==='/experiment-hub-library.js')
                 return sendFile(res,assets.libraryUi,'text/javascript; charset=utf-8');
+            if(req.method==='GET'&&['/api/hub/bees-worker/linux','/api/hub/bees-worker/windows'].includes(route)) {
+                const ip=activeTailnetAddress(process.env.EXPERIMENT_HUB_AGENT_TAILNET_IP);
+                const windows=route.endsWith('/windows');
+                const file=windows?'experiment_hub_worker_install.cmd':'experiment_hub_worker_install.sh';
+                const source=fs.readFileSync(path.join(__dirname,file),'utf8');
+                const replacements=windows?
+                    [["[switch]$Bees,","[switch]$Bees=$true,"],["'100.97.43.98'","'"+ip+"'"]]:
+                    [['BOOT_PROJECTS=""','BOOT_PROJECTS="bees"'],['HUB_IP="100.97.43.98"','HUB_IP="'+ip+'"']];
+                let script=source;
+                for(const [before,after] of replacements) {
+                    if(script.split(before).length!==2)throw Error('Worker installer template does not match this coordinator.');
+                    script=script.replace(before,after);
+                }
+                const data=Buffer.from(script,'utf8');
+                res.writeHead(200,{'Content-Type':'application/octet-stream',
+                    'Content-Disposition':'attachment; filename="bees-worker.'+(windows?'cmd':'sh')+'"',
+                    'Content-Length':data.length,'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});
+                return res.end(data);
+            }
             if(req.method==='GET'&&route==='/api/hub/software/version') {
                 const candidate=releases?.workerSourceCommit||
                     releases?.latest?.worker?.source_commit;

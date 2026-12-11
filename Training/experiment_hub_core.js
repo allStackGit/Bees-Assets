@@ -2799,14 +2799,16 @@ class ExperimentHub {
         if(!object(value)||value.confirm_install!==true||
             !ID.test(String(value.machine_id||''))||
             !Array.isArray(value.projects)||value.projects.length<1||
-            value.projects.length>2||
-            value.projects.some(p=>!['tinybrains','courier'].includes(p))||
+            value.projects.length>3||
+            value.projects.some(p=>!['tinybrains','courier','bees'].includes(p))||
             new Set(value.projects).size!==value.projects.length)
-            throw Error('Choose one or two approved simulation releases and confirm installation.');
+            throw Error('Choose approved simulation releases and confirm installation.');
         const machine=this.snapshot().machines.find(m=>m.id===value.machine_id);
         if(!machine||machine.status!=='connected'||machine.agent_enrolled!==true||
             machine.local_executor_enabled!==true)
             throw Error('Simulation installation needs a connected enrolled native worker.');
+        if(value.projects.includes('bees')&&machine.installed_projects?.includes('bees_native'))
+            throw Error('Do not replace the locally managed Bees learner with a remote actor.');
         const next=copy(this.state);
         next.machine_software_requests=next.machine_software_requests||{};
         const projects=new Set(next.machine_software_requests[value.machine_id]||[]);
@@ -6500,7 +6502,9 @@ class ExperimentHub {
             }:g;
         });
         const next=copy(this.state);
-        next.machines.find(m=>m.id===machine.id).gpus=retained;
+        const target=next.machines.find(m=>m.id===machine.id);
+        target.gpus=retained;
+        target.bees_gpu_inventory_initialized=true;
         this.commit(next);
         return {machine_id:machine.id,gpus:copy(retained)};
     }
@@ -7058,6 +7062,20 @@ class ExperimentHub {
         this.agentReports.set(machine.id,{
             ...report,instance_id:instance||null,received_ms:received,
         });
+        // Initialize GPU admission only on a new, explicitly Bees-enrolled worker.
+        // Existing/manual budgets and explicit empty bindings are never replaced.
+        if(machine.bootstrap_projects?.includes('bees')&&
+            !machine.bees_gpu_inventory_initialized&&!machine.gpus?.length&&
+            report.native_preflight_passed===true&&report.gpu_projects?.includes('bees_rollout')&&
+            report.gpu_devices.length>0) {
+            const next=copy(this.state);
+            const target=next.machines.find(m=>m.id===machine.id);
+            target.gpus=configuredGpus(report.gpu_devices.map((gpu,index)=>({
+                id:'gpu'+index,pci_address:gpu.pci_address,vram_mb:gpu.vram_mb,
+            })),true);
+            target.bees_gpu_inventory_initialized=true;
+            this.commit(next);
+        }
         if(this.updateRecovery.has(machine.id)&&
             report.local_executor===true&&report.native_preflight_passed===true) {
             if(this.automation.enabled&&

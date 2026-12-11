@@ -10166,11 +10166,23 @@ document.addEventListener('DOMContentLoaded', () => {
             status.append(recordHeading(m.status==='connected'?'Connected':m.status),
                 ...(overClaimed?[Object.assign(document.createElement('span'),{
                     className:'hub-secondary',textContent:'Claims exceed reported capacity'})]:[]));
-            const names=[...new Set([...Object.keys(active),...Object.keys(reports)])];
+            const names=[...new Set([...Object.keys(active),...Object.keys(reports),
+                ...(state.machine_software_requests?.[m.id]||[]),...(m.bootstrap_projects||[])])];
+            if(m.installed_projects?.includes('bees_rollout')) {
+                const catalog=m.design_catalog?.bees_rollout;
+                const learner=state.machines.find(other=>other.id===catalog?.wan_target_machine_id)?.design_catalog?.bees_native;
+                const compatible=learner&&['wan_release_sha256','runtime_version','trainer_sha256','wan_key_fingerprint']
+                    .every(key=>catalog[key]===learner[key]);
+                const ready=m.status==='connected'&&m.native_preflight_passed===true&&
+                    m.software_update_blocked!==true&&catalog?.activation_status==='active'&&compatible;
+                status.append(Object.assign(document.createElement('div'),{className:'hub-secondary',
+                    textContent:ready?'Bees actor qualified; matching learner release':
+                        'Bees actor installed; awaiting matching release or native qualification'}));
+            }
             for(const name of names) {
                 const report=reports[name];
                 const installed=active[name]||(report?.status==='active'?report:null);
-                const latest=releases?.components?.[name];
+                const latest=name==='bees'?releases?.bees_platforms?.[m.agent_platform]:releases?.components?.[name];
                 const problem=releases?.errors?.[name];
                 const matches=installed&&latest&&installed.version===latest.version&&
                     installed.sha256===latest.sha256;
@@ -10367,12 +10379,13 @@ document.addEventListener('DOMContentLoaded', () => {
                 // Software installation is an independent, authenticated
                 // machine action; no job is launched by this button.
                 const requested=new Set(state.machine_software_requests?.[m.id]||[]);
-                for(const project of ['tinybrains','courier']) {
+                for(const project of ['tinybrains','courier','bees']) {
+                    if(project==='bees'&&m.installed_projects?.includes('bees_native'))continue;
                     const installed=(m.installed_projects||[]).includes(
-                        project==='tinybrains'?'tinybrains_rollout':'courier_lineage');
+                        {tinybrains:'tinybrains_rollout',courier:'courier_lineage',bees:'bees_rollout'}[project]);
                     const already=requested.has(project);
                     if(!installed&&!already)
-                        actions.append(button('Install '+(project==='tinybrains'?'TinyBrains':'Courier'),async()=>{
+                        actions.append(button('Install '+({tinybrains:'TinyBrains',courier:'Courier',bees:'Bees Unity'}[project]),async()=>{
                             try{
                                 await action('hub/machines/install',{
                                     machine_id:m.id,projects:[project],confirm_install:true,

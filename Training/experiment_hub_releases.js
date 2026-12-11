@@ -32,7 +32,7 @@ async function workerChangedPaths(repo,base,head) {
 // code. Unknown runtime modules are conservatively shared between processes.
 const COORDINATOR_ONLY=new Set([
     'experiment_hub_standalone.js','experiment_hub_core.js',
-    'experiment_hub_admin.js','experiment_hub_releases.js',
+    'experiment_hub_admin.js','experiment_hub_releases.js','experiment_hub_bees_publication.js',
     'experiment_hub_local_services.js','experiment_hub_job_export.js',
     'experiment_hub_curriculum_opponents.js',
     'experiment_hub_history.js','experiment_hub_evaluation_history.js',
