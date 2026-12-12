@@ -16,7 +16,6 @@ import math
 import os
 from pathlib import Path
 import re
-import shutil
 import tempfile
 from functools import lru_cache
 
@@ -262,6 +261,55 @@ def source_campaign_obstacle_layout(
     return layout, next_id, source_map
 
 
+def apply_source_campaign_starting_positions(scene: dict) -> None:
+    """Resolve persisted LevelOptions homes against the checked-in map data."""
+    mission_id = scene.get("source_level_options_id")
+    if type(mission_id) is not int or not 0 <= mission_id < 12:
+        return
+    levels = load_original_campaign_levels()
+    source_level = levels[mission_id]
+    map_index = source_level["MapIndex"]
+    maps_path = (Path(__file__).resolve().parents[1] / "assets" /
+                 "unity-freeplay-maps.json")
+    maps = json.loads(maps_path.read_text(encoding="utf-8"))
+    if not 0 <= map_index < len(maps):
+        raise ValueError("Original campaign starting positions have no source map")
+    source_map = maps[map_index]
+    context = scene.get("targeting_context")
+    player_side = context.get("user_side") if isinstance(context, dict) else None
+    if player_side not in (1, 2):
+        raise ValueError("Original campaign starting positions lack the source player side")
+    ai_side = 3 - player_side
+    homes = [None, None]
+    homes[player_side - 1] = source_map.get("player_home")
+    homes[ai_side - 1] = source_map.get("ai_home")
+    captured_homes = scene.get("starting_positions")
+    for option_name, side in (("UserStartingPosition", player_side),
+                              ("AIStartingPosition", ai_side)):
+        option = source_level[option_name]
+        point = [option["x"], option["y"]]
+        # Titania II's setup moves the saved human squad after Level.Setup;
+        # its resulting position is produced by the native source staging pass.
+        if mission_id == 8 and option_name == "UserStartingPosition":
+            if (not isinstance(captured_homes, list) or len(captured_homes) != 2 or
+                    not isinstance(captured_homes[side - 1], dict)):
+                raise ValueError("Original Titania II has no captured source deployment anchor")
+            homes[side - 1] = [
+                captured_homes[side - 1].get("x"),
+                captured_homes[side - 1].get("y"),
+            ]
+            continue
+        if point != [0, 0]:
+            homes[side - 1] = point
+    if (any(not isinstance(home, list) or len(home) != 2 or
+            any(type(value) not in (int, float) or not math.isfinite(value)
+                for value in home) for home in homes)):
+        raise ValueError("Original campaign source map has invalid faction homes")
+    scene["starting_positions"] = [
+        {"x": home[0], "y": home[1]} for home in homes
+    ]
+
+
 def required_source(scene: dict) -> tuple[dict, list[float], list[float]]:
     if (not has_supported_full_physical_schema(scene) or
             scene.get("native_game_schema") is not None or
@@ -433,6 +481,8 @@ def native_game_run(
     is_original_campaign_mission = (
         type(source_mission) is int and 0 <= source_mission < 12
     )
+    if is_original_campaign_mission:
+        apply_source_campaign_starting_positions(scene)
     if (is_original_campaign_mission or
             "campaign_dialogue" not in contract or
             (source_mission == 3 and ("survival" not in contract or
@@ -1928,13 +1978,11 @@ def author(output: Path, source_path: Path, matrix_path: Path,
     with tempfile.TemporaryDirectory(prefix=f".{output.name}.original-", dir=output.parent) as temp:
         stage = Path(temp) / "completed"
         stage.mkdir()
-        shutil.copyfile(source_path, stage / "source-level.json")
+        atomic_json(stage / "source-level.json", scene)
         atomic_json(stage / "run.json", run)
         for path, identity in zip(originals, identities):
             if file_sha256(path) != originals_sha[str(identity)]:
                 raise ValueError("Native source Level, Stage or mission contract changed during authoring")
-        if file_sha256(stage / "source-level.json") != originals_sha[str(source_identity_path)]:
-            raise ValueError("Native physical scene changed during publication")
         receipt = {
             "schema_version": 1,
             "kind": "native_original_physical_mission_authored",
