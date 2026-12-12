@@ -78,6 +78,86 @@ def source_shooting_strategy_id(name: str) -> int:
     return strategies[name]
 
 
+def source_carrier_deck_configuration(configuration: dict) -> dict:
+    """Read the saved Unity deck capacity and source Carrier formation."""
+    values = {
+        key: configuration.get(key)
+        for key in ("CarrierSquadCount", "CarrierCarryDroneMax",
+                    "CarrierCarryStrikerMax")
+    }
+    if any(type(value) is not int or value < 0 or value > 4
+           for value in values.values()) or values["CarrierSquadCount"] < 1:
+        raise ValueError("Unity campaign Carrier deck configuration is invalid")
+    source = (ROOT / "Scripts/ConfigData.Gameplay.cs").read_text(
+        encoding="utf-8-sig",
+    )
+    ship_offset = re.search(
+        r"Vector2\s+ShipOffset\s*=\s*new Vector2\(\s*([\d.]+)\s*,\s*([\d.]+)\s*\)",
+        source,
+    )
+    fox = re.search(r"const\s+float\s+FOX\s*=\s*([\d.]+)", source)
+    foy = re.search(r"const\s+float\s+FOY\s*=\s*([\d.]+)", source)
+    offsets = re.search(
+        r"CarrierColumnFormationOffsets\s*=\s*\{(.*?)\};", source, re.S,
+    )
+    if (ship_offset is None or fox is None or foy is None or offsets is None or
+            re.sub(r"\s+", "", offsets.group(1)) !=
+            "ShipOffset*newVector2(-FOX,0),ShipOffset*newVector2(0,0),"
+            "ShipOffset*newVector2(-FOX,-FOY),ShipOffset*newVector2(0,-FOY),"):
+        raise ValueError("Unity Carrier child formation source has changed")
+    sx, sy = float(ship_offset.group(1)), float(ship_offset.group(2))
+    x, y = float(fox.group(1)), float(foy.group(1))
+    return {
+        **values,
+        "offsets": [[-sx * x, 0.0], [0.0, 0.0],
+                    [-sx * x, -sy * y], [0.0, -sy * y]],
+    }
+
+
+def source_carrier_archetype(hulls: dict, deck: dict, side: int) -> dict:
+    """Build an inert complete source deck for the common battle author."""
+    templates = {row["ship_type"]: row for row in hulls.get("ships", [])}
+    if any(kind not in templates for kind in (5, 8, 19)):
+        raise ValueError("native hull catalog lacks a complete Carrier family")
+    root = copy.deepcopy(templates[5])
+    root.update({"entity_id": 900000, "side": side, "position": [0.0, 0.0],
+                 "health": root["max_health"], "persistent_fleet": False})
+    children = []
+    squads = []
+    next_id = 900001
+    squad_id = 900001
+    for kind, setting in ((8, "CarrierCarryDroneMax"),
+                          (19, "CarrierCarryStrikerMax")):
+        for _ in range(deck["CarrierSquadCount"]):
+            members = []
+            for offset in deck["offsets"][:deck[setting]]:
+                ship = copy.deepcopy(templates[kind])
+                ship.update({
+                    "entity_id": next_id, "side": side,
+                    "position": list(offset), "health": ship["max_health"],
+                    "persistent_fleet": False, "is_carrier_ship": True,
+                })
+                if kind == 8:
+                    ship["drone_carrier_id"] = root["entity_id"]
+                else:
+                    ship["special"]["carrier_id"] = root["entity_id"]
+                children.append(ship)
+                members.append(next_id)
+                next_id += 1
+            if members:
+                squads.append({
+                    "item_id": squad_id, "side": side, "members": members,
+                    "user_controlled": False, "can_accept_input": False,
+                    "is_carrier_squad": True,
+                })
+                squad_id += 1
+    return {
+        "native_game_schema": 1, "bee_side": 1, "human_side": 2,
+        "ships": [], "squads": [], "fleet_templates": [root, *children],
+        "fleet_template_squads": squads,
+    }
+
+
 def uranus_three_barge_squad(save_directory: Path, scene: dict) -> dict:
     """Materialize Uranus III's source-created persistent three-Barge squad."""
     source = (ROOT / "Scripts/Levels/Level.Campaign.Uranus3.cs").read_text(
@@ -535,11 +615,11 @@ def author_human_campaign_fleet(output: Path, source_run: Path, seed: int,
         )
     for saved_index, saved in enumerate(selected):
         members = [member for member in saved["ships"] if member["is_dead"] is False]
-        if not members or any(member["ship_type"] in (5, 8, 19)
+        if not members or any(member["ship_type"] in (8, 19)
                               for member in members):
             raise ValueError(
-                "source campaign fleet authoring requires living squads without "
-                "Carrier hulls"
+                "source campaign Carrier children cannot be saved as standalone "
+                "FleetShips"
             )
         for member in members:
             kind = member["ship_type"]
@@ -697,6 +777,13 @@ def author_human_campaign_fleet(output: Path, source_run: Path, seed: int,
         args.ship_identity_base = 1_000_000
         args.map_borders = borders
         args.archetype_scenes.append(hull_scene_path)
+        if 5 in counts_by_type:
+            carrier_scene_path = temporary_path / "campaign-carrier-family.scene.json"
+            carrier_scene_path.write_text(json.dumps(source_carrier_archetype(
+                hull_catalog, source_context["carrier_deck_configuration"],
+                human_side,
+            )), encoding="utf-8")
+            args.archetype_scenes.append(carrier_scene_path)
         args.authored_ship_positions = {
             source_context["human_side"]: positions_by_type,
         }
@@ -733,12 +820,18 @@ def author_human_campaign_fleet(output: Path, source_run: Path, seed: int,
                ship["ship_type"] == kind]
         for kind in counts_by_type
     }
+    carrier_children = [
+        ship for ship in scene["ships"]
+        if ship["side"] == source_context["human_side"] and
+        battle.carrier_parent_id(ship) is not None
+    ]
     authored = [squad for squad in scene["squads"]
-                if squad["side"] == source_context["human_side"]]
+                if squad["side"] == source_context["human_side"] and
+                not squad.get("is_carrier_squad")]
     if sum(len(rows) for rows in remaining_by_type.values()) + sum(
             1 for ship in scene["ships"]
             if ship["side"] == 3 - source_context["human_side"]
-    ) != len(scene["ships"]):
+    ) + len(carrier_children) != len(scene["ships"]):
         raise ValueError("native campaign fleet author created an unexpected opposing ship")
     objective_ship = None
     objective_squad = None
@@ -762,6 +855,7 @@ def author_human_campaign_fleet(output: Path, source_run: Path, seed: int,
     next_squad_id = max((squad["item_id"] for squad in scene["squads"]),
                         default=0) + 1
     output_squads = []
+    carrier_owner_by_id = {}
     for index, saved in enumerate(selected):
         members = [member for member in saved["ships"] if member["is_dead"] is False]
         ships = []
@@ -804,9 +898,33 @@ def author_human_campaign_fleet(output: Path, source_run: Path, seed: int,
                 ship["position"][axis] - center[axis] for axis in (0, 1)
             ]
         output_squads.append(squad)
+        for ship in ships:
+            if ship["ship_type"] == 5:
+                carrier_owner_by_id[ship["entity_id"]] = saved
 
     if any(remaining_by_type.values()):
         raise ValueError("native author left unassigned campaign FleetShips")
+    for squad in scene["squads"]:
+        if squad["side"] != source_context["human_side"] or not squad.get(
+                "is_carrier_squad"):
+            continue
+        members = [ship for ship in carrier_children
+                   if ship["entity_id"] in squad["members"]]
+        parents = {battle.carrier_parent_id(ship) for ship in members}
+        if len(parents) != 1 or None in parents:
+            raise ValueError("native Carrier child squad has an invalid parent")
+        saved = carrier_owner_by_id.get(next(iter(parents)))
+        if saved is None:
+            raise ValueError("native Carrier child squad has no saved Carrier owner")
+        squad["shooting_strategy_id"] = source_shooting_strategy_id(
+            saved["shooting_strategy"],
+        )
+        squad["user_controlled"] = True
+        squad["can_accept_input"] = True
+        squad["cease_fire"] = saved["cease_fire"]
+        squad["should_chase"] = saved["should_chase"]
+        squad.pop("saved_squad_id", None)
+        output_squads.append(squad)
     if objective_ship is not None:
         objective_ship["persistent_fleet"] = False
         objective_ship.pop("fleet_ship_id", None)
@@ -1010,6 +1128,11 @@ def campaign_inputs(save_directory: Path, map_index: int, mission_id: int = 0,
             f"source campaign selection references missing SavedSquad IDs: {missing}"
         )
     selected = [by_id[saved_id] for saved_id in selected_ids]
+    if any(member["ship_type"] == 5 and member["is_dead"] is False
+           for saved in selected for member in saved["ships"]):
+        scene["carrier_deck_configuration"] = source_carrier_deck_configuration(
+            configuration,
+        )
     if mission_id == 0:
         expected = ((18, human_side), (14, 3 - human_side), (13, human_side))
         for saved, (expected_type, expected_side) in zip(selected, expected):
