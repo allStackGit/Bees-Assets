@@ -740,6 +740,7 @@ async function main(argv=process.argv.slice(2)) {
     async function releaseCycle() {
         if(closing||releaseBusy)return;
         releaseBusy=true;
+        let deferredForLocalOperations=false;
         try {
             await releases.refresh();
             if(tailnet)await releases.refreshBees(hub);
@@ -863,7 +864,20 @@ async function main(argv=process.argv.slice(2)) {
             // checkout or restarting services is not. Serialise activation
             // with every local evaluator administration request.
             if(localOperations.active>0) {
-                frontend.activationReason='Activation deferred while local evaluator administration is in progress.';
+                frontend.activationReason='Activation deferred while local administration is in progress.';
+                if(frontend.backendPending||frontend.agentPending||simulationSourcePending||
+                    (candidate&&candidate!==releases.bootVersions.worker)) {
+                    // Let existing requests and evaluator reconciliation finish,
+                    // but do not let another automatic reconciliation seize
+                    // the idle boundary before the pending release can activate.
+                    deferredForLocalOperations=true;
+                    if(!localOperations.activationWaiting&&!followupTimer)
+                        followupTimer=setTimeout(()=>{
+                            followupTimer=null;
+                            void releaseCycle();
+                        },20000);
+                    localOperations.activationWaiting=true;
+                }
                 return;
             }
             localOperations.activating=true;
@@ -965,6 +979,7 @@ async function main(argv=process.argv.slice(2)) {
         }finally {
             hub.softwareMaintenance=false;
             localOperations.activating=false;
+            if(!deferredForLocalOperations)localOperations.activationWaiting=false;
             releaseBusy=false;
         }
     }
@@ -977,7 +992,8 @@ async function main(argv=process.argv.slice(2)) {
             hub.noteExpiredAgents();
             // Required evaluators follow each authorized job's frozen
             // schedule. Keep service changes serialized with Hub activation.
-            if(!closing&&!localOperations.activating&&!localOperations.active) {
+            if(!closing&&!localOperations.activating&&!localOperations.activationWaiting&&
+                !localOperations.active) {
                 localOperations.active++;
                 void localServices.ensureJobEvaluationSchedules(hub)
                     .catch(error=>console.warn('[hub-evaluations] Scheduler reconciliation: '+

@@ -1360,11 +1360,16 @@ function validateBeesContinuation(parent,frozen,machines=[]) {
         }else {
             const owner=machines.find(machine=>machine.id===parent.assigned_machine_id);
             const entry=owner?.design_catalog?.bees_native;
-            if(!checkpointContinuationComplete(parent)||!parent.capacity_released_at||
-                !(frozen.local_collectors>0)||owner?.status!=='connected'||
-                entry?.runtime_version!==frozen.runtime_version||
-                entry.wan_to_local_continuation!==true)
-                throw Error('WAN-to-local continuation requires a released verified checkpoint and an updated compatible learner with local collectors on the original machine.');
+            if(!checkpointContinuationComplete(parent)||!parent.capacity_released_at)
+                throw Error('WAN-to-local continuation requires a verified checkpoint and released learner capacity.');
+            if(!(frozen.local_collectors>0))
+                throw Error('WAN-to-local continuation requires isolated local collectors; select automatic or 1–8 local collector processes.');
+            if(owner?.status!=='connected')
+                throw Error('Reconnect the original Bees learner '+parent.assigned_machine_id+' before resuming locally.');
+            if(entry?.wan_to_local_continuation!==true)
+                throw Error('The installed Bees learner on '+owner.id+' does not support WAN-to-local continuation yet. Use Pull & rebuild to install and activate the current Bees runtime, then retry.');
+            if(entry.runtime_version!==frozen.runtime_version)
+                throw Error('WAN-to-local continuation requires the current installed runtime on '+owner.id+'. Rebind the Design or confirm the current runtime in Train.');
         }
     }
     for(const key of ['trainer_sha256','seed']) {
@@ -9606,6 +9611,36 @@ class ExperimentHub {
             frozen.training_stage='full_multiplayer';
         requireCourierTrainingPin(project.id,frozen);
         const resources = resourceRequest(value.resources);
+        if(project.id==='bees_native'&&value.use_current_bees_runtime===true) {
+            // Explicit local continuation of a WAN checkpoint. Rebind only
+            // immutable execution pins, never optimizer or curriculum settings.
+            const parent=next.jobs.find(job=>job.id===value.continuation_of_job_id);
+            if(internalBeesGroup||frozen.wan_actors>0||parent?.project_id!=='bees_native'||
+                !(parent.frozen_parameters?.wan_actors>0)||
+                !checkpointContinuationComplete(parent)||!parent.capacity_released_at)
+                throw Error('Select a released, verified Bees WAN checkpoint to resume locally.');
+            const owner=this.snapshot().machines.find(machine=>machine.id===parent.assigned_machine_id);
+            const entry=owner?.design_catalog?.bees_native;
+            if(owner?.status!=='connected')
+                throw Error('Reconnect the original Bees learner '+parent.assigned_machine_id+' before resuming locally.');
+            if(entry?.wan_to_local_continuation!==true||
+                (entry.activation_status&&entry.activation_status!=='active'))
+                throw Error('The installed Bees learner on '+owner.id+' needs a current active runtime. Use Pull & rebuild, then retry the local continuation.');
+            if(entry.trainer_sha256!==parent.frozen_parameters.trainer_sha256||
+                entry.trainer_sha256!==frozen.trainer_sha256||
+                !entry.compatible_opponent_runtimes?.includes(parent.frozen_parameters.runtime_version))
+                throw Error('The installed Bees learner is not checkpoint-compatible with the selected Design and predecessor.');
+            for(const key of ['worker_sha256','worker_payload_sha256','runtime_version',
+                'wan_release_sha256','wan_key_fingerprint']) {
+                if(entry[key]===undefined)delete frozen[key];
+                else frozen[key]=entry[key];
+            }
+            if(frozen.local_collectors===undefined||frozen.local_collectors===0)
+                frozen.local_collectors=-1;
+            if(frozen.inference_device===undefined||
+                (resources.gpu_count===2&&frozen.inference_device!=='separate'))
+                frozen.inference_device='auto';
+        }
         if(project.id==='bees_native')Object.assign(frozen,resolveBeesResources(frozen,resources,
             next.jobs,value.machine_id??null));
         validateBeesNativeDefinition(project.id,frozen,resources);

@@ -12515,6 +12515,7 @@ document.addEventListener('DOMContentLoaded', () => {
             curriculumChoice.checked);
         const parent=state.jobs.find(j=>j.id===predecessor);
         const prequeue=Boolean(parent&&!parent.capacity_released_at);
+        const wanToLocal=project==='bees_native'&&parent?.frozen_parameters?.wan_actors>0;
         if(project==='tinybrains') {
             const parameters=selected.parameters;
             if(predecessor&&parameters.import_checkpoint!==undefined) {
@@ -12546,6 +12547,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     :'No staged curriculum. This run uses the saved fixed environment overrides.\n\n'
             :'';
         if(!confirm(newLineageWarning(predecessor,selected.parameters)+environmentWarning+
+            (wanToLocal?'Resume on the original learner without remote actors using its current compatible installed runtime. Enable automatic local collectors if none are configured; two reserved GPUs use separate inference. Training settings and checkpoint lineage remain pinned.\n\n':'')+
             'Freeze '+selected.name+' revision '+selected.revision+
             ($('hub-job-run-name').value.trim()
                 ?' as run "'+$('hub-job-run-name').value.trim()+'"':'')+
@@ -12566,6 +12568,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 // [] explicitly suppresses inherited defaults for this job.
                 metric_selection:metrics,
                 ...(predecessor?{continuation_of_job_id:predecessor}:{}),
+                ...(wanToLocal?{use_current_bees_runtime:true}:{}),
                 ...(curriculum?{continuation_mode:'curriculum'}:{}),
             });
             $('hub-job-run-name').value='';
