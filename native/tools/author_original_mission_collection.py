@@ -104,9 +104,6 @@ def load_manifest(path: Path) -> dict:
                 ("deferred_hivemind" in mission and
                  type(mission["deferred_hivemind"]) is not bool)):
             raise ValueError(f"Original mission {index} lacks a required physical source or has unknown fields")
-    if "physics_matrix" not in manifest and any(
-            "source" in mission for mission in manifest["missions"]):
-        raise ValueError("Direct Unity scene sources require a source Physics2D matrix")
     if "stock_freeplay" in manifest:
         stock = manifest["stock_freeplay"]
         if (not isinstance(stock, dict) or
@@ -384,8 +381,23 @@ def author_collection(source_manifest: Path, destination: Path,
         collision_matrix = absolute(configuration["physics_matrix"])
     elif captured_matrix is not None:
         collision_matrix = captured_matrix
+    elif all(
+            json.loads(row.scene.read_text(encoding="utf-8-sig")).get(
+                "native_game_schema"
+            ) == 1
+            for row in source_inputs):
+        # Native game sources use the repository's original shared Unity
+        # Physics2D layer matrix. Keep this source beside the native game
+        # assets so a code/database-authored campaign does not need an
+        # unrelated Unity capture bundle just to recover global Stage data.
+        collision_matrix = (
+            Path(__file__).resolve().parents[1] / "assets" /
+            "unity-physics-matrix.json"
+        ).resolve(strict=True)
     else:
-        raise ValueError("Original mission collection has no source Physics2D matrix")
+        raise ValueError(
+            "Original Unity physical captures require their source Physics2D matrix"
+        )
     collision_matrix_sha = file_sha256(collision_matrix)
     stage_palette_sources = []
     source_campaign_palette = (original_campaign_options is not None)
