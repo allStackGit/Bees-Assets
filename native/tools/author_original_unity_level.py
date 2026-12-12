@@ -3170,6 +3170,9 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
         for ship in scene.get("ships", []):
             if ship.get("side") == player_side:
                 dialogue["speaker_mask"] |= officer_bits.get(ship.get("ship_type"), 0)
+        dialogue["reinforcements"] = _source_pluto_evacuation_waves(
+            scene, player_side,
+        )
         kind = "pluto_evacuation"
     elif mission_id == 6:
         # The source ending checks persistent CurrentShips ownership. This
