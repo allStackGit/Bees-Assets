@@ -246,7 +246,8 @@ def titania_beenoculars_waves_match_source(scene: dict, level: dict) -> bool:
         225: [16, 15], 315: [21, 22],
         390: [16, 15], 405: [14, 22],
     }
-    expected.update(load_titania_beenoculars_waves())
+    opening_source_types, source_timed_waves = load_titania_beenoculars_waves()
+    expected.update(source_timed_waves)
     waves = level.get("reinforcements")
     if not isinstance(waves, list):
         return False
@@ -312,7 +313,7 @@ def titania_beenoculars_waves_match_source(scene: dict, level: dict) -> bool:
     )
     return (opening_types is not None and
             len(opening_types) == len(set(opening_types)) and
-            set(opening_types).issubset({14, 15, 16, 21}) and
+            set(opening_types) == set(opening_source_types) and
             all(source_types_in_order(by_second.get(second, []), types)
                 for second, types in expected.items()))
 

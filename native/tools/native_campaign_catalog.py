@@ -252,8 +252,10 @@ def load_pluto_reinforcement_wave() -> tuple[
     return tuple(formations), (float(route.group(1)), float(route.group(2)))
 
 
-def load_titania_beenoculars_waves() -> dict[int, tuple[int, ...]]:
-    """Read Titania II's five authored timer waves and ship classes."""
+def load_titania_beenoculars_waves() -> tuple[
+    tuple[int, ...], dict[int, tuple[int, ...]]
+]:
+    """Read Titania II's opening fleets and five timed waves from source."""
     root = Path(__file__).resolve().parents[2]
     setup_path = root / "Scripts/Levels/Titania2Beenoculars.cs"
     type_path = root / "Scripts/ConfigData.Types.cs"
@@ -264,6 +266,16 @@ def load_titania_beenoculars_waves() -> dict[int, tuple[int, ...]]:
         raise ValueError("cannot read Titania Beenoculars reinforcement data") from error
     method = _csharp_method_body(setup, "Titania2BeenocularsCampaign")
     ship_types = _unity_ship_type_ids(type_source)
+    first_timer = re.search(r"ScaledTimer\s+wave1\s*=", method)
+    if first_timer is None:
+        raise ValueError("Titania Beenoculars source opening fleets are missing")
+    opening_names = re.findall(
+        r"GetSquadByComposition\s*\(\s*this\s*,\s*"
+        r"ConfigData\.ShipTypes\.(\w+)\s*,\s*\d+",
+        method[:first_timer.start()],
+    )
+    if len(opening_names) != 4 or any(name not in ship_types for name in opening_names):
+        raise ValueError("Titania Beenoculars source opening fleet composition is incomplete")
     timers = re.finditer(
         r"ScaledTimer\s+wave\d+\s*=\s*new\s+ScaledTimer\s*\(\s*"
         r"(\d+(?:\.\d+)?)f\s*,\s*\(\)\s*=>\s*\{", method,
@@ -284,7 +296,7 @@ def load_titania_beenoculars_waves() -> dict[int, tuple[int, ...]]:
         waves[due] = tuple(ship_types[name] for name in names)
     if len(waves) != 5:
         raise ValueError("Titania Beenoculars source must define five timer waves")
-    return waves
+    return tuple(ship_types[name] for name in opening_names), waves
 
 
 def load_uranus_new_threat_reinforcement_wave() -> tuple[
