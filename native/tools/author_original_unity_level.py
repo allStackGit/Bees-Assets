@@ -73,6 +73,70 @@ def is_int(value: object, minimum: int, maximum: int) -> bool:
     return type(value) is int and minimum <= value <= maximum
 
 
+def _campaign_default_progress() -> dict:
+    """Read Unity's untouched-profile JSON instead of duplicating its defaults."""
+    source = (Path(__file__).resolve().parents[2] /
+              "Scripts/Data/UserProgressData.cs").read_text(encoding="utf-8-sig")
+    assignment = re.search(r"defaultJsonData\s*=\s*(.*?);", source, re.DOTALL)
+    if assignment is None:
+        raise ValueError("Unity default user progress is unavailable")
+    literals = re.findall(r'"((?:\\.|[^"\\])*)"', assignment.group(1))
+    if not literals:
+        raise ValueError("Unity default user progress has no JSON literal")
+    try:
+        payload = "".join(json.loads(f'"{literal}"') for literal in literals)
+        progress = json.loads(payload)
+    except (json.JSONDecodeError, TypeError) as error:
+        raise ValueError("Unity default user progress is malformed") from error
+    if not isinstance(progress, dict):
+        raise ValueError("Unity default user progress must be an object")
+    return progress
+
+
+def _campaign_default_fleet(
+    starting_settings: dict, progress: dict, include_general_fleet: bool,
+) -> list[dict]:
+    """Recreate default FleetData allocation order from Unity settings and IDs."""
+    if not isinstance(starting_settings, dict):
+        raise ValueError("First-run campaign bootstrap requires starting settings")
+    display_types = _source_ship_stat_type_values()
+    fleet_id = progress.get("FleetId")
+    if not is_int(fleet_id, 0, (1 << 31) - 1):
+        raise ValueError("First-run campaign FleetId is invalid")
+
+    def entries(key: str) -> list[tuple[int, int]]:
+        values = starting_settings.get(key)
+        if not isinstance(values, list):
+            raise ValueError(f"Unity {key} are unavailable")
+        parsed = []
+        seen = set()
+        for value in values:
+            if (not isinstance(value, dict) or len(value) != 1):
+                raise ValueError(f"Unity {key} contain an invalid ship count")
+            name, count = next(iter(value.items()))
+            if (name not in display_types or name in seen or
+                    not is_int(count, 0, CAMPAIGN_SAVE_RECORD_LIMIT)):
+                raise ValueError(f"Unity {key} contain an unsupported ship count")
+            seen.add(name)
+            parsed.append((display_types[name], count))
+        return parsed
+
+    rows = []
+    # FleetData for FreePlay is initialized before Campaign and consumes the
+    # same UserProgressData allocator, even though those rows are in another file.
+    if include_general_fleet:
+        for key in ("HumanStartingShips", "BeeStartingShips"):
+            for _, count in entries(key):
+                fleet_id += count
+    for key in ("HumanCampaignStartingShips", "BeeCampaignStartingShips"):
+        for ship_type, count in entries(key):
+            for _ in range(count):
+                fleet_id += 1
+                rows.append({"i": fleet_id, "t": ship_type, "d": 0})
+    progress["FleetId"] = fleet_id
+    return rows
+
+
 def _campaign_first_run_saved_squads(
     progress: dict, fleet_rows: list[dict], player_side: int,
 ) -> list[dict]:
@@ -694,8 +758,10 @@ def campaign_database_roster(scene: dict, save_directory: Path) -> list[dict]:
         raise ValueError("Campaign LevelOptions data must be a JSON object")
     progress = (json.loads(payloads[progress_path].decode("utf-8-sig"))
                 if progress_path in payloads else None)
-    if starting_settings_path in payloads and not isinstance(
-            json.loads(payloads[starting_settings_path].decode("utf-8-sig")), dict):
+    has_saved_progress = progress is not None
+    starting_settings = (json.loads(payloads[starting_settings_path].decode("utf-8-sig"))
+                         if starting_settings_path in payloads else None)
+    if starting_settings is not None and not isinstance(starting_settings, dict):
         raise ValueError("Campaign starting settings must be a JSON object")
     source_configuration = None
     if configuration_path in payloads:
@@ -833,11 +899,27 @@ def campaign_database_roster(scene: dict, save_directory: Path) -> list[dict]:
     targeting_side = (targeting_context.get("user_side")
                       if isinstance(targeting_context, dict) else None)
     mission_id = scene.get("source_level_options_id")
-    if (not squads and type(mission_id) is int and 0 <= mission_id <= 3 and
+    first_run_campaign = (
+        not squads and type(mission_id) is int and 0 <= mission_id <= 3 and
+        (progress is None or (
             isinstance(progress, dict) and
             progress.get("HasStartedHumanCampaign") is False and
-            progress.get("CurrentHumanCampaignLevel") == 0 and
-            (configured_human_side in (1, 2) or targeting_side in (1, 2))):
+            progress.get("CurrentHumanCampaignLevel") == 0)) and
+            (configured_human_side in (1, 2) or targeting_side in (1, 2)))
+    if first_run_campaign:
+        if not has_saved_progress:
+            progress = _campaign_default_progress()
+        if not fleet:
+            fleet = _campaign_default_fleet(
+                starting_settings, progress, not has_saved_progress,
+            )
+        elif not has_saved_progress:
+            fleet_frontier = max(
+                (row.get("i", 0) for row in fleet if isinstance(row, dict)),
+                default=progress["FleetId"],
+            )
+            if is_int(fleet_frontier, progress["FleetId"], (1 << 63) - 1):
+                progress["FleetId"] = fleet_frontier
         player_side = (configured_human_side if configured_human_side in (1, 2)
                        else targeting_side)
         if player_side not in (1, 2):
