@@ -401,7 +401,12 @@ function hubBeesReadiness(machine,state,hubUpdate) {
             return result('red',component+' release: '+releases.errors[component]);
     }
     if(machine.software_update_blocked)return result('yellow','Software update in progress');
-    if(!pin)return result('yellow','Bees runtime installation pending');
+    if(!pin||!machine.installed_projects?.includes(local?'bees_native':'bees_rollout'))
+        return result('yellow','Bees runtime installation pending');
+    if(machine.agent_platform==='linux'&&(
+        machine.execution_capabilities?.cgroup_v2_detected!==true||
+        !['cpu','memory'].every(key=>machine.execution_capabilities?.cgroup_controllers?.includes(key))))
+        return result('red','Linux CPU/RAM isolation unavailable');
     if(pin.activation_status!=='active')return result('yellow','Unity activation '+(pin.activation_status||'unverified'));
     if(pin.selected_release_sha256&&pin.selected_release_sha256!==pin.wan_release_sha256)
         return result('yellow','Selected Unity build awaiting activation');
@@ -2598,6 +2603,9 @@ document.addEventListener('DOMContentLoaded', () => {
                 const machine_id=$('hub-bees-wan-learner').value;
                 if(!config||!machine_id)throw Error('Select a saved WAN learner and machine.');
                 const learner=wanLearnerSelection(config,machine_id);
+                if(['hub-bees-wan-learner-cpus','hub-bees-wan-learner-ram','hub-bees-wan-learner-gpus']
+                    .some(id=>String($(id).value).trim()===''))
+                    throw Error('Complete the missing learner resource allocation before starting.');
                 const actorCount=$('hub-bees-wan-actors').children.length;
                 if(actorCount<1||actorCount>64)throw Error('Add 1–64 remote actor rows for this job.');
                 if(!confirm(wanLineageConfirmation(config,learner)+'Automatically select and start '+actorCount+
