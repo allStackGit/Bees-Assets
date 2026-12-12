@@ -36,6 +36,9 @@ from native_campaign_catalog import (
 FULL_PHYSICAL_SOURCE_SCHEMA_MIN = 35
 SOURCE_CAMPAIGN_OPTIONS_SCHEMA_MIN = 72
 SOURCE_DERIVED_REINFORCEMENT_MISSIONS = (0, 1, 2, 3, 5, 7, 10, 11)
+CAMPAIGN_SAVE_FILE_LIMIT = 16 * 1024 * 1024
+CAMPAIGN_SAVE_MANIFEST_LIMIT = 8192
+CAMPAIGN_SAVE_RECORD_LIMIT = 32768
 _native_snapshot_source = (
     Path(__file__).resolve().parents[1] /
     "crates/bees-host/src/unity_scene_snapshot.rs"
@@ -91,22 +94,36 @@ def campaign_database_roster(scene: dict, save_directory: Path) -> list[dict]:
     if any(path.is_symlink() or not path.is_file() for path in paths):
         raise ValueError("Campaign save source must contain regular database files")
 
-    squads = json.loads(squad_path.read_text(encoding="utf-8"))
-    fleet = json.loads(fleet_path.read_text(encoding="utf-8"))
+    payloads = {}
+    for path in paths:
+        limit = (CAMPAIGN_SAVE_MANIFEST_LIMIT if path == manifest_path
+                 else CAMPAIGN_SAVE_FILE_LIMIT)
+        if path.stat().st_size > limit:
+            raise ValueError(f"Campaign save source exceeds its size limit: {path.name}")
+        payload = path.read_bytes()
+        if len(payload) > limit:
+            raise ValueError(f"Campaign save source exceeds its size limit: {path.name}")
+        payloads[path] = payload
+    squads = json.loads(payloads[squad_path].decode("utf-8-sig"))
+    fleet = json.loads(payloads[fleet_path].decode("utf-8-sig"))
     if not isinstance(squads, list) or not isinstance(fleet, list):
         raise ValueError("Campaign saved squads and fleet data must be arrays")
+    if len(squads) > CAMPAIGN_SAVE_RECORD_LIMIT or len(fleet) > CAMPAIGN_SAVE_RECORD_LIMIT:
+        raise ValueError("Campaign save source exceeds the native roster record limit")
     if manifest_path.exists():
-        manifest = read(manifest_path)
-        hashes = manifest.get("files_sha256")
-        if (manifest.get("schema_version") != 1 or
+        manifest = json.loads(payloads[manifest_path].decode("utf-8-sig"))
+        if (not isinstance(manifest, dict) or
+                set(manifest) != {"schema_version", "kind", "files_sha256"} or
+                manifest.get("schema_version") != 1 or
                 manifest.get("kind") != "bees_unity_save_export" or
-                not isinstance(hashes, dict)):
+                not isinstance(manifest.get("files_sha256"), dict)):
             raise ValueError("Campaign save manifest is not a Unity save export")
+        hashes = manifest["files_sha256"]
         for path in (squad_path, fleet_path):
             expected = hashes.get(path.name)
             if (not isinstance(expected, str) or
                     re.fullmatch(r"[0-9a-f]{64}", expected) is None or
-                    hashlib.sha256(path.read_bytes()).hexdigest() != expected):
+                    hashlib.sha256(payloads[path]).hexdigest() != expected):
                 raise ValueError(f"Campaign save export hash mismatch: {path.name}")
 
     ship_types = _source_ship_type_values()
@@ -147,7 +164,8 @@ def campaign_database_roster(scene: dict, save_directory: Path) -> list[dict]:
                 not is_int(squad.get("Id"), 1, (1 << 63) - 1) or
                 squad["Id"] in saved_ids or
                 not is_int(squad.get("Side"), 1, 2) or
-                not isinstance(squad.get("Ships"), list)):
+                not isinstance(squad.get("Ships"), list) or
+                len(squad["Ships"]) > 64):
             raise ValueError("Campaign saved-squad database has an invalid or duplicate squad")
         saved_ids.add(squad["Id"])
         stats = squad.get("Stats")
