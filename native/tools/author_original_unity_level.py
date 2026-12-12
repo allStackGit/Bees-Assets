@@ -126,11 +126,18 @@ def original_campaign_source_artifacts() -> tuple[Path, ...]:
     levels = root / "Scripts" / "Levels"
     sources = [
         root / "Scripts" / "Data" / "campaign_levels.json",
+        root / "Scripts" / "Data" / "LevelData.cs",
+        root / "Scripts" / "Data" / "LevelOptions.cs",
+        root / "Scripts" / "ConfigData.Runtime.cs",
+        root / "Scripts" / "ConfigData.Campaign.cs",
         root / "Scripts" / "ConfigData.Types.cs",
         root / "Scripts" / "ConfigData.Gameplay.cs",
+        root / "Scripts" / "Utilities.Identities.cs",
+        root / "Scripts" / "Ships.cs",
         levels / "CampaignMissionCatalog.cs",
         levels / "Level.Setup.cs",
         levels / "Level.RandomSquadSetup.cs",
+        levels / "Level.Environment.cs",
         levels / "LevelConstructor.cs",
         levels / "Level.Campaign.Shared.cs",
         levels / "Titania1Minesweeper.cs",
