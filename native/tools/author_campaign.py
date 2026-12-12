@@ -33,6 +33,7 @@ from native_campaign_catalog import (
     load_original_campaign_mode_unlocks,
     load_original_campaign_advance_conditions,
     load_original_campaign_mineral_collection_missions,
+    load_original_campaign_defeat_fleet_retirements,
     load_original_campaign_score_victory_gates,
     load_original_campaign_defeat_skip_targets,
     load_original_campaign_shop_unlocks,
@@ -987,6 +988,7 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
     source_advances = load_original_campaign_advance_conditions()
     source_mineral_collection_missions = \
         load_original_campaign_mineral_collection_missions()
+    source_defeat_retirements = load_original_campaign_defeat_fleet_retirements()
     source_score_gates = load_original_campaign_score_victory_gates()
     source_skip_targets = load_original_campaign_defeat_skip_targets()
     source_shop_awards = load_original_campaign_shop_unlocks()
@@ -2303,12 +2305,12 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
             mission["evacuation_reward_tiers"] = story_evacuation_tiers[
                 "pluto_bluer_pastures"
             ]
-        if mission_stories.get(index) == "neptune_pressing_forward":
-            # Level.Campaign.Endings.Neptune3Ending permanently marks all
-            # Factory FleetShips dead on a loss, including owned reserves.
-            # The host freezes their IDs from the complete original fleet
-            # and commits the action with the ordinary terminal result.
-            mission["retire_on_defeat_types"] = [9]
+        if args.original_campaign and index - 1 in source_defeat_retirements:
+            # The host freezes matching owned FleetShip IDs from the complete
+            # original fleet and commits the source action with the terminal result.
+            mission["retire_on_defeat_types"] = list(
+                source_defeat_retirements[index - 1]
+            )
         prerequisites = mission_dependencies.get(
             index, [index - 1] if index > 1 else []
         )

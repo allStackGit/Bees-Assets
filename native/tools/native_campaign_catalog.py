@@ -229,6 +229,37 @@ def load_original_campaign_mineral_collection_missions() -> frozenset[int]:
     return frozenset(missions)
 
 
+def load_original_campaign_defeat_fleet_retirements() -> dict[int, tuple[int, ...]]:
+    """Read source defeat endings that permanently retire owned fleet classes."""
+    endings, ship_types, methods_by_mission = _original_campaign_ending_sources()
+    retirements = {}
+    chain = re.compile(
+        r"CurrentShips\.GetFleetShips\(\)\s*\.Where\(\s*"
+        r"(?P<ship>[A-Za-z_]\w*)\s*=>\s*(?P=ship)\.Type\s*==\s*"
+        r"ConfigData\.ShipTypes\.(?P<type>[A-Za-z_]\w*)\s*\)\s*"
+        r"\.ToList\(\)\s*\.ForEach\(\s*(?P=ship)\s*=>\s*"
+        r"(?P=ship)\.IsDead\s*=\s*true\s*\)"
+    )
+    for mission_id, method_names in methods_by_mission.items():
+        rows = []
+        for method_name in method_names:
+            body = _csharp_method_body(endings, method_name)
+            for match in chain.finditer(body):
+                ship_name = match.group("type")
+                if ship_name not in ship_types:
+                    raise ValueError(f"unknown Unity retired fleet ship type {ship_name}")
+                if _source_reward_condition(body, match.start()) != "defeat":
+                    raise ValueError(
+                        f"{method_name} retires {ship_name} outside a defeat ending"
+                    )
+                rows.append(ship_types[ship_name])
+        if rows:
+            if len(set(rows)) != len(rows):
+                raise ValueError(f"mission {mission_id} repeats a fleet retirement class")
+            retirements[mission_id] = tuple(rows)
+    return retirements
+
+
 def load_original_campaign_score_victory_gates() -> dict[int, bool]:
     """Read whether Unity banks each ending's score only after victory."""
     endings, _, methods_by_mission = _original_campaign_ending_sources()
