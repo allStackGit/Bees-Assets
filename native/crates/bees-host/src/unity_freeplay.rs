@@ -16,7 +16,7 @@ use bees_sim::geometry::Vec2;
 use bees_sim::obstacle::ObstacleKind;
 use bees_sim::simulation::RandomStream;
 use bees_sim::squad_movement::authored_placement_offset;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -40,7 +40,7 @@ struct SourceLevel {
     map_index: i32,
     obstacles: Option<String>,
     obstacle_map_index: Option<usize>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     obstacle_list: Vec<Obstacle>,
     asteroid_option: i32,
     fog_of_war: i32,
@@ -52,16 +52,24 @@ struct SourceLevel {
     enemy_reinforcement_delay: i32,
     #[serde(default)]
     has_squad_action_box: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     enemy_squads: Vec<SourceSquad>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     enemy_reinforcements: Vec<SourceSquad>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     enemy_existing_squads: Vec<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     user_starting_position: Point,
-    #[serde(default, rename = "AIStartingPosition")]
+    #[serde(default, rename = "AIStartingPosition", deserialize_with = "null_default")]
     ai_starting_position: Point,
+}
+
+fn null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Option::<T>::deserialize(deserializer).map(Option::unwrap_or_default)
 }
 
 #[derive(Deserialize)]
