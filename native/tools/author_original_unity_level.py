@@ -756,13 +756,14 @@ def _source_pluto_reinforcements_wave(scene: dict, player_side: int) -> list[dic
                 r"\s*(\d+)(?:,\s*(true|false))?(?:,\s*(true|false))?\)",
                 block,
             )]
-        blocks.append(specs)
+        call_end = method.find(");", closing)
+        if call_end < 0:
+            raise ValueError("Unity Pluto II spawn call is incomplete")
+        arguments = _source_call_arguments(method[closing + 1:call_end])
+        blocks.append((specs, arguments))
         cursor = closing + 1
-    if len(blocks) != 2 or any(not specs for specs in blocks):
+    if len(blocks) != 2 or any(not specs for specs, _ in blocks):
         raise ValueError("Unity Pluto II source squad composition changed")
-    normalized = re.sub(r"\s+", " ", method)
-    if "new Vector2(0, 316), StartingPositions[ConfigData.Configuration.AISide - 1]" not in normalized:
-        raise ValueError("Unity Pluto II reinforcement approach changed")
     homes = scene.get("starting_positions")
     if not isinstance(homes, list) or len(homes) != 2:
         raise ValueError("Original Pluto II needs the source Bee starting position")
@@ -773,11 +774,24 @@ def _source_pluto_reinforcements_wave(scene: dict, player_side: int) -> list[dic
             any(type(value) not in (int, float) or not math.isfinite(value)
                 for value in home)):
         raise ValueError("Original Pluto II needs a finite source Bee starting position")
-    selected = _source_saved_squad_selection(scene, 3 - player_side, blocks[1])
+    route = blocks[1][1]
+    if len(route) != 3 or route[2] != "true":
+        raise ValueError("Unity Pluto II reinforcement call has an unsupported spawn mode")
+    spawn_match = re.fullmatch(
+        r"new Vector2\(\s*(-?[0-9]+(?:\.[0-9]+)?)\s*,\s*"
+        r"(-?[0-9]+(?:\.[0-9]+)?)\s*\)", route[0],
+    )
+    entry_match = re.fullmatch(
+        r"StartingPositions\[ConfigData\.Configuration\.AISide\s*-\s*1\]",
+        route[1],
+    )
+    if spawn_match is None or entry_match is None:
+        raise ValueError("Unity Pluto II reinforcement route is unsupported")
+    selected = _source_saved_squad_selection(scene, 3 - player_side, blocks[1][0])
     return [{
         "on_campaign_cue": "pluto_reinforcements_combat_ready",
         "saved_squad_ids": selected,
-        "spawn": [0, 316],
+        "spawn": [float(spawn_match.group(1)), float(spawn_match.group(2))],
         "entry": home,
     }]
 
@@ -827,8 +841,8 @@ def _source_pluto_pushback_wave(scene: dict, player_side: int) -> list[dict]:
              "saved_squad_ids": selected, "spawn": spawn, "entry": home}]
 
 
-def _source_two_route_arguments(tail: str) -> tuple[str, str]:
-    """Split the final two Unity method arguments without splitting Vector2s."""
+def _source_call_arguments(tail: str) -> tuple[str, ...]:
+    """Split Unity method arguments without splitting nested expressions."""
     if not tail.lstrip().startswith(","):
         raise ValueError("Unity reinforcement call has no authored route arguments")
     arguments = []
@@ -850,7 +864,15 @@ def _source_two_route_arguments(tail: str) -> tuple[str, str]:
         if parens < 0 or brackets < 0:
             raise ValueError("Unity reinforcement route expression is unbalanced")
     arguments.append(tail[start:].strip())
-    if parens != 0 or brackets != 0 or len(arguments) != 2 or any(not row for row in arguments):
+    if parens != 0 or brackets != 0 or any(not row for row in arguments):
+        raise ValueError("Unity method call has malformed source arguments")
+    return tuple(arguments)
+
+
+def _source_two_route_arguments(tail: str) -> tuple[str, str]:
+    """Read the two source positions passed to a reinforcement call."""
+    arguments = _source_call_arguments(tail)
+    if len(arguments) != 2:
         raise ValueError("Unity reinforcement call needs exactly two source route arguments")
     return arguments[0], arguments[1]
 
