@@ -2326,8 +2326,9 @@ def _source_pluto_anomaly_starting_squads(scene: dict, player_side: int) -> list
         return selected
     live = [squad for squad in scene.get("squads", [])
             if isinstance(squad, dict) and squad.get("saved_squad_id", 0) > 0]
-    actual = [squad.get("saved_squad_id") for squad in live[:len(specs)]]
-    if actual != selected:
+    live_by_saved_id = {squad.get("saved_squad_id"): squad for squad in live}
+    if (len(live_by_saved_id) != len(live) or
+            any(saved_id not in live_by_saved_id for saved_id in selected)):
         raise ValueError(
             "Unity Pluto I live squads disagree with source composition selection "
             "from campaign_fleet_data and campaign_saved_squads_data"
@@ -2335,7 +2336,6 @@ def _source_pluto_anomaly_starting_squads(scene: dict, player_side: int) -> list
     roster_by_id = {squad["saved_squad_id"]: squad for squad in source_view["saved_squad_roster"]}
     ships_by_id = {ship["entity_id"]: ship for ship in scene.get("ships", [])
                    if isinstance(ship, dict)}
-    live_by_saved_id = {squad.get("saved_squad_id"): squad for squad in live}
     for saved_id in selected:
         saved = roster_by_id[saved_id]
         deployed = live_by_saved_id[saved_id]

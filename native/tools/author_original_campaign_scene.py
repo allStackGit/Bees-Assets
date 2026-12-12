@@ -162,11 +162,74 @@ def source_carrier_archetype(hulls: dict, deck: dict, side: int) -> dict:
     }
 
 
-def source_campaign_hulls(hulls: dict) -> dict:
-    """Expose every checked-in hull definition on both playable sides."""
+def source_campaign_hulls(hulls: dict, save_directory: Path) -> dict:
+    """Expose campaign hulls plus Unity's source-created HumanTarget."""
     output = copy.deepcopy(hulls)
     sources = list(output.get("ships", []))
     keys = {(row["side"], row["ship_type"]) for row in sources}
+    if not any(row["ship_type"] == 23 for row in sources):
+        stat_path = save_directory / "ship-stats.json"
+        if stat_path.is_symlink() or not stat_path.is_file():
+            raise ValueError("Unity campaign HumanTarget requires exported ShipStats")
+        stats = json.loads(stat_path.read_text(encoding="utf-8-sig"))
+        matches = [row for row in stats if isinstance(row, dict) and
+                   row.get("ShipType") == "Human Target"]
+        if (len(matches) != 1 or matches[0].get("Health") != 10_000_000 or
+                matches[0].get("Speed") != 0 or matches[0].get("Sight") != 0 or
+                matches[0].get("Tsv") != 5_000_000 or any(
+                    matches[0].get(key) != [] for key in
+                    ("Range", "Power", "RateOfFire", "RotationRates",
+                     "ProjectileValue", "ProjectileTypes", "WeaponSoundTypes",
+                     "WeaponTypes"))):
+            raise ValueError("Unity campaign HumanTarget ShipStats contract changed")
+        gameplay = (ROOT / "Scripts/ConfigData.Gameplay.cs").read_text(
+            encoding="utf-8-sig",
+        )
+        size = re.search(
+            r"\{\s*ShipTypes\.HumanTarget,\s*new Vector2Int\(\s*(\d+)\s*,\s*(\d+)\s*\)\s*\}",
+            gameplay,
+        )
+        if size is None or tuple(map(int, size.groups())) != (256, 256):
+            raise ValueError("Unity HumanTarget sprite size source changed")
+        collider_path = ROOT / "native/assets/ship-colliders.json"
+        colliders = json.loads(collider_path.read_text(encoding="utf-8"))
+        collider = next((row for row in colliders.get("ships", [])
+                         if row.get("ship_type") == 23), None)
+        if (collider is None or collider.get("name") != "Human Target" or
+                collider.get("shape") != {"kind": "circle", "offset": [0, 0],
+                                           "radius": 25}):
+            raise ValueError("native HumanTarget collision source is unavailable")
+        letter = re.search(
+            r"\{\s*(?:ConfigData\.)?ShipTypes\.HumanTarget,\s*'([A-Z])'\s*\}",
+            (ROOT / "Scripts/Utilities.Identities.cs").read_text(encoding="utf-8-sig"),
+        )
+        if letter is None or letter.group(1) != "X":
+            raise ValueError("Unity HumanTarget identity source changed")
+        template = next((row for row in sources if row["ship_type"] == 2), None)
+        if template is None:
+            raise ValueError("native campaign hull catalog has no archetype template")
+        target = copy.deepcopy(template)
+        target.update({
+            "entity_id": max((row["entity_id"] for row in sources), default=0) + 1000,
+            "ship_type": 23, "side": 2, "base_speed": 0,
+            "height": 32, "size_class": 1,
+            "health": matches[0]["Health"], "max_health": matches[0]["Health"],
+            "original_health": matches[0]["Health"], "max_tsv": matches[0]["Tsv"],
+            "path_clearance": 0,
+            "sight": {"source_sight": 0, "trigger_range": 0,
+                      "effective_range": 0, "fog_radius": 0, "enabled": False},
+            "max_weapon_range": 0, "target_max_range": 0,
+            "is_bomber": False, "ship_type_letter": ord(letter.group(1)) - ord("A"),
+            "front_offset": 16, "combat_window_seconds": 2,
+            "firepower": 0, "turrets": [], "persistent_fleet": False,
+        })
+        for field in ("special", "special_weapon", "support_zone", "drone_carrier_id",
+                      "is_carrier_ship", "policy"):
+            target.pop(field, None)
+        target["sight"]["enabled"] = False
+        output["ships"].append(target)
+        sources.append(target)
+        keys.add((2, 23))
     next_entity_id = max((row["entity_id"] for row in sources), default=0) + 1000
     weapon_ids = [row.get("special_weapon", {}).get("weapon_id", 0)
                   for row in sources]
@@ -179,7 +242,7 @@ def source_campaign_hulls(hulls: dict) -> dict:
         clone["side"] = key[0]
         clone["persistent_fleet"] = source["side"] == 2 and source[
             "ship_type"
-        ] not in (8, 19)
+        ] not in (8, 19, 23)
         clone["entity_id"] = next_entity_id
         next_entity_id += 1
         if clone.get("special_weapon") is not None:
@@ -604,7 +667,8 @@ def titania2_source_squad_centers(selected: list[dict], center: list[float],
     return placements
 
 
-def author_human_campaign_fleet(output: Path, source_run: Path, seed: int,
+def author_human_campaign_fleet(output: Path, save_directory: Path,
+                                source_run: Path, seed: int,
                                 mission: dict, source_context: dict,
                                 selected: list[dict]) -> dict:
     """Materialize exact source SavedSquads through the common hull author."""
@@ -708,7 +772,7 @@ def author_human_campaign_fleet(output: Path, source_run: Path, seed: int,
         map_scene, hull_catalog, borders = challenge.source_challenge_scene(
             {"MapIndex": mission["map_index"]},
         )
-        hull_catalog = source_campaign_hulls(hull_catalog)
+        hull_catalog = source_campaign_hulls(hull_catalog, save_directory)
         map_scene["starting_positions"] = copy.deepcopy(
             source_context["starting_positions"],
         )
@@ -1161,17 +1225,34 @@ def campaign_inputs(save_directory: Path, map_index: int, mission_id: int = 0,
                     row.get("Id") if isinstance(row, dict) else row
                     for row in chosen
                 ]
-        if (not isinstance(selected_squad_ids, list) or not selected_squad_ids or
-                any(type(saved_id) is not int or saved_id < 0
-                    for saved_id in selected_squad_ids) or
-                len(set(selected_squad_ids)) != len(selected_squad_ids)):
-            raise ValueError(
-                f"Unity campaign mission {mission_id} has no persisted squad "
-                "selection; pass its selected campaign SavedSquad IDs"
-            )
-        # Schema 73 maps the source database's first SavedSquad ID 0 to
-        # native ID 1. CLI and LevelOptions values remain Unity database IDs.
-        selected_ids = [saved_id + 1 for saved_id in selected_squad_ids]
+            if not selected_squad_ids:
+                # New campaign levels have no persisted ChosenSquads until
+                # the player enters the squad maker. Preserve the whole
+                # living Human campaign roster in the source scene so the
+                # native campaign deployment picker can make that choice.
+                selected_ids = [
+                    row["saved_squad_id"] for row in roster
+                    if row.get("side") == human_side and
+                    any(member.get("is_dead") is False
+                        for member in row.get("ships", []))
+                ]
+            else:
+                if (any(type(saved_id) is not int or saved_id < 0
+                        for saved_id in selected_squad_ids) or
+                        len(set(selected_squad_ids)) != len(selected_squad_ids)):
+                    raise ValueError("Unity campaign saved-squad selection is invalid")
+                selected_ids = [saved_id + 1 for saved_id in selected_squad_ids]
+        else:
+            if (not isinstance(selected_squad_ids, list) or not selected_squad_ids or
+                    any(type(saved_id) is not int or saved_id < 0
+                        for saved_id in selected_squad_ids) or
+                    len(set(selected_squad_ids)) != len(selected_squad_ids)):
+                raise ValueError(
+                    f"Unity campaign mission {mission_id} has no valid squad selection"
+                )
+            # Schema 73 maps the source database's first SavedSquad ID 0 to
+            # native ID 1. CLI and LevelOptions values remain Unity database IDs.
+            selected_ids = [saved_id + 1 for saved_id in selected_squad_ids]
     else:
         raise ValueError("native campaign scene synthesis currently supports Pluto I–IV, Neptune I–III, Titania I–II and Uranus I–III")
     by_id = {row["saved_squad_id"]: row for row in roster}
@@ -1262,7 +1343,7 @@ def author_pluto_anomaly(output: Path, save_directory: Path,
         map_scene, hull_catalog, borders = challenge.source_challenge_scene(
             {"MapIndex": mission["map_index"]},
         )
-        hull_catalog = source_campaign_hulls(hull_catalog)
+        hull_catalog = source_campaign_hulls(hull_catalog, save_directory)
         map_scene["starting_positions"] = copy.deepcopy(
             scene_context["starting_positions"],
         )
@@ -1369,7 +1450,7 @@ def author_pluto_reinforcements(output: Path, save_directory: Path,
         save_directory, mission["map_index"], 1,
     )
     return author_human_campaign_fleet(
-        output, source_run, seed, mission, scene_context, selected,
+        output, save_directory, source_run, seed, mission, scene_context, selected,
     )
 
 
@@ -1382,7 +1463,7 @@ def author_uranus_offensive(output: Path, save_directory: Path,
         save_directory, mission["map_index"], 9, selected_squad_ids,
     )
     return author_human_campaign_fleet(
-        output, source_run, seed, mission, scene_context, selected,
+        output, save_directory, source_run, seed, mission, scene_context, selected,
     )
 
 
@@ -1395,7 +1476,7 @@ def author_uranus_defensive(output: Path, save_directory: Path,
         save_directory, mission["map_index"], 10, selected_squad_ids,
     )
     return author_human_campaign_fleet(
-        output, source_run, seed, mission, scene_context, selected,
+        output, save_directory, source_run, seed, mission, scene_context, selected,
     )
 
 
@@ -1408,7 +1489,7 @@ def author_uranus_new_threat(output: Path, save_directory: Path,
         save_directory, mission["map_index"], 11, selected_squad_ids,
     )
     return author_human_campaign_fleet(
-        output, source_run, seed, mission, scene_context, selected,
+        output, save_directory, source_run, seed, mission, scene_context, selected,
     )
 
 
@@ -1421,7 +1502,7 @@ def author_pluto_pushback(output: Path, save_directory: Path,
         save_directory, mission["map_index"], 2, selected_squad_ids,
     )
     return author_human_campaign_fleet(
-        output, source_run, seed, mission, scene_context, selected,
+        output, save_directory, source_run, seed, mission, scene_context, selected,
     )
 
 
@@ -1434,7 +1515,7 @@ def author_pluto_evacuation(output: Path, save_directory: Path,
         save_directory, mission["map_index"], 3, selected_squad_ids,
     )
     return author_human_campaign_fleet(
-        output, source_run, seed, mission, scene_context, selected,
+        output, save_directory, source_run, seed, mission, scene_context, selected,
     )
 
 
@@ -1447,7 +1528,7 @@ def author_neptune_seize_means(output: Path, save_directory: Path,
         save_directory, mission["map_index"], 4, selected_squad_ids,
     )
     return author_human_campaign_fleet(
-        output, source_run, seed, mission, scene_context, selected,
+        output, save_directory, source_run, seed, mission, scene_context, selected,
     )
 
 
@@ -1460,7 +1541,7 @@ def author_neptune_of_production(output: Path, save_directory: Path,
         save_directory, mission["map_index"], 5, selected_squad_ids,
     )
     return author_human_campaign_fleet(
-        output, source_run, seed, mission, scene_context, selected,
+        output, save_directory, source_run, seed, mission, scene_context, selected,
     )
 
 
@@ -1473,7 +1554,7 @@ def author_neptune_pressing_forward(output: Path, save_directory: Path,
         save_directory, mission["map_index"], 6, selected_squad_ids,
     )
     return author_human_campaign_fleet(
-        output, source_run, seed, mission, scene_context, selected,
+        output, save_directory, source_run, seed, mission, scene_context, selected,
     )
 
 
@@ -1498,7 +1579,7 @@ def author_titania_beenoculars(output: Path, save_directory: Path,
         float(center.group(1)), float(center.group(2)),
     ]
     return author_human_campaign_fleet(
-        output, source_run, seed, mission, scene_context, selected,
+        output, save_directory, source_run, seed, mission, scene_context, selected,
     )
 
 
@@ -1511,7 +1592,7 @@ def author_titania_minesweeper(output: Path, save_directory: Path,
         save_directory, mission["map_index"], 7, selected_squad_ids,
     )
     return author_human_campaign_fleet(
-        output, source_run, seed, mission, scene_context, selected,
+        output, save_directory, source_run, seed, mission, scene_context, selected,
     )
 
 
