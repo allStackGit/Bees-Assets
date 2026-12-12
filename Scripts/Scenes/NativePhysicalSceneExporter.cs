@@ -471,7 +471,8 @@ internal static class NativePhysicalSceneExporter
         // ItemId is the runtime ID allocated by Stage.Pool.ItemCount++ at
         // every Squad.Setup, including reuse of a pooled Squad wrapper.
         public long item_id;
-        // Durable campaign identity; zero denotes a transient or minion squad.
+        // Native durable identity (source SavedSquad ID + 1); zero denotes
+        // a transient or minion squad because native reserves zero as empty.
         public long saved_squad_id;
         // Position in the original CurrentShips.GetSavedSquads() list. The
         // campaign Level code selects reinforcement squads by first match.
@@ -824,9 +825,9 @@ internal static class NativePhysicalSceneExporter
         for (int order = 0; order < squads.Count; order++)
         {
             SavedSquad squad = squads[order];
-            if (squad == null || squad.Id <= 0) continue;
+            if (squad == null || squad.Id < 0) continue;
             var entry = new SourceSavedSquadRoster {
-                saved_squad_id = squad.Id,
+                saved_squad_id = (long)squad.Id + 1,
                 side = squad.Side,
                 saved_squad_order = order,
                 battles_fought = squad.Stats != null ? squad.Stats.BattlesFought : 0,
@@ -1507,8 +1508,12 @@ internal static class NativePhysicalSceneExporter
         for (int i = 0; i < savedSquads.Count; i++)
         {
             SavedSquad saved = savedSquads[i];
-            if (saved != null && saved.Id > 0 && !savedSquadOrderById.ContainsKey(saved.Id))
-                savedSquadOrderById.Add(saved.Id, i);
+            if (saved != null && saved.Id >= 0)
+            {
+                long nativeId = (long)saved.Id + 1;
+                if (!savedSquadOrderById.ContainsKey(nativeId))
+                    savedSquadOrderById.Add(nativeId, i);
+            }
         }
         foreach (Squad squad in level.State.Squads)
         {
@@ -1530,8 +1535,8 @@ internal static class NativePhysicalSceneExporter
                 throw new InvalidOperationException(
                     "Cannot export an empty living Squad " + squad.ItemId);
             long savedSquadId = !squad.IsMinionSquad && squad.SavedSquad != null &&
-                squad.SavedSquad.HasBeenSavedToStorage && squad.SavedSquad.Id > 0
-                ? squad.SavedSquad.Id : 0;
+                squad.SavedSquad.HasBeenSavedToStorage && squad.SavedSquad.Id >= 0
+                ? (long)squad.SavedSquad.Id + 1 : 0;
             int savedSquadOrder = savedSquadId > 0 &&
                 savedSquadOrderById.TryGetValue(savedSquadId, out int savedOrder)
                 ? savedOrder : -1;

@@ -408,6 +408,16 @@ impl FleetBaseline {
         if fleet.len() > MAX_RECORDS || squads.len() > MAX_RECORDS {
             return Err(invalid("Unity fleet history exceeds the supported roster size").into());
         }
+        // Unity's first persisted SavedSquad is ID 0. Native reserves zero
+        // to mean an unassigned ship, so shift source identities once when
+        // importing the database; exported physical captures use the same
+        // n + 1 mapping.
+        for squad in &mut squads {
+            if squad.id < 0 || squad.id == i64::MAX {
+                return Err(invalid("Unity SavedSquad ID is outside the persistent range").into());
+            }
+            squad.id += 1;
+        }
         // None in an occupied entry marks a conflicting source membership.
         let mut memberships = HashMap::<i64, Option<(i64, [f32; 2])>>::new();
         for squad in &squads {

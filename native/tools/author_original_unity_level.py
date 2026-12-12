@@ -161,13 +161,17 @@ def campaign_database_roster(scene: dict, save_directory: Path) -> list[dict]:
     saved_ids, member_ids = set(), set()
     for order, squad in enumerate(squads):
         if (not isinstance(squad, dict) or
-                not is_int(squad.get("Id"), 1, (1 << 63) - 1) or
-                squad["Id"] in saved_ids or
+                not is_int(squad.get("Id"), 0, (1 << 63) - 2) or
+                squad["Id"] + 1 in saved_ids or
                 not is_int(squad.get("Side"), 1, 2) or
                 not isinstance(squad.get("Ships"), list) or
                 len(squad["Ships"]) > 64):
             raise ValueError("Campaign saved-squad database has an invalid or duplicate squad")
-        saved_ids.add(squad["Id"])
+        # Unity starts SavedSquadId at -1 and increments before assignment,
+        # so its first durable squad is ID 0. Native ID 0 means "no saved
+        # squad"; shift every source ID by one at the import boundary.
+        native_saved_squad_id = squad["Id"] + 1
+        saved_ids.add(native_saved_squad_id)
         stats = squad.get("Stats")
         battles = stats.get("BattlesFought") if isinstance(stats, dict) else None
         if not is_int(battles, 0, (1 << 31) - 1):
@@ -214,7 +218,7 @@ def campaign_database_roster(scene: dict, save_directory: Path) -> list[dict]:
                 "offset": vector(member.get("Offset"), "saved squad ship offset"),
             })
         entry = {
-            "saved_squad_id": squad["Id"],
+            "saved_squad_id": native_saved_squad_id,
             "saved_squad_order": order,
             "side": squad["Side"],
             "battles_fought": battles,
