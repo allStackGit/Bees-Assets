@@ -4837,13 +4837,25 @@ class UploadEncoding:
             and size*self.wire_seconds_per_byte<timeout/3)]
         if not options:
             return "zlib"
+        # Probe compressed codecs first. Raw has a known wire ratio of
+        # one and cannot cost less than its estimated transmission alone.
+        # Do not spend whole WAN cohorts probing an already inferior choice.
+        def score(c):
+            if c in self.codec_decode and self.wire_seconds_per_byte is not None:
+                return (self.codec_compress[c]+self.codec_decode[c]+
+                        self.wire_seconds_per_byte*self.codec_ratio[c])
+            return self.codec_cost[c]
+        compressed = [c for c in options if c!="raw"]
+        unseen = [c for c in compressed if c not in self.codec_cost]
+        if unseen:
+            return unseen[0]
+        if ("raw" in options and compressed and
+                self.wire_seconds_per_byte > min(score(c) for c in compressed)*1.01):
+            options.remove("raw")
         unseen = [c for c in options if c not in self.codec_cost]
         if unseen:
             return unseen[0]
-        scores = {c:(self.codec_compress[c]+self.codec_decode[c]+
-                     self.wire_seconds_per_byte*self.codec_ratio[c]
-                     if c in self.codec_decode and self.wire_seconds_per_byte is not None
-                     else self.codec_cost[c]) for c in options}
+        scores = {c:score(c) for c in options}
         best = min(scores.values())
         # Use the current link estimate for every codec, rather than
         # attributing a past broker queue delay to its compressor.
