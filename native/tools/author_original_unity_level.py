@@ -503,15 +503,6 @@ def _source_pluto_anomaly_reinforcements(
         cursor = closing + 1
     if len(blocks) != 2 or any(not specs for specs, _ in blocks):
         raise ValueError("Unity Pluto I reinforcement composition source changed")
-    normalized_method = re.sub(r"\s+", " ", method)
-    source_placements = (
-        "StartingPositions[ConfigData.Configuration.UserSide - 1] - new Vector2(0, 100)",
-        "StartingPositions[ConfigData.Configuration.UserSide - 1] + new Vector2(0, 40)",
-        "StartingPositions[ConfigData.Configuration.AISide - 1] + new Vector2(0, 50)",
-        "StartingPositions[ConfigData.Configuration.AISide - 1]",
-    )
-    if any(value not in normalized_method for value in source_placements):
-        raise ValueError("Unity Pluto I reinforcement entry positions changed")
 
     def point(value):
         if isinstance(value, dict):
@@ -527,6 +518,37 @@ def _source_pluto_anomaly_reinforcements(
         raise ValueError("Original Pluto I needs the source starting positions")
     player_home = point(homes[actors["player_side"] - 1])
     bee_home = point(homes[2 - actors["player_side"]])
+
+    def source_position(expression: str) -> list[float]:
+        if expression == "Vector2.zero":
+            return [0.0, 0.0]
+        homes_by_side = {
+            "UserSide": player_home,
+            "AISide": bee_home,
+        }
+        for side, home in homes_by_side.items():
+            origin = f"StartingPositions[ConfigData.Configuration.{side} - 1]"
+            if expression == origin:
+                return list(home)
+            offset = re.fullmatch(
+                re.escape(origin) +
+                r"\s*([+-])\s*new Vector2\(\s*(-?[0-9]+(?:\.[0-9]+)?)\s*,\s*"
+                r"(-?[0-9]+(?:\.[0-9]+)?)\s*\)", expression,
+            )
+            if offset:
+                direction = 1 if offset.group(1) == "+" else -1
+                return [home[0] + direction * float(offset.group(2)),
+                        home[1] + direction * float(offset.group(3))]
+        raise ValueError("Unity Pluto I reinforcement route is unsupported")
+
+    source_routes = []
+    for _, tail in blocks:
+        call_end = tail.rfind(");")
+        if call_end < 0:
+            raise ValueError("Unity Pluto I reinforcement route is incomplete")
+        arguments = _source_two_route_arguments(tail[1:call_end])
+        source_routes.append(tuple(source_position(argument) for argument in arguments))
+
     gunships = [squad for squad in scene.get("squads", [])
         if squad.get("side") == actors["player_side"] and
         squad.get("member_ids") == [actors["Gunship"]] and
@@ -559,14 +581,14 @@ def _source_pluto_anomaly_reinforcements(
         {
             "on_campaign_cue": "pluto_scout_report_complete",
             "squad_item_ids": [gunships[0]["item_id"]],
-            "spawn": [player_home[0], player_home[1] - 100],
-            "entry": [player_home[0], player_home[1] + 40],
+            "spawn": source_routes[0][0],
+            "entry": source_routes[0][1],
         },
         {
             "on_campaign_cue": "pluto_gunship_briefing_complete",
             "saved_squad_ids": selected,
-            "spawn": [bee_home[0], bee_home[1] + 50],
-            "entry": bee_home,
+            "spawn": source_routes[1][0],
+            "entry": source_routes[1][1],
         },
     ]
     queues = [
