@@ -844,7 +844,7 @@ internal static class NativePhysicalSceneExporter
             {
                 if (member == null) continue;
                 FleetShip ship = member.GetFleetShip();
-                if (ship == null || member.FleetId == 0)
+                if (ship == null)
                     throw new InvalidOperationException(
                         "Cannot export a SavedSquad member without its FleetShip identity.");
                 entry.ships.Add(new SourceSavedSquadShip {

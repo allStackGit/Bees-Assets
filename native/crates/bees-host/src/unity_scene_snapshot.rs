@@ -4403,7 +4403,12 @@ impl NativePhysicalScene {
                     let mut ship = template;
                     ship.entity_id = entity_id;
                     ship.side = roster.side;
-                    ship.fleet_ship_id = Some(member.fleet_ship_id);
+                    // Unity keeps zero/negative FleetShip IDs in SavedSquad
+                    // data, but its physical exporter marks only IDs > 0 as
+                    // persistent FleetShips. Preserve those hulls in the
+                    // reinforcement while omitting their nonpersistent ID.
+                    let persistent_fleet = member.fleet_ship_id > 0;
+                    ship.fleet_ship_id = persistent_fleet.then_some(member.fleet_ship_id);
                     ship.motion.position = Vec2::ZERO;
                     ship.motion.current_speed = ship.motion.base_speed;
                     ship.motion.user_controlled = owner_template.player_permissions.user_controlled;
@@ -4428,7 +4433,7 @@ impl NativePhysicalScene {
                     }
                     self.fleet.register_spawned_ship(NativeFleetShipValue {
                         ship_id: entity_id,
-                        has_persistent_fleet_value: true,
+                        has_persistent_fleet_value: persistent_fleet,
                         minerals_mined_this_level: 0,
                     }).map_err(NativeSnapshotError::Fleet)?;
                     self.authored_ship_perceptions.insert(entity_id, perception);
@@ -7762,7 +7767,7 @@ impl NativePhysicalScene {
             let mut ships = Vec::with_capacity(squad.ships.len());
             for ship in squad.ships {
                 let offset = ship.offset.into_vec();
-                if ship.fleet_ship_id == 0 || ship.max_health <= 0 ||
+                if ship.max_health <= 0 ||
                     ship.health < 0 || ship.health > ship.max_health ||
                     !offset.is_finite() ||
                     offset.x.abs() > 4096.0 || offset.y.abs() > 4096.0 ||

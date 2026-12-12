@@ -77,6 +77,165 @@ def vector(value: object, label: str) -> list[float]:
     return [value["x"], value["y"]]
 
 
+def campaign_database_roster(scene: dict, save_directory: Path) -> list[dict]:
+    """Build the native saved-squad roster from the source campaign DB dump."""
+    directory = save_directory.resolve(strict=True)
+    if not directory.is_dir():
+        raise ValueError("Campaign save source must be a directory")
+    squad_path = directory / "campaign_saved_squads_data.json"
+    fleet_path = directory / "campaign_fleet_data.json"
+    manifest_path = directory / "bees-unity-export.json"
+    paths = [squad_path, fleet_path]
+    if manifest_path.exists():
+        paths.append(manifest_path)
+    if any(path.is_symlink() or not path.is_file() for path in paths):
+        raise ValueError("Campaign save source must contain regular database files")
+
+    squads = json.loads(squad_path.read_text(encoding="utf-8"))
+    fleet = json.loads(fleet_path.read_text(encoding="utf-8"))
+    if not isinstance(squads, list) or not isinstance(fleet, list):
+        raise ValueError("Campaign saved squads and fleet data must be arrays")
+    if manifest_path.exists():
+        manifest = read(manifest_path)
+        hashes = manifest.get("files_sha256")
+        if (manifest.get("schema_version") != 1 or
+                manifest.get("kind") != "bees_unity_save_export" or
+                not isinstance(hashes, dict)):
+            raise ValueError("Campaign save manifest is not a Unity save export")
+        for path in (squad_path, fleet_path):
+            expected = hashes.get(path.name)
+            if (not isinstance(expected, str) or
+                    re.fullmatch(r"[0-9a-f]{64}", expected) is None or
+                    hashlib.sha256(path.read_bytes()).hexdigest() != expected):
+                raise ValueError(f"Campaign save export hash mismatch: {path.name}")
+
+    ship_types = _source_ship_type_values()
+    hull_rows = read(Path(__file__).resolve().parents[1] / "assets" /
+                     "unity-freeplay-hulls.json").get("ships")
+    if not isinstance(hull_rows, list):
+        raise ValueError("Native campaign has no source hull catalog")
+    # Unity instantiates the hull from FleetShip.Type; Squad.Side controls
+    # ownership and does not change the source ship's hull/stat block.
+    hulls_by_type = {}
+    for hull in hull_rows:
+        if not isinstance(hull, dict):
+            continue
+        ship_type = hull.get("ship_type")
+        if ship_type in hulls_by_type:
+            raise ValueError("Native campaign hull catalog has duplicate ship types")
+        hulls_by_type[ship_type] = hull
+    fleet_by_id = {}
+    signed_min, signed_max = -(1 << 63), (1 << 63) - 1
+    for ship in fleet:
+        if (not isinstance(ship, dict) or
+                not is_int(ship.get("i"), signed_min, signed_max) or
+                ship["i"] in fleet_by_id or
+                not is_int(ship.get("t"), 0, len(ship_types) - 1) or
+                not is_int(ship.get("d"), 0, 1)):
+            raise ValueError("Campaign fleet database has an invalid or duplicate FleetShip")
+        fleet_by_id[ship["i"]] = ship
+
+    loaded_ids = {
+        squad.get("saved_squad_id") for squad in scene.get("squads", [])
+        if isinstance(squad, dict) and squad.get("member_ids") and
+        is_int(squad.get("saved_squad_id"), 1, (1 << 63) - 1)
+    }
+    roster = []
+    saved_ids, member_ids = set(), set()
+    for order, squad in enumerate(squads):
+        if (not isinstance(squad, dict) or
+                not is_int(squad.get("Id"), 1, (1 << 63) - 1) or
+                squad["Id"] in saved_ids or
+                not is_int(squad.get("Side"), 1, 2) or
+                not isinstance(squad.get("Ships"), list)):
+            raise ValueError("Campaign saved-squad database has an invalid or duplicate squad")
+        saved_ids.add(squad["Id"])
+        stats = squad.get("Stats")
+        battles = stats.get("BattlesFought") if isinstance(stats, dict) else None
+        if not is_int(battles, 0, (1 << 31) - 1):
+            raise ValueError("Campaign saved-squad database has invalid battle statistics")
+        color = squad.get("Color")
+        if (not isinstance(color, dict) or
+                any(type(color.get(axis)) not in (int, float) or
+                    not math.isfinite(color[axis]) or not 0 <= color[axis] <= 1
+                    for axis in ("r", "g", "b", "a"))):
+            raise ValueError("Campaign saved-squad database has an invalid color")
+        strategy = squad.get("ChosenShootingStrategy")
+        if (not isinstance(strategy, str) or not strategy or
+                type(squad.get("CeaseFire")) is not bool or
+                type(squad.get("IsMatchingSpeed")) is not bool):
+            raise ValueError("Campaign saved-squad database has invalid squad settings")
+        custom_color = any(color[axis] != 0 for axis in ("r", "g", "b", "a"))
+        ships = []
+        for member in squad["Ships"]:
+            fleet_id = member.get("FleetId") if isinstance(member, dict) else None
+            type_name = member.get("ShipType") if isinstance(member, dict) else None
+            if (not is_int(fleet_id, signed_min, signed_max) or
+                    fleet_id in member_ids or type_name not in ship_types):
+                raise ValueError("Campaign saved squad contains an invalid ship reference")
+            member_ids.add(fleet_id)
+            ship_type = ship_types[type_name]
+            fleet_ship = fleet_by_id.get(fleet_id)
+            if fleet_ship is not None and fleet_ship["t"] != ship_type:
+                raise ValueError("Campaign saved squad ship type disagrees with its FleetShip")
+            hull = hulls_by_type.get(ship_type)
+            if not isinstance(hull, dict) or not is_int(
+                    hull.get("max_health"), 1, (1 << 31) - 1):
+                raise ValueError("Campaign saved squad ship has no faction hull contract")
+            dead = fleet_ship is not None and fleet_ship["d"] == 1
+            ships.append({
+                "fleet_ship_id": fleet_id,
+                "ship_type": ship_type,
+                "is_dead": dead,
+                "health": 0 if dead else hull["max_health"],
+                "max_health": hull["max_health"],
+                "offset": vector(member.get("Offset"), "saved squad ship offset"),
+            })
+        entry = {
+            "saved_squad_id": squad["Id"],
+            "saved_squad_order": order,
+            "side": squad["Side"],
+            "battles_fought": battles,
+            "name": squad.get("Name") if isinstance(squad.get("Name"), str) else None,
+            "shooting_strategy": strategy,
+            "cease_fire": squad["CeaseFire"],
+            # SavedSquad.ToJson does not serialize runtime-only IsSetToChase.
+            "should_chase": False,
+            "is_matching_speed": squad["IsMatchingSpeed"],
+            "has_custom_color": custom_color,
+            "is_loaded_into_level": squad["Id"] in loaded_ids,
+            "ships": ships,
+        }
+        if custom_color:
+            entry["custom_color"] = color
+        roster.append(entry)
+
+    captured_roster = scene.get("saved_squad_roster")
+    if not isinstance(captured_roster, list):
+        raise ValueError("Campaign DB roster needs a source Level with its complete roster contract")
+    captured_by_id = {row.get("saved_squad_id"): row for row in captured_roster
+                      if isinstance(row, dict)}
+    if len(captured_by_id) != len(captured_roster):
+        raise ValueError("Source Level has malformed or duplicate saved-squad identities")
+    if set(captured_by_id) != saved_ids:
+        raise ValueError("Campaign DB and source Level contain different saved-squad identities")
+    for row in roster:
+        captured = captured_by_id[row["saved_squad_id"]]
+        members = captured.get("ships")
+        source_members = row["ships"]
+        signature = lambda ships: sorted((
+            ship.get("fleet_ship_id"), ship.get("ship_type"), ship.get("is_dead")
+        ) for ship in ships if isinstance(ship, dict))
+        if (captured.get("side") != row["side"] or
+                captured.get("saved_squad_order") != row["saved_squad_order"] or
+                captured.get("battles_fought") != row["battles_fought"] or
+                captured.get("is_loaded_into_level") != row["is_loaded_into_level"] or
+                not isinstance(members, list) or
+                signature(members) != signature(source_members)):
+            raise ValueError("Campaign DB and source Level disagree on saved-squad state")
+    return roster
+
+
 def collision_stage(matrix: dict, palette: dict, scene: dict) -> dict:
     rows = matrix.get("rows")
     if (matrix.get("schema_version") != 1 or
@@ -2040,7 +2199,8 @@ def author(output: Path, source_path: Path, matrix_path: Path,
            max_rounds: int, cell: float, physics_workers: int | None,
            navigation_workers: int | None, hive_path: Path | None,
            ai_tactics: str | None, deferred_hivemind: bool = False,
-           source_identity_path: Path | None = None) -> dict:
+           source_identity_path: Path | None = None,
+           campaign_save_directory: Path | None = None) -> dict:
     source_path, matrix_path = (
         path.resolve(strict=True) for path in (source_path, matrix_path)
     )
@@ -2052,6 +2212,24 @@ def author(output: Path, source_path: Path, matrix_path: Path,
     originals = [source_path, matrix_path]
     identities = [source_identity_path, matrix_path]
     scene = read(source_path)
+    if campaign_save_directory is not None:
+        campaign_save_directory = campaign_save_directory.resolve(strict=True)
+        if not has_supported_full_physical_schema(scene) or scene["schema_version"] < 70:
+            raise ValueError("Campaign DB roster import requires Unity source schema 70 or newer")
+        campaign_save_files = [
+            campaign_save_directory / "campaign_saved_squads_data.json",
+            campaign_save_directory / "campaign_fleet_data.json",
+        ]
+        manifest = campaign_save_directory / "bees-unity-export.json"
+        if manifest.exists():
+            campaign_save_files.append(manifest)
+        if any(path.is_symlink() or not path.is_file() for path in campaign_save_files):
+            raise ValueError("Campaign save source is missing a regular database export file")
+        scene["saved_squad_roster"] = campaign_database_roster(
+            scene, campaign_save_directory,
+        )
+        originals.extend(campaign_save_files)
+        identities.extend(campaign_save_files)
     source_mission = scene.get("source_level_options_id")
     if palette_path:
         originals.append(palette_path)
@@ -2215,6 +2393,8 @@ def main() -> None:
                         help="exact ordered Stage asteroid prefab export")
     parser.add_argument("--level-contract", type=Path,
                         help="original authored native Level mission/events/command contract")
+    parser.add_argument("--campaign-save-directory", type=Path,
+                        help="Unity save export folder used to author persistent campaign reserves")
     parser.add_argument("--hivemind-config", type=Path,
                         help="native HiveMind host connection for original server-owned AI squads")
     parser.add_argument("--seed", type=int, required=True,
@@ -2261,6 +2441,7 @@ def main() -> None:
         args.broadphase_cell_size, args.physics_workers,
         args.navigation_workers, args.hivemind_config, args.source_ai_tactics,
         deferred_hivemind=args.deferred_hivemind,
+        campaign_save_directory=args.campaign_save_directory,
     ), sort_keys=True), flush=True)
 
 
