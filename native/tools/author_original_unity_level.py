@@ -2412,7 +2412,7 @@ def main() -> None:
     parser.add_argument("--physics-matrix", type=Path,
                         help="authoritative Unity Physics2D matrix export")
     parser.add_argument("--stage-palette", type=Path,
-                        help="exact ordered Stage asteroid prefab export")
+                        help="exact ordered Stage asteroid prefab export; original campaign missions derive it from the checked-in source catalog")
     parser.add_argument("--level-contract", type=Path,
                         help="original authored native Level mission/events/command contract")
     parser.add_argument("--campaign-save-directory", type=Path,
@@ -2453,9 +2453,19 @@ def main() -> None:
         if (args.capture_mission_id is not None or args.capture_sha256 is not None or
                 args.capture_bundle_sha256 is not None):
             parser.error("capture selection options require --capture-index")
-        if args.physics_matrix is None or args.stage_palette is None:
-            parser.error("--unity-scene requires --physics-matrix and --stage-palette")
+        if args.physics_matrix is None:
+            parser.error("--unity-scene requires --physics-matrix")
         unity_scene = args.unity_scene
+        scene_source = read(unity_scene)
+        source_mission = scene_source.get("source_level_options_id")
+        has_source_campaign_palette = (
+            type(source_mission) is int and 0 <= source_mission < 12
+        )
+        if args.stage_palette is None and not has_source_campaign_palette:
+            parser.error(
+                "--unity-scene requires --stage-palette unless it identifies "
+                "one of the 12 source campaign missions"
+            )
         physics_matrix, stage_palette = args.physics_matrix, args.stage_palette
     print(json.dumps(author(
         args.output_directory, unity_scene, physics_matrix,
