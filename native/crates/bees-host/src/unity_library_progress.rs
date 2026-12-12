@@ -67,10 +67,13 @@ pub(super) struct UnityLibraryProgress {
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct SourceProfile {
-    // Present in every original profile. Requiring this field also keeps
-    // arbitrary JSON and unrelated Bees data files out of the importer.
-    #[serde(rename = "CurrentHumanCampaignLevel")]
+    // Older local saves contain only a shared CurrentLevel field. Unity's
+    // current per-mode fields read as zero when absent, so preserve that
+    // default instead of rejecting an otherwise valid legacy profile.
+    #[serde(default, rename = "CurrentHumanCampaignLevel")]
     _human_campaign_level: u32,
+    #[serde(default, rename = "CurrentHumanChallengeLevel")]
+    _human_challenge_level: u32,
     #[serde(default, rename = "CurrentBeeCampaignLevel")]
     bee_campaign_level: u32,
     #[serde(default, rename = "CurrentBeeChallengeLevel")]
