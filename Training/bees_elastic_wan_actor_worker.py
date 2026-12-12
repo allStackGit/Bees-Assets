@@ -439,6 +439,9 @@ class ElasticBrokerClient(worker.BrokerClient):
             "compatibility_key": str(compatibility_key).lower(),
             "environment_id": str(environment_id).lower(),
         }
+        hub_job_id = os.environ.get("BEES_HUB_WAN_LEARNER_JOB_ID", "").strip()
+        if hub_job_id:
+            self.release_identity["learner_job_id"] = hub_job_id
         self.actor_instance_id = secrets.token_hex(16)
 
     def claim(self, session_id: str) -> int:
@@ -595,6 +598,8 @@ def _validate_session_release_identity(
         run_id != str(expected.get("run_id", "")).strip()
         or compatibility_key != str(expected.get("compatibility_key", "")).strip().lower()
         or environment_id != str(expected.get("environment_id", "")).strip().lower()
+        or ("learner_job_id" in actual and
+            actual.get("learner_job_id") != os.environ.get("BEES_HUB_WAN_LEARNER_JOB_ID", "").strip())
     ):
         raise worker.BrokerSessionChanged(
             "Elastic WAN learner semantic release identity changed; waiting for managed release reconciliation"

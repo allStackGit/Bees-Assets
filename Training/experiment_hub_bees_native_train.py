@@ -2373,6 +2373,7 @@ def main():
                 "BEES_TRAINING_STOP_FILE":str(stop_file),
                 "BEES_TRAINING_THROUGHPUT_FILE":str(root/f"collector-{index}-throughput.json"),
                 "BEES_LOCAL_TRAJECTORY_UPLOAD":"1",
+                "BEES_HUB_WAN_LEARNER_JOB_ID":job["job_id"],
                 "BEES_LOCAL_ARENAS_PER_PROCESS":str(local_arenas_per_process),
                 "OMP_NUM_THREADS":str(threads),"MKL_NUM_THREADS":str(threads),
                 "OPENBLAS_NUM_THREADS":str(threads),

@@ -555,6 +555,7 @@ def main(argv=None) -> int:
         # The learner's RunOptions travel with the broker; actor logs must
         # use this machine's private Hub artifact directory.
         os.environ["BEES_TRAINING_LOG_DIR"] = str(episode_root)
+        os.environ["BEES_HUB_WAN_LEARNER_JOB_ID"] = job["learner_job_id"]
         telemetry_thread = threading.Thread(target=report_episodes, daemon=True)
         telemetry_thread.start()
         actor_argv = [

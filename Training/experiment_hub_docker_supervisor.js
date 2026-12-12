@@ -756,6 +756,8 @@ class DockerSupervisor {
         const measured=['running','stop_requested'].includes(state)
             ?dockerCgroupCounters(doc):{};
         return {state,checkpoint_stop_verified:verified,...measured,
+            ...(state==='failed'&&doc.State?.Status==='exited'&&doc.State.Running===false&&
+                doc.State.Restarting===false?{terminal_absence_verified:true}:{}),
             ...(state==='failed'?{diagnostic:('Docker trainer exit code '+doc.State.ExitCode+
                 (doc.State.OOMKilled?' (OOM killed)':'')+
                 (doc.State.Error?' · '+doc.State.Error:'')+

@@ -602,6 +602,9 @@ class ElasticWanBroker(base.WanActorBroker):
             "compatibility_key": compatibility_key,
             "environment_id": environment_id,
         }
+        hub_job_id = os.environ.get("BEES_HUB_WAN_JOB_ID", "").strip()
+        if hub_job_id:
+            self.release_identity["learner_job_id"] = hub_job_id
         self._reference_behavior_specs: Optional[Dict[str, Any]] = None
         self._reference_signatures: Optional[Dict[str, Any]] = None
         self._claims: Dict[str, Dict[str, Any]] = {}
@@ -716,6 +719,8 @@ class ElasticWanBroker(base.WanActorBroker):
             actual_run_id != self.release_identity["run_id"]
             or actual_compatibility_key != self.release_identity["compatibility_key"]
             or actual_environment_id != self.release_identity["environment_id"]
+            or ("learner_job_id" in self.release_identity and
+                payload.get("learner_job_id") != self.release_identity["learner_job_id"])
         ):
             raise ValueError(
                 "actor semantic release identity does not match the authoritative learner session"

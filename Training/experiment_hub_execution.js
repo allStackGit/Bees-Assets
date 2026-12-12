@@ -346,6 +346,9 @@ class LocalExecution {
             dispatch_id:order.dispatch_id,state,
             ...(state==='failed'&&observed.prelaunch_absence_verified===true
                 ?{prelaunch_absence_verified:true}:{}),
+            ...(job.project_id==='bees_rollout'&&state==='failed'&&
+                (observed.active===false||observed.terminal_absence_verified===true)
+                ?{terminal_absence_verified:true}:{}),
             ...(diagnostic?{diagnostic}:{}),
             ...(Number.isSafeInteger(observed.memory_current_mb)&&
                 observed.memory_current_mb>=0

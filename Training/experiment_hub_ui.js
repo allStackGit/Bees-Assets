@@ -3033,7 +3033,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const canStop=complete&&members.some(job=>job.dispatch_id)&&
                 members.some(job=>job.status!=='cancelled'&&!job.capacity_released_at);
             if(canStop)row.append(button('Stop / close bundle',async()=>{
-                if(!confirm('Request native Stop for all active bundle members and cancel undelivered Starts? '+
+                if(!confirm('Request native Stop for all active bundle members, including attached Bees actors, and cancel undelivered Starts? '+
                     'Finished/stopped members with verified native terminal receipts release their reservations. '+
                     'Running or offline members retain their resources until native Stop is verified. '+
                     'Failed or unverified owners may require manual reconciliation. '+
@@ -9668,6 +9668,42 @@ document.addEventListener('DOMContentLoaded', () => {
                 }));
             if(j.project_id==='bees_native'&&j.frozen_parameters?.wan_actors>0&&j.resource_bundle)
                 actions.append(button('Duplicate WAN group',()=>duplicateBeesWanGroup(j)));
+            if(j.project_id==='bees_native'&&j.frozen_parameters?.wan_actors>0&&j.status==='running') {
+                actions.append(button('Attach remote actor',async()=>{
+                    try {
+                        const occupied=(state.jobs||[]).filter(job=>job.project_id==='bees_rollout'&&
+                            job.status!=='cancelled'&&!job.capacity_released_at);
+                        const hosts=(state.machines||[]).filter(host=>host.id!==j.assigned_machine_id&&
+                            host.status==='connected'&&!host.software_update_blocked&&
+                            host.installed_projects?.includes('bees_rollout')&&
+                            ['wan_release_sha256','trainer_sha256','runtime_version','wan_key_fingerprint']
+                                .every(key=>host.design_catalog?.bees_rollout?.[key]===j.frozen_parameters[key])&&
+                            !occupied.some(job=>job.assigned_machine_id===host.id));
+                        if(!hosts.length)throw Error('No connected compatible unreserved Bees actor machine. Check Machines and activate its matching runtime.');
+                        const id=prompt('Attach machine ID (eligible: '+hosts.map(host=>host.id).join(', ')+'):',hosts[0].id);
+                        if(id===null)return;
+                        const host=hosts.find(host=>host.id===id.trim());
+                        if(!host)throw Error('Select one of the eligible machine IDs.');
+                        const gpu=Boolean(host.verified_gpus?.length&&
+                            (host.gpu_inventory_source!=='nvidia-smi-v1'||host.design_catalog?.bees_rollout?.cuda_enabled===true));
+                        const defaults={cpus:host.reported_cpus,
+                            ram_mb:Math.min(host.reported_ram_mb,Math.max(0,(host.reported_available_ram_mb||0)-2048)),
+                            gpu_count:gpu?1:0};
+                        const entered=prompt('Actor CPU/RAM (MiB)/GPU allocation as JSON:',JSON.stringify(defaults));
+                        if(entered===null)return;
+                        const resources=JSON.parse(entered);
+                        const envs=prompt('Initial Unity players (fixed process count; adjust after measuring):','4');
+                        if(envs===null)return;
+                        if(!confirm('Reserve '+host.id+' as an independent actor for '+(j.run_name||j.configuration_name)+
+                            '? The running learner is unchanged. Start the actor after its lease is acknowledged.'))return;
+                        await action('hub/distributed/bees/attach',{confirm_queue:true,learner_job_id:j.id,
+                            actor:{machine_id:host.id,resources,envs:Number(envs),
+                                device:resources.gpu_count===1?'cuda':'cpu'}});
+                        feedback('hub-job-message','Remote actor reserved; use Start native job once its lease is acknowledged.');
+                        await reload();
+                    }catch(error){feedback('hub-job-message',String(error.message||error));}
+                }));
+            }
             actions.append(button('Rename run',async()=>{
                 const entered=prompt('Run name (optional; blank restores the configuration name):',
                     j.run_name||'');
@@ -10035,7 +10071,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 }));
             else if(['start_requested','launch_requested','running','unverified']
                 .includes(j.status))
-                actions.append(button('Stop managed job',async()=>{
+                actions.append(button(j.project_id==='bees_rollout'?'Stop remote actor':'Stop managed job',async()=>{
                     const windows=machine?.agent_platform==='win32';
                     if(!confirm('Request native stop for '+j.configuration_name+
                         '? '+(windows
@@ -10199,7 +10235,7 @@ document.addEventListener('DOMContentLoaded', () => {
             // Most actions are intentionally behind one expandable control.
             // Starts, Stops and capacity actions remain immediately visible.
             const buttons=[...actions.querySelectorAll(':scope > button')];
-            const primaryTitles=/^(Start native job|Stop managed job|Start coordinated group|Start recoverable coordinated group|Schedule full group when ready|Schedule recoverable group|Start Courier distributed group|Start recoverable Courier group|Schedule Courier group when ready|Schedule recoverable Courier group|Coordinate capacity|Release completed capacity)$/;
+            const primaryTitles=/^(Start native job|Stop managed job|Stop remote actor|Attach remote actor|Start coordinated group|Start recoverable coordinated group|Schedule full group when ready|Schedule recoverable group|Start Courier distributed group|Start recoverable Courier group|Schedule Courier group when ready|Schedule recoverable Courier group|Coordinate capacity|Release completed capacity)$/;
             const important=buttons.filter(b=>primaryTitles.test(b.textContent)).slice(0,2);
             const edit=buttons.find(b=>b.textContent==='Edit');
             if(edit)important.unshift(edit);
