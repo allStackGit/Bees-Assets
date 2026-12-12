@@ -383,8 +383,9 @@ class ReleaseStore {
                         String(error.message||error).slice(0,190);
                 }
             }
-            // Bootstrap clients may use the running generation while the
-            // normal updater continues to stage the newer pending release.
+            // Keep a deployable archive of the running generation even when
+            // the next release cannot yet activate. Idle existing and new
+            // workers must both be able to join the current learner.
             const active=this.bootVersions.worker;
             if(active&&this.activeWorker?.source_commit!==active) {
                 try {
@@ -416,7 +417,11 @@ class ReleaseStore {
                         entry.source_commit===this.bootVersions.worker
                     :entry.source_commit===this.bootVersions[name],
             };
-        if(bootstrap&&!components.worker?.activation_ready&&this.activeWorker)
+        // A staged future version is not a prerequisite for joining the
+        // running system. Offer the actual running generation to every
+        // worker until the next version becomes deployable.
+        if(!components.worker?.activation_ready&&
+            this.activeWorker?.source_commit===this.bootVersions.worker)
             components.worker={...this.activeWorker,activation_ready:true};
         if(projects.has('bees')) {
             const bees=this.beesPublication.manifest(platform);

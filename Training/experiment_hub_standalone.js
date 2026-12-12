@@ -731,10 +731,9 @@ async function main(argv=process.argv.slice(2)) {
         if(remoteWorker?.listening)remoteWorker.close();
         throw error;
     }
-    // Private GitHub credentials stay on Halifax. Remote workers stage new
-    // commits immediately, but their manifest's activation_ready flag remains
-    // false until the learner checkout and running coordinator generation
-    // are both updated at an idle native-job boundary.
+    // Private GitHub credentials stay on Halifax. Workers receive the
+    // deployable running release while incompatible future revisions wait.
+    // Control-plane-only changes do not require a native-job idle boundary.
     let closing=false,releaseBusy=false,followupTimer=null;
     let observedReleaseSignature=null;
     async function releaseCycle() {
@@ -833,7 +832,14 @@ async function main(argv=process.argv.slice(2)) {
                     job.assigned_machine_id!==agentActivity.machine_id);
             const localSafe=remotelyOwned&&
                 (!hub.automation.enabled||hub.state.automation_restart);
-            const override=operatorOverride||localSafe;
+            // A coordinator-only release changes neither the agent nor
+            // executable simulation source. Native jobs and independent
+            // evaluators retain their existing OS-owned runtimes.
+            const controlPlaneOnly=Boolean(candidate)&&!publishedImpact.worker&&
+                !frontend.agentPending&&!simulationSourcePending;
+            const controlPlaneSafe=controlPlaneOnly&&
+                (!hub.automation.enabled||hub.state.automation_restart);
+            const override=operatorOverride||localSafe||controlPlaneSafe;
             if(active&&!override) {
                 frontend.activationReason='Activation blocked by '+outstanding.length+
                     ' dispatched job record(s) requiring native-owner reconciliation: '+
@@ -855,8 +861,8 @@ async function main(argv=process.argv.slice(2)) {
                 frontend.activationReason='Activation blocked by armed native queue automation; disarm or reconcile automation.';
                 return;
             }
-            if(hub.snapshot().reservations.some(lease=>lease.evaluator_owner==='bees-local'&&
-                ['offered','acknowledged'].includes(lease.status))||independentEvaluatorActive()) {
+            if(!controlPlaneOnly&&(hub.snapshot().reservations.some(lease=>lease.evaluator_owner==='bees-local'&&
+                ['offered','acknowledged'].includes(lease.status))||independentEvaluatorActive())) {
                 frontend.activationReason='Activation deferred while an independent evaluator service is executing (no training job is required).';
                 return;
             }

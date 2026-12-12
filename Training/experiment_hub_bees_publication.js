@@ -47,7 +47,9 @@ function activeCatalog(report) {
     const age=Date.now()-report?.received_ms;
     return catalog&&report.native_preflight_passed===true&&age>=0&&age<45000&&
         HASH.test(catalog.wan_release_sha256||'')&&HASH.test(catalog.wan_key_fingerprint||'')&&
-        (!catalog.activation_status||catalog.activation_status==='active')?catalog:null;
+        (!catalog.activation_status||
+            catalog.loaded_release_sha256===catalog.wan_release_sha256&&
+            /^[A-Za-z0-9._-]{1,160}$/.test(catalog.loaded_build_id||''))?catalog:null;
 }
 class BeesPublication {
     constructor(options={}) {
@@ -63,7 +65,8 @@ class BeesPublication {
     }
     async refresh(hub) {
         const catalog=activeCatalog(hub.agentReports.get(this.learner));
-        // No remote release is offered until the actual learner adopted it.
+        // Publish what the learner has actually loaded, not a pending
+        // selection. A newer build must not strand idle compatible actors.
         if(!catalog) {
             this.clear();return;
         }
@@ -81,14 +84,20 @@ class BeesPublication {
         }
         const release=catalog.wan_release_sha256;
         const marker=path.join(this.installRoot,'current.json');
-        regular(marker,4096);
-        const selected=JSON.parse(fs.readFileSync(marker,'utf8'));
-        if(selected.release_sha256!==release) {
-            this.clear();return;
-        }
-        if(selected.platform!=='LinuxPlayer'||selected.schema_version!==1||
-            !/^[A-Za-z0-9._-]{1,160}$/.test(selected.build_id||''))
-            throw Error('Invalid active learner Unity receipt.');
+        // Newer agents attest the loaded immutable build independently of
+        // current.json, which may already select the next release. Legacy
+        // agents still require the local selector receipt to match.
+        const loadedBuild=catalog.loaded_build_id;
+        const selected=loadedBuild?{build_id:loadedBuild}:(()=>{
+            regular(marker,4096);
+            const receipt=JSON.parse(fs.readFileSync(marker,'utf8'));
+            if(receipt.release_sha256!==release||receipt.platform!=='LinuxPlayer'||
+                receipt.schema_version!==1||
+                !/^[A-Za-z0-9._-]{1,160}$/.test(receipt.build_id||''))
+                return null;
+            return receipt;
+        })();
+        if(!selected) {this.clear();return;}
         const identity=JSON.stringify([release,secret.fingerprint,this.learner,this.port,catalog.wan_tailnet_host]);
         if(this.identity===identity&&[...this.files.values()].every(unchanged)&&
             Object.values(this.entries).every(e=>e.runtime_version===catalog.runtime_version&&
@@ -129,12 +138,15 @@ class BeesPublication {
             for(const item of parts)files.set(item.sha256,item);
         }
         // Reject a publication that crossed a local activation boundary.
-        const after=JSON.parse(fs.readFileSync(marker,'utf8'));
         const current=activeCatalog(hub.agentReports.get(this.learner));
-        if(after.release_sha256!==release||current?.wan_release_sha256!==release||
+        const sameBuild=loadedBuild?current?.loaded_build_id===loadedBuild:(()=>{
+            const after=JSON.parse(fs.readFileSync(marker,'utf8'));
+            return after.release_sha256===release&&after.build_id===selected.build_id;
+        })();
+        if(!sameBuild||current?.wan_release_sha256!==release||
             current?.wan_key_fingerprint!==secret.fingerprint||current?.wan_tailnet_host!==catalog.wan_tailnet_host||
             current?.wan_broker_port!==this.port||current?.runtime_version!==catalog.runtime_version||
-            current?.trainer_sha256!==catalog.trainer_sha256||after.build_id!==selected.build_id||
+            current?.trainer_sha256!==catalog.trainer_sha256||
             ![...files.values()].every(unchanged))return;
         this.entries=entries;this.files=files;this.identity=identity;
     }
