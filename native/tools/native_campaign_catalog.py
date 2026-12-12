@@ -197,6 +197,25 @@ def load_original_campaign_mode_unlocks() -> dict[int, tuple[str, ...]]:
     return unlocks
 
 
+def load_original_campaign_advance_conditions() -> dict[int, str]:
+    """Read whether each original ending advances on victory or any finish."""
+    endings, _, _ = _original_campaign_ending_sources()
+    advances = {}
+    for mission in load_original_campaign_catalog():
+        method_name = mission["completion_method"]
+        body = _csharp_method_body(endings, method_name)
+        calls = [
+            _source_award_condition(body, match.start())
+            for match in re.finditer(r"AdvanceToNextLevel\s*\(\s*\)\s*;", body)
+        ]
+        if not calls or len(set(calls)) != 1:
+            raise ValueError(
+                f"{method_name} has no single supported campaign advance condition"
+            )
+        advances[mission["id"]] = calls[0]
+    return advances
+
+
 def _source_award_condition(body: str, award_position: int) -> str:
     condition = "finished"
     for block in re.finditer(r"\bif\s*\(([^)]*)\)\s*\{", body):

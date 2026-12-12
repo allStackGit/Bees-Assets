@@ -360,9 +360,7 @@ impl Mission {
     }
 
     pub fn advances_on_finished(&self) -> bool {
-        matches!(self.advance_on, AdvanceOn::Finished) || self.preparation == Some(
-            bees_host::presentation::NativeCampaignPreparation::UranusNewThreat,
-        )
+        matches!(self.advance_on, AdvanceOn::Finished)
     }
 
     fn completes_with(&self, victory: bool) -> bool {

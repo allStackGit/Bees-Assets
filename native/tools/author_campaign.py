@@ -31,6 +31,7 @@ from native_campaign_catalog import (
     load_original_campaign_codex_awards,
     load_original_campaign_freeplay_awards,
     load_original_campaign_mode_unlocks,
+    load_original_campaign_advance_conditions,
     load_mining_field_positions,
     load_uranus_new_threat_reinforcement_wave,
     load_uranus_defensive_reinforcement_waves,
@@ -976,6 +977,7 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
     source_codex = load_original_campaign_codex_awards()
     source_freeplay = load_original_campaign_freeplay_awards()
     source_mode_unlocks = load_original_campaign_mode_unlocks()
+    source_advances = load_original_campaign_advance_conditions()
     story_codex = {
         story: list(source_codex.get(index, ()))
         for index, (_, story, _) in enumerate(ORIGINAL_CAMPAIGN_LEVELS, 1)
@@ -984,30 +986,28 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
         story: list(source_freeplay.get(index, ()))
         for index, (_, story, _) in enumerate(ORIGINAL_CAMPAIGN_LEVELS, 1)
     }
+    story_advances = {
+        story: source_advances[index - 1]
+        for index, (_, story, _) in enumerate(ORIGINAL_CAMPAIGN_LEVELS, 1)
+    }
     explicit_codex = {}
     for index, kind, condition in args.mission_codex:
         explicit_codex.setdefault(index, []).append((kind, condition))
-    # These source endings advance their campaigns after a completed
-    # battle, including defeat. Share that authored guarantee with route
-    # validation, grant eligibility and downstream prerequisite analysis;
-    # writing only the output JSON flag would incorrectly reject valid
-    # defeat-skip paths later in the same campaign catalog.
+    # Advance gates feed route validation and downstream prerequisite
+    # analysis as well as the serialized mission contract. Derive each
+    # gate from the ending method so defeat-skip paths cannot diverge from
+    # the source campaign.
     for index, story in mission_stories.items():
-        if (story in ("neptune_seize_means", "uranus_on_the_offensive") and
-                mission_advances.get(index, "victory") != "victory"):
-            raise ValueError(f"mission {index} must leave the next mission locked on defeat")
+        source_advance = story_advances[story]
+        if (index in mission_advances and
+                mission_advances[index] != source_advance):
+            raise ValueError(
+                f"mission {index} advance condition disagrees with its Unity ending"
+            )
+        mission_advances[index] = source_advance
         if (story == "neptune_seize_means" and
                 mission_grants.get(index, "victory") != "victory"):
             raise ValueError(f"mission {index} awards Factories only on victory")
-        if story in ("pluto_reinforcements", "pluto_pushback", "pluto_bluer_pastures",
-                     "neptune_of_production", "neptune_pressing_forward",
-                     "uranus_on_the_defensive", "uranus_new_threat",
-                     "titania_minesweeper", "titania_beenoculars"):
-            if mission_advances.get(index, "finished") != "finished":
-                raise ValueError(
-                    f"mission {index} story always advances on finished, not victory"
-                )
-            mission_advances[index] = "finished"
         if story in ("pluto_reinforcements", "pluto_pushback",
                      "pluto_bluer_pastures", "titania_beenoculars"):
             if mission_grants.get(index, "finished") != "finished":
@@ -2210,9 +2210,6 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                     f"mission-{max(previous):03d}" if previous else None
                 ),
             }
-        if mission_stories.get(index) == "titania_minesweeper":
-            # Both outcomes advance to the appropriate Beenoculars route.
-            mission["advance_on"] = "finished"
         if mission_stories.get(index) == "titania_beenoculars":
             mission["score_on_victory_only"] = True
             # TitaniaRouteState carries the preceding real Minesweeper
@@ -2226,12 +2223,10 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                     "Titania Beenoculars needs the preceding Minesweeper "
                     "and its source-derived 330-second victory route"
                 )
-            mission["advance_on"] = "finished"
             mission["grant_on"] = "finished"
         if mission_stories.get(index) == "pluto_pushback":
             # Pluto3Ending always advances and grants its FleetShips,
             # regardless of the ordinary physical elimination result.
-            mission["advance_on"] = "finished"
             mission["grant_on"] = "finished"
         if mission_stories.get(index) == "uranus_on_the_defensive":
             # Source HasMetAlejandraAndEmilia can be established by the
@@ -2249,13 +2244,8 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                     f"mission-{number:03d}"
                     for number in sorted(previous_contact_stages)
                 ]
-        if mission_stories.get(index) == "uranus_new_threat":
-            # Source Uranus3Ending finishes the campaign on either outcome;
-            # it unlocks hulls/modes but does not mint mined TSV rewards.
-            mission["advance_on"] = "finished"
         if mission_stories.get(index) == "pluto_bluer_pastures":
             mission["evacuation_rewards"] = True
-            mission["advance_on"] = "finished"
             mission["grant_on"] = "finished"
         if mission_stories.get(index) == "neptune_pressing_forward":
             # Level.Campaign.Endings.Neptune3Ending permanently marks all
