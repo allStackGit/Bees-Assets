@@ -194,13 +194,17 @@ def campaign_database_roster(scene: dict, save_directory: Path) -> list[dict]:
             member_ids.add(fleet_id)
             ship_type = ship_types[type_name]
             fleet_ship = fleet_by_id.get(fleet_id)
-            if fleet_ship is not None and fleet_ship["t"] != ship_type:
+            if fleet_ship is None:
+                raise ValueError(
+                    f"Campaign saved squad references missing FleetShip {fleet_id}"
+                )
+            if fleet_ship["t"] != ship_type:
                 raise ValueError("Campaign saved squad ship type disagrees with its FleetShip")
             hull = hulls_by_type.get(ship_type)
             if not isinstance(hull, dict) or not is_int(
                     hull.get("max_health"), 1, (1 << 31) - 1):
                 raise ValueError("Campaign saved squad ship has no faction hull contract")
-            dead = fleet_ship is not None and fleet_ship["d"] == 1
+            dead = fleet_ship["d"] == 1
             ships.append({
                 "fleet_ship_id": fleet_id,
                 "ship_type": ship_type,
