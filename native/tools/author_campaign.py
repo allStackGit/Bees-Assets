@@ -28,6 +28,7 @@ from carrier_family import (
 )
 from native_campaign_catalog import (
     load_original_campaign_catalog, load_original_campaign_levels,
+    load_uranus_new_threat_reinforcement_wave,
 )
 
 
@@ -1674,6 +1675,8 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                 }
             }
         elif story == "uranus_new_threat":
+            authored_wave_seconds, authored_wave_types, authored_spawn_offset = \
+                load_uranus_new_threat_reinforcement_wave()
             # The original Level builds a new three-hull Barge SavedSquad
             # before combat. These are real persistent FleetShips, not
             # victory prizes or a synthetic training-only rescue target.
@@ -1706,19 +1709,20 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                 isinstance(waves, list) and len(waves) == 1 and
                 isinstance(waves[0], dict) and
                 type(waves[0].get("after_seconds")) in (int, float) and
-                abs(waves[0]["after_seconds"] - 60.0) <= 0.0001 and
+                abs(waves[0]["after_seconds"] - authored_wave_seconds) <= 0.0001 and
                 isinstance(ai_home, list) and len(ai_home) == 2 and
                 all(type(v) in (int, float) for v in ai_home) and
                 same_point(waves[0].get("entry"), ai_home) and
                 same_point(waves[0].get("spawn"),
-                           [ai_home[0] + 100, ai_home[1]]) and
+                           [ai_home[0] + authored_spawn_offset[0],
+                            ai_home[1] + authored_spawn_offset[1]]) and
                 source_types_in_order(source_wave_types(
                     waves[0], source_squads, ships, side,
                     {squad.get("saved_squad_id"): squad
                      for squad in scene.get("saved_squad_roster", [])
                      if isinstance(squad, dict)},
                 ),
-                    [14, 21, 15, 22, 22])
+                    authored_wave_types)
             )
             if (scene.get("human_side") != args.player_side or
                     scene.get("activate_hivemind") is not False or
