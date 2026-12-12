@@ -630,14 +630,14 @@ class ElasticWanBroker(base.WanActorBroker):
         ]
         self._pending_experience_limit = 2 * max(buffer_sizes, default=16384)
         self._curriculum_window_size = max(buffer_sizes, default=16384)
-        # Keep a bounded working reservoir. Do not park a fraction of
-        # every machine while it is still filling: slow producers and small
-        # actor groups otherwise lose entire Unity players for a policy cycle.
-        # Pause only at the high-water mark and resume with a full update
-        # still in reserve. Actual memory/FD admission remains independent.
+        # Keep a bounded working reservoir. Do not park producers across
+        # an entire PPO buffer of useful headroom. Apply gradual regulation
+        # only in the final quarter-buffer before the existing high-water
+        # mark, without a latched all-machine pause. Memory/FD admission
+        # and the decoded handoff window remain independently bounded.
         self._pool_supply_target_steps = 2 * self._curriculum_window_size
-        self._pool_supply_resume_steps = self._curriculum_window_size
-        self._pool_supply_paused = False
+        self._pool_supply_resume_steps = (self._pool_supply_target_steps
+                                          - max(1, self._curriculum_window_size//4))
         self._pool_memory = None
         self._pool_fd_capacity = 0
         self._pool_handoff_target_steps = max(8192, min(65536, self._curriculum_window_size//4))
@@ -1444,11 +1444,9 @@ class ElasticWanBroker(base.WanActorBroker):
         if self._pool_memory is None:
             return 4
         _, queued, _ = self._trajectory_batches.usage()
-        if queued >= self._pool_supply_target_steps:
-            self._pool_supply_paused = True
-        elif queued <= self._pool_supply_resume_steps:
-            self._pool_supply_paused = False
-        return 0 if self._pool_supply_paused else 4
+        remaining = self._pool_supply_target_steps-queued
+        span = self._pool_supply_target_steps-self._pool_supply_resume_steps
+        return max(0,min(4,(4*remaining+span-1)//span))
 
     def _pool_metrics_locked(self):
         if self._pool_memory is None:
