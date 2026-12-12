@@ -26,6 +26,7 @@ from native_campaign_catalog import (
     load_pluto_bluer_pastures_contract, load_titania_beenoculars_waves,
     load_titania_minesweeper_reinforcement_wave,
     load_uranus_new_threat_reinforcement_wave,
+    load_uranus_defensive_reinforcement_waves,
 )
 
 
@@ -1105,6 +1106,8 @@ def _source_neptune_production_waves(scene: dict, player_side: int) -> list[dict
 
 def _source_uranus_defensive_waves(scene: dict, player_side: int) -> list[dict]:
     """Translate Uranus II's six timers into nine source-routed fleets."""
+    authored_waves, upper_spawn_offset, lower_spawn, lower_entry, \
+        saved_squad_prefix_due = load_uranus_defensive_reinforcement_waves()
     source_file = (Path(__file__).resolve().parents[2] /
                    "Scripts/Levels/Level.Campaign.Uranus2.cs")
     source = source_file.read_text(encoding="utf-8")
@@ -1183,7 +1186,8 @@ def _source_uranus_defensive_waves(scene: dict, player_side: int) -> list[dict]:
     if (upper5_specs != expected[5] or
             calls != expected[:5] + expected[6:] or
             any(delay <= 0 for delay in timers) or
-            timers != sorted(set(timers))):
+            timers != sorted(set(timers)) or
+            timers != sorted(authored_waves)):
         raise ValueError("Unity Uranus II source wave compositions or schedule changed")
     homes = scene.get("starting_positions")
     if not isinstance(homes, list) or len(homes) != 2:
@@ -1197,22 +1201,24 @@ def _source_uranus_defensive_waves(scene: dict, player_side: int) -> list[dict]:
         raise ValueError("Original Uranus II needs a finite source Bee starting position")
     used: set[int] = set()
     waves = []
+    upper_spawn = [home[0] + upper_spawn_offset[0],
+                   home[1] + upper_spawn_offset[1]]
     routes = [
-        (timers[0], [(0, home, [home[0] + 100, home[1]])]),
-        (timers[1], [(1, home, [home[0] + 100, home[1]])]),
-        (timers[2], [(2, home, [home[0] + 100, home[1]])]),
-        (timers[3], [(3, [450, -450], [600, -512]),
-               (4, [450, -450], [600, -512])]),
-        (timers[4], [(5, home, [home[0] + 100, home[1]]),
-               (6, [450, -450], [600, -512])]),
-        (timers[5], [(7, home, [home[0] + 100, home[1]]),
-               (8, [450, -450], [600, -512])]),
+        (timers[0], [(0, home, upper_spawn)]),
+        (timers[1], [(1, home, upper_spawn)]),
+        (timers[2], [(2, home, upper_spawn)]),
+        (timers[3], [(3, lower_spawn, lower_entry),
+                     (4, lower_spawn, lower_entry)]),
+        (timers[4], [(5, home, upper_spawn),
+                     (6, lower_spawn, lower_entry)]),
+        (timers[5], [(7, home, upper_spawn),
+                     (8, lower_spawn, lower_entry)]),
     ]
     enemy_side = 3 - player_side
     for delay, deployments in routes:
         for index, entry, spawn in deployments:
             veterans = []
-            if delay == 540 and index == 5:
+            if delay == saved_squad_prefix_due and index == 5:
                 veterans = _source_saved_squad_veterans(scene, enemy_side, used)
             selected = _source_saved_squad_selection(
                 scene, enemy_side, expected[index], used | set(veterans),
