@@ -551,7 +551,10 @@ class LocalInferencePool:
                 outstanding[client.reply_ready] = (client,indices,set(range(len(indices))))
             error = None
             while outstanding:
-                ready = wait(list(outstanding),timeout=120)
+                ready = [conn for conn,(client,_,_) in outstanding.items()
+                         if client.has_ready_reply()]
+                if not ready:
+                    ready = wait(list(outstanding),timeout=120)
                 if not ready:
                     raise TimeoutError("Local GPU inference stream stalled.")
                 for conn in ready:
@@ -640,6 +643,7 @@ class LocalInferenceClient:
         self.connection = Client(address, family=family, authkey=key)
         self.reply_ready = self.connection
         self._receiver = None
+        self._received = collections.deque()
         if async_receive:
             # Negotiate one connection-local capability before the receiver
             # starts. Synchronous clients continue to receive single replies.
@@ -653,14 +657,19 @@ class LocalInferenceClient:
             except BaseException:
                 self.connection.close()
                 raise
-            from multiprocessing import Pipe
-            self.reply_ready, self._reply_signal = Pipe(duplex=False)
-            self._reply_lock = threading.Lock()
-            self._received = collections.deque()
-            self._receive_stop = threading.Event()
-            self._receiver = threading.Thread(target=self._receive_loop, daemon=True,
-                                              name="bees-inference-receiver")
-            self._receiver.start()
+            # Unix sockets already integrate with the rollout's joint
+            # Unity/inference wait. Mapped replies contain only completion
+            # metadata; read them directly instead of waking a receiver
+            # thread and then sending a second kernel notification.
+            # Keep the established receiver for Windows named pipes.
+            if family != "AF_UNIX":
+                from multiprocessing import Pipe
+                self.reply_ready, self._reply_signal = Pipe(duplex=False)
+                self._reply_lock = threading.Lock()
+                self._receive_stop = threading.Event()
+                self._receiver = threading.Thread(target=self._receive_loop, daemon=True,
+                                                  name="bees-inference-receiver")
+                self._receiver.start()
         self._shared_path = None
         self._shared_mapping = None
         self._shared_waves = {}
@@ -670,6 +679,13 @@ class LocalInferenceClient:
         if self._shared_directory is None or message[0] != "infer-async":
             return False
         wave, cohorts = message[1:]
+        from bees_arena_shared_actions import MappedLocalDecisions
+        # Mapped decisions already borrow the actual Unity observation
+        # rows. Sending the small reference/side-channel record inline
+        # avoids a second complete protocol-5 serialization just to
+        # discover that it is below the shared-array threshold.
+        if all(isinstance(request[1],MappedLocalDecisions) for _,request in cohorts):
+            return False
         used = {slot for slot, _ in self._shared_waves.values()}
         slot = next((i for i in range(_INFERENCE_SLOT_COUNT) if i not in used), None)
         if slot is None or wave in self._shared_waves:
@@ -713,6 +729,17 @@ class LocalInferenceClient:
         # Small requests and nonlocal platforms keep the single socket frame.
         self.connection.send_bytes(pickle.dumps(message, protocol=5))
 
+    @staticmethod
+    def _decode_reply_frame(frame):
+        if isinstance(frame,tuple) and len(frame)==2 and frame[0]=="reply-batch":
+            replies=frame[1]
+            if (not isinstance(replies,tuple) or not 2<=len(replies)<=16
+                    or any(not isinstance(reply,tuple) or len(reply)!=2
+                           or type(reply[0]) is not bool for reply in replies)):
+                raise RuntimeError("Invalid local inference reply batch.")
+            return replies
+        return (frame,)
+
     def _receive_loop(self):
         # Drain socket frames even while the rollout thread handles Unity
         # steps or trajectories. Only that rollout thread applies replies
@@ -723,14 +750,7 @@ class LocalInferenceClient:
                 if not self.connection.poll(0.1):
                     continue
                 frame = pickle.loads(self.connection.recv_bytes(wan.MAX_DECOMPRESSED_PAYLOAD_BYTES))
-                if isinstance(frame,tuple) and len(frame)==2 and frame[0]=="reply-batch":
-                    replies=frame[1]
-                    if (not isinstance(replies,tuple) or not 2<=len(replies)<=16
-                            or any(not isinstance(reply,tuple) or len(reply)!=2
-                                   or type(reply[0]) is not bool for reply in replies)):
-                        raise RuntimeError("Invalid local inference reply batch.")
-                else:
-                    replies=(frame,)
+                replies=self._decode_reply_frame(frame)
                 error = None
             except Exception as exc:
                 replies, error = (None,), exc
@@ -748,7 +768,7 @@ class LocalInferenceClient:
 
     def has_ready_reply(self):
         if self._receiver is None:
-            return self.reply_ready.poll(0)
+            return bool(self._received) or self.reply_ready.poll(0)
         with self._reply_lock:
             return bool(self._received)
 
@@ -756,10 +776,13 @@ class LocalInferenceClient:
         # The rollout thread is the sole consumer, so a buffered frame
         # remains available until it takes it. Preserve the timed wait for
         # synchronous clients and for receivers that have no buffered data.
-        if not (self._receiver is not None and self.has_ready_reply()) and not self.reply_ready.poll(120):
+        if not self.has_ready_reply() and not self.reply_ready.poll(120):
             raise TimeoutError("Local GPU inference owner did not respond.")
         if self._receiver is None:
-            ok, result = pickle.loads(self.connection.recv_bytes(wan.MAX_DECOMPRESSED_PAYLOAD_BYTES))
+            if not self._received:
+                frame=pickle.loads(self.connection.recv_bytes(wan.MAX_DECOMPRESSED_PAYLOAD_BYTES))
+                self._received.extend(self._decode_reply_frame(frame))
+            ok,result=self._received.popleft()
         else:
             with self._reply_lock:
                 reply, error = self._received.popleft()
@@ -801,6 +824,8 @@ class LocalInferenceClient:
                     self.reply_ready.close()
                     self._reply_signal.close()
                     self._received.clear()
+            else:
+                self._received.clear()
             if self._shared_mapping is not None:
                 self._shared_mapping.close()
                 self._shared_mapping = None
