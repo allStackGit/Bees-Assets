@@ -1192,18 +1192,19 @@ impl From<NativeLevelEventError> for NativeLevelVisionError {
 /// original LevelOptions.AsteroidOption modifier. The interval is sampled
 /// once from the owning World RNG, just like Unity ScaledTimer.Reuse(...,
 /// true), then repeats at the same rate until the Level ends.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeCollisionAsteroidTimerSpec {
-    pub minimum_seconds: u32,
-    pub maximum_seconds: u32,
+    pub minimum_seconds: f32,
+    pub maximum_seconds: f32,
 }
 
 impl NativeCollisionAsteroidTimerSpec {
     pub fn valid(self) -> bool {
-        self.minimum_seconds >= 1 && self.minimum_seconds <= 3600 &&
+        self.minimum_seconds.is_finite() && self.minimum_seconds > 0.0 &&
+        self.maximum_seconds.is_finite() &&
         self.maximum_seconds >= self.minimum_seconds &&
-        self.maximum_seconds <= 3600
+        self.maximum_seconds <= 3600.0
     }
 }
 
@@ -1225,7 +1226,21 @@ impl NativeCollisionAsteroidTimer {
     {
         if !spec.valid() { return None; }
         let width = spec.maximum_seconds - spec.minimum_seconds;
-        let delay = spec.minimum_seconds + random.unity_next(width.max(1));
+        let delay = if spec.minimum_seconds.fract() == 0.0 &&
+            spec.maximum_seconds.fract() == 0.0
+        {
+            // Preserve the source System.Random integer draw, including its
+            // zero-width draw, for ordinary Unity Stage cadence.
+            let minimum = spec.minimum_seconds as u32;
+            let width = width as u32;
+            (minimum + random.unity_next(width.max(1))) as f32
+        } else if width == 0.0 {
+            // The RL bootstrap supplies an already selected fixed cadence;
+            // it does not draw a second random interval.
+            spec.minimum_seconds
+        } else {
+            spec.minimum_seconds + random.unity_float(width)
+        };
         Some(Self {
             spec, interval_seconds: delay as f32,
             elapsed_seconds: 0.0, spawned: 0,
@@ -1234,9 +1249,10 @@ impl NativeCollisionAsteroidTimer {
     fn checkpoint_valid(self, expected: Self) -> bool {
         self.spec == expected.spec &&
         self.interval_seconds == expected.interval_seconds &&
-        self.interval_seconds.is_finite() && self.interval_seconds >= self.spec.minimum_seconds as f32 &&
-        self.interval_seconds < self.spec.maximum_seconds.max(self.spec.minimum_seconds + 1) as f32 &&
-        self.interval_seconds.fract() == 0.0 &&
+        self.interval_seconds.is_finite() && self.interval_seconds >= self.spec.minimum_seconds &&
+        (self.interval_seconds < self.spec.maximum_seconds ||
+            (self.spec.minimum_seconds == self.spec.maximum_seconds &&
+             self.interval_seconds == self.spec.minimum_seconds)) &&
         // Unity's ScaledTimer.Update runs one callback per frame, not
         // a catch-up loop. A late tick may legitimately leave elapsed
         // above Length after subtracting only one interval.

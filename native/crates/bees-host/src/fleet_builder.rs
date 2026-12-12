@@ -1445,7 +1445,7 @@ fn choose_environment(
         Fixed(timer) => timer,
         Random => if random_collision_asteroids(&mut random, terrain.has_static_obstacles()) {
             let timer = stock_collision_asteroids()?.timer(1);
-            Some([timer.minimum_seconds, timer.maximum_seconds])
+            Some([timer.minimum_seconds as u32, timer.maximum_seconds as u32])
         } else { None },
     };
     let visibility = if !allow_fog {
@@ -2045,7 +2045,7 @@ fn choose_collision_asteroid_timer(stock: bool)
             (3, "Original asteroid storm")]
         {
             let timer = source.timer(option);
-            choices.push((Fixed(Some([timer.minimum_seconds, timer.maximum_seconds])), title,
+            choices.push((Fixed(Some([timer.minimum_seconds as u32, timer.maximum_seconds as u32])), title,
                 "  [Source Stage timing]"));
         }
     }

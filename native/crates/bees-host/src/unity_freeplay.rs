@@ -413,7 +413,10 @@ impl LegacyCollisionAsteroids {
             minimum_seconds = if option == 3 { 1 } else { (minimum_seconds / 2).max(1) };
             maximum_seconds = (maximum_seconds / 2).max(minimum_seconds);
         }
-        NativeCollisionAsteroidTimerSpec { minimum_seconds, maximum_seconds }
+        NativeCollisionAsteroidTimerSpec {
+            minimum_seconds: minimum_seconds as f32,
+            maximum_seconds: maximum_seconds as f32,
+        }
     }
 }
 

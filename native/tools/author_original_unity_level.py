@@ -362,10 +362,13 @@ def original_timer(source: dict) -> dict | None:
         raise ValueError("Source collision asteroid timer is invalid")
     # The source may use a fractional training bootstrap timer; do not
     # round it into a different asteroid field or silently disable spawns.
-    if (not float(minimum).is_integer() or not float(maximum).is_integer() or
-            not 1 <= minimum <= maximum <= 3600):
-        raise ValueError("Source asteroid timer cannot be represented by the native integer Level timer")
-    return {"minimum_seconds": int(minimum), "maximum_seconds": int(maximum)}
+    if not 0 < minimum <= maximum <= 3600:
+        raise ValueError("Source asteroid timer must be in (0, 3600] seconds")
+    # Ordinary Unity Stage timers are integer ranges. The RL bootstrap
+    # instead captures its already-selected fixed float interval.
+    if (not float(minimum).is_integer() or not float(maximum).is_integer()) and minimum != maximum:
+        raise ValueError("Source fractional asteroid cadence must be a fixed interval")
+    return {"minimum_seconds": minimum, "maximum_seconds": maximum}
 
 
 def source_campaign_obstacle_layout(
