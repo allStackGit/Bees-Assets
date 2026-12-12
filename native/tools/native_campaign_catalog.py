@@ -74,58 +74,31 @@ def load_original_campaign_catalog() -> tuple[dict, ...]:
     return tuple(rows)
 
 
-def load_uranus_new_threat_reinforcement_wave() -> tuple[
-    float, tuple[int, ...], tuple[float, float]
-]:
-    """Read Uranus III's authored wave timing, roster and spawn offset."""
-    root = Path(__file__).resolve().parents[2]
-    setup_path = root / "Scripts/Levels/Level.Campaign.Uranus3.cs"
-    type_path = root / "Scripts/ConfigData.Types.cs"
-    try:
-        setup = setup_path.read_text(encoding="utf-8")
-        type_source = type_path.read_text(encoding="utf-8")
-    except OSError as error:
-        raise ValueError("cannot read Uranus III source reinforcement data") from error
+def _csharp_block(source: str, opening: int) -> str:
+    depth = 0
+    for index in range(opening, len(source)):
+        if source[index] == "{":
+            depth += 1
+        elif source[index] == "}":
+            depth -= 1
+            if depth == 0:
+                return source[opening + 1:index]
+    raise ValueError("Unity source block is not closed")
 
+
+def _csharp_method_body(source: str, name: str) -> str:
     method = re.search(
-        r"\bpublic\s+void\s+Uranus3ANewThreat\s*\(\s*\)\s*\{", setup,
+        rf"\b(?:public|private|internal|protected)\s+void\s+{re.escape(name)}"
+        r"\s*\([^)]*\)\s*\{", source,
     )
     if method is None:
-        raise ValueError("Uranus III setup method is missing")
+        raise ValueError(f"Unity source method {name} is missing")
+    opening = source.find("{", method.start(), method.end())
+    return _csharp_block(source, opening)
 
-    def block(source: str, opening: int) -> str:
-        depth = 0
-        for index in range(opening, len(source)):
-            if source[index] == "{":
-                depth += 1
-            elif source[index] == "}":
-                depth -= 1
-                if depth == 0:
-                    return source[opening + 1:index]
-        raise ValueError("Uranus III source block is not closed")
 
-    method_open = setup.find("{", method.start(), method.end())
-    method_body = block(setup, method_open)
-    positions = re.search(
-        r"Vector2\[\]\s+spawnPositions\s*=\s*\{\s*"
-        r"CurrentLevelOptions\.AIStartingPosition\s*-\s*new\s+Vector2\s*\(\s*"
-        r"(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)\s*,\s*"
-        r"CurrentLevelOptions\.AIStartingPosition",
-        method_body,
-    )
-    if positions is None:
-        raise ValueError("Uranus III source spawn positions are incomplete")
-    spawn_offset = (-float(positions.group(1)), -float(positions.group(2)))
-    timer = re.search(
-        r"new\s+ScaledTimer\s*\(\s*(\d+(?:\.\d+)?)f\s*,\s*\(\)\s*=>\s*\{",
-        method_body,
-    )
-    if timer is None:
-        raise ValueError("Uranus III reinforcement timer is missing")
-    timer_open = method_body.find("{", timer.start(), timer.end())
-    timer_body = block(method_body, timer_open)
-
-    enum = re.search(r"\benum\s+ShipTypes\s*\{([^}]+)\}", type_source, re.S)
+def _unity_ship_type_ids(source: str) -> dict[str, int]:
+    enum = re.search(r"\benum\s+ShipTypes\s*\{([^}]+)\}", source, re.S)
     if enum is None:
         raise ValueError("Unity ShipTypes enum is missing")
     ship_types = {}
@@ -143,6 +116,48 @@ def load_uranus_new_threat_reinforcement_wave() -> tuple[
             raise ValueError("Unity ShipTypes enum contains duplicate entries")
         ship_types[name] = ship_id
         next_id = ship_id + 1
+    return ship_types
+
+
+def _read_source_positions(method_body: str, name: str):
+    positions = re.search(
+        rf"Vector2\[\]\s+{re.escape(name)}\s*=\s*\{{\s*"
+        r"CurrentLevelOptions\.AIStartingPosition\s*-\s*new\s+Vector2\s*\(\s*"
+        r"(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)\s*,\s*"
+        r"CurrentLevelOptions\.AIStartingPosition",
+        method_body,
+    )
+    if positions is None:
+        return None
+    return (-float(positions.group(1)), -float(positions.group(2)))
+
+
+def load_uranus_new_threat_reinforcement_wave() -> tuple[
+    float, tuple[int, ...], tuple[float, float]
+]:
+    """Read Uranus III's authored wave timing, roster and spawn offset."""
+    root = Path(__file__).resolve().parents[2]
+    setup_path = root / "Scripts/Levels/Level.Campaign.Uranus3.cs"
+    type_path = root / "Scripts/ConfigData.Types.cs"
+    try:
+        setup = setup_path.read_text(encoding="utf-8")
+        type_source = type_path.read_text(encoding="utf-8")
+    except OSError as error:
+        raise ValueError("cannot read Uranus III source reinforcement data") from error
+
+    method_body = _csharp_method_body(setup, "Uranus3ANewThreat")
+    spawn_offset = _read_source_positions(method_body, "spawnPositions")
+    if spawn_offset is None:
+        raise ValueError("Uranus III source spawn positions are incomplete")
+    timer = re.search(
+        r"new\s+ScaledTimer\s*\(\s*(\d+(?:\.\d+)?)f\s*,\s*\(\)\s*=>\s*\{",
+        method_body,
+    )
+    if timer is None:
+        raise ValueError("Uranus III reinforcement timer is missing")
+    timer_open = method_body.find("{", timer.start(), timer.end())
+    timer_body = _csharp_block(method_body, timer_open)
+    ship_types = _unity_ship_type_ids(type_source)
 
     names = re.findall(
         r"GetSquadByComposition\s*\(\s*this\s*,\s*"
@@ -152,3 +167,71 @@ def load_uranus_new_threat_reinforcement_wave() -> tuple[
     if not names or any(name not in ship_types for name in names):
         raise ValueError("Uranus III reinforcement composition is incomplete")
     return float(timer.group(1)), tuple(ship_types[name] for name in names), spawn_offset
+
+
+def load_uranus_defensive_reinforcement_waves() -> tuple[
+    dict[float, tuple[tuple[int, ...], ...]],
+    tuple[float, float], tuple[float, float], tuple[float, float], float,
+]:
+    """Read Uranus II's timer waves, authored squad classes and both routes."""
+    root = Path(__file__).resolve().parents[2]
+    setup_path = root / "Scripts/Levels/Level.Campaign.Uranus2.cs"
+    type_path = root / "Scripts/ConfigData.Types.cs"
+    try:
+        setup = setup_path.read_text(encoding="utf-8")
+        type_source = type_path.read_text(encoding="utf-8")
+    except OSError as error:
+        raise ValueError("cannot read Uranus II source reinforcement data") from error
+
+    setup_body = _csharp_method_body(setup, "Uranus2OnTheDefensive")
+    method_body = _csharp_method_body(setup, "StartUranus2Waves")
+    upper_spawn_offset = _read_source_positions(setup_body, "upperPositions")
+    lower_positions = re.search(
+        r"Vector2\[\]\s+lowerPositions\s*=\s*\{\s*"
+        r"new\s+Vector2\s*\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)\s*,\s*"
+        r"new\s+Vector2\s*\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)",
+        setup_body,
+    )
+    if upper_spawn_offset is None or lower_positions is None:
+        raise ValueError("Uranus II source reinforcement routes are incomplete")
+    lower_spawn, lower_entry = (
+        (float(lower_positions.group(1)), float(lower_positions.group(2))),
+        (float(lower_positions.group(3)), float(lower_positions.group(4)),),
+    )
+    ship_types = _unity_ship_type_ids(type_source)
+    timers = re.finditer(
+        r"ScaledTimer\s+wave\d+\s*=\s*new\s+ScaledTimer\s*\(\s*"
+        r"(\d+(?:\.\d+)?)f\s*,\s*\(\)\s*=>\s*\{",
+        method_body,
+    )
+    waves = {}
+    saved_squad_prefix_due = None
+    for timer in timers:
+        opening = method_body.find("{", timer.start(), timer.end())
+        timer_body = _csharp_block(method_body, opening)
+        formations = []
+        for authored_list in re.finditer(
+            r"new\s+List<SavedSquad>\s*\(\s*\)\s*\{([^{}]*)\}",
+            timer_body, re.S,
+        ):
+            names = re.findall(
+                r"GetSquadByComposition\s*\(\s*this\s*,\s*"
+                r"ConfigData\.ShipTypes\.(\w+)\s*,\s*\d+\s*,",
+                authored_list.group(1),
+            )
+            if not names or any(name not in ship_types for name in names):
+                raise ValueError("Uranus II source reinforcement composition is incomplete")
+            formations.append(tuple(ship_types[name] for name in names))
+        due = float(timer.group(1))
+        if due in waves or not formations:
+            raise ValueError("Uranus II source reinforcement timer is ambiguous")
+        waves[due] = tuple(formations)
+        if "GetSavedSquads()" in timer_body:
+            if saved_squad_prefix_due is not None or len(formations) != 2:
+                raise ValueError("Uranus II source saved-squad reinforcement is ambiguous")
+            saved_squad_prefix_due = due
+    if len(waves) != 6:
+        raise ValueError("Uranus II source must define six reinforcement timers")
+    if saved_squad_prefix_due is None:
+        raise ValueError("Uranus II source saved-squad reinforcement is missing")
+    return waves, upper_spawn_offset, lower_spawn, lower_entry, saved_squad_prefix_due

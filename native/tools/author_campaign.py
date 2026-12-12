@@ -29,6 +29,7 @@ from carrier_family import (
 from native_campaign_catalog import (
     load_original_campaign_catalog, load_original_campaign_levels,
     load_uranus_new_threat_reinforcement_wave,
+    load_uranus_defensive_reinforcement_waves,
 )
 
 
@@ -1748,21 +1749,25 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                 }
             }
         elif story == "uranus_on_the_defensive":
+            authored_waves, upper_spawn_offset, lower_spawn, lower_entry, \
+                saved_squad_prefix_due = \
+                load_uranus_defensive_reinforcement_waves()
             # Uranus II is a real mining/withdrawal encounter with six
             # timed physical Bee waves; attach its shared Level story only
             # to a source scene that actually implements those mechanics.
             # No shadow mission simulation or invented reinforcement plans.
             zone = level.get("extraction")
             waves = level.get("reinforcements")
-            # The six source timers create NINE physical deployments.
-            # The 480/540/600-second callbacks each spawn TWO independent
-            # routes, upper and lower. Never silently combine them into
-            # one oversized squad or omit the lower flanking lane.
-            expected = ((120.0, 1), (240.0, 1), (360.0, 1),
-                        (480.0, 2), (540.0, 2), (600.0, 2))
+            # Each source timer retains its independent upper/lower routes.
+            # Never combine them into one oversized squad or omit the lower
+            # flanking lane.
+            expected = tuple((due, len(formations))
+                             for due, formations in authored_waves.items())
+            expected_wave_count = sum(count for _, count in expected)
             times = [wave.get("after_seconds") for wave in waves
                      if isinstance(wave, dict)] if isinstance(waves, list) else []
-            valid_waves = (isinstance(waves, list) and len(waves) == 9 and
+            valid_waves = (isinstance(waves, list) and
+                           len(waves) == expected_wave_count and
                            len(times) == len(waves) and
                            all(type(time) in (int, float) and
                                time == time and 0 <= time < float("inf")
@@ -1792,16 +1797,18 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                         ai_home = [ai_home.get("x"), ai_home.get("y")]
                 valid_waves = (
                     same_point(upper_entry, ai_home) and
-                    same_point(upper_spawn, [ai_home[0] + 100, ai_home[1]])
+                    same_point(upper_spawn,
+                               [ai_home[0] + upper_spawn_offset[0],
+                                ai_home[1] + upper_spawn_offset[1]])
                     and all(
                         sum(same_route(wave, upper_spawn, upper_entry)
                             for wave in waves
                             if abs(wave["after_seconds"] - due) <= 0.0001) == 1 and
-                        sum(same_route(wave, [600, -512], [450, -450])
+                        sum(same_route(wave, lower_spawn, lower_entry)
                             for wave in waves
                             if abs(wave["after_seconds"] - due) <= 0.0001) ==
-                            (0 if due < 480 else 1)
-                        for due, _ in expected
+                            (count - 1)
+                        for due, count in expected
                     )
                 )
                 # Source GetSquadByComposition(..., canHaveFewerShips,
@@ -1810,20 +1817,11 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                 # and independent squad identities; don't require ideal
                 # sizes that the original surviving SavedSquads may lack.
                 # The fifth upper route also prefixes veteran squads.
-                ordinary = [16, 14, 21, 15, 15]
-                late_upper = [14, 21, 15, 3, 16]
-                lower = [14, 21, 15, 22, 22, 16]
-                formations = {
-                    (120, "upper"): ordinary,
-                    (240, "upper"): ordinary,
-                    (360, "upper"): [22, 22, 14, 21, 15],
-                    (480, "upper"): [22, 22, 14, 16],
-                    (480, "lower"): [21, 14, 21],
-                    (540, "upper"): late_upper,
-                    (540, "lower"): lower,
-                    (600, "upper"): late_upper,
-                    (600, "lower"): [14, 21, 15, 22, 22, 3, 16],
-                }
+                formations = {}
+                for due, authored_formations in authored_waves.items():
+                    for lane_index, required in enumerate(authored_formations):
+                        lane = "upper" if lane_index == 0 else "lower"
+                        formations[(int(due), lane)] = required
                 source_squads = {
                     squad["item_id"]: squad for squad in scene.get("squads", [])
                     if isinstance(squad, dict) and type(squad.get("item_id")) is int
@@ -1852,8 +1850,8 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                     # previously fought SavedSquads. Require at least
                     # one surviving newly selected formation so a wholly
                     # arbitrary fleet cannot masquerade as this wave.
-                    if (when, lane) == (540, "upper"):
-                        if actual and not any(
+                    if when == saved_squad_prefix_due and lane == "upper":
+                        if not actual or not any(
                                 source_types_in_order(actual[start:], required)
                                 for start in range(len(actual))):
                             valid_waves = False
