@@ -1303,6 +1303,27 @@ def _source_pluto_anomaly_starting_squads(scene: dict, player_side: int) -> None
             "Unity Pluto I live squads disagree with source composition selection "
             "from campaign_fleet_data and campaign_saved_squads_data"
         )
+    roster_by_id = {squad["saved_squad_id"]: squad for squad in source_view["saved_squad_roster"]}
+    ships_by_id = {ship["entity_id"]: ship for ship in scene.get("ships", [])
+                   if isinstance(ship, dict)}
+    live_by_saved_id = {squad.get("saved_squad_id"): squad for squad in live}
+    for saved_id in selected:
+        saved = roster_by_id[saved_id]
+        deployed = live_by_saved_id[saved_id]
+        expected_members = sorted(
+            (ship["fleet_ship_id"], ship["ship_type"])
+            for ship in saved["ships"] if ship["is_dead"] is False
+        )
+        actual_members = sorted(
+            (ships_by_id[ship_id].get("fleet_ship_id"),
+             ships_by_id[ship_id].get("ship_type"))
+            for ship_id in deployed["member_ids"]
+            if ship_id in ships_by_id
+        )
+        if actual_members != expected_members:
+            raise ValueError(
+                f"Unity Pluto I deployed members disagree with saved squad {saved_id}"
+            )
 
 
 def _source_pluto_reinforcements_wave(scene: dict, player_side: int) -> list[dict]:
