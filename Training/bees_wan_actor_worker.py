@@ -2365,6 +2365,27 @@ def run_local_inference_owner(directory: Path) -> int:
     # Borrowers keep a single submission under their learner-priority lease.
     execution_width = len(graph_cache.streams)*(1 if overflow else 2)
     input_slots = [{} for _ in range(execution_width+preparation_width)]
+    # Windows file mappings cannot survive player retirement. Borrow each
+    # generation once per cohort and reuse it for the action write; the
+    # existing input-slot credit owns it until completion. Linux keeps the
+    # independent preparation LRU and persistent HIP registration cache.
+    windows_slot_mappings = [None for _ in input_slots] if os.name=="nt" else None
+
+    def slot_mappings(slot):
+        if windows_slot_mappings is None:
+            return action_mappings
+        mappings = windows_slot_mappings[slot]
+        if mappings is None:
+            mappings = windows_slot_mappings[slot] = ActionMappings(directory.parent)
+        return mappings
+
+    def close_slot_mappings(slot):
+        if windows_slot_mappings is not None:
+            mappings = windows_slot_mappings[slot]
+            if mappings is not None:
+                mappings.close()
+                windows_slot_mappings[slot] = None
+
     streams_need_weight_fence = True
     primary_lease = PrimaryInferenceLease()
 
@@ -2399,7 +2420,8 @@ def run_local_inference_owner(directory: Path) -> int:
         oldest = min((item[3] for item in active.values()),default=time.perf_counter())
         service_intervals[:] = [(max(a,oldest),b) for a,b in service_intervals if b>oldest]
 
-    def deliver(group,count,output,started,submitted):
+    def deliver(group,count,output,started,submitted,input_slot):
+        mappings = slot_mappings(input_slot)
         release_output = getattr(output, "release", None)
         changed_mappings = set()
         try:
@@ -2425,7 +2447,7 @@ def run_local_inference_owner(directory: Path) -> int:
                     if getattr(steps, "_bees_shared_action_targets", ()):
                         if c != 11 or d != 11:
                             raise ValueError("Shared arena action ABI differs.")
-                        shared = action_mappings.write_packed(steps, rows)
+                        shared = mappings.write_packed(steps, rows)
                     if shared:
                         staged_rows+=len(steps)
                         # The numerical policy result is already in the
@@ -2444,7 +2466,7 @@ def run_local_inference_owner(directory: Path) -> int:
                            for name,field in output.items()}
                     if getattr(steps, "_bees_shared_action_targets", ()):
                         action = value["env_action"]
-                        action_mappings.write(steps, action.continuous, action.discrete)
+                        mappings.write(steps, action.continuous, action.discrete)
                 # All numeric rows are visible before publishing the
                 # per-behavior release marker. The collector's completion
                 # socket is now only needed for training ownership.
@@ -2454,7 +2476,7 @@ def run_local_inference_owner(directory: Path) -> int:
                     action = value["action"]
                     if not (np.isfinite(action.continuous).all() and np.isfinite(action.discrete).all()):
                         raise RuntimeError("Nonfinite early arena policy output.")
-                action_mappings.publish_early(steps, packed=packed, changed=changed_mappings)
+                mappings.publish_early(steps, packed=packed, changed=changed_mappings)
                 replies.append((result,value))
                 offset=end
             # A completed GPU cohort can contain many arenas from the same
@@ -2466,8 +2488,7 @@ def run_local_inference_owner(directory: Path) -> int:
             # Windows cannot unlink a retired arena while another process
             # retains its mapping. All writes are finished here; close before
             # the collector sees the completion that permits retirement.
-            if os.name=="nt":
-                action_mappings.close()
+            close_slot_mappings(input_slot)
             respond_completed(replies)
             add_stage(reply_split_cpu_seconds=time.thread_time()-stage_cpu,
                       direct_action_dma_rows=dma_rows,
@@ -2475,8 +2496,9 @@ def run_local_inference_owner(directory: Path) -> int:
                       staged_shared_action_rows=staged_rows)
             account(1,len(group),count,0,started,time.perf_counter())
         except Exception as exc:
-            if os.name=="nt":
-                action_mappings.close()
+            # Windows never has early futex notifications; ensure all
+            # borrowed file handles close before reporting the failed cohort.
+            close_slot_mappings(input_slot)
             for _,_,result in group:
                 respond(result,error=exc)
         finally:
@@ -2501,7 +2523,7 @@ def run_local_inference_owner(directory: Path) -> int:
                           device_completion_count=1,
                           completion_queue_wait_wall_seconds=0.0,
                           completion_queue_wait_count=1)
-                deliver(group,count,output,started,submitted)
+                deliver(group,count,output,started,submitted,input_slot)
                 completed = True
             # Retire all completed lanes in one pass, rather than querying
             # the same unfinished HIP events again for every completion.
@@ -2524,6 +2546,7 @@ def run_local_inference_owner(directory: Path) -> int:
                           device_submission_queue_wall_seconds=max(0.,lease_started-prepared_at),
                           device_submission_queue_count=1)
                 if not admitted:
+                    close_slot_mappings(input_slot)
                     for _,_,result in group:
                         respond(result,None)
                     account(0,0,0,len(group),assembly_started,time.perf_counter())
@@ -2567,7 +2590,7 @@ def run_local_inference_owner(directory: Path) -> int:
                     active[input_slot]=(group,len(combined),output,
                                         assembly_started,submitted,host_plan,input_slot,graph_key,lane)
                 else:
-                    deliver(group,len(combined),output,assembly_started,submitted)
+                    deliver(group,len(combined),output,assembly_started,submitted,input_slot)
                 # Active completion (or deliver) owns the registration now.
                 transfer = None
                 release_started=time.perf_counter()
@@ -2592,6 +2615,7 @@ def run_local_inference_owner(directory: Path) -> int:
                         release = getattr(item[2], "release", None)
                         if release is not None:
                             release()
+            close_slot_mappings(input_slot)
             if isinstance(exc,torch.cuda.OutOfMemoryError) and overflow:
                 torch.cuda.empty_cache()
                 account(0,0,0,len(group),assembly_started,time.perf_counter())
@@ -2610,13 +2634,9 @@ def run_local_inference_owner(directory: Path) -> int:
     def prepare_cohort(key,group,input_slot):
         try:
             return prepare_cohort_inputs(key,group,input_slot)
-        finally:
-            # Host inputs own their storage by the end of preparation.
-            # Do not keep a Windows file mapping cached beyond the cohort.
-            if os.name=="nt":
-                mappings=getattr(observation_local,"mappings",None)
-                if mappings is not None:
-                    mappings.close()
+        except BaseException:
+            close_slot_mappings(input_slot)
+            raise
 
     def prepare_cohort_inputs(key,group,input_slot):
         # No model mutation can run until every future in this wave has
@@ -2635,11 +2655,14 @@ def run_local_inference_owner(directory: Path) -> int:
         from bees_mlagents_structured_policy import CompactLocalDecisions, BEES_OBSERVATION_SIZE
         from bees_arena_shared_actions import MappedLocalDecisions
         if any(isinstance(steps,MappedLocalDecisions) for steps,_,_ in group):
-            mappings = getattr(observation_local,"mappings",None)
-            if mappings is None:
-                mappings = observation_local.mappings = ActionMappings(directory.parent)
-                with observation_cache_lock:
-                    observation_caches.append(mappings)
+            if windows_slot_mappings is not None:
+                mappings = slot_mappings(input_slot)
+            else:
+                mappings = getattr(observation_local,"mappings",None)
+                if mappings is None:
+                    mappings = observation_local.mappings = ActionMappings(directory.parent)
+                    with observation_cache_lock:
+                        observation_caches.append(mappings)
             structured = _structured_graph_eligible(policy)
             if (structured and graph_cache.enabled and all(
                     isinstance(steps,MappedLocalDecisions) for steps,_,_ in group)):
@@ -3419,6 +3442,9 @@ def run_local_inference_owner(directory: Path) -> int:
             try:
                 for mappings in observation_caches:
                     mappings.close()
+                if windows_slot_mappings is not None:
+                    for slot in range(len(windows_slot_mappings)):
+                        close_slot_mappings(slot)
                 action_mappings.close()
             finally:
                 poll_timer.close()
