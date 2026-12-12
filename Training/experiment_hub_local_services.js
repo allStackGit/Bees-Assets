@@ -30,34 +30,85 @@ function reject(message,status=409) {
     throw error;
 }
 function activeJobs(hub) {
-    return hub.snapshot().jobs.filter(job=>BUSY.has(job.status));
+    return hub.state.jobs.filter(job=>!job.capacity_released_at&&BUSY.has(job.status));
 }
 const MACHINE_ID=/^[a-z][a-z0-9_-]{0,47}$/;
-// Only narrow the restart barrier to local jobs when the installed agent's
-// actual EnvironmentFile matches its private enrollment. Unknown or unusual
-// service configurations retain the conservative all-machine barrier.
-async function enrolledLocalAgentMachine(hub) {
-    if(process.platform!=='linux')return null;
-    const file=path.join(os.homedir(),'.config/experiment-hub/agent.env');
+// Establish the identity of the installed local service, not a guessed
+// hostname or enrollment path. Never expose the credential in a response.
+function authenticatedEnrollment(hub,rows) {
+    const value=key=>{
+        const matches=rows.filter(row=>row.startsWith(key+'='));
+        if(matches.length!==1)return null;
+        const raw=matches[0].slice(key.length+1).trim();
+        return raw.replace(/^(['"])(.*)\1$/,'$2');
+    };
+    const id=value('EXPERIMENT_HUB_MACHINE_ID');
+    const token=value('EXPERIMENT_HUB_AGENT_TOKEN');
+    if(!MACHINE_ID.test(id||'')||!token)return null;
     try {
-        const {stdout}=await run(SYSTEMCTL,['--user','show',UNITS.agent,
-            '--property=EnvironmentFiles'],{timeout:5000,maxBuffer:4096});
-        if(stdout.trim()!=='EnvironmentFiles='+file+' (ignore_errors=no)')
-            return null;
-        const stat=fs.lstatSync(file);
-        if(!stat.isFile()||stat.isSymbolicLink()||
-            stat.uid!==process.getuid()||(stat.mode&0o077)!==0)
-            return null;
-        const ids=fs.readFileSync(file,'utf8').split(/\r?\n/)
-            .filter(line=>line.startsWith('EXPERIMENT_HUB_MACHINE_ID='));
-        if(ids.length!==1)return null;
-        const id=ids[0].slice('EXPERIMENT_HUB_MACHINE_ID='.length)
-            .trim().replace(/^['"]|['"]$/g,'');
-        if(!MACHINE_ID.test(id)||
-            !hub.snapshot().machines.some(machine=>machine.id===id))
-            return null;
+        hub.authenticateAgent(id,token);
         return id;
     }catch {return null;}
+}
+async function enrolledLocalAgent(hub) {
+    if(process.platform!=='linux')return null;
+    try {
+        const {stdout}=await run(SYSTEMCTL,['--user','show',UNITS.agent,
+            '--property=LoadState,ActiveState,MainPID,ExecStart,EnvironmentFiles'],
+            {timeout:5000,maxBuffer:16384});
+        const fields=Object.fromEntries(stdout.split('\n')
+            .filter(line=>line.includes('='))
+            .map(line=>[line.slice(0,line.indexOf('=')),line.slice(line.indexOf('=')+1)]));
+        if(fields.LoadState!=='loaded')return null;
+        const entry=path.join(__dirname,'experiment_hub_agent.js');
+        // Accept a single configured private environment file, including
+        // alternative enrollment locations. Multiple files are ambiguous.
+        const match=/^(.+?)\s+\(ignore_errors=(?:no|yes)\)$/
+            .exec((fields.EnvironmentFiles||'').trim());
+        let file=null, configured=null;
+        try {
+            if(match&&!match[1].includes('(ignore_errors=')) {
+                const candidate=match[1];
+                if(path.isAbsolute(candidate)) {
+                    const stat=fs.lstatSync(candidate);
+                    if(stat.isFile()&&!stat.isSymbolicLink()&&
+                        stat.uid===process.getuid()&&(stat.mode&0o077)===0&&
+                        stat.size<=65536) {
+                        configured=authenticatedEnrollment(hub,
+                            fs.readFileSync(candidate,'utf8').split(/\r?\n/));
+                        if(configured)file=candidate;
+                    }
+                }
+            }
+        }catch {
+            // A missing or unreadable enrollment file cannot identify a
+            // stopped agent. An active agent can still prove its ownership.
+        }
+        const pid=Number(fields.MainPID);
+        if(fields.ActiveState==='active'&&Number.isSafeInteger(pid)&&pid>0) {
+            // The process environment is authoritative for the live owner:
+            // systemd's textual EnvironmentFiles format and paths can vary.
+            const proc='/proc/'+pid;
+            if(fs.statSync(proc).uid!==process.getuid())return null;
+            const args=fs.readFileSync(proc+'/cmdline','utf8').split('\0');
+            if(!args[1])return null;
+            const script=path.resolve(fs.realpathSync(proc+'/cwd'),args[1]);
+            if(fs.realpathSync(script)!==fs.realpathSync(entry))return null;
+            const running=authenticatedEnrollment(hub,
+                fs.readFileSync(proc+'/environ','utf8').split('\0'));
+            if(!running||(configured&&configured!==running))return null;
+            return {id:running,file};
+        }
+        // A stopped or failed managed unit can still have durable native
+        // claims. Its authenticated enrollment identifies those claims.
+        if(!['inactive','failed'].includes(fields.ActiveState)||pid!==0||
+            !configured||!String(fields.ExecStart||'').includes(' '+entry+' '))
+            return null;
+        return {id:configured,file};
+    }catch {return null;}
+}
+async function enrolledLocalAgentMachine(hub) {
+    return (await enrolledLocalAgent(hub))?.id||null;
 }
 // The coordinator and learner share a canonical private rollout key. The
 // operator selects only a machine ID; neither arbitrary URLs nor key paths
@@ -106,7 +157,8 @@ async function configureTinyBrainsCollectors(hub,value) {
         !MACHINE_ID.test(String(value.machine_id||''))||
         Object.keys(value).some(k=>!['confirm_connect','machine_id'].includes(k)))
         reject('Confirm one enrolled TinyBrains collector machine.',400);
-    const localId=await enrolledLocalAgentMachine(hub);
+    const enrollment=await enrolledLocalAgent(hub);
+    const localId=enrollment?.id;
     const unit=await unitStatus('agent');
     if(!localId||!unit.managed)reject('Halifax native agent service is not configured for managed local deployment.');
     const activity=await restartActivity(hub,'agent');
@@ -120,7 +172,8 @@ async function configureTinyBrainsCollectors(hub,value) {
     const {workers,keyDirectory}=approvedTinyBrainsWorkers(hub);
     const chosen=workers.find(worker=>worker.machine_id===value.machine_id&&worker.ready);
     if(!chosen)reject('Selected machine has not reported two trusted TinyBrains collector ports and native preflight.');
-    const file=path.join(os.homedir(),'.config/experiment-hub/agent.env');
+    const file=enrollment.file;
+    if(!file)reject('Halifax agent enrollment file could not be verified.');
     const st=fs.lstatSync(file);
     if(!st.isFile()||st.isSymbolicLink()||
         st.uid!==process.getuid()||(st.mode&0o077)!==0)
@@ -216,7 +269,7 @@ async function status(hub) {
         platform:machine.agent_platform||null,
         native_restart_blocked:snapshot.jobs.some(job=>
             (!job.assigned_machine_id||job.assigned_machine_id===machine.id)&&
-            BUSY.has(job.status)),
+            !job.capacity_released_at&&BUSY.has(job.status)),
         installed_projects:(machine.installed_projects||[]).filter(project=>
             ['tinybrains','courier'].includes(project)),
         issue:machine.evaluator_service_issue||null,
