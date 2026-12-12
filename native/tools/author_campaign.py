@@ -28,7 +28,7 @@ from carrier_family import (
 )
 from native_campaign_catalog import (
     load_original_campaign_catalog, load_original_campaign_levels,
-    load_neptune_mining_field_positions,
+    load_mining_field_positions,
     load_uranus_new_threat_reinforcement_wave,
     load_uranus_defensive_reinforcement_waves,
 )
@@ -110,10 +110,13 @@ def same_point(actual, expected) -> bool:
                 for a, b in zip(actual, expected)))
 
 
-def neptune_mining_fields_match_source(scene: dict, setup_method: str) -> bool:
-    """Match a Neptune mission's code-positioned ore fields exactly."""
+def mining_fields_match_source(scene: dict, source_file: str,
+                               setup_method: str, expected_count: int) -> bool:
+    """Match a mission's code-positioned ore fields exactly."""
     fields = scene.get("mining_asteroids")
-    expected = load_neptune_mining_field_positions(setup_method)
+    expected = load_mining_field_positions(
+        source_file, setup_method, expected_count
+    )
     return (isinstance(fields, list) and len(fields) == len(expected) and
             all(sum(same_point(field.get("position"), point)
                     for field in fields if isinstance(field, dict)) == 1
@@ -887,10 +890,10 @@ def uranus_defensive_mining_source(scene: dict) -> bool:
                      if isinstance(obstacles, list) else None)
     if not isinstance(asteroids, list) or len(asteroids) != 6:
         return False
-    authored = [
-        (235.0, -105.0), (0.0, -300.0), (20.0, -400.0),
-        (-80.0, -370.0), (-350.0, 80.0), (-200.0, 200.0),
-    ]
+    authored = load_mining_field_positions(
+        "Scripts/Levels/Level.Campaign.Uranus2.cs",
+        "Uranus2OnTheDefensive", 6,
+    )
     locations = []
     seen = set()
     for asteroid in asteroids:
@@ -1536,8 +1539,9 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
             if (scene.get("human_side") != args.player_side or
                     scene.get("activate_hivemind") is not False or
                     scene.get("activate_mining") is not True or
-                    not neptune_mining_fields_match_source(
-                        scene, "Neptune1SeizeTheMeans") or
+                    not mining_fields_match_source(
+                        scene, "Scripts/Levels/Level.Campaign.Neptune.cs",
+                        "Neptune1SeizeTheMeans", 5) or
                     not isinstance(run.get("hivemind"), dict) or
                     run["hivemind"].get("issue_source_commands") is not True or
                     level.get("campaign_dialogue") is not None or
@@ -1585,8 +1589,9 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                     scene.get("activate_hivemind") is not True or
                     not isinstance(run.get("hivemind"), dict) or
                     run["hivemind"].get("issue_source_commands") is not True or
-                    not neptune_mining_fields_match_source(
-                        scene, "Neptune2OfProduction") or
+                    not mining_fields_match_source(
+                        scene, "Scripts/Levels/Level.Campaign.Neptune.cs",
+                        "Neptune2OfProduction", 5) or
                     not neptune_production_waves_match_source(scene, level) or
                     level.get("campaign_dialogue") is not None or
                     any(level.get(name) is not None for name in

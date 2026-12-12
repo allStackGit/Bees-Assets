@@ -132,14 +132,15 @@ def _read_source_positions(method_body: str, name: str):
     return (-float(positions.group(1)), -float(positions.group(2)))
 
 
-def load_neptune_mining_field_positions(method_name: str) -> tuple[tuple[float, float], ...]:
-    """Read one Neptune mission's explicitly authored mining coordinates."""
+def load_mining_field_positions(source_relative_path: str, method_name: str,
+                                expected_count: int) -> tuple[tuple[float, float], ...]:
+    """Read authored mining field positions from one Unity mission method."""
     root = Path(__file__).resolve().parents[2]
-    source_path = root / "Scripts/Levels/Level.Campaign.Neptune.cs"
+    source_path = root / source_relative_path
     try:
         source = source_path.read_text(encoding="utf-8")
     except OSError as error:
-        raise ValueError("cannot read Neptune source mining field data") from error
+        raise ValueError(f"cannot read {method_name} source mining field data") from error
     method = _csharp_method_body(source, method_name)
     positions = {}
     for index, x, y in re.findall(
@@ -151,9 +152,11 @@ def load_neptune_mining_field_positions(method_name: str) -> tuple[tuple[float, 
         if index in positions:
             raise ValueError(f"{method_name} repeats a mining field position")
         positions[index] = (float(x), float(y))
-    if sorted(positions) != list(range(5)):
-        raise ValueError(f"{method_name} must position all five mining fields")
-    return tuple(positions[index] for index in range(5))
+    if sorted(positions) != list(range(expected_count)):
+        raise ValueError(
+            f"{method_name} must position all {expected_count} mining fields"
+        )
+    return tuple(positions[index] for index in range(expected_count))
 
 
 def load_uranus_new_threat_reinforcement_wave() -> tuple[
