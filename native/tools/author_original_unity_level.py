@@ -1130,41 +1130,13 @@ def _source_uranus_defensive_waves(scene: dict, player_side: int) -> list[dict]:
                 break
         if closing is None:
             raise ValueError("Unity Uranus II source squad list is malformed")
-        calls.append([(name, int(count), fewer == "true", more == "true")
+        calls.append((position, [(name, int(count), fewer == "true", more == "true")
             for name, count, fewer, more in re.findall(
                 r"GetSquadByComposition\(this,\s*ConfigData\.ShipTypes\.(\w+),"
                 r"\s*(\d+)(?:,\s*(true|false))?(?:,\s*(true|false))?\)",
                 method[opening + 1:closing],
-            )])
+            )]))
         cursor = closing + 1
-    expected = [
-        [("Leafcutter", 1, False, True), ("Honeybee", 2, True, True),
-         ("Wasp", 2, True, True), ("Hornet", 4, True, True),
-         ("Hornet", 4, True, True)],
-        [("Leafcutter", 1, False, True), ("Honeybee", 2, True, True),
-         ("Wasp", 2, True, True), ("Hornet", 4, True, True),
-         ("Hornet", 4, True, True)],
-        [("YellowJacket", 4, True, True), ("YellowJacket", 4, True, True),
-         ("Honeybee", 2, True, True), ("Wasp", 4, True, True),
-         ("Hornet", 4, True, True)],
-        [("YellowJacket", 6, True, True), ("YellowJacket", 6, True, True),
-         ("Honeybee", 2, True, True), ("Leafcutter", 4, True, True)],
-        [("Wasp", 4, True, True), ("Honeybee", 2, True, True),
-         ("Wasp", 4, True, True)],
-        [("Honeybee", 2, True, True), ("Wasp", 6, True, True),
-         ("Hornet", 8, True, True), ("Bumblebee", 2, True, True),
-         ("Leafcutter", 4, True, True)],
-        [("Honeybee", 2, True, True), ("Wasp", 6, True, True),
-         ("Hornet", 8, True, True), ("YellowJacket", 4, True, True),
-         ("YellowJacket", 4, True, True), ("Leafcutter", 4, True, True)],
-        [("Honeybee", 2, True, True), ("Wasp", 6, True, True),
-         ("Hornet", 8, True, True), ("Bumblebee", 2, True, True),
-         ("Leafcutter", 4, True, True)],
-        [("Honeybee", 2, True, True), ("Wasp", 6, True, True),
-         ("Hornet", 8, True, True), ("YellowJacket", 4, True, True),
-         ("YellowJacket", 4, True, True), ("Bumblebee", 2, True, True),
-         ("Leafcutter", 4, True, True)],
-    ]
     upper5_start = method.find("reinforcementSquads.AddRange(new List<SavedSquad>()")
     upper5_end = method.find("AddReinforcementSquads(reinforcementSquads, upperPositions[0]", upper5_start)
     upper5_specs = [(name, int(count), fewer == "true", more == "true")
@@ -1173,6 +1145,20 @@ def _source_uranus_defensive_waves(scene: dict, player_side: int) -> list[dict]:
             r"\s*(\d+)(?:,\s*(true|false))?(?:,\s*(true|false))?\)",
             method[upper5_start:upper5_end],
         )]
+    source_type_values = _source_ship_type_values()
+    authored_specs = [specs for _, specs in sorted(
+        [*calls, (upper5_start, upper5_specs)], key=lambda row: row[0],
+    )]
+    source_formations = [
+        list(formation)
+        for due in sorted(authored_waves)
+        for formation in authored_waves[due]
+    ]
+    authored_formations = [
+        [source_type_values[name] for name, _, _, _ in specs
+         if name in source_type_values]
+        for specs in authored_specs
+    ]
     timers = []
     for wave_number in range(1, 7):
         matches = re.findall(
@@ -1183,8 +1169,11 @@ def _source_uranus_defensive_waves(scene: dict, player_side: int) -> list[dict]:
         if len(matches) != 1:
             raise ValueError("Unity Uranus II source must define each wave timer once")
         timers.append(float(matches[0]))
-    if (upper5_specs != expected[5] or
-            calls != expected[:5] + expected[6:] or
+    if (upper5_start < 0 or len(calls) != 8 or
+            any(not specs or any(name not in source_type_values or count < 1
+                                 for name, count, _, _ in specs)
+                for specs in authored_specs) or
+            authored_formations != source_formations or
             any(delay <= 0 for delay in timers) or
             timers != sorted(set(timers)) or
             timers != sorted(authored_waves)):
@@ -1221,7 +1210,7 @@ def _source_uranus_defensive_waves(scene: dict, player_side: int) -> list[dict]:
             if delay == saved_squad_prefix_due and index == 5:
                 veterans = _source_saved_squad_veterans(scene, enemy_side, used)
             selected = _source_saved_squad_selection(
-                scene, enemy_side, expected[index], used | set(veterans),
+                scene, enemy_side, authored_specs[index], used | set(veterans),
             )
             used.update(veterans)
             used.update(selected)
