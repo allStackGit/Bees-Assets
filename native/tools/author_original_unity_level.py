@@ -100,6 +100,25 @@ def collision_stage(matrix: dict, palette: dict, scene: dict) -> dict:
     }
 
 
+def source_campaign_stage_palette(scene: dict) -> dict:
+    """Read the original Space Stage asteroid pool from its checked-in import."""
+    environment_path = (Path(__file__).resolve().parents[1] / "assets" /
+                        "unity-freeplay-environment.json")
+    environment = read(environment_path)
+    asteroids = environment.get("collision_asteroids")
+    if not isinstance(asteroids, dict):
+        raise ValueError("Native source Stage has no original collision-asteroid catalog")
+    stage_name = scene.get("stage_name")
+    if not isinstance(stage_name, str) or not stage_name:
+        raise ValueError("Original campaign Level has no source Stage identity")
+    return {
+        "schema_version": 1,
+        "stage_name": stage_name,
+        "prefab_numbers": asteroids.get("prefab_numbers"),
+        "asteroid_max_speed_exclusive": asteroids.get("max_speed_exclusive"),
+    }
+
+
 def original_timer(source: dict) -> dict | None:
     timer = source.get("collision_asteroid_timer")
     if timer is None:
@@ -459,12 +478,18 @@ def canonical_original_ai(source: dict, bounds: dict,
 
 
 def native_game_run(
-    scene: dict, matrix: dict, palette: dict, contract: dict, seed: int,
+    scene: dict, matrix: dict, palette: dict | None, contract: dict, seed: int,
     max_rounds: int, cell: float, workers: int | None,
     navigation_workers: int | None, hivemind: dict | None,
     ai_tactics: str | None, deferred_hivemind: bool,
 ) -> dict:
     bounds, half_extents, ships = required_source(scene)
+    source_mission = scene.get("source_level_options_id")
+    is_original_campaign_mission = (
+        type(source_mission) is int and 0 <= source_mission < 12
+    )
+    if is_original_campaign_mission:
+        palette = source_campaign_stage_palette(scene)
     stage = collision_stage(matrix, palette, scene)
     if (not is_int(seed, 0, (1 << 64) - 1) or
             not is_int(max_rounds, 1, (1 << 63) - 1) or
@@ -477,10 +502,6 @@ def native_game_run(
     if not isinstance(contract, dict):
         raise ValueError("Native authored mission Level contract must be an object")
     contract = dict(contract)
-    source_mission = scene.get("source_level_options_id")
-    is_original_campaign_mission = (
-        type(source_mission) is int and 0 <= source_mission < 12
-    )
     if is_original_campaign_mission:
         apply_source_campaign_starting_positions(scene)
     if (is_original_campaign_mission or
@@ -1934,21 +1955,34 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
 
 
 def author(output: Path, source_path: Path, matrix_path: Path,
-           palette_path: Path, contract_path: Path | None, seed: int,
+           palette_path: Path | None, contract_path: Path | None, seed: int,
            max_rounds: int, cell: float, physics_workers: int | None,
            navigation_workers: int | None, hive_path: Path | None,
            ai_tactics: str | None, deferred_hivemind: bool = False,
            source_identity_path: Path | None = None) -> dict:
-    source_path, matrix_path, palette_path = (
-        path.resolve(strict=True) for path in
-        (source_path, matrix_path, palette_path)
+    source_path, matrix_path = (
+        path.resolve(strict=True) for path in (source_path, matrix_path)
     )
+    palette_path = palette_path.resolve(strict=True) if palette_path else None
     source_identity_path = (source_identity_path.resolve(strict=True)
                             if source_identity_path else source_path)
     contract_path = contract_path.resolve(strict=True) if contract_path else None
     hive_path = hive_path.resolve(strict=True) if hive_path else None
-    originals = [source_path, matrix_path, palette_path]
-    identities = [source_identity_path, matrix_path, palette_path]
+    originals = [source_path, matrix_path]
+    identities = [source_identity_path, matrix_path]
+    scene = read(source_path)
+    source_mission = scene.get("source_level_options_id")
+    if (palette_path is None and type(source_mission) is int and
+            0 <= source_mission < 12):
+        # Pin the checked-in source Stage import that replaces the omitted
+        # physical palette for original campaign missions.
+        stage_source = (Path(__file__).resolve().parents[1] / "assets" /
+                        "unity-freeplay-environment.json")
+        originals.append(stage_source)
+        identities.append(stage_source)
+    if palette_path:
+        originals.append(palette_path)
+        identities.append(palette_path)
     if contract_path: originals.append(contract_path)
     if contract_path: identities.append(contract_path)
     if hive_path: originals.append(hive_path)
@@ -1957,8 +1991,8 @@ def author(output: Path, source_path: Path, matrix_path: Path,
         str(identity): file_sha256(path)
         for path, identity in zip(originals, identities)
     }
-    scene = read(source_path)
-    matrix, palette = read(matrix_path), read(palette_path)
+    matrix = read(matrix_path)
+    palette = read(palette_path) if palette_path else None
     mission = read(contract_path) if contract_path else {}
     hive = read(hive_path) if hive_path else None
     run = native_game_run(

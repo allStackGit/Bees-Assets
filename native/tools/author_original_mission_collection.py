@@ -62,8 +62,7 @@ def load_manifest(path: Path) -> dict:
                  (not isinstance(mission["stage_palette"], str) or
                   not mission["stage_palette"])) or
                 ("source" in mission and
-                    (not isinstance(mission["source"], str) or not mission["source"] or
-                     "stage_palette" not in mission)) or
+                    (not isinstance(mission["source"], str) or not mission["source"])) or
                 ("source_capture" in mission and
                     (not isinstance(mission["source_capture"], dict) or
                      set(mission["source_capture"]) - {
@@ -313,11 +312,21 @@ def author_collection(source_manifest: Path, destination: Path,
         raise ValueError("Original mission collection has no source Physics2D matrix")
     collision_matrix_sha = file_sha256(collision_matrix)
     stage_palette_sources = []
+    source_campaign_palette = (original_campaign_options is not None)
+    checked_in_stage_environment = (
+        Path(__file__).resolve().parents[1] / "assets" /
+        "unity-freeplay-environment.json"
+    )
     for mission, source_input in zip(configuration["missions"], source_inputs):
-        captured_palette = source_input.stage_palette
-        path = absolute(mission["stage_palette"]) if "stage_palette" in mission else captured_palette
-        if path is None:
-            raise ValueError("Direct Unity scene source requires its authored Stage palette")
+        if source_campaign_palette:
+            path = checked_in_stage_environment
+        else:
+            captured_palette = source_input.stage_palette
+            path = absolute(mission["stage_palette"]) if "stage_palette" in mission else captured_palette
+            if path is None:
+                raise ValueError(
+                    "Non-campaign mission source requires its authored Stage palette"
+                )
         stage_palette_sources.append((path, file_sha256(path)))
     for index, (mission, source_input) in enumerate(
             zip(configuration["missions"], source_inputs), start=1):
@@ -327,7 +336,8 @@ def author_collection(source_manifest: Path, destination: Path,
             raise ValueError(
                 f"original mission {index} Physics2D matrix differs from its selected capture bundle"
             )
-        if source_input.stage_palette_sha256 != stage_palette_sources[index - 1][1]:
+        if (not source_campaign_palette and
+                source_input.stage_palette_sha256 != stage_palette_sources[index - 1][1]):
             raise ValueError(
                 f"original mission {index} Stage palette differs from its selected capture bundle"
             )
@@ -373,7 +383,7 @@ def author_collection(source_manifest: Path, destination: Path,
                 stage / run_name,
                 original,
                 collision_matrix,
-                stage_palette_sources[index - 1][0],
+                None if source_campaign_palette else stage_palette_sources[index - 1][0],
                 absolute(mission["level_contract"])
                     if mission.get("level_contract") else None,
                 mission["seed"],
