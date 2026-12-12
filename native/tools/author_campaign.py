@@ -990,6 +990,7 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
     source_grant_conditions = load_original_campaign_fleet_grant_conditions()
     source_fleet_awards = load_original_campaign_fixed_fleet_awards()
     source_evacuation_tiers = load_pluto_evacuation_reward_tiers()
+    _, _, titania_survival_durations = load_titania_beenoculars_waves()
     story_codex = {
         story: list(source_codex.get(index, ()))
         for index, (_, story, _) in enumerate(ORIGINAL_CAMPAIGN_LEVELS, 1)
@@ -2265,16 +2266,12 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
             if (index <= 1 or
                     mission_stories.get(index - 1) != "titania_minesweeper" or
                     variants["defeat"][index][0] != index - 1 or
-                    run["levels"][0]["survival"]["seconds"] != 330):
+                    run["levels"][0]["survival"]["seconds"] !=
+                        titania_survival_durations[0]):
                 raise ValueError(
                     "Titania Beenoculars needs the preceding Minesweeper "
-                    "and its source-derived 330-second victory route"
+                    "and its source-derived victory route duration"
                 )
-            mission["grant_on"] = "finished"
-        if mission_stories.get(index) == "pluto_pushback":
-            # Pluto3Ending always advances and grants its FleetShips,
-            # regardless of the ordinary physical elimination result.
-            mission["grant_on"] = "finished"
         if mission_stories.get(index) == "uranus_on_the_defensive":
             # Source HasMetAlejandraAndEmilia can be established by the
             # Titania II result or the Neptune III compatibility ending.
@@ -2543,13 +2540,15 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                 variant_scene = copy.deepcopy(scene)
                 variant_run = copy.deepcopy(run)
                 variant_run["levels"][0]["campaign_dialogue"] = None
-                variant_run["levels"][0]["survival"]["seconds"] = 480
+                variant_run["levels"][0]["survival"]["seconds"] = \
+                    titania_survival_durations[1]
                 fixed_dt = variant_scene.get("fixed_dt_seconds")
                 if (type(fixed_dt) not in (int, float) or
                         not math.isfinite(fixed_dt) or fixed_dt <= 0):
                     raise ValueError("Titania Beenoculars route needs the source fixed-step duration")
                 variant_run["max_rounds"] = max(
-                    variant_run["max_rounds"], math.ceil(480 / fixed_dt),
+                    variant_run["max_rounds"],
+                    math.ceil(titania_survival_durations[1] / fixed_dt),
                 )
                 provenance_variant = copy.deepcopy(provenance)
             else:
@@ -2561,10 +2560,11 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
             apply_story(index, variant_scene, variant_run)
             if (mission_stories.get(index) == "titania_beenoculars" and
                     (outcome != "defeat" or previous != index - 1 or
-                     variant_run["levels"][0]["survival"]["seconds"] != 480)):
+                    variant_run["levels"][0]["survival"]["seconds"] !=
+                        titania_survival_durations[1])):
                 raise ValueError(
-                    "Titania Beenoculars defeat variant must defend the "
-                    "actual Titania base for 480 seconds after losing Minesweeper"
+                    "Titania Beenoculars defeat variant must preserve the "
+                    "source duration after losing Minesweeper"
                 )
             if provenance_variant["player_fleet_contract"] != stable_roster:
                 raise ValueError(
