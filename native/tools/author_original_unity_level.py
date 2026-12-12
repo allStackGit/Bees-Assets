@@ -347,9 +347,11 @@ def campaign_database_roster(scene: dict, save_directory: Path) -> list[dict]:
     if configuration_path in payloads and not isinstance(
             json.loads(payloads[configuration_path].decode("utf-8-sig")), dict):
         raise ValueError("Campaign source configuration must be a JSON object")
-    if ship_stats_path in payloads and not isinstance(
-            json.loads(payloads[ship_stats_path].decode("utf-8-sig")), list):
-        raise ValueError("Campaign source ship stats must be an array")
+    source_ship_stats = None
+    if ship_stats_path in payloads:
+        source_ship_stats = json.loads(payloads[ship_stats_path].decode("utf-8-sig"))
+        if not isinstance(source_ship_stats, list):
+            raise ValueError("Campaign source ship stats must be an array")
     if (not isinstance(squads, list) or not isinstance(fleet, list) or
             (progress is not None and not isinstance(progress, dict))):
         raise ValueError("Campaign saved squads, fleet or progress data is malformed")
@@ -384,6 +386,17 @@ def campaign_database_roster(scene: dict, save_directory: Path) -> list[dict]:
     )
 
     ship_types = _source_ship_type_values()
+    health_by_type = {}
+    if source_ship_stats is not None:
+        for entry in source_ship_stats:
+            if (not isinstance(entry, dict) or
+                    entry.get("ShipType") not in ship_types or
+                    not is_int(entry.get("Health"), 1, (1 << 31) - 1)):
+                raise ValueError("Campaign source ship stats contain an invalid ship health row")
+            ship_type = ship_types[entry["ShipType"]]
+            if ship_type in health_by_type:
+                raise ValueError("Campaign source ship stats repeat a ship type")
+            health_by_type[ship_type] = entry["Health"]
     hull_rows = read(Path(__file__).resolve().parents[1] / "assets" /
                      "unity-freeplay-hulls.json").get("ships")
     if not isinstance(hull_rows, list):
@@ -476,16 +489,20 @@ def campaign_database_roster(scene: dict, save_directory: Path) -> list[dict]:
             if fleet_ship["t"] != ship_type:
                 raise ValueError("Campaign saved squad ship type disagrees with its FleetShip")
             hull = hulls_by_type.get(ship_type)
-            if not isinstance(hull, dict) or not is_int(
-                    hull.get("max_health"), 1, (1 << 31) - 1):
+            if not isinstance(hull, dict):
+                raise ValueError("Campaign saved squad ship has no faction hull contract")
+            if source_ship_stats is not None and ship_type not in health_by_type:
+                raise ValueError("Campaign global ship stats omit a saved fleet ship type")
+            max_health = health_by_type.get(ship_type, hull.get("max_health"))
+            if not is_int(max_health, 1, (1 << 31) - 1):
                 raise ValueError("Campaign saved squad ship has no faction hull contract")
             dead = fleet_ship["d"] == 1
             ships.append({
                 "fleet_ship_id": fleet_id,
                 "ship_type": ship_type,
                 "is_dead": dead,
-                "health": 0 if dead else hull["max_health"],
-                "max_health": hull["max_health"],
+                "health": 0 if dead else max_health,
+                "max_health": max_health,
                 "offset": vector(member.get("Offset"), "saved squad ship offset"),
             })
         entry = {
