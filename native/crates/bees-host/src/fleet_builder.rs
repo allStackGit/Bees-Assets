@@ -302,7 +302,7 @@ pub(super) fn complete_campaign_hull_roster(
             hull["turning_radius"] = json!(turning_radius);
             hull["persistent_fleet"] = json!(true);
             hull["user_controlled"] = json!(true);
-            sources.ships[*side].push(hull.clone());
+            sources.ships[*side].push(hull);
             added.push(*ship_type);
         }
     }

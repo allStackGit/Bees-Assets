@@ -3,7 +3,7 @@
 //! type, fleet identity and alive status come ONLY from the real combat world.
 //!
 //! Unity's RlCombatPerception also depends on fields the native combat
-//! simulation has not yet modeled: sprite LongestSide, effective vision,
+//! simulation has not yet modeled: effective vision,
 //! authored weapon stats, fleet MineralsMinedThisLevel and external
 //! gameplay specials. Bound native policy specials instead read the actual
 //! CombatWorld runtime state; remaining metadata is supplied by the adapter.
@@ -61,6 +61,10 @@ impl From<ShipIdentityError> for CombatPerceptionError {
 /// separately tracked current cargo.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct AuthoredShipPerception {
+    /// Exact Unity `Ship.LongestSide` when exported. Older snapshots and
+    /// synthetic/native-only ships may derive it from the authored hull.
+    #[serde(default)]
+    pub longest_side: Option<f32>,
     pub firepower: f32,
     pub is_carrier_ship: bool,
     pub minerals_mined_this_level: i32,
@@ -70,7 +74,9 @@ pub struct AuthoredShipPerception {
 
 impl AuthoredShipPerception {
     pub fn valid(&self) -> bool {
-        self.firepower.is_finite() && self.firepower >= 0.0 &&
+        self.longest_side.map_or(true, |value|
+            value.is_finite() && value > 0.0
+        ) && self.firepower.is_finite() && self.firepower >= 0.0 &&
         self.minerals_mined_this_level >= 0 &&
         self.allied_communication.map_or(true, |values|
             values.iter().all(|v| v.is_finite())) &&
@@ -89,6 +95,15 @@ fn authored_longest_side(ship_type: u8) -> Result<f32, CombatPerceptionError> {
     let size = crate::ship_assets::authored_sprite_size(ship_type)
         .ok_or(CombatPerceptionError::InvalidAuthoredMetadata)?;
     Ok(size.x.max(size.y))
+}
+
+fn longest_side(
+    ship_type: u8, metadata: AuthoredShipPerception,
+) -> Result<f32, CombatPerceptionError> {
+    match metadata.longest_side {
+        Some(value) => Ok(value),
+        None => authored_longest_side(ship_type),
+    }
 }
 
 fn live_weapon_slots(
@@ -229,7 +244,7 @@ pub fn observed_ship_from_world(
         speed: body.motion.base_speed,
         current_speed: body.motion.current_speed,
         linear_velocity: body.motion.body_velocity,
-        longest_side: authored_longest_side(ship.ship_type)?,
+        longest_side: longest_side(ship.ship_type, metadata)?,
         max_range: maximum_weapon_range(&observed_weapons),
         firepower: total_observed_firepower(
             world, entity_id, &observed_weapons, metadata.firepower,
@@ -290,7 +305,7 @@ pub fn self_source_from_world(
         current_speed: body.motion.current_speed,
         linear_velocity: body.motion.body_velocity,
         rotation_speed: body.motion.rotation_speed_degrees_per_second,
-        longest_side: authored_longest_side(ship.ship_type)?,
+        longest_side: longest_side(ship.ship_type, metadata)?,
         effective_vision_range,
         max_range: maximum_weapon_range(&observed_weapons),
         firepower: total_observed_firepower(
@@ -1140,6 +1155,7 @@ mod tests {
                 100.0, 8.0, 3.0),
         ).unwrap();
         let metadata = AuthoredShipPerception {
+            longest_side: None,
             firepower: 45.0,
             is_carrier_ship: false,
             minerals_mined_this_level: 75,
