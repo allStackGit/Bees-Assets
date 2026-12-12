@@ -867,10 +867,19 @@ def _source_pluto_evacuation_waves(scene: dict, player_side: int) -> list[dict]:
         [("Honeybee", 2, True, True), ("YellowJacket", 4, True, True),
          ("Leafcutter", 2, True, True), ("Leafcutter", 2, True, True)],
     ]
-    timer_values = [int(value) for _, value in re.findall(
-        r"ScaledTimer\s+wave([234])\s*=\s*new ScaledTimer\(([0-9]+)f", method)]
+    timer_values = [
+        (int(name), float(value)) for name, value in re.findall(
+            r"ScaledTimer\s+wave([234])\s*=\s*new\s+ScaledTimer\s*\(\s*"
+            r"([0-9]+(?:\.[0-9]+)?)f\s*,",
+            method,
+        )
+    ]
     if (first_specs != expected[0] or calls != expected[1:] or len(calls) != 3 or
-            timer_values != [60, 120, 210] or
+            [name for name, _ in timer_values] != [2, 3, 4] or
+            any(delay <= 0 for _, delay in timer_values) or
+            [delay for _, delay in timer_values] != sorted(
+                delay for _, delay in timer_values
+            ) or
             method.count("StartingPositions[ConfigData.Configuration.AISide - 1] + new Vector2(0, 50)") != 2):
         raise ValueError("Unity Pluto IV source wave composition or schedule changed")
     homes = scene.get("starting_positions")
@@ -891,10 +900,10 @@ def _source_pluto_evacuation_waves(scene: dict, player_side: int) -> list[dict]:
     waves = [{"after_seconds": 0.1,
               "saved_squad_ids": veterans + first_composition,
               "spawn": [home[0], home[1] + 50], "entry": home}]
-    for index, (delay, spawn, entry) in enumerate((
-            (60, [-295, -195], [-185, -170]),
-            (120, [395, 245], [180, 200]),
-            (210, [home[0], home[1] + 50], home)), start=1):
+    for index, ((_, delay), (spawn, entry)) in enumerate(zip(timer_values, (
+            ([-295, -195], [-185, -170]),
+            ([395, 245], [180, 200]),
+            ([home[0], home[1] + 50], home))), start=1):
         selected = _source_saved_squad_selection(scene, enemy_side, expected[index])
         waves.append({"after_seconds": delay, "saved_squad_ids": selected,
                       "spawn": spawn, "entry": entry})
