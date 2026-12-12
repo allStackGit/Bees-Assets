@@ -33,6 +33,7 @@ from native_campaign_catalog import (
     load_uranus_defensive_reinforcement_waves,
     load_titania_minesweeper_reinforcement_wave,
     load_pluto_reinforcement_wave,
+    load_titania_beenoculars_waves,
 )
 
 
@@ -236,15 +237,16 @@ def titania_beenoculars_waves_match_source(scene: dict, level: dict) -> bool:
     # Unity AddTitania2BeeWave routes every selected squad separately.
     # Compare the ordered per-timer ship classes while preserving the
     # original independent physical squad identities.
+    # These six extra arrivals belong to the native campaign's per-hull
+    # staging cadence. The original timer waves and their ship classes come
+    # directly from the checked-in Titania II mission method below.
     expected = {
         15: [15], 20: [21], 25: [14], 30: [16],
-        60: [15, 21], 75: [15, 21],
-        120: [14, 22], 135: [14, 22],
-        210: [16, 15], 225: [16, 15],
-        300: [21, 22], 315: [21, 22],
-        375: [16, 15, 14, 22],
+        75: [15, 21], 135: [14, 22],
+        225: [16, 15], 315: [21, 22],
         390: [16, 15], 405: [14, 22],
     }
+    expected.update(load_titania_beenoculars_waves())
     waves = level.get("reinforcements")
     if not isinstance(waves, list):
         return False

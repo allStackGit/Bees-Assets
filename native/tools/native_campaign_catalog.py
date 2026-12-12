@@ -252,6 +252,41 @@ def load_pluto_reinforcement_wave() -> tuple[
     return tuple(formations), (float(route.group(1)), float(route.group(2)))
 
 
+def load_titania_beenoculars_waves() -> dict[int, tuple[int, ...]]:
+    """Read Titania II's five authored timer waves and ship classes."""
+    root = Path(__file__).resolve().parents[2]
+    setup_path = root / "Scripts/Levels/Titania2Beenoculars.cs"
+    type_path = root / "Scripts/ConfigData.Types.cs"
+    try:
+        setup = setup_path.read_text(encoding="utf-8")
+        type_source = type_path.read_text(encoding="utf-8")
+    except OSError as error:
+        raise ValueError("cannot read Titania Beenoculars reinforcement data") from error
+    method = _csharp_method_body(setup, "Titania2BeenocularsCampaign")
+    ship_types = _unity_ship_type_ids(type_source)
+    timers = re.finditer(
+        r"ScaledTimer\s+wave\d+\s*=\s*new\s+ScaledTimer\s*\(\s*"
+        r"(\d+(?:\.\d+)?)f\s*,\s*\(\)\s*=>\s*\{", method,
+    )
+    waves = {}
+    for timer in timers:
+        due = int(float(timer.group(1)))
+        if due in waves or float(due) != float(timer.group(1)):
+            raise ValueError("Titania Beenoculars source timer is ambiguous")
+        body = _csharp_block(method, method.find("{", timer.start(), timer.end()))
+        names = re.findall(
+            r"GetSquadByComposition\s*\(\s*this\s*,\s*"
+            r"ConfigData\.ShipTypes\.(\w+)\s*,\s*\d+",
+            body,
+        )
+        if not names or any(name not in ship_types for name in names):
+            raise ValueError("Titania Beenoculars source timer composition is incomplete")
+        waves[due] = tuple(ship_types[name] for name in names)
+    if len(waves) != 5:
+        raise ValueError("Titania Beenoculars source must define five timer waves")
+    return waves
+
+
 def load_uranus_new_threat_reinforcement_wave() -> tuple[
     float, tuple[int, ...], tuple[float, float]
 ]:
