@@ -131,7 +131,10 @@ async function syncArtifacts(executor,endpoint,machineId,token,cache=new Map(),{
     for(const record of records) {
         const project=record.project_id,rollout=project==='bees_rollout';
         const live=!TERMINAL.has(record.state);
-        if(beesOnly&&!rollout||live&&(!rollout||record.state!=='running'))continue;
+        // A launch that never reaches running is exactly when its startup
+        // log is needed. A durable local owner is sufficient for read-only
+        // mirroring; the Hub still authenticates the original dispatch.
+        if(beesOnly&&!rollout||live&&!rollout)continue;
         const adapter=executor.supervisor.adapters?.[project];
         if(typeof adapter?.artifact_export_dir!=='function')continue;
         if(!executor.projects.includes(project))continue;

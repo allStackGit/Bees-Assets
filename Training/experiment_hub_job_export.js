@@ -324,8 +324,8 @@ class JobExporter {
                 job.project_id===childProject&&UUID.test(job.id)&&
                 job.frozen_parameters?.learner_job_id===learner.id&&
                 (childProject!=='bees_rollout'||job.resource_bundle?.id===learner.resource_bundle?.id||job.bees_live_actor===true));
-            if(children.length>8)
-                throw Error('Distributed learner has more than eight collector jobs.');
+            if(childProject==='tinybrains_rollout'&&children.length>8)
+                throw Error('Distributed TinyBrains learner has more than eight collector jobs.');
             const archive=path.join(this.dataRoot,'hub-observations-v1');
             return children.flatMap(child=>{
                 const labelId=child.id.replace(/-/g,'');

@@ -506,7 +506,9 @@ async function main() {
                         orders[0].refresh_native_observation===true||
                         ['stop_requested','finished','failed','stopped'].includes(result?.state)))
                         setTimeout(()=>poll(true),0);
-                    if(['finished','failed','stopped'].includes(result?.state))
+                    if(['finished','failed','stopped'].includes(result?.state)||
+                        orders[0].job?.project_id==='bees_rollout'&&
+                        (orders[0].action==='start'||result?.state==='unverified'))
                         setTimeout(collectArtifacts,0);
                 }
             }
