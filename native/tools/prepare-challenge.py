@@ -256,8 +256,10 @@ def main():
                         help="actual Unity Configuration.MaxSquadSize for the player")
     parser.add_argument("--archetype-scene", type=Path, action="append", default=[],
                         help="additional original physical ship archetype scene")
-    parser.add_argument("--stage-asteroid-minimum-rate", type=int)
-    parser.add_argument("--stage-asteroid-maximum-rate", type=int)
+    parser.add_argument("--stage-asteroid-minimum-rate", type=int,
+                        help="override the imported Unity Stage minimum (seconds)")
+    parser.add_argument("--stage-asteroid-maximum-rate", type=int,
+                        help="override the imported Unity Stage maximum (seconds)")
     parser.add_argument("--seed", type=int, default=12345)
     parser.add_argument("--minutes", type=int, default=15)
     parser.add_argument("--install-into-library", type=Path,
@@ -325,12 +327,6 @@ def main():
         ]:
             if not path.is_file() or path.is_symlink():
                 raise ValueError(f"source input is missing or not a normal file: {path}")
-        has_asteroids = any(level["AsteroidOption"] for level in levels)
-        if has_asteroids and (
-            args.stage_asteroid_minimum_rate is None or
-            args.stage_asteroid_maximum_rate is None
-        ):
-            raise ValueError("original asteroid stages require Stage minimum and maximum spawn rates")
         if (args.stage_asteroid_minimum_rate is not None or
                 args.stage_asteroid_maximum_rate is not None):
             if (args.stage_asteroid_minimum_rate is None or
@@ -364,7 +360,7 @@ def main():
                 ]
                 for path in args.archetype_scene:
                     command.extend(["--archetype-scene", str(path.expanduser().resolve())])
-                if has_asteroids:
+                if args.stage_asteroid_minimum_rate is not None:
                     command.extend([
                         "--stage-asteroid-minimum-rate", str(args.stage_asteroid_minimum_rate),
                         "--stage-asteroid-maximum-rate", str(args.stage_asteroid_maximum_rate),
