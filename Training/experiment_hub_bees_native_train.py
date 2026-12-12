@@ -488,6 +488,7 @@ def inspect_job(filename: Path, *, evaluation_only=False) -> dict:
     return job
 
 LOCAL_TO_WAN_CONTINUATION = True
+WAN_TO_LOCAL_CONTINUATION = True
 
 
 def stage_parent_checkpoint(root: Path, job: dict) -> bool:
@@ -526,14 +527,15 @@ def stage_parent_checkpoint(root: Path, job: dict) -> bool:
     for field in ("trainer_sha256", "seed"):
         if previous.get(field) != job[field]:
             raise ValueError("Parent Bees trainer or seed differs at continuation: " + field)
-    # The transport can acquire remote collectors without changing the
-    # optimizer or checkpoint lineage. Already distributed parents must
-    # retain their pinned WAN broker identity.
-    if previous.get("schema_version") == 3 and (
-        job["schema_version"] != 3 or
-        previous.get("wan_key_fingerprint") != job.get("wan_key_fingerprint")
-    ):
-        raise ValueError("Existing Bees WAN checkpoint continuation requires the same WAN mode and trusted broker.")
+    # Local collectors use the same elastic learner with a private broker.
+    # Keep the WAN key pinned when remote collectors remain; otherwise
+    # require local collectors so the learner implementation stays unchanged.
+    if previous.get("schema_version") == 3:
+        if job["schema_version"] == 3:
+            if previous.get("wan_key_fingerprint") != job.get("wan_key_fingerprint"):
+                raise ValueError("Bees WAN continuation requires the same trusted broker.")
+        elif not job.get("local_collectors", 0) > 0:
+            raise ValueError("WAN-to-local continuation requires local collectors.")
     if any(previous.get(field) != job.get(field) for field in (
         "game_sha256", "game_payload_sha256", "runtime_version", "wan_release_sha256"
     )):

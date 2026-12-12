@@ -595,10 +595,13 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
             (parent.lineage_root_id||parent.job_id)!==context.artifact_lineage_root_id||
             parent.trainer_sha256!==approved.trainer_sha256||
             parent.seed!==frozen.seed||
-            parent.schema_version===3&&(
-                frozen.wanActors===0||
-                parent.wan_key_fingerprint!==approved.wan_key_fingerprint))
+            parent.schema_version===3&&frozen.wanActors>0&&
+                parent.wan_key_fingerprint!==approved.wan_key_fingerprint)
             throw Error('Bees parent trainer, seed or trusted WAN broker differs from the approved continuation.');
+        if(parent.schema_version===3&&frozen.wanActors===0&&
+            (!(frozen.localCollectors>0)||
+                !runnerSource.includes('WAN_TO_LOCAL_CONTINUATION = True')))
+            throw Error('Activate a Bees runtime supporting WAN-to-local checkpoint continuation with local collectors.');
         if(frozen.wanActors>0&&parent.schema_version!==3&&
             !runnerSource.includes('LOCAL_TO_WAN_CONTINUATION = True'))
             throw Error('Activate a Bees runtime supporting local-to-WAN checkpoint continuation before starting this job.');
@@ -817,6 +820,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
             worker_payload_sha256:approved.worker_payload_sha256,
             compatible_opponent_runtimes:[...compatibleOpponentRuntimes].sort(),
             ...(runnerSource.includes('LOCAL_TO_WAN_CONTINUATION = True')?{local_to_wan_continuation:true}:{}),
+            ...(runnerSource.includes('WAN_TO_LOCAL_CONTINUATION = True')?{wan_to_local_continuation:true}:{}),
             ...(historicalCheckpointPool?{historical_checkpoint_pool:true}:{}),
             ...(factionEvaluation?{faction_balanced_evaluation:true}:{}),
             ...(curriculumSampling?{curriculum_experience_sampling:true}:{}),

@@ -1350,12 +1350,23 @@ function validateBeesContinuation(parent,frozen,machines=[]) {
     // before staging any resumed optimizer state.
     if(Boolean(previousPins.curriculum)!==Boolean(frozen.curriculum))
         throw Error('Bees checkpoint continuation must preserve curriculum mode.');
-    // Adding remote collectors changes experience transport, not the optimizer
-    // or lineage. An existing WAN lineage still requires its trusted broker.
-    if((previousPins.wan_actors||0)>0&&
-        (!(frozen.wan_actors>0)||
-            previousPins.wan_key_fingerprint!==frozen.wan_key_fingerprint))
-        throw Error('An existing WAN checkpoint continuation must preserve WAN mode and the trusted broker key.');
+    // Collector placement is not checkpoint state. Moving an already
+    // distributed learner to its private local broker requires an installed
+    // runner supporting that transition and a released, verified checkpoint.
+    if((previousPins.wan_actors||0)>0) {
+        if(frozen.wan_actors>0) {
+            if(previousPins.wan_key_fingerprint!==frozen.wan_key_fingerprint)
+                throw Error('Bees WAN continuation must preserve the trusted broker key.');
+        }else {
+            const owner=machines.find(machine=>machine.id===parent.assigned_machine_id);
+            const entry=owner?.design_catalog?.bees_native;
+            if(!checkpointContinuationComplete(parent)||!parent.capacity_released_at||
+                !(frozen.local_collectors>0)||owner?.status!=='connected'||
+                entry?.runtime_version!==frozen.runtime_version||
+                entry.wan_to_local_continuation!==true)
+                throw Error('WAN-to-local continuation requires a released verified checkpoint and an updated compatible learner with local collectors on the original machine.');
+        }
+    }
     for(const key of ['trainer_sha256','seed']) {
         if(parent.frozen_parameters?.[key]!==frozen[key])
             throw Error('Bees checkpoint continuation must preserve the trainer and seed: '+key);
