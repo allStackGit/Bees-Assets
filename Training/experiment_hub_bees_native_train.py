@@ -1756,6 +1756,84 @@ def _launch_logged(path, command, **kwargs):
     threading.Thread(target=drain,name="bees-console-"+path.stem,daemon=True).start()
     return process
 
+# Compiler outputs are a disposable performance cache, never checkpoint
+# state. Keep one compatible cache per artifact root, not one per job.
+_TRITON_CACHE_LIMIT = 512 * 1024**2
+
+def _triton_cache_bytes(directory):
+    return sum((Path(base)/name).lstat().st_size
+               for base, _, files in os.walk(directory) for name in files)
+
+
+class _TritonCacheLease:
+    def __init__(self, directory, fd):
+        self.name = str(directory)
+        self.fd = fd
+
+    def cleanup(self):
+        try:
+            directory = Path(self.name)
+            if _triton_cache_bytes(directory) > _TRITON_CACHE_LIMIT:
+                shutil.rmtree(directory)
+        except OSError as exc:
+            print("[Bees GPU cache] Optional cache cleanup unavailable: "+str(exc), flush=True)
+        finally:
+            os.close(self.fd)
+
+
+def _native_triton_cache(parent, job, flags):
+    # Exclusive nonblocking ownership makes pruning safe. A second job or
+    # an unavailable cache always receives the original disposable directory.
+    fd = None
+    try:
+        import fcntl
+        import stat
+        import importlib.metadata
+        versions = {}
+        for package in ("torch", "triton", "pytorch-triton-rocm", "pytorch-triton"):
+            try:
+                versions[package] = importlib.metadata.version(package)
+            except importlib.metadata.PackageNotFoundError:
+                pass
+        if "torch" not in versions or len(versions)<2:
+            raise ValueError("Compiler identity unavailable.")
+        key = hashlib.sha256(json.dumps([
+            job["runtime_version"], sys.version, versions, flags,
+        ], sort_keys=True).encode("utf-8")).hexdigest()
+        shared = parent/".bees-triton-cache"
+        shared.mkdir(mode=0o700, exist_ok=True)
+        def private_directory(directory):
+            info = directory.lstat()
+            return (stat.S_ISDIR(info.st_mode) and info.st_uid==os.getuid()
+                    and not info.st_mode & 0o077)
+        if not private_directory(shared):
+            raise ValueError("Compiler cache directory is not private.")
+        fd = os.open(shared/"lease", os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW, 0o600)
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid()
+                or info.st_mode & 0o077 or info.st_nlink!=1):
+            raise ValueError("Compiler cache lease is not private.")
+        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        directory = shared/key
+        for entry in shared.iterdir():
+            if entry.name=="lease":
+                continue
+            if (len(entry.name)!=64 or any(ch not in "0123456789abcdef" for ch in entry.name)
+                    or not private_directory(entry)):
+                raise ValueError("Unrecognized compiler cache entry.")
+            if entry!=directory or _triton_cache_bytes(entry)>_TRITON_CACHE_LIMIT:
+                shutil.rmtree(entry)
+        directory.mkdir(mode=0o700,exist_ok=True)
+        lease = _TritonCacheLease(directory,fd)
+        fd = None
+        return lease
+    except (ImportError,OSError,ValueError,KeyError):
+        return tempfile.TemporaryDirectory(prefix=".bees-triton-cache-",dir=parent)
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--job",required=True)
@@ -1779,8 +1857,10 @@ def main():
     triton_cache = None
     if any(kernel_environment[key] == "1" for key in
            ("BEES_PACKED_ATTENTION_TRITON", "BEES_LEARNER_FUSED_LOSSES")):
-        triton_cache = tempfile.TemporaryDirectory(prefix=".bees-triton-cache-", dir=root.parent)
+        triton_cache = _native_triton_cache(root.parent, job, kernel_environment)
         kernel_environment["TRITON_CACHE_DIR"] = triton_cache.name
+        log("[Bees GPU cache] "+("Reusable compiler cache" if isinstance(triton_cache,_TritonCacheLease)
+                                else "Disposable compiler cache"),flush=True)
     # Native observation packing also loads a compiled shared object.
     # Use the same executable artifact filesystem as Triton, with a
     # separate private directory shared by the local worker processes.
@@ -2266,15 +2346,25 @@ def main():
             if saved.get("curriculum_stage") != stage:
                 return None
             env = saved["environment"]
-            count = env["best"]
-            if (env.get("settled") is not True or env.get("transitioning") is not False
-                    or env.get("target") != count or env.get("arenas_per_process") != density
-                    or type(count) is not int or not collectors <= count <= 64*collectors):
+            target = env.get("target")
+            if (env.get("arenas_per_process") != density or type(target) is not int
+                    or not collectors <= target <= 64*collectors):
                 return None
-            rates = env.get("rates", {})
-            rate = rates.get(str(count))
-            if type(rate) not in (int, float) or not math.isfinite(rate) or rate <= 0:
+            # A stopped trial is not a failed measurement. Retain a measured
+            # population no larger than the last requested allocation, even
+            # when the run ended before optimizer search converged.
+            candidates = {}
+            for name in ("rates", "bootstrap_supply_rates"):
+                for key, rate in env.get(name, {}).items():
+                    if (isinstance(key, str) and key.isascii() and key.isdecimal()
+                            and len(key)<=4 and collectors <= int(key) <= target
+                            and type(rate) in (int,float) and math.isfinite(rate) and rate>0):
+                        candidates[int(key)] = rate
+                if candidates:
+                    break
+            if not candidates:
                 return None
+            count = max(candidates, key=lambda n: (candidates[n], -n))
             old_memory = env["memory"]
             cg = Path("/sys/fs/cgroup")
             relative = next(line.split(":", 2)[2] for line in Path("/proc/self/cgroup").read_text().splitlines()
