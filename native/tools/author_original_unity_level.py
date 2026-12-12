@@ -23,6 +23,7 @@ from functools import lru_cache
 from native_training_artifacts import atomic_json, file_sha256, sync_directory
 from native_campaign_catalog import (
     load_original_campaign_catalog, load_original_campaign_levels,
+    load_pluto_bluer_pastures_contract, load_titania_beenoculars_waves,
 )
 
 
@@ -1525,27 +1526,10 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
         kind = "titania_minesweeper"
     elif mission_id == 8:
         objective = (level_contract or {}).get("survival")
+        victory_duration, defeat_duration = load_titania_beenoculars_waves()[2]
         if objective is None:
-            # Titania II creates its HumanTarget from source code after the
-            # briefing. The source scene supplies that runtime entity ID;
-            # the Unity mission method is authoritative for the route clock.
-            source_file = (Path(__file__).resolve().parents[2] /
-                           "Scripts/Levels/Titania2Beenoculars.cs")
-            source_text = source_file.read_text(encoding="utf-8")
-            durations = {}
-            for route, name in (("victory", "victorySurvivalDuration"),
-                                ("defeat", "defeatSurvivalDuration")):
-                matches = re.findall(
-                    rf"const\s+float\s+{name}\s*=\s*([0-9]+(?:\.[0-9]+)?)f\s*;",
-                    source_text,
-                )
-                if len(matches) != 1:
-                    raise ValueError(
-                        f"Titania II source must define one {name} duration"
-                    )
-                durations[route] = float(matches[0])
-            if durations != {"victory": 330.0, "defeat": 480.0}:
-                raise ValueError("Titania II source survival routes are not supported")
+            # The source scene supplies the runtime HumanTarget identity;
+            # its Unity mission method supplies both route clocks.
             targets = [ship for ship in scene.get("ships", [])
                 if ship.get("side") == player_side and ship.get("ship_type") == 23]
             if len(targets) != 1 or not is_int(
@@ -1556,7 +1540,7 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
             objective = {
                 "defending_side": player_side,
                 "protected_ship_id": targets[0]["entity_id"],
-                "seconds": durations["victory"],
+                "seconds": victory_duration,
             }
         if not isinstance(objective, dict):
             raise ValueError("Original Titania II survival objective must be an object")
@@ -1566,14 +1550,15 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
             if ship.get("entity_id") == protected_id]
         if (objective.get("defending_side") != player_side or
                 type(duration) not in (int, float) or
-                not math.isfinite(duration) or duration not in (330, 480) or
+                not math.isfinite(duration) or
+                duration not in (victory_duration, defeat_duration) or
                 not is_int(protected_id, 1, (1 << 63) - 1) or
                 len(target) != 1 or target[0].get("side") != player_side or
                 target[0].get("ship_type") != 23):
             raise ValueError(
                 "Original Titania II requires its source 330/480-second HumanTarget objective"
             )
-        dialogue["under_heavy_fire"] = duration == 480
+        dialogue["under_heavy_fire"] = duration == defeat_duration
         kind = "titania_beenoculars"
     elif mission_id == 10:
         # Source Uranus II reads HasMetAlejandraAndEmilia from campaign
@@ -1600,19 +1585,11 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
     if mission_id == 8 and not (level_contract or {}).get("survival"):
         derived["survival"] = objective
     if mission_id == 3 and not (level_contract or {}).get("survival"):
-        source_file = (Path(__file__).resolve().parents[2] /
-                       "Scripts/Levels/Level.Campaign.Pluto.cs")
-        source_text = source_file.read_text(encoding="utf-8")
-        durations = re.findall(
-            r"float\s+endTime\s*=\s*Time\.time\s*\+\s*([0-9]+(?:\.[0-9]+)?)f\s*;",
-            source_text,
-        )
-        if "public void Pluto4BluerPastures()" not in source_text or "300.49" not in durations:
-            raise ValueError("Unity Pluto IV source evacuation duration changed")
+        source_duration, _, _, _ = load_pluto_bluer_pastures_contract()
         derived["survival"] = {
             "defending_side": player_side,
             "protected_ship_id": dialogue["protected_ship_id"],
-            "seconds": float(durations[durations.index("300.49")]),
+            "seconds": source_duration,
         }
     return derived
 
