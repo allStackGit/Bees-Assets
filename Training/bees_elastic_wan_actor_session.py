@@ -1614,14 +1614,7 @@ class ElasticActorSession(worker.ActorSession):
         rates[current]=rate
         if axis=="environments":
             upper=min(self._allocation_env_limit,desired+room)
-            with self._upload_pending_lock:
-                transport_limited = network and self._upload_pending > self._active_upload_workers*4
-            if vram>=0.90 or transport_limited:
-                # Do not contract purely because transport is limiting
-                # delivery; more players cannot improve this measurement.
-                if transport_limited:
-                    complete("WAN upload backlog limits population discovery")
-                    return
+            if vram>=0.90:
                 upper=desired
         elif axis=="inference_threads":
             upper=self._effective_actor_cpus

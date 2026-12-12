@@ -4875,9 +4875,12 @@ class UploadEncoding:
                 server_seconds = float(headers["X-Bees-Upload-Server-Ms"])/1000
                 if not math.isfinite(server_seconds) or server_seconds<read_seconds:
                     raise ValueError()
-                # Client upload may start before the server's body timer.
-                # Subtract bounded RTT, not the entire pre-read interval.
-                pre_read=max(0.,request_seconds-server_seconds-self.batch_rtt)
+                # Charge the client-observed interval outside server work
+                # conservatively to transport. It contains RTT and may also
+                # contain bytes sent before the server starts its body timer.
+                # batch_rtt itself includes this interval; subtracting that
+                # moving average would hide pre-read transfer again.
+                pre_read=max(0.,request_seconds-server_seconds)
             except (KeyError,TypeError,ValueError):
                 pre_read=0.
             link = max(read_seconds+pre_read,0.000001)/wire
