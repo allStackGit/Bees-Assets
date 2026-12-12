@@ -1326,6 +1326,76 @@ def _source_pluto_anomaly_starting_squads(scene: dict, player_side: int) -> None
             )
 
 
+def _source_pluto_reinforcements_starting_squads(
+    scene: dict, player_side: int,
+) -> None:
+    """Check Pluto II's initial deployment against its setup code and save DB."""
+    root = Path(__file__).resolve().parents[2]
+    source = (root / "Scripts/Levels/Level.Campaign.Pluto.cs").read_text(
+        encoding="utf-8-sig",
+    )
+    start = source.find("public void Pluto2Reinforcements()")
+    end = source.find("public void Pluto3Pushback()", start)
+    if start < 0 or end < 0:
+        raise ValueError("Unity Pluto II setup method boundaries are unavailable")
+    method = source[start:end]
+    spawn = method.find("LevelConstructor.SpawnShipsAndSquads(")
+    if spawn < 0:
+        raise ValueError("Unity Pluto II has no initial saved-squad deployment")
+    list_start = method.find("new List<SavedSquad>()", spawn)
+    opening = method.find("{", list_start)
+    if list_start < 0 or opening < 0:
+        raise ValueError("Unity Pluto II initial squad list is malformed")
+    depth = 0
+    closing = None
+    for offset in range(opening, len(method)):
+        if method[offset] == "{":
+            depth += 1
+        elif method[offset] == "}":
+            depth -= 1
+            if depth == 0:
+                closing = offset
+                break
+    if closing is None:
+        raise ValueError("Unity Pluto II initial squad list is unterminated")
+    specs = [
+        (name, int(count), fewer == "true", more == "true")
+        for name, count, fewer, more in re.findall(
+            r"GetSquadByComposition\(this,\s*ConfigData\.ShipTypes\.(\w+),"
+            r"\s*(\d+)(?:,\s*(true|false))?(?:,\s*(true|false))?\)",
+            method[opening + 1:closing],
+        )
+    ]
+    expected = [
+        ("Scout", 1, False, False), ("Scout", 1, False, False),
+        ("Gunship", 2, True, False), ("Gunship", 2, True, False),
+    ]
+    if specs != expected:
+        raise ValueError("Unity Pluto II initial squad compositions changed")
+
+    roster = scene.get("saved_squad_roster")
+    if not isinstance(roster, list):
+        return
+    source_view = dict(scene)
+    source_view["saved_squad_roster"] = [
+        {**squad, "is_loaded_into_level": False}
+        for squad in roster if isinstance(squad, dict)
+    ]
+    selected = _source_saved_squad_selection(source_view, player_side, specs)
+    if len(selected) != len(specs):
+        raise ValueError("Unity Pluto II has no complete initial composition in the campaign save")
+    deployed = sorted(
+        (squad for squad in scene.get("squads", [])
+         if isinstance(squad, dict) and squad.get("saved_squad_id", 0) > 0),
+        key=lambda squad: squad.get("item_id", -1),
+    )
+    if [squad.get("saved_squad_id") for squad in deployed[:len(specs)]] != selected:
+        raise ValueError(
+            "Unity Pluto II deployed squads disagree with setup-code selection "
+            "from campaign_fleet_data and campaign_saved_squads_data"
+        )
+
+
 def _source_pluto_reinforcements_wave(scene: dict, player_side: int) -> list[dict]:
     """Translate Pluto II's post-tutorial Bee wave from its source call."""
     source_file = (Path(__file__).resolve().parents[2] /
@@ -2141,6 +2211,7 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
                 dialogue["scripted_queues"] = derived_queues
         kind = "pluto_anomaly"
     elif mission_id == 1:
+        _source_pluto_reinforcements_starting_squads(scene, player_side)
         # Pluto II constructs two one-ship Scout squads first and names the
         # first one Squad #1; its tutorial and command gate are bound to
         # that real ship. Keep source squad allocation order via item_id.
