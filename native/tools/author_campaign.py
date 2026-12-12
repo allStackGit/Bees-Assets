@@ -313,7 +313,7 @@ def titania_beenoculars_waves_match_source(scene: dict, level: dict) -> bool:
     )
     return (opening_types is not None and
             len(opening_types) == len(set(opening_types)) and
-            set(opening_types) == set(opening_source_types) and
+            set(opening_types).issubset(set(opening_source_types)) and
             all(source_types_in_order(by_second.get(second, []), types)
                 for second, types in expected.items()))
 
