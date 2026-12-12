@@ -219,7 +219,7 @@ pub(super) fn run(
                     else if !level_sources { "  [Original battle assets unavailable]" }
                     else if !owned_campaign_fleet { "  [Saved enemy fleet files missing]" }
                     else { "" },
-                unlocked: regular_file(&campaign_levels) && level_sources,
+                unlocked: regular_file(&campaign_levels) && level_sources && owned_campaign_fleet,
             },
             BattleMenuRow {
                 title: "Saved Challenge levels",
@@ -227,7 +227,7 @@ pub(super) fn run(
                     else if !level_sources { "  [Original battle assets unavailable]" }
                     else if !owned_challenge_fleet { "  [Saved enemy fleet files missing]" }
                     else { "" },
-                unlocked: regular_file(&challenge_levels) && level_sources,
+                unlocked: regular_file(&challenge_levels) && level_sources && owned_challenge_fleet,
             },
         ];
         let career_start = rows.len();
