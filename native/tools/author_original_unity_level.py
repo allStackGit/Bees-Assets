@@ -404,6 +404,129 @@ def _campaign_simulate_pluto1_completion(
         })
         next_saved_id += 1
         number += 1
+    progress["FleetId"] = next_fleet_id - 1
+    progress["SavedSquadId"] = next_saved_id - 1
+    progress["HumanCampaignSavedSquadNumber"] = number
+    return squads, fleet
+
+
+def _campaign_simulate_pluto2_completion(
+    squads: list[dict], fleet: list[dict], progress: dict, human_side: int,
+) -> tuple[list[dict], list[dict]]:
+    """Apply Pluto II's source-authored fleet and saved-squad rewards."""
+    root = Path(__file__).resolve().parents[2]
+    source = (root / "Scripts/Levels/Level.Campaign.Endings.cs").read_text(
+        encoding="utf-8-sig",
+    )
+    match = re.search(r"public\s+void\s+Pluto2Ending\s*\([^)]*\)\s*\{", source)
+    if match is None:
+        raise ValueError("Unity Pluto II completion method is unavailable")
+    method = _csharp_block_text(source, source.find("{", match.start(), match.end()))
+    added = [(name, int(count)) for name, count in re.findall(
+        r"CurrentShips\.AddShipsToFleet\(ConfigData\.ShipTypes\.(\w+),\s*(\d+)\)", method,
+    )]
+    built = [(name, int(count)) for name, count in re.findall(
+        r"CurrentShips\.BuildNewSquad\([^;]*?Configuration\.HumanSide,\s*"
+        r"ShipTypes\.(\w+),\s*(\d+)\)", method,
+    )]
+    if (added != [("Scout", 1), ("Frigate", 3), ("Dreadnought", 3)] or
+            built != [("Dreadnought", 3), ("Frigate", 3), ("Scout", 1)]):
+        raise ValueError("Unity Pluto II completion rewards changed")
+
+    gameplay = (root / "Scripts/ConfigData.Gameplay.cs").read_text(encoding="utf-8-sig")
+    base = re.search(r"Vector2\s+ShipOffset\s*=\s*new Vector2\(\s*([\d.]+)\s*,\s*([\d.]+)\s*\)", gameplay)
+    fox = re.search(r"const\s+float\s+FOX\s*=\s*([\d.]+)", gameplay)
+    foy = re.search(r"const\s+float\s+FOY\s*=\s*([\d.]+)", gameplay)
+    medium = re.search(r"MediumShips\s*=\s*new HashSet<ShipTypes>\s*\{([^}]+)\}", gameplay)
+    large = re.search(r"LargeShips\s*=\s*new HashSet<ShipTypes>\s*\{([^}]+)\}", gameplay)
+    if not base or not fox or not foy or not medium or not large:
+        raise ValueError("Unity saved-squad formation source is unavailable")
+    medium_types = set(re.findall(r"ShipTypes\.(\w+)", medium.group(1)))
+    large_types = set(re.findall(r"ShipTypes\.(\w+)", large.group(1)))
+    formations = {}
+    for name in ("GeneratedSquadFormationOffsets2x2", "GeneratedSquadFormationOffsets2x2Large",
+                 "GeneratedSquadFormationOffsets4x4Medium"):
+        match = re.search(rf"{name}\s*=\s*\{{(.*?)\}};", gameplay, re.DOTALL)
+        if not match:
+            raise ValueError(f"Unity {name} formation source is unavailable")
+        expressions = re.findall(
+            r"ShipOffset\s*\*\s*new Vector2\(\s*([^,]+),\s*([^)]+)\)", match.group(1),
+        )
+        values = {"FOX": float(fox.group(1)), "FOY": float(foy.group(1))}
+        def component(expression):
+            expression = re.sub(r"(?<=\d)f\b", "", expression.strip())
+            node = ast.parse(expression, mode="eval").body
+            def visit(item):
+                if isinstance(item, ast.Constant) and type(item.value) in (int, float):
+                    return float(item.value)
+                if isinstance(item, ast.Name) and item.id in values:
+                    return values[item.id]
+                if isinstance(item, ast.UnaryOp) and isinstance(item.op, (ast.USub, ast.UAdd)):
+                    result = visit(item.operand)
+                    return -result if isinstance(item.op, ast.USub) else result
+                if isinstance(item, ast.BinOp) and isinstance(item.op, (ast.Mult, ast.Div, ast.Add, ast.Sub)):
+                    left, right = visit(item.left), visit(item.right)
+                    if isinstance(item.op, ast.Mult): return left * right
+                    if isinstance(item.op, ast.Div) and right: return left / right
+                    if isinstance(item.op, ast.Add): return left + right
+                    if isinstance(item.op, ast.Sub): return left - right
+                raise ValueError("Unity formation expression is unsupported")
+            return visit(node)
+        formations[name] = [[float(base.group(1)) * component(x) * 2,
+                             float(base.group(2)) * component(y) * 1.5]
+                            for x, y in expressions]
+
+    types = _source_ship_type_values()
+    if any(name not in types for name, _ in added):
+        raise ValueError("Unity Pluto II completion names an unknown ship type")
+    ids = [row.get("i") for row in fleet if isinstance(row, dict)]
+    frontier = progress.get("FleetId")
+    if (not is_int(frontier, 0, (1 << 63) - 100) or
+            any(not is_int(value, -(1 << 63), (1 << 63) - 1) for value in ids) or
+            len(ids) != len(set(ids)) or (ids and frontier < max(ids))):
+        raise ValueError("Unity Pluto II FleetShip identity frontier is invalid")
+    next_fleet = frontier + 1
+    for name, count in added:
+        for _ in range(count):
+            fleet.append({"i": next_fleet, "t": types[name], "d": 0})
+            next_fleet += 1
+
+    number = progress.get("HumanCampaignSavedSquadNumber")
+    saved_id = progress.get("SavedSquadId")
+    if not is_int(number, 0, (1 << 31) - 10) or not is_int(saved_id, 0, (1 << 31) - 10):
+        raise ValueError("Unity Pluto II saved-squad counters are invalid")
+    def available(ship_type, used):
+        assigned = {member.get("FleetId") for row in squads for member in row.get("Ships", [])}
+        assigned.update(used)
+        return next((row for row in fleet if row["t"] == types[ship_type] and
+                     row["d"] == 0 and row["i"] not in assigned), None)
+    next_saved = saved_id + 1
+    for ship_type, count in built:
+        formation = (
+            "GeneratedSquadFormationOffsets4x4Medium" if ship_type in medium_types else
+            "GeneratedSquadFormationOffsets2x2Large" if ship_type in large_types else
+            "GeneratedSquadFormationOffsets2x2"
+        )
+        offsets = formations[formation]
+        used, members = set(), []
+        for index in range(count):
+            row = available(ship_type, used)
+            if row is None:
+                raise ValueError(f"Unity Pluto II completion lacks an available {ship_type} FleetShip")
+            used.add(row["i"])
+            offset = [0.0, 0.0] if count == 1 else offsets[index]
+            members.append({"FleetId": row["i"], "ShipType": ship_type,
+                            "Offset": {"x": offset[0], "y": offset[1]}})
+        squads.append({"Id": next_saved, "Side": human_side, "Name": f"Squad #{number}",
+                       "Color": {"r": 0, "g": 0, "b": 0, "a": 0},
+                       "StartingPosition": {"x": 0, "y": 0}, "CeaseFire": False,
+                       "IsMatchingSpeed": False, "ChosenShootingStrategy": "First Seen",
+                       "Stats": {"BattlesFought": 0}, "Ships": members})
+        next_saved += 1
+        number += 1
+    progress["FleetId"] = next_fleet - 1
+    progress["SavedSquadId"] = next_saved - 1
+    progress["HumanCampaignSavedSquadNumber"] = number
     return squads, fleet
 
 
@@ -670,7 +793,8 @@ def campaign_database_roster(scene: dict, save_directory: Path) -> list[dict]:
                              if isinstance(source_configuration, dict) else None)
     targeting_side = (targeting_context.get("user_side")
                       if isinstance(targeting_context, dict) else None)
-    if (not squads and scene.get("source_level_options_id") in (0, 1) and
+    mission_id = scene.get("source_level_options_id")
+    if (not squads and type(mission_id) is int and 0 <= mission_id <= 2 and
             isinstance(progress, dict) and
             progress.get("HasStartedHumanCampaign") is False and
             progress.get("CurrentHumanCampaignLevel") == 0 and
@@ -682,8 +806,12 @@ def campaign_database_roster(scene: dict, save_directory: Path) -> list[dict]:
         squads = _campaign_first_run_saved_squads(
             progress, fleet, player_side,
         )
-        if scene.get("source_level_options_id") == 1:
+        if mission_id >= 1:
             squads, fleet = _campaign_simulate_pluto1_completion(
+                squads, fleet, progress, player_side,
+            )
+        if mission_id >= 2:
+            squads, fleet = _campaign_simulate_pluto2_completion(
                 squads, fleet, progress, player_side,
             )
     fleet_by_id = {ship["i"]: ship for ship in fleet}
