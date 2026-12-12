@@ -981,12 +981,26 @@ def _source_neptune_production_waves(scene: dict, player_side: int) -> list[dict
         r"for\s*\(int\s+i\s*=\s*0;\s*i\s*<\s*waveCount\s*-\s*5;\s*i\+\+\)",
         build_method,
     )
+    opening_delays = []
+    for wave_number in range(1, 5):
+        matches = re.findall(
+            rf"ScaledTimer\s+wave{wave_number}\s*=\s*new\s+ScaledTimer\s*\(\s*"
+            r"([0-9]+(?:\.[0-9]+)?)f\s*,",
+            method,
+        )
+        if len(matches) != 1:
+            raise ValueError("Unity Neptune II source must define each opening wave timer once")
+        opening_delays.append(float(matches[0]))
+    repeat_delays = re.findall(r"wave5\.Reuse\s*\(\s*([0-9]+(?:\.[0-9]+)?)f\s*,", method)
+    if (len(repeat_delays) != 1 or
+            any(delay <= 0 for delay in opening_delays) or
+            opening_delays != sorted(set(opening_delays)) or
+            float(repeat_delays[0]) <= 0):
+        raise ValueError("Unity Neptune II source wave schedule is invalid")
+    repeat_delay = float(repeat_delays[0])
     if (calls != expected[:3] or len(calls) != 3 or
             wave4_specs != expected[3] or late_specs != late_wave + late_wave_growth or
-            len(growth) != 1 or
-            [int(value) for value in re.findall(
-                r"ScaledTimer\s+wave[1-4]\s*=\s*new ScaledTimer\(([0-9]+)f", method)] !=
-                [120, 240, 360, 480] or "wave5.Reuse(60f" not in method):
+            len(growth) != 1):
         raise ValueError("Unity Neptune II source wave compositions or schedule changed")
     homes = scene.get("starting_positions")
     if not isinstance(homes, list) or len(homes) != 2:
@@ -1001,7 +1015,7 @@ def _source_neptune_production_waves(scene: dict, player_side: int) -> list[dict
     selected_ids: set[int] = set()
     waves = []
     enemy_side = 3 - player_side
-    for delay, specs in zip((120, 240, 360), expected[:3]):
+    for delay, specs in zip(opening_delays[:3], expected[:3]):
         selected = _source_saved_squad_selection(
             scene, enemy_side, specs, selected_ids,
         )
@@ -1012,14 +1026,14 @@ def _source_neptune_production_waves(scene: dict, player_side: int) -> list[dict
     selected = _source_saved_squad_selection(
         scene, enemy_side, expected[3], selected_ids | set(veterans),
     )
-    waves.append({"after_seconds": 480,
+    waves.append({"after_seconds": opening_delays[3],
                   "saved_squad_ids": veterans + selected,
                   "spawn": [home[0] + 100, home[1]], "entry": home})
     selected_ids.update(veterans)
     selected_ids.update(selected)
     wave_number = 5
     while True:
-        after_seconds = 480 + (wave_number - 4) * 60
+        after_seconds = opening_delays[3] + (wave_number - 4) * repeat_delay
         specs = late_wave + late_wave_growth * (wave_number - 5)
         selected = _source_saved_squad_selection(
             scene, enemy_side, specs, selected_ids,
@@ -1109,11 +1123,20 @@ def _source_uranus_defensive_waves(scene: dict, player_side: int) -> list[dict]:
             r"\s*(\d+)(?:,\s*(true|false))?(?:,\s*(true|false))?\)",
             method[upper5_start:upper5_end],
         )]
-    timers = [int(value) for value in re.findall(
-        r"ScaledTimer\s+wave[1-6]\s*=\s*new ScaledTimer\(([0-9]+)f", method)]
+    timers = []
+    for wave_number in range(1, 7):
+        matches = re.findall(
+            rf"ScaledTimer\s+wave{wave_number}\s*=\s*new\s+ScaledTimer\s*\(\s*"
+            r"([0-9]+(?:\.[0-9]+)?)f\s*,",
+            method,
+        )
+        if len(matches) != 1:
+            raise ValueError("Unity Uranus II source must define each wave timer once")
+        timers.append(float(matches[0]))
     if (upper5_specs != expected[5] or
             calls != expected[:5] + expected[6:] or
-            timers != [120, 240, 360, 480, 540, 600]):
+            any(delay <= 0 for delay in timers) or
+            timers != sorted(set(timers))):
         raise ValueError("Unity Uranus II source wave compositions or schedule changed")
     homes = scene.get("starting_positions")
     if not isinstance(homes, list) or len(homes) != 2:
@@ -1128,14 +1151,14 @@ def _source_uranus_defensive_waves(scene: dict, player_side: int) -> list[dict]:
     used: set[int] = set()
     waves = []
     routes = [
-        (120, [(0, home, [home[0] + 100, home[1]])]),
-        (240, [(1, home, [home[0] + 100, home[1]])]),
-        (360, [(2, home, [home[0] + 100, home[1]])]),
-        (480, [(3, [450, -450], [600, -512]),
+        (timers[0], [(0, home, [home[0] + 100, home[1]])]),
+        (timers[1], [(1, home, [home[0] + 100, home[1]])]),
+        (timers[2], [(2, home, [home[0] + 100, home[1]])]),
+        (timers[3], [(3, [450, -450], [600, -512]),
                (4, [450, -450], [600, -512])]),
-        (540, [(5, home, [home[0] + 100, home[1]]),
+        (timers[4], [(5, home, [home[0] + 100, home[1]]),
                (6, [450, -450], [600, -512])]),
-        (600, [(7, home, [home[0] + 100, home[1]]),
+        (timers[5], [(7, home, [home[0] + 100, home[1]]),
                (8, [450, -450], [600, -512])]),
     ]
     enemy_side = 3 - player_side
