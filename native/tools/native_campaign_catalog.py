@@ -119,6 +119,57 @@ def _unity_ship_type_ids(source: str) -> dict[str, int]:
     return ship_types
 
 
+def load_original_campaign_codex_awards() -> dict[int, tuple[tuple[int, str], ...]]:
+    """Read Codex discoveries from each original Unity mission ending."""
+    root = Path(__file__).resolve().parents[2]
+    levels_path = root / "Scripts/Levels"
+    type_path = root / "Scripts/ConfigData.Types.cs"
+    try:
+        endings = "\n".join(path.read_text(encoding="utf-8")
+                             for path in levels_path.glob("*.cs"))
+        types = type_path.read_text(encoding="utf-8")
+    except OSError as error:
+        raise ValueError("cannot read original campaign Codex source") from error
+    ship_types = _unity_ship_type_ids(types)
+    awards = {}
+    objective_rules = (root / "Scripts/Levels/CampaignObjectiveRules.cs").read_text(
+        encoding="utf-8")
+    ending_overrides = {
+        int(mission_id): method_name for mission_id, method_name in re.findall(
+            r"missionId\s*==\s*(\d+)[^{}]*\{[^{}]*?EndDialogueAction\s*=\s*"
+            r"level\.([A-Za-z_]\w*)", objective_rules, re.S,
+        )
+    }
+    for mission in load_original_campaign_catalog():
+        method_names = [mission["completion_method"]]
+        if mission["id"] in ending_overrides:
+            method_names.append(ending_overrides[mission["id"]])
+        rows = []
+        for method_name in method_names:
+            body = _csharp_method_body(endings, method_name)
+            for match in re.finditer(
+                r"VisibleCodex(?:Bee|Human)ShipTypes\.Add\s*\(\s*"
+                r"ConfigData\.ShipTypes\.([A-Za-z_]\w*)\s*\)", body,
+            ):
+                ship_name = match.group(1)
+                if ship_name not in ship_types:
+                    raise ValueError(f"unknown Unity Codex ship type {ship_name}")
+                condition = "finished"
+                for block in re.finditer(r"\bif\s*\(([^)]*)\)\s*\{", body):
+                    opening = body.find("{", block.start(), block.end())
+                    closing = opening + len(_csharp_block(body, opening)) + 1
+                    if (opening < match.start() < closing and
+                            re.search(r"WinningSide\s*==\s*ConfigData\.Configuration\.UserSide",
+                                      block.group(1))):
+                        condition = "victory"
+                rows.append((ship_types[ship_name], condition))
+        if rows:
+            if len({kind for kind, _ in rows}) != len(rows):
+                raise ValueError(f"{mission['completion_method']} repeats a Codex award")
+            awards[mission["id"]] = tuple(rows)
+    return awards
+
+
 def _read_source_positions(method_body: str, name: str):
     positions = re.search(
         rf"Vector2\[\]\s+{re.escape(name)}\s*=\s*\{{\s*"

@@ -28,6 +28,7 @@ from carrier_family import (
 )
 from native_campaign_catalog import (
     load_original_campaign_catalog, load_original_campaign_levels,
+    load_original_campaign_codex_awards,
     load_mining_field_positions,
     load_uranus_new_threat_reinforcement_wave,
     load_uranus_defensive_reinforcement_waves,
@@ -968,24 +969,12 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
             ))
         return False
 
-    # Exact source Level.Campaign.Endings Codex grants. Unlike hull
-    # purchases, these are player knowledge: a failed Pluto III still
-    # unlocks Wasps, while Neptune I Factories require a victory.
+    # Read knowledge discoveries and their outcome gates from the actual
+    # Unity ending methods, then associate them with the canonical story IDs.
+    source_codex = load_original_campaign_codex_awards()
     story_codex = {
-        "pluto_anomaly": [(14, "finished")],
-        "pluto_reinforcements": [(7, "finished"), (12, "finished"),
-                                 (15, "finished")],
-        "pluto_pushback": [(21, "finished")],
-        # A.M.I.'s evacuation grants the prototype human Carrier and
-        # unlocks its Codex entry whether or not Titania survives.
-        "titania_beenoculars": [(5, "finished")],
-        "pluto_bluer_pastures": [(16, "finished"), (22, "finished")],
-        "neptune_seize_means": [(4, "finished"), (9, "victory")],
-        "uranus_on_the_offensive": [(3, "finished")],
-        "uranus_new_threat": [(0, "finished"), (2, "finished"),
-                              (5, "finished"), (9, "finished"),
-                              (10, "finished"), (11, "finished"),
-                              (20, "finished")],
+        story: list(source_codex.get(index, ()))
+        for index, (_, story, _) in enumerate(ORIGINAL_CAMPAIGN_LEVELS, 1)
     }
     # Stage's random opponents use VisibleBee/HumanShipTypes. Several
     # campaign endings reveal a different ship in the Codex at the same time.
