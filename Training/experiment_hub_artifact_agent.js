@@ -102,6 +102,7 @@ function remoteCall(endpoint,machineId,token,jobId,file,snapshot,offset,bytes) {
     url.searchParams.set('size',String(snapshot.size));
     if(bytes)url.searchParams.set('offset',String(offset));
     return new Promise((resolve,reject)=>{
+        const transportError=error=>reject(Object.assign(error,{artifactTransportFailure:true}));
         const request=http.request(url,{
             method:bytes?'PUT':'GET',timeout:30000,
             headers:{'X-Hub-Agent-Token':token,
@@ -117,18 +118,22 @@ function remoteCall(endpoint,machineId,token,jobId,file,snapshot,offset,bytes) {
             response.on('end',()=>{
                 let reply;
                 try{reply=JSON.parse(Buffer.concat(chunks).toString('utf8'));}
-                catch{return reject(Error('Invalid artifact mirror response.'));}
-                if(response.statusCode!==200)
-                    return reject(Error('Artifact mirror HTTP '+response.statusCode+
-                        ': '+String(reply?.error||'rejected').slice(0,120)));
+                catch{return transportError(Error('Invalid artifact mirror response.'));}
+                if(response.statusCode!==200) {
+                    const error=Error('Artifact mirror HTTP '+response.statusCode+
+                        ': '+String(reply?.error||'rejected').slice(0,120));
+                    // Only a rejected individual snapshot is safe to skip.
+                    // Authentication, service and storage failures affect the whole cycle.
+                    return [400,409,413].includes(response.statusCode)?reject(error):transportError(error);
+                }
                 if(!Number.isSafeInteger(reply.offset)||reply.offset<0||
                     reply.offset>snapshot.size||typeof reply.complete!=='boolean')
-                    return reject(Error('Invalid artifact mirror offset.'));
+                    return transportError(Error('Invalid artifact mirror offset.'));
                 resolve(reply);
             });
         });
         request.on('timeout',()=>request.destroy(Error('Artifact transfer timed out.')));
-        request.on('error',reject);
+        request.on('error',transportError);
         request.end(bytes);
     });
 }
@@ -212,6 +217,7 @@ async function syncArtifacts(executor,endpoint,machineId,token,cache=new Map(),{
                 }
             }finally{fs.closeSync(fd);}
           }catch(error){
+            if(error.artifactTransportFailure)throw error;
             // A changing or rejected diagnostic must not starve other files
             // or subsequent jobs. Keep the existing per-file snapshot proof.
             issue=issue||relative+': '+String(error.message||error).slice(0,140);
