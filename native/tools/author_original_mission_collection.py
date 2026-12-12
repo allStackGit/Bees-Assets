@@ -292,6 +292,11 @@ def author_collection(source_manifest: Path, destination: Path,
         absolute(configuration["campaign_save_directory"])
         if "campaign_save_directory" in configuration else None
     )
+    if original_campaign_options is not None and campaign_save_directory is None:
+        raise ValueError(
+            "complete original campaign authoring requires the extracted "
+            "campaign fleet and saved-squad data from the Unity SQL dump"
+        )
     campaign_save_sources = []
     campaign_save_digests = {}
     if campaign_save_directory is not None:
