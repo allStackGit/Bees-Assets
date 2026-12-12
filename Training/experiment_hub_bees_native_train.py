@@ -2690,7 +2690,7 @@ def main():
                     # when the reservoir drains enough to admit the growth.
                     wanted=sum(planned)
                     incumbent=state["rates"].get(count)
-                    state.update(settled=True,retry_at=now+1800,
+                    state.update(settled=True,retry_at=now+1800,probe_started=None,
                         best_count=count if incumbent is not None else None,
                         best_rate=incumbent,reason="RAM headroom deferred expansion",
                         memory_retry_count=wanted)
@@ -2813,6 +2813,7 @@ def main():
         if probe_started is not None and now-probe_started>240 and state["best_count"] is not None:
             delay=trial_retry_delay(1.,0.,now-probe_started)
             state.update(settled=True,retry_at=now+delay,probe_started=None,
+                         planned_targets=None,transition_started=None,
                          next_direction=-state["direction"],reason="population trial timed out")
             gpu_trial["retry_at"]=max(gpu_trial["retry_at"],now+delay)
             set_count(state["best_count"],"restore incumbent after inconclusive trial")
@@ -3277,7 +3278,8 @@ def main():
         elapsed=sample[0]-previous[0]
         # Match the population search's minimum evidence window, excluding
         # the first PPO completion after placement changed.
-        candidate=bool(state["rates"]) and state["count"] not in state["rates"]
+        candidate=(state["best_rate"] is not None and state["best_rate"]>0
+                   and state["count"] not in state["rates"])
         updates=sample[1]-previous[1]
         if elapsed<(45 if candidate else 180) or updates<(2 if candidate else 5):
             return
@@ -3473,9 +3475,14 @@ def main():
         if adaptive_state["settled"] and adaptive_state["planned_targets"] is None:
             adapt_environments(safety_only=True)
             if adaptive_state["planned_targets"] is not None or not adaptive_state["settled"]:
+                if (overflow_route is not None and not gpu_trial["settled"]
+                        and gpu_trial["best_count"]!=gpu_trial["count"]
+                        and gpu_route_memory_safe(gpu_trial["best_count"],gpu_route_memory())):
+                    set_gpu_route(gpu_trial["best_count"],"restore GPU incumbent after safety contraction")
                 gpu_trial.update(settled=True,best_count=gpu_trial["count"],
-                    best_rate=None,best_cost=None,rates={},sample=None,
-                    retry_at=0.0,population=None,reason="population safety contraction")
+                    best_rate=None,best_cost=None,rates={},sample=None,probe_started=None,
+                    retry_at=max(gpu_trial["retry_at"],now+1800),population=None,
+                    reason="population safety contraction")
         # Check learner VRAM even during the environment phase.
         if overflow_route is not None and gpu_trial["count"]:
             if not gpu_route_memory_safe(gpu_trial["count"],gpu_route_memory()):
