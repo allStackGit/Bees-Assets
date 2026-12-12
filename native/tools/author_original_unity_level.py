@@ -353,14 +353,14 @@ def apply_source_campaign_starting_positions(scene: dict) -> None:
     ]
 
 
-def apply_source_campaign_mining_positions(scene: dict) -> None:
-    """Take fixed campaign ore coordinates from the source mission methods."""
+def source_campaign_mining_layout(scene: dict) -> dict:
+    """Rebuild fixed campaign ore fields from source methods and Stage prefabs."""
     mission_id = scene.get("source_level_options_id")
     if type(mission_id) is not int or not 0 <= mission_id < 12:
-        return
+        return {}
     source_level = load_original_campaign_levels()[mission_id]
     if source_level["Mining"] != 1:
-        return
+        return {}
     source_methods = {
         4: ("Scripts/Levels/Level.Campaign.Neptune.cs", "Neptune1SeizeTheMeans", 5),
         5: ("Scripts/Levels/Level.Campaign.Neptune.cs", "Neptune2OfProduction", 5),
@@ -385,8 +385,11 @@ def apply_source_campaign_mining_positions(scene: dict) -> None:
         raise ValueError(
             f"Original campaign mission {mission_id} mining count disagrees with its source setup"
         )
-    for obstacle, (x, y) in zip(mining, positions):
-        obstacle["position"] = {"x": x, "y": y}
+    return {
+        "remove_mining_asteroid_ids": [obstacle["entity_id"] for obstacle in mining],
+        "mining_asteroid_spawn_count_range": [count, count],
+        "mining_asteroid_positions": [[x, y] for x, y in positions],
+    }
 
 
 def required_source(scene: dict) -> tuple[dict, list[float], list[float]]:
@@ -562,9 +565,10 @@ def native_game_run(
     if not isinstance(contract, dict):
         raise ValueError("Native authored mission Level contract must be an object")
     contract = dict(contract)
+    source_mining_layout = {}
     if is_original_campaign_mission:
         apply_source_campaign_starting_positions(scene)
-        apply_source_campaign_mining_positions(scene)
+        source_mining_layout = source_campaign_mining_layout(scene)
     if (is_original_campaign_mission or
             "campaign_dialogue" not in contract or
             (source_mission == 3 and ("survival" not in contract or
@@ -721,6 +725,7 @@ def native_game_run(
         source_layout, next_squad_item_id, native_map = source_campaign_obstacle_layout(
             scene, source_level,
         )
+        source_layout.update(source_mining_layout)
         if source_layout:
             level["native_layout"] = source_layout
     if ai_tactics is not None:

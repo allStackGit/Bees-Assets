@@ -80,17 +80,26 @@ pub use saved_squad_formation::{NativeSavedSquadFormation, NativeSquadFormationK
 
 const SNAPSHOT_VERSION: u32 = 72;
 
-/// Uranus II scripts six physical MiningAsteroids and then moves each
-/// source-owned collider to a particular location before play. Use the
-/// existing authored obstacle bodies: neither the native scene nor a Unity
-/// migration may replace them with generic static objects.
+/// Uranus II scripts six physical MiningAsteroids and moves each to a source
+/// coordinate before play. Imported legacy bodies and native Stage-prefab
+/// spawns are both valid when the complete source field contract matches.
 fn uranus_defensive_mining_matches_source(
-    entities: &[NativeAuthoredEntity],
+    entities: &[NativeAuthoredEntity], randomize: bool,
+    count_range: Option<[u8; 2]>, authored_positions: Option<&[[f32; 2]]>,
 ) -> bool {
     const POSITIONS: [(f32, f32); 6] = [
         (235.0, -105.0), (0.0, -300.0), (20.0, -400.0),
         (-80.0, -370.0), (-350.0, 80.0), (-200.0, 200.0),
     ];
+    if randomize {
+        return count_range == Some([6, 6]) &&
+            authored_positions.is_some_and(|positions|
+                positions.len() == POSITIONS.len() && positions.iter().zip(POSITIONS)
+                    .all(|(point, (expected_x, expected_y))|
+                        point[0] == expected_x && point[1] == expected_y)) &&
+            entities.iter().all(|entity|
+                !matches!(entity, NativeAuthoredEntity::MiningAsteroid { .. }));
+    }
     let mut seen = [false; 6];
     let mut physical_count = 0;
     for entity in entities {
@@ -1770,6 +1779,14 @@ pub struct NativeLevelLayout {
     pub map_bounds: Option<Aabb>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remove_static_ids: Vec<i64>,
+    /// Replace captured mining bodies with Stage-prefab spawns using source
+    /// Level setup counts and script-authored final coordinates.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove_mining_asteroid_ids: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mining_asteroid_spawn_count_range: Option<[u8; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mining_asteroid_positions: Option<Vec<[f32; 2]>>,
     /// Retire source MapBorder colliders when a layout installs a resized
     /// border set. These are not discoverable static obstacles and must be
     /// selected by their verified prefab kind, never by ID alone.
@@ -5527,6 +5544,9 @@ impl NativePhysicalScene {
         use bees_sim::obstacle::ObstacleKind;
         let invalid = NativeSnapshotError::InvalidNativeLayout;
         if layout.map_bounds.is_none() && layout.remove_static_ids.is_empty() &&
+            layout.remove_mining_asteroid_ids.is_empty() &&
+            layout.mining_asteroid_spawn_count_range.is_none() &&
+            layout.mining_asteroid_positions.is_none() &&
             layout.remove_map_border_ids.is_empty() &&
             layout.add_static_boxes.is_empty() &&
             layout.add_map_borders.is_empty() &&
@@ -5657,6 +5677,42 @@ impl NativePhysicalScene {
             {
                 return Err(invalid("only distinct present map objects may be removed"));
             }
+        }
+        for &id in &layout.remove_mining_asteroid_ids {
+            if id <= 0 || !removed.insert(id) || !self.entities.iter().any(|entity|
+                matches!(entity, NativeAuthoredEntity::MiningAsteroid { obstacle, .. }
+                    if obstacle.entity_id == id))
+            {
+                return Err(invalid("only distinct present mining asteroids may be replaced"));
+            }
+        }
+        let authored_mining = layout.mining_asteroid_spawn_count_range.is_some() ||
+            layout.mining_asteroid_positions.is_some();
+        if authored_mining {
+            let Some([minimum, maximum]) = layout.mining_asteroid_spawn_count_range else {
+                return Err(invalid("authored mining fields require an explicit source spawn count"));
+            };
+            if minimum > maximum || maximum > 64 ||
+                self.activate_mining != Some(true) || self.randomize_mining_asteroids ||
+                self.entities.iter().any(|entity|
+                    matches!(entity, NativeAuthoredEntity::MiningAsteroid { obstacle, .. }
+                        if !removed.contains(&obstacle.entity_id)))
+            {
+                return Err(invalid("authored mining fields must replace the complete enabled source field"));
+            }
+            if let Some(positions) = &layout.mining_asteroid_positions {
+                if minimum != maximum || usize::from(minimum) != positions.len() ||
+                    positions.is_empty() || positions.len() > 64 ||
+                    positions.iter().any(|[x, y]|
+                        !x.is_finite() || !y.is_finite() ||
+                        *x < target_bounds.min.x || *x > target_bounds.max.x ||
+                        *y < target_bounds.min.y || *y > target_bounds.max.y)
+                {
+                    return Err(invalid("source mining coordinates must match the fixed count and map bounds"));
+                }
+            }
+        } else if !layout.remove_mining_asteroid_ids.is_empty() {
+            return Err(invalid("removing source mining bodies requires a replacement field"));
         }
         if self.entities.iter().any(|entity|
             matches!(entity, NativeAuthoredEntity::MapObject { object, .. }
@@ -6227,6 +6283,11 @@ impl NativePhysicalScene {
             self.has_obstacles = !self.source_static_discovery_values.is_empty() ||
                 self.randomize_static_obstacles || self.activate_collision_asteroids;
         }
+        if authored_mining {
+            self.randomize_mining_asteroids = true;
+            self.mining_asteroid_spawn_count_range = layout.mining_asteroid_spawn_count_range;
+            self.mining_asteroid_positions = layout.mining_asteroid_positions.clone();
+        }
         if !omitted_ship_ids.is_empty() {
             self.entities.retain(|entity|
                 !omitted_ship_ids.contains(&entity.entity_id()));
@@ -6660,7 +6721,11 @@ impl NativePhysicalScene {
                     (zone.half_extents - Vec2::new(25.0, 128.0))
                         .length_squared() <= 0.000001 &&
                     zone.layer == 20) ||
-                !uranus_defensive_mining_matches_source(&self.entities) ||
+                !uranus_defensive_mining_matches_source(
+                    &self.entities, self.randomize_mining_asteroids,
+                    self.mining_asteroid_spawn_count_range,
+                    self.mining_asteroid_positions.as_deref(),
+                ) ||
                 !self.starting_positions.is_some_and(|home|
                     usize::try_from(bee_side - 1).ok()
                         .and_then(|index| home.get(index))
