@@ -31,6 +31,16 @@ def xy(value, label):
         raise ValueError(f"{label} coordinates must be finite")
     return out
 
+def source_boolean(level, field):
+    value = level.get(field)
+    if type(value) is bool:
+        return value
+    if value == "True":
+        return True
+    if value == "False":
+        return False
+    raise ValueError(f"original Challenge {field} must be a saved Unity boolean")
+
 def original_level(document, number):
     levels = document.get("Levels") if isinstance(document, dict) else None
     if not isinstance(levels, list) or len(levels) != 10 or sorted(
@@ -281,6 +291,8 @@ def main():
         boxes = original_obstacles(scene, level)
         run["levels"][0]["supply_capacity"] = {
             "player_side": 2, "max_tsv": level["SupplyCapacity"]}
+        run["levels"][0]["has_squad_action_box"] = source_boolean(
+            level, "HasSquadActionBox")
         asteroid_option = level["AsteroidOption"]
         if asteroid_option:
             minimum = asteroid_minimum
@@ -309,6 +321,8 @@ def main():
         source_identity = {
             "schema_version": 1, "source_level_id": level["Id"],
             "source_name": level["Name"], "source_map_index": level["MapIndex"],
+            "has_pre_level_intro": source_boolean(level, "HasPreLevelIntro"),
+            "has_squad_action_box": source_boolean(level, "HasSquadActionBox"),
             "source_asteroid_option": level["AsteroidOption"],
             "source_asteroid_spawn_rates": (
                 None if not asteroid_option else {

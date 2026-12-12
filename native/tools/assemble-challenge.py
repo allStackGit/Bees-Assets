@@ -54,6 +54,16 @@ def source_level_details(level, include_enemy_list=False):
         )
     return "\n".join(rows), counts
 
+def source_boolean(level, field):
+    value = level.get(field)
+    if type(value) is bool:
+        return value
+    if value == "True":
+        return True
+    if value == "False":
+        return False
+    raise ValueError(f"original Challenge {field} must be a saved Unity boolean")
+
 def load(path, root):
     if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(root):
         raise ValueError(f"untrusted or missing native Challenge source: {path}")
@@ -96,10 +106,15 @@ def assemble(root, gate, base_library, max_squad_ships):
         source = load(stage / "challenge-source.json", root)
         scene = load(stage / "challenge.scene.json", root)
         run = load(stage / "challenge.run.json", root)
+        source_level = original_source_by_id[index]
+        has_pre_level_intro = source_boolean(source_level, "HasPreLevelIntro")
+        has_squad_action_box = source_boolean(source_level, "HasSquadActionBox")
         if (source.get("schema_version") != 1 or
                 source.get("source_level_id") != index or
-                source.get("source_name") != original_source_by_id[index]["Name"] or
-                source.get("source_map_index") != original_source_by_id[index]["MapIndex"] or
+                source.get("source_name") != source_level["Name"] or
+                source.get("source_map_index") != source_level["MapIndex"] or
+                source.get("has_pre_level_intro") is not has_pre_level_intro or
+                source.get("has_squad_action_box") is not has_squad_action_box or
                 scene.get("native_game_schema") != 1 or
                 scene.get("bee_side") != 1 or scene.get("human_side") != 2 or
                 scene.get("policy_episode") is not None or
@@ -107,9 +122,10 @@ def assemble(root, gate, base_library, max_squad_ships):
                 run.get("host_recovery_checkpoint") != "native-host-checkpoint.json" or
                 len(run.get("levels", [])) != 1 or
                 run["levels"][0].get("scene") != "challenge.scene.json" or
+                run["levels"][0].get("has_squad_action_box") is not has_squad_action_box or
                 run["levels"][0].get("supply_capacity") != {
                     "player_side": 2,
-                    "max_tsv": original_source_by_id[index]["SupplyCapacity"]
+                    "max_tsv": source_level["SupplyCapacity"]
                 }):
             raise ValueError(f"original Challenge level {index} has a mismatched native source contract")
         # Explicit source identity and manifest are not independently
@@ -151,6 +167,7 @@ def assemble(root, gate, base_library, max_squad_ships):
         mission = {
             "id": ident,
             "player_side": 2,
+            "has_pre_level_intro": has_pre_level_intro,
             "level_details": details,
             "enemy_ship_counts": [
                 {"ship_type": SHIP_TYPE_IDS["".join(name.split())], "count": amount}
