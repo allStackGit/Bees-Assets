@@ -3049,9 +3049,27 @@ def _source_uranus_defensive_waves(scene: dict, player_side: int) -> list[dict]:
             r"\s*(\d+)(?:,\s*(true|false))?(?:,\s*(true|false))?\)",
             method[upper5_start:upper5_end],
         )]
+    lower5_start = method.find("reinforcementSquads = new List<SavedSquad>()")
+    lower5_specs = []
+    if lower5_start >= 0:
+        lower5_open = method.find("{", lower5_start)
+        depth, lower5_close = 0, None
+        for offset in range(lower5_open, len(method)):
+            depth += (method[offset] == "{") - (method[offset] == "}")
+            if depth == 0:
+                lower5_close = offset
+                break
+        if lower5_close is not None:
+            lower5_specs = [(name, int(count), fewer == "true", more == "true")
+                for name, count, fewer, more in re.findall(
+                    r"GetSquadByComposition\(this,\s*ConfigData\.ShipTypes\.(\w+),"
+                    r"\s*(\d+)(?:,\s*(true|false))?(?:,\s*(true|false))?\)",
+                    method[lower5_open + 1:lower5_close],
+                )]
     source_type_values = _source_ship_type_values()
     authored_specs = [specs for _, specs in sorted(
-        [*calls, (upper5_start, upper5_specs)], key=lambda row: row[0],
+        [*calls, (upper5_start, upper5_specs), (lower5_start, lower5_specs)],
+        key=lambda row: row[0],
     )]
     source_formations = [
         list(formation)
@@ -3073,7 +3091,8 @@ def _source_uranus_defensive_waves(scene: dict, player_side: int) -> list[dict]:
         if len(matches) != 1:
             raise ValueError("Unity Uranus II source must define each wave timer once")
         timers.append(float(matches[0]))
-    if (upper5_start < 0 or len(calls) != 8 or
+    if (upper5_start < 0 or lower5_start < 0 or len(calls) != 7 or
+            len(authored_specs) != 9 or
             any(not specs or any(name not in source_type_values or count < 1
                                  for name, count, _, _ in specs)
                 for specs in authored_specs) or

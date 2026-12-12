@@ -35,6 +35,7 @@ from native_campaign_catalog import (
     load_original_campaign_catalog,
     load_pluto_bluer_pastures_contract,
     load_titania_beenoculars_waves,
+    load_mining_field_positions,
 )
 
 
@@ -242,6 +243,16 @@ def attach_source_campaign_context(scene: dict, mission: dict,
                 "layer": 20,
                 "activation_from_center": True,
             }
+        elif mission["id"] == 10:
+            native_mission["extraction"] = {
+                "player_side": source_context["human_side"],
+                "center": [-512.0, 0.0],
+                "half_extents": [25.0, 128.0],
+                "activation_radius": 15.0,
+                "layer": 20,
+                "retreat_on_exit": True,
+                "requires_player_activation": False,
+            }
         scene["mission"] = native_mission
 
 
@@ -439,18 +450,25 @@ def author_human_campaign_fleet(output: Path, source_run: Path, seed: int,
                 for index, tank in enumerate(resources["fire_tanks"])
             ]
         mining_positions = []
-        if mission["id"] in (4, 5):
+        if mission["id"] in (4, 5, 10):
             asteroid_template = json.loads(
                 (ROOT / "native/examples/native-skirmish.scene.json").read_text(
                     encoding="utf-8",
                 ),
             )["mining_asteroids"][0]
             map_scene["mining_asteroids"] = [copy.deepcopy(asteroid_template)]
-            mining_positions = [
-                (asteroid_template["entity_id"], x, y) for x, y in (
+            source_positions = (
+                load_mining_field_positions(
+                    "Scripts/Levels/Level.Campaign.Uranus2.cs",
+                    "Uranus2OnTheDefensive", 6,
+                ) if mission["id"] == 10 else (
                     (80, 300), (-320, -245), (-270, 390), (-20, -175),
                     (155, -120),
                 )
+            )
+            mining_positions = [
+                (asteroid_template["entity_id"], x, y)
+                for x, y in source_positions
             ]
         map_scene_path = temporary_path / "campaign-map.scene.json"
         hull_scene_path = temporary_path / "campaign-hulls.scene.json"
@@ -484,6 +502,13 @@ def author_human_campaign_fleet(output: Path, source_run: Path, seed: int,
                 "--protect-type", str(objective_ship_type), "--survive-seconds",
                 str(evacuation_duration),
             ])
+        elif mission["id"] == 10:
+            arguments.extend([
+                "--objective", "extraction", "--objective-side", str(human_side),
+                "--extraction-center", "-512", "0",
+                "--extraction-half-extents", "25", "128",
+                "--extraction-layer", "20", "--retreat-on-exit",
+            ])
         args = battle.battle_parser().parse_args(arguments)
         args.bees = args.bees if human_side == 1 or source_enemy_groups else []
         args.humans = args.humans if human_side == 2 else []
@@ -500,17 +525,26 @@ def author_human_campaign_fleet(output: Path, source_run: Path, seed: int,
             args.mining_asteroids = mining_positions
         scene, _, _ = battle.author(args)
 
-    if mission["id"] in (4, 5):
+    if mission["id"] in (4, 5, 10):
         scene["mining_asteroids"] = [row for row in scene.get("mining_asteroids", [])
                                      if row["entity_id"] != 30]
-        expected_positions = [[80, 300], [-320, -245], [-270, 390], [-20, -175], [155, -120]]
+        expected_positions = (
+            [list(point) for point in load_mining_field_positions(
+                "Scripts/Levels/Level.Campaign.Uranus2.cs",
+                "Uranus2OnTheDefensive", 6,
+            )] if mission["id"] == 10 else
+            [[80, 300], [-320, -245], [-270, 390], [-20, -175], [155, -120]]
+        )
         actual_positions = sorted(tuple(row["position"]) for row in scene["mining_asteroids"])
         if actual_positions != sorted(tuple(point) for point in expected_positions):
-            raise ValueError("native Neptune author did not preserve its five source mining sites")
+            raise ValueError("native campaign author did not preserve source mining sites")
     if mission["id"] in (4, 5, 6, 7, 8):
         # The source missions run the Bee HiveMind for their reinforcement
         # fleets; native campaign scenes must activate that same controller.
         scene["activate_hivemind"] = True
+    elif mission["id"] == 10:
+        # Uranus II starts the HiveMind after the Carrier briefing gate.
+        scene["activate_hivemind"] = False
     elif mission["id"] == 9:
         # Uranus I starts the HiveMind only after the Carrier briefing gate.
         scene["activate_hivemind"] = False
@@ -749,7 +783,7 @@ def campaign_inputs(save_directory: Path, map_index: int, mission_id: int = 0,
         )
         if len(selected_ids) != 4:
             raise ValueError("Unity Pluto II needs its two Scout and two Gunship squads in the save")
-    elif mission_id in (2, 3, 4, 5, 6, 7, 8, 9):
+    elif mission_id in (2, 3, 4, 5, 6, 7, 8, 9, 10):
         if selected_squad_ids is None:
             chosen = level_options.get("ChosenSquads")
             if isinstance(chosen, list):
@@ -769,7 +803,7 @@ def campaign_inputs(save_directory: Path, map_index: int, mission_id: int = 0,
         # native ID 1. CLI and LevelOptions values remain Unity database IDs.
         selected_ids = [saved_id + 1 for saved_id in selected_squad_ids]
     else:
-        raise ValueError("native campaign scene synthesis currently supports Pluto I–IV, Neptune I–III, Titania I–II and Uranus I")
+        raise ValueError("native campaign scene synthesis currently supports Pluto I–IV, Neptune I–III, Titania I–II and Uranus I–II")
     by_id = {row["saved_squad_id"]: row for row in roster}
     missing = [saved_id for saved_id in selected_ids if saved_id not in by_id]
     if missing:
@@ -955,6 +989,19 @@ def author_uranus_offensive(output: Path, save_directory: Path,
     )
 
 
+def author_uranus_defensive(output: Path, save_directory: Path,
+                            source_run: Path, seed: int,
+                            selected_squad_ids: list[int] | None):
+    catalog = load_original_campaign_catalog()
+    mission = catalog[10]
+    scene_context, _, selected = campaign_inputs(
+        save_directory, mission["map_index"], 10, selected_squad_ids,
+    )
+    return author_human_campaign_fleet(
+        output, source_run, seed, mission, scene_context, selected,
+    )
+
+
 def author_pluto_pushback(output: Path, save_directory: Path,
                           source_run: Path, seed: int,
                           selected_squad_ids: list[int] | None):
@@ -1061,8 +1108,8 @@ def author_titania_minesweeper(output: Path, save_directory: Path,
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path, help="new native_game_schema scene JSON")
-    parser.add_argument("--mission-id", type=int, choices=(0, 1, 2, 3, 4, 5, 6, 7, 8, 9), default=0,
-                        help="original source campaign mission (0–3: Pluto I–IV; 4–6: Neptune I–III; 7–8: Titania I–II; 9: Uranus I)")
+    parser.add_argument("--mission-id", type=int, choices=(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10), default=0,
+                        help="original source campaign mission (0–3: Pluto I–IV; 4–6: Neptune I–III; 7–8: Titania I–II; 9–10: Uranus I–II)")
     saves = parser.add_mutually_exclusive_group(required=True)
     saves.add_argument("--save-directory", type=Path)
     saves.add_argument("--sql-dump", type=Path)
@@ -1075,7 +1122,7 @@ def main():
     if (args.sql_dump is not None and (args.user_id is None or args.user_id <= 0)) or (
             args.save_directory is not None and args.user_id is not None):
         parser.error("--sql-dump requires --user-id; --user-id cannot accompany --save-directory")
-    if args.mission_id not in (2, 3, 4, 5, 6, 7, 8, 9) and args.selected_squad_id is not None:
+    if args.mission_id not in (2, 3, 4, 5, 6, 7, 8, 9, 10) and args.selected_squad_id is not None:
         parser.error("--selected-squad-id applies only to missions with a persisted selection")
     try:
         with tempfile.TemporaryDirectory(prefix="bees-campaign-save-") as temporary:
@@ -1105,6 +1152,9 @@ def main():
                     output, directory, run, seed, args.selected_squad_id,
                 ),
                 9: lambda output, directory, run, seed: author_uranus_offensive(
+                    output, directory, run, seed, args.selected_squad_id,
+                ),
+                10: lambda output, directory, run, seed: author_uranus_defensive(
                     output, directory, run, seed, args.selected_squad_id,
                 ),
             }[args.mission_id]
