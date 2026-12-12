@@ -119,7 +119,9 @@ def original_timer(source: dict) -> dict | None:
     return {"minimum_seconds": int(minimum), "maximum_seconds": int(maximum)}
 
 
-def source_campaign_obstacle_layout(scene: dict, level: dict) -> tuple[dict, int]:
+def source_campaign_obstacle_layout(
+    scene: dict, level: dict,
+) -> tuple[dict, int, dict]:
     """Rebuild campaign static terrain from the checked-in Unity prefab import.
 
     The physical snapshot remains useful for live ships and dynamic objects,
@@ -144,17 +146,53 @@ def source_campaign_obstacle_layout(scene: dict, level: dict) -> tuple[dict, int
     if not isinstance(walls, list) or not isinstance(tanks, list):
         raise ValueError(f"Original campaign obstacle layout {name!r} is malformed")
 
+    maps_path = (Path(__file__).resolve().parents[1] / "assets" /
+                 "unity-freeplay-maps.json")
+    maps = json.loads(maps_path.read_text(encoding="utf-8"))
+    map_index = level["MapIndex"]
+    if type(map_index) is not int or not 0 <= map_index < len(maps):
+        raise ValueError("Original campaign map index has no native source map")
+    source_map = maps[map_index]
+    backdrop = ("pluto", "neptune", "titania", "uranus")[map_index]
+    if source_map.get("backdrop") != backdrop or scene.get("map_background") != backdrop:
+        raise ValueError("Original campaign scene map disagrees with its native source map")
+    map_max = source_map.get("bounds_max")
+    map_extents = source_map.get("half_extents")
+    borders = source_map.get("borders")
+    if (not isinstance(map_max, list) or len(map_max) != 2 or
+            not isinstance(map_extents, list) or len(map_extents) != 2 or
+            not isinstance(borders, list) or not borders):
+        raise ValueError(f"Original campaign map {backdrop!r} has an incomplete native source")
+    expected_min = [-map_max[0], -map_max[1]]
+    expected_max = map_max
+    actual_min = [scene["min"]["x"], scene["min"]["y"]]
+    actual_max = [scene["max"]["x"], scene["max"]["y"]]
+    if (any(abs(actual - expected) > 0.001 for actual, expected in
+            zip(actual_min, expected_min)) or
+            any(abs(actual - expected) > 0.001 for actual, expected in
+            zip(actual_max, expected_max))):
+        raise ValueError("Original campaign source bounds disagree with its native map catalog")
+
     layout = {
+        "map_bounds": {
+            "min": {"x": expected_min[0], "y": expected_min[1]},
+            "max": {"x": expected_max[0], "y": expected_max[1]},
+        },
         "remove_static_ids": [
             obstacle["entity_id"] for obstacle in scene.get("obstacles", [])
             if isinstance(obstacle, dict) and obstacle.get("kind") in
             ("box", "polygon", "circle") and obstacle.get("is_map_border") is not True
+        ],
+        "remove_map_border_ids": [
+            obstacle["entity_id"] for obstacle in scene.get("obstacles", [])
+            if isinstance(obstacle, dict) and obstacle.get("is_map_border") is True
         ],
         "remove_map_object_ids": [
             obj["entity_id"] for obj in scene.get("map_objects", [])
             if isinstance(obj, dict) and obj.get("kind") == "fire-tank"
         ],
         "add_static_boxes": [],
+        "add_map_borders": [],
         "add_static_polygons": [],
         "add_fire_tanks": [],
     }
@@ -210,8 +248,18 @@ def source_campaign_obstacle_layout(scene: dict, level: dict) -> tuple[dict, int
             "linked_obstacle_id": wall_ids[wall_index],
         })
         next_id += 1
+    for border in borders:
+        layout["add_map_borders"].append({
+            "entity_id": next_id,
+            "prefab_name": border["prefab_name"],
+            "position": border["position"],
+            "rotation_degrees": border["rotation_degrees"],
+            "local_corners": border["corners"],
+            "kills_ships_on_contact": False,
+        })
+        next_id += 1
     layout = {field: values for field, values in layout.items() if values}
-    return layout, next_id
+    return layout, next_id, source_map
 
 
 def required_source(scene: dict) -> tuple[dict, list[float], list[float]]:
@@ -536,8 +584,9 @@ def native_game_run(
             raise ValueError("Authored supply cap differs from original LevelOptions")
         level["supply_capacity"] = captured
     next_squad_item_id = scene["source_pool_item_count"]
+    native_map = None
     if is_original_campaign_mission:
-        source_layout, next_squad_item_id = source_campaign_obstacle_layout(
+        source_layout, next_squad_item_id, native_map = source_campaign_obstacle_layout(
             scene, source_level,
         )
         if source_layout:
@@ -548,13 +597,22 @@ def native_game_run(
         )
         if generated:
             level["scripted_queues"] = list(script) + generated
+    fragment_bounds = bounds
+    fragment_half_extents = half_extents
+    if native_map is not None:
+        map_max = native_map["bounds_max"]
+        fragment_bounds = {
+            "min": [-map_max[0], -map_max[1]],
+            "max": map_max,
+        }
+        fragment_half_extents = native_map["half_extents"]
     return {
         "run_id": "native-unity-source",
         "stage_name": scene["stage_name"],
         "native_stage": stage,
         "fragment_spawn": {
-            "map_bounds": bounds,
-            "half_map_extents": half_extents,
+            "map_bounds": fragment_bounds,
+            "half_map_extents": fragment_half_extents,
             "asteroid_max_speed_exclusive": palette["asteroid_max_speed_exclusive"],
             "training_health_ratio": None,
         },
