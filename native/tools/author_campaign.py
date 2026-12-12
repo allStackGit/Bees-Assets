@@ -2641,8 +2641,10 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
         purchasable = ship_type in args.shop_types
         source_gates = (source_shop_unlock_gates.get(ship_type, [])
                         if purchasable else [])
-        unlocked_after = ([] if source_gates else
-                          shop_unlocks.get(ship_type, [1]) if purchasable else [])
+        unlocked_after = (
+            shop_unlocks.get(ship_type, [1])
+            if purchasable and not source_gates else []
+        )
         fleet_classes.append({
             "player_side": args.player_side, "ship_type": ship_type,
             "price_tsv": next(iter(prices)),

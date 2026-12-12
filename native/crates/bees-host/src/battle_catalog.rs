@@ -336,6 +336,16 @@ impl OutcomePrerequisite {
             RequiredOutcome::Defeat => progress.latest_defeat(&self.mission),
         }
     }
+
+    fn permanently_satisfied(&self, progress: &CampaignProgress<'_>) -> bool {
+        match self.result {
+            RequiredOutcome::Finished => progress.completed(&self.mission),
+            RequiredOutcome::Victory => progress.missions.get(self.mission.as_str())
+                .is_some_and(|result| result.ever_victorious),
+            RequiredOutcome::Defeat => progress.missions.get(self.mission.as_str())
+                .is_some_and(|result| result.ever_defeated),
+        }
+    }
 }
 
 fn evacuation_reward_count(mission: &Mission, ship_type: u8, evacuated: u32) -> u32 {
@@ -875,6 +885,7 @@ struct MissionProgress {
     completed: bool,
     attempted: bool,
     latest_victory: bool,
+    ever_defeated: bool,
     imported_ending: bool,
     imported_outcome_unknown: bool,
     ever_victorious: bool,
@@ -1146,7 +1157,7 @@ impl CampaignProgress<'_> {
                 (Some(shop.player_side) == self.uranus_finale_player_side &&
                     matches!(shop.ship_type, 0 | 5 | 10 | 11 | 20))
         } else {
-            shop.unlocked_if_any.iter().any(|gate| gate.satisfied(self))
+            shop.unlocked_if_any.iter().any(|gate| gate.permanently_satisfied(self))
         };
         shop.purchasable && (self.imported_unlocked_ships.contains(&shop.ship_type) ||
             source_unlock)
@@ -3216,6 +3227,7 @@ impl BattleCatalog {
                 completed: mission.completes_with(victory),
                 attempted: true,
                 latest_victory: victory,
+                ever_defeated: outcome == Some(Defeat),
                 imported_ending: true,
                 imported_outcome_unknown: outcome.is_none(),
                 ever_victorious: victory,
@@ -3410,6 +3422,7 @@ impl BattleCatalog {
                 state.imported_outcome_unknown = false;
                 state.latest_victory = outcome.mission_victory();
                 state.ever_victorious |= state.latest_victory;
+                state.ever_defeated |= !state.latest_victory;
                 state.latest_score_delta = campaign_score_delta;
                 state.latest_battle_score = player_score;
                 state.latest_player_match_counts = player_match_counts;
