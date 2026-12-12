@@ -991,56 +991,32 @@ def _source_neptune_production_waves(scene: dict, player_side: int) -> list[dict
             )]
         calls.append(specs)
         cursor = closing + 1
-    expected = [
-        [("Honeybee", 2, True, True), ("Honeybee", 2, True, True),
-         ("Hornet", 4, True, True), ("Hornet", 4, True, True)],
-        [("Honeybee", 2, True, True), ("Wasp", 4, True, True),
-         ("Hornet", 4, True, True), ("Hornet", 4, True, True)],
-        [("Honeybee", 2, True, True), ("Wasp", 4, True, True),
-         ("Wasp", 4, True, True), ("Hornet", 6, True, True),
-         ("Hornet", 6, True, True), ("YellowJacket", 4, True, True),
-         ("YellowJacket", 4, True, True), ("YellowJacket", 4, True, True)],
-        [("Honeybee", 2, True, True), ("Wasp", 6, True, True),
-         ("Wasp", 6, True, True), ("Hornet", 8, True, True),
-         ("Hornet", 8, True, True), ("YellowJacket", 4, True, True),
-         ("YellowJacket", 4, True, True), ("YellowJacket", 4, True, True),
-         ("Leafcutter", 4, True, True), ("Leafcutter", 4, True, True)],
-    ]
-    late_wave = [
-        ("Honeybee", 2, True, True),
-        ("Wasp", 6, True, True), ("Wasp", 6, True, True),
-        ("Hornet", 8, True, True), ("Hornet", 8, True, True),
-        ("YellowJacket", 4, True, True),
-        ("YellowJacket", 4, True, True),
-        ("YellowJacket", 4, True, True),
-        ("Leafcutter", 6, True, True), ("Leafcutter", 6, True, True),
-    ]
-    late_wave_growth = [
-        ("Wasp", 6, True, True), ("Wasp", 6, True, True),
-        ("Hornet", 8, True, True),
-        ("YellowJacket", 4, True, True),
-        ("YellowJacket", 4, True, True),
-        ("Leafcutter", 6, True, True), ("Leafcutter", 6, True, True),
-    ]
     build_method = source[end:source.find("private void CancelNeptune2Waves", end)]
-    late_specs = [(name, int(count), fewer == "true", more == "true")
-        for name, count, fewer, more in re.findall(
-            r"GetSquadByComposition\(this,\s*ConfigData\.ShipTypes\.(\w+),"
-            r"\s*(\d+)(?:,\s*(true|false))?(?:,\s*(true|false))?\)",
-            build_method,
-        )]
-    wave4_start = method.find("reinforcementSquads.AddRange(new List<SavedSquad>()")
-    wave4_end = method.find("AddReinforcementSquads(reinforcementSquads,", wave4_start)
+    base_late_match = re.search(
+        r"List<SavedSquad>\s+squads\s*=\s*new\s+List<SavedSquad>\s*\(\s*\)\s*\{([^{}]*)\}",
+        build_method, re.S,
+    )
+    growth_match = re.search(
+        r"for\s*\(\s*int\s+i\s*=\s*0\s*;\s*i\s*<\s*waveCount\s*-\s*(\d+)\s*;\s*i\+\+\s*\)\s*\{([^{}]*)\}",
+        build_method, re.S,
+    )
+    def source_compositions(block: str) -> list[tuple[str, int, bool, bool]]:
+        return [(name, int(count), fewer == "true", more == "true")
+            for name, count, fewer, more in re.findall(
+                r"GetSquadByComposition\(this,\s*ConfigData\.ShipTypes\.(\w+),"
+                r"\s*(\d+)(?:,\s*(true|false))?(?:,\s*(true|false))?\)",
+                block,
+            )]
+    base_late_specs = source_compositions(base_late_match.group(1)) if base_late_match else []
+    late_wave_growth = source_compositions(growth_match.group(2)) if growth_match else []
+    growth_threshold = int(growth_match.group(1)) if growth_match else 0
     wave4_specs = [(name, int(count), fewer == "true", more == "true")
         for name, count, fewer, more in re.findall(
             r"GetSquadByComposition\(this,\s*ConfigData\.ShipTypes\.(\w+),"
             r"\s*(\d+)(?:,\s*(true|false))?(?:,\s*(true|false))?\)",
-            method[wave4_start:wave4_end],
+            method[method.find("reinforcementSquads.AddRange(new List<SavedSquad>()"):
+                   method.find("AddReinforcementSquads(reinforcementSquads,")],
         )]
-    growth = re.findall(
-        r"for\s*\(int\s+i\s*=\s*0;\s*i\s*<\s*waveCount\s*-\s*5;\s*i\+\+\)",
-        build_method,
-    )
     opening_delays = []
     for wave_number in range(1, 5):
         matches = re.findall(
@@ -1058,9 +1034,16 @@ def _source_neptune_production_waves(scene: dict, player_side: int) -> list[dict
             float(repeat_delays[0]) <= 0):
         raise ValueError("Unity Neptune II source wave schedule is invalid")
     repeat_delay = float(repeat_delays[0])
-    if (calls != expected[:3] or len(calls) != 3 or
-            wave4_specs != expected[3] or late_specs != late_wave + late_wave_growth or
-            len(growth) != 1):
+    source_start_offsets = re.findall(
+        r"CurrentLevelOptions\.AIStartingPosition\s*-\s*new\s+Vector2\s*\(\s*"
+        r"(-?[0-9]+(?:\.[0-9]+)?)\s*,\s*(-?[0-9]+(?:\.[0-9]+)?)\s*\)",
+        method,
+    )
+    if (len(calls) != 3 or any(not specs for specs in calls) or
+            not wave4_specs or not base_late_specs or not late_wave_growth or
+            growth_threshold <= 0 or len(source_start_offsets) != 5 or
+            len(set(source_start_offsets)) != 1 or
+            len(re.findall(r",\s*CurrentLevelOptions\.AIStartingPosition\s*\)", method)) != 5):
         raise ValueError("Unity Neptune II source wave compositions or schedule changed")
     homes = scene.get("starting_positions")
     if not isinstance(homes, list) or len(homes) != 2:
@@ -1075,26 +1058,30 @@ def _source_neptune_production_waves(scene: dict, player_side: int) -> list[dict
     selected_ids: set[int] = set()
     waves = []
     enemy_side = 3 - player_side
-    for delay, specs in zip(opening_delays[:3], expected[:3]):
+    source_offset = tuple(float(value) for value in source_start_offsets[0])
+    spawn = [home[0] - source_offset[0], home[1] - source_offset[1]]
+    for delay, specs in zip(opening_delays[:3], calls):
         selected = _source_saved_squad_selection(
             scene, enemy_side, specs, selected_ids,
         )
         selected_ids.update(selected)
         waves.append({"after_seconds": delay, "saved_squad_ids": selected,
-                      "spawn": [home[0] + 100, home[1]], "entry": home})
+                      "spawn": spawn, "entry": home})
     veterans = _source_saved_squad_veterans(scene, enemy_side, selected_ids)
     selected = _source_saved_squad_selection(
-        scene, enemy_side, expected[3], selected_ids | set(veterans),
+        scene, enemy_side, wave4_specs, selected_ids | set(veterans),
     )
     waves.append({"after_seconds": opening_delays[3],
                   "saved_squad_ids": veterans + selected,
-                  "spawn": [home[0] + 100, home[1]], "entry": home})
+                  "spawn": spawn, "entry": home})
     selected_ids.update(veterans)
     selected_ids.update(selected)
     wave_number = 5
     while True:
         after_seconds = opening_delays[3] + (wave_number - 4) * repeat_delay
-        specs = late_wave + late_wave_growth * (wave_number - 5)
+        specs = base_late_specs + late_wave_growth * max(
+            0, wave_number - growth_threshold,
+        )
         selected = _source_saved_squad_selection(
             scene, enemy_side, specs, selected_ids,
         )
@@ -1102,15 +1089,15 @@ def _source_neptune_production_waves(scene: dict, player_side: int) -> list[dict
             waves.append({
                 "after_seconds": after_seconds,
                 "saved_squad_ids": [],
-                "repeat_after_seconds": 60,
-                "spawn": [home[0] + 100, home[1]], "entry": home,
+                "repeat_after_seconds": repeat_delay,
+                "spawn": spawn, "entry": home,
             })
             break
         selected_ids.update(selected)
         waves.append({
             "after_seconds": after_seconds,
             "saved_squad_ids": selected,
-            "spawn": [home[0] + 100, home[1]], "entry": home,
+            "spawn": spawn, "entry": home,
         })
         wave_number += 1
     return waves
