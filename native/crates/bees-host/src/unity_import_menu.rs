@@ -201,6 +201,12 @@ pub(super) fn run(
         let owned_fleet = regular_file(&fleet) && regular_file(&squads);
         let owned_campaign_fleet = regular_file(&campaign_fleet) && regular_file(&campaign_squads);
         let owned_challenge_fleet = regular_file(&challenge_fleet) && regular_file(&challenge_squads);
+        let campaign_fleet_required = regular_file(&campaign_levels)
+            .then(|| unity_freeplay::requires_external_fleet_files(&campaign_levels).ok())
+            .flatten();
+        let challenge_fleet_required = regular_file(&challenge_levels)
+            .then(|| unity_freeplay::requires_external_fleet_files(&challenge_levels).ok())
+            .flatten();
         let level_sources = stock.is_some() || !campaign_catalogs.is_empty();
         let mut rows = vec![
             BattleMenuRow { title: "Choose another save folder", status: "", unlocked: true },
@@ -217,17 +223,27 @@ pub(super) fn run(
                 title: "Saved Campaign levels",
                 status: if !regular_file(&campaign_levels) { "  [File missing]" }
                     else if !level_sources { "  [Original battle assets unavailable]" }
-                    else if !owned_campaign_fleet { "  [Saved enemy fleet files missing]" }
+                    else if campaign_fleet_required.is_none() { "  [Level data could not be read]" }
+                    else if campaign_fleet_required == Some(true) && !owned_campaign_fleet {
+                        "  [Saved enemy fleet files missing]"
+                    }
                     else { "" },
-                unlocked: regular_file(&campaign_levels) && level_sources && owned_campaign_fleet,
+                unlocked: regular_file(&campaign_levels) && level_sources &&
+                    campaign_fleet_required.is_some() &&
+                    (campaign_fleet_required == Some(false) || owned_campaign_fleet),
             },
             BattleMenuRow {
                 title: "Saved Challenge levels",
                 status: if !regular_file(&challenge_levels) { "  [File missing]" }
                     else if !level_sources { "  [Original battle assets unavailable]" }
-                    else if !owned_challenge_fleet { "  [Saved enemy fleet files missing]" }
+                    else if challenge_fleet_required.is_none() { "  [Level data could not be read]" }
+                    else if challenge_fleet_required == Some(true) && !owned_challenge_fleet {
+                        "  [Saved enemy fleet files missing]"
+                    }
                     else { "" },
-                unlocked: regular_file(&challenge_levels) && level_sources && owned_challenge_fleet,
+                unlocked: regular_file(&challenge_levels) && level_sources &&
+                    challenge_fleet_required.is_some() &&
+                    (challenge_fleet_required == Some(false) || owned_challenge_fleet),
             },
         ];
         let career_start = rows.len();

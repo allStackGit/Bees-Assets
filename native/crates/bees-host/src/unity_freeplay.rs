@@ -64,6 +64,26 @@ struct SourceLevel {
     ai_starting_position: Point,
 }
 
+pub(super) fn requires_external_fleet_files(source: &Path) -> io::Result<bool> {
+    let library: SourceLibrary = super::unity_library_progress::read_json(source, 16 * 1024 * 1024)?;
+    for record in library.levels {
+        let level: SourceLevel = serde_json::from_value(record).map_err(io::Error::other)?;
+        if !level.enemy_existing_squads.is_empty() {
+            return Ok(true);
+        }
+        let embedded_squads = level.enemy_squads.iter().chain(
+            (level.enemy_reinforcements_option == 1).then_some(&level.enemy_reinforcements)
+                .into_iter().flatten(),
+        );
+        if embedded_squads.flat_map(|squad| &squad.ships)
+            .any(|ship| ship.fleet_id.is_some_and(|id| id >= 0))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
