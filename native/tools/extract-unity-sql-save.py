@@ -43,6 +43,10 @@ INSERT_HEADER = re.compile(
     r"INSERT\s+INTO\s+`stored_user_data`\s*\((.*?)\)\s*VALUES\s*",
     re.IGNORECASE | re.DOTALL,
 )
+SETTINGS_INSERT_HEADER = re.compile(
+    r"INSERT\s+INTO\s+`settings`\s*\((.*?)\)\s*VALUES\s*",
+    re.IGNORECASE | re.DOTALL,
+)
 MAX_SQL_BYTES = 64 * 1024 * 1024
 MAX_JSON_ROW_BYTES = 16 * 1024 * 1024
 
@@ -71,14 +75,15 @@ def sql_unescape(value: str) -> str:
     return "".join(result)
 
 
-def statements(source: str):
-    """Yield only stored_user_data INSERT value blocks, respecting SQL quotes."""
+def insert_statements(source: str, header: re.Pattern, table: str):
+    """Yield INSERT value blocks for one table, respecting SQL quotes."""
     cursor = 0
-    while match := INSERT_HEADER.search(source, cursor):
+    while match := header.search(source, cursor):
         columns = [column.strip().strip("`") for column in match.group(1).split(",")]
-        required = {"userId", "filename", "contents"}
+        required = {"userId", "contents"}
+        required.add("filename" if table == "stored_user_data" else "name")
         if not required.issubset(columns) or len(set(columns)) != len(columns):
-            raise ValueError("stored_user_data INSERT has an unsupported column list")
+            raise ValueError(f"{table} INSERT has an unsupported column list")
         index = match.end()
         quoted = False
         while index < len(source):
@@ -98,9 +103,82 @@ def statements(source: str):
                 break
             index += 1
         if index >= len(source):
-            raise ValueError("stored_user_data INSERT is not terminated")
+            raise ValueError(f"{table} INSERT is not terminated")
         yield columns, source[match.end():index]
         cursor = index + 1
+
+
+def statements(source: str):
+    """Yield stored_user_data INSERTs for compatibility with existing callers."""
+    yield from insert_statements(source, INSERT_HEADER, "stored_user_data")
+
+
+def normalize_settings_json(source: str, setting: str) -> str:
+    """Convert the relaxed JSON accepted by Newtonsoft into strict JSON.
+
+    The legacy settings table contains comments, trailing commas and leading
+    decimal points (for example ``.5``), none of which Python's JSON parser
+    accepts. Normalize only those syntax forms outside quoted strings, then
+    parse and re-encode the value before it enters a native import bundle.
+    """
+    output = []
+    index = 0
+    in_string = False
+    escaped = False
+    while index < len(source):
+        char = source[index]
+        if in_string:
+            if not escaped and ord(char) < 0x20:
+                output.append({"\n": "\\n", "\r": "\\r", "\t": "\\t"}.get(
+                    char, f"\\u{ord(char):04x}",
+                ))
+            else:
+                output.append(char)
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            index += 1
+            continue
+        if char == '"':
+            in_string = True
+            output.append(char)
+            index += 1
+            continue
+        if char == "/" and index + 1 < len(source) and source[index + 1] == "/":
+            index += 2
+            while index < len(source) and source[index] not in "\r\n":
+                index += 1
+            continue
+        if char == "/" and index + 1 < len(source) and source[index + 1] == "*":
+            end = source.find("*/", index + 2)
+            if end < 0:
+                raise ValueError(f"{setting} contains an unterminated JSON comment")
+            output.append(" ")
+            index = end + 2
+            continue
+        if char == ",":
+            lookahead = index + 1
+            while lookahead < len(source) and source[lookahead].isspace():
+                lookahead += 1
+            if lookahead < len(source) and source[lookahead] in "]}":
+                index += 1
+                continue
+        if char == "." and index + 1 < len(source) and source[index + 1].isdigit():
+            previous = output[-1] if output else " "
+            if previous.isspace() or previous in "[:,[({+-":
+                output.append("0")
+        output.append(char)
+        index += 1
+    if in_string:
+        raise ValueError(f"{setting} contains an unterminated JSON string")
+    try:
+        return json.dumps(json.loads("".join(output)), ensure_ascii=False,
+                          separators=(",", ":"))
+    except json.JSONDecodeError as error:
+        raise ValueError(f"global setting {setting!r} is not valid Unity JSON: {error}") from error
 
 
 def parse_values(block: str):
@@ -168,6 +246,28 @@ def read_user_rows(path: Path, requested_user: int, shared_user: int) -> dict[st
         raise ValueError(f"SQL dump must be a regular file no larger than {MAX_SQL_BYTES} bytes")
     source = path.read_text(encoding="utf-8-sig")
     selected = {}
+    for columns, block in insert_statements(
+            source, SETTINGS_INSERT_HEADER, "settings"):
+        for values in parse_values(block):
+            if len(values) != len(columns):
+                raise ValueError("settings row has the wrong number of fields")
+            row = dict(zip(columns, values))
+            if row.get("userId") != "0":
+                continue
+            name = row.get("name", "")
+            if name not in GLOBAL_SETTINGS_FILES:
+                continue
+            try:
+                row_id = int(row.get("Id", row.get("ID", "0")))
+            except ValueError as error:
+                raise ValueError("global settings row has an invalid Id") from error
+            edited = row.get("edited_date", "")
+            previous = selected.get(name)
+            if previous is None or (edited, row_id) > previous[:2]:
+                selected[name] = (edited, row_id, row.get("contents", ""))
+
+    global_rows = selected
+    selected = {}
     for columns, block in statements(source):
         for values in parse_values(block):
             if len(values) != len(columns):
@@ -198,7 +298,10 @@ def read_user_rows(path: Path, requested_user: int, shared_user: int) -> dict[st
             previous = selected.get(filename)
             if previous is None or (rank, edited, row_id) > previous[:3]:
                 selected[filename] = (rank, edited, row_id, row.get("contents", ""))
-    return {name: contents for name, (_, _, _, contents) in selected.items()}
+    result = {name: contents for name, (_, _, _, contents) in selected.items()}
+    for name, (_, _, contents) in global_rows.items():
+        result[name] = normalize_settings_json(contents, name)
+    return result
 
 
 def write_bundle(output: Path, rows: dict[str, str]) -> None:
