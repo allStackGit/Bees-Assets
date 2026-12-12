@@ -278,6 +278,197 @@ def _campaign_first_run_saved_squads(
     return output
 
 
+def _campaign_simulate_pluto1_completion(
+    squads: list[dict], fleet: list[dict], progress: dict, human_side: int,
+) -> tuple[list[dict], list[dict]]:
+    """Apply Pluto I's unconditional saved-fleet rewards to a first-run save.
+
+    A clean SQL export has not run SetupFirstTimePlayingHumanCampaign yet.
+    When authoring Pluto II from that same save, replay the checked-in first
+    mission completion operations in memory so the normal roster resolver
+    sees the actual Scout and Gunship compositions Unity creates.
+    """
+    root = Path(__file__).resolve().parents[2]
+    source = (root / "Scripts/Levels/Level.Campaign.Endings.cs").read_text(
+        encoding="utf-8-sig",
+    )
+    method_match = re.search(r"public\s+void\s+Pluto1Ending\s*\([^)]*\)\s*\{", source)
+    if method_match is None:
+        raise ValueError("Unity Pluto I completion method is unavailable")
+    opening = source.find("{", method_match.start(), method_match.end())
+    method = _csharp_block_text(source, opening)
+    added = [(name, int(count)) for name, count in re.findall(
+        r"CurrentShips\.AddShipsToFleet\(ConfigData\.ShipTypes\.(\w+),\s*(\d+)\)",
+        method,
+    )]
+    built = [(name, int(count)) for name, count in re.findall(
+        r"CurrentShips\.BuildNewSquad\([^;]*?Configuration\.HumanSide,\s*"
+        r"ShipTypes\.(\w+),\s*(\d+)\)", method,
+    )]
+    if (added != [("Gunship", 3), ("Scout", 1)] or
+            built != [("Gunship", 2), ("Scout", 1)] or
+            "gunshipSquad.AddShipToSquad(new SquadShip(gunship.Id" not in method):
+        raise ValueError("Unity Pluto I completion rewards changed")
+    gameplay = (root / "Scripts/ConfigData.Gameplay.cs").read_text(
+        encoding="utf-8-sig",
+    )
+    gunship_offsets = _source_gunship_pair_offsets(gameplay)
+
+    type_values = _source_ship_type_values()
+    if any(name not in type_values for name, _ in added):
+        raise ValueError("Unity Pluto I completion names an unknown FleetShip type")
+    fleet_ids = [row.get("i") for row in fleet if isinstance(row, dict)]
+    if (not is_int(progress.get("FleetId"), 0, (1 << 63) - 100) or
+            any(not is_int(value, -(1 << 63), (1 << 63) - 1) for value in fleet_ids) or
+            len(fleet_ids) != len(set(fleet_ids)) or
+            (fleet_ids and progress["FleetId"] < max(fleet_ids))):
+        raise ValueError("Unity Pluto I completion FleetShip identity frontier is invalid")
+    next_fleet_id = progress["FleetId"] + 1
+    for name, count in added:
+        for _ in range(count):
+            fleet.append({
+                "i": next_fleet_id, "t": type_values[name], "d": 0,
+            })
+            next_fleet_id += 1
+
+    saved_id_start = progress.get("SavedSquadId")
+    if not is_int(saved_id_start, -1, (1 << 31) - 1000):
+        raise ValueError("Unity first-run SavedSquad identity frontier is invalid")
+    expected_ids = list(range(saved_id_start + 1, saved_id_start + 1 + len(squads)))
+    if sorted(row.get("Id") for row in squads) != expected_ids:
+        raise ValueError("Unity first-run setup did not create its complete ordered roster")
+    human_squads = [row for row in squads if row.get("Side") == human_side]
+    if (len(human_squads) != 2 or
+            sorted(sorted(ship.get("ShipType") for ship in row.get("Ships", []))
+                   for row in human_squads) != [["Gunship"], ["Scout"]]):
+        raise ValueError("Unity first-run roster has an unsupported human opening fleet")
+
+    # Pluto I removes its opening Scout with EndKill(), which returns that
+    # physical ship without recording a FleetShip loss. The ending then adds
+    # the campaign rewards before expanding and creating SavedSquads.
+    def available_ship(type_name: str, reserved: set[int] | None = None) -> dict:
+        assigned = {
+            member.get("FleetId") for squad in squads
+            for member in squad.get("Ships", []) if isinstance(member, dict)
+        }
+        assigned.update(reserved or ())
+        ship_type = type_values[type_name]
+        return next((row for row in fleet if row["t"] == ship_type and
+                     row["d"] == 0 and row["i"] not in assigned), None)
+
+    opening_gunship = next(row for row in human_squads
+                           if row["Ships"][0]["ShipType"] == "Gunship")
+    gunship_replacement = available_ship("Gunship")
+    if gunship_replacement is None:
+        raise ValueError("Unity Pluto I completion cannot reinforce its opening Gunship")
+    opening_gunship["Ships"].append({
+        "FleetId": gunship_replacement["i"], "ShipType": "Gunship",
+        "Offset": {"x": gunship_offsets[1][0] * 2,
+                   "y": gunship_offsets[1][1] * 2},
+    })
+    opening_gunship["Ships"][0]["Offset"] = {
+        "x": gunship_offsets[0][0] * 2,
+        "y": gunship_offsets[0][1] * 2,
+    }
+
+    number = progress.get("HumanCampaignSavedSquadNumber")
+    if not is_int(number, 0, (1 << 31) - 3):
+        raise ValueError("Unity Pluto I saved-squad name counter is invalid")
+    number += 2  # SetupFirstTimePlayingHumanCampaign builds Scout, then Gunship.
+    next_saved_id = expected_ids[-1] + 1 if expected_ids else saved_id_start + 1
+    for type_name, count in built:
+        members = []
+        reserved = set()
+        for _ in range(count):
+            ship = available_ship(type_name, reserved)
+            if ship is None:
+                raise ValueError(
+                    f"Unity Pluto I completion lacks an available {type_name} FleetShip"
+                )
+            members.append({
+                "FleetId": ship["i"], "ShipType": type_name,
+                "Offset": ({"x": 0, "y": 0} if count == 1 else {
+                    "x": gunship_offsets[len(members)][0] * 2,
+                    "y": gunship_offsets[len(members)][1] * 1.5,
+                }),
+            })
+            reserved.add(ship["i"])
+        squads.append({
+            "Id": next_saved_id, "Side": human_side,
+            "Name": f"Squad #{number}",
+            "Color": {"r": 0, "g": 0, "b": 0, "a": 0},
+            "StartingPosition": {"x": 0, "y": 0},
+            "CeaseFire": False, "IsMatchingSpeed": False,
+            "ChosenShootingStrategy": "First Seen",
+            "Stats": {"BattlesFought": 0}, "Ships": members,
+        })
+        next_saved_id += 1
+        number += 1
+    return squads, fleet
+
+
+def _source_gunship_pair_offsets(gameplay: str) -> list[list[float]]:
+    """Resolve the two small-ship formation positions from Unity source."""
+    ship_offset = re.search(
+        r"Vector2\s+ShipOffset\s*=\s*new Vector2\(\s*([\d.]+)\s*,\s*([\d.]+)\s*\)",
+        gameplay,
+    )
+    fox = re.search(r"const\s+float\s+FOX\s*=\s*([\d.]+)", gameplay)
+    foy = re.search(r"const\s+float\s+FOY\s*=\s*([\d.]+)", gameplay)
+    array = re.search(
+        r"GeneratedSquadFormationOffsets2x2\s*=\s*\{(.*?)\};",
+        gameplay, re.S,
+    )
+    small_ships = re.search(
+        r"SmallShips\s*=\s*new HashSet<ShipTypes>\s*\{([^}]+)\}",
+        gameplay,
+    )
+    if (ship_offset is None or fox is None or foy is None or array is None or
+            small_ships is None or "ShipTypes.Gunship" not in small_ships.group(1)):
+        raise ValueError("Unity two-Gunship formation source is unavailable")
+    factors = re.findall(
+        r"ShipOffset\s*\*\s*new Vector2\(\s*([^,]+),\s*([^)]+)\)",
+        array.group(1),
+    )
+    if len(factors) < 2:
+        raise ValueError("Unity two-Gunship formation source is incomplete")
+    constants = {"FOX": float(fox.group(1)), "FOY": float(foy.group(1))}
+
+    def evaluate(expression: str) -> float:
+        node = ast.parse(re.sub(r"(?<=\d)f\b", "", expression.strip()), mode="eval").body
+        def visit(value):
+            if isinstance(value, ast.Constant) and type(value.value) in (int, float):
+                return float(value.value)
+            if isinstance(value, ast.Name) and value.id in constants:
+                return constants[value.id]
+            if isinstance(value, ast.UnaryOp) and isinstance(value.op, (ast.UAdd, ast.USub)):
+                result = visit(value.operand)
+                return result if isinstance(value.op, ast.UAdd) else -result
+            if isinstance(value, ast.BinOp) and isinstance(value.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)):
+                left, right = visit(value.left), visit(value.right)
+                if isinstance(value.op, ast.Add): return left + right
+                if isinstance(value.op, ast.Sub): return left - right
+                if isinstance(value.op, ast.Mult): return left * right
+                if right != 0: return left / right
+            raise ValueError("Unity two-Gunship formation expression is unsupported")
+        return visit(node)
+
+    base = [float(ship_offset.group(1)), float(ship_offset.group(2))]
+    return [[base[0] * evaluate(x), base[1] * evaluate(y)] for x, y in factors[:2]]
+
+
+def _csharp_block_text(source: str, opening: int) -> str:
+    depth = 0
+    for index in range(opening, len(source)):
+        if source[index] == "{":
+            depth += 1
+        elif source[index] == "}":
+            depth -= 1
+            if depth == 0:
+                return source[opening + 1:index]
+    raise ValueError("Unity source method is unterminated")
+
+
 def vector(value: object, label: str) -> list[float]:
     """Read Unity's Vector2 object, preserving exact authored float values."""
     if (not isinstance(value, dict) or set(value) != {"x", "y"} or
@@ -475,15 +666,27 @@ def campaign_database_roster(scene: dict, save_directory: Path) -> list[dict]:
         fleet_by_id[ship["i"]] = ship
 
     targeting_context = scene.get("targeting_context")
-    if (not squads and scene.get("source_level_options_id") == 0 and
+    configured_human_side = (source_configuration.get("HumanSide")
+                             if isinstance(source_configuration, dict) else None)
+    targeting_side = (targeting_context.get("user_side")
+                      if isinstance(targeting_context, dict) else None)
+    if (not squads and scene.get("source_level_options_id") in (0, 1) and
             isinstance(progress, dict) and
             progress.get("HasStartedHumanCampaign") is False and
             progress.get("CurrentHumanCampaignLevel") == 0 and
-            isinstance(targeting_context, dict) and
-            targeting_context.get("user_side") in (1, 2)):
+            (configured_human_side in (1, 2) or targeting_side in (1, 2))):
+        player_side = (configured_human_side if configured_human_side in (1, 2)
+                       else targeting_side)
+        if player_side not in (1, 2):
+            raise ValueError("First-run campaign bootstrap has no configured HumanSide")
         squads = _campaign_first_run_saved_squads(
-            progress, fleet, targeting_context["user_side"],
+            progress, fleet, player_side,
         )
+        if scene.get("source_level_options_id") == 1:
+            squads, fleet = _campaign_simulate_pluto1_completion(
+                squads, fleet, progress, player_side,
+            )
+    fleet_by_id = {ship["i"]: ship for ship in fleet}
 
     loaded_ids = {
         squad.get("saved_squad_id") for squad in scene.get("squads", [])
@@ -576,17 +779,23 @@ def campaign_database_roster(scene: dict, save_directory: Path) -> list[dict]:
             entry["custom_color"] = color
         roster.append(entry)
 
-    # Pluto I's Level method loads its opening Scout and Honeybee by
-    # composition. Derive that transient bit from the checked-in C# method
-    # and the SQL roster; the physical source only cross-checks the result.
-    if scene.get("source_level_options_id") == 0:
+    # The Pluto setup methods select persisted squads by source composition.
+    # Derive transient loaded state from those methods and the SQL roster;
+    # physical captures, when present, only cross-check the result.
+    if scene.get("source_level_options_id") in (0, 1):
         targeting = scene.get("targeting_context")
-        player_side = targeting.get("user_side") if isinstance(targeting, dict) else None
+        player_side = (source_configuration.get("HumanSide")
+                       if isinstance(source_configuration, dict) else
+                       targeting.get("user_side") if isinstance(targeting, dict) else None)
         if player_side in (1, 2):
             source_view = {**scene, "saved_squad_roster": roster}
-            loaded_ids = set(_source_pluto_anomaly_starting_squads(
-                source_view, player_side,
-            ))
+            if scene.get("source_level_options_id") == 0:
+                loaded = _source_pluto_anomaly_starting_squads(source_view, player_side)
+            else:
+                loaded = _source_pluto_reinforcements_starting_squads(
+                    source_view, player_side,
+                )
+            loaded_ids = set(loaded)
             for row in roster:
                 row["is_loaded_into_level"] = row["saved_squad_id"] in loaded_ids
 
@@ -1709,7 +1918,7 @@ def _source_pluto_anomaly_starting_squads(scene: dict, player_side: int) -> list
 
 def _source_pluto_reinforcements_starting_squads(
     scene: dict, player_side: int,
-) -> None:
+) -> list[int]:
     """Check Pluto II's initial deployment against its setup code and save DB."""
     root = Path(__file__).resolve().parents[2]
     source = (root / "Scripts/Levels/Level.Campaign.Pluto.cs").read_text(
@@ -1756,7 +1965,7 @@ def _source_pluto_reinforcements_starting_squads(
 
     roster = scene.get("saved_squad_roster")
     if not isinstance(roster, list):
-        return
+        return []
     source_view = dict(scene)
     source_view["saved_squad_roster"] = [
         {**squad, "is_loaded_into_level": False}
@@ -1765,6 +1974,8 @@ def _source_pluto_reinforcements_starting_squads(
     selected = _source_saved_squad_selection(source_view, player_side, specs)
     if len(selected) != len(specs):
         raise ValueError("Unity Pluto II has no complete initial composition in the campaign save")
+    if not scene.get("ships") and not scene.get("squads"):
+        return selected
     deployed = sorted(
         (squad for squad in scene.get("squads", [])
          if isinstance(squad, dict) and squad.get("saved_squad_id", 0) > 0),
@@ -1775,6 +1986,7 @@ def _source_pluto_reinforcements_starting_squads(
             "Unity Pluto II deployed squads disagree with setup-code selection "
             "from campaign_fleet_data and campaign_saved_squads_data"
         )
+    return selected
 
 
 def _source_pluto_reinforcements_wave(scene: dict, player_side: int) -> list[dict]:
