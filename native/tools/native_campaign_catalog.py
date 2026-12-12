@@ -205,6 +205,39 @@ def load_titania_minesweeper_reinforcement_wave() -> tuple[
     )
 
 
+def load_titania_minesweeper_exit_contract() -> tuple[
+    tuple[float, float], tuple[float, float], float
+]:
+    """Read Titania I's center, physical exit size and activation radius."""
+    root = Path(__file__).resolve().parents[2]
+    source_path = root / "Scripts/Levels/Titania1Minesweeper.cs"
+    try:
+        source = source_path.read_text(encoding="utf-8")
+    except OSError as error:
+        raise ValueError("cannot read Titania Minesweeper exit data") from error
+    method = _csharp_method_body(source, "Titania1MinesweeperCampaign")
+    center = re.search(
+        r"Vector2\s+centerOfTitania\s*=\s*new\s+Vector2\s*\(\s*"
+        r"(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)", method,
+    )
+    radius = re.search(
+        r"IsShipOnSideNearPoint\s*\(\s*ConfigData\.Configuration\.UserSide\s*,\s*"
+        r"centerOfTitania\s*,\s*(\d+(?:\.\d+)?)f\s*\)", method,
+    )
+    scale = re.search(
+        r"exitBox\.transform\.localScale\s*=\s*new\s+Vector2\s*\(\s*"
+        r"(\d+(?:\.\d+)?)f\s*,\s*(\d+(?:\.\d+)?)f\s*\)", method,
+    )
+    if (center is None or radius is None or scale is None or
+            not re.search(r"exitBox\.transform\.localPosition\s*=\s*centerOfTitania\s*;", method)):
+        raise ValueError("Titania Minesweeper source exit contract is incomplete")
+    return (
+        (float(center.group(1)), float(center.group(2))),
+        (float(scale.group(1)) / 2, float(scale.group(2)) / 2),
+        float(radius.group(1)),
+    )
+
+
 def load_pluto_reinforcement_wave() -> tuple[
     tuple[tuple[int, int], ...], tuple[float, float]
 ]:

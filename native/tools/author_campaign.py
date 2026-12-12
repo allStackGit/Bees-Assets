@@ -32,6 +32,7 @@ from native_campaign_catalog import (
     load_uranus_new_threat_reinforcement_wave,
     load_uranus_defensive_reinforcement_waves,
     load_titania_minesweeper_reinforcement_wave,
+    load_titania_minesweeper_exit_contract,
     load_pluto_reinforcement_wave,
     load_titania_beenoculars_waves,
 )
@@ -1453,6 +1454,8 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
             }
             source_due, source_types, source_spawn, source_entry = \
                 load_titania_minesweeper_reinforcement_wave()
+            exit_center, exit_half_extents, activation_radius = \
+                load_titania_minesweeper_exit_contract()
             wave = waves[0] if isinstance(waves, list) and len(waves) == 1 else None
             valid_wave = (
                 isinstance(wave, dict) and
@@ -1472,9 +1475,9 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                     not isinstance(zone, dict) or
                     zone.get("player_side") != args.player_side or
                     zone.get("retreat_on_exit", False) is not False or
-                    not same_point(zone.get("center"), [-32, 55]) or
-                    not same_point(zone.get("half_extents"), [20, 20]) or
-                    zone.get("activation_radius") != 50 or
+                    not same_point(zone.get("center"), exit_center) or
+                    not same_point(zone.get("half_extents"), exit_half_extents) or
+                    zone.get("activation_radius") != activation_radius or
                     zone.get("activation_from_center") is not True or
                     zone.get("layer") != 20 or
                     not tanks or len(set(links)) != len(links) or
