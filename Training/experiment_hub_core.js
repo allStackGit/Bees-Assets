@@ -2775,11 +2775,16 @@ class ExperimentHub {
         // coordinator restart. A dispatched operation may have run.
         const resetEvaluators=(s.evaluator_actions||[]).some(action=>
             ['pending','dispatched'].includes(action.status));
-        const resetInstallStarts=s.jobs.some(job=>job.pending_install_start);
+        const resetInstallStarts=s.jobs.some(job=>job.pending_install_start||job.pending_bees_bundle_start);
         if(resetBundles||resetDistributed||resetQueuedDistributed||
             resetEvaluators||resetInstallStarts) {
             const next=copy(s);
-            for(const job of next.jobs)
+            for(const job of next.jobs) {
+                if(job.pending_bees_bundle_start) {
+                    delete job.pending_bees_bundle_start;
+                    if(job.status==='waiting_adapter'&&!job.dispatch_id)
+                        job.status_reason='Coordinator restarted; reauthorize the remaining Bees bundle Starts.';
+                }
                 if(job.pending_install_start) {
                     // An install may finish while the coordinator is down.
                     // An ordinary restart is not renewed Start approval.
@@ -2787,6 +2792,7 @@ class ExperimentHub {
                     if(job.status==='waiting_adapter'&&!job.dispatch_id)
                         job.status_reason='Coordinator restarted; pending install/Start approval disarmed. Reauthorize Start after reconnect.';
                 }
+            }
             for(const plan of next.bundle_start_plans||[])
                 if(plan.status==='pending'&&plan.resume_after_restart!==true) {
                     plan.status='disarmed';
@@ -7396,6 +7402,7 @@ class ExperimentHub {
         this.advancePendingDistributedGroups();
         this.advanceDistributedLaunches();
         this.advancePendingResourceBundles();
+        this.advancePendingBeesBundleStarts();
         this.advancePendingInstallStarts();
         const nativeOrders=value.request_execution_orders===false
             ?[]:this.executionOrders(machine.id);
@@ -8408,7 +8415,9 @@ class ExperimentHub {
             !(learner.dispatch_id&&['start_requested','launch_requested','running'].includes(learner.status)))
             throw Error('The Bees learner must be ready or already active.');
         const ready=elastic?members.filter(job=>nativeStartReadiness(snapshot,job).eligible):members;
-        if(!ready.length)throw Error('No remaining Bees bundle members are ready to Start.');
+        const deferred=elastic?members.slice(1).filter(job=>job.status==='waiting_adapter'&&
+            !job.dispatch_id&&job.lease_id&&!ready.includes(job)):[];
+        if(!ready.length&&!deferred.length)throw Error('No remaining Bees bundle members to Start.');
         for(const job of ready) {
             const readiness=nativeStartReadiness(snapshot,job);
             if(!readiness.eligible)
@@ -8427,6 +8436,7 @@ class ExperimentHub {
         for(const job of ready) {
             const selected=next.jobs.find(item=>item.id===job.id);
             selected.status='start_requested';
+            delete selected.pending_bees_bundle_start;
             if(origin==='automation')
                 selected.automation_start_session_id=this.automation.session_id;
             selected.dispatch_id=crypto.randomUUID();
@@ -8437,6 +8447,14 @@ class ExperimentHub {
             selected.status_reason='Bundle Start approved; awaiting each machine-local native owner and resource enforcement.';
             dispatches.push({job_id:selected.id,dispatch_id:selected.dispatch_id,
                 machine_id:selected.assigned_machine_id});
+        }
+        for(const job of deferred) {
+            const selected=next.jobs.find(item=>item.id===job.id);
+            const parent=next.jobs.find(item=>item.id===learner.id);
+            selected.pending_bees_bundle_start={lease_id:job.lease_id,machine_id:job.assigned_machine_id,
+                configuration_sha256:job.configuration_sha256,learner_dispatch_id:parent.dispatch_id};
+            if(value.release_on_terminal===true)selected.release_on_terminal=true;
+            selected.status_reason='Bundle Start approved; waiting for this actor’s native readiness.';
         }
         if(pending) {
             const resolved=next.bundle_start_plans.find(plan=>plan.id===pending.id);
@@ -8449,6 +8467,42 @@ class ExperimentHub {
             ...(elastic?{remaining_unstarted:members.filter(job=>!job.dispatch_id&&!ready.includes(job)&&job.status==='waiting_adapter').length}:{}),
             dispatches,simultaneous_start_guaranteed:false,
             release_on_terminal:value.release_on_terminal===true};
+    }
+    // Manual elastic bundle approval includes its original reserved actors.
+    // A later authenticated heartbeat can dispatch each once, without
+    // requiring the operator to repeat Start or retrying an owned process.
+    advancePendingBeesBundleStarts() {
+        if(this.softwareMaintenance||!this.state.jobs.some(job=>job.pending_bees_bundle_start))return;
+        const snapshot=this.snapshot(),next=copy(this.state);
+        let changed=false;
+        for(const job of snapshot.jobs.filter(item=>item.pending_bees_bundle_start)) {
+            const approval=job.pending_bees_bundle_start;
+            const selected=next.jobs.find(item=>item.id===job.id);
+            const learner=snapshot.jobs.find(item=>item.id===job.frozen_parameters?.learner_job_id);
+            const lease=snapshot.reservations.find(item=>item.id===approval.lease_id&&
+                item.job_id===job.id&&item.machine_id===approval.machine_id&&
+                item.project_id===job.project_id&&item.issued_by==='experiment-hub'&&
+                ['offered','acknowledged'].includes(item.status));
+            if(job.project_id!=='bees_rollout'||job.bees_live_actor===true||
+                job.status!=='waiting_adapter'||job.dispatch_id||job.capacity_released_at||
+                job.lease_id!==approval.lease_id||job.assigned_machine_id!==approval.machine_id||
+                job.configuration_sha256!==approval.configuration_sha256||!lease||
+                learner?.project_id!=='bees_native'||learner.dispatch_id!==approval.learner_dispatch_id||
+                !['start_requested','launch_requested','running'].includes(learner.status)||
+                learner.capacity_released_at) {
+                delete selected.pending_bees_bundle_start;
+                changed=true;continue;
+            }
+            if(!nativeStartReadiness(snapshot,job).eligible)continue;
+            selected.status='start_requested';
+            selected.dispatch_id=crypto.randomUUID();
+            selected.start_requested_at=now();
+            selected.start_first_offered_at=null;
+            selected.status_reason='Approved Bees bundle actor is ready; awaiting native launch.';
+            delete selected.pending_bees_bundle_start;
+            changed=true;
+        }
+        if(changed)this.commit(next);
     }
     // The operator preapproves an exact frozen group's future native Starts,
     // not an open-ended machine scheduler. The group may wait for lease/GPU
@@ -10218,6 +10272,7 @@ class ExperimentHub {
             if(!lease)throw Error('Job allocation ledger inconsistent; refusing cancellation.');
             this.releaseIn(next,lease);
         }
+        delete job.pending_bees_bundle_start;
         job.status='cancelled';
         job.status_reason='Cancelled before any execution was permitted.';
         job.cancelled_at=cancelledAt;

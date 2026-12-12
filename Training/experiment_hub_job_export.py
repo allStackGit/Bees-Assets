@@ -677,12 +677,18 @@ def export(spec: dict, output: Path) -> dict:
         # A distributed collector's original logs are still unavailable when
         # no machine mount was configured. Report that explicitly rather than
         # allowing its Hub observations to make a learner export appear complete.
+        collector_records = {(parent['job_id'], child['job_id']): child
+                             for parent in provenance_jobs for child in parent.get('collectors', [])}
         for learner_id, child_id in sorted(collector_pairs):
             label = "collector_" + child_id.replace("-", "") + "_logs"
             if label not in collector_log_sources:
+                child = collector_records[(learner_id, child_id)]
+                never_dispatched = not child.get('dispatch_id') and child.get('status') in (
+                    'waiting_adapter', 'waiting_predecessor', 'cancelled')
                 missing_sources.append({
                     "job_id": learner_id, "label": label,
-                    "reason": "mount_not_configured",
+                    "reason": "collector_not_dispatched" if never_dispatched else "remote_logs_not_received",
+                    "detail": child.get('start_readiness') or child.get('status_reason'),
                 })
         def scan_directory(folder: Path, name_prefix: str, job_id: str,
                            counts_as_trainer: bool = True) -> None:

@@ -2944,7 +2944,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if(beesPanel) {
                 const reasons=members.filter(job=>job.status==='waiting_adapter'&&
                     job.native_start_readiness?.eligible!==true).map(job=>
-                    (job.assigned_machine_id||job.project_id)+': '+(job.native_start_readiness?.reason||'Awaiting native lease receipt'));
+                    (job.assigned_machine_id||job.project_id)+': '+(job.pending_bees_bundle_start?'Start approved; ':'')+(job.native_start_readiness?.reason||'Awaiting native lease receipt'));
                 if(reasons.length) {
                     const note=document.createElement('p');
                     note.className='muted';
@@ -2963,8 +2963,9 @@ document.addEventListener('DOMContentLoaded', () => {
             if(beesPanel&&complete&&elasticBees&&members.length>1)
                 row.append(button('Duplicate WAN group',()=>duplicateBeesWanGroup(learner)));
             const canStart=complete&&!unresolvedLaunch&&(elasticBees
-                ?ready.length>0&&(ready.includes(learner)||Boolean(learner.dispatch_id)&&
-                    ['start_requested','launch_requested','running'].includes(learner.status))
+                ?(ready.includes(learner)||Boolean(learner.dispatch_id)&&
+                    ['start_requested','launch_requested','running'].includes(learner.status))&&
+                    members.some(job=>job.status==='waiting_adapter'&&!job.dispatch_id&&job.lease_id&&!job.pending_bees_bundle_start)
                 :ready.length===members.length);
             const reserved=complete&&members.every(job=>
                 job.status==='waiting_adapter'&&!job.dispatch_id&&
@@ -3032,10 +3033,10 @@ document.addEventListener('DOMContentLoaded', () => {
                         feedback(bundleMessage,String(error.message||error));
                     }
                 }));
-            if(canStart)row.append(button(elasticBees?'Start ready Bees bundle members':'Start entire bundle',async()=>{
+            if(canStart)row.append(button(elasticBees?'Start Bees bundle':'Start entire bundle',async()=>{
                 const autoRelease=$('hub-native-release-on-terminal').checked;
                 if(!confirm((elasticBees
-                    ?'Authorize the '+ready.length+' currently ready Bees bundle members? The learner can train while other frozen workers become ready. Use this control again to add those workers. '
+                    ?'Authorize the original reserved Bees bundle members? Ready members start now; remaining workers start automatically once their original leases and native readiness are verified. Coordinator restart disarms pending Starts. '
                     :'Authorize '+members.length+
                     ' independent native Starts across the selected Windows/Linux machines in one durable operation? '+
                     'All members must retain their original leases, fresh native readiness and any GPU access qualification. '+
@@ -3054,7 +3055,7 @@ document.addEventListener('DOMContentLoaded', () => {
                         'Authorized '+result.starts_authorized+
                         ' native Starts together. Each worker must still verify its own process.'+
                         (result.remaining_unstarted?' '+result.remaining_unstarted+
-                            ' reserved Bees workers remain unstarted; use Start again when ready.':''));
+                            ' reserved Bees workers have pending Start approval and will dispatch when ready.':''));
                     await reload();
                 }catch(error){
                     feedback(bundleMessage,String(error.message||error));

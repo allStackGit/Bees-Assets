@@ -119,7 +119,7 @@ function resourceProvenance(snapshot,selectedJobs) {
             item.issued_by==='experiment-hub');
         return lease?redactMetadata(Object.fromEntries([
             'id','project_id','machine_id','status','resources',
-            'gpu_bindings','created_at','acknowledged_at','released_at',
+            'gpu_bindings','created_at','acknowledged_at','released_at','receipt_fresh',
         ].filter(field=>Object.hasOwn(lease,field))
             .map(field=>[field,lease[field]]))):null;
     };
@@ -136,7 +136,7 @@ function resourceProvenance(snapshot,selectedJobs) {
                     other.frozen_parameters?.learner_job_id===job.id)
                 :job?.project_id==='bees_native'&&job.frozen_parameters?.wan_actors>0
                     ?registry.filter(other=>other.project_id==='bees_rollout'&&
-                        other.resource_bundle?.id===job.resource_bundle?.id&&
+                        (other.resource_bundle?.id===job.resource_bundle?.id||other.bees_live_actor===true)&&
                         other.frozen_parameters?.learner_job_id===job.id)
                     :[];
             return {
@@ -148,6 +148,10 @@ function resourceProvenance(snapshot,selectedJobs) {
                     job_id:child.id,project_id:child.project_id,
                     assigned_machine_id:child.assigned_machine_id??null,
                     status:child.status,dispatch_id:child.dispatch_id??null,
+                    start_readiness:redactMetadata(child.native_start_readiness??null),
+                    status_reason:child.status_reason??null,
+                    execution_diagnostic:child.execution_diagnostic??null,
+                    pending_bundle_start:Boolean(child.pending_bees_bundle_start),
                     frozen_threads:child.frozen_parameters?.threads??null,
                     lease:leaseFor(child),
                 })),
@@ -319,7 +323,7 @@ class JobExporter {
             const children=snapshot.jobs.filter(job=>
                 job.project_id===childProject&&UUID.test(job.id)&&
                 job.frozen_parameters?.learner_job_id===learner.id&&
-                (childProject!=='bees_rollout'||job.resource_bundle?.id===learner.resource_bundle?.id));
+                (childProject!=='bees_rollout'||job.resource_bundle?.id===learner.resource_bundle?.id||job.bees_live_actor===true));
             if(children.length>8)
                 throw Error('Distributed learner has more than eight collector jobs.');
             const archive=path.join(this.dataRoot,'hub-observations-v1');
