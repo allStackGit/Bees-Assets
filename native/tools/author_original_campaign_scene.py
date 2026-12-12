@@ -123,7 +123,11 @@ def source_carrier_archetype(hulls: dict, deck: dict, side: int) -> dict:
     root.update({"entity_id": 900000, "side": side, "position": [0.0, 0.0],
                  "health": root["max_health"], "persistent_fleet": False})
     children = []
-    squads = []
+    squads = [{
+        "item_id": root["entity_id"], "side": side,
+        "members": [root["entity_id"]], "user_controlled": False,
+        "can_accept_input": False,
+    }]
     next_id = 900001
     squad_id = 900001
     for kind, setting in ((8, "CarrierCarryDroneMax"),
@@ -156,6 +160,34 @@ def source_carrier_archetype(hulls: dict, deck: dict, side: int) -> dict:
         "ships": [], "squads": [], "fleet_templates": [root, *children],
         "fleet_template_squads": squads,
     }
+
+
+def source_campaign_hulls(hulls: dict) -> dict:
+    """Expose every checked-in hull definition on both playable sides."""
+    output = copy.deepcopy(hulls)
+    sources = list(output.get("ships", []))
+    keys = {(row["side"], row["ship_type"]) for row in sources}
+    next_entity_id = max((row["entity_id"] for row in sources), default=0) + 1000
+    weapon_ids = [row.get("special_weapon", {}).get("weapon_id", 0)
+                  for row in sources]
+    next_weapon_id = max(weapon_ids, default=0) + 1000
+    for source in sources:
+        key = (3 - source["side"], source["ship_type"])
+        if key in keys:
+            continue
+        clone = copy.deepcopy(source)
+        clone["side"] = key[0]
+        clone["persistent_fleet"] = source["side"] == 2 and source[
+            "ship_type"
+        ] not in (8, 19)
+        clone["entity_id"] = next_entity_id
+        next_entity_id += 1
+        if clone.get("special_weapon") is not None:
+            clone["special_weapon"]["weapon_id"] = next_weapon_id
+            next_weapon_id += 1
+        output["ships"].append(clone)
+        keys.add(key)
+    return output
 
 
 def uranus_three_barge_squad(save_directory: Path, scene: dict) -> dict:
@@ -372,6 +404,8 @@ def attach_source_campaign_context(scene: dict, mission: dict,
             } for ship in row["ships"]],
         })
     scene.update({
+        "human_side": source_context["human_side"],
+        "bee_side": 3 - source_context["human_side"],
         "local_player_side": source_context["human_side"],
         "starting_positions": copy.deepcopy(
             source_context["starting_positions"],
@@ -674,6 +708,7 @@ def author_human_campaign_fleet(output: Path, source_run: Path, seed: int,
         map_scene, hull_catalog, borders = challenge.source_challenge_scene(
             {"MapIndex": mission["map_index"]},
         )
+        hull_catalog = source_campaign_hulls(hull_catalog)
         map_scene["starting_positions"] = copy.deepcopy(
             source_context["starting_positions"],
         )
@@ -739,11 +774,13 @@ def author_human_campaign_fleet(output: Path, source_run: Path, seed: int,
                        ",".join(enemy_requested) if mission["id"] == 11 else
                        f"{types['Honeybee']}:1")
         human_request = (",".join(requested) if human_side == 2 else
+                         ",".join(enemy_requested) if
+                         (source_enemy_groups or mission["id"] == 11) else
                          f"{types['Gunship']}:1")
         arguments = [
             str(output), "--bees", bee_request,
             "--humans", human_request,
-            "--control", "humans",
+            "--control", "bees" if human_side == 1 else "humans",
             "--host-side", str(source_context["human_side"]),
             "--title", mission["name"], "--map-background", map_scene["map_background"],
             "--source-scene", str(map_scene_path), "--source-run", str(source_run),
@@ -772,7 +809,8 @@ def author_human_campaign_fleet(output: Path, source_run: Path, seed: int,
         args = battle.battle_parser().parse_args(arguments)
         args.bees = args.bees if (human_side == 1 or source_enemy_groups or
                                   mission["id"] == 11) else []
-        args.humans = args.humans if human_side == 2 else []
+        args.humans = args.humans if (human_side == 2 or source_enemy_groups or
+                                      mission["id"] == 11) else []
         args.allow_campaign_empty_side = True
         args.ship_identity_base = 1_000_000
         args.map_borders = borders
@@ -856,6 +894,7 @@ def author_human_campaign_fleet(output: Path, source_run: Path, seed: int,
                         default=0) + 1
     output_squads = []
     carrier_owner_by_id = {}
+    carrier_fleet_id_by_parent = {}
     for index, saved in enumerate(selected):
         members = [member for member in saved["ships"] if member["is_dead"] is False]
         ships = []
@@ -894,6 +933,10 @@ def author_human_campaign_fleet(output: Path, source_run: Path, seed: int,
             ship["fleet_ship_id"] = durable["fleet_ship_id"]
             ship["persistent_fleet"] = True
             ship["user_controlled"] = True
+            if ship["ship_type"] == 5:
+                carrier_fleet_id_by_parent[ship["entity_id"]] = durable[
+                    "fleet_ship_id"
+                ]
             ship["formation_offset"] = [
                 ship["position"][axis] - center[axis] for axis in (0, 1)
             ]
@@ -904,6 +947,13 @@ def author_human_campaign_fleet(output: Path, source_run: Path, seed: int,
 
     if any(remaining_by_type.values()):
         raise ValueError("native author left unassigned campaign FleetShips")
+    for ship in carrier_children:
+        parent_id = battle.carrier_parent_id(ship)
+        fleet_id = carrier_fleet_id_by_parent.get(parent_id)
+        if fleet_id is None:
+            raise ValueError("native Carrier child has no durable parent FleetShip")
+        ship["fleet_ship_id"] = fleet_id
+        ship["persistent_fleet"] = False
     for squad in scene["squads"]:
         if squad["side"] != source_context["human_side"] or not squad.get(
                 "is_carrier_squad"):
@@ -1050,8 +1100,8 @@ def campaign_inputs(save_directory: Path, map_index: int, mission_id: int = 0,
     configuration_path = save_directory / "configuration.json"
     configuration = json.loads(configuration_path.read_text(encoding="utf-8-sig"))
     human_side = configuration.get("HumanSide") if isinstance(configuration, dict) else None
-    if human_side != 2:
-        raise ValueError("the source campaign scene currently requires HumanSide 2")
+    if type(human_side) is not int or human_side not in (1, 2):
+        raise ValueError("the source campaign configuration has no valid HumanSide")
     maps = json.loads(MAPS.read_text(encoding="utf-8"))
     if not isinstance(maps, list) or len(maps) != 4:
         raise ValueError("Unity MapData source must contain all four original maps")
@@ -1063,7 +1113,10 @@ def campaign_inputs(save_directory: Path, map_index: int, mission_id: int = 0,
         "human_side": human_side,
         "bee_side": 3 - human_side,
         "targeting_context": {"has_player": True, "user_side": human_side},
-        "starting_positions": [source_map["ai_home"], source_map["player_home"]],
+        "starting_positions": [
+            source_map["player_home"] if side == human_side else source_map["ai_home"]
+            for side in (1, 2)
+        ],
         "ships": [],
         "squads": [],
     }
@@ -1209,6 +1262,7 @@ def author_pluto_anomaly(output: Path, save_directory: Path,
         map_scene, hull_catalog, borders = challenge.source_challenge_scene(
             {"MapIndex": mission["map_index"]},
         )
+        hull_catalog = source_campaign_hulls(hull_catalog)
         map_scene["starting_positions"] = copy.deepcopy(
             scene_context["starting_positions"],
         )
@@ -1218,9 +1272,15 @@ def author_pluto_anomaly(output: Path, save_directory: Path,
         hull_scene_path.write_text(json.dumps(hull_catalog), encoding="utf-8")
 
         arguments = [
-            str(output), "--bees", f"{types['Honeybee']}:1",
-            "--humans", f"{types['Scout']}:1,{types['Gunship']}:1",
-            "--control", "humans", "--host-side", "2",
+            str(output),
+            "--bees", (f"{types['Scout']}:1,{types['Gunship']}:1"
+                       if scene_context["human_side"] == 1 else
+                       f"{types['Honeybee']}:1"),
+            "--humans", (f"{types['Honeybee']}:1"
+                         if scene_context["human_side"] == 1 else
+                         f"{types['Scout']}:1,{types['Gunship']}:1"),
+            "--control", "bees" if scene_context["human_side"] == 1 else "humans",
+            "--host-side", str(scene_context["human_side"]),
             "--title", mission["name"], "--map-background", map_scene["map_background"],
             "--source-scene", str(map_scene_path), "--source-run", str(source_run),
             "--seed", str(seed), "--minutes", "15", "--spacing", "24",
@@ -1230,13 +1290,18 @@ def author_pluto_anomaly(output: Path, save_directory: Path,
         args.map_borders = borders
         args.archetype_scenes.append(hull_scene_path)
         args.authored_ship_positions = {
-            1: {types["Honeybee"]: [scene_context["starting_positions"][0]]},
-            2: {
-                types["Scout"]: [scene_context["starting_positions"][1]],
+            3 - scene_context["human_side"]: {
+                types["Honeybee"]: [scene_context["starting_positions"][
+                    2 - scene_context["human_side"]]],
+            },
+            scene_context["human_side"]: {
+                types["Scout"]: [scene_context["starting_positions"][
+                    scene_context["human_side"] - 1]],
                 # Pluto I's source Gunship is authored into the scene before
                 # the dialogue cue deploys it. The Level contract supplies
                 # the real off-map spawn and entry positions.
-                types["Gunship"]: [scene_context["starting_positions"][1]],
+                types["Gunship"]: [scene_context["starting_positions"][
+                    scene_context["human_side"] - 1]],
             },
         }
         scene, _, _ = battle.author(args)
