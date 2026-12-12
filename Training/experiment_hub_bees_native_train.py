@@ -3868,8 +3868,19 @@ def main():
         if native_wan and job.get("auto_envs"):
             if not acquire_capacity_trial():
                 raise RuntimeError("Bees initial local capacity trial lock is already owned.")
+        # The authoritative learner repeatedly allocates large, variable
+        # NumPy/Torch host buffers on a small number of CPU preparation
+        # lanes. glibc's CPU-count default can create hundreds of arenas;
+        # its dynamic mmap threshold also moves large transient arrays
+        # into those heaps. Limit heap fragmentation and let allocations
+        # above 2 MiB return their pages directly when freed. Scope this
+        # to the learner, not the inference owners or Unity collectors.
+        learner_env = child_env.copy()
+        if sys.platform.startswith("linux"):
+            learner_env.setdefault("MALLOC_ARENA_MAX","8")
+            learner_env.setdefault("MALLOC_MMAP_THRESHOLD_","2097152")
         child=subprocess.Popen(command,cwd=str(Path(job["training_script"]).parent.parent),
-                               env=child_env,start_new_session=True)
+                               env=learner_env,start_new_session=True)
         if not stopped:
             launch_local_workers()
         # Also close the narrow signal race between the prelaunch check and
