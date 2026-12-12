@@ -195,8 +195,12 @@ pub(super) fn run(
         let campaign_fleet = folder.join("campaign_fleet_data.json");
         let campaign_squads = folder.join("campaign_saved_squads_data.json");
         let campaign_levels = folder.join("campaign_levels_data.json");
+        let challenge_fleet = folder.join("challenge_fleet_data.json");
+        let challenge_squads = folder.join("challenge_saved_squads_data.json");
+        let challenge_levels = folder.join("challenge_levels_data.json");
         let owned_fleet = regular_file(&fleet) && regular_file(&squads);
         let owned_campaign_fleet = regular_file(&campaign_fleet) && regular_file(&campaign_squads);
+        let owned_challenge_fleet = regular_file(&challenge_fleet) && regular_file(&challenge_squads);
         let level_sources = stock.is_some() || !campaign_catalogs.is_empty();
         let mut rows = vec![
             BattleMenuRow { title: "Choose another save folder", status: "", unlocked: true },
@@ -216,6 +220,14 @@ pub(super) fn run(
                     else if !owned_campaign_fleet { "  [Saved enemy fleet files missing]" }
                     else { "" },
                 unlocked: regular_file(&campaign_levels) && level_sources,
+            },
+            BattleMenuRow {
+                title: "Saved Challenge levels",
+                status: if !regular_file(&challenge_levels) { "  [File missing]" }
+                    else if !level_sources { "  [Original battle assets unavailable]" }
+                    else if !owned_challenge_fleet { "  [Saved enemy fleet files missing]" }
+                    else { "" },
+                unlocked: regular_file(&challenge_levels) && level_sources,
             },
         ];
         let career_start = rows.len();
@@ -309,6 +321,33 @@ pub(super) fn run(
                     partial = report.failed != 0;
                     let mut details = vec![
                         format!("Campaign levels imported  {}", report.created),
+                        format!("Already in the library  {}", report.unchanged),
+                        format!("Could not import  {}", report.failed),
+                    ];
+                    details.extend(report.first_failure);
+                    details
+                }
+                6 => {
+                    let mut inputs = vec![challenge_levels.as_path()];
+                    if owned_challenge_fleet {
+                        inputs.extend([challenge_fleet.as_path(), challenge_squads.as_path()]);
+                    }
+                    verify_export_files(expected_export.as_ref(), &inputs)?;
+                    let report = unity_freeplay::import(
+                        &challenge_levels, None, None, save_root, false,
+                        owned_challenge_fleet.then_some(FleetFiles {
+                            fleet: &challenge_fleet, squads: Some(&challenge_squads),
+                        }),
+                        None, &[], &campaign_catalogs,
+                        OriginalSourceFiles {
+                            configuration: stock.map(|paths| paths.configuration.as_path()),
+                            collision_matrix: stock.map(|paths| paths.collision_matrix.as_path()),
+                            starting_settings: starting,
+                        },
+                    )?;
+                    partial = report.failed != 0;
+                    let mut details = vec![
+                        format!("Challenge levels imported  {}", report.created),
                         format!("Already in the library  {}", report.unchanged),
                         format!("Could not import  {}", report.failed),
                     ];
