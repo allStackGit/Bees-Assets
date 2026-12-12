@@ -169,6 +169,34 @@ def load_original_campaign_freeplay_awards() -> dict[
     return awards
 
 
+def load_original_campaign_mode_unlocks() -> dict[int, tuple[str, ...]]:
+    """Read permanent game-mode unlocks from original Unity endings."""
+    endings, _, methods_by_mission = _original_campaign_ending_sources()
+    source_names = {
+        "IsHumanFreePlayUnlocked": "human_freeplay",
+        "IsBeeFreePlayUnlocked": "bee_freeplay",
+        "IsHumanChallengeUnlocked": "human_challenge",
+        "IsFishTankUnlocked": "fish_tank",
+    }
+    unlocks = {}
+    for mission_id, method_names in methods_by_mission.items():
+        names = []
+        for method_name in method_names:
+            body = _csharp_method_body(endings, method_name)
+            for source_name in re.findall(
+                r"ConfigData\.UserProgressData\.(Is[A-Za-z]+Unlocked)\s*=\s*true\s*;",
+                body,
+            ):
+                if source_name not in source_names:
+                    raise ValueError(f"unsupported Unity campaign mode unlock {source_name}")
+                names.append(source_names[source_name])
+        if names:
+            if len(set(names)) != len(names):
+                raise ValueError(f"mission {mission_id} ending repeats a mode unlock")
+            unlocks[mission_id] = tuple(names)
+    return unlocks
+
+
 def _source_award_condition(body: str, award_position: int) -> str:
     condition = "finished"
     for block in re.finditer(r"\bif\s*\(([^)]*)\)\s*\{", body):

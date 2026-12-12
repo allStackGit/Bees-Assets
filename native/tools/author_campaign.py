@@ -30,6 +30,7 @@ from native_campaign_catalog import (
     load_original_campaign_catalog, load_original_campaign_levels,
     load_original_campaign_codex_awards,
     load_original_campaign_freeplay_awards,
+    load_original_campaign_mode_unlocks,
     load_mining_field_positions,
     load_uranus_new_threat_reinforcement_wave,
     load_uranus_defensive_reinforcement_waves,
@@ -974,6 +975,7 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
     # Unity ending methods, then associate them with the canonical story IDs.
     source_codex = load_original_campaign_codex_awards()
     source_freeplay = load_original_campaign_freeplay_awards()
+    source_mode_unlocks = load_original_campaign_mode_unlocks()
     story_codex = {
         story: list(source_codex.get(index, ()))
         for index, (_, story, _) in enumerate(ORIGINAL_CAMPAIGN_LEVELS, 1)
@@ -2126,6 +2128,9 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                 {"side": side, "ship_type": kind, "on": condition}
                 for side, kind, condition in freeplay
             ]
+        mode_unlocks = source_mode_unlocks.get(index - 1)
+        if mode_unlocks:
+            mission["mode_unlocks"] = list(mode_unlocks)
         if args.persist_enemy_losses:
             mission["persist_enemy_fleet_losses"] = True
         # Original LevelIntro interplanetary transmissions. The conditional

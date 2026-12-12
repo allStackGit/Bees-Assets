@@ -11383,7 +11383,8 @@ fn run_library_host(settings: &NativeSavedHost, save_root: &Path,
                 serde_json::from_slice(&fs::read(&games[campaign])?)?;
             for (_, path) in career_saves::history(&base)? {
                 let progress = catalog.load_progress(&path)?;
-                if completed_uranus_finale(&catalog, &progress) {
+                if completed_mode_unlock(&catalog, &progress,
+                    battle_catalog::CampaignModeUnlock::FishTank) {
                     return Ok(true);
                 }
             }
@@ -12224,13 +12225,16 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                 for mission in catalog.battles.iter().filter_map(|battle|
                     battle.mission.as_ref()
                 ) {
-                    if original_uranus_finale(mission.preparation) {
+                    if mission.grants_mode_unlock(
+                        battle_catalog::CampaignModeUnlock::BeeFreeplay,
+                    ) {
                         original_freeplay_finales.push((
                             item.id.clone(), mission.id.clone(),
                         ));
-                    } else if matches!(mission.preparation,
-                        Some(bees_host::presentation::NativeCampaignPreparation::PlutoBluerPastures))
-                    {
+                    }
+                    if mission.grants_mode_unlock(
+                        battle_catalog::CampaignModeUnlock::HumanFreeplay,
+                    ) {
                         original_training_room_finales.push((item.id.clone(), mission.id.clone()));
                     }
                 }
@@ -14555,27 +14559,20 @@ fn read_fish_tank_unlocked(path: &Path) -> io::Result<bool> {
     }
 }
 
-fn original_uranus_finale(
-    preparation: Option<bees_host::presentation::NativeCampaignPreparation>,
-) -> bool {
-    matches!(preparation, Some(bees_host::presentation::NativeCampaignPreparation::UranusNewThreat))
-}
-
-fn completed_uranus_finale(
+fn completed_mode_unlock(
     catalog: &battle_catalog::BattleCatalog, progress: &battle_catalog::CampaignProgress<'_>,
+    unlock: battle_catalog::CampaignModeUnlock,
 ) -> bool {
     catalog.battles.iter().filter_map(|entry| entry.mission.as_ref())
-        .any(|mission| original_uranus_finale(mission.preparation) && progress.completed(&mission.id))
+        .any(|mission| mission.grants_mode_unlock(unlock) && progress.completed(&mission.id))
 }
 
 #[cfg(feature = "client")]
 fn imported_mode_milestone(mission: &battle_catalog::Mission, profile: &UnityLibraryProgress) -> bool {
-    use bees_host::presentation::NativeCampaignPreparation::{PlutoBluerPastures, UranusNewThreat};
-    match mission.preparation {
-        Some(PlutoBluerPastures) => profile.human_freeplay_unlocked,
-        Some(UranusNewThreat) => profile.bee_freeplay_unlocked,
-        _ => false,
-    }
+    (mission.grants_mode_unlock(battle_catalog::CampaignModeUnlock::HumanFreeplay) &&
+        profile.human_freeplay_unlocked) ||
+        (mission.grants_mode_unlock(battle_catalog::CampaignModeUnlock::BeeFreeplay) &&
+            profile.bee_freeplay_unlocked)
 }
 
 #[cfg(feature = "client")]
@@ -14638,13 +14635,15 @@ fn pending_fish_tank_unlock(
         Some(root) => UnityLibraryProgress::load(root)?.fish_tank_unlocked,
         None => false,
     };
-    if imported || completed_uranus_finale(catalog, progress) {
+    if imported || completed_mode_unlock(catalog, progress,
+        battle_catalog::CampaignModeUnlock::FishTank) {
         return Ok(None);
     }
     for (_, path) in career_saves::related_history(career)? {
         if read_fish_tank_unlocked(&fish_tank_unlock_file(&path))? ||
             (path.as_path() != career &&
-                completed_uranus_finale(catalog, &catalog.load_progress(&path)?))
+                completed_mode_unlock(catalog, &catalog.load_progress(&path)?,
+                    battle_catalog::CampaignModeUnlock::FishTank))
         {
             return Ok(None);
         }

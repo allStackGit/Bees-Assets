@@ -153,6 +153,9 @@ pub struct Mission {
     /// whether this battle advances the campaign or grants FleetShips.
     #[serde(default)]
     pub codex_reveals: Vec<CampaignCodexReveal>,
+    /// Permanent source career-mode entitlements granted by this ending.
+    #[serde(default)]
+    pub mode_unlocks: Vec<CampaignModeUnlock>,
     #[serde(default)]
     freeplay_reveals: Vec<CampaignFreeplayReveal>,
     /// Exactly Unity Stage.RecordStats for this authored mission; a
@@ -252,6 +255,15 @@ pub struct CampaignCodexReveal {
     on: AdvanceOn,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CampaignModeUnlock {
+    HumanFreeplay,
+    BeeFreeplay,
+    HumanChallenge,
+    FishTank,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CampaignFreeplayReveal {
@@ -335,6 +347,10 @@ pub(super) fn surviving_fleet_minerals(
 }
 
 impl Mission {
+    pub fn grants_mode_unlock(&self, unlock: CampaignModeUnlock) -> bool {
+        self.mode_unlocks.contains(&unlock)
+    }
+
     pub fn has_outcome_alternatives(&self) -> bool {
         !self.unlock_if_any.is_empty()
     }
@@ -1905,6 +1921,11 @@ impl BattleCatalog {
                 !unique.insert((reveal.side, reveal.ship_type)))
             {
                 return Err(invalid("campaign FreePlay visibility requires distinct faction ship classes"));
+            }
+            if mission.mode_unlocks.iter().copied().collect::<HashSet<_>>().len() !=
+                mission.mode_unlocks.len()
+            {
+                return Err(invalid("campaign mode unlocks must be distinct"));
             }
         }
         // The original Codex belongs to the campaign's one human account.
