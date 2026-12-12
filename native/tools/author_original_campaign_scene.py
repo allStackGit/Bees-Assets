@@ -272,6 +272,20 @@ def author_human_campaign_fleet(output: Path, source_run: Path, seed: int,
         map_scene["starting_positions"] = copy.deepcopy(
             source_context["starting_positions"],
         )
+        mining_positions = []
+        if mission["id"] == 4:
+            asteroid_template = json.loads(
+                (ROOT / "native/examples/native-skirmish.scene.json").read_text(
+                    encoding="utf-8",
+                ),
+            )["mining_asteroids"][0]
+            map_scene["mining_asteroids"] = [copy.deepcopy(asteroid_template)]
+            mining_positions = [
+                (asteroid_template["entity_id"], x, y) for x, y in (
+                    (80, 300), (-320, -245), (-270, 390), (-20, -175),
+                    (155, -120),
+                )
+            ]
         map_scene_path = temporary_path / "campaign-map.scene.json"
         hull_scene_path = temporary_path / "campaign-hulls.scene.json"
         map_scene_path.write_text(json.dumps(map_scene), encoding="utf-8")
@@ -305,7 +319,17 @@ def author_human_campaign_fleet(output: Path, source_run: Path, seed: int,
         args.authored_ship_positions = {
             source_context["human_side"]: positions_by_type,
         }
+        if mining_positions:
+            args.mining_asteroids = mining_positions
         scene, _, _ = battle.author(args)
+
+    if mission["id"] == 4:
+        scene["mining_asteroids"] = [row for row in scene.get("mining_asteroids", [])
+                                     if row["entity_id"] != 30]
+        expected_positions = [[80, 300], [-320, -245], [-270, 390], [-20, -175], [155, -120]]
+        actual_positions = sorted(tuple(row["position"]) for row in scene["mining_asteroids"])
+        if actual_positions != sorted(tuple(point) for point in expected_positions):
+            raise ValueError("native Neptune I author did not preserve its five source mining sites")
 
     remaining_by_type = {
         kind: [ship for ship in sorted(scene["ships"], key=lambda row: row["entity_id"])
@@ -475,7 +499,7 @@ def campaign_inputs(save_directory: Path, map_index: int, mission_id: int = 0,
         )
         if len(selected_ids) != 4:
             raise ValueError("Unity Pluto II needs its two Scout and two Gunship squads in the save")
-    elif mission_id in (2, 3):
+    elif mission_id in (2, 3, 4):
         if selected_squad_ids is None:
             chosen = level_options.get("ChosenSquads")
             if isinstance(chosen, list):
@@ -495,7 +519,7 @@ def campaign_inputs(save_directory: Path, map_index: int, mission_id: int = 0,
         # native ID 1. CLI and LevelOptions values remain Unity database IDs.
         selected_ids = [saved_id + 1 for saved_id in selected_squad_ids]
     else:
-        raise ValueError("native campaign scene synthesis currently supports Pluto I–IV")
+        raise ValueError("native campaign scene synthesis currently supports Pluto I–IV and Neptune I")
     by_id = {row["saved_squad_id"]: row for row in roster}
     missing = [saved_id for saved_id in selected_ids if saved_id not in by_id]
     if missing:
@@ -678,11 +702,24 @@ def author_pluto_evacuation(output: Path, save_directory: Path,
     )
 
 
+def author_neptune_seize_means(output: Path, save_directory: Path,
+                               source_run: Path, seed: int,
+                               selected_squad_ids: list[int] | None):
+    catalog = load_original_campaign_catalog()
+    mission = catalog[4]
+    scene_context, _, selected = campaign_inputs(
+        save_directory, mission["map_index"], 4, selected_squad_ids,
+    )
+    return author_human_campaign_fleet(
+        output, source_run, seed, mission, scene_context, selected,
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path, help="new native_game_schema scene JSON")
-    parser.add_argument("--mission-id", type=int, choices=(0, 1, 2, 3), default=0,
-                        help="original source campaign mission (0–3: Pluto I–IV)")
+    parser.add_argument("--mission-id", type=int, choices=(0, 1, 2, 3, 4), default=0,
+                        help="original source campaign mission (0–3: Pluto I–IV; 4: Neptune I)")
     saves = parser.add_mutually_exclusive_group(required=True)
     saves.add_argument("--save-directory", type=Path)
     saves.add_argument("--sql-dump", type=Path)
@@ -690,13 +727,13 @@ def main():
     parser.add_argument("--source-run", type=Path, default=SOURCE_RUN)
     parser.add_argument("--seed", type=int, default=12345)
     parser.add_argument("--selected-squad-id", type=int, action="append", default=None,
-                        help="Human campaign squad ID selected in the source squad maker; repeatable for Pluto III–IV")
+                        help="Human campaign squad ID selected in the source squad maker; repeatable for missions with a persisted selection")
     args = parser.parse_args()
     if (args.sql_dump is not None and (args.user_id is None or args.user_id <= 0)) or (
             args.save_directory is not None and args.user_id is not None):
         parser.error("--sql-dump requires --user-id; --user-id cannot accompany --save-directory")
-    if args.mission_id not in (2, 3) and args.selected_squad_id is not None:
-        parser.error("--selected-squad-id applies only to Pluto III–IV")
+    if args.mission_id not in (2, 3, 4) and args.selected_squad_id is not None:
+        parser.error("--selected-squad-id applies only to missions with a persisted selection")
     try:
         with tempfile.TemporaryDirectory(prefix="bees-campaign-save-") as temporary:
             saves = source_save(args.save_directory, args.sql_dump, args.user_id, temporary)
@@ -707,6 +744,9 @@ def main():
                     output, directory, run, seed, args.selected_squad_id,
                 ),
                 3: lambda output, directory, run, seed: author_pluto_evacuation(
+                    output, directory, run, seed, args.selected_squad_id,
+                ),
+                4: lambda output, directory, run, seed: author_neptune_seize_means(
                     output, directory, run, seed, args.selected_squad_id,
                 ),
             }[args.mission_id]

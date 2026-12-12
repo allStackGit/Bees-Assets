@@ -2542,6 +2542,80 @@ def _source_pluto_evacuation_waves(scene: dict, player_side: int) -> list[dict]:
     return waves
 
 
+def _source_neptune_seize_waves(scene: dict, player_side: int) -> list[dict]:
+    """Translate Neptune I's five setup-time SavedSquad deployment calls."""
+    source_file = (Path(__file__).resolve().parents[2] /
+                   "Scripts/Levels/Level.Campaign.Neptune.cs")
+    source = source_file.read_text(encoding="utf-8")
+    start = source.find("public void Neptune1SeizeTheMeans()")
+    end = source.find("public void Neptune2OfProduction()", start)
+    if start < 0 or end < 0:
+        raise ValueError("Unity Neptune I source method boundaries are unavailable")
+    method = source[start:end]
+    positions = {
+        int(index): [float(x), float(y)] for index, x, y in re.findall(
+            r"miningAsteroids\[(\d+)\]\.transform\.localPosition\s*=\s*"
+            r"new Vector2\(\s*(-?\d+(?:\.\d+)?)\s*,\s*"
+            r"(-?\d+(?:\.\d+)?)\s*\)", method,
+        )
+    }
+    if positions != {
+        0: [80.0, 300.0], 1: [-320.0, -245.0],
+        2: [-270.0, 390.0], 3: [-20.0, -175.0],
+        4: [155.0, -120.0],
+    }:
+        raise ValueError("Unity Neptune I mining asteroid locations changed")
+
+    specs_by_group = []
+    cursor = 0
+    marker = "AddReinforcementSquads(new List<SavedSquad>()"
+    while (position := method.find(marker, cursor)) >= 0:
+        opening = method.find("{", position + len(marker))
+        depth = 0
+        closing = None
+        for offset in range(opening, len(method)):
+            depth += (method[offset] == "{") - (method[offset] == "}")
+            if depth == 0:
+                closing = offset
+                break
+        if closing is None:
+            raise ValueError("Unity Neptune I source squad list is malformed")
+        specs = [(name, int(count), fewer == "true", more == "true")
+            for name, count, fewer, more in re.findall(
+                r"GetSquadByComposition\(this,\s*ConfigData\.ShipTypes\.(\w+),"
+                r"\s*(\d+)(?:,\s*(true|false))?(?:,\s*(true|false))?\)",
+                method[opening + 1:closing],
+            )]
+        call_end = method.find(");", closing)
+        if not specs or call_end < 0:
+            raise ValueError("Unity Neptune I source reinforcement call is incomplete")
+        routes = _source_two_route_arguments(method[closing + 1:call_end])
+        route = re.fullmatch(
+            r"miningAsteroids\[(\d+)\]\.transform\.localPosition", routes[0],
+        )
+        if (route is None or routes[1] != "Vector2.zero" or
+                int(route.group(1)) not in positions):
+            raise ValueError("Unity Neptune I source reinforcement route changed")
+        specs_by_group.append((specs, positions[int(route.group(1))]))
+        cursor = closing + 1
+    if len(specs_by_group) != 5:
+        raise ValueError("Unity Neptune I must define five physical Bee deployment groups")
+
+    selected, waves = set(), []
+    for specs, spawn in specs_by_group:
+        ids = _source_saved_squad_selection(
+            scene, 3 - player_side, specs, selected,
+        )
+        selected.update(ids)
+        waves.append({
+            "after_seconds": 0.1,
+            "saved_squad_ids": ids,
+            "spawn": spawn,
+            "entry": [0.0, 0.0],
+        })
+    return waves
+
+
 def _source_neptune_production_waves(scene: dict, player_side: int) -> list[dict]:
     """Translate Neptune II's timed physical SavedSquad arrivals."""
     source_file = (Path(__file__).resolve().parents[2] /
@@ -3184,6 +3258,9 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
         )
         kind = "neptune_pressing_forward"
     elif mission_id == 4:
+        dialogue["reinforcements"] = _source_neptune_seize_waves(
+            scene, player_side,
+        )
         kind = "neptune_seize_means"
     elif mission_id == 5:
         # Neptune II opens a player-activated retreat zone after its real
