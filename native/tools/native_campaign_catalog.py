@@ -345,6 +345,34 @@ def load_pluto_bluer_pastures_contract() -> tuple[
     )
 
 
+def load_neptune_pressing_forward_wave() -> tuple[int, ...]:
+    """Read Neptune III's source-ordered deployed Bee squad classes."""
+    root = Path(__file__).resolve().parents[2]
+    setup_path = root / "Scripts/Levels/Neptune3PressingForward.cs"
+    type_path = root / "Scripts/ConfigData.Types.cs"
+    try:
+        setup = setup_path.read_text(encoding="utf-8")
+        type_source = type_path.read_text(encoding="utf-8")
+    except OSError as error:
+        raise ValueError("cannot read Neptune III reinforcement data") from error
+    method = _csharp_method_body(setup, "Neptune3PressingForwardCampaign")
+    wave = re.search(
+        r"AddReinforcementSquads\s*\(\s*new\s+List<SavedSquad>\s*\(\s*\)\s*\{"
+        r"(.*?)\}", method, re.S,
+    )
+    if wave is None:
+        raise ValueError("Neptune III source reinforcement wave is missing")
+    names = re.findall(
+        r"GetSquadByComposition\s*\(\s*this\s*,\s*"
+        r"ConfigData\.ShipTypes\.(\w+)\s*,\s*\d+",
+        wave.group(1),
+    )
+    ship_types = _unity_ship_type_ids(type_source)
+    if len(names) != 6 or any(name not in ship_types for name in names):
+        raise ValueError("Neptune III source reinforcement composition is incomplete")
+    return tuple(ship_types[name] for name in names)
+
+
 def load_titania_beenoculars_waves() -> tuple[
     tuple[int, ...], dict[int, tuple[int, ...]], tuple[float, float]
 ]:

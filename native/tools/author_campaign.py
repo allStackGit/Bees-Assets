@@ -36,6 +36,7 @@ from native_campaign_catalog import (
     load_pluto_reinforcement_wave,
     load_pluto_pushback_wave,
     load_pluto_bluer_pastures_contract,
+    load_neptune_pressing_forward_wave,
     load_titania_beenoculars_waves,
 )
 
@@ -1570,8 +1571,27 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
             # This authored story accompanies ordinary original elimination.
             # Its Factory dialogue choice is resolved after the native
             # launcher restores actual purchased/lost persistent FleetShips.
+            source_roster = load_neptune_pressing_forward_wave()
+            bee_side = 3 - args.player_side
+            source_squads = {
+                squad["item_id"]: squad for squad in scene.get("squads", [])
+                if isinstance(squad, dict) and
+                type(squad.get("item_id")) is int
+            }
+            source_ships = {
+                ship["entity_id"]: ship for ship in scene.get("ships", [])
+                if isinstance(ship, dict) and
+                type(ship.get("entity_id")) is int
+            }
+            bee_squad_ids = [squad["item_id"] for squad in source_squads.values()
+                             if squad.get("side") == bee_side]
+            actual_roster = source_wave_types(
+                {"squad_item_ids": bee_squad_ids}, source_squads, source_ships,
+                bee_side,
+            )
             if (scene.get("native_game_schema") != 1 or
                     scene.get("human_side") != args.player_side or
+                    not source_types_in_order(actual_roster, source_roster) or
                     any(level.get(name) is not None for name in
                         ("survival", "demolition", "escort", "extraction")) or
                     level.get("campaign_dialogue") is not None):
