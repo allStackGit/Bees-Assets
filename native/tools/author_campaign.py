@@ -1027,6 +1027,19 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
         story: list(source_shop_awards.get(index - 1, ()))
         for index, (_, story, _) in enumerate(ORIGINAL_CAMPAIGN_LEVELS, 1)
     }
+    if args.original_campaign:
+        # These source endings add unassigned FleetShip reserves. Their exact
+        # counts and types are fully represented in the ending methods, so
+        # keep them source-authored instead of requiring duplicate CLI data.
+        for index, story in mission_stories.items():
+            if story not in ("pluto_pushback", "neptune_seize_means"):
+                continue
+            if any(grant[0] == index for grant in args.victory_grant):
+                continue
+            args.victory_grant.extend(
+                (index, kind, count, 0)
+                for kind, count in story_fleet_awards[story].items()
+            )
     explicit_codex = {}
     for index, kind, condition in args.mission_codex:
         explicit_codex.setdefault(index, []).append((kind, condition))
