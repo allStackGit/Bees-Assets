@@ -134,7 +134,6 @@ class ElasticActorSession(worker.ActorSession):
             "local_pressure": None, "local_reason": "initial worker calibration",
             "local_selected_rate": None, "local_selected_count": None,
             "local_axis": None, "local_choices": {},
-            "local_pass": 0, "cpu_profiles": None, "cpu_profile_index": 0,
             "global_axis_index":0,"global_best":None,
         }
 
@@ -1445,13 +1444,10 @@ class ElasticActorSession(worker.ActorSession):
                 and self._local_inference is None and (self._effective_actor_cpus or 1)>1):
             axes.append("inference_threads")
         axes.append("environments")
-        # Revisit the coupled compute allocation, not unrelated transport
-        # knobs, after the first pass.
-        if capacity["local_pass"]==0:
-            if self._allocation_upload_limit>1:
-                axes.append("upload_lanes")
-            if self._local_inference is None:
-                axes.append("gather_window")
+        if self._allocation_upload_limit>1:
+            axes.append("upload_lanes")
+        if self._local_inference is None:
+            axes.append("gather_window")
         if capacity["local_axis"] is None:
             capacity["local_axis"]=axes[0]
         axis=capacity["local_axis"]
@@ -1494,7 +1490,7 @@ class ElasticActorSession(worker.ActorSession):
                             best_count=retained,best_rate=None,rates={},
                             direction=1,sample=None,completion_seen=None,
                             other_topology=None,trial_started=None)
-            capacity["retry_at"]=now+30+(self.actor_id%16)*10
+            capacity["retry_at"]=now+1800+(self.actor_id%16)*10
             print(f"[Bees remote capacity] local discovery finished: {reason}; "
                   f"choices={choices}",flush=True)
 
@@ -1721,7 +1717,11 @@ class ElasticActorSession(worker.ActorSession):
             # can refine their allocation before this machine's next axis.
             # Keep the incumbent serving training between coordinate probes.
             # The measured deficit and resize/warmup time set the cooldown.
-            delay=capacity.pop("probe_retry_delay",1800)
+            from bees_capacity_search import trial_retry_delay
+            started=capacity.pop("probe_started",None)
+            delay=capacity.pop("probe_retry_delay",None)
+            if delay is None:
+                delay=trial_retry_delay(1.,0.,now-started) if started is not None else 1800
             capacity.update(retry_at=now+delay,sample=None,peak_memory=0,
                             global_axis_index=next_index,global_best=None,best_rate=None,
                             direction=capacity.get("next_direction",1),other_topology=None,completion_seen=None,rates={})
@@ -1873,7 +1873,8 @@ class ElasticActorSession(worker.ActorSession):
         capacity["granted"] = True
         if capacity.get("trial_started") is None:
             capacity["trial_started"] = now
-        if now-capacity["trial_started"]>900:
+        if (now-capacity["trial_started"]>900 or
+                capacity.get("probe_started") is not None and now-capacity["probe_started"]>240):
             settle(capacity["global_best"], "capacity comparison exceeded its measurement window",advance=True)
             return
         if self._resize_failed_target == desired:

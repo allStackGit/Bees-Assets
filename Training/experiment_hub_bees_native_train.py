@@ -2802,13 +2802,21 @@ def main():
                          best_rate=None,best_count=None,rates={},reason="resize rejected")
             return
         if state["restore_count"] is not None:
-            incumbent=state.pop("restore_count")
-            state["restore_count"]=None
+            incumbent=state["restore_count"]
+            state.update(restore_count=None,planned_targets=None,transition_started=None)
             if incumbent<count or (incumbent>count and
                     (incumbent-count)*estimated_cost<=ram_room and
                     vram_ratio is not None and vram_ratio<0.90):
                 set_count(incumbent,"restore incumbent after context change")
                 return
+        probe_started=state["probe_started"]
+        if probe_started is not None and now-probe_started>240 and state["best_count"] is not None:
+            delay=trial_retry_delay(1.,0.,now-probe_started)
+            state.update(settled=True,retry_at=now+delay,probe_started=None,
+                         next_direction=-state["direction"],reason="population trial timed out")
+            gpu_trial["retry_at"]=max(gpu_trial["retry_at"],now+delay)
+            set_count(state["best_count"],"restore incumbent after inconclusive trial")
+            return
         if state["planned_targets"] is not None:
             advance_transition()
             return
@@ -2907,7 +2915,7 @@ def main():
                 # optimizer search merely because a backlog ended the screen.
                 rates = state["bootstrap_rates"]
                 if rates:
-                    best = best_population(rates)
+                    best = qualified_population(rates)
                     if best<count:
                         set_count(best,"retain measured supply baseline before optimizer search")
                 log("[Bees adaptive collectors] supply screen complete; switch to optimizer throughput objective.",flush=True)
@@ -2940,7 +2948,6 @@ def main():
                 return
             rates[count]=sum(samples_at_count[-2:])/2
             rate=rates[count]
-            best=best_population(rates)
             peak=state["peak_ratio"]
             peak_vram=state["peak_vram"]
             room=int(max(0,min(ram_room,ram_budget-peak*memory_limit))/estimated_cost)
@@ -3085,9 +3092,11 @@ def main():
             duration=max(elapsed,now-(state["probe_started"] or now))
             delay=trial_retry_delay(reference,rate,elapsed,
                                     overhead=max(60,duration-elapsed+30))
-            state.update(settled=True,retry_at=now+delay,probe_started=None,
+            state.update(settled=True,retry_at=now+delay+(300 if overflow_route is not None else 0),
+                         probe_started=None,
                          next_direction=state["direction"] if best_count==count else -state["direction"],
                          reason="measured neighboring populations exhausted")
+            gpu_trial["retry_at"]=max(gpu_trial["retry_at"],now+delay)
             log(f"[Bees adaptive collectors] paired trial {rate/reference:.1%} of incumbent; "
                 f"retain {best_count} players, next probe in {delay/60:.1f} minutes.",flush=True)
             set_count(best_count,"retain qualified incumbent")
@@ -3200,7 +3209,7 @@ def main():
         if state["settled"]:
             if now<state["retry_at"]:
                 return
-            state.update(settled=False,sample=None,trial_started=now,
+            state.update(settled=False,sample=None,trial_started=now,probe_started=None,
                          deadline=now+30,population=population,recheck_rate=None,
                          best_count=state["count"],best_rate=None,best_cost=None,
                          rates={},reason=None)
@@ -3210,10 +3219,15 @@ def main():
             return
         if state["trial_started"] is None:
             state["trial_started"]=now
-        if now-state["trial_started"]>900:
+        probe_started=state.get("probe_started")
+        if (now-state["trial_started"]>900 or
+                probe_started is not None and now-probe_started>240):
+            delay=(trial_retry_delay(1.,0.,now-probe_started)
+                   if probe_started is not None else 1800)
             route(state["best_count"],"insufficient completed PPO evidence for GPU placement")
-            state.update(settled=True,retry_at=now+1800,trial_started=None,
-                         reason="insufficient completed optimizer evidence")
+            state.update(settled=True,retry_at=now+delay,trial_started=None,
+                         probe_started=None,reason="insufficient completed optimizer evidence")
+            adaptive_state["retry_at"]=max(adaptive_state["retry_at"],now+delay)
             return
         ppo=progress._live_sample("ppo-live")
         if ppo is None or ppo["sampled_monotonic"]<=state["deadline"]:
@@ -3367,7 +3381,7 @@ def main():
                 return
         if state["count"]!=best_count:
             route(best_count,"retain qualified GPU placement")
-        state.update(settled=True,retry_at=now+delay,
+        state.update(settled=True,retry_at=now+delay+300,probe_started=None,
                      reason="measured neighboring GPU routes exhausted")
         # Keep the other coordinate at the incumbent while this trial repays
         # its estimated opportunity cost.
@@ -3445,7 +3459,12 @@ def main():
                 bootstrap_sample=None,bootstrap_rates={},bootstrap_rate_windows={},bootstrap_finished=False,
                 bootstrap_route_rates={},bootstrap_route_finished=False)
             adaptive_state.pop("bootstrap_backlog_at",None)
-            gpu_trial.update(settled=True,best_count=gpu_trial["count"],
+            if (overflow_route is not None and not gpu_trial["settled"]
+                    and gpu_trial["best_count"]!=gpu_trial["count"]
+                    and gpu_route_memory_safe(gpu_trial["best_count"],gpu_route_memory())):
+                set_gpu_route(gpu_trial["best_count"],"restore GPU incumbent after context change")
+                adaptive_state["measured_route"]=gpu_trial["count"]
+            gpu_trial.update(settled=True,best_count=gpu_trial["count"],probe_started=None,
                 best_rate=None,best_cost=None,rates={},sample=None,
                 retry_at=max(gpu_trial["retry_at"],now+1800) if known else 0.0,
                 population=None,reason=None,recheck_rate=None)
