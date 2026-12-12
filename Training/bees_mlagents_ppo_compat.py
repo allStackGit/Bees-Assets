@@ -940,10 +940,11 @@ def _masked_action_log_probs_and_entropy(action_model, actions, dists, masks,
     return action_log_probs, entropy_sum
 
 
-def _poca_entropy_statistics(entropy, masks):
-    """Reduce detached entropy columns with the same row mass as PPO."""
+def _poca_entropy_statistics(entropy, masks, *, include_objective=False):
+    """Reduce detached statistics and optionally share the objective row mass."""
     from mlagents.torch_utils import torch
 
+    original_masks = masks
     values = entropy[:, 1:].detach()
     sample_weights = getattr(_POLICY_DIMENSION_MASK_STATE, "sample_weights", None)
     if sample_weights is not None and sample_weights.shape[0] == masks.shape[0]:
@@ -952,8 +953,21 @@ def _poca_entropy_statistics(entropy, masks):
     mass = getattr(_POLICY_DIMENSION_MASK_STATE, "global_mean_mass", None)
     if mass is None:
         mass = masks.sum(dtype=torch.float32)
-    return tuple(((values * masks.unsqueeze(1)).sum(dim=0) /
-                  torch.clamp(mass, min=1.0)).unbind())
+    denominator = torch.clamp(mass, min=1.0)
+    stats = tuple(((values * masks.unsqueeze(1)).sum(dim=0) /
+                   denominator).unbind())
+    if not include_objective:
+        return stats
+    # Match weighted_masked_mean's ordinary FP32 row-vector path exactly.
+    # Reporting stays detached; only the objective column receives gradients.
+    if (entropy.dtype == torch.float32 and masks.ndim == 1
+            and masks.numel() == entropy.shape[0]
+            and masks.dtype in (torch.bool, torch.float32)):
+        mean = (entropy[:, 0] * masks).sum() / denominator
+    else:
+        from mlagents.trainers.torch_entities.utils import ModelUtils
+        mean = ModelUtils.masked_mean(entropy[:, 0], original_masks)
+    return mean, stats
 
 
 def _poca_entropy_stat_dict(stats, *, clone=False, scalar=False):
@@ -15849,11 +15863,12 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     loss_masks,
                     decay_eps,
                 )
-                entropy_stats = _poca_entropy_statistics(entropy, loss_masks)
+                entropy_mean, entropy_stats = _poca_entropy_statistics(
+                    entropy, loss_masks, include_objective=True)
                 loss = (
                     policy_loss
                     + 0.5 * (value_loss + 0.5 * baseline_loss)
-                    - _entropy_loss_scale(decay_bet) * ModelUtils.masked_mean(entropy[:, 0], loss_masks)
+                    - _entropy_loss_scale(decay_bet) * entropy_mean
                 )
             else:
                 policy_loss = value_loss.detach().new_zeros(())

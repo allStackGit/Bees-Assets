@@ -89,6 +89,7 @@ class LocalInferencePool:
         self.overflow_fraction = 0.0
         self.owner_samples = {}
         self.owner_rates = {}
+        self.owner_admission = {}
         self.owner_latencies = {}
         self.routed_agents = 0
         self.overflow_agents = 0
@@ -161,15 +162,23 @@ class LocalInferencePool:
                         self.owner_samples[name] = sample
                         base = previous if previous is not None else (0,0,0,0,0)
                         agents,seconds,requests,refusals = (sample[i]-base[i] for i in range(1,5))
-                        if agents>0 and seconds>0 and requests>0 and refusals>=0:
-                            rate = agents/seconds
-                            # Account for refusals without pretending they
-                            # represent completed inference service.
-                            rate *= requests/(requests+refusals)
-                            old = self.owner_rates.get(name,rate)
-                            self.owner_rates[name] = 0.7*old+0.3*rate
+                        if min(agents,seconds,requests,refusals)<0:
+                            # Owner restarted: cumulative counters have a
+                            # new origin. Discard the previous service estimate.
+                            self.owner_rates.pop(name,None)
+                            self.owner_admission.pop(name,None)
+                            self.owner_latencies.pop(name,None)
+                        else:
+                            if requests+refusals>0:
+                                admitted = requests/(requests+refusals)
+                                old = self.owner_admission.get(name,admitted)
+                                self.owner_admission[name] = 0.7*old+0.3*admitted
+                            if agents>0 and seconds>0 and requests>0:
+                                rate = agents/seconds
+                                old = self.owner_rates.get(name,rate)
+                                self.owner_rates[name] = 0.7*old+0.3*rate
                     if name in self.owner_rates:
-                        rates[name] = self.owner_rates[name]
+                        rates[name] = self.owner_rates[name]*self.owner_admission.get(name,1.0)
                     pressure[name] = max(0,min(64,int(row.get("queue_depth",0))))
                 except (OSError,ValueError,KeyError,TypeError,OverflowError):
                     pass
@@ -181,7 +190,10 @@ class LocalInferencePool:
                 target = secondary/max(1.0,primary+secondary)
                 target = max(0.05,min(0.80,target))
             else:
-                target = 0.25
+                # Refusal-only windows still carry evidence before the
+                # borrower has ever completed a cohort. Keep a small
+                # exploration budget without routing at the cold-start rate.
+                target = max(0.05,0.25*self.owner_admission.get("secondary",1.0))
             self.overflow_fraction = min(cap,target)
 
     def _overflow_priority_available(self):
@@ -251,8 +263,10 @@ class LocalInferencePool:
                     primary_rows += rows
                 else:
                     secondary_rows += rows
-        primary_rate = max(1., self.owner_rates.get("primary", 1.))
-        secondary_rate = max(1., self.owner_rates.get("secondary", primary_rate))
+        primary_rate = max(1., self.owner_rates.get("primary", 1.)
+                           *self.owner_admission.get("primary",1.0))
+        secondary_rate = max(1., self.owner_rates.get("secondary", primary_rate)
+                             *self.owner_admission.get("secondary",1.0))
         selected = []
         # Account for the other requests in this wave as primary work
         # until their individual routing decision proves otherwise.
@@ -2313,13 +2327,13 @@ def run_local_inference_owner(directory: Path) -> int:
             stage_cpu=time.thread_time()
             offset=0
             replies=[]
+            dma_rows=staged_rows=0
             for steps,_,result in group:
                 end=offset+len(steps)
                 if isinstance(output,tuple) and output[0]=="direct-shared-action-rows":
                     _,c,d=output
                     value=("shared-action-rows",c,d)
-                    add_stage(direct_action_dma_rows=len(steps),
-                              direct_action_dma_bytes=len(steps)*56*4)
+                    dma_rows+=len(steps)
                 elif isinstance(output,tuple) and output[0]=="action-rows":
                     _,c,d,array=output
                     rows=array[offset:end]
@@ -2329,7 +2343,7 @@ def run_local_inference_owner(directory: Path) -> int:
                             raise ValueError("Shared arena action ABI differs.")
                         shared = action_mappings.write_packed(steps, rows)
                     if shared:
-                        add_stage(staged_shared_action_rows=len(steps))
+                        staged_rows+=len(steps)
                         # The numerical policy result is already in the
                         # arena's final mapping. Return completion only.
                         value = ("shared-action-rows", c, d)
@@ -2366,7 +2380,10 @@ def run_local_inference_owner(directory: Path) -> int:
                 memory.notify()
             changed_mappings.clear()
             respond_completed(replies)
-            add_stage(reply_split_cpu_seconds=time.thread_time()-stage_cpu)
+            add_stage(reply_split_cpu_seconds=time.thread_time()-stage_cpu,
+                      direct_action_dma_rows=dma_rows,
+                      direct_action_dma_bytes=dma_rows*56*4,
+                      staged_shared_action_rows=staged_rows)
             account(1,len(group),count,0,started,time.perf_counter())
         except Exception as exc:
             for _,_,result in group:
@@ -2384,6 +2401,7 @@ def run_local_inference_owner(directory: Path) -> int:
         # Check each outstanding stream once; an unrelated slow stream
         # cannot prevent the release of a completed execution slot.
         while active:
+            completed = False
             for ticket,(group,count,output,started,submitted,retained,input_slot,graph_key,lane) in tuple(active.items()):
                 if not output.ready():
                     continue
@@ -2393,6 +2411,10 @@ def run_local_inference_owner(directory: Path) -> int:
                           completion_queue_wait_wall_seconds=0.0,
                           completion_queue_wait_count=1)
                 deliver(group,count,output,started,submitted)
+                completed = True
+            # Retire all completed lanes in one pass, rather than querying
+            # the same unfinished HIP events again for every completion.
+            if completed:
                 return True
             if not wait:
                 break
