@@ -819,6 +819,34 @@ def _source_pluto_pushback_wave(scene: dict, player_side: int) -> list[dict]:
              "saved_squad_ids": selected, "spawn": spawn, "entry": home}]
 
 
+def _source_two_route_arguments(tail: str) -> tuple[str, str]:
+    """Split the final two Unity method arguments without splitting Vector2s."""
+    if not tail.lstrip().startswith(","):
+        raise ValueError("Unity reinforcement call has no authored route arguments")
+    arguments = []
+    start = tail.index(",") + 1
+    parens = brackets = 0
+    for index in range(start, len(tail)):
+        character = tail[index]
+        if character == "(":
+            parens += 1
+        elif character == ")":
+            parens -= 1
+        elif character == "[":
+            brackets += 1
+        elif character == "]":
+            brackets -= 1
+        elif character == "," and parens == 0 and brackets == 0:
+            arguments.append(tail[start:index].strip())
+            start = index + 1
+        if parens < 0 or brackets < 0:
+            raise ValueError("Unity reinforcement route expression is unbalanced")
+    arguments.append(tail[start:].strip())
+    if parens != 0 or brackets != 0 or len(arguments) != 2 or any(not row for row in arguments):
+        raise ValueError("Unity reinforcement call needs exactly two source route arguments")
+    return arguments[0], arguments[1]
+
+
 def _source_pluto_evacuation_waves(scene: dict, player_side: int) -> list[dict]:
     """Translate Pluto IV's four source timers and SavedSquad selections."""
     source_file = (Path(__file__).resolve().parents[2] /
@@ -849,7 +877,11 @@ def _source_pluto_evacuation_waves(scene: dict, player_side: int) -> list[dict]:
                 r"\s*(\d+)(?:,\s*(true|false))?(?:,\s*(true|false))?\)",
                 method[opening + 1:closing],
             )]
-        calls.append(specs)
+        call_end = method.find(");", closing)
+        if call_end < 0:
+            raise ValueError("Unity Pluto IV reinforcement call is incomplete")
+        routes = _source_two_route_arguments(method[closing + 1:call_end])
+        calls.append((specs, routes))
         cursor = closing + 1
     first_specs = [(name, int(count), fewer == "true", more == "true")
         for name, count, fewer, more in re.findall(
@@ -857,16 +889,6 @@ def _source_pluto_evacuation_waves(scene: dict, player_side: int) -> list[dict]:
             r"\s*(\d+)(?:,\s*(true|false))?(?:,\s*(true|false))?\)",
             method[method.find("firstSquads.AddRange("):method.find("AddReinforcementSquads(firstSquads,")],
         )]
-    expected = [
-        [("Honeybee", 2, True, True), ("Wasp", 4, True, True)],
-        [("Honeybee", 2, True, True), ("Wasp", 4, True, False),
-         ("Hornet", 4, True, True)],
-        [("Honeybee", 2, True, True), ("Honeybee", 2, True, True),
-         ("Wasp", 4, True, True), ("Hornet", 4, True, True),
-         ("Hornet", 4, True, True), ("YellowJacket", 4, True, True)],
-        [("Honeybee", 2, True, True), ("YellowJacket", 4, True, True),
-         ("Leafcutter", 2, True, True), ("Leafcutter", 2, True, True)],
-    ]
     timer_values = [
         (int(name), float(value)) for name, value in re.findall(
             r"ScaledTimer\s+wave([234])\s*=\s*new\s+ScaledTimer\s*\(\s*"
@@ -874,13 +896,13 @@ def _source_pluto_evacuation_waves(scene: dict, player_side: int) -> list[dict]:
             method,
         )
     ]
-    if (first_specs != expected[0] or calls != expected[1:] or len(calls) != 3 or
+    if (not first_specs or any(not specs for specs, _ in calls) or len(calls) != 3 or
             [name for name, _ in timer_values] != [2, 3, 4] or
             any(delay <= 0 for _, delay in timer_values) or
             [delay for _, delay in timer_values] != sorted(
                 delay for _, delay in timer_values
             ) or
-            method.count("StartingPositions[ConfigData.Configuration.AISide - 1] + new Vector2(0, 50)") != 2):
+            method.find("AddReinforcementSquads(firstSquads,") < 0):
         raise ValueError("Unity Pluto IV source wave composition or schedule changed")
     homes = scene.get("starting_positions")
     if not isinstance(homes, list) or len(homes) != 2:
@@ -893,20 +915,47 @@ def _source_pluto_evacuation_waves(scene: dict, player_side: int) -> list[dict]:
                 for value in home)):
         raise ValueError("Original Pluto IV needs a finite source Bee starting position")
     enemy_side = 3 - player_side
+    def resolve_route(expression: str) -> list[float]:
+        home_expression = "StartingPositions[ConfigData.Configuration.AISide - 1]"
+        if expression == home_expression:
+            return list(home)
+        offset_match = re.fullmatch(
+            re.escape(home_expression) +
+            r"\s*\+\s*new Vector2\(\s*(-?[0-9]+(?:\.[0-9]+)?)\s*,\s*"
+            r"(-?[0-9]+(?:\.[0-9]+)?)\s*\)", expression,
+        )
+        if offset_match:
+            return [home[0] + float(offset_match.group(1)),
+                    home[1] + float(offset_match.group(2))]
+        vector_match = re.fullmatch(
+            r"new Vector2\(\s*(-?[0-9]+(?:\.[0-9]+)?)\s*,\s*"
+            r"(-?[0-9]+(?:\.[0-9]+)?)\s*\)", expression,
+        )
+        if vector_match:
+            return [float(vector_match.group(1)), float(vector_match.group(2))]
+        raise ValueError("Unity Pluto IV reinforcement route is unsupported")
+
     veterans = _source_saved_squad_veterans(scene, enemy_side)
     first_composition = _source_saved_squad_selection(
         scene, enemy_side, first_specs, set(veterans),
     )
+    first_call = method.find("AddReinforcementSquads(firstSquads,")
+    first_call_end = method.find(");", first_call)
+    if first_call_end < 0:
+        raise ValueError("Unity Pluto IV first reinforcement call is incomplete")
+    first_routes = _source_two_route_arguments(
+        method[first_call + len("AddReinforcementSquads(firstSquads"):first_call_end]
+    )
     waves = [{"after_seconds": 0.1,
               "saved_squad_ids": veterans + first_composition,
-              "spawn": [home[0], home[1] + 50], "entry": home}]
-    for index, ((_, delay), (spawn, entry)) in enumerate(zip(timer_values, (
-            ([-295, -195], [-185, -170]),
-            ([395, 245], [180, 200]),
-            ([home[0], home[1] + 50], home))), start=1):
-        selected = _source_saved_squad_selection(scene, enemy_side, expected[index])
+              "spawn": resolve_route(first_routes[0]),
+              "entry": resolve_route(first_routes[1])}]
+    for index, ((_, delay), (specs, routes)) in enumerate(
+            zip(timer_values, calls), start=1):
+        selected = _source_saved_squad_selection(scene, enemy_side, specs)
         waves.append({"after_seconds": delay, "saved_squad_ids": selected,
-                      "spawn": spawn, "entry": entry})
+                      "spawn": resolve_route(routes[0]),
+                      "entry": resolve_route(routes[1])})
     return waves
 
 
