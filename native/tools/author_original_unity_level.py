@@ -3580,6 +3580,12 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
         dialogue["reinforcements"] = _source_uranus_new_threat_wave(
             scene, player_side,
         )
+        dialogue["scripted_queues"] = [{
+            "squad_item_id": barge_squads[0]["item_id"],
+            "repeat": False,
+            "activation": {"kind": "immediate"},
+            "orders": [{"kind": "move_to_point", "destination": [0.0, 0.0]}],
+        }]
         kind = "uranus_new_threat"
     elif mission_id == 3:
         protected = [ship.get("entity_id") for ship in scene.get("ships", [])

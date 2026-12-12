@@ -8,6 +8,7 @@ the campaign database. No Unity runtime capture is required.
 """
 
 import argparse
+import ast
 import copy
 from functools import lru_cache
 import importlib.util
@@ -75,6 +76,172 @@ def source_shooting_strategy_id(name: str) -> int:
     if name not in strategies:
         raise ValueError(f"Unity campaign saved squad has unknown shooting strategy {name!r}")
     return strategies[name]
+
+
+def uranus_three_barge_squad(save_directory: Path, scene: dict) -> dict:
+    """Materialize Uranus III's source-created persistent three-Barge squad."""
+    source = (ROOT / "Scripts/Levels/Level.Campaign.Uranus3.cs").read_text(
+        encoding="utf-8-sig",
+    )
+    add = re.findall(
+        r"CurrentShips\.AddShipsToFleet\(ConfigData\.ShipTypes\.Barge,\s*(\d+)\)",
+        source,
+    )
+    build = re.findall(
+        r"CurrentShips\.BuildNewSquad\([^;]*?Configuration\.HumanSide,\s*"
+        r"ShipTypes\.Barge,\s*(\d+)\s*\)", source, re.S,
+    )
+    if add != ["3"] or build != ["3"]:
+        raise ValueError("Unity Uranus III source must add and group exactly three Barges")
+    spawn = re.search(
+        r"SpawnShipsAndSquads\(\s*new List<SavedSquad>\(\)\s*\{\s*barges\s*\}\s*,"
+        r"\s*new Vector2\(\s*([\d.]+)\s*,\s*([\d.]+)\s*\)\s*,"
+        r"\s*Vector2\.zero\s*,\s*true\s*\)", source,
+    )
+    if spawn is None or [float(spawn.group(1)), float(spawn.group(2))] != [300.0, 300.0]:
+        raise ValueError("Unity Uranus III Barge spawn route changed")
+
+    gameplay = (ROOT / "Scripts/ConfigData.Gameplay.cs").read_text(
+        encoding="utf-8-sig",
+    )
+    ship_offset = re.search(
+        r"Vector2\s+ShipOffset\s*=\s*new Vector2\(\s*([\d.]+)\s*,\s*([\d.]+)\s*\)",
+        gameplay,
+    )
+    fox = re.search(r"const\s+float\s+FOX\s*=\s*([\d.]+)", gameplay)
+    foy = re.search(r"const\s+float\s+FOY\s*=\s*([\d.]+)", gameplay)
+    array = re.search(
+        r"GeneratedSquadFormationOffsets2x2Large\s*=\s*\{(.*?)\};",
+        gameplay, re.S,
+    )
+    if ship_offset is None or fox is None or foy is None or array is None:
+        raise ValueError("Unity Uranus III Barge formation source is unavailable")
+    constants = {"FOX": float(fox.group(1)), "FOY": float(foy.group(1))}
+
+    def evaluate(expression: str) -> float:
+        node = ast.parse(re.sub(r"(?<=\d)f\b", "", expression.strip()), mode="eval").body
+        def visit(item):
+            if isinstance(item, ast.Constant) and type(item.value) in (int, float):
+                return float(item.value)
+            if isinstance(item, ast.Name) and item.id in constants:
+                return constants[item.id]
+            if isinstance(item, ast.UnaryOp) and isinstance(item.op, (ast.UAdd, ast.USub)):
+                value = visit(item.operand)
+                return value if isinstance(item.op, ast.UAdd) else -value
+            if isinstance(item, ast.BinOp) and isinstance(item.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)):
+                left, right = visit(item.left), visit(item.right)
+                if isinstance(item.op, ast.Add): return left + right
+                if isinstance(item.op, ast.Sub): return left - right
+                if isinstance(item.op, ast.Mult): return left * right
+                if right != 0: return left / right
+            raise ValueError("Unity Uranus III Barge formation expression changed")
+        return visit(node)
+
+    formation = re.findall(
+        r"ShipOffset\s*\*\s*new Vector2\(\s*([^,]+)\s*,\s*([^)]+)\s*\)",
+        array.group(1),
+    )
+    if len(formation) < 3:
+        raise ValueError("Unity Uranus III Barge squad needs three source offsets")
+    offsets = [[float(ship_offset.group(1)) * evaluate(x) * 2.0,
+                float(ship_offset.group(2)) * evaluate(y) * 1.5]
+               for x, y in formation[:3]]
+
+    progress = json.loads(
+        (save_directory / "user_progress.json").read_text(encoding="utf-8-sig"),
+    )
+    frontier = progress.get("FleetId") if isinstance(progress, dict) else None
+    saved_frontier = progress.get("SavedSquadId") if isinstance(progress, dict) else None
+    number = progress.get("HumanCampaignSavedSquadNumber") if isinstance(progress, dict) else None
+    fleet_ids = [ship["fleet_ship_id"] for squad in scene["saved_squad_roster"]
+                 for ship in squad["ships"]]
+    saved_ids = [squad["saved_squad_id"] for squad in scene["saved_squad_roster"]]
+    if (type(frontier) is not int or not 0 <= frontier <= (1 << 63) - 4 or
+            frontier < max(fleet_ids, default=-1) or
+            type(saved_frontier) is not int or
+            not 0 <= saved_frontier <= (1 << 63) - 3 or
+            saved_frontier + 1 < max(saved_ids, default=0) or
+            type(number) is not int or not 0 <= number < (1 << 31) - 1):
+        raise ValueError("Unity Uranus III campaign identity frontiers are invalid")
+    saved_id = saved_frontier + 2  # Unity ID plus schema-73 native offset.
+    if saved_id in saved_ids:
+        raise ValueError("Unity Uranus III Barge SavedSquad ID is already in use")
+    hulls = json.loads(
+        (ROOT / "native/assets/unity-freeplay-hulls.json").read_text(encoding="utf-8"),
+    )["ships"]
+    barge = next((row for row in hulls if row.get("ship_type") == 0), None)
+    if not isinstance(barge, dict) or type(barge.get("max_health")) is not int:
+        raise ValueError("Native source Barge hull contract is unavailable")
+    ships = [{
+        "fleet_ship_id": frontier + index + 1,
+        "ship_type": 0,
+        "is_dead": False,
+        "health": barge["max_health"],
+        "max_health": barge["max_health"],
+        "offset": offset,
+    } for index, offset in enumerate(offsets)]
+    squad = {
+        "saved_squad_id": saved_id,
+        "saved_squad_order": max((row["saved_squad_order"]
+                                   for row in scene["saved_squad_roster"]),
+                                  default=-1) + 1,
+        "side": scene["human_side"],
+        "battles_fought": 0,
+        "name": f"Squad #{number}",
+        "shooting_strategy": "First Seen",
+        "cease_fire": False,
+        "should_chase": False,
+        "is_matching_speed": False,
+        "has_custom_color": False,
+        "is_loaded_into_level": False,
+        "ships": ships,
+    }
+    scene["saved_squad_roster"].append(squad)
+    scene["source_uranus_barge_saved_squad_id"] = saved_id
+    return squad
+
+
+def uranus_three_hornet_fallback_positions() -> list[list[float]]:
+    """Place Uranus III's source two-Hornet fallback when no Bee squads start."""
+    source = (ROOT / "Scripts/Levels/Level.Campaign.Uranus3.cs").read_text(
+        encoding="utf-8-sig",
+    )
+    if (re.findall(
+            r"CurrentShips\.AddShipsToFleet\(ConfigData\.ShipTypes\.Hornet,\s*(\d+)\)",
+            source) != ["2"] or
+            re.search(r"BuildNewSquad\([^;]*?ShipTypes\.Hornet,\s*2\s*\)",
+                      source, re.S) is None or
+            re.search(
+                r"GetSquadByComposition\(this,\s*ConfigData\.ShipTypes\.Hornet,"
+                r"\s*2,\s*true,\s*true\).*?new Vector2\(250,\s*250\),\s*Vector2\.zero",
+                source, re.S,
+            ) is None):
+        raise ValueError("Unity Uranus III source Hornet fallback changed")
+    gameplay = (ROOT / "Scripts/ConfigData.Gameplay.cs").read_text(
+        encoding="utf-8-sig",
+    )
+    if re.search(
+            r"GeneratedSquadFormationOffsets2x2\s*=\s*\{\s*"
+            r"ShipOffset\s*\*\s*new Vector2\(\s*-FOX\s*\*\s*\.5f?,\s*"
+            r"\.5f?\s*\*\s*FOY\s*\)\s*,\s*"
+            r"ShipOffset\s*\*\s*new Vector2\(\s*FOX\s*\*\s*\.5f?,\s*"
+            r"\.5f?\s*\*\s*FOY\s*\)", gameplay,
+    ) is None:
+        raise ValueError("Unity Uranus III Hornet formation source changed")
+    offset = re.search(
+        r"Vector2\s+ShipOffset\s*=\s*new Vector2\(\s*([\d.]+)\s*,\s*([\d.]+)\s*\)",
+        gameplay,
+    )
+    fox = re.search(r"const\s+float\s+FOX\s*=\s*([\d.]+)", gameplay)
+    foy = re.search(r"const\s+float\s+FOY\s*=\s*([\d.]+)", gameplay)
+    if offset is None or fox is None or foy is None:
+        raise ValueError("Unity Uranus III Hornet formation constants are unavailable")
+    spawn = [250.0, 250.0]
+    x, y = float(offset.group(1)), float(offset.group(2))
+    fox, foy = float(fox.group(1)), float(foy.group(1))
+    return [[spawn[0] + sign * x * fox * 0.5 * 2.0,
+             spawn[1] + y * foy * 0.5 * 1.5]
+            for sign in (-1.0, 1.0)]
 
 
 def apply_source_level_options(scene: dict, mission_id: int) -> None:
@@ -347,6 +514,12 @@ def author_human_campaign_fleet(output: Path, source_run: Path, seed: int,
                     group["spawn"][axis] + member["offset"][axis]
                     for axis in (0, 1)
                 ])
+    if mission["id"] == 11 and not source_enemy_groups:
+        hornet = types.get("Hornet")
+        if hornet is None:
+            raise ValueError("Native Uranus III source has no Hornet hull")
+        enemy_counts_by_type[hornet] = 2
+        enemy_positions_by_type[hornet] = uranus_three_hornet_fallback_positions()
     titanian_centers = None
     if mission["id"] == 8:
         maps = json.loads(MAPS.read_text(encoding="utf-8"))
@@ -370,8 +543,10 @@ def author_human_campaign_fleet(output: Path, source_run: Path, seed: int,
                 raise ValueError("source campaign saved squad has an unknown native ship class")
             counts_by_type[kind] = counts_by_type.get(kind, 0) + 1
             positions_by_type.setdefault(kind, []).append([
-                (titanian_centers[saved_index][axis] if titanian_centers is not None else
-                 source_context["starting_positions"][source_context["human_side"] - 1][axis])
+                ((titanian_centers[saved_index][axis] if titanian_centers is not None else
+                  [300.0, 300.0][axis] if saved.get("saved_squad_id") ==
+                  source_context.get("source_uranus_barge_saved_squad_id") else
+                  source_context["starting_positions"][source_context["human_side"] - 1][axis]))
                 + member["offset"][axis] for axis in (0, 1)
             ])
     if not selected:
@@ -477,6 +652,7 @@ def author_human_campaign_fleet(output: Path, source_run: Path, seed: int,
         human_side = source_context["human_side"]
         bee_request = (",".join(requested) if human_side == 1 else
                        ",".join(enemy_requested) if source_enemy_groups else
+                       ",".join(enemy_requested) if mission["id"] == 11 else
                        f"{types['Honeybee']}:1")
         human_request = (",".join(requested) if human_side == 2 else
                          f"{types['Gunship']}:1")
@@ -510,7 +686,8 @@ def author_human_campaign_fleet(output: Path, source_run: Path, seed: int,
                 "--extraction-layer", "20", "--retreat-on-exit",
             ])
         args = battle.battle_parser().parse_args(arguments)
-        args.bees = args.bees if human_side == 1 or source_enemy_groups else []
+        args.bees = args.bees if (human_side == 1 or source_enemy_groups or
+                                  mission["id"] == 11) else []
         args.humans = args.humans if human_side == 2 else []
         args.allow_campaign_empty_side = True
         args.ship_identity_base = 1_000_000
@@ -519,7 +696,7 @@ def author_human_campaign_fleet(output: Path, source_run: Path, seed: int,
         args.authored_ship_positions = {
             source_context["human_side"]: positions_by_type,
         }
-        if source_enemy_groups:
+        if source_enemy_groups or mission["id"] == 11:
             args.authored_ship_positions[3 - human_side] = enemy_positions_by_type
         if mining_positions:
             args.mining_asteroids = mining_positions
@@ -542,11 +719,8 @@ def author_human_campaign_fleet(output: Path, source_run: Path, seed: int,
         # The source missions run the Bee HiveMind for their reinforcement
         # fleets; native campaign scenes must activate that same controller.
         scene["activate_hivemind"] = True
-    elif mission["id"] == 10:
-        # Uranus II starts the HiveMind after the Carrier briefing gate.
-        scene["activate_hivemind"] = False
-    elif mission["id"] == 9:
-        # Uranus I starts the HiveMind only after the Carrier briefing gate.
+    elif mission["id"] in (9, 10, 11):
+        # Uranus missions start the HiveMind only after their Carrier gate.
         scene["activate_hivemind"] = False
 
     remaining_by_type = {
@@ -581,8 +755,7 @@ def author_human_campaign_fleet(output: Path, source_run: Path, seed: int,
         objective_squad["can_accept_input"] = False
         authored = [squad for squad in authored
                     if objective_ship["entity_id"] not in squad["members"]]
-    next_squad_id = max((squad["item_id"] for squad in scene["squads"]
-                         if squad["side"] == source_context["human_side"]),
+    next_squad_id = max((squad["item_id"] for squad in scene["squads"]),
                         default=0) + 1
     output_squads = []
     for index, saved in enumerate(selected):
@@ -647,8 +820,9 @@ def author_human_campaign_fleet(output: Path, source_run: Path, seed: int,
                            if squad["side"] == enemy_side]
         if not enemy_templates:
             raise ValueError("native Uranus I author created no Bee squad template")
-        next_squad_id = max((squad["item_id"] for squad in scene["squads"]),
-                            default=0) + 1
+        next_squad_id = max(next_squad_id,
+                            max((squad["item_id"] for squad in scene["squads"]),
+                                default=0) + 1)
         template = enemy_templates[0]
         for group in source_enemy_groups:
             for saved_id in group["saved_squad_ids"]:
@@ -690,6 +864,27 @@ def author_human_campaign_fleet(output: Path, source_run: Path, seed: int,
                 output_squads.append(squad)
         if any(enemy_by_type.values()):
             raise ValueError("native Uranus I author left unassigned source Bee ships")
+    elif mission["id"] == 11:
+        # Level.Uranus3ANewThreat creates and deploys two Hornets when no Bee
+        # squads are initially present. Preserve that real fallback fleet.
+        for template in scene["squads"]:
+            if template["side"] != 3 - source_context["human_side"]:
+                continue
+            squad = copy.deepcopy(template)
+            squad.update({
+                "item_id": next_squad_id,
+                "user_controlled": False,
+                "can_accept_input": False,
+            })
+            next_squad_id += 1
+            squad.pop("saved_squad_id", None)
+            for ship_id in squad["members"]:
+                ship = next(ship for ship in scene["ships"]
+                            if ship["entity_id"] == ship_id)
+                ship["persistent_fleet"] = False
+                ship.pop("fleet_ship_id", None)
+                ship["user_controlled"] = False
+            output_squads.append(squad)
     scene["squads"] = output_squads
     scene["level_name"] = mission["name"]
     scene["music_location"] = scene["map_background"]
@@ -783,7 +978,7 @@ def campaign_inputs(save_directory: Path, map_index: int, mission_id: int = 0,
         )
         if len(selected_ids) != 4:
             raise ValueError("Unity Pluto II needs its two Scout and two Gunship squads in the save")
-    elif mission_id in (2, 3, 4, 5, 6, 7, 8, 9, 10):
+    elif mission_id in (2, 3, 4, 5, 6, 7, 8, 9, 10, 11):
         if selected_squad_ids is None:
             chosen = level_options.get("ChosenSquads")
             if isinstance(chosen, list):
@@ -803,7 +998,7 @@ def campaign_inputs(save_directory: Path, map_index: int, mission_id: int = 0,
         # native ID 1. CLI and LevelOptions values remain Unity database IDs.
         selected_ids = [saved_id + 1 for saved_id in selected_squad_ids]
     else:
-        raise ValueError("native campaign scene synthesis currently supports Pluto I–IV, Neptune I–III, Titania I–II and Uranus I–II")
+        raise ValueError("native campaign scene synthesis currently supports Pluto I–IV, Neptune I–III, Titania I–II and Uranus I–III")
     by_id = {row["saved_squad_id"]: row for row in roster}
     missing = [saved_id for saved_id in selected_ids if saved_id not in by_id]
     if missing:
@@ -847,6 +1042,16 @@ def campaign_inputs(save_directory: Path, map_index: int, mission_id: int = 0,
         if loaded_enemy & selected_enemy:
             raise ValueError("Uranus I source waves cannot reuse a selected loaded Bee squad")
         scene["source_uranus_offensive_groups"] = groups
+    elif mission_id == 11:
+        for saved in selected:
+            living = [member for member in saved["ships"]
+                      if member["is_dead"] is False]
+            if saved["side"] != human_side or not living:
+                raise ValueError(
+                    "Unity Uranus III selected squads must be living Human campaign squads"
+                )
+        barge_squad = uranus_three_barge_squad(save_directory, scene)
+        selected.append(barge_squad)
     else:
         for saved in selected:
             living = [member for member in saved["ships"] if member["is_dead"] is False]
@@ -1002,6 +1207,19 @@ def author_uranus_defensive(output: Path, save_directory: Path,
     )
 
 
+def author_uranus_new_threat(output: Path, save_directory: Path,
+                             source_run: Path, seed: int,
+                             selected_squad_ids: list[int] | None):
+    catalog = load_original_campaign_catalog()
+    mission = catalog[11]
+    scene_context, _, selected = campaign_inputs(
+        save_directory, mission["map_index"], 11, selected_squad_ids,
+    )
+    return author_human_campaign_fleet(
+        output, source_run, seed, mission, scene_context, selected,
+    )
+
+
 def author_pluto_pushback(output: Path, save_directory: Path,
                           source_run: Path, seed: int,
                           selected_squad_ids: list[int] | None):
@@ -1108,8 +1326,8 @@ def author_titania_minesweeper(output: Path, save_directory: Path,
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path, help="new native_game_schema scene JSON")
-    parser.add_argument("--mission-id", type=int, choices=(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10), default=0,
-                        help="original source campaign mission (0–3: Pluto I–IV; 4–6: Neptune I–III; 7–8: Titania I–II; 9–10: Uranus I–II)")
+    parser.add_argument("--mission-id", type=int, choices=(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11), default=0,
+                        help="original source campaign mission (0–3: Pluto I–IV; 4–6: Neptune I–III; 7–8: Titania I–II; 9–11: Uranus I–III)")
     saves = parser.add_mutually_exclusive_group(required=True)
     saves.add_argument("--save-directory", type=Path)
     saves.add_argument("--sql-dump", type=Path)
@@ -1122,7 +1340,7 @@ def main():
     if (args.sql_dump is not None and (args.user_id is None or args.user_id <= 0)) or (
             args.save_directory is not None and args.user_id is not None):
         parser.error("--sql-dump requires --user-id; --user-id cannot accompany --save-directory")
-    if args.mission_id not in (2, 3, 4, 5, 6, 7, 8, 9, 10) and args.selected_squad_id is not None:
+    if args.mission_id not in (2, 3, 4, 5, 6, 7, 8, 9, 10, 11) and args.selected_squad_id is not None:
         parser.error("--selected-squad-id applies only to missions with a persisted selection")
     try:
         with tempfile.TemporaryDirectory(prefix="bees-campaign-save-") as temporary:
@@ -1155,6 +1373,9 @@ def main():
                     output, directory, run, seed, args.selected_squad_id,
                 ),
                 10: lambda output, directory, run, seed: author_uranus_defensive(
+                    output, directory, run, seed, args.selected_squad_id,
+                ),
+                11: lambda output, directory, run, seed: author_uranus_new_threat(
                     output, directory, run, seed, args.selected_squad_id,
                 ),
             }[args.mission_id]
