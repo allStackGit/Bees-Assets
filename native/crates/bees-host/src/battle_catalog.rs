@@ -313,14 +313,14 @@ struct MissionRoute {
     config: PathBuf,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct OutcomePrerequisite {
     mission: String,
     result: RequiredOutcome,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum RequiredOutcome {
     Finished,
@@ -497,6 +497,9 @@ pub struct BuildableShip {
     /// Campaign prerequisites for purchasing this class.
     #[serde(default)]
     pub unlocked_after: Vec<String>,
+    /// Alternative source mission outcomes that unlock this class.
+    #[serde(default)]
+    unlocked_if_any: Vec<OutcomePrerequisite>,
 }
 
 fn default_purchasable() -> bool { true }
@@ -1137,11 +1140,16 @@ impl CampaignProgress<'_> {
     pub fn is_ship_unlocked(
         &self, shop: &BuildableShip,
     ) -> bool {
-        shop.purchasable && (self.imported_unlocked_ships.contains(&shop.ship_type) ||
+        let source_unlock = if shop.unlocked_if_any.is_empty() {
             shop.unlocked_after.iter().all(|mission| self.completed(mission)) ||
-            (shop.ship_type == 5 && self.titania_carrier_unlocked) ||
-            (Some(shop.player_side) == self.uranus_finale_player_side &&
-                matches!(shop.ship_type, 0 | 5 | 10 | 11 | 20)))
+                (shop.ship_type == 5 && self.titania_carrier_unlocked) ||
+                (Some(shop.player_side) == self.uranus_finale_player_side &&
+                    matches!(shop.ship_type, 0 | 5 | 10 | 11 | 20))
+        } else {
+            shop.unlocked_if_any.iter().any(|gate| gate.satisfied(self))
+        };
+        shop.purchasable && (self.imported_unlocked_ships.contains(&shop.ship_type) ||
+            source_unlock)
     }
 
     /// Source Titania II checks the persistent visible/unlocked class before
@@ -1995,11 +2003,16 @@ impl BattleCatalog {
                 !available.insert((ship.player_side, ship.ship_type)) ||
                 !self.battles.iter().any(|entry| entry.mission.as_ref()
                     .is_some_and(|mission| mission.player_side == ship.player_side)) ||
-                (!ship.purchasable && !ship.unlocked_after.is_empty()) ||
+                (!ship.purchasable &&
+                    (!ship.unlocked_after.is_empty() || !ship.unlocked_if_any.is_empty())) ||
                 ship.unlocked_after.iter().any(|required|
                     !self.battles.iter().any(|entry| entry.mission.as_ref()
                         .is_some_and(|mission| mission.player_side == ship.player_side &&
                             mission.id == *required))) ||
+                ship.unlocked_if_any.iter().any(|gate|
+                    !self.battles.iter().any(|entry| entry.mission.as_ref()
+                        .is_some_and(|mission| mission.player_side == ship.player_side &&
+                            mission.id == gate.mission))) ||
                 self.battles.iter().filter_map(|entry| entry.mission.as_ref())
                     .any(|mission| mission.player_side == ship.player_side &&
                         (!mission.record_fleet_stats || !mission.persist_fleet_losses))
@@ -4499,6 +4512,7 @@ impl BattleCatalog {
                 "price_tsv": shop.price_tsv,
                 "unlocked": progress.is_ship_unlocked(shop),
                 "unlocked_after": shop.unlocked_after,
+                "unlocked_if_any": shop.unlocked_if_any,
             })).collect::<Vec<_>>(),
             "fleet_classes": self.buildable_ships.iter().map(|class| json!({
                 "player_side": class.player_side,

@@ -34,6 +34,7 @@ from native_campaign_catalog import (
     load_original_campaign_advance_conditions,
     load_original_campaign_score_victory_gates,
     load_original_campaign_defeat_skip_targets,
+    load_original_campaign_shop_unlocks,
     load_original_campaign_fleet_grant_conditions,
     load_original_campaign_fixed_fleet_awards,
     load_pluto_evacuation_reward_tiers,
@@ -985,6 +986,7 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
     source_advances = load_original_campaign_advance_conditions()
     source_score_gates = load_original_campaign_score_victory_gates()
     source_skip_targets = load_original_campaign_defeat_skip_targets()
+    source_shop_awards = load_original_campaign_shop_unlocks()
     source_grant_conditions = load_original_campaign_fleet_grant_conditions()
     source_fleet_awards = load_original_campaign_fixed_fleet_awards()
     source_evacuation_tiers = load_pluto_evacuation_reward_tiers()
@@ -1014,6 +1016,10 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
     }
     story_evacuation_tiers = {
         "pluto_bluer_pastures": list(source_evacuation_tiers),
+    }
+    story_shop_awards = {
+        story: list(source_shop_awards.get(index - 1, ()))
+        for index, (_, story, _) in enumerate(ORIGINAL_CAMPAIGN_LEVELS, 1)
     }
     explicit_codex = {}
     for index, kind, condition in args.mission_codex:
@@ -1080,26 +1086,30 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                 *((skipped, "finished") for skipped in skipped_indices),
             ]
     shop_unlocks = dict(args.shop_unlock)
-    source_shop_unlocks = {}
+    source_shop_unlock_gates = {}
     if args.player_side == 2 and "pluto_anomaly" in mission_stories.values():
-        source_shop_unlocks.update({13: [], 18: []})  # Starting Gunship and Scout.
+        for kind in story_fleet_awards["pluto_anomaly"]:
+            if kind in shop_unlocks and shop_unlocks[kind]:
+                raise ValueError(f"starting ship class {kind} must be available at campaign start")
+            shop_unlocks[kind] = []
     for index, story in sorted(mission_stories.items()):
-        # The earlier Carrier unlock is at Titania in the full campaign.
-        classes = {
-            "pluto_reinforcements": (7, 12),
-            "neptune_seize_means": (9,),
-            "titania_beenoculars": (5,),
-            "uranus_new_threat": (0, 5, 10, 11, 20),
-        }.get(story, ())
+        awards = story_shop_awards[story]
+        classes = tuple(kind for kind, _ in awards)
         if (story in ("pluto_reinforcements", "titania_beenoculars") and
                 any(kind not in args.shop_types for kind in classes)):
             raise ValueError(f"mission {index} requires its original ship shop classes {classes}")
-        for kind in classes:
-            source_shop_unlocks.setdefault(kind, [index])
-    for kind, required in source_shop_unlocks.items():
-        if kind in shop_unlocks and shop_unlocks[kind] != required:
-            raise ValueError(f"ship class {kind} conflicts with its original unlock {required}")
-        shop_unlocks[kind] = required
+        for kind, condition in awards:
+            source_shop_unlock_gates.setdefault(kind, []).append({
+                "mission": f"mission-{index:03d}", "result": condition,
+            })
+    for kind, gates in source_shop_unlock_gates.items():
+        if kind in shop_unlocks:
+            source_missions = [int(gate["mission"].split("-")[-1]) for gate in gates]
+            legacy_routes = [[mission] for mission in source_missions]
+            if shop_unlocks[kind] not in legacy_routes:
+                raise ValueError(
+                    f"ship class {kind} conflicts with its original outcome-aware unlock"
+                )
     variants = {
         "victory": {mission: (previous, run_path)
                     for mission, previous, run_path in args.mission_variant},
@@ -2629,14 +2639,19 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                 "--fleet-template where the class is not deployed"
             )
         purchasable = ship_type in args.shop_types
+        source_gates = (source_shop_unlock_gates.get(ship_type, [])
+                        if purchasable else [])
+        unlocked_after = ([] if source_gates else
+                          shop_unlocks.get(ship_type, [1]) if purchasable else [])
         fleet_classes.append({
             "player_side": args.player_side, "ship_type": ship_type,
             "price_tsv": next(iter(prices)),
             "purchasable": purchasable,
             "unlocked_after": [
                 f"mission-{required:03d}"
-                for required in (shop_unlocks.get(ship_type, [1]) if purchasable else [])
+                for required in unlocked_after
             ],
+            "unlocked_if_any": source_gates,
         })
     catalog = {
         "campaign_id": slug, "battles": missions,
@@ -2760,6 +2775,11 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
         "shop_unlocked_after": {
             str(entry["ship_type"]): entry["unlocked_after"]
             for entry in fleet_classes if entry["purchasable"]
+        },
+        "shop_unlocked_if_any": {
+            str(entry["ship_type"]): entry["unlocked_if_any"]
+            for entry in fleet_classes
+            if entry["purchasable"] and entry["unlocked_if_any"]
         },
         "fleet_class_sha256": {
             str(ship_type): next(iter(per_mission_class_contracts[0][ship_type]))

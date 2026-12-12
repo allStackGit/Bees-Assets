@@ -254,6 +254,32 @@ def load_original_campaign_defeat_skip_targets() -> dict[int, int]:
     return skips
 
 
+def load_original_campaign_shop_unlocks() -> dict[
+    int, tuple[tuple[int, str], ...]
+]:
+    """Read campaign buildable-ship unlocks and outcome gates from endings."""
+    endings, ship_types, methods_by_mission = _original_campaign_ending_sources()
+    unlocks = {}
+    for mission_id, method_names in methods_by_mission.items():
+        rows = []
+        for method_name in method_names:
+            body = _csharp_method_body(endings, method_name)
+            for match in re.finditer(
+                r"UnlockedCampaignShips\.Add\s*\(\s*"
+                r"ConfigData\.ShipTypes\.([A-Za-z_]\w*)\s*\)", body,
+            ):
+                ship_name = match.group(1)
+                if ship_name not in ship_types:
+                    raise ValueError(f"unknown Unity shop unlock ship type {ship_name}")
+                rows.append((ship_types[ship_name],
+                             _source_award_condition(body, match.start())))
+        if rows:
+            if len({kind for kind, _ in rows}) != len(rows):
+                raise ValueError(f"{mission_id} ending repeats a campaign shop unlock")
+            unlocks[mission_id] = tuple(rows)
+    return unlocks
+
+
 def load_original_campaign_fleet_grant_conditions() -> dict[int, str]:
     """Read when original ending methods award additional FleetShips."""
     endings, _, methods_by_mission = _original_campaign_ending_sources()
