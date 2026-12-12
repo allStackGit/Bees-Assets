@@ -1310,7 +1310,7 @@ def _packed_training_slots(
     if active.device != device:
         active = active.to(device=device, non_blocking=True)
     segments = None
-    if _PACKED_ATTENTION_TRITON and device.type == "cuda":
+    if device.type == "cuda" and (_PACKED_ATTENTION_TRITON or _gpu_inference_plan_active()):
         metadata = entry.get("attention_segments")
         if metadata is not None:
             offsets, max_count = metadata
@@ -1751,7 +1751,8 @@ def prepare_packed_inference(policy, observations, *, compact=False, graph_bucke
                        "single_occupied":bool(
                            (len(rows)<2 or np.all(rows[1:]!=rows[:-1]))
                            and (not (graph_buckets or device.type == "cpu") or np.all(selected[:,0]==1.0)))}
-        if _PACKED_ATTENTION_TRITON and device.type == "cuda" and name != "parent" and len(rows):
+        if (device.type == "cuda" and name != "parent" and len(rows)
+                and (_PACKED_ATTENTION_TRITON or (graph_buckets and scope[name]["single_occupied"]))):
             counts = np.bincount(rows,minlength=batch_size)
             offsets = np.empty(batch_size+1,dtype=np.int64)
             offsets[0] = 0
@@ -2544,6 +2545,15 @@ class _MaskedAttentionPool(nn.Module):
                     entities, offsets, output, width, triton.next_power_of_2(width),
                     num_warps=4)
                 return output
+            if segments is not None:
+                # CSR starts address one real entity or the empty interval.
+                # Clamp the final empty interval before gathering; masking
+                # restores its exact zero. No atomic scatter or dummy-row
+                # reduction is needed on stock CUDA.
+                offsets, _, _ = segments
+                starts = offsets[:-1]
+                values = entities.index_select(0, starts.clamp_max(entities.shape[0]-1))
+                return values.masked_fill((starts == offsets[1:]).unsqueeze(1), 0.0)
             # The host proves binary presence and unique real output rows.
             # Sentinel rows must contribute exactly zero, regardless of
             # encoder biases. This fixed-shape path also captures on stock

@@ -1384,7 +1384,7 @@ def _graph_destinations(families,batch,quantum,attention,meta,fixed_shapes,
         feature_size+=capacity*width
     segments=[]
     for f,(name,_,slots,_) in enumerate(families):
-        if attention and name!="parent" and capacities[f]:
+        if (attention or (not exact and singleton[f])) and name!="parent" and capacities[f]:
             dest[f,3]=index_size
             index_size+=batch+1
             segments.append((f,1 << (min(slots,capacities[f])-1).bit_length()))

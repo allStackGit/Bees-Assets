@@ -7458,7 +7458,9 @@ class _PocaDualPlanPrefetcher:
 
     def __init__(self, optimizer=None):
         from bees_runtime_capacity import PocaExecutor
-        self.executor = PocaExecutor()
+        # Exactly one outstanding lookahead. Do not compete for the generic
+        # CPU pool with unrelated preparation/ingress tasks.
+        self.executor = PocaExecutor("prefetch")
         self.optimizer = optimizer
         self.stream = None
         self.fence = None
@@ -7486,12 +7488,8 @@ class _PocaDualPlanPrefetcher:
         devices = tuple(torch.device("cuda", i) for i in range(len(selections)))
         snapshots = tuple(_poca_dual_plan_source(cache, ids, device)
                           for ids, device in zip(selections, devices))
-        budget = 0
-        if any(t is not None for snapshot in snapshots for fields in snapshot[6:8]
-               for t in fields):
-            _, available = _poca_cpu_resources()
-            budget = 0 if available is None else min(512*1024**2, max(
-                0, available-POCA_PACKED_GROUP_CACHE_MIN_RAM_RESERVE_BYTES))
+        needs_cpu_staging = any(t is not None for snapshot in snapshots
+                                for fields in snapshot[6:8] for t in fields)
         gpu_source = None
         # No concurrent CUDA submissions during capture setup. Primary
         # staging also needs a comparable measured full eager workspace.
@@ -7523,12 +7521,19 @@ class _PocaDualPlanPrefetcher:
                 self.fence.record(torch.cuda.current_stream(devices[0]))
                 self.stream.wait_event(self.fence)
                 gpu_source = (source, local, devices[0], self.stream, previous, shape)
-        self.pending = self.executor.submit(self._build, snapshots, budget, gpu_source)
+        self.pending = self.executor.submit(self._build, snapshots, needs_cpu_staging, gpu_source)
 
     @staticmethod
-    def _build(snapshots, budget, gpu_source):
+    def _build(snapshots, needs_cpu_staging, gpu_source):
         from mlagents.torch_utils import torch
         plans = tuple(_poca_dual_input_plan(snapshot) for snapshot in snapshots)
+        budget = 0
+        if needs_cpu_staging:
+            # Sample cgroup RAM immediately before staging, outside the
+            # optimizer submission thread and after CPU plan construction.
+            _, available = _poca_cpu_resources()
+            budget = 0 if available is None else min(512*1024**2, max(
+                0, available-POCA_PACKED_GROUP_CACHE_MIN_RAM_RESERVE_BYTES))
         used = 0
         for plan, snapshot in zip(plans, snapshots):
             if budget > used:
