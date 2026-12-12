@@ -186,8 +186,8 @@ def run_group(args: Any) -> int:
     revision = 0
     transition = None
     probe = None
-    probe_after = time.monotonic()+120
-    attempted = set()
+    probe_after = time.monotonic()+1800
+    probe_direction = 1
     port_reservations = {}
     port_by_index = {0: args.local_base_port}
     counter_totals = {}
@@ -314,7 +314,11 @@ def run_group(args: Any) -> int:
                 old["sample"] = sample
             return None
         elapsed = (sample["completed"]-first["completed"])/1e9
-        if elapsed < 120 or sample["updates"]-first["updates"] < 2:
+        baseline=p.get("baseline")
+        if elapsed < (45 if baseline else 120) or sample["updates"]-first["updates"] < 2:
+            return None
+        rate=(sample["minibatches"]-first["minibatches"])/elapsed
+        if baseline and elapsed<120 and rate>=0.85*baseline["optimizer"]:
             return None
         if sample["minibatches"] <= first["minibatches"] or sample["consumed"] < first["consumed"]:
             p.pop("window", None)
@@ -334,14 +338,20 @@ def run_group(args: Any) -> int:
         atomic_write_text(process_target, f"{probe['original']}\n", encoding="ascii")
 
     def finish_probe(count):
-        nonlocal probe, probe_after
-        if probe.get("baseline") is not None:
-            attempted.add(probe["candidate"])
-        if len(attempted | {count}) >= maximum_actors:
-            attempted.clear()
-            delay = 1800
+        nonlocal probe, probe_after, probe_direction
+        from bees_capacity_search import trial_retry_delay
+        baseline=probe.get("baseline")
+        candidate=probe.get("candidate_rate")
+        if baseline is not None:
+            elapsed=max(0,time.monotonic()-probe.get("candidate_started",time.monotonic()))
+            measured=candidate["seconds"] if candidate is not None else elapsed
+            rate=candidate["optimizer"] if candidate is not None else 0.
+            delay=trial_retry_delay(baseline["optimizer"],rate,measured,
+                                   overhead=max(60,elapsed-measured))
+            sign=1 if probe["candidate"]>probe["original"] else -1
+            probe_direction=sign if count==probe["candidate"] else -sign
         else:
-            delay = 300
+            delay=1800
         probe = None
         probe_after = time.monotonic()+delay
         publish_layout(count, False)
@@ -551,11 +561,8 @@ def run_group(args: Any) -> int:
                     if (baseline is not None and isinstance(sample, dict) and sample.get("idle")
                             and all(v.get("adaptive_local_discovery") is False for v in values)
                             and len(sample.get("members", [])) == count):
-                        choices = [n for n in range(1,maximum_actors+1) if n != count and n not in attempted]
-                        if not choices:
-                            attempted.clear()
-                            choices = [n for n in range(1,maximum_actors+1) if n != count]
-                        candidate = min(choices, key=lambda n:(abs(n-count),-n))
+                        candidate = next(n for n in (count+probe_direction,count-probe_direction)
+                                         if 1<=n<=maximum_actors)
                         probe = {"phase":"baseline", "original":count, "candidate":candidate,
                                  "baseline_profiles":baseline, "candidate_profiles":candidate_profiles(baseline,candidate),
                                  "deadline":now+900}
@@ -568,7 +575,8 @@ def run_group(args: Any) -> int:
                         rate = (probe_window(probe, sample, count)
                                 if live_profiles(values)==probe["baseline_profiles"] else None)
                         if isinstance(rate, dict):
-                            probe.update(phase="candidate", baseline=rate, deadline=now+1500, profile_applied=False)
+                            probe.update(phase="candidate", baseline=rate, deadline=now+900,
+                                         candidate_started=now, profile_applied=False)
                             atomic_write_text(process_target, f"{probe['candidate']}\n", encoding="ascii")
                         elif now >= probe["deadline"] or rate is False:
                             finish_probe(count)
@@ -589,12 +597,12 @@ def run_group(args: Any) -> int:
                                     begin_restore("another machine or control epoch changed")
                                 elif isinstance(rate, dict):
                                     base = probe["baseline"]["optimizer"]
-                                    improved = rate["optimizer"] > base*1.05
-                                    equivalent = rate["optimizer"] >= base and count < probe["original"]
+                                    probe["candidate_rate"]=rate
+                                    improved = rate["optimizer"] >= base*1.04
                                     print(f"[Bees WAN process search] {probe['original']}={base:.3f} "
                                           f"{count}={rate['optimizer']:.3f} completed minibatches/sec; "
                                           f"machine consumption={rate['consumed']:.1f}/sec", flush=True)
-                                    if improved or equivalent:
+                                    if improved:
                                         finish_probe(count)
                                     else:
                                         begin_restore("no measured throughput improvement")

@@ -3198,27 +3198,12 @@ def main():
             state.update(settled=True,retry_at=now+1800,reason="no measured population")
             return
         if state["settled"]:
-            if now<state["retry_at"] and state["population"]==population:
+            if now<state["retry_at"]:
                 return
-            # Periodic reevaluation need not repeat every placement trial.
-            # Only reuse the search when the population and route match.
-            previous_population=state["population"]
-            nearby=(previous_population is not None
-                    and abs(population-previous_population)<=max(collectors,previous_population//10))
-            recheck=(state["best_rate"] if nearby
-                     and state["count"]==state["best_count"]
-                     and state["reason"]=="measured neighboring GPU routes exhausted"
-                     else None)
-            if previous_population!=population:
-                # A small population refinement does not justify repeating
-                # the whole GPU search. Re-measure the retained route first;
-                # never compare alternative measurements across populations.
-                state["rates"]={}
             state.update(settled=False,sample=None,trial_started=now,
-                         deadline=now+30,population=population,recheck_rate=recheck)
-            if recheck is None:
-                state.update(best_count=state["count"],best_rate=None,best_cost=None,
-                             rates={},reason=None)
+                         deadline=now+30,population=population,recheck_rate=None,
+                         best_count=state["count"],best_rate=None,best_cost=None,
+                         rates={},reason=None)
         if state["population"] is None:
             state["population"]=population
         if now<state["deadline"]:
@@ -3278,7 +3263,9 @@ def main():
         elapsed=sample[0]-previous[0]
         # Match the population search's minimum evidence window, excluding
         # the first PPO completion after placement changed.
-        if elapsed<180 or sample[1]-previous[1]<5:
+        candidate=bool(state["rates"]) and state["count"] not in state["rates"]
+        updates=sample[1]-previous[1]
+        if elapsed<(45 if candidate else 180) or updates<(2 if candidate else 5):
             return
         minibatches=sample[2]-previous[2]
         busy=sample[3]-previous[3]
@@ -3294,6 +3281,10 @@ def main():
         completed_rate=minibatches/elapsed
         supply_rate=supplied/supply_elapsed
         rate=min(completed_rate,supply_rate*minibatches/rows)
+        if candidate:
+            reference=state["best_rate"]
+            if not (supply_elapsed>=45 and rate<reference*(1-EARLY_LOSS)) and (elapsed<120 or updates<4):
+                return
         cost=busy/minibatches
         state["sample"]=None
         dual_batches=sample[4]-previous[4]
@@ -3347,35 +3338,40 @@ def main():
                              settled=True,retry_at=now+1800,
                              reason="no feasible measured GPU placement")
             return
-        # Prefer the simpler dedicated placement when the apparent advantage
-        # is smaller than ordinary single-window measurement variation.
-        peak_rate=max(state["rates"][n]["rate"] for n in eligible)
-        best_count=min(n for n in eligible if state["rates"][n]["rate"]>=0.95*peak_rate)
+        incumbent=state["best_count"]
+        if incumbent not in eligible:
+            incumbent=eligible[0]
+        if candidate:
+            best_count=(state["count"] if state["count"] in eligible
+                        and rate>=state["rates"][incumbent]["rate"]*(1+MIN_GAIN)
+                        else incumbent)
+            reference=state["rates"][incumbent]["rate"]
+            delay=trial_retry_delay(reference,rate,elapsed,
+                overhead=max(60,now-(state.get("probe_started") or now)-elapsed+30))
+            direction=state.get("probe_direction",1)
+            state["probe_direction"]=direction if best_count==state["count"] else -direction
+        else:
+            best_count=incumbent
+            delay=1800
         best=state["rates"][best_count]
         state.update(best_count=best_count,best_rate=best["rate"],best_cost=best["cost"])
-        # Probe the dedicated baseline, overflow endpoints and alternate
-        # optimizer shares at the measured best overflow fraction. Refine
-        # adjacent overflow fractions around that best point. Recompute the
-        # candidate set whenever the best changes; never assume an unmeasured
-        # route beats a measured one, or exhaust the Cartesian grid at every
-        # population.
-        share_index,slots=divmod(best_count,gpu_route_width)
-        base=share_index*gpu_route_width
-        candidates=list(dict.fromkeys([
-            0,base,base+collectors,base+max(1,collectors//2),
-            *(index*gpu_route_width+slots for index in range(len(gpu_shares))),
-            *([best_count-1] if 0<slots<collectors else []),
-            *([best_count+1] if 0<slots<collectors else []),
-        ]))
-        following=next((index for index in candidates if index not in state["rates"]
-                        and gpu_route_memory_safe(index,ratios)),None)
-        if following is None:
-            if state["count"]!=best_count:
-                route(best_count,"retain best measured GPU placement")
-            state.update(settled=True,retry_at=now+1800,
-                         reason="measured neighboring GPU routes exhausted")
-            return
-        route(following,"measure combined inference and optimizer placement")
+        if not candidate:
+            direction=state.get("probe_direction",1)
+            following=next((n for n in (best_count+direction,best_count-direction)
+                if 0<=n<len(gpu_shares)*gpu_route_width
+                and gpu_route_memory_safe(n,ratios)),None)
+            if following is not None:
+                state["probe_direction"]=1 if following>best_count else -1
+                state["probe_started"]=now
+                route(following,"measure one neighboring GPU placement")
+                return
+        if state["count"]!=best_count:
+            route(best_count,"retain qualified GPU placement")
+        state.update(settled=True,retry_at=now+delay,
+                     reason="measured neighboring GPU routes exhausted")
+        # Keep the other coordinate at the incumbent while this trial repays
+        # its estimated opportunity cost.
+        adaptive_state["retry_at"]=max(adaptive_state["retry_at"],now+delay)
 
     def external_topology():
         # A local-only job still uses the broker and may change curriculum
@@ -3451,7 +3447,8 @@ def main():
             adaptive_state.pop("bootstrap_backlog_at",None)
             gpu_trial.update(settled=True,best_count=gpu_trial["count"],
                 best_rate=None,best_cost=None,rates={},sample=None,
-                retry_at=0.0,population=None,reason=None,recheck_rate=None)
+                retry_at=max(gpu_trial["retry_at"],now+1800) if known else 0.0,
+                population=None,reason=None,recheck_rate=None)
         # Safety remains independent of which optimization phase currently
         # owns the trial. A RAM contraction invalidates a GPU comparison.
         if adaptive_state["settled"] and adaptive_state["planned_targets"] is None:
@@ -3470,9 +3467,7 @@ def main():
         gpu_active=overflow_route is not None and adaptive_state["settled"] and not gpu_trial["settled"]
         due_env=env_transition or not adaptive_state["settled"] or now>=adaptive_state["retry_at"]
         due_gpu=overflow_route is not None and (
-            not gpu_trial["settled"] or now>=gpu_trial["retry_at"] or
-            (adaptive_state["settled"] and adaptive_state["best_count"] is not None and
-             gpu_trial["population"]!=adaptive_state["best_count"]))
+            not gpu_trial["settled"] or now>=gpu_trial["retry_at"])
         if (not due_env and not due_gpu
                 and adaptive_state["measured_route"]==gpu_trial["best_count"]):
             if now>=max(adaptive_state["deadline"],gpu_trial["deadline"]):

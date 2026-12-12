@@ -1438,13 +1438,11 @@ class ElasticActorSession(worker.ActorSession):
         measurement. Once the central pipeline is constrained, the existing
         exclusive marginal-throughput search becomes authoritative.
         """
-        from bees_capacity_search import best_population, next_supply_probe, next_population_probe
+        from bees_capacity_search import qualified_population, next_supply_probe
 
         axes=[]
         if (self.torch_device=="cpu" and self.torch_threads is None
                 and self._local_inference is None and (self._effective_actor_cpus or 1)>1):
-            if capacity["local_pass"]==0:
-                axes.append("cpu_profile")
             axes.append("inference_threads")
         axes.append("environments")
         # Revisit the coupled compute allocation, not unrelated transport
@@ -1459,36 +1457,13 @@ class ElasticActorSession(worker.ActorSession):
         axis=capacity["local_axis"]
         rates=capacity["local_rates"]
         choices=capacity["local_choices"]
-        if axis=="cpu_profile" and capacity["cpu_profiles"] is None:
-            if not stable or self._actual_inference_threads is None:
-                return
-            # Sample a small joint grid inside the current conservative RAM
-            # envelope. CPU/Unity/inference contention can produce a plateau
-            # in every single-coordinate direction of an unsuitable start.
-            room=int(max(0,min(limit-used,available)-self._ram_reserve(limit))/
-                     max(1,capacity.get("actor_memory_bytes",used)/max(1,desired)))
-            upper=min(self._allocation_env_limit,desired+room)
-            populations={desired,(desired+upper)//2,upper}
-            cpus=self._effective_actor_cpus
-            thread_seeds={max(1,cpus//8),max(1,cpus//4)}
-            baseline=(desired,self._actual_inference_threads)
-            profiles=[baseline]+sorted({(envs,threads) for envs in populations
-                                        for threads in thread_seeds}-{baseline})
-            capacity["cpu_profiles"]=profiles
-        current=(capacity["cpu_profile_index"] if axis=="cpu_profile" else
-                 desired if axis=="environments" else
+        current=(desired if axis=="environments" else
                  self._requested_inference_threads if axis=="inference_threads" else
                  self._requested_gather_index if axis=="gather_window" else
                  self._active_upload_workers)
 
         def set_axis(value):
-            if axis=="cpu_profile":
-                envs,threads=capacity["cpu_profiles"][value]
-                capacity["cpu_profile_index"]=value
-                self._requested_inference_threads=threads
-                if envs!=desired:
-                    target(envs,"measure joint CPU simulation/inference profile")
-            elif axis=="environments":
+            if axis=="environments":
                 if value!=desired:
                     target(value,"retain measured worker capacity")
             elif axis=="inference_threads":
@@ -1500,33 +1475,18 @@ class ElasticActorSession(worker.ActorSession):
             capacity.update(local_sample=None,local_deadline=now+15,peak_memory=0)
 
         def complete(reason, *, next_axis=True):
-            best=best_population(rates) if rates else (
-                self.env_count if axis=="environments" else
-                0 if axis=="cpu_profile" else current)
+            best=qualified_population(rates) if rates else (
+                self.env_count if axis=="environments" else current)
             if best is not None:
                 set_axis(best)
                 choices[axis]={"value":best,"rate":rates.get(best)}
-            if axis=="cpu_profile" and best is not None:
-                envs,threads=capacity["cpu_profiles"][best]
-                choices["environments"]={"value":envs,"rate":rates.get(best)}
-                choices["inference_threads"]={"value":threads,"rate":rates.get(best)}
-                capacity["local_selected_count"]=envs
-                capacity["local_selected_rate"]=rates.get(best)
-            elif axis=="environments":
+            if axis=="environments":
                 capacity["local_selected_count"]=best
                 capacity["local_selected_rate"]=rates.get(best)
             following=axes.index(axis)+1
             if next_axis and following<len(axes):
                 capacity.update(local_axis=axes[following],local_rates={},
                                 local_direction=1,local_pressure=None,local_reason=reason)
-                return
-            # A second environment search measures the interaction with the
-            # selected inference/transport settings, rather than treating
-            # their startup configuration as immutable.
-            if next_axis and capacity["local_pass"]==0 and len(axes)>1:
-                first=next(name for name in axes if name!="cpu_profile")
-                capacity.update(local_axis=first,local_rates={},local_direction=1,
-                                local_pressure=None,local_pass=1,local_reason=reason)
                 return
             retained=choices.get("environments",{}).get("value",self.env_count)
             capacity.update(local_discovery=False,local_reason=reason,
@@ -1615,9 +1575,7 @@ class ElasticActorSession(worker.ActorSession):
         marginal=max(slopes,default=capacity.get("actor_memory_bytes",memory[desired])/desired)
         room=int(max(0,min(limit-peak,available)-self._ram_reserve(limit))/max(1,marginal))
         rates[current]=rate
-        if axis=="cpu_profile":
-            upper=len(capacity["cpu_profiles"])-1
-        elif axis=="environments":
+        if axis=="environments":
             upper=min(self._allocation_env_limit,desired+room)
             if vram>=0.90:
                 upper=desired
@@ -1628,16 +1586,7 @@ class ElasticActorSession(worker.ActorSession):
         else:
             upper=self._allocation_upload_limit
         minimum=0 if axis=="gather_window" else 1
-        if axis=="cpu_profile":
-            safe_envs=min(self._allocation_env_limit,desired+room)
-            candidate=next((index for index,(envs,_) in enumerate(capacity["cpu_profiles"])
-                            if index not in rates and envs<=safe_envs),None)
-        elif capacity["local_pass"]==0 and axis!="environments":
-            candidate=next_supply_probe(rates,current,minimum,upper)
-        else:
-            candidate,direction=next_population_probe(
-                rates,current,minimum,upper,capacity["local_direction"])
-            capacity["local_direction"]=direction
+        candidate=next_supply_probe(rates,current,minimum,upper)
         print(f"[Bees remote capacity] axis={axis} value={current} "
               f"{'machine_' if self._group_capacity else ''}accepted_steps_per_sec={rate:.2f} actor_staged_steps_per_sec="
               f"{(staged-previous[2])/elapsed:.2f} ram={peak/limit:.1%}",flush=True)
@@ -1770,10 +1719,12 @@ class ElasticActorSession(worker.ActorSession):
             next_index=(index+1)%len(axes) if advance else index
             # Release the global lock after each coordinate. Other workers
             # can refine their allocation before this machine's next axis.
-            delay=1800 if advance and next_index==0 else 60+(self.actor_id%16)*5
+            # Keep the incumbent serving training between coordinate probes.
+            # The measured deficit and resize/warmup time set the cooldown.
+            delay=capacity.pop("probe_retry_delay",1800)
             capacity.update(retry_at=now+delay,sample=None,peak_memory=0,
                             global_axis_index=next_index,global_best=None,best_rate=None,
-                            direction=1,other_topology=None,completion_seen=None,rates={})
+                            direction=capacity.get("next_direction",1),other_topology=None,completion_seen=None,rates={})
             capacity["releasing"]=True
 
         registered = state.get("registered_env_counts", {})
@@ -1977,9 +1928,15 @@ class ElasticActorSession(worker.ActorSession):
             capacity["sample"] = current
             return
         elapsed = (current[0] - baseline[0]) / 1e9
-        if elapsed < 120 or current[1] - baseline[1] < 2:
+        from bees_capacity_search import (qualified_population, next_population_probe,
+                                          trial_retry_delay, EARLY_LOSS)
+        rates = capacity["rates"]
+        candidate=bool(rates) and allocation not in rates
+        if elapsed < (45 if candidate else 120) or current[1] - baseline[1] < 2:
             return
         rate = (current[2] - baseline[2]) / elapsed
+        if candidate and rate>=rates[qualified_population(rates)]*(1-EARLY_LOSS) and elapsed<120:
+            return
         if rate <= 0:
             capacity["sample"] = current
             return
@@ -1993,14 +1950,18 @@ class ElasticActorSession(worker.ActorSession):
         room = int(max(0, min(limit-peak,available)-self._ram_reserve(limit))/max(1,marginal))
         print(f"[Bees remote capacity] measured {axis}={allocation} completed_minibatches_per_second={rate:.2f} "
               f"ram={peak/limit:.1%} vram={vram:.1%}",flush=True)
-        from bees_capacity_search import best_population, next_population_probe
-        rates = capacity["rates"]
+        reference=capacity["best_rate"]
         if vram>=0.95 and rates:
             settle(capacity["global_best"],"GPU memory headroom",advance=True)
             return
         rates[allocation]=rate
-        best=best_population(rates)
+        best=qualified_population(rates)
         capacity.update(best_rate=rates[best],global_best=best)
+        if candidate:
+            duration=max(elapsed,now-capacity.get("probe_started",now))
+            capacity["probe_retry_delay"]=trial_retry_delay(
+                reference,rate,elapsed,overhead=max(60,duration-elapsed+30))
+            capacity["next_direction"]=capacity["direction"] if best==allocation else -capacity["direction"]
         if axis=="environments":
             capacity["best_count"]=best
             upper=min(self._allocation_env_limit,desired+room)
@@ -2019,7 +1980,8 @@ class ElasticActorSession(worker.ActorSession):
         if candidate is None:
             settle(best,"measured neighboring allocations exhausted",advance=True)
         else:
-            set_allocation(candidate,"measure completed optimizer throughput")
+            capacity["probe_started"]=now
+            set_allocation(candidate,"measure one neighboring allocation")
 
     def _watch_loop(self) -> None:
         while not self._upload_stop.is_set() and not self.stop.is_set():
