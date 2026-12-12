@@ -933,9 +933,9 @@ const RPC=`
             // descriptor, without building a dense list or copying values.
             // Keep indexed producer rows on their negotiated mapped path.
             if (vector.BeesTryGetMappedBlocks(out var address, out var positions,
-                out int count, out int capacity) && positions == IntPtr.Zero)
+                out int blockCount, out int capacity) && positions == IntPtr.Zero)
             {
-                int size = 36 + count * 128;
+                int size = 36 + blockCount * 128;
                 int first = BeesFinishObservation(address, capacity, size);
                 vector.BeesCommitMapped();
                 return BeesObservationDescriptor(sensor, BeesObservationReference(first,size));
