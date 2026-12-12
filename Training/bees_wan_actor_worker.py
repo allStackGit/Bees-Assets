@@ -1771,6 +1771,48 @@ def _inference_broker_check(remote_group, *, managed):
     return allowed
 
 
+class _InferencePollTimer:
+    """Short waits without Windows Python 3.10's scheduler-tick granularity."""
+    def __init__(self):
+        self.handle = None
+        if os.name != "nt":
+            return
+        import ctypes
+        from ctypes import wintypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        try:
+            create = kernel.CreateWaitableTimerExW
+        except AttributeError:
+            return
+        create.argtypes = (ctypes.c_void_p, wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD)
+        create.restype = wintypes.HANDLE
+        self.set_timer = kernel.SetWaitableTimer
+        self.set_timer.argtypes = (wintypes.HANDLE, ctypes.POINTER(ctypes.c_longlong),
+                                   wintypes.LONG, ctypes.c_void_p, ctypes.c_void_p, wintypes.BOOL)
+        self.set_timer.restype = wintypes.BOOL
+        self.wait_timer = kernel.WaitForSingleObject
+        self.wait_timer.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+        self.wait_timer.restype = wintypes.DWORD
+        self.close_handle = kernel.CloseHandle
+        self.close_handle.argtypes = (wintypes.HANDLE,)
+        self.close_handle.restype = wintypes.BOOL
+        # CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_MODIFY_STATE | SYNCHRONIZE.
+        self.handle = create(None, None, 2, 0x00100002)
+        self.due = ctypes.c_longlong(-500)
+        self.due_pointer = ctypes.byref(self.due)
+
+    def pause(self):
+        if self.handle and self.set_timer(self.handle, self.due_pointer, 0, None, None, False):
+            if self.wait_timer(self.handle, 0xFFFFFFFF) == 0:
+                return
+        time.sleep(0.00005)
+
+    def close(self):
+        if self.handle:
+            self.close_handle(self.handle)
+            self.handle = None
+
+
 def run_local_inference_owner(directory: Path) -> int:
     """One GPU model/cache/launch owner, batching only identical frozen policies.
 
@@ -2467,7 +2509,7 @@ def run_local_inference_owner(directory: Path) -> int:
                 return True
             if not wait:
                 break
-            time.sleep(0.00005)
+            poll_timer.pause()
         return False
 
     def launch_cohort(key,group,combined,ids,host_plan,assembly_started,prepared_at,input_slot,lane):
@@ -2874,7 +2916,7 @@ def run_local_inference_owner(directory: Path) -> int:
             # actual blocked waits, not GPU execution or preparation time.
             blocked=bool(ready and active and not capture_waiting)
             started=time.perf_counter() if blocked else None
-            time.sleep(0.00005)
+            poll_timer.pause()
             if blocked:
                 add_stage(dispatch_capacity_wait_wall_seconds=time.perf_counter()-started,
                           dispatch_capacity_wait_count=1)
@@ -2886,6 +2928,7 @@ def run_local_inference_owner(directory: Path) -> int:
     if not graph_cache.dedicated or not metrics_job:
         curriculum_status = None
     next_curriculum_poll = 0.0
+    poll_timer = _InferencePollTimer()
     try:
         while True:
             while retire_wave():
@@ -2964,7 +3007,7 @@ def run_local_inference_owner(directory: Path) -> int:
             try:
                 if carried_item is None:
                     first = take_pending(timeout=0.0 if staged else
-                                         0.0001 if active else
+                                         (0.0 if os.name == "nt" else 0.0001) if active else
                                          0.002 if primary_lease.guard is not None else 5)
                 else:
                     first,carried_item = carried_item,None
@@ -2976,6 +3019,8 @@ def run_local_inference_owner(directory: Path) -> int:
                     continue
                 while retire_wave():
                     pass
+                if active and os.name == "nt":
+                    poll_timer.pause()
                 if not active and primary_lease.guard is not None:
                     close_primary_lease()
                 if not active:
@@ -3376,6 +3421,7 @@ def run_local_inference_owner(directory: Path) -> int:
                     mappings.close()
                 action_mappings.close()
             finally:
+                poll_timer.close()
                 listener.close()
     return 0
 

@@ -113,9 +113,14 @@ class ElasticActorSession(worker.ActorSession):
             if limit <= 0:
                 raise ValueError("Invalid remote adaptive RAM lease.")
             self._remote_capacity = self._new_remote_capacity(limit)
-            self._active_upload_workers=1
-        elif (os.environ.get("BEES_HUB_REMOTE_LEASE")=="1"
+        if (os.environ.get("BEES_HUB_REMOTE_LEASE")=="1"
                 and self.client._network_direct_receive and not self.client._local_shared_trajectory_upload):
+            # Two bounded persistent connections overlap transmission,
+            # compression and acknowledgement. Start within the actual
+            # per-process CPU allocation; no additional queue capacity.
+            cpu_budget = self._allocation["cpus"] if self._allocation else self._effective_actor_cpus
+            self._active_upload_workers=min(self.upload_workers, cpu_budget or self.upload_workers, 2)
+        elif self._remote_capacity is not None:
             self._active_upload_workers=1
 
 
@@ -1440,11 +1445,16 @@ class ElasticActorSession(worker.ActorSession):
         from bees_capacity_search import qualified_population, next_supply_probe, population_step
 
         axes=[]
+        # Calibrate WAN transport before population: a blocked upload lane
+        # otherwise misattributes poor delivery to the number of players.
+        network = self.client._network_direct_receive and not self.client._local_shared_trajectory_upload
+        if network and self._allocation_upload_limit>1:
+            axes.append("upload_lanes")
         if (self.torch_device=="cpu" and self.torch_threads is None
                 and self._local_inference is None and (self._effective_actor_cpus or 1)>1):
             axes.append("inference_threads")
         axes.append("environments")
-        if self._allocation_upload_limit>1:
+        if not network and self._allocation_upload_limit>1:
             axes.append("upload_lanes")
         if self._local_inference is None:
             axes.append("gather_window")
@@ -1556,11 +1566,15 @@ class ElasticActorSession(worker.ActorSession):
         elapsed=now-previous[0]
         if elapsed<30:
             return
-        if accepted<=previous[1]:
-            if elapsed>=120:
-                complete("no completed uploads during local measurement",next_axis=False)
+        if accepted<previous[1]:
+            capacity["local_sample"]=sample
+            return
+        if accepted==previous[1] and elapsed<120:
             return
         rate=(accepted-previous[1])/elapsed
+        if rate==0 and not rates:
+            complete("no completed uploads during local measurement",next_axis=False)
+            return
         capacity["local_sample"]=None
         peak=capacity["peak_memory"]
         memory=capacity["memory"]
@@ -1573,7 +1587,14 @@ class ElasticActorSession(worker.ActorSession):
         rates[current]=rate
         if axis=="environments":
             upper=min(self._allocation_env_limit,desired+room)
-            if vram>=0.90:
+            with self._upload_pending_lock:
+                transport_limited = network and self._upload_pending > self._active_upload_workers*4
+            if vram>=0.90 or transport_limited:
+                # Do not contract purely because transport is limiting
+                # delivery; more players cannot improve this measurement.
+                if transport_limited:
+                    complete("WAN upload backlog limits population discovery")
+                    return
                 upper=desired
         elif axis=="inference_threads":
             upper=self._effective_actor_cpus

@@ -2830,7 +2830,8 @@ def main():
             if now<state["retry_at"]:
                 return
             if state["reason"]=="RAM headroom deferred expansion":
-                if memory_retry_ready():
+                wanted=state.get("memory_retry_count")
+                if memory_retry_ready() or wanted is None or wanted<=count:
                     state.pop("memory_retry_count",None)
                     # A deferred admission may be hours old. Measure the
                     # live incumbent again before authorizing a new trial.
@@ -3116,6 +3117,17 @@ def main():
             log(f"[Bees adaptive collectors] retain {count} environments: "
                 "experience supply constrained, no RAM for expansion.",flush=True)
             return
+        # If the reservoir is supply limited, try growth first whenever
+        # actual RAM admits it. Do not repeatedly probe smaller populations
+        # merely because a previous trial reversed the search direction.
+        if (pool_enabled and upper>count and
+                status.get("experience_pool_supply_paused")==0 and
+                status.get("experience_pool_memory_pressure")==0 and
+                type(status.get("pending_remote_experiences")) is int and
+                type(status.get("experience_pool_handoff_target_steps")) is int and
+                status["pending_remote_experiences"]<status["experience_pool_handoff_target_steps"] and
+                supply_rate<=1.03*rows/elapsed):
+            state["direction"]=1
         target,direction=next_population_probe(
             rates,count,collectors,upper,state["direction"],
             step_floor=population_step(count))

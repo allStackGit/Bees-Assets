@@ -717,7 +717,8 @@ class ActionMappings:
         if memory is None:
             # New player generation: release retired mappings before opening
             # another one. The steady-state cache hit performs no filesystem IO.
-            self.reap_retired(protected)
+            if os.name != "nt":
+                self.reap_retired(protected)
             memory = ActionMemory.open(self.directory, name)
         self.mappings[name] = memory
         if len(self.mappings) > 256:

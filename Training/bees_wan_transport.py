@@ -4871,7 +4871,16 @@ class UploadEncoding:
                     and read_seconds>=0 and decode_seconds>=0):
                 raise ValueError()
             update(self.codec_decode,codec,decode_seconds/size)
-            link = max(read_seconds,0.000001)/wire
+            try:
+                server_seconds = float(headers["X-Bees-Upload-Server-Ms"])/1000
+                if not math.isfinite(server_seconds) or server_seconds<read_seconds:
+                    raise ValueError()
+                # Client upload may start before the server's body timer.
+                # Subtract bounded RTT, not the entire pre-read interval.
+                pre_read=max(0.,request_seconds-server_seconds-self.batch_rtt)
+            except (KeyError,TypeError,ValueError):
+                pre_read=0.
+            link = max(read_seconds+pre_read,0.000001)/wire
         except (KeyError,TypeError,ValueError):
             link = request_seconds/wire
         previous = self.wire_seconds_per_byte
