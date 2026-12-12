@@ -315,6 +315,33 @@ fn saved_name(name: &str) -> bool {
     name.len() <= 256 && name.chars().all(|character| !character.is_control())
 }
 
+fn source_saved_squad_id_offset(
+    catalog: &BattleCatalog, root: &Path,
+) -> io::Result<i64> {
+    let mut offset = None;
+    for run in catalog.battles.iter().filter(|battle| battle.mission.is_some())
+        .flat_map(|battle| battle.configurations())
+    {
+        let run_path = resolve(root, run);
+        let receipt_path = run_path.parent().ok_or_else(||
+            invalid("campaign run has no directory"))?.join("original-source-receipt.json");
+        let receipt: serde_json::Value = match read_json(&receipt_path, 8192) {
+            Ok(receipt) => receipt,
+            // Native-authored catalogs have no Unity source receipt and already
+            // use native SavedSquad IDs.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let schema = receipt["unity_physical_schema_version"].as_u64().unwrap_or(0);
+        let current_offset = i64::from(schema >= 73);
+        if offset.is_some_and(|expected| expected != current_offset) {
+            return Err(invalid("campaign source scenes use different SavedSquad ID encodings"));
+        }
+        offset = Some(current_offset);
+    }
+    Ok(offset.unwrap_or(0))
+}
+
 // Unity Utilities.ConvertShipTypeToSide assigns a faction to FleetShip
 // after reading the legacy file, which stores class but has no side field.
 pub(super) fn unity_faction(kind: u8) -> i32 {
@@ -400,6 +427,10 @@ impl FleetBaseline {
         {
             return Err(invalid("Unity fleet history must match the catalog's player faction").into());
         }
+        let variant_paths = catalog.battles.iter()
+            .filter(|battle| battle.mission.is_some()).flat_map(|battle| battle.configurations())
+            .map(|config| resolve(root, config)).collect::<HashSet<_>>();
+        let saved_squad_id_offset = source_saved_squad_id_offset(catalog, root)?;
         let FleetImportSource { fleet: fleet_bytes, squads: squad_bytes, identity } = source;
         let mut fleet = decode_json::<Vec<FleetShip>>(&fleet_bytes)?;
         let mut squads = decode_json::<Vec<SavedSquad>>(&squad_bytes)?;
@@ -408,15 +439,14 @@ impl FleetBaseline {
         if fleet.len() > MAX_RECORDS || squads.len() > MAX_RECORDS {
             return Err(invalid("Unity fleet history exceeds the supported roster size").into());
         }
-        // Unity's first persisted SavedSquad is ID 0. Native reserves zero
-        // to mean an unassigned ship, so shift source identities once when
-        // importing the database; exported physical captures use the same
-        // n + 1 mapping.
+        // Schema 73 exports shift Unity SavedSquad IDs by one because native
+        // reserves zero to mean unassigned. Older captures keep their
+        // original positive identity encoding.
         for squad in &mut squads {
-            if squad.id < 0 || squad.id == i64::MAX {
+            if squad.id < 0 || squad.id > i64::MAX - saved_squad_id_offset {
                 return Err(invalid("Unity SavedSquad ID is outside the persistent range").into());
             }
-            squad.id += 1;
+            squad.id += saved_squad_id_offset;
         }
         // None in an occupied entry marks a conflicting source membership.
         let mut memberships = HashMap::<i64, Option<(i64, [f32; 2])>>::new();
@@ -430,9 +460,6 @@ impl FleetBaseline {
         }
         squads.retain(|squad| squad.side == side);
         let initial_squads = squads.len();
-        let variant_paths = catalog.battles.iter()
-            .filter(|battle| battle.mission.is_some()).flat_map(|battle| battle.configurations())
-            .map(|config| resolve(root, config)).collect::<HashSet<_>>();
         let mut reserved_fleet_ids = HashSet::new();
         let mut conflicting_squad_ids = HashSet::new();
         let mut squads_on_routes_without_templates: Option<HashSet<i64>> = None;

@@ -78,7 +78,7 @@ mod saved_squad_formation;
 mod native_squad_merge;
 pub use saved_squad_formation::{NativeSavedSquadFormation, NativeSquadFormationKind};
 
-const SNAPSHOT_VERSION: u32 = 72;
+const SNAPSHOT_VERSION: u32 = 73;
 
 /// Uranus II scripts six physical MiningAsteroids and moves each to a source
 /// coordinate before play. Imported legacy bodies and native Stage-prefab

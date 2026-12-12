@@ -157,20 +157,23 @@ def campaign_database_roster(scene: dict, save_directory: Path) -> list[dict]:
         if isinstance(squad, dict) and squad.get("member_ids") and
         is_int(squad.get("saved_squad_id"), 1, (1 << 63) - 1)
     }
+    saved_squad_id_offset = 1 if scene.get("schema_version", 0) >= 73 else 0
+    source_saved_squad_min = 0 if saved_squad_id_offset else 1
+    source_saved_squad_max = (1 << 63) - 1 - saved_squad_id_offset
     roster = []
     saved_ids, member_ids = set(), set()
     for order, squad in enumerate(squads):
         if (not isinstance(squad, dict) or
-                not is_int(squad.get("Id"), 0, (1 << 63) - 2) or
-                squad["Id"] + 1 in saved_ids or
+                not is_int(squad.get("Id"), source_saved_squad_min,
+                           source_saved_squad_max) or
+                squad["Id"] + saved_squad_id_offset in saved_ids or
                 not is_int(squad.get("Side"), 1, 2) or
                 not isinstance(squad.get("Ships"), list) or
                 len(squad["Ships"]) > 64):
             raise ValueError("Campaign saved-squad database has an invalid or duplicate squad")
-        # Unity starts SavedSquadId at -1 and increments before assignment,
-        # so its first durable squad is ID 0. Native ID 0 means "no saved
-        # squad"; shift every source ID by one at the import boundary.
-        native_saved_squad_id = squad["Id"] + 1
+        # Schema 73 maps Unity's first durable ID 0 to native ID 1. Preserve
+        # older captures' original positive IDs under their original contract.
+        native_saved_squad_id = squad["Id"] + saved_squad_id_offset
         saved_ids.add(native_saved_squad_id)
         stats = squad.get("Stats")
         battles = stats.get("BattlesFought") if isinstance(stats, dict) else None
