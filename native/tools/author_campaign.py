@@ -28,6 +28,7 @@ from carrier_family import (
 )
 from native_campaign_catalog import (
     load_original_campaign_catalog, load_original_campaign_levels,
+    load_neptune_seize_mining_field_positions,
     load_uranus_new_threat_reinforcement_wave,
     load_uranus_defensive_reinforcement_waves,
 )
@@ -112,8 +113,7 @@ def same_point(actual, expected) -> bool:
 def neptune_seize_mining_fields_match_source(scene: dict) -> bool:
     """Match Neptune I's five code-positioned ore fields exactly."""
     fields = scene.get("mining_asteroids")
-    expected = ([80, 300], [-320, -245], [-270, 390],
-                [-20, -175], [155, -120])
+    expected = load_neptune_seize_mining_field_positions()
     return (isinstance(fields, list) and len(fields) == len(expected) and
             all(sum(same_point(field.get("position"), point)
                     for field in fields if isinstance(field, dict)) == 1

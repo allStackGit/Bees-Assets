@@ -132,6 +132,30 @@ def _read_source_positions(method_body: str, name: str):
     return (-float(positions.group(1)), -float(positions.group(2)))
 
 
+def load_neptune_seize_mining_field_positions() -> tuple[tuple[float, float], ...]:
+    """Read Neptune I's explicitly authored mining field coordinates."""
+    root = Path(__file__).resolve().parents[2]
+    source_path = root / "Scripts/Levels/Level.Campaign.Neptune.cs"
+    try:
+        source = source_path.read_text(encoding="utf-8")
+    except OSError as error:
+        raise ValueError("cannot read Neptune I source mining field data") from error
+    method = _csharp_method_body(source, "Neptune1SeizeTheMeans")
+    positions = {}
+    for index, x, y in re.findall(
+        r"miningAsteroids\s*\[\s*(\d+)\s*\]\s*\.transform\.localPosition\s*=\s*"
+        r"new\s+Vector2\s*\(\s*(-?\d+(?:\.\d+)?)\s*,\s*"
+        r"(-?\d+(?:\.\d+)?)\s*\)\s*;", method,
+    ):
+        index = int(index)
+        if index in positions:
+            raise ValueError("Neptune I source repeats a mining field position")
+        positions[index] = (float(x), float(y))
+    if sorted(positions) != list(range(5)):
+        raise ValueError("Neptune I source must position all five mining fields")
+    return tuple(positions[index] for index in range(5))
+
+
 def load_uranus_new_threat_reinforcement_wave() -> tuple[
     float, tuple[int, ...], tuple[float, float]
 ]:
