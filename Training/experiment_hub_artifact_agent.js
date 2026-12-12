@@ -63,7 +63,7 @@ function filesForJob(folder,allowBeesCandidate=false,rolloutOnly=false,live=fals
     }
     return rolloutOnly?names.sort((a,b)=>Number(a.includes('/'))-Number(b.includes('/'))||
         Number(b==='rollout-live.log')-Number(a==='rollout-live.log')||
-        Number(b.endsWith('.json'))-Number(a.endsWith('.json'))||a.localeCompare(b)):names.sort();
+        Number(/\.(?:log|json)$/i.test(b))-Number(/\.(?:log|json)$/i.test(a))||a.localeCompare(b)):names.sort();
 }
 async function snapshotFile(root,relative) {
     const source=path.join(root,...relative.split('/'));
