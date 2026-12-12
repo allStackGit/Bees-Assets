@@ -1055,13 +1055,19 @@ class _InferenceGraphCache:
                        for caps,flags in layouts)
 
         @lru_cache(maxsize=256)
-        def choose(required, single):
+        def choose(required, single, admission_closed):
             # An exact graph avoids extra encoder and attention work.
             if (required,single) in exact:
                 return required,single
             cost=sum(n*w for n,w in zip(required,widths))
             for candidate_cost,caps,flags in choices:
-                if 4*candidate_cost>5*cost:
+                # Once VRAM closes capture admission, a moderately larger
+                # already captured graph is preferable to constructing an
+                # entire eager forward from Python. Keep normal capture-time
+                # shape selection tight; preserve the per-family and
+                # singleton compatibility checks in both modes.
+                if (2*candidate_cost>3*cost if admission_closed
+                        else 4*candidate_cost>5*cost):
                     break
                 # Empty families may use a nonempty graph: the native
                 # packer supplies only inert sentinel rows and empty CSR
@@ -1078,7 +1084,7 @@ class _InferenceGraphCache:
 
     def compatible_layout(self, policy, batch, capacities, singleton):
         entry=self.layout_choices.get((id(policy),batch))
-        return None if entry is None else entry[1](capacities,singleton)
+        return None if entry is None else entry[1](capacities,singleton,self.admission_closed)
 
     def curriculum_renewal_due(self, stage, now):
         """Observe actual rejected captures, not all eager evaluations."""
@@ -2527,7 +2533,6 @@ def run_local_inference_owner(directory: Path) -> int:
             else:
                 for _,_,result in group:
                     respond(result,error=exc)
-        graph_cache.finish_timings()
 
     # Preparation lanes borrow the existing player mappings. Keep their
     # read-side LRU separate from the execution owner's HIP registrations.
@@ -2740,6 +2745,7 @@ def run_local_inference_owner(directory: Path) -> int:
     def dispatch_once(*, prepare=True):
         while retire_wave():
             pass
+        graph_cache.finish_timings()
         for future,(key,group,slot) in tuple(preparing.items()):
             if not future.done():
                 continue

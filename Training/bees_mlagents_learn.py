@@ -1071,7 +1071,8 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                         if memory.path.name != filename or worker.arena != arena:
                             raise RuntimeError("Shared inference completion changed arena ownership.")
                         if inference_only:
-                            memory.check_packed_actions(arena,first,end-start)
+                            if not worker.early_pending:
+                                memory.check_packed_actions(arena,first,end-start)
                             # The arena already owns the environment actions.
                             # A frozen collector only counts genuine decisions.
                             worker_actions[slot_key(worker)][name] = ActionInfo(
@@ -1081,7 +1082,8 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                             complete_worker(worker)
                             continue
                         if not frozen and getattr(manager,"_direct_action_retention",False):
-                            memory.check_packed_actions(arena,first,end-start)
+                            if not worker.early_pending:
+                                memory.check_packed_actions(arena,first,end-start)
                             refs = manager.retain_mapped_actions(worker.worker_id,decisions.agent_id,
                                         memory.packed_action_view(arena,first,end-start))
                             worker_actions[slot_key(worker)][name] = ActionInfo(
