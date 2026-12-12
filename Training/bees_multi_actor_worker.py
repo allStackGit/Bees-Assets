@@ -24,7 +24,7 @@ from bees_process_safety import (
 )
 import bees_elastic_wan_actor_session as session_module
 import bees_wan_actor_worker as worker
-from bees_capacity_search import MIN_GAIN, EARLY_LOSS, trial_retry_delay
+from bees_capacity_search import MIN_GAIN, EARLY_LOSS, trial_retry_delay, sustainable_minibatch_rate
 
 
 def partition_environments(total: int, actors: int, capacity: int = 64) -> list[int]:
@@ -309,10 +309,11 @@ def run_group(args: Any) -> int:
                 or len(sample.get("members", [])) != count
                 or sample.get("ram", 1) >= 0.85 or sample.get("vram", 1) >= 0.95
                 or any(type(sample.get(k)) is not int or sample[k] <= 0
-                       for k in ("clock", "completed", "updates", "minibatches"))):
+                       for k in ("clock", "completed", "updates", "minibatches", "experiences"))
+                or type(sample.get("accepted_global")) is not int or sample["accepted_global"] < 0):
             p.pop("window", None)
             return None
-        context = [sample["session"], sample["control"], sample["other"]]
+        context = [sample["session"], sample["control"], sample.get("stage"), sample["other"]]
         if p.get("context") is not None and p["context"] != context:
             return False
         signature = [context, sample["topology"], sample["members"]]
@@ -335,16 +336,22 @@ def run_group(args: Any) -> int:
         baseline=p.get("baseline")
         if elapsed < (45 if baseline else 120) or sample["updates"]-first["updates"] < 2:
             return None
-        rate=(sample["minibatches"]-first["minibatches"])/elapsed
+        supply_elapsed=(sample["clock"]-first["clock"])/1e9
+        rate=sustainable_minibatch_rate(sample["minibatches"]-first["minibatches"],elapsed,
+            sample["experiences"]-first["experiences"],sample["accepted_global"]-first["accepted_global"],
+            supply_elapsed)
+        if rate is None or (rate==0 and baseline is None) or sample["consumed"] < first["consumed"]:
+            p.pop("window", None)
+            return None
         if baseline and elapsed<120 and rate>=(1-EARLY_LOSS)*baseline["optimizer"]:
             return None
-        if sample["minibatches"] <= first["minibatches"] or sample["consumed"] < first["consumed"]:
+        if sample["minibatches"] <= first["minibatches"]:
             p.pop("window", None)
             return None
         p["context"] = context
         p.pop("window", None)
-        return {"optimizer": (sample["minibatches"]-first["minibatches"])/elapsed,
-                "consumed": (sample["consumed"]-first["consumed"])/((sample["clock"]-first["clock"])/1e9),
+        return {"optimizer": rate,
+                "consumed": (sample["consumed"]-first["consumed"])/supply_elapsed,
                 "seconds": elapsed}
 
     def begin_restore(reason):
@@ -364,7 +371,7 @@ def run_group(args: Any) -> int:
             measured=candidate["seconds"] if candidate is not None else elapsed
             delay=(trial_retry_delay(baseline["optimizer"],candidate["optimizer"],measured,
                                      overhead=max(60,elapsed-measured))
-                   if candidate is not None else 60)
+                   if candidate is not None else 300)
             sign=1 if probe["candidate"]>probe["original"] else -1
             probe_direction=sign if count==probe["candidate"] else -sign
         else:
@@ -617,7 +624,7 @@ def run_group(args: Any) -> int:
                                     probe["candidate_rate"]=rate
                                     improved = rate["optimizer"] >= base*(1+MIN_GAIN)
                                     print(f"[Bees WAN process search] {probe['original']}={base:.3f} "
-                                          f"{count}={rate['optimizer']:.3f} completed minibatches/sec; "
+                                          f"{count}={rate['optimizer']:.3f} sustainable minibatches/sec; "
                                           f"machine consumption={rate['consumed']:.1f}/sec", flush=True)
                                     if improved:
                                         finish_probe(count)

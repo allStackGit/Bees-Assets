@@ -34,6 +34,13 @@ def trial_retry_delay(reference, candidate, seconds, overhead=60):
     return max(MIN_RETRY_SECONDS, (max(0.,seconds)*loss+overhead)/EXPLORATION_FRACTION)
 
 
+def sustainable_minibatch_rate(minibatches, elapsed, experiences, accepted, supply_elapsed):
+    """Cap completed optimizer throughput by fresh learning experience supply."""
+    if elapsed <= 0 or supply_elapsed <= 0 or experiences <= 0 or minibatches < 0 or accepted < 0:
+        return None
+    return min(minibatches / elapsed, (accepted / supply_elapsed) * minibatches / experiences)
+
+
 def population_step(count):
     """A modest trial large enough to measure gains at high populations."""
     return max(1,(count+9)//10)

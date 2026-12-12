@@ -41,7 +41,7 @@ _update_phases = {"cpu_preparation_seconds": 0.0,
                   "gpu_wait_seconds": 0.0,
                   "gpu_phase_seconds": 0.0}
 # One immutable snapshot for the controller thread and async optimizer.
-_completed_ppo = (0, 0, 0)
+_completed_ppo = (0, 0, 0, 0)
 _failed = False
 _kernel_dispatches = {}
 _critic_reuse_rows = {}
@@ -179,10 +179,11 @@ def publish_learner_step(step: int) -> None:
 
 
 def completed_ppo_work() -> dict:
-    updates, minibatches, completed_ns = _completed_ppo
+    updates, minibatches, completed_ns, experiences = _completed_ppo
     return {"completed_ppo_updates": updates,
             "completed_ppo_minibatches": minibatches,
-            "completed_ppo_monotonic_ns": completed_ns}
+            "completed_ppo_monotonic_ns": completed_ns,
+            "completed_ppo_experiences": experiences}
 
 
 def record_secondary_value_batch(rows: int) -> None:
@@ -398,7 +399,7 @@ def publish_ppo_update(seconds: float, materialize_seconds: float,
     _update_seconds += seconds
     _minibatches += minibatches
     completed_ns = time.monotonic_ns()
-    _completed_ppo = (_update_count, _minibatches, completed_ns)
+    _completed_ppo = (_update_count, _minibatches, completed_ns, _buffer_experiences)
     if not configured():
         return
     value_batches, value_rows = _secondary_values

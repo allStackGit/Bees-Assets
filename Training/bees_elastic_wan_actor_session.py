@@ -140,7 +140,25 @@ class ElasticActorSession(worker.ActorSession):
             "local_selected_rate": None, "local_selected_count": None,
             "local_axis": None, "local_choices": {},
             "global_axis_index":0,"global_best":None,
+            "axis_trials":{},
         }
+
+    def _remote_capacity_axes(self):
+        # Discover network supply first; a transport-limited simulation
+        # benchmark cannot distinguish CPU, inference and player capacity.
+        network = self.client._network_direct_receive and not self.client._local_shared_trajectory_upload
+        axes=[]
+        if network and self._allocation_upload_limit>1:
+            axes.append("upload_lanes")
+        if (self.torch_device=="cpu" and self.torch_threads is None
+                and self._local_inference is None and (self._effective_actor_cpus or 1)>1):
+            axes.append("inference_threads")
+        axes.append("environments")
+        if not network and self._allocation_upload_limit>1:
+            axes.append("upload_lanes")
+        if self._local_inference is None:
+            axes.append("gather_window")
+        return axes
 
     @property
     def _allocation_env_limit(self):
@@ -1456,20 +1474,7 @@ class ElasticActorSession(worker.ActorSession):
         """
         from bees_capacity_search import qualified_population, next_supply_probe, population_step
 
-        axes=[]
-        # Calibrate WAN transport before population: a blocked upload lane
-        # otherwise misattributes poor delivery to the number of players.
-        network = self.client._network_direct_receive and not self.client._local_shared_trajectory_upload
-        if network and self._allocation_upload_limit>1:
-            axes.append("upload_lanes")
-        if (self.torch_device=="cpu" and self.torch_threads is None
-                and self._local_inference is None and (self._effective_actor_cpus or 1)>1):
-            axes.append("inference_threads")
-        axes.append("environments")
-        if not network and self._allocation_upload_limit>1:
-            axes.append("upload_lanes")
-        if self._local_inference is None:
-            axes.append("gather_window")
+        axes=self._remote_capacity_axes()
         if capacity["local_axis"] is None:
             capacity["local_axis"]=axes[0]
         axis=capacity["local_axis"]
@@ -1508,6 +1513,7 @@ class ElasticActorSession(worker.ActorSession):
                 return
             retained=choices.get("environments",{}).get("value",self.env_count)
             capacity.update(local_discovery=False,local_reason=reason,
+                            global_axis_index=axes.index(axis) if not next_axis else 0,
                             local_sample=None,local_pressure=None,
                             best_count=retained,best_rate=None,rates={},
                             direction=1,sample=None,completion_seen=None,
@@ -1722,15 +1728,19 @@ class ElasticActorSession(worker.ActorSession):
                 self._process_probe_granted = False
                 self._process_probe_granted_at = None
         desired = self._desired_env_count()
-        axes=["environments"]
-        if (self.torch_device=="cpu" and self.torch_threads is None
-                and self._local_inference is None and (self._effective_actor_cpus or 1)>1):
-            axes.append("inference_threads")
-        if self._allocation_upload_limit>1:
-            axes.append("upload_lanes")
-        if self._local_inference is None:
-            axes.append("gather_window")
+        axes=self._remote_capacity_axes()
         index=capacity["global_axis_index"]%len(axes)
+        axis_trials=capacity["axis_trials"]
+        if not capacity["granted"] and not capacity.get("releasing") and not capacity["local_discovery"] and now>=capacity["retry_at"]:
+            # A rejected transport candidate must not suspend an otherwise
+            # profitable population or inference search for the same hour.
+            ready=next((i for i in ((index+offset)%len(axes) for offset in range(len(axes)))
+                        if now>=axis_trials.get(axes[i],(0.,1))[0]),None)
+            if ready is None:
+                capacity["retry_at"]=min(axis_trials.get(a,(0.,1))[0] for a in axes)
+            else:
+                index=ready
+                capacity["global_axis_index"]=index
         axis=axes[index]
         capacity["global_axis"]=axis
         allocation=(desired if axis=="environments" else
@@ -1769,16 +1779,16 @@ class ElasticActorSession(worker.ActorSession):
             # can refine their allocation before this machine's next axis.
             # Keep the incumbent serving training between coordinate probes.
             # The measured deficit and resize/warmup time set the cooldown.
-            from bees_capacity_search import trial_retry_delay
-            started=capacity.pop("probe_started",None)
+            capacity.pop("probe_started",None)
             delay=capacity.pop("probe_retry_delay",None)
             if delay is None:
                 # An interrupted comparison is not a measured zero-SPS
                 # candidate. Restore and retry a fresh baseline soon.
                 delay=60
-            capacity.update(retry_at=now+delay,sample=None,peak_memory=0,
-                            global_axis_index=next_index,global_best=None,best_rate=None,
-                            direction=capacity.get("next_direction",1),other_topology=None,completion_seen=None,rates={})
+            axis_trials[axis]=(now+delay,capacity.pop("next_direction",capacity["direction"]))
+            capacity.update(retry_at=max(now+60,min(axis_trials.get(a,(0.,1))[0] for a in axes)),
+                            sample=None,peak_memory=0,global_axis_index=next_index,
+                            global_best=None,best_rate=None,other_topology=None,completion_seen=None,rates={})
             capacity["releasing"]=True
 
         registered = state.get("registered_env_counts", {})
@@ -1849,6 +1859,10 @@ class ElasticActorSession(worker.ActorSession):
                     "session": self.session_id, "clock": state.get("sampled_monotonic_ns"),
                     "observed": now, "allocation_revision": self._allocation["revision"],
                     "control": state.get("control_epoch"), "topology": state.get("topology_epoch"),
+                    "stage": state.get("curriculum_stage"),
+                    "experiences": state.get("completed_ppo_experiences"),
+                    "accepted_global": sum(state.get(key,0) for key in (
+                        "accepted_team_0_steps_total","accepted_team_1_steps_total","accepted_other_steps_total")),
                     "other": [[k, counts[k], revisions[k], profiles[k]] for k in sorted(groups)
                               if groups[k] != self._supply_group],
                     "members": [[k, counts[k], revisions[k], profiles[k]] for k in sorted(groups)
@@ -1928,6 +1942,7 @@ class ElasticActorSession(worker.ActorSession):
             capacity["trial_started"] = now
             capacity["trial_reason"]="measuring incumbent and neighboring allocation"
             capacity["global_best"]=allocation
+            capacity["direction"]=axis_trials.get(axis,(0.,1))[1]
             capacity["deadline"]=now+30
         capacity["granted"] = True
         if capacity.get("trial_started") is None:
@@ -1974,10 +1989,16 @@ class ElasticActorSession(worker.ActorSession):
         completed = state.get("completed_ppo_monotonic_ns")
         updates = state.get("completed_ppo_updates")
         minibatches = state.get("completed_ppo_minibatches")
-        if any(type(value) is not int or value <= 0
-               for value in (completed, updates, minibatches)):
+        experiences = state.get("completed_ppo_experiences")
+        clock = state.get("sampled_monotonic_ns")
+        accepted = [state.get(key) for key in (
+            "accepted_team_0_steps_total","accepted_team_1_steps_total","accepted_other_steps_total")]
+        if (any(type(value) is not int or value <= 0
+                for value in (completed, updates, minibatches, experiences, clock))
+                or any(type(value) is not int or value < 0 for value in accepted)):
             return
-        current = (completed, updates, minibatches, int(state["topology_epoch"]))
+        current = (completed, updates, minibatches, int(state["topology_epoch"]),
+                   experiences, clock, sum(accepted))
         baseline = capacity["sample"]
         seen = capacity["completion_seen"]
         if seen is None:
@@ -1990,16 +2011,18 @@ class ElasticActorSession(worker.ActorSession):
             return
         elapsed = (current[0] - baseline[0]) / 1e9
         from bees_capacity_search import (qualified_population, next_population_probe,
-                                          population_step, trial_retry_delay, EARLY_LOSS)
+                                          population_step, trial_retry_delay, EARLY_LOSS,
+                                          sustainable_minibatch_rate)
         rates = capacity["rates"]
         candidate=bool(rates) and allocation not in rates
         if elapsed < (45 if candidate else 120) or current[1] - baseline[1] < 2:
             return
-        rate = (current[2] - baseline[2]) / elapsed
-        if candidate and rate>=rates[qualified_population(rates)]*(1-EARLY_LOSS) and elapsed<120:
-            return
-        if rate <= 0:
+        rate = sustainable_minibatch_rate(current[2]-baseline[2],elapsed,
+                    current[4]-baseline[4],current[6]-baseline[6],(current[5]-baseline[5])/1e9)
+        if rate is None or (rate == 0 and not candidate):
             capacity["sample"] = current
+            return
+        if candidate and rate>=rates[qualified_population(rates)]*(1-EARLY_LOSS) and elapsed<120:
             return
         peak = capacity["peak_memory"]
         memory = capacity["memory"]
@@ -2009,7 +2032,7 @@ class ElasticActorSession(worker.ActorSession):
                   if count<desired and value<memory[desired]]
         marginal = max(slopes, default=capacity.get("actor_memory_bytes", memory[desired])/desired)
         room = int(max(0, min(limit-peak,available)-self._ram_reserve(limit))/max(1,marginal))
-        print(f"[Bees remote capacity] measured {axis}={allocation} completed_minibatches_per_second={rate:.2f} "
+        print(f"[Bees remote capacity] measured {axis}={allocation} sustainable_minibatches_per_second={rate:.2f} "
               f"ram={peak/limit:.1%} vram={vram:.1%}",flush=True)
         reference=capacity["best_rate"]
         if vram>=0.95 and rates:

@@ -3034,7 +3034,12 @@ def main():
             return
         completed_rate=(sample[2]-previous[2])/elapsed
         supply_rate=(accepted-previous_accepted)/supply_elapsed
-        rate=min(completed_rate,supply_rate*(sample[2]-previous[2])/rows)
+        from bees_capacity_search import sustainable_minibatch_rate
+        rate=sustainable_minibatch_rate(sample[2]-previous[2],elapsed,rows,
+                                        accepted-previous_accepted,supply_elapsed)
+        if rate is None:
+            state["baseline"]=None
+            return
         if candidate:
             incumbent=state["rates"][qualified_population(state["rates"])]
             early=(supply_elapsed>=45 and rate<incumbent*(1-EARLY_LOSS))
