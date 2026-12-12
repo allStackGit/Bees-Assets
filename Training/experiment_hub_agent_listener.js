@@ -73,12 +73,12 @@ function approvedReleaseProjects(hub,id) {
                 projects.add('tinybrains');
             if(['courier','courier_lineage'].includes(job.project_id))
                 projects.add('courier');
-            if(['bees_native','bees_rollout'].includes(job.project_id))
+            if(job.project_id==='bees_rollout')
                 projects.add('bees');
         }
     if(projects.has('tinybrains_rollout'))projects.add('tinybrains');
     if(projects.has('courier_lineage'))projects.add('courier');
-    if(projects.has('bees_rollout')||projects.has('bees_native'))projects.add('bees');
+    if(projects.has('bees_rollout'))projects.add('bees');
     return [...projects].filter(project=>
         ['tinybrains','courier','bees'].includes(project));
 }

@@ -725,8 +725,8 @@ class LinuxSupervisor {
             checkpoint_stop_verified:checkpointStopVerified(record,receipt)};
     }
     readTerminalReceipt(record) {
-        if(!record.native_verified_at||!record.receipt_path||record.quarantined_at)
-            return null;
+        if(!record.receipt_path||record.project_id!=='bees_rollout'&&
+            (!record.native_verified_at||record.quarantined_at))return null;
         let fd;
         try {
             fd=this.fs.openSync(record.receipt_path,
@@ -809,8 +809,23 @@ class LinuxSupervisor {
         }
         return {state:'unverified',active:false,unit_exists:true};
     }
-    // Does not restart anything. A crash after the start request leaves a
-    // durable record that must be inspected before an operator can proceed.
+    async reconcileAbsent(jobId,projectId) {
+        const unknown={state:'unverified',diagnostic:'Linux native ownership could not be excluded.'};
+        const absentLedger=()=>{
+            if(this.fs.existsSync(this.lock)||this.gpuProbeCleanupPending())return false;
+            const disk=this.fs.existsSync(this.file)?JSON.parse(this.fs.readFileSync(this.file,'utf8')):
+                {version:1,revision:0,records:[]};
+            return disk.version===1&&disk.revision===this.state.revision&&Array.isArray(disk.records)&&
+                !disk.records.some(r=>r.job_id===jobId)&&!this.state.records.some(r=>r.job_id===jobId)&&
+                !this.fs.existsSync(path.join(this.root,'job-'+jobId+'.linux-receipt.json'));
+        };
+        if(projectId!=='bees_rollout'||!UUID.test(String(jobId))||!absentLedger())return unknown;
+        const result=await this.inspectUnit({job_id:jobId,unit:unitFor(jobId)});
+        if(result.unit_exists!==false||!absentLedger())return unknown;
+        return {state:'failed',prelaunch_absence_verified:true,active:false,
+            diagnostic:'No Linux owner journal, systemd unit or terminal receipt exists.'};
+    }
+    // Reconciliation never creates another process.
     async reconcile(jobId) {
         const record=this.state.records.find(r=>r.job_id===jobId);
         if(!record)throw Error('Unknown locally supervised job.');
@@ -859,13 +874,16 @@ class LinuxSupervisor {
                         String(error.message||error).slice(0,175);
             }
         }
-        const state=record.quarantined_at?'unverified'
+        const recovered=record.project_id==='bees_rollout'&&record.quarantined_at&&
+            terminalStates.has(result.state)&&result.active===false;
+        const state=recovered?'failed':record.quarantined_at?'unverified'
             :record.stop_requested_at&&result.active?'stop_requested'
             :record.stop_requested_at&&!result.active&&
                 result.state==='finished'?'stopped':result.state;
         const updated={...record,state,
             observed_at:new Date().toISOString(),
-            diagnostic:markerIssue||result.diagnostic||null};
+            diagnostic:markerIssue||result.diagnostic||(recovered?record.diagnostic:null)};
+        if(recovered)delete updated.quarantined_at;
         if(state==='stopped'&&result.checkpoint_stop_verified===true)
             updated.checkpoint_stop_verified=true;
         if(!record.native_verified_at&&result.active&&result.kernel_limits_verified)
@@ -875,7 +893,7 @@ class LinuxSupervisor {
             updated.terminal_cpu_time_ns=result.cpu_time_ns??null;
             updated.terminal_cpu_time_seconds=result.cpu_time_seconds??null;
         }
-        if(record.state!==updated.state||
+        if(record.state!==updated.state||recovered||
             record.native_verified_at!==updated.native_verified_at||
             record.native_terminal_at!==updated.native_terminal_at||
             record.checkpoint_stop_verified!==updated.checkpoint_stop_verified||

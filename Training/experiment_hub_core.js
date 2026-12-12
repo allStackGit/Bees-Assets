@@ -953,7 +953,7 @@ function gpuStartBlock(job,lease,machine) {
         return 'Native GPU execution is unavailable on this operating system.';
     if(!linuxGpuQualificationSupported(machine,r.gpu_count))
         return 'Native GPU Start requires a supported device qualification on the observed GPU set.';
-    if(job.project_id==='bees_native'&&machine.design_catalog?.bees_native?.docker_gpu_start===true) {
+    if(job.project_id==='bees_rollout'||job.project_id==='bees_native'&&machine.design_catalog?.bees_native?.docker_gpu_start===true) {
         if(job.gpu_qualification?.lease_id===lease.id&&
             (job.gpu_qualification.cleanup_required||job.gpu_qualification.status==='requested'))
             return 'Wait for the outstanding GPU probe or verified cleanup before Start.';
@@ -961,8 +961,8 @@ function gpuStartBlock(job,lease,machine) {
             gpu_inventory_source:machine.gpu_inventory_source,
             gpu_devices:machine.observed_gpus||[],
         },allocated,lease.gpu_bindings)?.length!==r.gpu_count)
-            return 'Docker GPU Start requires a fresh physical PCI lease.';
-        return null; // Docker verifies device denial and HIP before container creation.
+            return 'Bees GPU launch requires a fresh physical PCI lease.';
+        return null; // The actual native unit/container verifies device denial and the runtime.
     }
     if(job.gpu_qualification?.current!==true) {
         const proof=job.gpu_qualification;
@@ -1664,13 +1664,11 @@ function beesLiveActorBlock(snapshot,job) {
     const host=snapshot.machines.find(m=>m.id===job.assigned_machine_id);
     if(learner?.project_id!=='bees_native'||learner.status!=='running'||
         !(learner.frozen_parameters?.wan_actors>0)||learner.capacity_released_at||
-        !learner.dispatch_id||learner.live_execution?.state!=='running'||
-        learner.live_execution.dispatch_id!==learner.dispatch_id||
-        owner?.status!=='connected'||!supportsJobRuntime(owner,learner)||
+        !learner.dispatch_id||owner?.status!=='connected'||!supportsJobRuntime(owner,learner)||
         !snapshot.reservations.some(l=>l.id===learner.lease_id&&
             l.job_id===learner.id&&l.machine_id===owner.id&&l.project_id==='bees_native'&&
-            l.issued_by==='experiment-hub'&&l.status==='acknowledged'&&l.receipt_fresh===true))
-        return 'Attach requires a freshly verified running WAN-enabled learner on its original machine.';
+            l.issued_by==='experiment-hub'&&l.status==='acknowledged'))
+        return 'Attach requires an active WAN-enabled learner on its original machine.';
     if(!host||host.id===owner.id||host.status!=='connected'||
         !supportsJobRuntime(host,job)||!beesWanRouteMatches(host.design_catalog?.bees_rollout,owner)||
         frozen.lineage_root_id!==(learner.artifact_lineage_root_id||learner.id)||
@@ -8491,7 +8489,7 @@ class ExperimentHub {
             const proof=job.gpu_qualification;
             // Linux GPU device proof is an internal step of the assigned job,
             // not a separate operator action. Windows uses its pinned UUID.
-            if(job.resources.gpu_count&&host?.agent_platform==='linux'&&
+            if(job.project_id!=='bees_rollout'&&job.resources.gpu_count&&host?.agent_platform==='linux'&&
                 !(job.project_id==='bees_native'&&host.design_catalog?.bees_native?.docker_gpu_start===true)&&
                 !proof?.current&&!proof?.cleanup_required&&
                 (proof?.lease_id!==lease.id||proof.status==='verified')&&
@@ -8662,7 +8660,7 @@ class ExperimentHub {
                 for(const job of members) {
                     if(!job.resources?.gpu_count)continue;
                     const host=snapshot.machines.find(m=>m.id===job.assigned_machine_id);
-                    if(host?.agent_platform!=='linux'||
+                    if(host?.agent_platform!=='linux'||job.project_id==='bees_rollout'||
                         job.project_id==='bees_native'&&host.design_catalog?.bees_native?.docker_gpu_start===true)continue;
                     const proof=job.gpu_qualification;
                     if(proof?.lease_id===job.lease_id) {

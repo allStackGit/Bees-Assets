@@ -9785,7 +9785,7 @@ document.addEventListener('DOMContentLoaded', () => {
             }));
             if(j.status==='waiting_adapter'&&!j.lease_id)
                 actions.append(button('Coordinate capacity',()=>allocateJob([j.id])));
-            const automaticBeesGpuProbe=j.project_id==='bees_native'&&
+            const automaticBeesGpuProbe=j.project_id==='bees_rollout'||j.project_id==='bees_native'&&
                 machine?.design_catalog?.bees_native?.docker_gpu_start===true;
             if(automaticBeesGpuProbe&&j.status==='waiting_adapter'&&j.resources.gpu_count&&
                 !probeHoldsClaim)

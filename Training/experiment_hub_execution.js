@@ -303,9 +303,8 @@ class LocalExecution {
                     ?await this.supervisor.reconcile(job.id)
                     :await this.supervisor.start({...job,dispatch_id:order.dispatch_id},lease);
             }else if(!record) {
-                // Only the Docker backend can verify an absent deterministic
-                // container after excluding a concurrent journal/GPU probe.
-                // Native Linux and Windows keep missing ownership unverified.
+                // A native supervisor may prove pre-launch absence using its
+                // durable journal and deterministic native owner identity.
                 if(order.action==='inspect'&&
                     typeof this.supervisor.reconcileAbsent==='function')
                     observed=await this.supervisor.reconcileAbsent(job.id,job.project_id);
@@ -330,8 +329,8 @@ class LocalExecution {
                 catch{observed=null;}
             }else if(!record&&order.action==='start'&&
                 typeof this.supervisor.reconcileAbsent==='function') {
-                // Preserve the actual pre-launch rejection when Docker proves
-                // that no owned container could have started.
+                // Preserve the real pre-launch error when the supervisor
+                // can prove that no native workload was created.
                 try{observed=await this.supervisor.reconcileAbsent(job.id,job.project_id);}
                 catch{observed=null;}
             }

@@ -434,6 +434,19 @@ class WindowsSupervisor {
             throw error;
         }
     }
+    async reconcileAbsent(jobId,projectId) {
+        const unknown={state:'unverified',diagnostic:'Windows native ownership could not be excluded.'};
+        if(projectId!=='bees_rollout'||!UUID.test(String(jobId))||this.fs.existsSync(this.lock))return unknown;
+        const disk=this.fs.existsSync(this.file)?JSON.parse(this.fs.readFileSync(this.file,'utf8')):
+            {version:1,revision:0,records:[]};
+        if(disk.version!==1||disk.revision!==this.state.revision||!Array.isArray(disk.records)||
+            disk.records.some(r=>r.job_id===jobId)||this.state.records.some(r=>r.job_id===jobId)||
+            ['spec','receipt'].some(kind=>this.fs.existsSync(this.path.join(this.root,'job-'+jobId+'.'+kind+'.json'))))
+            return unknown;
+        // The native helper is spawned only after spec and owner journal commit.
+        return {state:'failed',prelaunch_absence_verified:true,active:false,
+            diagnostic:'No Windows owner journal, launch specification or terminal receipt exists.'};
+    }
     async reconcile(jobId) {
         const record=this.state.records.find(r=>r.job_id===jobId);
         if(!record)throw Error('Unknown Windows locally owned job.');
@@ -454,7 +467,10 @@ class WindowsSupervisor {
             }
         }
         let state=observation.state;
-        if(record.quarantined_at)state='unverified';
+        const recovered=record.project_id==='bees_rollout'&&record.quarantined_at&&
+            terminal.has(state)&&observation.owner_verified===true&&!observation.active;
+        if(recovered)state='failed';
+        else if(record.quarantined_at)state='unverified';
         else if(record.stop_requested_at) {
             if(observation.active)state='stop_requested';
             else if(terminal.has(state)) {
@@ -465,14 +481,15 @@ class WindowsSupervisor {
         }
         if(state==='failed'&&observation.exit_code!=null)
             issue='Windows workload exited with code '+observation.exit_code+'.';
-        const updated={...record,state,diagnostic:issue};
-        if(updated.state!==record.state||updated.diagnostic!==record.diagnostic)
+        const updated={...record,state,diagnostic:issue||(recovered?record.diagnostic:null)};
+        if(recovered)delete updated.quarantined_at;
+        if(updated.state!==record.state||updated.diagnostic!==record.diagnostic||recovered)
             this.commit(this.state.records.map(x=>
                 x.job_id===jobId?updated:x));
         return {state,active:observation.active,
             checkpoint_stop_verified:checkpointStop&&state==='stopped'&&
                 observation.owner_verified===true&&observation.exit_code===0,
-            diagnostic:issue,
+            diagnostic:updated.diagnostic,
             cpu_time_ns:observation.cpu_time_ns??null,
             // Keep the owner's verified decimal-seconds counter when the
             // nanosecond total is no longer a safe JavaScript integer.

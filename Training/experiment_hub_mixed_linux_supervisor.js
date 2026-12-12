@@ -159,9 +159,9 @@ class MixedLinuxSupervisor {
             return {state:'unverified',diagnostic:'Mixed launch lock may still own an unrecorded job.'};
         if(this.ownerForJob(jobId))
             return {state:'unverified',diagnostic:'Mixed ownership exists; reconcile the recorded owner.'};
-        return this.ownerForProject(projectId)===this.docker
-            ?this.docker.reconcileAbsent(jobId)
-            :{state:'unverified',diagnostic:'Native absence cannot prove that no systemd service was launched.'};
+        const owner=this.ownerForProject(projectId);
+        return owner?.reconcileAbsent?owner.reconcileAbsent(jobId,projectId):
+            {state:'unverified',diagnostic:'No installed owner can verify native absence.'};
     }
 }
 
