@@ -3065,6 +3065,10 @@ struct CampaignReplaySetup {
     campaign_id: String,
     mission_id: String,
     player_side: i32,
+    /// The source campaign's runtime HiveMind profile, frozen with the
+    /// battle so offline playback can reproduce its original ownership.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    campaign_hivemind: Option<fleet_builder::NativeHiveMindFleet>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     deployed_squads: Option<Vec<i64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3129,6 +3133,7 @@ impl CampaignReplaySetup {
             campaign_id: mission.campaign_id.to_owned(),
             mission_id: mission.mission_id.to_owned(),
             player_side: mission.player_side,
+            campaign_hivemind: mission.campaign_hivemind.cloned(),
             deployed_squads: mission.deployed_squads.map(<[i64]>::to_vec),
             fleet_inspection: mission.fleet_inspection.cloned(),
             codex_known: mission.codex_known.map(<[u8]>::to_vec),
@@ -3181,11 +3186,16 @@ impl CampaignReplaySetup {
         if format!("{:x}", Sha256::digest(&bytes)) != setup.source_config_sha256 {
             return Err(invalid("recorded campaign source configuration changed").into());
         }
+        let source_run: RunConfig = serde_json::from_slice(&bytes)?;
+        if source_run.campaign_hivemind_profile && setup.campaign_hivemind.is_none() {
+            return Err(invalid(
+                "recorded campaign replay is missing its original HiveMind profile",
+            ).into());
+        }
         if use_archive {
-            let config: RunConfig = serde_json::from_slice(&bytes)?;
             let root = source.parent().ok_or_else(|| invalid("recorded campaign has no asset directory"))?;
-            for asset in config.levels.iter().map(|level| &level.scene)
-                .chain(config.collision_matrix.iter()).chain(config.stage_palette.iter())
+            for asset in source_run.levels.iter().map(|level| &level.scene)
+                .chain(source_run.collision_matrix.iter()).chain(source_run.stage_palette.iter())
             {
                 let file = replay_asset_path(root, asset, false)?
                     .ok_or_else(|| invalid("unsafe recorded campaign asset path"))?;
@@ -3193,7 +3203,7 @@ impl CampaignReplaySetup {
                     return Err(invalid("recorded campaign asset is not a regular file").into());
                 }
             }
-            if setup.assets_sha256.as_ref() != Some(&native_start_asset_digests(&source, &config)?) {
+            if setup.assets_sha256.as_ref() != Some(&native_start_asset_digests(&source, &source_run)?) {
                 return Err(invalid("recorded campaign physical archive changed").into());
             }
             setup.source_config = source;
@@ -3211,7 +3221,7 @@ impl CampaignReplaySetup {
             campaign_id: &self.campaign_id,
             mission_id: &self.mission_id,
             campaign_objective: None,
-            campaign_hivemind: None,
+            campaign_hivemind: self.campaign_hivemind.as_ref(),
             carrier_reward_suppression: false,
             player_side: self.player_side,
             deployed_squads: self.deployed_squads.as_deref(),

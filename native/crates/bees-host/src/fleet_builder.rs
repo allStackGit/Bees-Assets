@@ -800,7 +800,8 @@ impl Objective {
 /// Existing durable network source configuration, supplied by the
 /// operator as BEES_NATIVE_HIVEMIND_FLEET_CONFIG. Authentication secrets
 /// remain environment-owned and are never included in the battle archive.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct NativeHiveMindFleet {
     pub(super) network: Value,
     pub(super) opponent_id: u64,
