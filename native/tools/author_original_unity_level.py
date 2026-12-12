@@ -1245,6 +1245,66 @@ def _source_saved_squad_veterans(
         squad.get("member_ids")]
 
 
+def _source_pluto_anomaly_starting_squads(scene: dict, player_side: int) -> None:
+    """Resolve Pluto I's initial composition calls against the checked-in save.
+
+    Level.Pluto1Anomaly selects two real SavedSquads before any trigger can
+    run. A physical capture records the resulting live actors, while the
+    Unity setup method and campaign database remain authoritative for which
+    saved identities must own them.
+    """
+    root = Path(__file__).resolve().parents[2]
+    source = (root / "Scripts/Levels/Level.Campaign.Pluto.cs").read_text(
+        encoding="utf-8-sig",
+    )
+    start = source.find("public void Pluto1Anomaly()")
+    end = source.find("public void Pluto2Reinforcements()", start)
+    if start < 0 or end < 0:
+        raise ValueError("Unity Pluto I setup method boundaries are unavailable")
+    method = source[start:end]
+    trigger = method.find("new Trigger(")
+    if trigger >= 0:
+        method = method[:trigger]
+    pattern = re.compile(
+        r"GetSquadByComposition\(\s*this\s*,\s*"
+        r"(?:ConfigData\.)?ShipTypes\.(\w+)\s*,\s*(\d+)"
+        r"(?:\s*,\s*(true|false))?"
+        r"(?:\s*,\s*(true|false))?\s*\)",
+    )
+    specs = [
+        (name, int(count), fewer == "true", more == "true")
+        for name, count, fewer, more in pattern.findall(method)
+    ]
+    if specs != [("Scout", 1, False, False), ("Honeybee", 1, False, False)]:
+        raise ValueError("Unity Pluto I initial saved-squad compositions changed")
+
+    # Resolve the startup calls against the pre-level roster. The captured
+    # Level marks these squads loaded after setup, so clear only that runtime
+    # bit in the temporary resolver view; all persistent DB ordering and
+    # membership remain untouched.
+    roster = scene.get("saved_squad_roster")
+    if not isinstance(roster, list):
+        return
+    source_view = dict(scene)
+    source_view["saved_squad_roster"] = [
+        {**squad, "is_loaded_into_level": False}
+        for squad in roster if isinstance(squad, dict)
+    ]
+    selected = _source_saved_squad_selection(source_view, player_side, specs)
+    if len(selected) != len(specs):
+        raise ValueError(
+            "Unity Pluto I has no complete Scout/Honeybee composition in the campaign save"
+        )
+    live = [squad for squad in scene.get("squads", [])
+            if isinstance(squad, dict) and squad.get("saved_squad_id", 0) > 0]
+    actual = [squad.get("saved_squad_id") for squad in live[:len(specs)]]
+    if actual != selected:
+        raise ValueError(
+            "Unity Pluto I live squads disagree with source composition selection "
+            "from campaign_fleet_data and campaign_saved_squads_data"
+        )
+
+
 def _source_pluto_reinforcements_wave(scene: dict, player_side: int) -> list[dict]:
     """Translate Pluto II's post-tutorial Bee wave from its source call."""
     source_file = (Path(__file__).resolve().parents[2] /
@@ -2017,6 +2077,8 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
             f"Original campaign mission {mission_id} lacks its source-authored map/player identity"
         )
     _validate_source_campaign_options(scene, source_level, mission_id, player_side)
+    if mission_id == 0:
+        _source_pluto_anomaly_starting_squads(scene, player_side)
     dialogue = {"player_side": player_side}
     if mission_id == 0:
         # Pluto I creates the Gunship after its opening report. The capture
