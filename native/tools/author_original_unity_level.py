@@ -599,6 +599,7 @@ def original_campaign_source_artifacts() -> tuple[Path, ...]:
         root / "Scripts" / "Data" / "SavedSquad.cs",
         root / "Scripts" / "Data" / "SquadShip.cs",
         *sorted(levels.glob("Level.Campaign*.cs")),
+        root / "native" / "assets" / "unity-freeplay-hulls.json",
         root / "native" / "assets" / "unity-freeplay-environment.json",
         root / "native" / "assets" / "unity-freeplay-maps.json",
         root / "native" / "assets" / "unity-freeplay-resource-layouts.json",
