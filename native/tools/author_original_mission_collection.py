@@ -738,10 +738,22 @@ def publish_original_campaign(collection: Path, options_file: Path, stock_assets
         mission_id, name, map_index = (
             definition["id"], definition["name"], definition["map_index"]
         )
+        expected_source_name = name
         if snapshot.get("native_game_schema") == 1:
             actual_side = snapshot.get("human_side")
+            persisted_options = snapshot.get("campaign_level_options")
+            persisted_name = (
+                persisted_options[mission_id].get("Name")
+                if isinstance(persisted_options, list) and
+                len(persisted_options) == 12 and
+                isinstance(persisted_options[mission_id], dict) else None
+            )
+            expected_source_name = (
+                persisted_name if isinstance(persisted_name, str) and
+                persisted_name.strip() else name
+            )
             valid_source = (
-                snapshot.get("level_name") == name and
+                snapshot.get("level_name") == expected_source_name and
                 snapshot.get("map_background") ==
                 ("pluto", "neptune", "titania", "uranus")[map_index] and
                 type(actual_side) is int and actual_side in (1, 2) and
@@ -766,7 +778,13 @@ def publish_original_campaign(collection: Path, options_file: Path, stock_assets
         if not valid_source:
             raise ValueError(
                 f"source campaign Level {index + 1} is not the original "
-                "persisted Human-side mission/map in source catalog order"
+                f"persisted Human-side mission/map in source catalog order: "
+                f"got name={snapshot.get('level_name')!r}, "
+                f"map={snapshot.get('map_background')!r}, "
+                f"player_side={actual_side!r}, bee_side={snapshot.get('bee_side')!r}; "
+                f"expected name={expected_source_name!r}, "
+                f"map={('pluto', 'neptune', 'titania', 'uranus')[map_index]!r}, "
+                f"player_side={player_side!r}"
             )
         mission_paths.append(path)
 

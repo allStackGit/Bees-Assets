@@ -1061,6 +1061,84 @@ def campaign_database_roster(scene: dict, save_directory: Path) -> list[dict]:
                           if isinstance(row, dict)}
         if len(captured_by_id) != len(captured_roster):
             raise ValueError("Source Level has malformed or duplicate saved-squad identities")
+        extra_ids = set(captured_by_id) - saved_ids
+        if extra_ids:
+            # Uranus III creates three Barges and a new persistent SavedSquad
+            # in its source setup method. It is absent from the pre-mission
+            # SQL roster by design; validate that one code-authored addition
+            # against the same durable ID frontiers before carrying it into
+            # the native campaign roster.
+            progress_counters = progress if isinstance(progress, dict) else {}
+            source_barge_id = progress_counters.get("SavedSquadId")
+            source_fleet_id = progress_counters.get("FleetId")
+            squad_number = progress_counters.get("HumanCampaignSavedSquadNumber")
+            player_side = (source_configuration.get("HumanSide")
+                           if isinstance(source_configuration, dict) else
+                           targeting_context.get("user_side")
+                           if isinstance(targeting_context, dict) else None)
+            source = (Path(__file__).resolve().parents[2] /
+                      "Scripts/Levels/Level.Campaign.Uranus3.cs").read_text(
+                          encoding="utf-8-sig")
+            barge_add = re.findall(
+                r"CurrentShips\.AddShipsToFleet\(ConfigData\.ShipTypes\.Barge,\s*(\d+)\)",
+                source,
+            )
+            if (mission_id != 11 or len(extra_ids) != 1 or
+                    barge_add != ["3"] or
+                    re.search(r"BuildNewSquad\([^;]*?ShipTypes\.Barge,\s*3\s*\)",
+                              source, re.S) is None or
+                    not is_int(source_barge_id, 0, (1 << 63) - 3) or
+                    not is_int(source_fleet_id, 0, (1 << 63) - 4) or
+                    not is_int(squad_number, 0, (1 << 31) - 1) or
+                    player_side not in (1, 2)):
+                raise ValueError("Campaign DB and source Level contain different saved-squad identities")
+            created_id = source_barge_id + 2
+            created = captured_by_id[created_id] if created_id in extra_ids else None
+            expected_fleet_ids = list(range(source_fleet_id + 1,
+                                            source_fleet_id + 4))
+            if (created is None or
+                    created.get("order", created.get("saved_squad_order")) != len(roster) or
+                    created.get("side") != player_side or
+                    created.get("battles_fought") != 0 or
+                    created.get("name") != f"Squad #{squad_number}" or
+                    created.get("shooting_strategy_id") != 1 or
+                    created.get("cease_fire") is not False or
+                    created.get("should_chase") is not False or
+                    created.get("is_matching_speed") is not False or
+                    created.get("custom_color_rgb") is not None or
+                    created.get("is_loaded_into_level") is not True or
+                    not isinstance(created.get("ships"), list) or
+                    len(created["ships"]) != 3 or
+                    [ship.get("fleet_ship_id") for ship in created["ships"]] !=
+                        expected_fleet_ids or
+                    any(ship.get("ship_type") != ship_types.get("Barge") or
+                        ship.get("is_dead") is not False or
+                        ship.get("health") != hulls_by_type[0].get("max_health") or
+                        ship.get("max_health") != hulls_by_type[0].get("max_health")
+                        for ship in created["ships"])):
+                raise ValueError("Uranus III source-created Barge squad disagrees with the campaign identity counters")
+            roster.append({
+                "saved_squad_id": created_id,
+                "saved_squad_order": len(roster),
+                "side": player_side,
+                "battles_fought": 0,
+                "name": f"Squad #{squad_number}",
+                "shooting_strategy": "First Seen",
+                "cease_fire": False,
+                "should_chase": False,
+                "is_matching_speed": False,
+                "has_custom_color": False,
+                "is_loaded_into_level": True,
+                "ships": [{
+                    "fleet_ship_id": ship["fleet_ship_id"],
+                    "ship_type": ship_types["Barge"],
+                    "is_dead": False,
+                    "health": ship["health"],
+                    "max_health": ship["max_health"],
+                    "offset": ship["offset"],
+                } for ship in created["ships"]],
+            })
+            saved_ids.add(created_id)
         if set(captured_by_id) != saved_ids:
             raise ValueError("Campaign DB and source Level contain different saved-squad identities")
         for row in roster:
@@ -1375,9 +1453,10 @@ def apply_source_campaign_starting_positions(scene: dict) -> None:
             any(type(value) not in (int, float) or not math.isfinite(value)
                 for value in home) for home in homes)):
         raise ValueError("Original campaign source map has invalid faction homes")
-    scene["starting_positions"] = [
-        {"x": home[0], "y": home[1]} for home in homes
-    ]
+    # native_campaign_source and every source-wave adapter use the native
+    # Level contract's [x, y] pairs. Keep this representation stable when
+    # refreshing homes from the checked-in campaign options.
+    scene["starting_positions"] = [list(home) for home in homes]
 
 
 def source_campaign_mining_layout(scene: dict) -> dict:
