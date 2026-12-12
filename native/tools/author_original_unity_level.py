@@ -1058,12 +1058,16 @@ def _source_neptune_production_waves(scene: dict, player_side: int) -> list[dict
             raise ValueError("Unity Neptune II source must define each opening wave timer once")
         opening_delays.append(float(matches[0]))
     repeat_delays = re.findall(r"wave5\.Reuse\s*\(\s*([0-9]+(?:\.[0-9]+)?)f\s*,", method)
+    initial_wave_counts = re.findall(r"int\s+waveCount\s*=\s*(\d+)\s*;", method)
+    increment_counts = re.findall(r"waveCount\s*\+\+\s*;", method)
     if (len(repeat_delays) != 1 or
+            len(initial_wave_counts) != 1 or len(increment_counts) != 1 or
             any(delay <= 0 for delay in opening_delays) or
             opening_delays != sorted(set(opening_delays)) or
             float(repeat_delays[0]) <= 0):
         raise ValueError("Unity Neptune II source wave schedule is invalid")
     repeat_delay = float(repeat_delays[0])
+    initial_wave_count = int(initial_wave_counts[0])
     source_start_offsets = re.findall(
         r"CurrentLevelOptions\.AIStartingPosition\s*-\s*new\s+Vector2\s*\(\s*"
         r"(-?[0-9]+(?:\.[0-9]+)?)\s*,\s*(-?[0-9]+(?:\.[0-9]+)?)\s*\)",
@@ -1106,9 +1110,11 @@ def _source_neptune_production_waves(scene: dict, player_side: int) -> list[dict
                   "spawn": spawn, "entry": home})
     selected_ids.update(veterans)
     selected_ids.update(selected)
-    wave_number = 5
+    wave_number = initial_wave_count + 1
     while True:
-        after_seconds = opening_delays[3] + (wave_number - 4) * repeat_delay
+        after_seconds = opening_delays[3] + (
+            wave_number - initial_wave_count
+        ) * repeat_delay
         specs = base_late_specs + late_wave_growth * max(
             0, wave_number - growth_threshold,
         )
