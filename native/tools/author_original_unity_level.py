@@ -9,6 +9,7 @@ event/command contract; absent mission events are never fabricated.
 """
 
 import argparse
+import ast
 import hashlib
 import importlib.util
 import json
@@ -71,6 +72,212 @@ def is_int(value: object, minimum: int, maximum: int) -> bool:
     return type(value) is int and minimum <= value <= maximum
 
 
+def _campaign_first_run_saved_squads(
+    progress: dict, fleet_rows: list[dict], player_side: int,
+) -> list[dict]:
+    """Recreate Unity's first-run campaign SavedSquads from source and FleetData.
+
+    Unity creates this roster in SetupFirstTimePlayingHumanCampaign, after the
+    campaign fleet has been initialized but before Pluto I is loaded. A fresh
+    SQL save therefore legitimately has an empty campaign_saved_squads_data.
+    """
+    if (progress.get("HasStartedHumanCampaign") is not False or
+            progress.get("CurrentHumanCampaignLevel") != 0 or
+            not is_int(progress.get("SavedSquadId"), -1, (1 << 31) - 1)):
+        raise ValueError("First-run campaign bootstrap requires an untouched human campaign")
+    root = Path(__file__).resolve().parents[2]
+    setup_source = (root / "Scripts/ConfigData.Runtime.cs").read_text(
+        encoding="utf-8-sig",
+    )
+    method_match = re.search(
+        r"public\s+static\s+void\s+SetupFirstTimePlayingHumanCampaign\s*\(\)\s*\{",
+        setup_source,
+    )
+    if method_match is None:
+        raise ValueError("Unity first-run campaign setup method is unavailable")
+    opening = setup_source.find("{", method_match.start(), method_match.end())
+    depth = 0
+    closing = None
+    for index in range(opening, len(setup_source)):
+        if setup_source[index] == "{":
+            depth += 1
+        elif setup_source[index] == "}":
+            depth -= 1
+            if depth == 0:
+                closing = index
+                break
+    if closing is None:
+        raise ValueError("Unity first-run campaign setup method is unterminated")
+    method = setup_source[opening + 1:closing]
+
+    # The source method's fleet builder loops each contain one immutable
+    # BuildNewSquad call. Expand those bounded loops in source order so saved
+    # squad IDs, side-specific names, and available FleetShip allocation match
+    # Unity's startup sequence.
+    loop_pattern = re.compile(r"for\s*\(\s*int\s+i\s*=\s*0\s*;\s*i\s*<\s*(\d+)\s*;\s*i\+\+\s*\)\s*\{")
+    while True:
+        match = loop_pattern.search(method)
+        if match is None:
+            break
+        body_open = method.find("{", match.start(), match.end())
+        body_depth = 0
+        body_close = None
+        for index in range(body_open, len(method)):
+            if method[index] == "{":
+                body_depth += 1
+            elif method[index] == "}":
+                body_depth -= 1
+                if body_depth == 0:
+                    body_close = index
+                    break
+        if body_close is None:
+            raise ValueError("Unity first-run campaign squad loop is unterminated")
+        body = method[body_open + 1:body_close]
+        if body.count("BuildNewSquad(") != 1 or re.sub(
+                r"CurrentShips\.BuildNewSquad\(.*?\);", "", body,
+                flags=re.DOTALL).strip():
+            raise ValueError("Unity first-run campaign squad loop changed shape")
+        method = method[:match.start()] + body * int(match.group(1)) + method[body_close + 1:]
+
+    call = re.compile(
+        r"CurrentShips\.BuildNewSquad\(\s*\$\"Squad #\{UserProgressData\.("
+        r"Human|Bee)CampaignSavedSquadNumber\+\+\}\"\s*,\s*"
+        r"Configuration\.(Human|Bee)Side\s*,\s*ShipTypes\.(\w+)\s*,\s*(\d+)\s*\)"
+    )
+    calls = list(call.finditer(method))
+    if (not calls or method.count("BuildNewSquad(") != len(calls) or
+            [(row.group(2), row.group(3), int(row.group(4))) for row in calls[:3]] != [
+                ("Human", "Scout", 1), ("Human", "Gunship", 1),
+                ("Bee", "Honeybee", 1),
+            ]):
+        raise ValueError("Unity first-run campaign squad source is unsupported")
+
+    gameplay = (root / "Scripts/ConfigData.Gameplay.cs").read_text(
+        encoding="utf-8-sig",
+    )
+    ship_offset = re.search(
+        r"Vector2\s+ShipOffset\s*=\s*new Vector2\(\s*([\d.]+)\s*,\s*([\d.]+)\s*\)",
+        gameplay,
+    )
+    if ship_offset is None:
+        raise ValueError("Unity saved-squad formation base is unavailable")
+    base_offset = [float(ship_offset.group(1)), float(ship_offset.group(2))]
+    fox = re.search(r"const\s+float\s+FOX\s*=\s*([\d.]+)", gameplay)
+    foy = re.search(r"const\s+float\s+FOY\s*=\s*([\d.]+)", gameplay)
+    if fox is None or foy is None:
+        raise ValueError("Unity saved-squad formation constants are unavailable")
+    constants = {"FOX": float(fox.group(1)), "FOY": float(foy.group(1))}
+
+    def evaluate(expression: str) -> float:
+        expression = re.sub(r"(?<=\d)f\b", "", expression.strip())
+        node = ast.parse(expression, mode="eval").body
+        def visit(current):
+            if isinstance(current, ast.Constant) and type(current.value) in (int, float):
+                return float(current.value)
+            if isinstance(current, ast.Name) and current.id in constants:
+                return constants[current.id]
+            if isinstance(current, ast.UnaryOp) and isinstance(current.op, (ast.UAdd, ast.USub)):
+                value = visit(current.operand)
+                return value if isinstance(current.op, ast.UAdd) else -value
+            if isinstance(current, ast.BinOp) and isinstance(current.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)):
+                left, right = visit(current.left), visit(current.right)
+                if isinstance(current.op, ast.Add): return left + right
+                if isinstance(current.op, ast.Sub): return left - right
+                if isinstance(current.op, ast.Mult): return left * right
+                if right != 0: return left / right
+            raise ValueError("Unity saved-squad formation expression is unsupported")
+        return visit(node)
+
+    formations = {}
+    for name in ("GeneratedSquadFormationOffsets4x4",
+                 "GeneratedSquadFormationOffsets4x4Medium",
+                 "GeneratedSquadFormationOffsets2x2",
+                 "GeneratedSquadFormationOffsets2x2Large"):
+        array = re.search(
+            rf"{name}\s*=\s*\{{(.*?)\}};", gameplay, re.DOTALL,
+        )
+        if array is None:
+            raise ValueError(f"Unity {name} source is unavailable")
+        values = re.findall(
+            r"ShipOffset\s*\*\s*new Vector2\(\s*([^,]+)\s*,\s*([^)]+)\s*\)",
+            array.group(1),
+        )
+        if not values:
+            raise ValueError(f"Unity {name} source has no authored offsets")
+        formations[name] = [
+            [base_offset[0] * evaluate(x) * 2,
+             base_offset[1] * evaluate(y) * 1.5]
+            for x, y in values
+        ]
+    large_match = re.search(r"LargeShips\s*=\s*new HashSet<ShipTypes>\s*\{([^}]+)\}", gameplay)
+    medium_match = re.search(r"MediumShips\s*=\s*new HashSet<ShipTypes>\s*\{([^}]+)\}", gameplay)
+    if large_match is None or medium_match is None:
+        raise ValueError("Unity saved-squad size classes are unavailable")
+    large_types = set(re.findall(r"ShipTypes\.(\w+)", large_match.group(1)))
+    medium_types = set(re.findall(r"ShipTypes\.(\w+)", medium_match.group(1)))
+
+    ship_types = _source_ship_type_values()
+    hull_rows = read(Path(__file__).resolve().parents[1] / "assets" /
+                      "unity-freeplay-hulls.json").get("ships")
+    hulls_by_type = {row["ship_type"]: row for row in hull_rows if isinstance(row, dict)}
+    used_fleet_ids = set()
+    output, call_id = [], progress["SavedSquadId"] + 1
+    human_number = progress.get("HumanCampaignSavedSquadNumber", 0)
+    bee_number = progress.get("BeeCampaignSavedSquadNumber", 0)
+    if (not is_int(human_number, 0, (1 << 31) - 1) or
+            not is_int(bee_number, 0, (1 << 31) - 1) or
+            player_side not in (1, 2) or
+            not isinstance(fleet_rows, list)):
+        raise ValueError("First-run campaign counters, side or FleetData are invalid")
+    for match in calls:
+        counter, side_name, type_name, requested_count = match.groups()
+        requested_count = int(requested_count)
+        if type_name not in ship_types:
+            raise ValueError(f"Unity first-run campaign names unknown ship type {type_name}")
+        ship_type = ship_types[type_name]
+        if ship_type not in hulls_by_type:
+            raise ValueError(f"Unity first-run campaign has no native hull {type_name}")
+        side = player_side if side_name == "Human" else 3 - player_side
+        number = human_number if counter == "Human" else bee_number
+        if counter == "Human": human_number += 1
+        else: bee_number += 1
+        formation_name = "GeneratedSquadFormationOffsets4x4"
+        if requested_count <= 4:
+            formation_name = ("GeneratedSquadFormationOffsets2x2Large"
+                              if type_name in large_types else
+                              "GeneratedSquadFormationOffsets2x2")
+        if type_name in medium_types:
+            formation_name = "GeneratedSquadFormationOffsets4x4Medium"
+        offsets = ([[0.0, 0.0]] if requested_count == 1 else
+                   formations[formation_name][:requested_count])
+        members = []
+        for fleet_row in fleet_rows:
+            if (fleet_row["t"] == ship_type and fleet_row["d"] == 0 and
+                    fleet_row["i"] not in used_fleet_ids):
+                used_fleet_ids.add(fleet_row["i"])
+                members.append({
+                    "FleetId": fleet_row["i"], "ShipType": type_name,
+                    "Offset": {"x": offsets[len(members)][0],
+                               "y": offsets[len(members)][1]},
+                })
+                if len(members) == requested_count:
+                    break
+        if members:
+            output.append({
+                "Id": call_id, "Side": side,
+                "Name": f"Squad #{number}",
+                "Color": {"r": 0, "g": 0, "b": 0, "a": 0},
+                "StartingPosition": {"x": 0, "y": 0},
+                "CeaseFire": False,
+                "IsMatchingSpeed": False,
+                "ChosenShootingStrategy": "First Seen",
+                "Stats": {"BattlesFought": 0},
+                "Ships": members,
+            })
+        call_id += 1
+    return output
+
+
 def vector(value: object, label: str) -> list[float]:
     """Read Unity's Vector2 object, preserving exact authored float values."""
     if (not isinstance(value, dict) or set(value) != {"x", "y"} or
@@ -88,7 +295,10 @@ def campaign_database_roster(scene: dict, save_directory: Path) -> list[dict]:
     squad_path = directory / "campaign_saved_squads_data.json"
     fleet_path = directory / "campaign_fleet_data.json"
     manifest_path = directory / "bees-unity-export.json"
+    progress_path = directory / "user_progress.json"
     paths = [squad_path, fleet_path]
+    if progress_path.exists():
+        paths.append(progress_path)
     if manifest_path.exists():
         paths.append(manifest_path)
     if any(path.is_symlink() or not path.is_file() for path in paths):
@@ -106,8 +316,11 @@ def campaign_database_roster(scene: dict, save_directory: Path) -> list[dict]:
         payloads[path] = payload
     squads = json.loads(payloads[squad_path].decode("utf-8-sig"))
     fleet = json.loads(payloads[fleet_path].decode("utf-8-sig"))
-    if not isinstance(squads, list) or not isinstance(fleet, list):
-        raise ValueError("Campaign saved squads and fleet data must be arrays")
+    progress = (json.loads(payloads[progress_path].decode("utf-8-sig"))
+                if progress_path in payloads else None)
+    if (not isinstance(squads, list) or not isinstance(fleet, list) or
+            (progress is not None and not isinstance(progress, dict))):
+        raise ValueError("Campaign saved squads, fleet or progress data is malformed")
     if len(squads) > CAMPAIGN_SAVE_RECORD_LIMIT or len(fleet) > CAMPAIGN_SAVE_RECORD_LIMIT:
         raise ValueError("Campaign save source exceeds the native roster record limit")
     if manifest_path.exists():
@@ -119,7 +332,9 @@ def campaign_database_roster(scene: dict, save_directory: Path) -> list[dict]:
                 not isinstance(manifest.get("files_sha256"), dict)):
             raise ValueError("Campaign save manifest is not a Unity save export")
         hashes = manifest["files_sha256"]
-        for path in (squad_path, fleet_path):
+        for path in (squad_path, fleet_path, progress_path):
+            if path not in payloads:
+                continue
             expected = hashes.get(path.name)
             if (not isinstance(expected, str) or
                     re.fullmatch(r"[0-9a-f]{64}", expected) is None or
@@ -151,6 +366,17 @@ def campaign_database_roster(scene: dict, save_directory: Path) -> list[dict]:
                 not is_int(ship.get("d"), 0, 1)):
             raise ValueError("Campaign fleet database has an invalid or duplicate FleetShip")
         fleet_by_id[ship["i"]] = ship
+
+    targeting_context = scene.get("targeting_context")
+    if (not squads and scene.get("source_level_options_id") == 0 and
+            isinstance(progress, dict) and
+            progress.get("HasStartedHumanCampaign") is False and
+            progress.get("CurrentHumanCampaignLevel") == 0 and
+            isinstance(targeting_context, dict) and
+            targeting_context.get("user_side") in (1, 2)):
+        squads = _campaign_first_run_saved_squads(
+            progress, fleet, targeting_context["user_side"],
+        )
 
     loaded_ids = {
         squad.get("saved_squad_id") for squad in scene.get("squads", [])
@@ -232,7 +458,7 @@ def campaign_database_roster(scene: dict, save_directory: Path) -> list[dict]:
             "should_chase": False,
             "is_matching_speed": squad["IsMatchingSpeed"],
             "has_custom_color": custom_color,
-            "is_loaded_into_level": squad["Id"] in loaded_ids,
+            "is_loaded_into_level": native_saved_squad_id in loaded_ids,
             "ships": ships,
         }
         if custom_color:
@@ -2410,6 +2636,9 @@ def author(output: Path, source_path: Path, matrix_path: Path,
             campaign_save_directory / "campaign_saved_squads_data.json",
             campaign_save_directory / "campaign_fleet_data.json",
         ]
+        progress_file = campaign_save_directory / "user_progress.json"
+        if progress_file.exists():
+            campaign_save_files.append(progress_file)
         manifest = campaign_save_directory / "bees-unity-export.json"
         if manifest.exists():
             campaign_save_files.append(manifest)
