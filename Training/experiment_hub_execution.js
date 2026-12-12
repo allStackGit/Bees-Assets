@@ -305,7 +305,8 @@ class LocalExecution {
             }else if(!record) {
                 // A native supervisor may prove pre-launch absence using its
                 // durable journal and deterministic native owner identity.
-                if(order.action==='inspect'&&
+                if((order.action==='inspect'||
+                    (order.action==='stop'&&job.project_id==='bees_rollout'))&&
                     typeof this.supervisor.reconcileAbsent==='function')
                     observed=await this.supervisor.reconcileAbsent(job.id,job.project_id);
                 else {
