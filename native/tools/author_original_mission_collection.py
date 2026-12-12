@@ -201,6 +201,15 @@ def validate_original_campaign_sources(configuration: dict, sources: list[Path])
             definition["id"], definition["name"], definition["map_index"]
         )
         snapshot = json.loads(source.read_text(encoding="utf-8"))
+        if isinstance(snapshot, dict) and snapshot.get("native_game_schema") == 1:
+            if (snapshot.get("map_background") !=
+                    ("pluto", "neptune", "titania", "uranus")[map_index] or
+                    snapshot.get("human_side") != 2 or snapshot.get("bee_side") != 1):
+                raise ValueError(
+                    f"native campaign GameScene {mission_id} is not source mission "
+                    f"{name!r} on the original Human-side map"
+                )
+            continue
         context = snapshot.get("targeting_context") if isinstance(snapshot, dict) else None
         if (not isinstance(snapshot, dict) or
                 type(snapshot.get("source_level_options_id")) is not int or
@@ -357,10 +366,12 @@ def author_collection(source_manifest: Path, destination: Path,
             source = absolute(mission["source"])
             snapshot = json.loads(source.read_text(encoding="utf-8-sig"))
             if (not isinstance(snapshot, dict) or
-                    type(snapshot.get("schema_version")) is not int):
-                raise ValueError("original mission source has no Unity physical schema version")
+                    (type(snapshot.get("schema_version")) is not int and
+                     snapshot.get("native_game_schema") != 1)):
+                raise ValueError("original mission source has no supported native scene schema")
             source_inputs.append(MissionSourceArtifacts(
-                source, file_sha256(source), snapshot["schema_version"],
+                source, file_sha256(source),
+                (snapshot.get("schema_version", snapshot.get("native_game_schema", 0))),
             ))
         else:
             source_inputs.append(source_capture_path(
@@ -462,6 +473,8 @@ def author_collection(source_manifest: Path, destination: Path,
                 deferred_hivemind=mission.get("deferred_hivemind", False),
                 source_identity_path=source_inputs[index - 1].scene,
                 campaign_save_directory=campaign_save_directory,
+                campaign_mission_id=(index - 1 if original_campaign_options is not None
+                                     else None),
             )
             if file_sha256(collision_matrix) != collision_matrix_sha:
                 raise ValueError(
@@ -669,11 +682,22 @@ def publish_original_campaign(collection: Path, options_file: Path, stock_assets
         mission_id, name, map_index = (
             definition["id"], definition["name"], definition["map_index"]
         )
-        if (snapshot.get("source_level_options_id") != mission_id or
-                snapshot.get("source_level_options_name") != name or
-                snapshot.get("source_level_map_index") != map_index or
-                (snapshot.get("targeting_context") or {}).get("user_side") != 2 or
-                (snapshot.get("targeting_context") or {}).get("has_player") is not True):
+        if snapshot.get("native_game_schema") == 1:
+            valid_source = (
+                snapshot.get("level_name") == name and
+                snapshot.get("map_background") ==
+                ("pluto", "neptune", "titania", "uranus")[map_index] and
+                snapshot.get("human_side") == 2 and snapshot.get("bee_side") == 1
+            )
+        else:
+            valid_source = (
+                snapshot.get("source_level_options_id") == mission_id and
+                snapshot.get("source_level_options_name") == name and
+                snapshot.get("source_level_map_index") == map_index and
+                (snapshot.get("targeting_context") or {}).get("user_side") == 2 and
+                (snapshot.get("targeting_context") or {}).get("has_player") is True
+            )
+        if not valid_source:
             raise ValueError(
                 f"source campaign Level {index + 1} is not the original "
                 "persisted Human-side mission/map in source catalog order"

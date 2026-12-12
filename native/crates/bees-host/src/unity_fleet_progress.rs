@@ -333,7 +333,10 @@ fn source_saved_squad_id_offset(
             Err(error) => return Err(error),
         };
         let schema = receipt["unity_physical_schema_version"].as_u64().unwrap_or(0);
-        let current_offset = i64::from(schema >= 73);
+        let current_offset = i64::from(
+            receipt["source_scene_kind"].as_str() == Some("native_game_scene") ||
+                schema >= 73,
+        );
         if offset.is_some_and(|expected| expected != current_offset) {
             return Err(invalid("campaign source scenes use different SavedSquad ID encodings"));
         }

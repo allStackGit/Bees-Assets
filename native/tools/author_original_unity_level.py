@@ -10,6 +10,7 @@ event/command contract; absent mission events are never fabricated.
 
 import argparse
 import ast
+import copy
 import hashlib
 import importlib.util
 import json
@@ -1406,6 +1407,124 @@ def required_source(scene: dict) -> tuple[dict, list[float], list[float]]:
                 raise ValueError(f"Source Level {category} collides with another physical identity")
             source_ids.add(value)
     return {"min": bounds_min, "max": bounds_max}, half_extents, scene["ships"]
+
+
+def native_campaign_source(scene: dict, mission_id: int,
+                           save_directory: Path | None) -> dict:
+    """Adapt a source-authored native GameScene to campaign authoring data.
+
+    Native GameScene is the deliverable consumed by the game. This view adds
+    only source metadata needed by the campaign author; physical entities,
+    layouts and IDs remain those already authored in the native scene.
+    """
+    if scene.get("native_game_schema") != 1:
+        return scene
+    if type(mission_id) is not int or not 0 <= mission_id < 12:
+        raise ValueError("native campaign GameScene requires its catalog mission ID")
+    catalog = load_original_campaign_catalog()
+    options_path = (save_directory / "campaign_levels_data.json"
+                    if save_directory is not None else None)
+    levels = load_original_campaign_levels(
+        options_path if options_path is not None and options_path.is_file() else None,
+        [row["map_index"] for row in catalog],
+    )
+    source_level = levels[mission_id]
+    maps_path = Path(__file__).resolve().parents[1] / "assets" / "unity-freeplay-maps.json"
+    maps = read(maps_path)
+    map_index = source_level["MapIndex"]
+    if not isinstance(maps, list) or not 0 <= map_index < len(maps):
+        raise ValueError("native campaign GameScene has no source map")
+    source_map = maps[map_index]
+    bounds = scene.get("bounds")
+    if (not isinstance(bounds, dict) or not isinstance(bounds.get("min"), list) or
+            not isinstance(bounds.get("max"), list) or
+            bounds["min"] != [-v for v in source_map["bounds_max"]] or
+            bounds["max"] != source_map["bounds_max"] or
+            scene.get("map_background") != source_map["backdrop"]):
+        raise ValueError("native campaign GameScene map differs from checked-in Unity MapData")
+    human_side = scene.get("human_side")
+    if save_directory is not None:
+        config_path = save_directory / "configuration.json"
+        if config_path.is_file():
+            configuration = read(config_path)
+            human_side = configuration.get("HumanSide")
+    if type(human_side) is not int or human_side not in (1, 2):
+        raise ValueError("native campaign GameScene has no source HumanSide")
+
+    result = copy.deepcopy(scene)
+    result.pop("native_game_schema", None)
+    result["schema_version"] = FULL_PHYSICAL_SOURCE_SCHEMA_MAX
+    result["human_side"] = human_side
+    result["bee_side"] = 3 - human_side
+    result["level_name"] = source_level["Name"]
+    result["source_level_options_id"] = mission_id
+    result["source_level_options_name"] = source_level["Name"]
+    result["source_level_map_index"] = map_index
+    result["source_level_supply_capacity"] = source_level["SupplyCapacity"]
+    result["source_level_supply_player_side"] = human_side
+    result["min"] = {"x": bounds["min"][0], "y": bounds["min"][1]}
+    result["max"] = {"x": bounds["max"][0], "y": bounds["max"][1]}
+    result["half_map_extents"] = source_map["half_extents"]
+    result["fixed_dt_seconds"] = result.get("fixed_dt_seconds", 0.02)
+    result["targeting_context"] = {"has_player": True, "user_side": human_side}
+    result["campaign_level_options"] = list(levels)
+    result["starting_positions"] = [
+        source_map["player_home"] if side == human_side else source_map["ai_home"]
+        for side in (1, 2)
+    ]
+    for field, option in (("UserStartingPosition", human_side),
+                          ("AIStartingPosition", 3 - human_side)):
+        point = source_level[field]
+        if [point["x"], point["y"]] != [0, 0]:
+            result["starting_positions"][option - 1] = [point["x"], point["y"]]
+
+    ships = result.get("ships")
+    squads = result.get("squads")
+    if not isinstance(ships, list) or not isinstance(squads, list):
+        raise ValueError("native campaign GameScene lacks physical ships or squads")
+    for ship in ships:
+        sight = ship.get("sight")
+        if not isinstance(sight, dict):
+            raise ValueError("native campaign GameScene ship lacks source sight data")
+        ship["source_sight"] = sight.get("source_sight", 0)
+        ship["has_bound_policy"] = ship.get("policy") is not None
+    for squad in squads:
+        squad["member_ids"] = list(squad.get("members", []))
+
+    borders = {row.get("prefab_name") for row in source_map.get("borders", [])}
+    obstacles = []
+    layout = result.get("layout", {})
+    for key, kind in (("add_static_boxes", "box"),
+                      ("add_static_polygons", "polygon"),
+                      ("add_static_circles", "circle")):
+        for item in layout.get(key, []):
+            obstacles.append({
+                "entity_id": item["entity_id"], "kind": kind,
+                "is_map_border": item.get("prefab_name") in borders,
+            })
+    for item in result.get("mining_asteroids", []):
+        obstacles.append({"entity_id": item["entity_id"], "kind": "mining"})
+    result["obstacles"] = obstacles
+    ids = [row["entity_id"] for row in ships]
+    ids += [row["item_id"] for row in squads]
+    ids += [row["entity_id"] for row in obstacles]
+    ids += [row["entity_id"] for row in result.get("map_objects", [])]
+    ids += [row["entity_id"] for row in result.get("fleet_templates", [])]
+    ids += [row["item_id"] for row in result.get("fleet_template_squads", [])]
+    result["source_pool_item_count"] = max(ids, default=0) + 1
+    result["activate_fog_of_war"] = source_level["FogOfWar"] == 1
+    result["activate_mining"] = source_level["Mining"] == 1
+    result["activate_collision_asteroids"] = source_level["AsteroidOption"] > 0
+    if source_level["AsteroidOption"] > 0:
+        environment = read(Path(__file__).resolve().parents[1] / "assets" /
+                           "unity-freeplay-environment.json")["collision_asteroids"]
+        minimum, maximum = environment["minimum_seconds"], environment["maximum_seconds"]
+        if source_level["AsteroidOption"] == 2:
+            minimum, maximum = max(1, minimum // 2), max(1, maximum // 2)
+        result["collision_asteroid_timer"] = {
+            "minimum_seconds": minimum, "maximum_seconds": max(minimum, maximum),
+        }
+    return result
 
 
 def canonical_original_ai(source: dict, bounds: dict,
@@ -3151,7 +3270,8 @@ def author(output: Path, source_path: Path, matrix_path: Path,
            navigation_workers: int | None, hive_path: Path | None,
            ai_tactics: str | None, deferred_hivemind: bool = False,
            source_identity_path: Path | None = None,
-           campaign_save_directory: Path | None = None) -> dict:
+           campaign_save_directory: Path | None = None,
+           campaign_mission_id: int | None = None) -> dict:
     source_path, matrix_path = (
         path.resolve(strict=True) for path in (source_path, matrix_path)
     )
@@ -3162,7 +3282,23 @@ def author(output: Path, source_path: Path, matrix_path: Path,
     hive_path = hive_path.resolve(strict=True) if hive_path else None
     originals = [source_path, matrix_path]
     identities = [source_identity_path, matrix_path]
-    scene = read(source_path)
+    runtime_scene = read(source_path)
+    is_native_campaign_source = runtime_scene.get("native_game_schema") == 1
+    if is_native_campaign_source and campaign_mission_id is None:
+        raise ValueError("native campaign GameScene requires its source mission ID")
+    scene = (native_campaign_source(runtime_scene, campaign_mission_id,
+                                   campaign_save_directory)
+             if is_native_campaign_source else runtime_scene)
+    if is_native_campaign_source:
+        runtime_scene["level_name"] = scene["level_name"]
+        runtime_scene["human_side"] = scene["human_side"]
+        runtime_scene["bee_side"] = scene["bee_side"]
+        runtime_scene["fixed_dt_seconds"] = scene["fixed_dt_seconds"]
+        runtime_scene["starting_positions"] = scene["starting_positions"]
+        runtime_scene["music_location"] = scene.get("map_background")
+        for flag in ("activate_fog_of_war", "activate_mining",
+                     "activate_collision_asteroids"):
+            runtime_scene[flag] = scene[flag]
     if campaign_save_directory is not None:
         campaign_save_directory = campaign_save_directory.resolve(strict=True)
         if not has_supported_full_physical_schema(scene) or scene["schema_version"] < 70:
@@ -3230,7 +3366,8 @@ def author(output: Path, source_path: Path, matrix_path: Path,
     with tempfile.TemporaryDirectory(prefix=f".{output.name}.original-", dir=output.parent) as temp:
         stage = Path(temp) / "completed"
         stage.mkdir()
-        atomic_json(stage / "source-level.json", scene)
+        atomic_json(stage / "source-level.json",
+                    runtime_scene if is_native_campaign_source else scene)
         atomic_json(stage / "run.json", run)
         for path, identity in zip(originals, identities):
             if file_sha256(path) != originals_sha[str(identity)]:
@@ -3253,6 +3390,8 @@ def author(output: Path, source_path: Path, matrix_path: Path,
             ],
             "native_run_sha256": file_sha256(stage / "run.json"),
             "native_scene_sha256": file_sha256(stage / "source-level.json"),
+            "source_scene_kind": ("native_game_scene" if is_native_campaign_source
+                                  else "unity_physical_scene"),
         }
         atomic_json(stage / "original-source-receipt.json", receipt)
         sync_directory(stage)
@@ -3349,6 +3488,8 @@ def main() -> None:
                         help="select a scene hash when the index has multiple captures for a mission")
     parser.add_argument("--capture-bundle-sha256",
                         help="select the exact scene, physics matrix, and Stage palette variant")
+    parser.add_argument("--campaign-mission-id", type=int,
+                        help="CampaignMissionCatalog ID for a native_game_schema source scene")
     parser.add_argument("--physics-matrix", type=Path,
                         help="authoritative Unity Physics2D matrix export")
     parser.add_argument("--stage-palette", type=Path,
@@ -3398,6 +3539,8 @@ def main() -> None:
         unity_scene = args.unity_scene
         scene_source = read(unity_scene)
         source_mission = scene_source.get("source_level_options_id")
+        if source_mission is None and scene_source.get("native_game_schema") == 1:
+            source_mission = args.campaign_mission_id
         has_source_campaign_palette = (
             type(source_mission) is int and 0 <= source_mission < 12
         )
@@ -3414,6 +3557,7 @@ def main() -> None:
         args.navigation_workers, args.hivemind_config, args.source_ai_tactics,
         deferred_hivemind=args.deferred_hivemind,
         campaign_save_directory=args.campaign_save_directory,
+        campaign_mission_id=args.campaign_mission_id,
     ), sort_keys=True), flush=True)
 
 
