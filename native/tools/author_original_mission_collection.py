@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build authentic multi-mission native game sources from live Level captures.
+"""Build authentic multi-mission native game sources from source data.
 
 Each entry is a complete immutable Level + Stage + authored mission contract.
 Reuse author_original_unity_level.py for the actual scene/gameplay authoring:
@@ -65,14 +65,20 @@ def load_manifest(path: Path) -> dict:
              "campaign_save_sql_dump" in manifest)):
         raise ValueError("Original campaign collection needs source manifest schema 1 and 1..128 missions")
     required = {"seed", "max_rounds"}
-    optional = {"source", "source_capture", "level_contract", "hivemind_config", "ai_tactics",
+    optional = {"source", "source_capture", "source_campaign_mission_id",
+                "level_contract", "hivemind_config", "ai_tactics",
                 "broadphase_cell_size", "physics_workers", "navigation_workers",
                 "deferred_hivemind", "stage_palette"}
     for index, mission in enumerate(manifest["missions"], start=1):
         if (not isinstance(mission, dict) or
                 not required.issubset(mission) or
                 set(mission) - required - optional or
-                (("source" in mission) == ("source_capture" in mission)) or
+                sum(field in mission for field in (
+                    "source", "source_capture", "source_campaign_mission_id",
+                )) != 1 or
+                ("source_campaign_mission_id" in mission and
+                 (type(mission["source_campaign_mission_id"]) is not int or
+                  not 0 <= mission["source_campaign_mission_id"] < 12)) or
                 ("stage_palette" in mission and
                  (not isinstance(mission["stage_palette"], str) or
                   not mission["stage_palette"])) or
@@ -337,6 +343,18 @@ def author_collection(source_manifest: Path, destination: Path,
             "complete original campaign authoring requires the extracted "
             "campaign fleet and saved-squad data from the Unity SQL dump"
         )
+    campaign_scene_sources = [
+        row.get("source_campaign_mission_id") for row in configuration["missions"]
+        if "source_campaign_mission_id" in row
+    ]
+    if campaign_scene_sources:
+        if (original_campaign_options is None or campaign_save_directory is None or
+                campaign_scene_sources != list(range(12)) or
+                len(configuration["missions"]) != 12):
+            raise ValueError(
+                "database-authored original campaigns need all twelve source mission IDs, "
+                "the campaign save and original campaign options"
+            )
     campaign_save_sources = []
     campaign_save_digests = {}
     if campaign_save_directory is not None:
@@ -363,8 +381,14 @@ def author_collection(source_manifest: Path, destination: Path,
         }
     capture_indexes: dict[Path, dict] = {}
     capture_index_digests: dict[Path, str] = {}
+    campaign_scene_temp = (tempfile.TemporaryDirectory(
+        prefix="bees-native-campaign-scenes-",
+    ) if campaign_scene_sources else None)
     source_inputs = []
-    for mission in configuration["missions"]:
+    campaign_scene_author = Path(__file__).resolve().with_name(
+        "author_original_campaign_scene.py",
+    )
+    for index, mission in enumerate(configuration["missions"]):
         if "source" in mission:
             source = absolute(mission["source"])
             snapshot = json.loads(source.read_text(encoding="utf-8-sig"))
@@ -376,10 +400,24 @@ def author_collection(source_manifest: Path, destination: Path,
                 source, file_sha256(source),
                 (snapshot.get("schema_version", snapshot.get("native_game_schema", 0))),
             ))
-        else:
+        elif "source_capture" in mission:
             source_inputs.append(source_capture_path(
                 base, mission["source_capture"], capture_indexes,
                 capture_index_digests,
+            ))
+        else:
+            source = Path(campaign_scene_temp.name) / f"mission-{index:03d}.json"
+            subprocess.run([
+                sys.executable, str(campaign_scene_author), str(source),
+                "--mission-id", str(mission["source_campaign_mission_id"]),
+                "--save-directory", str(campaign_save_directory),
+                "--seed", str(mission["seed"]),
+            ], check=True)
+            snapshot = json.loads(source.read_text(encoding="utf-8-sig"))
+            if snapshot.get("native_game_schema") != 1:
+                raise ValueError("source campaign author did not produce a native GameScene")
+            source_inputs.append(MissionSourceArtifacts(
+                source, file_sha256(source), 1,
             ))
     captured_matrix = next((row.physics_matrix for row in source_inputs
                             if row.physics_matrix is not None), None)
@@ -962,7 +1000,7 @@ def publish_original_challenge(collection: Path, options_file: Path) -> dict:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifest", type=Path,
-                        help="original source capture manifest with per-mission physical settings")
+                        help="source manifest; original campaign entries may author mission IDs directly from its SQL save")
     parser.add_argument("output_directory", type=Path)
     parser.add_argument("--original-campaign-options", type=Path,
                         help="source-approved original campaign options JSON; "
