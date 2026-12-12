@@ -29,6 +29,7 @@ from carrier_family import (
 from native_campaign_catalog import (
     load_original_campaign_catalog, load_original_campaign_levels,
     load_original_campaign_codex_awards,
+    load_original_campaign_freeplay_awards,
     load_mining_field_positions,
     load_uranus_new_threat_reinforcement_wave,
     load_uranus_defensive_reinforcement_waves,
@@ -972,25 +973,14 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
     # Read knowledge discoveries and their outcome gates from the actual
     # Unity ending methods, then associate them with the canonical story IDs.
     source_codex = load_original_campaign_codex_awards()
+    source_freeplay = load_original_campaign_freeplay_awards()
     story_codex = {
         story: list(source_codex.get(index, ()))
         for index, (_, story, _) in enumerate(ORIGINAL_CAMPAIGN_LEVELS, 1)
     }
-    # Stage's random opponents use VisibleBee/HumanShipTypes. Several
-    # campaign endings reveal a different ship in the Codex at the same time.
     story_freeplay = {
-        "pluto_anomaly": [(1, 15, "finished")],
-        "pluto_reinforcements": [(1, 21, "finished"), (1, 22, "finished"),
-                                 (2, 7, "finished"), (2, 12, "finished")],
-        "pluto_pushback": [(1, 16, "finished"), (1, 22, "finished")],
-        "pluto_bluer_pastures": [(1, 4, "finished")],
-        "neptune_seize_means": [(2, 9, "victory")],
-        "neptune_pressing_forward": [(1, 3, "finished")],
-        "titania_beenoculars": [(2, 5, "finished")],
-        "uranus_new_threat": [(1, 2, "finished"),
-                              (2, 0, "finished"), (2, 5, "finished"),
-                              (2, 9, "finished"), (2, 10, "finished"),
-                              (2, 11, "finished"), (2, 20, "finished")],
+        story: list(source_freeplay.get(index, ()))
+        for index, (_, story, _) in enumerate(ORIGINAL_CAMPAIGN_LEVELS, 1)
     }
     explicit_codex = {}
     for index, kind, condition in args.mission_codex:

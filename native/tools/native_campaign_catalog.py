@@ -121,29 +121,9 @@ def _unity_ship_type_ids(source: str) -> dict[str, int]:
 
 def load_original_campaign_codex_awards() -> dict[int, tuple[tuple[int, str], ...]]:
     """Read Codex discoveries from each original Unity mission ending."""
-    root = Path(__file__).resolve().parents[2]
-    levels_path = root / "Scripts/Levels"
-    type_path = root / "Scripts/ConfigData.Types.cs"
-    try:
-        endings = "\n".join(path.read_text(encoding="utf-8")
-                             for path in levels_path.glob("*.cs"))
-        types = type_path.read_text(encoding="utf-8")
-    except OSError as error:
-        raise ValueError("cannot read original campaign Codex source") from error
-    ship_types = _unity_ship_type_ids(types)
+    endings, ship_types, methods_by_mission = _original_campaign_ending_sources()
     awards = {}
-    objective_rules = (root / "Scripts/Levels/CampaignObjectiveRules.cs").read_text(
-        encoding="utf-8")
-    ending_overrides = {
-        int(mission_id): method_name for mission_id, method_name in re.findall(
-            r"missionId\s*==\s*(\d+)[^{}]*\{[^{}]*?EndDialogueAction\s*=\s*"
-            r"level\.([A-Za-z_]\w*)", objective_rules, re.S,
-        )
-    }
-    for mission in load_original_campaign_catalog():
-        method_names = [mission["completion_method"]]
-        if mission["id"] in ending_overrides:
-            method_names.append(ending_overrides[mission["id"]])
+    for mission_id, method_names in methods_by_mission.items():
         rows = []
         for method_name in method_names:
             body = _csharp_method_body(endings, method_name)
@@ -154,20 +134,87 @@ def load_original_campaign_codex_awards() -> dict[int, tuple[tuple[int, str], ..
                 ship_name = match.group(1)
                 if ship_name not in ship_types:
                     raise ValueError(f"unknown Unity Codex ship type {ship_name}")
-                condition = "finished"
-                for block in re.finditer(r"\bif\s*\(([^)]*)\)\s*\{", body):
-                    opening = body.find("{", block.start(), block.end())
-                    closing = opening + len(_csharp_block(body, opening)) + 1
-                    if (opening < match.start() < closing and
-                            re.search(r"WinningSide\s*==\s*ConfigData\.Configuration\.UserSide",
-                                      block.group(1))):
-                        condition = "victory"
-                rows.append((ship_types[ship_name], condition))
+                rows.append((ship_types[ship_name], _source_award_condition(body, match.start())))
         if rows:
             if len({kind for kind, _ in rows}) != len(rows):
-                raise ValueError(f"{mission['completion_method']} repeats a Codex award")
-            awards[mission["id"]] = tuple(rows)
+                raise ValueError(f"mission {mission_id} ending repeats a Codex award")
+            awards[mission_id] = tuple(rows)
     return awards
+
+
+def load_original_campaign_freeplay_awards() -> dict[
+    int, tuple[tuple[int, int, str], ...]
+]:
+    """Read faction FreePlay ship discoveries from Unity mission endings."""
+    endings, ship_types, methods_by_mission = _original_campaign_ending_sources()
+    awards = {}
+    for mission_id, method_names in methods_by_mission.items():
+        rows = []
+        for method_name in method_names:
+            body = _csharp_method_body(endings, method_name)
+            for match in re.finditer(
+                r"Visible(Bee|Human)ShipTypes\.Add\s*\(\s*"
+                r"ConfigData\.ShipTypes\.([A-Za-z_]\w*)\s*\)", body,
+            ):
+                faction, ship_name = match.groups()
+                if ship_name not in ship_types:
+                    raise ValueError(f"unknown Unity FreePlay ship type {ship_name}")
+                side = 1 if faction == "Bee" else 2
+                rows.append((side, ship_types[ship_name],
+                             _source_award_condition(body, match.start())))
+        if rows:
+            if len({(side, kind) for side, kind, _ in rows}) != len(rows):
+                raise ValueError(f"mission {mission_id} ending repeats a FreePlay award")
+            awards[mission_id] = tuple(rows)
+    return awards
+
+
+def _source_award_condition(body: str, award_position: int) -> str:
+    condition = "finished"
+    for block in re.finditer(r"\bif\s*\(([^)]*)\)\s*\{", body):
+        opening = body.find("{", block.start(), block.end())
+        closing = opening + len(_csharp_block(body, opening)) + 1
+        if (opening < award_position < closing and
+                re.search(r"WinningSide\s*==\s*ConfigData\.Configuration\.UserSide",
+                          block.group(1))):
+            condition = "victory"
+    return condition
+
+
+def _original_campaign_ending_sources():
+    """Read original ending source and identify per-mission reward callbacks."""
+    root = Path(__file__).resolve().parents[2]
+    levels_path = root / "Scripts/Levels"
+    type_path = root / "Scripts/ConfigData.Types.cs"
+    try:
+        endings = "\n".join(path.read_text(encoding="utf-8")
+                             for path in levels_path.glob("*.cs"))
+        types = type_path.read_text(encoding="utf-8")
+    except OSError as error:
+        raise ValueError("cannot read original campaign Codex source") from error
+    ship_types = _unity_ship_type_ids(types)
+    objective_rules = (root / "Scripts/Levels/CampaignObjectiveRules.cs").read_text(
+        encoding="utf-8")
+    ending_overrides = {
+        int(mission_id): method_name for mission_id, method_name in re.findall(
+            r"missionId\s*==\s*(\d+)[^{}]*\{[^{}]*?EndDialogueAction\s*=\s*"
+            r"level\.([A-Za-z_]\w*)", objective_rules, re.S,
+        )
+    }
+    methods_by_mission = {}
+    for mission in load_original_campaign_catalog():
+        completion = mission["completion_method"]
+        override = ending_overrides.get(mission["id"])
+        method_names = [completion]
+        if override:
+            override_body = _csharp_method_body(endings, override)
+            # Some ending delegates fully replace the catalog ending; others
+            # call it and layer a conditional reward around the common path.
+            method_names = ([completion, override] if re.search(
+                rf"\b{re.escape(completion)}\s*\(", override_body
+            ) else [override])
+        methods_by_mission[mission["id"]] = method_names
+    return endings, ship_types, methods_by_mission
 
 
 def _read_source_positions(method_body: str, name: str):

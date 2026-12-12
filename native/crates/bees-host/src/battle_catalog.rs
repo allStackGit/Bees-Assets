@@ -4162,32 +4162,13 @@ impl BattleCatalog {
     pub fn codex_known_types(&self, progress: &CampaignProgress<'_>) -> Option<Vec<u8>> {
         if self.codex_initial.is_empty() &&
             !self.battles.iter().filter_map(|battle| battle.mission.as_ref())
-                .any(|mission| !mission.codex_reveals.is_empty() ||
-                    mission.preparation == Some(
-                        bees_host::presentation::NativeCampaignPreparation::TitaniaBeenoculars,
-                    ) || mission.preparation == Some(
-                        bees_host::presentation::NativeCampaignPreparation::UranusNewThreat,
-                    )) {
+                .any(|mission| !mission.codex_reveals.is_empty()) {
             return None;
         }
         let mut types = self.codex_initial.clone();
         types.extend_from_slice(&progress.imported_codex);
         for mission in self.battles.iter().filter_map(|battle| battle.mission.as_ref()) {
             let Some(result) = progress.missions.get(mission.id.as_str()) else { continue };
-            if mission.preparation == Some(
-                bees_host::presentation::NativeCampaignPreparation::TitaniaBeenoculars,
-            ) && result.ever_victorious {
-                // Titania2CampaignEndingWithCarrierUnlock always exposes the
-                // Carrier in the source Codex, including idempotent rewards.
-                types.push(5);
-            }
-            if mission.preparation == Some(
-                bees_host::presentation::NativeCampaignPreparation::UranusNewThreat,
-            ) && result.attempted {
-                // Uranus3Ending exposes these source classes after either
-                // result; it does not guard its visibility grants on victory.
-                types.extend([0, 2, 5, 9, 10, 11, 20]);
-            }
             for reveal in &mission.codex_reveals {
                 if reveal.on.grants_visibility(result) {
                     types.push(reveal.ship_type);
@@ -4205,20 +4186,6 @@ impl BattleCatalog {
     ) {
         for mission in self.battles.iter().filter_map(|battle| battle.mission.as_ref()) {
             let Some(result) = progress.missions.get(mission.id.as_str()) else { continue };
-            if mission.preparation == Some(
-                bees_host::presentation::NativeCampaignPreparation::UranusNewThreat,
-            ) && result.attempted {
-                let bee_side = if mission.player_side == 1 { 2 } else { 1 };
-                for (side, ship_types) in [
-                    (bee_side, &[2_u8][..]),
-                    (mission.player_side, &[0_u8, 5, 9, 10, 11, 20][..]),
-                ] {
-                    let types = &mut unlocked[(side - 1) as usize];
-                    for &ship_type in ship_types {
-                        if !types.contains(&ship_type) { types.push(ship_type); }
-                    }
-                }
-            }
             for reveal in &mission.freeplay_reveals {
                 if reveal.on.grants_visibility(result) {
                     let types = &mut unlocked[(reveal.side - 1) as usize];
