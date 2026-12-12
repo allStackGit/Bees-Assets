@@ -463,8 +463,10 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
                 available = self._condition.wait_for(
                     ready, timeout=max(0.0,wait_seconds))
                 if not available or self._closed:
-                    return () if getattr(self,"retain_decoded_trajectories",False) else {
-                        "empty":True,"batches":0,"bytes":0}
+                    if getattr(self,"retain_decoded_trajectories",False):
+                        self.observe_direct_drain(time.perf_counter()-released, 0.0, ())
+                        return ()
+                    return {"empty":True,"batches":0,"bytes":0}
         elif wait_seconds > 0:
             # Wait for data without holding the broker's policy/control lock.
             # Release the queue mutex before the fair drain takes that lock.
@@ -502,6 +504,7 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
         batches = self.drain_current_batches(maximum)
         selected = time.perf_counter()
         if getattr(self,"retain_decoded_trajectories",False):
+            self.observe_direct_drain(waited-released, selected-waited, batches)
             return batches
         descriptor = self._export_to_shared_memory(batches)
         descriptor.update(
@@ -668,6 +671,29 @@ class _DirectExperienceWanBroker(_SharedMemoryWanBroker):
         self._direct_ingress_lock = threading.Lock()
         self._direct_ingress = {"local_calls":0,"remote_calls":0,"decode_seconds":0.0}
         self._direct_ingress_started = time.perf_counter()
+        # Exactly one threaded learner receiver owns this drain window.
+        self._direct_drain_started = time.perf_counter()
+        self._direct_drain = {"calls":0,"empty":0,"wait":0.0,"select":0.0,"batches":0}
+
+    def observe_direct_drain(self, wait, selection, batches):
+        if not self.options.worker_diagnostics:
+            return
+        metrics = self._direct_drain
+        metrics["calls"] += 1
+        metrics["empty"] += int(not batches)
+        metrics["batches"] += len(batches)
+        metrics["wait"] += wait
+        metrics["select"] += selection
+        now = time.perf_counter()
+        if now-self._direct_drain_started >= 30:
+            log_category("wan-pipeline",
+                "[Bees direct learner drain] "
+                f"window={now-self._direct_drain_started:.3f}s "
+                f"calls={metrics['calls']} empty={metrics['empty']} batches={metrics['batches']} "
+                f"queue_wait_s={metrics['wait']:.3f} selection_s={metrics['select']:.3f}",
+                flush=True)
+            self._direct_drain_started = now
+            self._direct_drain = {"calls":0,"empty":0,"wait":0.0,"select":0.0,"batches":0}
 
     def allocate_direct_experience(self,size):
         # Receive into the same allocation retained by decoded PPO arrays.

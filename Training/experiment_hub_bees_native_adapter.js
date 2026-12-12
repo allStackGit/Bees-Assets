@@ -800,6 +800,8 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
         env:{HOME:'/tmp',XDG_CACHE_HOME:'/tmp/bees-cache',
             XDG_CONFIG_HOME:'/tmp/bees-config',PYTHONDONTWRITEBYTECODE:'1',
             MPLCONFIGDIR:'/tmp/bees-matplotlib',
+            ...(['0','1'].includes(process.env.BEES_HUB_PPO_PROFILE)
+                ?{BEES_HUB_PPO_PROFILE:process.env.BEES_HUB_PPO_PROFILE}:{}),
             // Prevent forced early ROCm SDK registration in the supervisor
             // and its spawned learner. See pytorch/pytorch#182373.
             ROCPROFILER_SET_ROCPROFILER_REGISTER_LIBRARY:'0'},

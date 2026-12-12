@@ -1899,9 +1899,11 @@ def main():
         "--seed="+str(job["seed"]),
         "--no-graphics","--resume" if resume else "--force",
         *(["--bees-batch-inference"] if job["batch_inference"] else []),
-        # Capture one bounded diagnostic sample on the authoritative GPU
-        # learner only. The existing profiler then resumes async PPO.
-        *(["--bees-ppo-profile"] if job["device"]=="cuda" else []),
+        # Heavy operator/heap profiling perturbs real optimizer throughput.
+        # Sample fresh lineages by default, not every routine continuation.
+        # Detailed lightweight PPO diagnostics remain enabled independently.
+        *(["--bees-ppo-profile"] if job["device"]=="cuda" and
+            os.environ.get("BEES_HUB_PPO_PROFILE", "0" if resume else "1")=="1" else []),
         *(["--bees-wan-actors",str(actor_slots),
             "--bees-wan-min-actors",str(collectors),
             "--bees-wan-broker-port",str(broker_port),
