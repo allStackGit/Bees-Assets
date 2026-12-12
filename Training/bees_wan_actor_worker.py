@@ -1558,7 +1558,7 @@ def _finish_structured_inference(policy, count, output, host, *, defer, independ
             # use the ordinary pinned staging path without resampling.
             stream.synchronize()
             direct_transfer.disable()
-            print(f"[Bees local inference] {exc}; direct DMA disabled for this owner.", flush=True)
+            print(f"[Bees local inference] {exc}; failed DMA path disabled; using pinned staging.", flush=True)
         else:
             if sample_submission:
                 graph_cache.d2h_cpu_seconds+=time.thread_time()-started

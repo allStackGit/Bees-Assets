@@ -707,12 +707,10 @@ class ActionMappings:
             return None
         if self.dma is not None and not self.dma.available:
             return None
-        # A direct transfer is worthwhile when the entire cohort has one
-        # contiguous destination. Merge adjacent ranges before registration.
-        # For scattered arenas use the existing single pinned D2H transfer
-        # and CPU scatter: action rows are tiny, but each HIP submission
-        # consumes time on the sole GPU dispatcher.
-        destination = None
+        # Every row must have a final shared destination. Coalesce adjacent
+        # action ranges and regular arena strides; do not submit one HIP
+        # operation per agent or serialize a highly fragmented cohort.
+        ranges = []
         base_row = 0
         for steps, _, _ in group:
             cursor = 0
@@ -723,30 +721,67 @@ class ActionMappings:
                     raise ValueError("Invalid direct action destination.")
                 offset = _offset(arena) + SLOT_HEADER + first * ROW_BYTES
                 rows = end-start
-                if destination is None:
-                    destination = (name, arena, offset, base_row+start, rows)
+                if ranges:
+                    old_name, old_arena, old_offset, old_start, old_rows = ranges[-1]
+                    if (name == old_name and arena == old_arena
+                            and offset == old_offset+old_rows*ROW_BYTES
+                            and base_row+start == old_start+old_rows):
+                        ranges[-1] = (name, arena, old_offset, old_start, old_rows+rows)
+                    else:
+                        ranges.append((name, arena, offset, base_row+start, rows))
                 else:
-                    old_name, old_arena, old_offset, old_start, old_rows = destination
-                    if (name != old_name or arena != old_arena
-                            or offset != old_offset + old_rows*ROW_BYTES
-                            or base_row+start != old_start+old_rows):
-                        return None
-                    destination = (name, arena, old_offset, old_start, old_rows+rows)
+                    ranges.append((name, arena, offset, base_row+start, rows))
                 cursor = end
             if cursor != len(steps):
                 return None
             base_row += len(steps)
-        if destination is None:
+        if not ranges:
             return None
-        name, arena, offset, start, rows = destination
-        memory = self.get(name)
-        if arena >= struct.unpack_from("<I", memory.mapping, 4)[0]:
-            raise ValueError("Invalid direct action arena.")
         if self.dma is None:
             self.dma = _HipActionDMA()
         if not self.dma.available:
             return None
-        return self.dma.prepare(((memory, offset, start, rows),), base_row)
+        # A strided 2D copy writes only the action bytes, never the arena
+        # headers, release markers or gaps between arena slots. Source rows
+        # are consecutive; destination pitch is the distance between ranges.
+        plans = []
+        index = 0
+        while index < len(ranges):
+            name, arena, offset, start, rows = ranges[index]
+            width = rows*ROW_BYTES
+            height, pitch = 1, width
+            if self.dma.copy_2d is not None and index+1 < len(ranges):
+                nn, na, no, ns, nr = ranges[index+1]
+                stride = no-offset
+                if (nn == name and na != arena and nr == rows
+                        and ns == start+rows and stride >= width):
+                    pitch = stride
+                    height = 2
+                    while index+height < len(ranges):
+                        nn, _, no, ns, nr = ranges[index+height]
+                        if (nn != name or nr != rows or no != offset+height*pitch
+                                or ns != start+height*rows):
+                            break
+                        height += 1
+            plans.append((name, offset, start, width, height, pitch))
+            if len(plans) > self.dma.MAX_COPY_SUBMISSIONS:
+                return None
+            index += height
+        # Opening another mapping may evict a previous one. Protect every
+        # destination until prepare has acquired the registration leases.
+        memories = {}
+        destinations = []
+        for name, offset, start, width, height, pitch in plans:
+            memory = memories.get(name)
+            if memory is None:
+                memory = self.get(name, protected=memories.values())
+                memories[name] = memory
+            arena_count = struct.unpack_from("<I", memory.mapping, 4)[0]
+            last = offset+(height-1)*pitch
+            if not 1 <= arena_count <= MAX_ARENAS or last >= _offset(arena_count-1)+SLOT_BYTES:
+                raise ValueError("Invalid direct action arena.")
+            destinations.append((memory, offset, start, width, height, pitch))
+        return self.dma.prepare(destinations, base_row)
 
     def write(self, steps, continuous, discrete):
         targets = getattr(steps, "_bees_shared_action_targets", ())
@@ -825,9 +860,11 @@ class _HipActionDMA:
     mapping. Only the inference owner loads HIP or submits device copies.
     """
     MAX_PINNED = 512 * 1024 * 1024
+    MAX_COPY_SUBMISSIONS = 4
 
     def __init__(self):
         self.available = False
+        self.copy_2d = None
         self.registered = OrderedDict()
         self.inflight = {}
         self.rejected = set()
@@ -841,6 +878,10 @@ class _HipActionDMA:
             self.lib.hipHostUnregister.restype = integer
             self.lib.hipMemcpyAsync.argtypes = (ptr, ptr, size, integer, ptr)
             self.lib.hipMemcpyAsync.restype = integer
+            self.copy_2d = getattr(self.lib, "hipMemcpy2DAsync", None)
+            if self.copy_2d is not None:
+                self.copy_2d.argtypes = (ptr, size, ptr, size, size, size, integer, ptr)
+                self.copy_2d.restype = integer
             self.lib.hipGetErrorString.argtypes = (integer,)
             self.lib.hipGetErrorString.restype = ctypes.c_char_p
             self.available = True
@@ -902,14 +943,14 @@ class _HipActionDMA:
     def prepare(self, destinations, count):
         held, planned = set(), []
         try:
-            for memory, offset, start, rows in destinations:
+            for memory, offset, start, width, height, pitch in destinations:
                 base = self._register(memory)
                 if base is None:
                     return None
                 if memory not in held:
                     self.inflight[memory] = self.inflight.get(memory, 0)+1
                     held.add(memory)
-                planned.append((base+offset, start, rows))
+                planned.append((base+offset, start, width, height, pitch))
             result = _HipActionTransfer(self, planned, held, count)
             held = set()
             return result
@@ -939,6 +980,7 @@ class _HipActionTransfer:
     def __init__(self, owner, destinations, held, count):
         self.owner, self.destinations, self.held, self.count = owner, destinations, held, count
         self.submitted = False
+        self.failed_strided = False
 
     def copy(self, output, stream):
         if (self.submitted or output.ndim != 2 or output.shape[0] < self.count
@@ -947,16 +989,27 @@ class _HipActionTransfer:
             raise RuntimeError("Invalid packed GPU output for direct shared action DMA.")
         source = output.data_ptr()
         self.submitted = True
-        for address, start, rows in self.destinations:
-            status = self.owner.lib.hipMemcpyAsync(address, source+start*ROW_BYTES,
-                                                   rows*ROW_BYTES, 2, stream.cuda_stream)
+        for address, start, width, height, pitch in self.destinations:
+            origin = source+start*ROW_BYTES
+            if height == 1:
+                status = self.owner.lib.hipMemcpyAsync(address, origin, width,
+                                                       2, stream.cuda_stream)
+            else:
+                status = self.owner.copy_2d(address, pitch, origin, width, width,
+                                            height, 2, stream.cuda_stream)
             if status:
+                self.failed_strided = height > 1
                 # The owner must synchronize before releasing destinations
                 # after any partially submitted set of copies.
                 raise HipActionCopyError(f"HIP shared action copy failed ({self.owner.error(status)}).")
 
     def disable(self):
-        self.owner.available = False
+        # A runtime can export 2D copy but reject this registered host pitch.
+        # Preserve ordinary direct copies if only the strided path failed.
+        if self.failed_strided:
+            self.owner.copy_2d = None
+        else:
+            self.owner.available = False
         self.release()
 
     def release(self):
