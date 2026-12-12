@@ -1031,11 +1031,23 @@ def author(args) -> tuple[dict, dict, dict]:
                 "initially deployed hulls of one unique authored type"
             )
         squad_sizes_by_type[key] = sizes
+    initially_active_sides = [
+        side for side in (1, 2)
+        if sum(count - deferred_counts.get((side, kind), 0)
+               for kind, count in requested[side] if kind not in (8, 19)) > 0
+    ]
+    if (not initially_active_sides or
+            (len(initially_active_sides) != 2 and
+             not getattr(args, "allow_campaign_empty_side", False))):
+        raise ValueError(
+            "both factions need an initially deployed squad; "
+            "one-sided scenes are reserved for source-authored campaign stages"
+        )
     if any(
         sum(count - deferred_counts.get((side, kind), 0)
             for kind, count in requested[side] if kind not in (8, 19)) == 0
-        for side in (1, 2)
-    ):
+        for side in (1, 2) if side not in initially_active_sides
+    ) and not getattr(args, "allow_campaign_empty_side", False):
         raise ValueError(
             "both factions need an initially deployed squad; "
             "do not defer an entire faction into reinforcement waves"
