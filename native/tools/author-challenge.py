@@ -12,10 +12,15 @@ import importlib.util
 import json
 import math
 from pathlib import Path
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 LEVELS = ROOT / "Scripts/Data/challenge_levels.json"
 ENVIRONMENT = ROOT / "native/assets/unity-freeplay-environment.json"
+MAPS = ROOT / "native/assets/unity-freeplay-maps.json"
+HULLS = ROOT / "native/assets/unity-freeplay-hulls.json"
+SOURCE_CARRIER_SCENE = ROOT / "native/examples/native-queen.scene.json"
+SOURCE_RUN = ROOT / "native/examples/native-skirmish.run.json"
 NAMES = ("Barge", "Beacon", "Beehive", "Bumblebee", "CarpenterBee", "Carrier",
          "Cruiser", "Dreadnought", "Drone", "Factory", "FireBarge", "Flagship",
          "Frigate", "Gunship", "Honeybee", "Hornet", "Leafcutter", "Queen",
@@ -186,16 +191,113 @@ def source_stage_asteroid_rates():
         raise ValueError("native source environment has invalid Unity Stage asteroid cadence")
     return minimum, maximum
 
+def source_challenge_scene(level):
+    """Build the physical map from checked-in Unity MapData and hull assets.
+
+    The only scene template retained is the authenticated Carrier deck
+    family. All ordinary ships come from the imported Unity FreePlay hull
+    catalog, and every map bound, home and border comes from the original
+    four-map source catalog.
+    """
+    maps = json.loads(MAPS.read_text(encoding="utf-8"))
+    map_index = level["MapIndex"]
+    if not isinstance(maps, list) or len(maps) != 4 or not 0 <= map_index < len(maps):
+        raise ValueError("native source map catalog must define the four original planets")
+    source_map = maps[map_index]
+    expected_name = ("pluto", "neptune", "titania", "uranus")[map_index]
+    bounds = source_map.get("bounds_max")
+    homes = (source_map.get("player_home"), source_map.get("ai_home"))
+    borders = source_map.get("borders")
+    if (source_map.get("backdrop") != expected_name or
+            not isinstance(bounds, list) or len(bounds) != 2 or
+            any(type(value) not in (int, float) or not math.isfinite(value) or value <= 0
+                for value in bounds) or
+            any(not isinstance(point, list) or len(point) != 2 or
+                any(type(value) not in (int, float) or not math.isfinite(value)
+                    for value in point) for point in homes) or
+            not isinstance(borders, list) or len(borders) != 4):
+        raise ValueError(f"original {expected_name} map data is incomplete")
+
+    scene = json.loads(SOURCE_CARRIER_SCENE.read_text(encoding="utf-8"))
+    all_ships = scene.get("ships")
+    if not isinstance(all_ships, list):
+        raise ValueError("native Carrier archetype scene has no physical ships")
+    carrier_ids = {ship.get("entity_id") for ship in all_ships
+                   if ship.get("side") == 2 and ship.get("ship_type") == 5}
+    if len(carrier_ids) != 1:
+        raise ValueError("native archetype scene must contain one Human Carrier")
+    carrier_id = next(iter(carrier_ids))
+    family = [ship for ship in all_ships if
+              ship.get("entity_id") == carrier_id or
+              (ship.get("side") == 2 and
+               (ship.get("special") or {}).get("carrier_id") == carrier_id)]
+    child_types = {ship.get("ship_type") for ship in family
+                   if ship.get("entity_id") != carrier_id}
+    if not child_types or any(kind not in (8, 19) for kind in child_types):
+        raise ValueError("native Carrier archetype has no valid physical hangar family")
+    family_ids = {ship["entity_id"] for ship in family}
+    groups = []
+    for source_squad in scene.get("squads", []):
+        members = [member for member in source_squad.get("members", [])
+                   if member in family_ids]
+        if members:
+            squad = copy.deepcopy(source_squad)
+            squad["members"] = members
+            groups.append(squad)
+    if not any(carrier_id in squad["members"] for squad in groups) or any(
+            child["entity_id"] not in {member for squad in groups for member in squad["members"]}
+            for child in family if child["entity_id"] != carrier_id):
+        raise ValueError("native Carrier and its hangar ships must share an authored squad")
+
+    scene["ships"] = family
+    scene["squads"] = groups
+    scene["fleet_templates"] = []
+    scene["mining_asteroids"] = []
+    scene["map_objects"] = []
+    scene["map_background"] = expected_name
+    scene["map_half_extents"] = source_map["half_extents"]
+    scene["camera_zoom"] = source_map["camera_zoom"]
+    scene["bounds"] = {"min": [-bounds[0], -bounds[1]], "max": bounds}
+    # Unity MapData assigns player and AI homes by faction identity. A
+    # Challenge is the Human player's career: Bees occupy side 1.
+    scene["starting_positions"] = [homes[1], homes[0]]
+    scene["constrain_map_borders"] = False
+    scene["lethal_map_borders"] = False
+    scene["layout"] = {}
+    map_borders = []
+    for border in borders:
+        if (not isinstance(border, dict) or
+                not isinstance(border.get("corners"), list) or
+                len(border["corners"]) != 4):
+            raise ValueError(f"original {expected_name} map has a malformed border")
+        map_borders.append({
+            "prefab_name": border["prefab_name"],
+            "position": border["position"],
+            "rotation_degrees": border["rotation_degrees"],
+            "local_corners": border["corners"],
+            "kills_ships_on_contact": False,
+        })
+
+    hull_source = json.loads(HULLS.read_text(encoding="utf-8"))
+    hulls = hull_source.get("ships") if isinstance(hull_source, dict) else None
+    if not isinstance(hulls, list) or not hulls:
+        raise ValueError("Unity FreePlay hull catalog contains no source archetypes")
+    if any(ship.get("side") not in (1, 2) or
+           type(ship.get("ship_type")) is not int for ship in hulls):
+        raise ValueError("Unity FreePlay hull catalog contains an invalid faction archetype")
+    return (scene, {"native_game_schema": 1, "bee_side": 1,
+                    "human_side": 2, "ships": hulls}, map_borders)
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output_dir", type=Path)
     parser.add_argument("--level", type=int, required=True, choices=range(10))
     parser.add_argument("--human-fleet", required=True,
                         help="existing player FleetShips as TYPE:COUNT[,TYPE:COUNT]")
-    parser.add_argument("--source-scene", required=True, type=Path,
-                        help="native game scene with the correct original map borders")
-    parser.add_argument("--source-run", required=True, type=Path,
-                        help="paired authoritative original Stage assets")
+    parser.add_argument("--source-scene", type=Path,
+                        help="optional native scene override; defaults to checked-in Unity map and hull data")
+    parser.add_argument("--source-run", type=Path, default=SOURCE_RUN,
+                        help="paired native Stage assets (default: checked-in source Stage bundle)")
     parser.add_argument("--archetype-scene", type=Path, action="append", default=[],
                         help="extra full non-policy source ship archetypes")
     parser.add_argument("--original-levels", type=Path, default=LEVELS)
@@ -221,57 +323,67 @@ def main():
                         for squad in level["EnemySquads"] for ship in squad["Ships"])
         bees = ",".join(f"{kind}:{amount}" for kind, amount in sorted(count.items()))
         original_planet = ("pluto", "neptune", "titania", "uranus")[level["MapIndex"]]
-        options = [
-            str(args.output_dir), "--bees", bees, "--humans", args.human_fleet,
-            "--control", "humans", "--host-side", "2",
-            "--title", f"Challenge {args.level + 1}: {level['Name']}",
-            "--map-background", original_planet,
-            "--source-scene", str(args.source_scene),
-            "--source-run", str(args.source_run), "--seed", str(args.seed),
-            "--minutes", str(args.minutes), "--spacing",
-            "50" if any(k in count for k in (2, 17)) else "24",
-        ]
-        if level["FogOfWar"]:
-            options.append("--fog")
-        for path in args.archetype_scene:
-            options.extend(["--archetype-scene", str(path)])
-        battle_args = author.battle_parser().parse_args(options)
-        battle_args.ship_identity_base = 1_000_000
-        if args.player_identity_map is not None:
-            identity = json.loads(args.player_identity_map.read_text(encoding="utf-8"))
-            if (not isinstance(identity, dict) or
-                    set(identity) != {"schema_version", "side", "types"} or
-                    identity["schema_version"] != 1 or identity["side"] != 2 or
-                    not isinstance(identity["types"], dict)):
-                raise ValueError("invalid shared Challenge player FleetShip identity map")
-            by_type = {}
-            for kind_text, ids in identity["types"].items():
-                if not isinstance(kind_text, str) or not kind_text.isdecimal():
-                    raise ValueError("invalid player FleetShip class identity")
-                kind = int(kind_text)
-                if kind >= 24 or kind in by_type or not isinstance(ids, list):
-                    raise ValueError("invalid player FleetShip identity mapping")
-                by_type[kind] = ids
-            battle_args.authored_ship_ids = {2: by_type}
-        # Native Challenge reuses the canonical source ship constructor.
-        # Feed its original per-type, per-hull physical positions at the
-        # authoring boundary rather than allocating a temporary generic
-        # grid that cannot fit Queen/large and densely clustered stages.
-        # The importer below still restores exact saved squad membership,
-        # original offsets, target priorities and source-side commands.
-        original_positions = defaultdict(list)
-        for squad in level["EnemySquads"]:
-            anchor = xy(squad.get("StartingPosition"), "Challenge source squad")
-            for ship in squad["Ships"]:
-                kind = KINDS.get(ship.get("ShipType"))
-                if kind is None:
-                    raise ValueError("unknown original Challenge physical ship type")
-                offset = xy(ship.get("Offset"), "Challenge source ship")
-                original_positions[kind].append([
-                    anchor[axis] + offset[axis] for axis in range(2)
-                ])
-        battle_args.authored_ship_positions = {1: dict(original_positions)}
-        scene, run, library = author.author(battle_args)
+        with tempfile.TemporaryDirectory(prefix="bees-challenge-source-") as temporary:
+            temporary_path = Path(temporary)
+            if args.source_scene is None:
+                source_scene, hull_source, map_borders = source_challenge_scene(level)
+                source_scene_path = temporary_path / "challenge-source.scene.json"
+                hull_source_path = temporary_path / "challenge-hulls.scene.json"
+                source_scene_path.write_text(json.dumps(source_scene), encoding="utf-8")
+                hull_source_path.write_text(json.dumps(hull_source), encoding="utf-8")
+            else:
+                source_scene_path = args.source_scene.resolve()
+                hull_source_path = None
+                map_borders = []
+            options = [
+                str(args.output_dir), "--bees", bees, "--humans", args.human_fleet,
+                "--control", "humans", "--host-side", "2",
+                "--title", f"Challenge {args.level + 1}: {level['Name']}",
+                "--map-background", original_planet,
+                "--source-scene", str(source_scene_path),
+                "--source-run", str(args.source_run), "--seed", str(args.seed),
+                "--minutes", str(args.minutes), "--spacing",
+                "50" if any(k in count for k in (2, 17)) else "24",
+            ]
+            if level["FogOfWar"]:
+                options.append("--fog")
+            for path in args.archetype_scene:
+                options.extend(["--archetype-scene", str(path)])
+            battle_args = author.battle_parser().parse_args(options)
+            battle_args.ship_identity_base = 1_000_000
+            battle_args.map_borders = map_borders
+            if hull_source_path is not None:
+                battle_args.archetype_scenes.append(hull_source_path)
+            if args.player_identity_map is not None:
+                identity = json.loads(args.player_identity_map.read_text(encoding="utf-8"))
+                if (not isinstance(identity, dict) or
+                        set(identity) != {"schema_version", "side", "types"} or
+                        identity["schema_version"] != 1 or identity["side"] != 2 or
+                        not isinstance(identity["types"], dict)):
+                    raise ValueError("invalid shared Challenge player FleetShip identity map")
+                by_type = {}
+                for kind_text, ids in identity["types"].items():
+                    if not isinstance(kind_text, str) or not kind_text.isdecimal():
+                        raise ValueError("invalid player FleetShip class identity")
+                    kind = int(kind_text)
+                    if kind >= 24 or kind in by_type or not isinstance(ids, list):
+                        raise ValueError("invalid player FleetShip identity mapping")
+                    by_type[kind] = ids
+                battle_args.authored_ship_ids = {2: by_type}
+            # Preserve every saved Bee hull's source pose and squad identity.
+            original_positions = defaultdict(list)
+            for squad in level["EnemySquads"]:
+                anchor = xy(squad.get("StartingPosition"), "Challenge source squad")
+                for ship in squad["Ships"]:
+                    kind = KINDS.get(ship.get("ShipType"))
+                    if kind is None:
+                        raise ValueError("unknown original Challenge physical ship type")
+                    offset = xy(ship.get("Offset"), "Challenge source ship")
+                    original_positions[kind].append([
+                        anchor[axis] + offset[axis] for axis in range(2)
+                    ])
+            battle_args.authored_ship_positions = {1: dict(original_positions)}
+            scene, run, library = author.author(battle_args)
         # This original Challenge stage selects its planet from MapIndex.
         # Map and soundtrack are separate native source properties, but
         # the original Stage chooses both from the same MapData here.

@@ -19,6 +19,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 TOOLS = Path(__file__).resolve().parent
 SOURCE = ROOT / "Scripts/Data/challenge_levels.json"
+SOURCE_RUN = ROOT / "native/examples/native-skirmish.run.json"
 
 
 def keyed_path(raw, label):
@@ -47,6 +48,15 @@ def unique_keys(items, required, label):
         assigned[key] = value
     if assigned.keys() != required:
         raise ValueError(f"{label} missing required indices: {sorted(required - assigned.keys())}")
+    return assigned
+
+
+def optional_keys(items, allowed, label):
+    assigned = {}
+    for key, value in items:
+        if key not in allowed or key in assigned:
+            raise ValueError(f"{label} has a repeated or unknown index: {key}")
+        assigned[key] = value
     return assigned
 
 
@@ -246,10 +256,10 @@ def publish_challenge_library(library_path, library, original_bytes, gate, chall
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output_dir", type=Path, help="new complete Challenge career directory")
-    parser.add_argument("--map-scene", action="append", type=lambda x: keyed_path(x, "--map-scene"), required=True,
-                        help="original native map INDEX=SCENE; repeat for source map indices")
-    parser.add_argument("--map-run", action="append", type=lambda x: keyed_path(x, "--map-run"), required=True,
-                        help="paired map INDEX=RUN; repeat for source map indices")
+    parser.add_argument("--map-scene", action="append", type=lambda x: keyed_path(x, "--map-scene"), default=[],
+                        help="optional original native map override INDEX=SCENE; defaults to checked-in Unity map and hull data")
+    parser.add_argument("--map-run", action="append", type=lambda x: keyed_path(x, "--map-run"), default=[],
+                        help="optional paired Stage bundle INDEX=RUN; defaults to the checked-in native Stage bundle")
     parser.add_argument("--fleet", action="append", type=keyed_fleet, required=True,
                         help="source player fleet LEVEL=TYPE:COUNT[,TYPE:COUNT]; repeat for all 10")
     parser.add_argument("--max-squad-size", type=int, required=True,
@@ -319,8 +329,8 @@ def main():
         if len(levels) != 10 or sorted(level["Id"] for level in levels) != list(range(10)):
             raise ValueError("source Challenge must have ten original Levels")
         maps = {level["MapIndex"] for level in levels}
-        scenes = unique_keys(args.map_scene, maps, "source map scenes")
-        runs = unique_keys(args.map_run, maps, "source map runs")
+        scenes = optional_keys(args.map_scene, maps, "source map scenes")
+        runs = optional_keys(args.map_run, maps, "source map runs")
         fleets = unique_keys(args.fleet, set(range(10)), "source player fleets")
         for path in list(scenes.values()) + list(runs.values()) + [
             item.expanduser().resolve() for item in args.archetype_scene
@@ -353,11 +363,12 @@ def main():
                     "--level", str(index),
                     "--human-fleet", fleets[index],
                     "--player-identity-map", str(identity_path),
-                    "--source-scene", str(scenes[map_index]),
-                    "--source-run", str(runs[map_index]),
+                    "--source-run", str(runs.get(map_index, SOURCE_RUN)),
                     "--seed", str(args.seed + index),
                     "--minutes", str(args.minutes),
                 ]
+                if map_index in scenes:
+                    command.extend(["--source-scene", str(scenes[map_index])])
                 for path in args.archetype_scene:
                     command.extend(["--archetype-scene", str(path.expanduser().resolve())])
                 if args.stage_asteroid_minimum_rate is not None:
