@@ -88,6 +88,23 @@ def _sum_metrics(values: list[Mapping[str, Any]], actor_count: int) -> dict[str,
     if all(type(value.get("adaptive_memory_bytes")) is int for value in values):
         # Each child samples the same job-wide memory owner; never sum it.
         result["adaptive_memory_bytes"] = max(value["adaptive_memory_bytes"] for value in values)
+    # Preserve the small individual controller records; the job-wide RAM
+    # measurement above is deliberately not summed across actor processes.
+    capacity_fields = (
+        "actor_id", "env_count", "local_env_count", "active_arenas",
+        "active_upload_workers", "upload_pending_batches", "inference_threads",
+        "accepted_steps_per_sec", "resize_in_progress", "adaptive_target",
+        "adaptive_local_discovery", "adaptive_local_axis", "adaptive_local_reason",
+        "adaptive_global_axis", "adaptive_trial_active", "adaptive_trial_best",
+        "adaptive_trial_reason", "adaptive_retry_seconds",
+        "adaptive_memory_bytes", "adaptive_memory_limit_bytes",
+        "adaptive_available_memory_bytes", "adaptive_vram_fraction",
+        "adaptive_resource_sample_age_seconds",
+    )
+    result["capacity_profiles"] = [
+        {key: value[key] for key in capacity_fields if key in value}
+        for value in values
+    ]
     for field in ints:
         if all(isinstance(value.get(field), int) for value in values):
             result[field] = sum(int(value[field]) for value in values)

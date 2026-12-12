@@ -217,6 +217,8 @@ class ElasticActorSession(worker.ActorSession):
         if self._allocation is not None:
             os.environ["BEES_ACTOR_CPU_BUDGET"] = str(self._allocation["cpus"])
         super().start()
+        if self._effective_actor_cpus is not None:
+            self._active_upload_workers=min(self._active_upload_workers,self._effective_actor_cpus)
         if self._allocation is not None and self._allocation["profile"] is not None:
             envs, threads, lanes, gather = self._allocation["profile"]
             worker.atomic_write_text(self._env_target_path, str(envs)+"\n", encoding="ascii")
@@ -356,8 +358,18 @@ class ElasticActorSession(worker.ActorSession):
             if capacity["local_selected_rate"] is not None:
                 payload["adaptive_local_accepted_steps_per_sec"] = capacity["local_selected_rate"]
                 payload["adaptive_local_selected_envs"] = capacity["local_selected_count"]
+            payload["adaptive_retry_seconds"] = max(0.,capacity["retry_at"]-time.monotonic())
+            payload["adaptive_trial_active"] = bool(capacity["granted"] or capacity["supply_granted"])
+            payload["adaptive_trial_best"] = capacity.get("global_best")
+            payload["adaptive_trial_reason"] = capacity.get("trial_reason")
             if capacity["memory_bytes"] is not None:
                 payload["adaptive_memory_bytes"] = capacity["memory_bytes"]
+            for key in ("memory_limit_bytes","available_memory_bytes","vram_fraction"):
+                if key in capacity:
+                    payload["adaptive_"+key] = capacity[key]
+            if capacity.get("resource_sample_at") is not None:
+                payload["adaptive_resource_sample_age_seconds"] = max(
+                    0.,time.monotonic()-capacity["resource_sample_at"])
             if capacity.get("measured_supply_profile") is not None:
                 payload["measured_supply_profile"] = capacity["measured_supply_profile"]
         if isinstance(failure, Mapping):
@@ -1504,6 +1516,18 @@ class ElasticActorSession(worker.ActorSession):
             print(f"[Bees remote capacity] local discovery finished: {reason}; "
                   f"choices={choices}",flush=True)
 
+        context=(state.get("control_epoch"),state.get("curriculum_stage"),
+                 state.get("curriculum_replay_probability"))
+        previous_context=capacity.get("local_context")
+        capacity["local_context"]=context
+        if previous_context is not None and previous_context!=context:
+            if rates:
+                set_axis(qualified_population(rates))
+            rates.clear()
+            capacity.update(local_sample=None,local_pressure=None,local_deadline=now+15,
+                            local_reason="remeasure after workload change",peak_memory=0)
+            capacity["memory"].clear()
+            return
         if self._resize_failed_target==desired:
             complete("Unity rejected local population",next_axis=False)
             return
@@ -1554,8 +1578,11 @@ class ElasticActorSession(worker.ActorSession):
                 return
             other_topology=tuple((key,revisions[key]) for key in siblings if key!=str(self.actor_id))
             if capacity.get("supply_siblings")!=other_topology:
+                if rates:
+                    set_axis(qualified_population(rates))
                 capacity.update(supply_siblings=other_topology,local_sample=None,
-                                local_rates={},memory={})
+                                local_rates={},memory={},local_deadline=now+15,
+                                local_reason="remeasure after sibling allocation change")
                 return
             accepted=sum(counts[key] for key in siblings)
         sample=(now,accepted,staged,current)
@@ -1737,6 +1764,7 @@ class ElasticActorSession(worker.ActorSession):
                 print(f"[Bees remote capacity] {axis}={allocation}->{value}: {reason}",flush=True)
 
         def settle(value, reason, *, advance=False):
+            capacity["trial_reason"]=reason
             set_allocation(value,reason)
             if axis=="environments" and value is not None:
                 capacity["best_count"]=value
@@ -1808,7 +1836,9 @@ class ElasticActorSession(worker.ActorSession):
                     capacity.update(local_discovery=False,local_reason="resource telemetry unavailable",
                                     retry_at=now+30)
             return
-        capacity["memory_bytes"] = used
+        capacity.update(memory_bytes=used,memory_limit_bytes=limit,
+                        available_memory_bytes=available,vram_fraction=vram,
+                        resource_sample_at=time.monotonic())
         if self._allocation is not None:
             groups = state.get("registered_supply_groups", {})
             revisions = state.get("registered_execution_revisions", {})
@@ -1898,6 +1928,7 @@ class ElasticActorSession(worker.ActorSession):
             return
         if not capacity["granted"]:
             capacity["trial_started"] = now
+            capacity["trial_reason"]="measuring incumbent and neighboring allocation"
             capacity["global_best"]=allocation
             capacity["deadline"]=now+30
         capacity["granted"] = True

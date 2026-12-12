@@ -682,7 +682,7 @@ if _PACKED_ATTENTION_TRITON:
                                    R0,R1:tl.constexpr,R2:tl.constexpr,
                                    LH:tl.constexpr,RH:tl.constexpr,
                                    CHUNK:tl.constexpr,T:tl.constexpr,K:tl.constexpr,
-                                   WITH_BIAS:tl.constexpr):
+                                   WITH_BIAS:tl.constexpr,FULL_CHUNKS:tl.constexpr):
         tile = tl.program_id(0)
         split = tl.program_id(1)
         group = tl.program_id(2)
@@ -694,10 +694,18 @@ if _PACKED_ATTENTION_TRITON:
             bias_acc = tl.full((T,),0.0,tl.float32)
         for step in range(CHUNK//K):
             row = r+step*K
+            # Exactly divisible reductions have no row tail in any split.
+            # Keep column masks and the identical accumulation/rounding.
+            if FULL_CHUNKS:
+                left_mask = a[:,None]<LH
+                right_mask = b[None,:]<RH
+            else:
+                left_mask = (row[None,:]<ROWS)&(a[:,None]<LH)
+                right_mask = (row[:,None]<ROWS)&(b[None,:]<RH)
             left = tl.load(L+group*L0+row[None,:]*L1+a[:,None]*L2,
-                           (row[None,:]<ROWS)&(a[:,None]<LH),0.0).to(tl.bfloat16)
+                           left_mask,0.0).to(tl.bfloat16)
             right = tl.load(R+group*R0+row[:,None]*R1+b[None,:]*R2,
-                            (row[:,None]<ROWS)&(b[None,:]<RH),0.0).to(tl.bfloat16)
+                            right_mask,0.0).to(tl.bfloat16)
             acc = tl.dot(left,right,acc)
             # Each output-row tile already loads the activation gradient.
             # Only its first column tile owns the corresponding bias sum.
@@ -776,7 +784,8 @@ if _PACKED_ATTENTION_TRITON:
         rs = right.stride() if grouped else (0,*right.stride())
         with torch.cuda.device(left.device):
             _small_weight_grad_partials[(tiles,parts,groups)](
-                left,right,partial,rows,parts,*ls,*rs,lh,rh,chunk,tile,32,need_bias,num_warps=warps)
+                left,right,partial,rows,parts,*ls,*rs,lh,rh,chunk,tile,32,need_bias,
+                rows%chunk==0,num_warps=warps)
             _small_weight_grad_reduce[(triton.cdiv(stride,16),groups)](
                 partial,out,bias if need_bias else out,parts,lh*rh,lh,
                 triton.next_power_of_2(parts),16,need_bias,num_warps=4)
