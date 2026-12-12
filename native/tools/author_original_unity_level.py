@@ -1225,12 +1225,12 @@ def _source_uranus_defensive_waves(scene: dict, player_side: int) -> list[dict]:
         (timers[0], [(0, home, upper_spawn)]),
         (timers[1], [(1, home, upper_spawn)]),
         (timers[2], [(2, home, upper_spawn)]),
-        (timers[3], [(3, lower_spawn, lower_entry),
-                     (4, lower_spawn, lower_entry)]),
+        (timers[3], [(3, lower_entry, lower_spawn),
+                     (4, lower_entry, lower_spawn)]),
         (timers[4], [(5, home, upper_spawn),
-                     (6, lower_spawn, lower_entry)]),
+                     (6, lower_entry, lower_spawn)]),
         (timers[5], [(7, home, upper_spawn),
-                     (8, lower_spawn, lower_entry)]),
+                     (8, lower_entry, lower_spawn)]),
     ]
     enemy_side = 3 - player_side
     for delay, deployments in routes:
