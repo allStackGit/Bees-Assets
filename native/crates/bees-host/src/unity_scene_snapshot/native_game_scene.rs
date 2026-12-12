@@ -1917,6 +1917,7 @@ impl NativePhysicalScene {
             bee_side: raw.bee_side,
             human_side: raw.human_side,
             source_pool_item_count: None,
+            source_level_options_id: None,
             source_frame_count: Some(0),
             schema_version: SNAPSHOT_VERSION,
             level_name: raw.level_name,

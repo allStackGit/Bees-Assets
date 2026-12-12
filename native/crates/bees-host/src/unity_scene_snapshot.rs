@@ -2169,6 +2169,7 @@ pub struct NativeSceneMission {
 #[derive(Clone)]
 pub struct NativePhysicalScene {
     pub targeting_context: Option<bees_gameplay::squad_targeting::NativeTargetingContext>,
+    source_level_options_id: Option<i32>,
     /// Unity's next unused Stage identity, including retired pooled objects.
     pub source_pool_item_count: Option<i64>,
     /// Exact source Configuration values used by LevelConstructor when it
@@ -2899,6 +2900,27 @@ impl NativePhysicalScene {
             if mission.campaign_dialogue.is_some() {
                 mission.campaign_dialogue = dialogue;
             }
+        }
+    }
+
+    /// Apply the persisted campaign LevelOptions over values captured from a
+    /// particular Unity run. Source setup data is authoritative for these
+    /// switches; the captured scene supplies only the actors it instantiated.
+    pub fn apply_campaign_setup_options(
+        &mut self, fog_of_war: Option<bool>, mining: Option<bool>,
+        collision_asteroids: Option<bool>,
+    ) -> Result<(), NativeSnapshotError> {
+        match (fog_of_war, mining, collision_asteroids) {
+            (None, None, None) => Ok(()),
+            (Some(fog), Some(mining), Some(asteroids))
+                if self.source_level_options_id.is_some_and(|id| (0..12).contains(&id)) =>
+            {
+                self.activate_fog_of_war = Some(fog);
+                self.activate_mining = Some(mining);
+                self.activate_collision_asteroids = asteroids;
+                Ok(())
+            }
+            _ => Err(NativeSnapshotError::InvalidNativeLayout),
         }
     }
 
@@ -10530,6 +10552,7 @@ impl NativePhysicalScene {
             bee_side: raw.bee_side,
             human_side: raw.human_side,
             source_pool_item_count,
+            source_level_options_id: raw.source_level_options_id,
             carrier_deck_configuration,
             source_frame_count: raw.source_frame_count,
             targeting_context,

@@ -375,15 +375,15 @@ def source_campaign_mining_layout(scene: dict) -> dict:
     positions = load_mining_field_positions(source_file, setup_method, count)
     obstacles = scene.get("obstacles")
     if not isinstance(obstacles, list):
-        raise ValueError(f"Original campaign mission {mission_id} has no source mining asteroids")
+        raise ValueError(f"Original campaign mission {mission_id} has no source obstacle collection")
     mining = sorted((obstacle for obstacle in obstacles
                      if isinstance(obstacle, dict) and obstacle.get("kind") == "mining"),
                     key=lambda obstacle: obstacle.get("entity_id", -1))
-    if len(mining) != len(positions) or any(
+    if any(
             not is_int(obstacle.get("entity_id"), 1, (1 << 63) - 1)
             for obstacle in mining):
         raise ValueError(
-            f"Original campaign mission {mission_id} mining count disagrees with its source setup"
+            f"Original campaign mission {mission_id} has an invalid captured mining identity"
         )
     return {
         "remove_mining_asteroid_ids": [obstacle["entity_id"] for obstacle in mining],

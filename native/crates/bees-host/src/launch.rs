@@ -195,6 +195,14 @@ struct LevelConfig {
     /// Source LevelOptions.HasSquadActionBox; absent means standard native HUD.
     #[serde(default)]
     has_squad_action_box: Option<bool>,
+    /// Persisted original Campaign LevelOptions applied before layout and
+    /// mission construction; absent for authored native and FreePlay Levels.
+    #[serde(default)]
+    activate_fog_of_war: Option<bool>,
+    #[serde(default)]
+    activate_mining: Option<bool>,
+    #[serde(default)]
+    activate_collision_asteroids: Option<bool>,
     /// Physical named-hull objective in the shared CombatWorld.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     target_ship: Option<TargetShipConfig>,
@@ -6142,6 +6150,10 @@ fn load_native_fleet_edit_source(run_path: &Path)
     let mut source = NativePhysicalScene::parse_scene_with_assets(
         &scene_json, &assets,
     ).map_err(|error| contextual("shop authored Level", error))?;
+    source.apply_campaign_setup_options(
+        level.activate_fog_of_war, level.activate_mining,
+        level.activate_collision_asteroids,
+    ).map_err(|error| contextual("shop campaign Level options", error))?;
     if let Some(layout) = &level.native_layout {
         source.apply_native_layout(
             layout, assets.box_catalog(), assets.polygon_catalog(),
@@ -14941,8 +14953,9 @@ fn run_battle(
         }
     }
     let mut source_documents: HashMap<PathBuf, (Arc<str>, String)> = HashMap::new();
-    let mut source_templates: HashMap<(PathBuf, Option<String>), Arc<NativePhysicalScene>> =
-        HashMap::new();
+    let mut source_templates: HashMap<(
+        PathBuf, Option<String>, Option<bool>, Option<bool>, Option<bool>,
+    ), Arc<NativePhysicalScene>> = HashMap::new();
     let mut source_digests = Vec::with_capacity(config.levels.len());
     let mut source_template_parse_count = 0_u64;
     let mut source_template_parse_wall = std::time::Duration::ZERO;
@@ -14981,13 +14994,23 @@ fn run_battle(
         source_digests.push(source_digest);
         // Layout is part of the physical source identity. Two arenas with
         // different layouts must never clone one another's colliders/squads.
-        let key = (source_path, level.native_layout.as_ref().map(serde_json::to_string).transpose()?);
+        let key = (
+            source_path,
+            level.native_layout.as_ref().map(serde_json::to_string).transpose()?,
+            level.activate_fog_of_war,
+            level.activate_mining,
+            level.activate_collision_asteroids,
+        );
         let template = if let Some(cached) = source_templates.get(&key) {
             Arc::clone(cached)
         } else {
             let started = Instant::now();
             let mut parsed = NativePhysicalScene::parse_scene_with_assets(&source_json, &assets)
                 .map_err(|error| contextual("exported Level", error))?;
+            parsed.apply_campaign_setup_options(
+                level.activate_fog_of_war, level.activate_mining,
+                level.activate_collision_asteroids,
+            ).map_err(|error| contextual("campaign Level options", error))?;
             if let Some(layout) = &level.native_layout {
                 parsed.apply_native_layout(
                     layout, assets.box_catalog(), assets.polygon_catalog(),
