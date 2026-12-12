@@ -32,6 +32,7 @@ from native_campaign_catalog import (
     load_original_campaign_freeplay_awards,
     load_original_campaign_mode_unlocks,
     load_original_campaign_advance_conditions,
+    load_original_campaign_score_victory_gates,
     load_original_campaign_fleet_grant_conditions,
     load_original_campaign_fixed_fleet_awards,
     load_pluto_evacuation_reward_tiers,
@@ -981,6 +982,7 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
     source_freeplay = load_original_campaign_freeplay_awards()
     source_mode_unlocks = load_original_campaign_mode_unlocks()
     source_advances = load_original_campaign_advance_conditions()
+    source_score_gates = load_original_campaign_score_victory_gates()
     source_grant_conditions = load_original_campaign_fleet_grant_conditions()
     source_fleet_awards = load_original_campaign_fixed_fleet_awards()
     source_evacuation_tiers = load_pluto_evacuation_reward_tiers()
@@ -994,6 +996,10 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
     }
     story_advances = {
         story: source_advances[index - 1]
+        for index, (_, story, _) in enumerate(ORIGINAL_CAMPAIGN_LEVELS, 1)
+    }
+    story_score_gates = {
+        story: source_score_gates.get(index - 1, False)
         for index, (_, story, _) in enumerate(ORIGINAL_CAMPAIGN_LEVELS, 1)
     }
     story_grant_conditions = {
@@ -2140,6 +2146,8 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                 {"ship_type": kind, "on": condition}
                 for kind, condition in sorted(codex.items())
             ]
+        if story_score_gates[story]:
+            mission["score_on_victory_only"] = True
         freeplay = story_freeplay.get(mission_stories.get(index))
         if freeplay:
             mission["freeplay_reveals"] = [
@@ -2229,7 +2237,6 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                 ),
             }
         if mission_stories.get(index) == "titania_beenoculars":
-            mission["score_on_victory_only"] = True
             # TitaniaRouteState carries the preceding real Minesweeper
             # result. Both route clocks come from the same source method and
             # share its physical scene and timed Bee waves.

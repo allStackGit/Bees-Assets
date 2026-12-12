@@ -216,6 +216,23 @@ def load_original_campaign_advance_conditions() -> dict[int, str]:
     return advances
 
 
+def load_original_campaign_score_victory_gates() -> dict[int, bool]:
+    """Read whether Unity banks each ending's score only after victory."""
+    endings, _, methods_by_mission = _original_campaign_ending_sources()
+    gates = {}
+    for mission_id, method_names in methods_by_mission.items():
+        conditions = []
+        for method_name in method_names:
+            body = _csharp_method_body(endings, method_name)
+            conditions.extend(
+                _source_award_condition(body, match.start())
+                for match in re.finditer(r"UserProgressData\.CampaignScore\s*\+=", body)
+            )
+        if conditions:
+            gates[mission_id] = all(condition == "victory" for condition in conditions)
+    return gates
+
+
 def load_original_campaign_fleet_grant_conditions() -> dict[int, str]:
     """Read when original ending methods award additional FleetShips."""
     endings, _, methods_by_mission = _original_campaign_ending_sources()
