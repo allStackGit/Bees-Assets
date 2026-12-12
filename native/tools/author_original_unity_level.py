@@ -386,17 +386,21 @@ def campaign_database_roster(scene: dict, save_directory: Path) -> list[dict]:
     )
 
     ship_types = _source_ship_type_values()
-    health_by_type = {}
+    source_stats_by_type = {}
     if source_ship_stats is not None:
         for entry in source_ship_stats:
             if (not isinstance(entry, dict) or
                     entry.get("ShipType") not in ship_types or
-                    not is_int(entry.get("Health"), 1, (1 << 31) - 1)):
-                raise ValueError("Campaign source ship stats contain an invalid ship health row")
+                    not is_int(entry.get("Health"), 1, (1 << 31) - 1) or
+                    not is_int(entry.get("Sight"), 0, (1 << 31) - 1) or
+                    not is_int(entry.get("Tsv"), 0, (1 << 31) - 1) or
+                    type(entry.get("Speed")) not in (int, float) or
+                    not math.isfinite(entry["Speed"]) or entry["Speed"] < 0):
+                raise ValueError("Campaign source ship stats contain an invalid hull row")
             ship_type = ship_types[entry["ShipType"]]
-            if ship_type in health_by_type:
+            if ship_type in source_stats_by_type:
                 raise ValueError("Campaign source ship stats repeat a ship type")
-            health_by_type[ship_type] = entry["Health"]
+            source_stats_by_type[ship_type] = entry
     hull_rows = read(Path(__file__).resolve().parents[1] / "assets" /
                      "unity-freeplay-hulls.json").get("ships")
     if not isinstance(hull_rows, list):
@@ -411,6 +415,31 @@ def campaign_database_roster(scene: dict, save_directory: Path) -> list[dict]:
         if ship_type in hulls_by_type:
             raise ValueError("Native campaign hull catalog has duplicate ship types")
         hulls_by_type[ship_type] = hull
+    if source_ship_stats is not None:
+        for ship_type, hull in hulls_by_type.items():
+            stats = source_stats_by_type.get(ship_type)
+            if stats is None:
+                raise ValueError("Campaign global ship stats omit a native campaign hull")
+            sight = hull.get("sight")
+            values = (
+                (hull.get("max_health"), stats["Health"]),
+                (hull.get("max_tsv"), stats["Tsv"]),
+                (hull.get("base_speed"), stats["Speed"]),
+                (sight.get("source_sight") if isinstance(sight, dict) else None,
+                 stats["Sight"]),
+            )
+            if any(
+                    type(native_value) not in (int, float) or
+                    not math.isfinite(native_value) or
+                    abs(native_value - source_value) > 1e-6
+                    for native_value, source_value in values):
+                raise ValueError(
+                    f"Native campaign hull {ship_type} disagrees with global Unity ship stats"
+                )
+    health_by_type = {
+        ship_type: stats["Health"]
+        for ship_type, stats in source_stats_by_type.items()
+    }
     fleet_by_id = {}
     signed_min, signed_max = -(1 << 63), (1 << 63) - 1
     for ship in fleet:
