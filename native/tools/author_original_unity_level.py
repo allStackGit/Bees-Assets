@@ -3118,7 +3118,10 @@ def _source_uranus_new_threat_wave(scene: dict, player_side: int) -> list[dict]:
              "entry": home}]
 
 
-def _source_titania_minesweeper_wave(scene: dict, player_side: int) -> list[dict]:
+def _source_titania_minesweeper_wave(
+    scene: dict, player_side: int,
+    selected_saved_squad_ids: set[int] | None = None,
+) -> list[dict]:
     """Translate Titania I's timed patrol reinforcement from Unity source."""
     source_due, source_types, source_spawn, source_entry = \
         load_titania_minesweeper_reinforcement_wave()
@@ -3156,9 +3159,93 @@ def _source_titania_minesweeper_wave(scene: dict, player_side: int) -> list[dict
                              for name, count, _, _ in specs) or
             tuple(source_values[name] for name, _, _, _ in specs) != source_types):
         raise ValueError("Unity Titania I source reinforcement composition changed")
-    selected = _source_saved_squad_selection(scene, 3 - player_side, specs)
+    selected = _source_saved_squad_selection(
+        scene, 3 - player_side, specs, selected_saved_squad_ids,
+    )
+    if len(selected) != len(specs):
+        raise ValueError("Unity Titania I saved roster cannot satisfy its 90-second wave")
+    if selected_saved_squad_ids is not None:
+        selected_saved_squad_ids.update(selected)
     return [{"after_seconds": source_due, "saved_squad_ids": selected,
              "spawn": list(source_spawn), "entry": list(source_entry)}]
+
+
+def _source_titania_minesweeper_initial_waves(
+    scene: dict, player_side: int,
+) -> tuple[list[dict], set[int]]:
+    """Translate Titania I's five source patrol loops into real squads."""
+    source_file = (Path(__file__).resolve().parents[2] /
+                   "Scripts/Levels/Titania1Minesweeper.cs")
+    source = source_file.read_text(encoding="utf-8")
+    start = source.find("public void Titania1MinesweeperCampaign()")
+    end = source.find("private bool IsShipOnSideNearPoint", start)
+    if start < 0 or end < 0:
+        raise ValueError("Unity Titania I source patrol method boundaries are unavailable")
+    method = source[start:end]
+    waves, selected_ids = [], set()
+    loop_counts = []
+    for match in re.finditer(
+            r"for\s*\(\s*int\s+i\s*=\s*0\s*;\s*i\s*<\s*(\d+)\s*;\s*i\+\+\s*\)",
+            method):
+        opening = method.find("{", match.end())
+        depth, closing = 0, None
+        for offset in range(opening, len(method)):
+            depth += (method[offset] == "{") - (method[offset] == "}")
+            if depth == 0:
+                closing = offset
+                break
+        if closing is None:
+            raise ValueError("Unity Titania I source patrol loop is malformed")
+        body = method[opening + 1:closing]
+        marker = "AddReinforcementSquads(new List<SavedSquad>()"
+        call = body.find(marker)
+        if call < 0:
+            continue
+        list_open = body.find("{", call + len(marker))
+        list_depth, list_close = 0, None
+        for offset in range(list_open, len(body)):
+            list_depth += (body[offset] == "{") - (body[offset] == "}")
+            if list_depth == 0:
+                list_close = offset
+                break
+        if list_close is None:
+            raise ValueError("Unity Titania I patrol squad list is malformed")
+        specs = [(name, int(count), fewer == "true", more == "true")
+            for name, count, fewer, more in re.findall(
+                r"GetSquadByComposition\(this,\s*ConfigData\.ShipTypes\.(\w+),"
+                r"\s*(\d+)(?:,\s*(true|false))?(?:,\s*(true|false))?\)",
+                body[list_open + 1:list_close],
+            )]
+        call_end = body.find(");", list_close)
+        if len(specs) != 1 or call_end < 0:
+            raise ValueError("Unity Titania I patrol source must deploy one homogeneous squad")
+        routes = _source_two_route_arguments(body[list_close + 1:call_end])
+        points = [re.fullmatch(
+            r"new\s+Vector2\(\s*(-?\d+(?:\.\d+)?)\s*,\s*"
+            r"(-?\d+(?:\.\d+)?)\s*\)", route,
+        ) for route in routes]
+        if any(point is None for point in points):
+            raise ValueError("Unity Titania I patrol route changed")
+        spawn, entry = [[float(point.group(axis)) for axis in (1, 2)]
+                        for point in points]
+        count = int(match.group(1))
+        loop_counts.append(count)
+        for _ in range(count):
+            ids = _source_saved_squad_selection(
+                scene, 3 - player_side, specs, selected_ids,
+            )
+            if len(ids) != 1:
+                raise ValueError("Unity Titania I saved roster cannot satisfy a patrol squad")
+            selected_ids.update(ids)
+            waves.append({
+                "after_seconds": 0.1,
+                "saved_squad_ids": ids,
+                "spawn": spawn,
+                "entry": entry,
+            })
+    if loop_counts != [4, 3, 4, 4, 2] or len(waves) != 17:
+        raise ValueError("Unity Titania I source patrol deployments changed")
+    return waves, selected_ids
 
 
 def _validate_source_campaign_options(
@@ -3444,9 +3531,13 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
         )
         kind = "neptune_production"
     elif mission_id == 7:
-        dialogue["reinforcements"] = _source_titania_minesweeper_wave(
+        initial_waves, selected_ids = _source_titania_minesweeper_initial_waves(
             scene, player_side,
         )
+        dialogue["reinforcements"] = [
+            *initial_waves,
+            *_source_titania_minesweeper_wave(scene, player_side, selected_ids),
+        ]
         kind = "titania_minesweeper"
     elif mission_id == 8:
         objective = (level_contract or {}).get("survival")

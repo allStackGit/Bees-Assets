@@ -1490,9 +1490,12 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                 if isinstance(item, dict) and
                 type(item.get("entity_id")) is int
             } - set(layout.get("remove_static_ids", []))
-            tanks = [item for item in objects
-                     if isinstance(item, dict) and
-                     item.get("kind") == "fire_tank"] if isinstance(objects, list) else []
+            tanks = ([item for item in objects
+                      if isinstance(item, dict) and
+                      item.get("kind") == "fire_tank"]
+                     if isinstance(objects, list) else [])
+            tanks.extend(item for item in layout.get("add_fire_tanks", [])
+                         if isinstance(item, dict))
             links = [item.get("linked_obstacle_id") for item in tanks]
             source_squads = {
                 squad["item_id"]: squad for squad in scene.get("squads", [])
