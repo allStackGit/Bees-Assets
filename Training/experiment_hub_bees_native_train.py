@@ -2222,7 +2222,7 @@ def main():
     overflow_route=None
     capacity_handle=None
     from bees_capacity_search import (best_population, qualified_population,
-        next_population_probe, trial_retry_delay, EARLY_LOSS, MIN_GAIN)
+        next_population_probe, population_step, trial_retry_delay, EARLY_LOSS, MIN_GAIN)
     # Trial IDs encode (secondary optimizer share, overflow collector count).
     # Keep the old count-based state machine and use a single atomic route
     # decision for the pair. IDs are internal, not environment counts.
@@ -2614,7 +2614,10 @@ def main():
                 release_capacity_trial()
             return
         if state["telemetry_lost_at"] is not None:
+            restore=state["best_count"] if state["probe_started"] is not None else state["restore_count"]
             state.update(telemetry_lost_at=None,telemetry_retry_at=0.0,
+                         restore_count=restore,probe_started=None,
+                         baseline_only=state["bootstrap_done"],
                          baseline=None,settled=False,best_rate=None,best_count=None,
                          rates={},direction=1,trial_started=None,deadline=now+30,reason=None,
                          bootstrap_sample=None,bootstrap_rates={},bootstrap_rate_windows={},bootstrap_finished=False,
@@ -2744,6 +2747,7 @@ def main():
             per,extra=divmod(total,collectors)
             planned=[per+int(index<extra) for index in range(collectors)]
             if planned==targets and stable:
+                state.update(planned_targets=None,transition_started=None)
                 return
             state.update(planned_targets=planned,transition_started=now,
                          baseline=None,peak_ratio=0.0,peak_vram=0.0,trial_started=None,
@@ -2777,7 +2781,7 @@ def main():
                     set_count(best_population(provisional),"bootstrap leased GPU memory headroom")
                     return
             if best is not None and best<count:
-                state.update(settled=True,retry_at=now+1800,reason="GPU memory headroom")
+                state.update(settled=True,retry_at=now+1800,probe_started=None,reason="GPU memory headroom")
                 set_count(best,"leased GPU memory headroom")
                 return
         if safety_only:
@@ -2798,7 +2802,7 @@ def main():
                 tmp.write_text(str(registered[index])+"\n",encoding="ascii")
                 os.replace(tmp,path)
             state.update(planned_targets=None,transition_started=None,
-                         baseline=None,settled=True,retry_at=now+1800,
+                         baseline=None,settled=True,retry_at=now+1800,probe_started=None,restore_count=None,
                          best_rate=None,best_count=None,rates={},reason="resize rejected")
             return
         if state["restore_count"] is not None:
@@ -2856,9 +2860,9 @@ def main():
             # A missing sensor must not retain the shared local/remote trial
             # lock indefinitely. Retain the measured safe topology if known.
             state.update(baseline=None,peak_ratio=0.0,peak_vram=0.0,
-                         settled=True,retry_at=now+1800,trial_started=None,
+                         settled=True,retry_at=now+1800,trial_started=None,probe_started=None,
                          reason="GPU memory telemetry unavailable")
-            if state["best_count"] is not None and state["best_count"]!=count:
+            if state["best_count"] is not None and state["best_count"]<count:
                 set_count(state["best_count"],"GPU memory telemetry unavailable")
             return
         if now<state["deadline"]:
@@ -2964,7 +2968,7 @@ def main():
             ordered=sorted(rates)
             best=qualified_population(rates)
             regressed=(len(ordered)>=2 and count!=best)
-            target=min(upper,count+1)
+            target=min(upper,count+population_step(count))
             if (not regressed and target>count and target not in rates and
                     peak_vram<0.90):
                 set_count(target,"bootstrap experience production")
@@ -3078,7 +3082,7 @@ def main():
         if latency is not None:
             latency_by_count[count]=latency
         if peak_vram>=0.95 and rates:
-            state.update(settled=True,retry_at=now+1800,reason="GPU memory headroom")
+            state.update(settled=True,retry_at=now+1800,probe_started=None,reason="GPU memory headroom")
             set_count(state["best_count"],"leased GPU memory headroom")
             return
         reference=state["best_rate"]
@@ -3140,7 +3144,7 @@ def main():
             return
         target,direction=next_population_probe(
             rates,count,collectors,upper,search_direction,
-            min_relative_gain=0.03,refinement_floor=max(1,best_count//20))
+            step_floor=population_step(count))
         state["direction"]=direction
         if target is None:
             # Sustainable throughput already caps completed PPO work by
@@ -3450,7 +3454,8 @@ def main():
             # Keep the incumbent allocation, but never compare measurements
             # across curriculum or remote topology changes.
             known=adaptive_state["external_topology"] is not None
-            restore=adaptive_state["best_count"] if adaptive_state["probe_started"] is not None else None
+            restore=(adaptive_state["best_count"] if adaptive_state["probe_started"] is not None
+                     else adaptive_state["restore_count"])
             adaptive_state.update(external_topology=remote_topology,curriculum_stage=stage,
                 baseline_only=known and adaptive_state["bootstrap_done"],
                 restore_count=restore,probe_started=None,

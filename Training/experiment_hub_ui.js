@@ -10124,20 +10124,22 @@ document.addEventListener('DOMContentLoaded', () => {
                     }catch(error){feedback('hub-job-message',error.message);}
                 }));
             if(j.status==='start_requested'&&j.start_first_offered_at===null)
-                actions.append(button('Withdraw Start',async()=>{
-                    if(!confirm('Withdraw the undelivered Start for '+j.configuration_name+
+                actions.append(button(j.project_id==='bees_rollout'?'Cancel remote actor':'Withdraw Start',async()=>{
+                    if(!confirm(j.project_id==='bees_rollout'?'Cancel this undelivered actor and release its machine?':
+                        'Withdraw the undelivered Start for '+j.configuration_name+
                         '? The job returns to the queue and keeps its claim.'))return;
                     try{
                         await action('hub/jobs/withdraw-start',{job_id:j.id,
                             expected_dispatch_id:j.dispatch_id,confirm_withdraw:true});
-                        feedback('hub-job-message','Start withdrawn. The job is queued with its existing claim.');
+                        feedback('hub-job-message',j.project_id==='bees_rollout'?'Actor cancelled; machine capacity released.':
+                            'Start withdrawn. The job is queued with its existing claim.');
                     }catch(error){
                         feedback('hub-job-message',error.message);
                     }
                     await reload();
                 }));
             else if(['start_requested','launch_requested','running','unverified']
-                .includes(j.status))
+                .includes(j.status)||j.project_id==='bees_rollout'&&j.status==='waiting_adapter'&&j.pending_bees_bundle_start)
                 actions.append(button(j.project_id==='bees_rollout'?'Stop remote actor':'Stop managed job',async()=>{
                     const windows=machine?.agent_platform==='win32';
                     if(!confirm('Request native stop for '+j.configuration_name+
@@ -10149,8 +10151,8 @@ document.addEventListener('DOMContentLoaded', () => {
                         await action('hub/jobs/stop',{
                             job_id:j.id,confirm_stop:true,
                         });
-                        feedback('hub-job-message',
-                            'Stop recorded. Awaiting machine-local service confirmation.');
+                        feedback('hub-job-message',j.status==='waiting_adapter'&&j.project_id==='bees_rollout'?
+                            'Actor cancelled; machine capacity released.':'Stop recorded. Awaiting machine-local service confirmation.');
                         await reload();
                     }catch(e){feedback('hub-job-message',e.message);}
                 }));

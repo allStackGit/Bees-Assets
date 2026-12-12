@@ -5774,12 +5774,16 @@ class ExperimentHub {
         delete job.dispatch_id;
         delete job.start_requested_at;
         delete job.start_first_offered_at;
+        if(job.project_id==='bees_rollout') {
+            this.cancelUnstartedJob(next,job,now());
+            this.commit(next);
+            return {id:job.id,status:job.status,lease_id:job.lease_id};
+        }
         // A distributed sidecar's terminal-release policy was frozen at
         // group queue time, not selected by this Start. Withdrawing an
         // undelivered offer must not turn its next verified terminal receipt
         // into a permanently held CPU/GPU reservation.
-        const groupOwnedCollector=job.project_id==='bees_rollout'||
-            ['tinybrains_rollout','courier_lineage'].includes(job.project_id)&&
+        const groupOwnedCollector=['tinybrains_rollout','courier_lineage'].includes(job.project_id)&&
             next.jobs.some(parent=>parent.id===job.frozen_parameters?.learner_job_id&&(
                 parent.project_id==='tinybrains'&&parent.distributed_rollout_managed===true||
                 parent.project_id==='courier'&&parent.distributed_courier_managed===true));
@@ -5797,6 +5801,8 @@ class ExperimentHub {
         const job=next.jobs.find(j=>j.id===value.job_id);
         if(job?.resource_bundle&&job.project_id==='bees_native'&&job.frozen_parameters?.wan_actors>0)
             throw Error('Stop the Bees WAN learner and all remote simulation actors through their resource bundle.');
+        if(job?.project_id==='bees_rollout'&&job.status==='waiting_adapter'&&!job.dispatch_id)
+            return this.cancelJob({job_id:job.id,confirm_cancel:true});
         if(!job||!job.dispatch_id||
             !['start_requested','launch_requested','running','unverified'].includes(job.status))
             throw Error('Only a dispatched, nonterminal job may request a native stop.');
@@ -6245,7 +6251,8 @@ class ExperimentHub {
                     job.terminal_absence_verified=true;
                     this.releaseIn(next,lease);
                     changed=true;
-                }else if(job.release_on_terminal&&['finished','stopped'].includes(job.status))
+                }else if(job.release_on_terminal&&(['finished','stopped'].includes(job.status)||
+                    job.project_id==='bees_native'&&job.status==='failed'&&report.prelaunch_absence_verified===true))
                     this.releaseIn(next,lease);
             }
         }
@@ -10179,10 +10186,8 @@ class ExperimentHub {
         if(job.resource_bundle&&(
             job.project_id==='bees_native'&&job.frozen_parameters?.wan_actors>0||
             job.project_id==='bees_rollout'&&
-                (!next.jobs.some(parent=>parent.id===job.frozen_parameters?.learner_job_id&&
-                    parent.status==='running')||
-                 (next.bundle_start_plans||[]).some(plan=>plan.bundle_id===job.resource_bundle.id&&
-                    ['pending','needs_review'].includes(plan.status)))))
+                (next.bundle_start_plans||[]).some(plan=>plan.bundle_id===job.resource_bundle.id&&
+                    ['pending','needs_review'].includes(plan.status))))
             throw Error('Cancel the original Bees bundle before launch or cancel its scheduled Start approval first.');
         if (job.status==='cancelled') return copy(job);
         const cancelledAt=now();

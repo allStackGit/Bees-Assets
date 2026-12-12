@@ -30,6 +30,11 @@ def trial_retry_delay(reference, candidate, seconds, overhead=60):
     return max(MIN_RETRY_SECONDS, (max(0.,seconds)*loss+overhead)/EXPLORATION_FRACTION)
 
 
+def population_step(count):
+    """A modest trial large enough to measure gains at high populations."""
+    return max(1,(count+9)//10)
+
+
 def next_population_probe(rates, current, minimum, upper, direction, step_floor=1,
                           min_relative_gain=MIN_GAIN, refinement_floor=1):
     """One adjacent candidate per established-incumbent measurement round."""
@@ -39,21 +44,22 @@ def next_population_probe(rates, current, minimum, upper, direction, step_floor=
         return None, direction
     preferred = 1 if direction>=0 else -1
     for sign in (preferred,-preferred):
-        candidate=current+sign
-        if minimum<=candidate<=upper:
+        candidate=max(minimum,min(upper,current+sign*max(1,step_floor)))
+        if (minimum<=candidate<=upper and candidate!=current
+                and candidate not in rates):
             return candidate,sign
     return None,preferred
 
 
-def next_supply_probe(rates, current, minimum, upper):
+def next_supply_probe(rates, current, minimum, upper, step_floor=1):
     """Cold-start discovery: walk one neighbor while it improves materially."""
     if current not in rates:
         raise ValueError("Supply search requires a measured current point.")
     if len(rates)==1:
-        return next_population_probe(rates,current,minimum,upper,1)[0]
+        return next_population_probe(rates,current,minimum,upper,1,step_floor)[0]
     incumbent=qualified_population(rates)
     if incumbent!=current:
         return None
     previous=list(rates)[-2]
-    candidate=current+(1 if current>previous else -1)
-    return candidate if minimum<=candidate<=upper and candidate not in rates else None
+    candidate=max(minimum,min(upper,current+(1 if current>previous else -1)*max(1,step_floor)))
+    return candidate if minimum<=candidate<=upper and candidate!=current and candidate not in rates else None

@@ -1437,7 +1437,7 @@ class ElasticActorSession(worker.ActorSession):
         measurement. Once the central pipeline is constrained, the existing
         exclusive marginal-throughput search becomes authoritative.
         """
-        from bees_capacity_search import qualified_population, next_supply_probe
+        from bees_capacity_search import qualified_population, next_supply_probe, population_step
 
         axes=[]
         if (self.torch_device=="cpu" and self.torch_threads is None
@@ -1582,7 +1582,8 @@ class ElasticActorSession(worker.ActorSession):
         else:
             upper=self._allocation_upload_limit
         minimum=0 if axis=="gather_window" else 1
-        candidate=next_supply_probe(rates,current,minimum,upper)
+        candidate=next_supply_probe(rates,current,minimum,upper,
+            step_floor=population_step(current) if axis=="environments" else 1)
         print(f"[Bees remote capacity] axis={axis} value={current} "
               f"{'machine_' if self._group_capacity else ''}accepted_steps_per_sec={rate:.2f} actor_staged_steps_per_sec="
               f"{(staged-previous[2])/elapsed:.2f} ram={peak/limit:.1%}",flush=True)
@@ -1818,6 +1819,8 @@ class ElasticActorSession(worker.ActorSession):
             if axis!="environments" and capacity["granted"]:
                 set_allocation(capacity["global_best"],"RAM safety rollback")
             target(count, "RAM headroom")
+            capacity.pop("probe_started",None)
+            capacity.pop("probe_retry_delay",None)
             capacity.update(best_count=count,best_rate=None,sample=None,
                             retry_at=now+1800,releasing=True,rates={},
                             local_discovery=False,local_reason="RAM safety contraction",
@@ -1930,7 +1933,7 @@ class ElasticActorSession(worker.ActorSession):
             return
         elapsed = (current[0] - baseline[0]) / 1e9
         from bees_capacity_search import (qualified_population, next_population_probe,
-                                          trial_retry_delay, EARLY_LOSS)
+                                          population_step, trial_retry_delay, EARLY_LOSS)
         rates = capacity["rates"]
         candidate=bool(rates) and allocation not in rates
         if elapsed < (45 if candidate else 120) or current[1] - baseline[1] < 2:
@@ -1976,7 +1979,8 @@ class ElasticActorSession(worker.ActorSession):
             upper=self._allocation_upload_limit
         minimum=0 if axis=="gather_window" else 1
         candidate,direction=next_population_probe(
-            rates,allocation,minimum,upper,capacity["direction"])
+            rates,allocation,minimum,upper,capacity["direction"],
+            step_floor=population_step(allocation) if axis=="environments" else 1)
         capacity["direction"]=direction
         if candidate is None:
             settle(best,"measured neighboring allocations exhausted",advance=True)
