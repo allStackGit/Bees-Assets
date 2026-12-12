@@ -412,8 +412,23 @@ def native_game_run(
         **contract,
         **({"collision_asteroid_timer": timer} if timer is not None else {}),
     }
-    supply = scene.get("source_level_supply_capacity", -1)
-    source_side = scene.get("source_level_supply_player_side", 0)
+    if is_original_campaign_mission:
+        # campaign_levels.json is the persisted authority for the original
+        # mission's setup options. The physical export supplies live actors
+        # and resolved map geometry; it must not become a second owner of the
+        # source campaign's fog, mining, asteroid, action-box, or supply data.
+        source_level = load_original_campaign_levels()[source_mission]
+        level.update({
+            "activate_fog_of_war": source_level["FogOfWar"] == 1,
+            "activate_mining": source_level["Mining"] == 1,
+            "activate_collision_asteroids": source_level["AsteroidOption"] > 0,
+            "has_squad_action_box": source_level["HasSquadActionBox"],
+        })
+        supply = source_level["SupplyCapacity"]
+        source_side = (scene.get("targeting_context") or {}).get("user_side")
+    else:
+        supply = scene.get("source_level_supply_capacity", -1)
+        source_side = scene.get("source_level_supply_player_side", 0)
     if type(supply) is not int or type(source_side) is not int:
         raise ValueError("Original LevelOptions supply authority is malformed")
     if supply > 0:
