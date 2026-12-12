@@ -386,18 +386,21 @@ def campaign_database_roster(scene: dict, save_directory: Path) -> list[dict]:
     )
 
     ship_types = _source_ship_type_values()
+    source_ship_stat_types = _source_ship_stat_type_values()
     source_stats_by_type = {}
     if source_ship_stats is not None:
         for entry in source_ship_stats:
+            source_ship_type = (source_ship_stat_types.get(entry.get("ShipType"))
+                                if isinstance(entry, dict) else None)
             if (not isinstance(entry, dict) or
-                    entry.get("ShipType") not in ship_types or
+                    source_ship_type not in ship_types.values() or
                     not is_int(entry.get("Health"), 1, (1 << 31) - 1) or
                     not is_int(entry.get("Sight"), 0, (1 << 31) - 1) or
                     not is_int(entry.get("Tsv"), 0, (1 << 31) - 1) or
                     type(entry.get("Speed")) not in (int, float) or
                     not math.isfinite(entry["Speed"]) or entry["Speed"] < 0):
                 raise ValueError("Campaign source ship stats contain an invalid hull row")
-            ship_type = ship_types[entry["ShipType"]]
+            ship_type = source_ship_type
             if ship_type in source_stats_by_type:
                 raise ValueError("Campaign source ship stats repeat a ship type")
             source_stats_by_type[ship_type] = entry
@@ -552,6 +555,20 @@ def campaign_database_roster(scene: dict, save_directory: Path) -> list[dict]:
         if custom_color:
             entry["custom_color"] = color
         roster.append(entry)
+
+    # Pluto I's Level method loads its opening Scout and Honeybee by
+    # composition. Derive that transient bit from the checked-in C# method
+    # and the SQL roster; the physical source only cross-checks the result.
+    if scene.get("source_level_options_id") == 0:
+        targeting = scene.get("targeting_context")
+        player_side = targeting.get("user_side") if isinstance(targeting, dict) else None
+        if player_side in (1, 2):
+            source_view = {**scene, "saved_squad_roster": roster}
+            loaded_ids = set(_source_pluto_anomaly_starting_squads(
+                source_view, player_side,
+            ))
+            for row in roster:
+                row["is_loaded_into_level"] = row["saved_squad_id"] in loaded_ids
 
     # The database is the authored roster source. A physical Unity capture
     # may be supplied for parity checking, but is never needed to construct
@@ -1462,6 +1479,32 @@ def _source_ship_type_values() -> dict[str, int]:
     return {name: value for value, name in enumerate(names)}
 
 
+@lru_cache(maxsize=1)
+def _source_ship_stat_type_values() -> dict[str, int]:
+    """Read Unity's display-name to ShipTypes mapping used by ShipStats."""
+    root = Path(__file__).resolve().parents[2]
+    source_file = root / "Scripts/Utilities.Identities.cs"
+    source = source_file.read_text(encoding="utf-8-sig")
+    mapping = re.search(
+        r"ConvertShipNameToShipType\s*=.*?new Dictionary<string,\s*"
+        r"ConfigData\.ShipTypes>\s*\{(.*?)\n\s*\}\);",
+        source, re.S,
+    )
+    if mapping is None:
+        raise ValueError("Unity ship-stat display-name mapping is unavailable")
+    enum_values = _source_ship_type_values()
+    result = {}
+    for display_name, enum_name in re.findall(
+            r'\{"([^"\\]+)",\s*ConfigData\.ShipTypes\.([A-Za-z_]\w*)\}',
+            mapping.group(1)):
+        if enum_name not in enum_values or display_name in result:
+            raise ValueError("Unity ship-stat display-name mapping is invalid")
+        result[display_name] = enum_values[enum_name]
+    if not result:
+        raise ValueError("Unity ship-stat display-name mapping is empty")
+    return result
+
+
 def _source_saved_squad_selection(
     scene: dict, side: int, specs: list[tuple[str, int, bool, bool]],
     excluded_saved_squad_ids: set[int] | None = None,
@@ -1560,7 +1603,7 @@ def _source_saved_squad_veterans(
         squad.get("member_ids")]
 
 
-def _source_pluto_anomaly_starting_squads(scene: dict, player_side: int) -> None:
+def _source_pluto_anomaly_starting_squads(scene: dict, player_side: int) -> list[int]:
     """Resolve Pluto I's initial composition calls against the checked-in save.
 
     Level.Pluto1Anomaly selects two real SavedSquads before any trigger can
@@ -1599,7 +1642,7 @@ def _source_pluto_anomaly_starting_squads(scene: dict, player_side: int) -> None
     # membership remain untouched.
     roster = scene.get("saved_squad_roster")
     if not isinstance(roster, list):
-        return
+        return []
     source_view = dict(scene)
     source_view["saved_squad_roster"] = [
         {**squad, "is_loaded_into_level": False}
@@ -1610,6 +1653,8 @@ def _source_pluto_anomaly_starting_squads(scene: dict, player_side: int) -> None
         raise ValueError(
             "Unity Pluto I has no complete Scout/Honeybee composition in the campaign save"
         )
+    if not scene.get("ships") and not scene.get("squads"):
+        return selected
     live = [squad for squad in scene.get("squads", [])
             if isinstance(squad, dict) and squad.get("saved_squad_id", 0) > 0]
     actual = [squad.get("saved_squad_id") for squad in live[:len(specs)]]
@@ -1639,6 +1684,7 @@ def _source_pluto_anomaly_starting_squads(scene: dict, player_side: int) -> None
             raise ValueError(
                 f"Unity Pluto I deployed members disagree with saved squad {saved_id}"
             )
+    return selected
 
 
 def _source_pluto_reinforcements_starting_squads(
