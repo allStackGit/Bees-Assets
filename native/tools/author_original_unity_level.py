@@ -210,29 +210,33 @@ def campaign_database_roster(scene: dict, save_directory: Path) -> list[dict]:
             entry["custom_color"] = color
         roster.append(entry)
 
+    # The database is the authored roster source. A physical Unity capture
+    # may be supplied for parity checking, but is never needed to construct
+    # this persistent campaign data.
     captured_roster = scene.get("saved_squad_roster")
-    if not isinstance(captured_roster, list):
-        raise ValueError("Campaign DB roster needs a source Level with its complete roster contract")
-    captured_by_id = {row.get("saved_squad_id"): row for row in captured_roster
-                      if isinstance(row, dict)}
-    if len(captured_by_id) != len(captured_roster):
-        raise ValueError("Source Level has malformed or duplicate saved-squad identities")
-    if set(captured_by_id) != saved_ids:
-        raise ValueError("Campaign DB and source Level contain different saved-squad identities")
-    for row in roster:
-        captured = captured_by_id[row["saved_squad_id"]]
-        members = captured.get("ships")
-        source_members = row["ships"]
-        signature = lambda ships: sorted((
-            ship.get("fleet_ship_id"), ship.get("ship_type"), ship.get("is_dead")
-        ) for ship in ships if isinstance(ship, dict))
-        if (captured.get("side") != row["side"] or
-                captured.get("saved_squad_order") != row["saved_squad_order"] or
-                captured.get("battles_fought") != row["battles_fought"] or
-                captured.get("is_loaded_into_level") != row["is_loaded_into_level"] or
-                not isinstance(members, list) or
-                signature(members) != signature(source_members)):
-            raise ValueError("Campaign DB and source Level disagree on saved-squad state")
+    if captured_roster is not None:
+        if not isinstance(captured_roster, list):
+            raise ValueError("Source Level saved-squad roster must be an array")
+        captured_by_id = {row.get("saved_squad_id"): row for row in captured_roster
+                          if isinstance(row, dict)}
+        if len(captured_by_id) != len(captured_roster):
+            raise ValueError("Source Level has malformed or duplicate saved-squad identities")
+        if set(captured_by_id) != saved_ids:
+            raise ValueError("Campaign DB and source Level contain different saved-squad identities")
+        for row in roster:
+            captured = captured_by_id[row["saved_squad_id"]]
+            members = captured.get("ships")
+            source_members = row["ships"]
+            signature = lambda ships: sorted((
+                ship.get("fleet_ship_id"), ship.get("ship_type"), ship.get("is_dead")
+            ) for ship in ships if isinstance(ship, dict))
+            if (captured.get("side") != row["side"] or
+                    captured.get("saved_squad_order") != row["saved_squad_order"] or
+                    captured.get("battles_fought") != row["battles_fought"] or
+                    captured.get("is_loaded_into_level") != row["is_loaded_into_level"] or
+                    not isinstance(members, list) or
+                    signature(members) != signature(source_members)):
+                raise ValueError("Campaign DB and source Level disagree on saved-squad state")
     return roster
 
 
