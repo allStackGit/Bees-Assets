@@ -2254,7 +2254,11 @@ def main():
                 return None
             if any(previous.get(key) != job.get(key) for key in (
                     "cpu_quota", "local_collectors", "device", "inference_device",
-                    "expected_gpu_pci", "trainer_sha256", "num_envs")):
+                    "trainer_sha256", "num_envs")):
+                return None
+            # Lease ordering can change even with the same physical devices.
+            # Only seed population, never carry GPU-route qualification.
+            if sorted(previous.get("expected_gpu_pci") or []) != sorted(job.get("expected_gpu_pci") or []):
                 return None
             stages = (job.get("curriculum") or {}).get("stages", [])
             stage = next((row["index"] for row in stages
