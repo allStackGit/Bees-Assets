@@ -32,6 +32,7 @@ from native_campaign_catalog import (
     load_uranus_new_threat_reinforcement_wave,
     load_uranus_defensive_reinforcement_waves,
     load_titania_minesweeper_reinforcement_wave,
+    load_pluto_reinforcement_wave,
 )
 
 
@@ -1308,27 +1309,27 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                       and wave.get("on_campaign_cue") ==
                           "pluto_reinforcements_combat_ready"]
             ai_side = 3 - args.player_side
+            source_formations, source_spawn = load_pluto_reinforcement_wave()
+            source_size_limits = dict(source_formations)
+            actual_groups = (source_wave_groups(
+                combat[0], source_squads, source_ships, ai_side,
+                {squad.get("saved_squad_id"): squad
+                 for squad in scene.get("saved_squad_roster", [])
+                 if isinstance(squad, dict)},
+            ) if len(combat) == 1 else None)
             honeybees_and_hornets = (
                 len(combat) == 1 and
                 isinstance(selected_wave_ids(combat[0]), list) and
-                1 <= len(selected_wave_ids(combat[0])) <= 3 and
+                isinstance(actual_groups, list) and
+                1 <= len(actual_groups) <= len(source_formations) and
                 source_types_in_order(
-                    source_wave_types(
-                        combat[0], source_squads, source_ships, ai_side,
-                        {squad.get("saved_squad_id"): squad
-                         for squad in scene.get("saved_squad_roster", [])
-                         if isinstance(squad, dict)},
-                    ),
-                    [14, 15, 15],
+                    [group[0] if len(set(group)) == 1 and group else None
+                     for group in actual_groups],
+                    [ship_type for ship_type, _ in source_formations],
                 ) and all(
-                    (group == [14]) or
-                    (1 <= len(group) <= 3 and set(group) == {15})
-                    for group in source_wave_groups(
-                        combat[0], source_squads, source_ships, ai_side,
-                        {squad.get("saved_squad_id"): squad
-                         for squad in scene.get("saved_squad_roster", [])
-                         if isinstance(squad, dict)},
-                    )
+                    bool(group) and len(set(group)) == 1 and
+                    1 <= len(group) <= source_size_limits.get(group[0], 0)
+                    for group in actual_groups
                 )
             )
             homes = scene.get("starting_positions")
@@ -1338,7 +1339,7 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                 home = [home.get("x"), home.get("y")]
             authored_entry = (
                 len(combat) == 1 and isinstance(home, list) and
-                same_point(combat[0].get("spawn"), [0, 316]) and
+                same_point(combat[0].get("spawn"), source_spawn) and
                 same_point(combat[0].get("entry"), home)
             )
             authored_dialogue = level.get("campaign_dialogue")

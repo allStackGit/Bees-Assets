@@ -181,7 +181,8 @@ def load_titania_minesweeper_reinforcement_wave() -> tuple[
     timer = timers[0]
     timer_body = _csharp_block(method, method.find("{", timer.start(), timer.end()))
     wave = re.search(
-        r"AddReinforcementSquads\s*\(\s*new\s+List<SavedSquad>\s*\(\s*\)\s*\{"
+        r"AddReinforcementSquads\s*\(\s*"
+        r"new\s+List<SavedSquad>\s*\(\s*\)\s*\{"
         r"(.*?)\}\s*,\s*new\s+Vector2\s*\(\s*(-?\d+(?:\.\d+)?)\s*,\s*"
         r"(-?\d+(?:\.\d+)?)\s*\)\s*,\s*new\s+Vector2\s*\(\s*"
         r"(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)\s*\)",
@@ -202,6 +203,53 @@ def load_titania_minesweeper_reinforcement_wave() -> tuple[
         (float(wave.group(2)), float(wave.group(3))),
         (float(wave.group(4)), float(wave.group(5))),
     )
+
+
+def load_pluto_reinforcement_wave() -> tuple[
+    tuple[tuple[int, int], ...], tuple[float, float]
+]:
+    """Read Pluto II's on-cue squad types, source sizes and spawn position."""
+    root = Path(__file__).resolve().parents[2]
+    setup_path = root / "Scripts/Levels/Level.Campaign.Pluto.cs"
+    type_path = root / "Scripts/ConfigData.Types.cs"
+    try:
+        setup = setup_path.read_text(encoding="utf-8")
+        type_source = type_path.read_text(encoding="utf-8")
+    except OSError as error:
+        raise ValueError("cannot read Pluto II reinforcement data") from error
+    method = _csharp_method_body(setup, "Pluto2Reinforcements")
+    ship_types = _unity_ship_type_ids(type_source)
+    matches = []
+    calls = re.finditer(
+        r"SpawnShipsAndSquads\s*\(\s*new\s+List<SavedSquad>\s*\(\s*\)\s*\{"
+        r"([^}]*)\}\s*,(.*?);", method, re.S,
+    )
+    for call in calls:
+        squad_calls = re.findall(
+            r"GetSquadByComposition\s*\(\s*this\s*,\s*"
+            r"ConfigData\.ShipTypes\.(\w+)\s*,\s*(\d+)\s*([^)]*)\)",
+            call.group(1),
+        )
+        if (len(squad_calls) != 3 or
+                any(name not in ship_types for name, _, _ in squad_calls)):
+            continue
+        route = re.search(
+            r"new\s+Vector2\s*\(\s*(-?\d+(?:\.\d+)?)\s*,\s*"
+            r"(-?\d+(?:\.\d+)?)\s*\)", call.group(2),
+        )
+        if route is not None:
+            matches.append((squad_calls, route))
+    if len(matches) != 1:
+        raise ValueError("Pluto II source reinforcement composition is incomplete")
+    squad_calls, route = matches[0]
+    formations = []
+    for name, count, options in squad_calls:
+        # GetSquadByComposition's optional first flag permits fewer ships;
+        # these calls do not permit a larger squad than their authored count.
+        if options.strip() not in ("", ", true"):
+            raise ValueError("Pluto II source squad size rules are unsupported")
+        formations.append((ship_types[name], int(count)))
+    return tuple(formations), (float(route.group(1)), float(route.group(2)))
 
 
 def load_uranus_new_threat_reinforcement_wave() -> tuple[
