@@ -32,6 +32,7 @@ from native_campaign_catalog import (
     load_original_campaign_freeplay_awards,
     load_original_campaign_mode_unlocks,
     load_original_campaign_advance_conditions,
+    load_original_campaign_fleet_grant_conditions,
     load_mining_field_positions,
     load_uranus_new_threat_reinforcement_wave,
     load_uranus_defensive_reinforcement_waves,
@@ -978,6 +979,7 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
     source_freeplay = load_original_campaign_freeplay_awards()
     source_mode_unlocks = load_original_campaign_mode_unlocks()
     source_advances = load_original_campaign_advance_conditions()
+    source_grant_conditions = load_original_campaign_fleet_grant_conditions()
     story_codex = {
         story: list(source_codex.get(index, ()))
         for index, (_, story, _) in enumerate(ORIGINAL_CAMPAIGN_LEVELS, 1)
@@ -988,6 +990,10 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
     }
     story_advances = {
         story: source_advances[index - 1]
+        for index, (_, story, _) in enumerate(ORIGINAL_CAMPAIGN_LEVELS, 1)
+    }
+    story_grant_conditions = {
+        story: source_grant_conditions.get(index - 1)
         for index, (_, story, _) in enumerate(ORIGINAL_CAMPAIGN_LEVELS, 1)
     }
     explicit_codex = {}
@@ -1005,16 +1011,17 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                 f"mission {index} advance condition disagrees with its Unity ending"
             )
         mission_advances[index] = source_advance
+        source_grant = story_grant_conditions[story]
+        if source_grant is not None:
+            if (index in mission_grants and
+                    mission_grants[index] != source_grant):
+                raise ValueError(
+                    f"mission {index} ship award condition disagrees with its Unity ending"
+                )
+            mission_grants[index] = source_grant
         if (story == "neptune_seize_means" and
                 mission_grants.get(index, "victory") != "victory"):
             raise ValueError(f"mission {index} awards Factories only on victory")
-        if story in ("pluto_reinforcements", "pluto_pushback",
-                     "pluto_bluer_pastures", "titania_beenoculars"):
-            if mission_grants.get(index, "finished") != "finished":
-                raise ValueError(
-                    f"mission {index} original ending awards ships on finished"
-                )
-            mission_grants[index] = "finished"
         if story in mining_stories:
             if mission_banks.get(index, "finished") != "finished":
                 raise ValueError(f"mission {index} banks surviving fleet minerals on either outcome")
@@ -2246,7 +2253,6 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                 ]
         if mission_stories.get(index) == "pluto_bluer_pastures":
             mission["evacuation_rewards"] = True
-            mission["grant_on"] = "finished"
         if mission_stories.get(index) == "neptune_pressing_forward":
             # Level.Campaign.Endings.Neptune3Ending permanently marks all
             # Factory FleetShips dead on a loss, including owned reserves.
@@ -2420,15 +2426,15 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                     "--victory-grant MISSION:7:1:0"
                 )
         if mission_stories.get(index) == "titania_beenoculars":
-            # Original TitaniaOutcomePersistenceGuard awards the single
-            # prototype Carrier and its source SavedSquad even on defeat.
+            # The source ending delegate awards the prototype Carrier and
+            # its source SavedSquad only after a successful evacuation.
             if (len(grants) != 1 or grants[0][1:3] != (5, 1) or
                     len(squad_grants) != 1 or
                     grants[0][3] != squad_grants[0][1] or
-                    mission.get("grant_on") != "finished"):
+                    mission_grants.get(index, "victory") != "victory"):
                 raise ValueError(
                     "Titania Beenoculars grants one Carrier in a new "
-                    "SavedSquad on finished, including defeat"
+                    "SavedSquad on victory only"
                 )
         if mission_stories.get(index) == "neptune_seize_means":
             # Source Neptune1Ending grants exactly five Factory FleetShips

@@ -216,6 +216,60 @@ def load_original_campaign_advance_conditions() -> dict[int, str]:
     return advances
 
 
+def load_original_campaign_fleet_grant_conditions() -> dict[int, str]:
+    """Read when original ending methods award additional FleetShips."""
+    endings, _, methods_by_mission = _original_campaign_ending_sources()
+    grants = {}
+    for mission_id, method_names in methods_by_mission.items():
+        conditions = []
+        for method_name in method_names:
+            body = _csharp_method_body(endings, method_name)
+            for match in re.finditer(
+                r"AddShipsToFleet\s*\(\s*ConfigData\.ShipTypes\.[A-Za-z_]\w*\s*,\s*[^)]+\)",
+                body,
+            ):
+                conditions.append(_source_reward_condition(body, match.start()))
+        # Defeat-side mineral salvage is a different source contract. The
+        # ordinary fleet grants are the victory or unconditional additions.
+        award_conditions = set(conditions) - {"defeat"}
+        if "finished" in award_conditions:
+            grants[mission_id] = "finished"
+        elif "victory" in award_conditions:
+            grants[mission_id] = "victory"
+    return grants
+
+
+def _source_reward_condition(body: str, award_position: int) -> str:
+    condition = "finished"
+    for block in re.finditer(r"\bif\s*\(([^)]*)\)\s*\{", body):
+        opening = body.find("{", block.start(), block.end())
+        closing = opening + len(_csharp_block(body, opening)) + 1
+        if opening < award_position < closing:
+            if re.search(r"WinningSide\s*==\s*ConfigData\.Configuration\.UserSide",
+                         block.group(1)):
+                condition = "victory"
+            elif re.search(r"WinningSide\s*==\s*ConfigData\.Configuration\.AISide",
+                           block.group(1)):
+                condition = "defeat"
+        after_if = closing + 1
+        else_open = re.match(r"\s*else\s*\{", body[after_if:])
+        if else_open:
+            else_start = after_if + else_open.end() - 1
+            else_end = else_start + len(_csharp_block(body, else_start)) + 1
+            if else_start < award_position < else_end:
+                if re.search(
+                    r"WinningSide\s*==\s*ConfigData\.Configuration\.UserSide",
+                    block.group(1),
+                ):
+                    condition = "defeat"
+                elif re.search(
+                    r"WinningSide\s*==\s*ConfigData\.Configuration\.AISide",
+                    block.group(1),
+                ):
+                    condition = "victory"
+    return condition
+
+
 def _source_award_condition(body: str, award_position: int) -> str:
     condition = "finished"
     for block in re.finditer(r"\bif\s*\(([^)]*)\)\s*\{", body):
