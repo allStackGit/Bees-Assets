@@ -41,13 +41,17 @@ def load_manifest(path: Path) -> dict:
     manifest = json.loads(path.read_text(encoding="utf-8"))
     if (not isinstance(manifest, dict) or
             not {"schema_version", "missions"} <= manifest.keys() or
-            set(manifest) - {"schema_version", "physics_matrix", "missions", "stock_freeplay"} or
+            set(manifest) - {"schema_version", "physics_matrix", "missions", "stock_freeplay",
+                             "campaign_save_directory"} or
             manifest["schema_version"] != 1 or
             ("physics_matrix" in manifest and
              (not isinstance(manifest["physics_matrix"], str) or
               not manifest["physics_matrix"])) or
             not isinstance(manifest["missions"], list) or
-            not 1 <= len(manifest["missions"]) <= 128):
+            not 1 <= len(manifest["missions"]) <= 128 or
+            ("campaign_save_directory" in manifest and
+             (not isinstance(manifest["campaign_save_directory"], str) or
+              not manifest["campaign_save_directory"]))):
         raise ValueError("Original campaign collection needs source manifest schema 1 and 1..128 missions")
     required = {"seed", "max_rounds"}
     optional = {"source", "source_capture", "level_contract", "hivemind_config", "ai_tactics",
@@ -284,6 +288,26 @@ def author_collection(source_manifest: Path, destination: Path,
         )
     base = source_manifest.parent
     absolute = lambda name: (base / name).resolve(strict=True)
+    campaign_save_directory = (
+        absolute(configuration["campaign_save_directory"])
+        if "campaign_save_directory" in configuration else None
+    )
+    campaign_save_sources = []
+    campaign_save_digests = {}
+    if campaign_save_directory is not None:
+        campaign_save_sources = [
+            campaign_save_directory / "campaign_saved_squads_data.json",
+            campaign_save_directory / "campaign_fleet_data.json",
+        ]
+        export_manifest = campaign_save_directory / "bees-unity-export.json"
+        if export_manifest.exists():
+            campaign_save_sources.append(export_manifest)
+        if any(path.is_symlink() or not path.is_file()
+               for path in campaign_save_sources):
+            raise ValueError("campaign save directory must contain regular source database files")
+        campaign_save_digests = {
+            path: file_sha256(path) for path in campaign_save_sources
+        }
     capture_indexes: dict[Path, dict] = {}
     capture_index_digests: dict[Path, str] = {}
     source_inputs = []
@@ -396,6 +420,7 @@ def author_collection(source_manifest: Path, destination: Path,
                 script,
                 deferred_hivemind=mission.get("deferred_hivemind", False),
                 source_identity_path=source_inputs[index - 1].scene,
+                campaign_save_directory=campaign_save_directory,
             )
             if file_sha256(collision_matrix) != collision_matrix_sha:
                 raise ValueError(
@@ -517,6 +542,8 @@ def author_collection(source_manifest: Path, destination: Path,
                     for path, digest in stage_palette_sources) or
                 any(file_sha256(path) != digest
                     for path, digest in capture_index_digests.items()) or
+                any(file_sha256(path) != digest
+                    for path, digest in campaign_save_digests.items()) or
                 any(file_sha256(path) != digest for path, digest in stock_sources.items())):
             raise ValueError("original campaign or stock FreePlay source changed before publication")
         sync_directory(stage)

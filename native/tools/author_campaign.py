@@ -191,7 +191,7 @@ def source_wave_groups(wave, squads, ships, bee_side, roster=None):
         members = [ship for ship in squad.get("ships", [])
                    if isinstance(ship, dict) and ship.get("is_dead") is False]
         member_ids = [ship.get("fleet_ship_id") for ship in members]
-        if (not members or any(not isinstance(member_id, int) or member_id == 0
+        if (not members or any(type(member_id) is not int
                                for member_id in member_ids) or
                 any(member_id in seen for member_id in member_ids)):
             return None
