@@ -10282,6 +10282,12 @@ class ExperimentHub {
                 l.job_id===job.id && ['offered','acknowledged'].includes(l.status));
             if(!lease)throw Error('Job allocation ledger inconsistent; refusing cancellation.');
             this.releaseIn(next,lease);
+            if(beesWanJob(job)) {
+                // A cancelled assignment is historical, not an active claim.
+                // Preserve its original placement so Duplicate WAN group works.
+                job.assigned_machine_id=lease.machine_id;
+                job.capacity_released_at=lease.released_at;
+            }
         }
         delete job.pending_bees_bundle_start;
         job.status='cancelled';

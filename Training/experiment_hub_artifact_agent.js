@@ -21,9 +21,16 @@ function filesForJob(folder,allowBeesCandidate=false,rolloutOnly=false,live=fals
         const next=queue.shift();
         const found=fs.readdirSync(next.folder,{withFileTypes:true})
             .sort((a,b)=>a.name.localeCompare(b.name));
-        entries+=found.length;
-        if(entries>2000)throw Error('Job artifact scan exceeded its entry limit.');
-        for(const item of found) {
+        // A large rollout history must not hide the small root diagnostics.
+        // Bound the eligible scan for live actors before counting JSONL rows.
+        const eligible=live&&rolloutOnly?found.filter(item=>item.isDirectory()||/\.(?:log|json)$/i.test(item.name)):found;
+        entries+=eligible.length;
+        if(entries>2000) {
+            if(!rolloutOnly)throw Error('Job artifact scan exceeded its entry limit.');
+            console.warn('[artifact mirror] Rollout scan limit reached; root diagnostics retained: '+path.basename(root));
+            break;
+        }
+        for(const item of eligible) {
             const relative=next.prefix+item.name;
             if(item.isSymbolicLink())continue;
             // Rollout jobs contain private compiler and coordination caches.
@@ -40,10 +47,16 @@ function filesForJob(folder,allowBeesCandidate=false,rolloutOnly=false,live=fals
                         prefix:relative+'/',depth:next.depth+1});
             }else if(item.isFile()&&(!live||/\.(?:log|json)$/i.test(relative))&&
                 safeLogPath(relative,allowBeesCandidate))names.push(relative);
+            if(names.length>=256&&rolloutOnly) {
+                console.warn('[artifact mirror] Rollout file limit reached: '+path.basename(root));
+                queue.length=0;break;
+            }
             if(names.length>256)throw Error('Job has too many eligible log files.');
         }
     }
-    return names.sort();
+    return rolloutOnly?names.sort((a,b)=>Number(a.includes('/'))-Number(b.includes('/'))||
+        Number(b==='rollout-live.log')-Number(a==='rollout-live.log')||
+        Number(b.endsWith('.json'))-Number(a.endsWith('.json'))||a.localeCompare(b)):names.sort();
 }
 async function snapshotFile(root,relative) {
     const source=path.join(root,...relative.split('/'));
@@ -141,9 +154,15 @@ async function syncArtifacts(executor,endpoint,machineId,token,cache=new Map(),{
         const root=adapter.artifact_export_dir(record.job_id);
         if(typeof root!=='string'||!path.isAbsolute(root))continue;
         if(!fs.existsSync(root))continue;
-        // Exclude growing episode histories before applying the live file limit.
-        // Full eligible histories are mirrored after termination.
-        for(const relative of filesForJob(root,project==='bees_native',rollout,live)) {
+        let files;
+        try{files=filesForJob(root,project==='bees_native',rollout,live);}
+        catch(error){
+            console.error('[artifact mirror] '+record.job_id+': '+String(error.message||error).slice(0,140));
+            continue;
+        }
+        let issue=null;
+        for(const relative of files) {
+          try {
             const cycleLimit=live?8*1024*1024:MAX_CYCLE;
             if(sent>=cycleLimit)return {bytes:sent,files:completed};
             const file=path.join(root,...relative.split('/'));
@@ -192,7 +211,13 @@ async function syncArtifacts(executor,endpoint,machineId,token,cache=new Map(),{
                     completed++;
                 }
             }finally{fs.closeSync(fd);}
+          }catch(error){
+            // A changing or rejected diagnostic must not starve other files
+            // or subsequent jobs. Keep the existing per-file snapshot proof.
+            issue=issue||relative+': '+String(error.message||error).slice(0,140);
+          }
         }
+        if(issue)console.error('[artifact mirror] '+record.job_id+': '+issue);
     }
     return {bytes:sent,files:completed};
 }
