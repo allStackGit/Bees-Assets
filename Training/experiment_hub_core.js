@@ -7959,7 +7959,9 @@ class ExperimentHub {
                         processes,rate:medianPositive(records.map(row=>row.rate)),
                         envs:Math.floor(medianPositive(records.map(row=>row.envs))),
                     })).sort((a,b)=>b.rate-a.rate||a.processes-b.processes);
-                    const perEnv=observed.length?Math.max(256,Math.ceil(Math.max(...observed)*1.25)):2048;
+                    const density=ram>=4096?Math.min(8,Math.max(1,Math.floor(capacity.cpus/2))):1;
+                    const perEnv=observed.length?Math.max(256,Math.ceil(Math.max(...observed)*1.25)):
+                        density>1?4096:2048;
                     // Reserve the actual available CPU capacity. The actor's
                     // environment-slot limit is not a CPU-thread limit:
                     // Unity, inference and transport can all use that lease.
@@ -7967,9 +7969,8 @@ class ExperimentHub {
                     const safeStart=Math.min(MAX_NATIVE_REMOTE_ENVS,cpus,Math.floor((ram-2048)/perEnv));
                     if(safeStart<1)continue;
                     const measured=layouts.find(layout=>layout.processes<=safeStart);
-                    const density=ram>=4096?Math.min(8,Math.max(1,Math.floor(cpus/2))):1;
                     const envs=measured?Math.max(measured.processes,Math.min(safeStart,measured.envs)):
-                        Math.max(1,Math.ceil(safeStart/density));
+                        Math.min(safeStart,Math.max(1,Math.ceil(cpus/2)));
                     // Auto actors own the remaining CPU lease. Give their live
                     // population search the actual remaining memory budget too,
                     // rather than stopping growth at an estimated two envs/core.

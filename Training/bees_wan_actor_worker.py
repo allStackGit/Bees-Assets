@@ -927,7 +927,10 @@ def _remote_inference_limits(total, free, compute_units, *, concurrent):
     budget = max(0, min(24*gib, total*3//4, free//2, free-min_free))
     if not concurrent:
         budget = min(budget, 4*gib, total//8)
-    entries = min(384 if concurrent else 64, max(8, budget//(64*1024**2)))
+    # Actual graph allocator reservations and free VRAM gate every capture.
+    # Small remote networks need many shapes but their graph pools are much
+    # smaller than the former 64 MiB-per-entry planning assumption.
+    entries = min(384 if concurrent else 64, max(8, budget//(16*1024**2)))
     return lanes, budget, min_free, entries
 
 
@@ -989,7 +992,9 @@ class _InferenceGraphCache:
         self.curriculum_window = None
         self.curriculum_renewals = self.curriculum_discards = 0
         self.curriculum_renewal_seconds = 0.0
-        self.capture_visits = 32 if self.dedicated else 8
+        # Remote unfused CUDA inference is launch-bound. Admit recurring
+        # layouts earlier while retaining the existing hard VRAM gates.
+        self.capture_visits = 32 if self.dedicated and not self.remote else 8
         self.h2d_cpu_seconds = self.replay_cpu_seconds = 0.0
         self.d2h_cpu_seconds = self.event_record_cpu_seconds = 0.0
         self.submission_samples = 0

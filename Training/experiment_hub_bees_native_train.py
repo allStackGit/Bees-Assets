@@ -2235,7 +2235,62 @@ def main():
                     reservation.close()
         local_workers.clear()
 
+    def continuation_population(density):
+        # The parent measurement is a startup hint, never a qualification
+        # for the new topology. Re-measure optimizer throughput in this run.
+        if not resume or not job.get("auto_envs"):
+            return None
+        try:
+            parent_id = job["continuation_of_job_id"]
+            parent = root.parent / parent_id
+            receipt = parent / "capacity-live.json"
+            if receipt.is_symlink() or not receipt.is_file() or receipt.stat().st_size > 65536:
+                return None
+            saved = json.loads(receipt.read_text(encoding="utf-8"))
+            previous = json.loads((parent / "job.json").read_text(encoding="utf-8"))
+            if saved.get("schema_version") != 1 or saved.get("job_id") != parent_id:
+                return None
+            if any(previous.get(key) != job.get(key) for key in (
+                    "cpu_quota", "local_collectors", "device", "inference_device",
+                    "expected_gpu_pci", "trainer_sha256", "num_envs")):
+                return None
+            stages = (job.get("curriculum") or {}).get("stages", [])
+            stage = next((row["index"] for row in stages
+                          if row["start_step"] <= initial_step < row["end_step"]), None)
+            if saved.get("curriculum_stage") != stage:
+                return None
+            env = saved["environment"]
+            count = env["best"]
+            if (env.get("settled") is not True or env.get("transitioning") is not False
+                    or env.get("target") != count or env.get("arenas_per_process") != density
+                    or type(count) is not int or not collectors <= count <= 64*collectors):
+                return None
+            rates = env.get("rates", {})
+            rate = rates.get(str(count))
+            if type(rate) not in (int, float) or not math.isfinite(rate) or rate <= 0:
+                return None
+            old_memory = env["memory"]
+            cg = Path("/sys/fs/cgroup")
+            relative = next(line.split(":", 2)[2] for line in Path("/proc/self/cgroup").read_text().splitlines()
+                            if line.startswith("0::"))
+            candidate = cg / relative.lstrip("/")
+            if (candidate / "memory.current").is_file():
+                cg = candidate
+            memory = cgroup_memory_sample(cg)
+            limit = memory["limit_bytes"]
+            if (type(limit) is not int or limit <= 0
+                    or not 0 < old_memory["working_set_bytes"] <= 0.75*limit
+                    or not 0 < old_memory["limit_bytes"] <= limit):
+                return None
+            return count
+        except (OSError, ValueError, KeyError, TypeError, StopIteration, RuntimeError, AttributeError):
+            # Missing diagnostics must never prevent a checkpoint continuation.
+            return None
+
+    warm_population_until = 0.0
+
     def launch_local_workers():
+        nonlocal warm_population_until
         if not actor_pipeline:
             return
         actor_script=training_script.with_name("bees_elastic_wan_actor_worker.py")
@@ -2328,6 +2383,12 @@ def main():
             raise ValueError("Local Unity arena group must be between 1 and 16.")
         if job.get("auto_envs"):
             initial_processes=max(collectors,math.ceil(job["num_envs"]/local_arenas_per_process))
+            retained = continuation_population(local_arenas_per_process)
+            if retained is not None:
+                initial_processes = retained
+                adaptive_state["bootstrap_done"] = True
+                adaptive_state["bootstrap_finished"] = True
+                log(f"[Bees adaptive collectors] seed continuation at {retained} previously measured players; requalify on current topology.", flush=True)
         else:
             initial_processes,remainder=divmod(job["num_envs"],local_arenas_per_process)
             if remainder:
@@ -2396,6 +2457,12 @@ def main():
                                      env=actor_env,start_new_session=True)
             local_workers[-1]=(process,staged,reservation)
             log(f"[Bees Hub collector] {index+1}/{collectors} envs={envs} inference={'shared-gpu' if shared_gpu else actor_device} threads={threads}",flush=True)
+        if native_wan and job.get("auto_envs") and adaptive_state["bootstrap_done"]:
+            # Let new remote machines calibrate while the learner collects
+            # at its measured incumbent, rather than holding the exclusive
+            # topology lock through the entire local optimizer search.
+            warm_population_until = time.monotonic()+90
+            release_capacity_trial()
 
     def set_gpu_route(index,reason):
         share,overflow_count=decode_gpu_route(index)
@@ -2780,18 +2847,19 @@ def main():
                   f"peak_ram={peak:.1%} peak_vram={peak_vram:.1%}",flush=True)
             # Bootstrap is only a supply screen, not the final optimizer
             # search. Once a two-window measurement stops improving
-            # beyond the best of at least three populations, do not spend
+            # over a previously measured smaller population, do not spend
             # another full trial escalating into the same contention.
             # The optimizer objective subsequently explores around the
             # retained population and can still grow if training improves.
             ordered=sorted(rates)
-            regressed=(len(ordered)>=3 and count>best and rate<=rates[best])
+            regressed=(len(ordered)>=2 and count>best and rate<=rates[best])
             previous_count=max((n for n in rates if n<count),default=None)
             growth=count if peak<0.50 and peak_vram<0.75 else count//2
             if previous_count is not None:
                 # A flattening supply curve calls for smaller population
                 # increments even when physical RAM is still available.
                 gain=rate/rates[previous_count]-1
+                growth=min(growth,max(collectors,count//2))
                 if gain<0.15:
                     growth=min(growth,max(collectors,count//4))
             target=min(upper,count+max(collectors,growth))
@@ -3245,6 +3313,9 @@ def main():
         if not adaptive_targets:
             return
         now=time.monotonic()
+        if now < warm_population_until:
+            adapt_environments(safety_only=True)
+            return
         topology=external_topology()
         if topology is None:
             # Do not compare rates from unknown remote topology. Safety

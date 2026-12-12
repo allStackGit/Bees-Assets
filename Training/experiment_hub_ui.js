@@ -2528,10 +2528,12 @@ document.addEventListener('DOMContentLoaded', () => {
                         row.querySelector('.hub-bees-wan-ram').value,gpu);
                     const requested=Number(row.querySelector('.hub-bees-wan-envs').value);
                     const adaptive=row.querySelector('.hub-bees-wan-adaptive').checked;
-                    // Match automatic reservation's conservative starting
-                    // population, then let the existing worker search tune it.
+                    // The input is already physical players, not arenas.
+                    // Budget grouped players conservatively without dividing
+                    // their count by arena density a second time.
                     const density=resources.ram_mb>=4096?Math.min(8,Math.max(1,Math.floor(resources.cpus/2))):1;
-                    const safeStart=Math.min(resources.cpus,Math.floor((resources.ram_mb-2048)/2048));
+                    const safeStart=Math.min(resources.cpus,
+                        Math.floor((resources.ram_mb-2048)/(density>1?4096:2048)));
                     const original=row._duplicatedWanActor;
                     // Preserve the exact frozen initial layout until the
                     // operator changes a capacity or device control.
@@ -2543,7 +2545,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     return {
                         machine_id,resources,
                         envs:same?original.envs:adaptive?
-                            Math.min(requested,Math.max(1,Math.ceil(safeStart/density))):requested,
+                            Math.min(requested,safeStart):requested,
                         ...(adaptive?{auto_envs:true}:{}),
                         ...(same&&Number.isSafeInteger(original.actor_processes)?
                             {actor_processes:original.actor_processes}:{}),
