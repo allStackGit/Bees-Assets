@@ -2218,7 +2218,14 @@ def run_local_inference_owner(directory: Path) -> int:
             "graph_capture_seconds": graph_cache.capture_seconds,
             "graph_replay_gpu_seconds_sampled": graph_cache.replay_gpu_seconds,
             "graph_replay_samples": graph_cache.replay_samples,
-            "queue_depth": pending.qsize()+len(pending_cohorts),
+            # Include the dispatcher-owned queues, not just requests
+            # that have not yet been read from IPC. Borrowing decisions
+            # need to see work awaiting preparation or a GPU credit.
+            "queue_depth": pending.qsize()+len(pending_cohorts)
+                +sum(len(group) for _,group in work)
+                +sum(len(group) for _,group,_ in preparing.values())
+                +sum(len(group) for _,group,_,_ in ready)
+                +sum(len(item[0]) for item in active.values()),
             "gpu_allocator_allocated_bytes": int(torch.cuda.memory_allocated(0)),
             "gpu_allocator_reserved_bytes": int(torch.cuda.memory_reserved(0)),
             "gpu_allocator_peak_bytes": int(torch.cuda.max_memory_allocated(0)),

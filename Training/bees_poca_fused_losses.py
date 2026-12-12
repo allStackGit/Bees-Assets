@@ -74,9 +74,10 @@ if triton is not None:
             tl.store(PART_MASS+tl.program_id(0), tl.sum(tl.where(valid, weight, 0.0), 0))
 
     @triton.jit(do_not_specialize=["ROWS", "BLOCKS", "EPS"])
-    def _value_forward(VALUES, OLD, RETURNS, WEIGHT, PART, DERIV,
+    def _value_forward(VALUES, OLD, BASELINES, OLD_BASELINES, RETURNS, WEIGHT, PART, DERIV,
                        ROWS, HEADS: tl.constexpr, BLOCKS,
-                       EPS, COEFFICIENTS, DYNAMIC: tl.constexpr, B: tl.constexpr):
+                       EPS, COEFFICIENTS, DYNAMIC: tl.constexpr,
+                       SINGLE_HEAD: tl.constexpr, B: tl.constexpr):
         if DYNAMIC:
             epsilon = tl.load(COEFFICIENTS+2)
         else:
@@ -87,8 +88,18 @@ if triton is not None:
         i = block*B + tl.arange(0, B)
         valid = i < ROWS
         offset = (role*HEADS+head)*ROWS+i
-        pred = tl.load(VALUES+offset, valid, 0.0)
-        old = tl.load(OLD+offset, valid, 0.0)
+        if SINGLE_HEAD:
+            # The normal Bees extrinsic-only trainer already owns separate
+            # contiguous predictions and targets. Read those directly.
+            if role == 0:
+                pred = tl.load(VALUES+i, valid, 0.0)
+                old = tl.load(OLD+i, valid, 0.0)
+            else:
+                pred = tl.load(BASELINES+i, valid, 0.0)
+                old = tl.load(OLD_BASELINES+i, valid, 0.0)
+        else:
+            pred = tl.load(VALUES+offset, valid, 0.0)
+            old = tl.load(OLD+offset, valid, 0.0)
         target = tl.load(RETURNS+head*ROWS+i, valid, 0.0)
         weight = tl.load(WEIGHT+i, valid, 0.0)
         change = pred-old
@@ -389,9 +400,9 @@ class _ValueLosses(torch.autograd.Function):
         dynamic = torch.is_tensor(epsilon)
         with torch.cuda.device(predictions.device):
             _value_forward[(blocks, heads, 2)](
-                predictions, old, returns, weights, partial, derivative,
+                predictions, old, predictions, old, returns, weights, partial, derivative,
                 rows, heads, blocks, 0.0 if dynamic else epsilon,
-                epsilon if dynamic else predictions, dynamic, BLOCK, enable_fp_fusion=False,
+                epsilon if dynamic else predictions, dynamic, False, BLOCK, enable_fp_fusion=False,
             )
         denominator = mass.clamp_min(1.0)*heads
         ctx.save_for_backward(derivative, denominator)
@@ -401,6 +412,34 @@ class _ValueLosses(torch.autograd.Function):
     def backward(ctx, grad):
         derivative, denominator = ctx.saved_tensors
         return derivative*(grad/denominator).reshape(2, 1, 1), None, None, None, None, None
+
+
+class _SingleHeadValueLosses(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, value, baseline, old_value, old_baseline, returns,
+                weights, mass, epsilon):
+        rows = value.numel()
+        blocks = triton.cdiv(rows, BLOCK)
+        partial = value.new_empty((2, 1, blocks))
+        derivative = value.new_empty((2, rows))
+        dynamic = torch.is_tensor(epsilon)
+        with torch.cuda.device(value.device):
+            _value_forward[(blocks, 1, 2)](
+                value, old_value, baseline, old_baseline, returns,
+                weights, partial, derivative, rows, 1, blocks,
+                0.0 if dynamic else epsilon, epsilon if dynamic else value,
+                dynamic, True, BLOCK, enable_fp_fusion=False,
+            )
+        denominator = mass.clamp_min(1.0)
+        ctx.save_for_backward(derivative, denominator)
+        return partial.sum(dim=(1, 2))/denominator
+
+    @staticmethod
+    def backward(ctx, grad):
+        derivative, denominator = ctx.saved_tensors
+        value_grad, baseline_grad = (
+            derivative*(grad/denominator).reshape(2, 1)).unbind(0)
+        return value_grad, baseline_grad, None, None, None, None, None, None
 
 
 class _GaussianStats(torch.autograd.Function):
@@ -535,21 +574,27 @@ def paired_value_losses(values, baselines, old_values, old_baselines, returns,
             or (sample is not None and (sample.shape != mask.shape or sample.dtype != torch.float32))
             or (global_mass is not None and (global_mass.ndim != 0 or global_mass.dtype != torch.float32))):
         return None
+    if torch.is_tensor(epsilon):
+        if (epsilon.device != reference.device or epsilon.dtype != torch.float32
+                or epsilon.shape != (4,) or not epsilon.is_contiguous() or epsilon.requires_grad):
+            return None
     heads, rows = len(names), reference.numel()
     weights = mask.float()
     if sample is not None:
         weights = weights*sample
     mass = weights.sum() if global_mass is None else global_mass
-    predictions = torch.stack(current).reshape(2, heads, rows)
-    old = torch.stack(targets[:2*heads]).reshape(2, heads, rows)
-    target = torch.stack(targets[2*heads:])
-    if torch.is_tensor(epsilon):
-        if (epsilon.device != reference.device or epsilon.dtype != torch.float32
-                or epsilon.shape != (4,) or not epsilon.is_contiguous() or epsilon.requires_grad):
-            return None
-    result = tuple(_ValueLosses.apply(predictions, old, target, weights, mass, epsilon).unbind(0))
-    record_kernel_dispatch("fused_value", predictions.device)
-    return result
+    if heads == 1:
+        # Avoid three GPU stack allocations/copies and the stack backward
+        # nodes on every minibatch of the extrinsic-only workload.
+        losses = _SingleHeadValueLosses.apply(
+            *current, *targets, weights, mass, epsilon)
+    else:
+        predictions = torch.stack(current).reshape(2, heads, rows)
+        old = torch.stack(targets[:2*heads]).reshape(2, heads, rows)
+        target = torch.stack(targets[2*heads:])
+        losses = _ValueLosses.apply(predictions, old, target, weights, mass, epsilon)
+    record_kernel_dispatch("fused_value", reference.device)
+    return tuple(losses.unbind(0))
 
 
 def categorical_stats(fire, special, epsilon):

@@ -3066,46 +3066,85 @@ def main():
         # measure a previous route that was still finishing an update.
         if ppo.get("secondary_share",0)!=requested_share:
             return
+        # Use the same sustainable-work objective as population search.
+        # PPO can otherwise make an inferior inference placement look fast
+        # by draining experience accumulated under the preceding route.
+        try:
+            status=json.loads((root/"wan-status.json").read_text())
+            accepted=status["accepted_learning_and_other_steps_total"]
+            stamp=status["reported_at_unix_ms"]
+            if (status.get("job_id")!=job["job_id"]
+                    or type(accepted) is not int or accepted<0
+                    or not 0<=time.time()*1000-stamp<=30000):
+                return
+            overflow_agents=overflow_refusals=0
+            if overflow_count:
+                overflow=progress._live_sample("overflow-inference-live")
+                if (overflow is None
+                        or overflow["sampled_monotonic"]<=state["deadline"]
+                        or not 0<=now-overflow["sampled_monotonic"]<=30):
+                    return
+                overflow_agents=overflow["agents"]
+                overflow_refusals=overflow["refusals"]
+                if any(type(v) is not int or v<0 for v in
+                       (overflow_agents,overflow_refusals)):
+                    return
+        except (OSError,ValueError,KeyError,TypeError):
+            return
         sample=(ppo["sampled_monotonic"],ppo["updates"],
                 ppo["total_minibatches"],ppo["total_seconds"],
                 ppo.get("total_secondary_minibatches",0),
                 ppo.get("total_secondary_attempts",0),
-                ppo.get("total_secondary_rows",0))
+                ppo.get("total_secondary_rows",0),
+                ppo["total_buffer_experiences"],accepted,stamp,
+                overflow_agents,overflow_refusals)
         if state["sample"] is None:
             state["sample"]=sample
             state["trial_started"]=now
             return
         previous=state["sample"]
         elapsed=sample[0]-previous[0]
-        # Exclude the first completion after placement changed. One full
-        # subsequent interval is sufficient for screening; qualification
-        # independently requires its longer confirmation window.
-        if elapsed<120 or sample[1]-previous[1]<1:
+        # Match the population search's minimum evidence window, excluding
+        # the first PPO completion after placement changed.
+        if elapsed<180 or sample[1]-previous[1]<5:
             return
         minibatches=sample[2]-previous[2]
         busy=sample[3]-previous[3]
-        rate=minibatches/elapsed
-        if minibatches<=0 or busy<=0 or rate<=0:
+        rows=sample[7]-previous[7]
+        supply_elapsed=(sample[9]-previous[9])/1000
+        supplied=sample[8]-previous[8]
+        overflow_rows=sample[10]-previous[10]
+        refusals=sample[11]-previous[11]
+        if (minibatches<=0 or busy<=0 or rows<=0 or supply_elapsed<=0
+                or min(supplied,overflow_rows,refusals)<0):
             state["sample"]=sample
             return
+        completed_rate=minibatches/elapsed
+        supply_rate=supplied/supply_elapsed
+        rate=min(completed_rate,supply_rate*minibatches/rows)
         cost=busy/minibatches
         state["sample"]=None
         dual_batches=sample[4]-previous[4]
         attempts=sample[5]-previous[5]
         dual_rows=sample[6]-previous[6]
+        executed=(not requested_share or dual_batches>0) and (not overflow_count or overflow_rows>0)
         log(f"[Bees GPU placement] secondary_ppo_percent={requested_share} "
-              f"overflow_request_slots={overflow_count}/{collectors} completed_minibatches_per_second={rate:.2f} "
+              f"overflow_request_slots={overflow_count}/{collectors} completed_minibatches_per_second={completed_rate:.2f} "
+              f"sustainable_minibatches_per_second={rate:.2f} fresh_experience_sps={supply_rate:.2f} "
               f"ppo_seconds_per_minibatch={cost:.6f} leased_vram={ratio:.1%} "
-              f"secondary_minibatches={dual_batches}/{minibatches}",flush=True)
+              f"secondary_minibatches={dual_batches}/{minibatches} "
+              f"overflow_agents={overflow_rows} overflow_refusals={refusals}",flush=True)
         if state["recheck_rate"] is not None:
             reference=state["recheck_rate"]
             state["recheck_rate"]=None
-            if abs(rate/reference-1)<=0.10 and (not requested_share or dual_batches>0):
+            if reference>0 and abs(rate/reference-1)<=0.10 and executed:
                 if not state["rates"]:
                     state["rates"][state["count"]]={"rate":rate,"cost":cost,
                         "secondary_share":requested_share,"overflow_request_slots":overflow_count,
                         "overflow_request_slots_total":collectors,"secondary_minibatches":dual_batches,
-                        "secondary_attempts":attempts,"secondary_rows":dual_rows}
+                        "secondary_attempts":attempts,"secondary_rows":dual_rows,
+                        "overflow_agents":overflow_rows,"overflow_refusals":refusals,
+                        "fresh_experience_sps":supply_rate}
                     state.update(best_rate=rate,best_cost=cost)
                 state.update(settled=True,retry_at=now+1800,trial_started=None)
                 log(f"[Bees GPU placement] retained route recheck: "
@@ -3118,17 +3157,22 @@ def main():
         state["rates"][state["count"]]={"rate":rate,"cost":cost,
             "secondary_share":requested_share,"overflow_request_slots":overflow_count,"overflow_request_slots_total":collectors,
             "secondary_minibatches":dual_batches,"secondary_attempts":attempts,
-            "secondary_rows":dual_rows}
+            "secondary_rows":dual_rows,"overflow_agents":overflow_rows,
+            "overflow_refusals":refusals,"fresh_experience_sps":supply_rate}
         eligible=[n for n,row in state["rates"].items()
                   if gpu_route_memory_safe(n,ratios)
-                  and (not row["secondary_share"] or row["secondary_minibatches"]>0)]
+                  and (not row["secondary_share"] or row["secondary_minibatches"]>0)
+                  and (not row["overflow_request_slots"] or row.get("overflow_agents",0)>0)
+                  and row["rate"]>0]
         if not eligible:
-            # A provisional nonzero share may have been refused for every
-            # minibatch. Establish a measured single-device baseline first.
-            if 0 not in state["rates"]:
-                route(0,"establish executable optimizer baseline")
-            else:
-                state.update(settled=True,retry_at=now+1800,
+            # A requested route can perform no useful borrowed work or
+            # exhaust fresh experience. Never retain it as the fallback
+            # merely because the dedicated baseline was also inconclusive.
+            if state["count"]!=0:
+                route(0,"establish executable dedicated baseline")
+            if 0 in state["rates"]:
+                state.update(best_count=0,best_rate=None,best_cost=None,
+                             settled=True,retry_at=now+1800,
                              reason="no feasible measured GPU placement")
             return
         # Prefer the simpler dedicated placement when the apparent advantage

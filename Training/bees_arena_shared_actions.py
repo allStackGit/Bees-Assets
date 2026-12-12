@@ -613,9 +613,16 @@ class MappedLocalDecisions:
         if not sources or any(source is None or len(source[2]) != len(row)
                               for source,row in zip(sources,steps)):
             return None
+        if len(steps)==1:
+            # The exact same immutable decision metadata already belongs
+            # to this outstanding boundary. No branch-mask concatenations
+            # or temporary per-field lists are needed for an isolated arena.
+            row = steps[0]
+            return cls(sources,row.reward,row.agent_id,
+                       row.action_mask if action_spec.discrete_size else None,
+                       row.group_id,row.group_reward)
         def field(name):
-            parts = [getattr(row,name) for row in steps]
-            return parts[0] if len(parts)==1 else np.concatenate(parts,axis=0)
+            return np.concatenate([getattr(row,name) for row in steps],axis=0)
         masks = None
         if action_spec.discrete_size and any(row.action_mask is not None for row in steps):
             masks = [np.concatenate([
