@@ -912,7 +912,7 @@ def _wait_inference_event(event):
         delay = min(0.0001,delay*2)
 
 
-def _remote_inference_limits(total, free, compute_units, *, concurrent):
+def _remote_inference_limits(total, free, compute_units, *, concurrent, cuda=False):
     """Budget captures against actual free VRAM and physical GPU size.
 
     Remote devices may also own the desktop. Do not extrapolate the
@@ -921,6 +921,11 @@ def _remote_inference_limits(total, free, compute_units, *, concurrent):
     gib = 1024**3
     lanes = (min(4, max(1, free // (4*gib)), max(1, compute_units // 24))
              if concurrent else 1)
+    # An otherwise idle 6-GiB CUDA worker can afford a second
+    # independent lane. Existing capture/allocator limits still apply;
+    # small or graphics-constrained devices retain one lane.
+    if concurrent and cuda and free >= 4*gib and compute_units >= 16:
+        lanes = max(2, lanes)
     min_free = max(512*1024**2, total//8)
     # Keep at least half of currently free VRAM for policy/workspace,
     # allocator slack and graphics; a graph cache never owns the whole GPU.
@@ -955,7 +960,8 @@ class _InferenceGraphCache:
         if self.remote:
             props = torch.cuda.get_device_properties(torch.cuda.current_device())
             lanes, self.max_reserved, self.min_free, self.max_entries = _remote_inference_limits(
-                total, free, props.multi_processor_count, concurrent=self.dedicated)
+                total, free, props.multi_processor_count, concurrent=self.dedicated,
+                cuda=bool(torch.version.cuda and not torch.version.hip))
         if overflow:
             # Private graph pools consume reserved VRAM even when their
             # live tensor allocation is tiny. Use at most half of the
@@ -2384,6 +2390,11 @@ def run_local_inference_owner(directory: Path) -> int:
             for memory in changed_mappings:
                 memory.notify()
             changed_mappings.clear()
+            # Windows cannot unlink a retired arena while another process
+            # retains its mapping. All writes are finished here; close before
+            # the collector sees the completion that permits retirement.
+            if os.name=="nt":
+                action_mappings.close()
             respond_completed(replies)
             add_stage(reply_split_cpu_seconds=time.thread_time()-stage_cpu,
                       direct_action_dma_rows=dma_rows,
@@ -2391,6 +2402,8 @@ def run_local_inference_owner(directory: Path) -> int:
                       staged_shared_action_rows=staged_rows)
             account(1,len(group),count,0,started,time.perf_counter())
         except Exception as exc:
+            if os.name=="nt":
+                action_mappings.close()
             for _,_,result in group:
                 respond(result,error=exc)
         finally:
@@ -2523,6 +2536,17 @@ def run_local_inference_owner(directory: Path) -> int:
     observation_cache_lock = threading.Lock()
 
     def prepare_cohort(key,group,input_slot):
+        try:
+            return prepare_cohort_inputs(key,group,input_slot)
+        finally:
+            # Host inputs own their storage by the end of preparation.
+            # Do not keep a Windows file mapping cached beyond the cohort.
+            if os.name=="nt":
+                mappings=getattr(observation_local,"mappings",None)
+                if mappings is not None:
+                    mappings.close()
+
+    def prepare_cohort_inputs(key,group,input_slot):
         # No model mutation can run until every future in this wave has
         # retired. Host plans read immutable policy shape information and
         # use exclusively leased scratch and pinned buffers.

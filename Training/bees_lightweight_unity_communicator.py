@@ -1103,19 +1103,19 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0, ob
             inference = os.environ.get("BEES_LOCAL_INFERENCE_DIRECTORY")
             reader, writer = ctx.Pipe(duplex=False)
             try:
-                if arena_count and ((inference and sys.platform.startswith("linux"))
+                if arena_count and ((inference and (sys.platform.startswith("linux") or os.name=="nt"))
                                     or self.cpu_mapping is not None):
                     from bees_arena_shared_actions import ActionMemory
                     directory = Path(inference).parent if inference else Path(self.cpu_mapping.name)
                     try:
                         memory = ActionMemory.create(directory, arena_count)
                     except (OSError, MemoryError) as exc:
-                        if self.cpu_mapping is None:
+                        if self.cpu_mapping is None and os.name!="nt":
                             raise
                         # A sparse mapping may be unavailable on a Windows
                         # filesystem. Retain the existing lightweight RPC
                         # transport for this player, not a dense file.
-                        print("[Bees CPU arenas] Shared mapping unavailable; using RPC: "
+                        print("[Bees arenas] Shared mapping unavailable; using RPC: "
                               + str(exc)[:300], flush=True)
                     else:
                         self.action_memory[worker_id] = memory

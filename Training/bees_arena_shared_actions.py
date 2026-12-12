@@ -164,12 +164,31 @@ class ActionMemory:
         if not isinstance(name, str) or NAME.fullmatch(name) is None:
             raise ValueError("Invalid shared action mapping name.")
         path = Path(directory) / name
-        fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW)
+        if os.name == "nt":
+            # All mappings live under the authenticated inference group's
+            # private temporary directory. Reject reparse-point redirection
+            # and a replaced file before borrowing any of its rows.
+            before = path.lstat()
+            reparse = stat.FILE_ATTRIBUTE_REPARSE_POINT
+            if (not stat.S_ISREG(before.st_mode)
+                    or before.st_file_attributes & reparse):
+                raise ValueError("Invalid Windows shared action mapping.")
+            flags = os.O_RDWR | os.O_BINARY
+        else:
+            flags = os.O_RDWR | os.O_NOFOLLOW
+        fd = os.open(path, flags)
         try:
             info = os.fstat(fd)
-            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                    or info.st_mode & 0o077 or info.st_size != FILE_BYTES):
+            if not stat.S_ISREG(info.st_mode) or info.st_size != FILE_BYTES:
                 raise ValueError("Invalid shared action mapping.")
+            if os.name == "nt":
+                after = path.lstat()
+                if (not stat.S_ISREG(after.st_mode) or after.st_file_attributes & reparse
+                        or (before.st_dev,before.st_ino)!=(after.st_dev,after.st_ino)
+                        or (info.st_ino and (info.st_dev,info.st_ino)!=(after.st_dev,after.st_ino))):
+                    raise ValueError("Windows shared action mapping changed.")
+            elif info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise ValueError("Invalid shared action mapping ownership.")
             mapping = mmap.mmap(fd, FILE_BYTES, access=mmap.ACCESS_WRITE)
         finally:
             os.close(fd)
