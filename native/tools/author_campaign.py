@@ -35,6 +35,7 @@ from native_campaign_catalog import (
     load_titania_minesweeper_exit_contract,
     load_pluto_reinforcement_wave,
     load_pluto_pushback_wave,
+    load_pluto_bluer_pastures_contract,
     load_titania_beenoculars_waves,
 )
 
@@ -1912,6 +1913,8 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                 }
             }
         elif story == "pluto_bluer_pastures":
+            source_duration, target_position, _, _ = \
+                load_pluto_bluer_pastures_contract()
             objective = level.get("survival")
             target = next((ship for ship in scene["ships"]
                            if isinstance(objective, dict) and
@@ -1921,13 +1924,14 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                     not isinstance(objective, dict) or
                     objective.get("defending_side") != args.player_side or
                     not isinstance(objective.get("seconds"), (int, float)) or
-                    abs(objective["seconds"] - 300.49) > 0.01 or
+                    abs(objective["seconds"] - source_duration) > 0.01 or
                     target is None or target.get("ship_type") != 23 or
                     target.get("side") != args.player_side or
+                    not same_point(target.get("position"), target_position) or
                     any(level.get(name) is not None for name in
                         ("demolition", "escort", "extraction"))):
                 raise ValueError(
-                    "Pluto evacuation requires the native 300.49-second "
+                    f"Pluto evacuation requires the native {source_duration}-second "
                     "physical HumanTarget survival mission"
                 )
             if level.get("campaign_dialogue") is not None:

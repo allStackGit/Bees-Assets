@@ -313,6 +313,38 @@ def load_pluto_pushback_wave() -> tuple[int, ...]:
     return tuple(ship_types[name] for name in names)
 
 
+def load_pluto_bluer_pastures_contract() -> tuple[
+    float, tuple[float, float], int, int
+]:
+    """Read Pluto IV's evacuation clock and its authored HumanTarget."""
+    root = Path(__file__).resolve().parents[2]
+    source_path = root / "Scripts/Levels/Level.Campaign.Pluto4.cs"
+    try:
+        source = source_path.read_text(encoding="utf-8")
+    except OSError as error:
+        raise ValueError("cannot read Pluto IV evacuation source data") from error
+    method = _csharp_method_body(source, "Pluto4BluerPasturesCampaign")
+    duration = re.search(
+        r"endTime\s*=\s*Time\.time\s*\+\s*(\d+(?:\.\d+)?)f\s*;", method,
+    )
+    target = re.search(
+        r"CreateHumanTarget\s*\(\s*new\s+Vector2\s*\(\s*"
+        r"(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)\s*\)", method,
+    )
+    loss_limit = re.search(r"personnelLost\s*>=\s*(\d+)", method)
+    evacuation_interval = re.search(
+        r"Mathf\.RoundToInt\s*\(\s*timeLeft\s*\)\s*%\s*(\d+)\s*==\s*0",
+        method,
+    )
+    if None in (duration, target, loss_limit, evacuation_interval):
+        raise ValueError("Pluto IV source evacuation contract is incomplete")
+    return (
+        float(duration.group(1)),
+        (float(target.group(1)), float(target.group(2))),
+        int(loss_limit.group(1)), int(evacuation_interval.group(1)),
+    )
+
+
 def load_titania_beenoculars_waves() -> tuple[
     tuple[int, ...], dict[int, tuple[int, ...]], tuple[float, float]
 ]:
