@@ -31,6 +31,7 @@ from native_campaign_catalog import (
     load_mining_field_positions,
     load_uranus_new_threat_reinforcement_wave,
     load_uranus_defensive_reinforcement_waves,
+    load_titania_minesweeper_reinforcement_wave,
 )
 
 
@@ -1445,20 +1446,21 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                 ship["entity_id"]: ship for ship in scene.get("ships", [])
                 if isinstance(ship, dict) and type(ship.get("entity_id")) is int
             }
+            source_due, source_types, source_spawn, source_entry = \
+                load_titania_minesweeper_reinforcement_wave()
             wave = waves[0] if isinstance(waves, list) and len(waves) == 1 else None
             valid_wave = (
                 isinstance(wave, dict) and
                 type(wave.get("after_seconds")) in (int, float) and
-                abs(wave["after_seconds"] - 90.0) <= 0.0001 and
-                same_point(wave.get("spawn"), [325, -225]) and
-                same_point(wave.get("entry"), [200, -225]) and
+                abs(wave["after_seconds"] - source_due) <= 0.0001 and
+                same_point(wave.get("spawn"), source_spawn) and
+                same_point(wave.get("entry"), source_entry) and
                 source_types_in_order(source_wave_types(
                     wave, source_squads, source_ships, 3 - args.player_side,
                     {squad.get("saved_squad_id"): squad
                      for squad in scene.get("saved_squad_roster", [])
                      if isinstance(squad, dict)},
-                ),
-                    [15, 21, 16])
+                ), source_types)
             )
             if (scene.get("native_game_schema") != 1 or
                     scene.get("human_side") != args.player_side or

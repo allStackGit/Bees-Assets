@@ -159,6 +159,51 @@ def load_mining_field_positions(source_relative_path: str, method_name: str,
     return tuple(positions[index] for index in range(expected_count))
 
 
+def load_titania_minesweeper_reinforcement_wave() -> tuple[
+    float, tuple[int, ...], tuple[float, float], tuple[float, float]
+]:
+    """Read Titania I's source timer, fleet types and physical arrival route."""
+    root = Path(__file__).resolve().parents[2]
+    setup_path = root / "Scripts/Levels/Titania1Minesweeper.cs"
+    type_path = root / "Scripts/ConfigData.Types.cs"
+    try:
+        setup = setup_path.read_text(encoding="utf-8")
+        type_source = type_path.read_text(encoding="utf-8")
+    except OSError as error:
+        raise ValueError("cannot read Titania Minesweeper reinforcement data") from error
+    method = _csharp_method_body(setup, "Titania1MinesweeperCampaign")
+    timers = list(re.finditer(
+        r"new\s+ScaledTimer\s*\(\s*(\d+(?:\.\d+)?)f\s*,\s*\(\)\s*=>\s*\{",
+        method,
+    ))
+    if len(timers) != 1:
+        raise ValueError("Titania Minesweeper must define one reinforcement timer")
+    timer = timers[0]
+    timer_body = _csharp_block(method, method.find("{", timer.start(), timer.end()))
+    wave = re.search(
+        r"AddReinforcementSquads\s*\(\s*new\s+List<SavedSquad>\s*\(\s*\)\s*\{"
+        r"(.*?)\}\s*,\s*new\s+Vector2\s*\(\s*(-?\d+(?:\.\d+)?)\s*,\s*"
+        r"(-?\d+(?:\.\d+)?)\s*\)\s*,\s*new\s+Vector2\s*\(\s*"
+        r"(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)\s*\)",
+        timer_body, re.S,
+    )
+    if wave is None:
+        raise ValueError("Titania Minesweeper source wave is incomplete")
+    names = re.findall(
+        r"GetSquadByComposition\s*\(\s*this\s*,\s*"
+        r"ConfigData\.ShipTypes\.(\w+)\s*,\s*\d+",
+        wave.group(1),
+    )
+    ship_types = _unity_ship_type_ids(type_source)
+    if len(names) != 3 or any(name not in ship_types for name in names):
+        raise ValueError("Titania Minesweeper source wave composition is incomplete")
+    return (
+        float(timer.group(1)), tuple(ship_types[name] for name in names),
+        (float(wave.group(2)), float(wave.group(3))),
+        (float(wave.group(4)), float(wave.group(5))),
+    )
+
+
 def load_uranus_new_threat_reinforcement_wave() -> tuple[
     float, tuple[int, ...], tuple[float, float]
 ]:
