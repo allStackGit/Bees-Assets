@@ -130,7 +130,7 @@ class ElasticActorSession(worker.ActorSession):
             "local_discovery": self._parallel_supply or not self._group_capacity,
             "supply_granted": False, "supply_started": None,
             "local_sample": None, "local_rates": {},
-            "local_direction": 1, "local_deadline": time.monotonic()+15,
+            "local_deadline": time.monotonic()+15,
             "local_pressure": None, "local_reason": "initial worker calibration",
             "local_selected_rate": None, "local_selected_count": None,
             "local_axis": None, "local_choices": {},
@@ -1482,7 +1482,7 @@ class ElasticActorSession(worker.ActorSession):
             following=axes.index(axis)+1
             if next_axis and following<len(axes):
                 capacity.update(local_axis=axes[following],local_rates={},
-                                local_direction=1,local_pressure=None,local_reason=reason)
+                                local_pressure=None,local_reason=reason)
                 return
             retained=choices.get("environments",{}).get("value",self.env_count)
             capacity.update(local_discovery=False,local_reason=reason,
@@ -1601,6 +1601,7 @@ class ElasticActorSession(worker.ActorSession):
                 or self._allocation is not None or self._group_capacity):
             return
         from bees_runtime_capacity import broker_supply_has_capacity
+        from bees_capacity_search import MIN_GAIN
         now = time.monotonic()
         upper = min(self.upload_workers,self._effective_actor_cpus or 1)
         active = self._active_upload_workers
@@ -1633,7 +1634,7 @@ class ElasticActorSession(worker.ActorSession):
         if trial is not None:
             previous_lanes,baseline,original_signature = trial
             self._fixed_upload_trial = None
-            if signature[:3]!=original_signature or rate<baseline*1.05:
+            if signature[:3]!=original_signature or rate<baseline*(1+MIN_GAIN):
                 self._active_upload_workers = previous_lanes
                 self._fixed_upload_retry = now+120
             else:
@@ -1902,14 +1903,16 @@ class ElasticActorSession(worker.ActorSession):
             return
         others=tuple(sorted((str(key),value,tuple(profiles[str(key)]),revisions[str(key)])
                             for key,value in registered.items() if str(key)!=str(self.actor_id)))
+        context=(state.get("control_epoch"),state.get("curriculum_stage"),
+                 state.get("curriculum_replay_probability"),others)
         if capacity["other_topology"] is None:
             if self._group_capacity and capacity.get("memory_topology") != others:
                 capacity["memory"].clear()
                 capacity["memory_topology"] = others
-            capacity["other_topology"] = others
-        elif capacity["other_topology"] != others:
+            capacity["other_topology"] = context
+        elif capacity["other_topology"] != context:
             capacity["memory"].clear()
-            settle(capacity["global_best"], "another actor's topology changed")
+            settle(capacity["global_best"], "curriculum, control or another actor's topology changed")
             return
         capacity["peak_memory"] = max(capacity["peak_memory"], used)
         # Compare only completed learner work, on the learner's clock.

@@ -2835,16 +2835,13 @@ def main():
                 return
             if state["reason"]=="RAM headroom deferred expansion":
                 if memory_retry_ready():
-                    wanted=min(state.pop("memory_retry_count"),
-                               count+int(ram_room/estimated_cost))
-                    # Preserve the measured incumbent across admission
-                    # retries; a cancelled expansion must not erase it.
-                    incumbent=state["rates"].get(count)
-                    state.update(settled=False,best_rate=incumbent,
-                        best_count=count if incumbent is not None else None,
-                        rates={count:incumbent} if incumbent is not None else {},
-                        direction=1,start_count=None,reason=None)
-                    set_count(wanted,"retry memory-deferred expansion")
+                    state.pop("memory_retry_count",None)
+                    # A deferred admission may be hours old. Measure the
+                    # live incumbent again before authorizing a new trial.
+                    state.update(settled=False,best_rate=None,best_count=None,
+                        rates={},baseline=None,trial_started=None,probe_started=None,
+                        direction=1,start_count=None,reason=None,deadline=now+30,
+                        peak_ratio=0.0,peak_vram=0.0)
                 else:
                     # Wait for actual headroom rather than repeatedly
                     # rediscovering inferior smaller populations.
@@ -3076,11 +3073,6 @@ def main():
                 log(f"[Bees adaptive inference] envs={count} "
                     f"queue_wait_ms={1000*delta[0]/delta[1]:.2f} "
                     f"request_reply_ms={1000*latency:.2f}",flush=True)
-        latency_by_count=state.setdefault("inference_latency_by_count",{})
-        if not rates:
-            latency_by_count.clear()
-        if latency is not None:
-            latency_by_count[count]=latency
         if peak_vram>=0.95 and rates:
             state.update(settled=True,retry_at=now+1800,probe_started=None,reason="GPU memory headroom")
             set_count(state["best_count"],"leased GPU memory headroom")
@@ -3111,18 +3103,6 @@ def main():
         upper=min(64*collectors,count+room)
         if peak_vram>=0.90:
             upper=count
-        # When more arenas increase inference delay without delivering
-        # a meaningful sustained gain, stop the upward sweep and refine
-        # the measured bracket instead. Latency alone never caps growth.
-        lower=max((k for k in rates if k<count),default=None)
-        search_direction=state["direction"]
-        if (search_direction>0 and lower is not None and latency is not None
-                and lower in latency_by_count and latency_by_count[lower]>0
-                and latency>1.25*latency_by_count[lower]
-                and rate<=1.05*rates[lower]):
-            search_direction=0
-            log("[Bees adaptive collectors] inference contention without sustained gain; "
-                "refine measured populations.",flush=True)
         # No affordable growth and an empty, unpaused experience pool:
         # this incumbent is supply constrained, not a surplus population
         # on a throughput plateau. Avoid a destructive downward probe.
@@ -3143,7 +3123,7 @@ def main():
                 "experience supply constrained, no RAM for expansion.",flush=True)
             return
         target,direction=next_population_probe(
-            rates,count,collectors,upper,search_direction,
+            rates,count,collectors,upper,state["direction"],
             step_floor=population_step(count))
         state["direction"]=direction
         if target is None:
@@ -3155,7 +3135,7 @@ def main():
             memory_limited=(pool_enabled and best_count==max(rates)
                 and best_count<64*collectors and count+room<=best_count
                 and peak_vram<0.90
-                and (prior is None or rates[best_count]>1.03*rates[prior]))
+                and (prior is None or rates[best_count]>=(1+MIN_GAIN)*rates[prior]))
             state.update(settled=True,retry_at=now+1800,
                          reason=("RAM headroom deferred expansion" if memory_limited
                                  else "measured neighboring populations exhausted"))

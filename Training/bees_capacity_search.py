@@ -1,7 +1,7 @@
 """Incumbent-first capacity tuning for local and remote collectors."""
 from __future__ import annotations
 
-MIN_GAIN = 0.04
+MIN_GAIN = 0.01
 EARLY_LOSS = 0.15
 MIN_RETRY_SECONDS = 1800
 EXPLORATION_FRACTION = 0.01

@@ -24,6 +24,7 @@ from bees_process_safety import (
 )
 import bees_elastic_wan_actor_session as session_module
 import bees_wan_actor_worker as worker
+from bees_capacity_search import MIN_GAIN, EARLY_LOSS, trial_retry_delay
 
 
 def partition_environments(total: int, actors: int, capacity: int = 64) -> list[int]:
@@ -318,7 +319,7 @@ def run_group(args: Any) -> int:
         if elapsed < (45 if baseline else 120) or sample["updates"]-first["updates"] < 2:
             return None
         rate=(sample["minibatches"]-first["minibatches"])/elapsed
-        if baseline and elapsed<120 and rate>=0.85*baseline["optimizer"]:
+        if baseline and elapsed<120 and rate>=(1-EARLY_LOSS)*baseline["optimizer"]:
             return None
         if sample["minibatches"] <= first["minibatches"] or sample["consumed"] < first["consumed"]:
             p.pop("window", None)
@@ -339,7 +340,6 @@ def run_group(args: Any) -> int:
 
     def finish_probe(count):
         nonlocal probe, probe_after, probe_direction
-        from bees_capacity_search import trial_retry_delay
         baseline=probe.get("baseline")
         candidate=probe.get("candidate_rate")
         if baseline is not None:
@@ -598,7 +598,7 @@ def run_group(args: Any) -> int:
                                 elif isinstance(rate, dict):
                                     base = probe["baseline"]["optimizer"]
                                     probe["candidate_rate"]=rate
-                                    improved = rate["optimizer"] >= base*1.04
+                                    improved = rate["optimizer"] >= base*(1+MIN_GAIN)
                                     print(f"[Bees WAN process search] {probe['original']}={base:.3f} "
                                           f"{count}={rate['optimizer']:.3f} completed minibatches/sec; "
                                           f"machine consumption={rate['consumed']:.1f}/sec", flush=True)
