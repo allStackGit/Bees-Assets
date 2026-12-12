@@ -119,6 +119,101 @@ def original_timer(source: dict) -> dict | None:
     return {"minimum_seconds": int(minimum), "maximum_seconds": int(maximum)}
 
 
+def source_campaign_obstacle_layout(scene: dict, level: dict) -> tuple[dict, int]:
+    """Rebuild campaign static terrain from the checked-in Unity prefab import.
+
+    The physical snapshot remains useful for live ships and dynamic objects,
+    but original named terrain has a better source in the repository: the
+    prefab-derived native resource catalog. Replace captured static bodies
+    and Fire Tanks with that immutable layout before the native Level loads.
+    """
+    name = level["Obstacles"]
+    if name == "No":
+        source = {"walls": [], "fire_tanks": []}
+    else:
+        catalog_path = (Path(__file__).resolve().parents[1] / "assets" /
+                        "unity-freeplay-resource-layouts.json")
+        catalog = read(catalog_path)
+        source = catalog.get(name)
+        if not isinstance(source, dict):
+            raise ValueError(
+                f"Original campaign obstacle layout {name!r} has no source prefab import"
+            )
+    walls = source.get("walls")
+    tanks = source.get("fire_tanks")
+    if not isinstance(walls, list) or not isinstance(tanks, list):
+        raise ValueError(f"Original campaign obstacle layout {name!r} is malformed")
+
+    layout = {
+        "remove_static_ids": [
+            obstacle["entity_id"] for obstacle in scene.get("obstacles", [])
+            if isinstance(obstacle, dict) and obstacle.get("kind") in
+            ("box", "polygon", "circle") and obstacle.get("is_map_border") is not True
+        ],
+        "remove_map_object_ids": [
+            obj["entity_id"] for obj in scene.get("map_objects", [])
+            if isinstance(obj, dict) and obj.get("kind") == "fire-tank"
+        ],
+        "add_static_boxes": [],
+        "add_static_polygons": [],
+        "add_fire_tanks": [],
+    }
+    next_id = scene["source_pool_item_count"]
+    wall_ids = []
+    for wall in walls:
+        if not isinstance(wall, dict) or not isinstance(wall.get("shape"), dict):
+            raise ValueError(f"Original campaign obstacle layout {name!r} has a malformed wall")
+        wall_id = next_id
+        next_id += 1
+        wall_ids.append(wall_id)
+        common = {
+            "entity_id": wall_id,
+            "position": wall["position"],
+            "rotation_degrees": wall["rotation_degrees"],
+            "kills_ships_on_contact": False,
+            "authored_health": wall["health"],
+        }
+        shape = wall["shape"]
+        if shape.get("kind") == "box":
+            layout["add_static_boxes"].append({
+                **common, "prefab_name": "_Obstacle Prefab",
+                "local_corners": shape["corners"],
+            })
+        elif shape.get("kind") == "polygon":
+            visual = None
+            if wall.get("visual_prefab_guid") is not None:
+                if (wall["visual_prefab_guid"] != "ae1039ce8a41d7444af952a5f2b8d702" or
+                        len(wall.get("visual_children", [])) != 26):
+                    raise ValueError(
+                        f"Original campaign obstacle layout {name!r} has unsupported terrain artwork"
+                    )
+                visual = 1
+            layout["add_static_polygons"].append({
+                **common, "prefab_name": None,
+                "local_vertices": shape["vertices"],
+                "source_terrain_visual": visual,
+            })
+        else:
+            raise ValueError(f"Original campaign obstacle layout {name!r} has an unsupported wall shape")
+    for tank in tanks:
+        wall_index = tank.get("wall") if isinstance(tank, dict) else None
+        if type(wall_index) is not int or not 0 <= wall_index < len(wall_ids):
+            raise ValueError(f"Original campaign obstacle layout {name!r} has an invalid Fire Tank link")
+        layout["add_fire_tanks"].append({
+            "entity_id": next_id,
+            "position": tank["position"],
+            "rotation_degrees": tank["rotation_degrees"],
+            "layer": tank["layer"],
+            "local_vertices": tank["local_vertices"],
+            "max_health": tank["max_health"],
+            "explosion_power": tank["explosion_power"],
+            "linked_obstacle_id": wall_ids[wall_index],
+        })
+        next_id += 1
+    layout = {field: values for field, values in layout.items() if values}
+    return layout, next_id
+
+
 def required_source(scene: dict) -> tuple[dict, list[float], list[float]]:
     if (not has_supported_full_physical_schema(scene) or
             scene.get("native_game_schema") is not None or
@@ -440,6 +535,13 @@ def native_game_run(
         if level.get("supply_capacity", captured) != captured:
             raise ValueError("Authored supply cap differs from original LevelOptions")
         level["supply_capacity"] = captured
+    next_squad_item_id = scene["source_pool_item_count"]
+    if is_original_campaign_mission:
+        source_layout, next_squad_item_id = source_campaign_obstacle_layout(
+            scene, source_level,
+        )
+        if source_layout:
+            level["native_layout"] = source_layout
     if ai_tactics is not None:
         generated = canonical_original_ai(
             scene, bounds, level, ai_tactics, deferred_hivemind,
@@ -460,7 +562,7 @@ def native_game_run(
         "notifications": "events.jsonl",
         # Pool.ItemCount++ returned the previous value at allocation.
         # The captured counter is already the first unused ID.
-        "next_squad_item_id": scene["source_pool_item_count"],
+        "next_squad_item_id": next_squad_item_id,
         "broadphase_cell_size": cell,
         "decision_period": 1,
         "max_rounds": max_rounds,
