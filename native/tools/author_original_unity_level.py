@@ -287,6 +287,16 @@ def vector(value: object, label: str) -> list[float]:
     return [value["x"], value["y"]]
 
 
+def _campaign_levels_for_scene(scene: dict) -> tuple[dict, ...]:
+    levels = scene.get("campaign_level_options")
+    if levels is None:
+        return load_original_campaign_levels()
+    if (not isinstance(levels, (list, tuple)) or len(levels) != 12 or
+            any(not isinstance(level, dict) for level in levels)):
+        raise ValueError("Campaign source has malformed database LevelOptions")
+    return tuple(levels)
+
+
 def campaign_database_roster(scene: dict, save_directory: Path) -> list[dict]:
     """Build the native saved-squad roster from the source campaign DB dump."""
     directory = save_directory.resolve(strict=True)
@@ -294,10 +304,11 @@ def campaign_database_roster(scene: dict, save_directory: Path) -> list[dict]:
         raise ValueError("Campaign save source must be a directory")
     squad_path = directory / "campaign_saved_squads_data.json"
     fleet_path = directory / "campaign_fleet_data.json"
+    campaign_levels_path = directory / "campaign_levels_data.json"
     starting_settings_path = directory / "starting-settings.json"
     manifest_path = directory / "bees-unity-export.json"
     progress_path = directory / "user_progress.json"
-    paths = [squad_path, fleet_path]
+    paths = [squad_path, fleet_path, campaign_levels_path]
     if starting_settings_path.exists():
         paths.append(starting_settings_path)
     if progress_path.exists():
@@ -319,6 +330,9 @@ def campaign_database_roster(scene: dict, save_directory: Path) -> list[dict]:
         payloads[path] = payload
     squads = json.loads(payloads[squad_path].decode("utf-8-sig"))
     fleet = json.loads(payloads[fleet_path].decode("utf-8-sig"))
+    if not isinstance(json.loads(
+            payloads[campaign_levels_path].decode("utf-8-sig")), dict):
+        raise ValueError("Campaign LevelOptions data must be a JSON object")
     progress = (json.loads(payloads[progress_path].decode("utf-8-sig"))
                 if progress_path in payloads else None)
     if starting_settings_path in payloads and not isinstance(
@@ -338,7 +352,8 @@ def campaign_database_roster(scene: dict, save_directory: Path) -> list[dict]:
                 not isinstance(manifest.get("files_sha256"), dict)):
             raise ValueError("Campaign save manifest is not a Unity save export")
         hashes = manifest["files_sha256"]
-        for path in (squad_path, fleet_path, starting_settings_path, progress_path):
+        for path in (squad_path, fleet_path, campaign_levels_path,
+                     starting_settings_path, progress_path):
             if path not in payloads:
                 continue
             expected = hashes.get(path.name)
@@ -346,6 +361,14 @@ def campaign_database_roster(scene: dict, save_directory: Path) -> list[dict]:
                     re.fullmatch(r"[0-9a-f]{64}", expected) is None or
                     hashlib.sha256(payloads[path]).hexdigest() != expected):
                 raise ValueError(f"Campaign save export hash mismatch: {path.name}")
+
+    # Shared campaign LevelOptions can lag the runtime catalog in old SQL
+    # dumps. Consume the database settings while keeping mission-to-map
+    # identity owned by CampaignMissionCatalog.cs.
+    catalog = load_original_campaign_catalog(campaign_levels_path)
+    scene["campaign_level_options"] = load_original_campaign_levels(
+        campaign_levels_path, [row["map_index"] for row in catalog],
+    )
 
     ship_types = _source_ship_type_values()
     hull_rows = read(Path(__file__).resolve().parents[1] / "assets" /
@@ -758,7 +781,7 @@ def apply_source_campaign_starting_positions(scene: dict) -> None:
     mission_id = scene.get("source_level_options_id")
     if type(mission_id) is not int or not 0 <= mission_id < 12:
         return
-    levels = load_original_campaign_levels()
+    levels = _campaign_levels_for_scene(scene)
     source_level = levels[mission_id]
     map_index = source_level["MapIndex"]
     maps_path = (Path(__file__).resolve().parents[1] / "assets" /
@@ -798,7 +821,7 @@ def source_campaign_mining_layout(scene: dict) -> dict:
     mission_id = scene.get("source_level_options_id")
     if type(mission_id) is not int or not 0 <= mission_id < 12:
         return {}
-    source_level = load_original_campaign_levels()[mission_id]
+    source_level = _campaign_levels_for_scene(scene)[mission_id]
     if source_level["Mining"] != 1:
         return {}
     source_methods = {
@@ -1132,11 +1155,11 @@ def native_game_run(
         **({"collision_asteroid_timer": timer} if timer is not None else {}),
     }
     if is_original_campaign_mission:
-        # campaign_levels.json is the persisted authority for the original
-        # mission's setup options. The physical export supplies live actors
-        # and resolved map geometry; it must not become a second owner of the
-        # source campaign's fog, mining, asteroid, action-box, or supply data.
-        source_level = load_original_campaign_levels()[source_mission]
+        # The campaign database supplies persisted mission setup options.
+        # The physical export supplies live actors and resolved map geometry;
+        # it must not become a second owner of fog, mining, asteroid,
+        # action-box, or supply settings.
+        source_level = _campaign_levels_for_scene(scene)[source_mission]
         level.update({
             "activate_fog_of_war": source_level["FogOfWar"] == 1,
             "activate_mining": source_level["Mining"] == 1,
@@ -2347,7 +2370,7 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
     if type(mission_id) is not int:
         raise ValueError("Original campaign LevelOptions ID must be an integer")
     catalog = load_original_campaign_catalog()
-    levels = load_original_campaign_levels()
+    levels = _campaign_levels_for_scene(scene)
     if not 0 <= mission_id < len(levels):
         return {}
     source_level = levels[mission_id]
@@ -2641,6 +2664,7 @@ def author(output: Path, source_path: Path, matrix_path: Path,
         campaign_save_files = [
             campaign_save_directory / "campaign_saved_squads_data.json",
             campaign_save_directory / "campaign_fleet_data.json",
+            campaign_save_directory / "campaign_levels_data.json",
         ]
         progress_file = campaign_save_directory / "user_progress.json"
         if progress_file.exists():

@@ -13,9 +13,13 @@ MISSION_DEFINITION = re.compile(
 )
 
 
-def load_original_campaign_levels() -> tuple[dict, ...]:
+def load_original_campaign_levels(
+    source_path: Path | None = None,
+    canonical_map_indices: tuple[int, ...] | list[int] | None = None,
+) -> tuple[dict, ...]:
     root = Path(__file__).resolve().parents[2]
-    level_data_path = root / "Scripts/Data/campaign_levels.json"
+    level_data_path = (source_path if source_path is not None else
+                       root / "Scripts/Data/campaign_levels.json")
     try:
         level_data = json.loads(level_data_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:
@@ -30,6 +34,11 @@ def load_original_campaign_levels() -> tuple[dict, ...]:
         "AIStartingPosition",
     }
     if (not isinstance(levels, list) or len(levels) != 12 or
+            (canonical_map_indices is not None and
+             (len(canonical_map_indices) != 12 or any(
+                 type(index) is not int or index not in range(4)
+                 for index in canonical_map_indices
+             ))) or
             any(not isinstance(level, dict) or not required_fields.issubset(level)
                 for level in levels) or
             any(type(level[field]) is not bool for level in levels
@@ -38,10 +47,18 @@ def load_original_campaign_levels() -> tuple[dict, ...]:
         raise ValueError(
             "campaign_levels.json must contain all twelve ordered persisted campaign missions"
         )
-    return tuple(levels)
+    result = tuple(dict(level) for level in levels)
+    if canonical_map_indices is not None:
+        for level, map_index in zip(result, canonical_map_indices):
+            # Older shared SQL rows can lag the source runtime campaign map.
+            # CampaignMissionCatalog is the code-owned map authority.
+            level["MapIndex"] = map_index
+    return result
 
 
-def load_original_campaign_catalog() -> tuple[dict, ...]:
+def load_original_campaign_catalog(
+    levels_source_path: Path | None = None,
+) -> tuple[dict, ...]:
     root = Path(__file__).resolve().parents[2]
     source = root / "Scripts/Levels/CampaignMissionCatalog.cs"
     rows = [
@@ -61,7 +78,9 @@ def load_original_campaign_catalog() -> tuple[dict, ...]:
         raise ValueError(
             "Unity CampaignMissionCatalog must define twelve ordered, named missions on maps 0..3"
         )
-    levels = load_original_campaign_levels()
+    levels = (load_original_campaign_levels(
+        levels_source_path, [row["map_index"] for row in rows],
+    ) if levels_source_path is not None else load_original_campaign_levels())
     for index, (level, mission) in enumerate(zip(levels, rows)):
         if (type(level["Side"]) is not int or level["Side"] not in (1, 2) or
                 not isinstance(level["Name"], str) or not level["Name"].strip() or
