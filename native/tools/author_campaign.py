@@ -33,6 +33,7 @@ from native_campaign_catalog import (
     load_original_campaign_mode_unlocks,
     load_original_campaign_advance_conditions,
     load_original_campaign_fleet_grant_conditions,
+    load_original_campaign_fixed_fleet_awards,
     load_mining_field_positions,
     load_uranus_new_threat_reinforcement_wave,
     load_uranus_defensive_reinforcement_waves,
@@ -980,6 +981,7 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
     source_mode_unlocks = load_original_campaign_mode_unlocks()
     source_advances = load_original_campaign_advance_conditions()
     source_grant_conditions = load_original_campaign_fleet_grant_conditions()
+    source_fleet_awards = load_original_campaign_fixed_fleet_awards()
     story_codex = {
         story: list(source_codex.get(index, ()))
         for index, (_, story, _) in enumerate(ORIGINAL_CAMPAIGN_LEVELS, 1)
@@ -994,6 +996,10 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
     }
     story_grant_conditions = {
         story: source_grant_conditions.get(index - 1)
+        for index, (_, story, _) in enumerate(ORIGINAL_CAMPAIGN_LEVELS, 1)
+    }
+    story_fleet_awards = {
+        story: dict(source_fleet_awards.get(index - 1, ()))
         for index, (_, story, _) in enumerate(ORIGINAL_CAMPAIGN_LEVELS, 1)
     }
     explicit_codex = {}
@@ -2346,10 +2352,11 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
             totals = {}
             for _, kind, count, _ in grants:
                 totals[kind] = totals.get(kind, 0) + count
-            if totals != {13: 3, 18: 1} or len(squad_grants) != 2:
+            if (totals != story_fleet_awards["pluto_anomaly"] or
+                    len(squad_grants) != 2):
                 raise ValueError(
-                    "Pluto Anomaly requires original three Gunship/one Scout "
-                    "FleetShip rewards and two new saved squads: "
+                    "Pluto Anomaly requires the source FleetShip awards and "
+                    "two new saved squads: "
                     "--victory-grant / --victory-squad"
                 )
             physical = {ship["entity_id"]: ship for ship in scene["ships"]
@@ -2400,14 +2407,13 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
             totals = {}
             for _, kind, count, _ in grants:
                 totals[kind] = totals.get(kind, 0) + count
-            if (totals != {18: 1, 12: 3, 7: 3} or
+            if (totals != story_fleet_awards["pluto_reinforcements"] or
                     len(grants) != 3 or len(squad_grants) != 3 or
                     mission.get("advance_on") != "finished" or
                     mission.get("grant_on") != "finished"):
                 raise ValueError(
-                    "Pluto Reinforcements awards Scout 1, Frigate 3, "
-                    "Dreadnought 3 into three newly created SavedSquads "
-                    "on either completed outcome"
+                    "Pluto Reinforcements FleetShip awards and three new "
+                    "SavedSquads must match the source ending on either outcome"
                 )
             new_ids = {new_id for _, new_id, _ in squad_grants}
             if new_ids != {saved_id for _, _, _, saved_id in grants}:
@@ -2416,33 +2422,41 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                     "class to a distinct newly awarded SavedSquad"
                 )
         if mission_stories.get(index) == "pluto_pushback":
-            if sorted(grants) != sorted([
-                (index, 12, 2, 0), (index, 7, 1, 0),
-            ]):
+            totals = {}
+            for _, kind, count, saved_id in grants:
+                totals[kind] = totals.get(kind, 0) + count
+                if saved_id != 0:
+                    raise ValueError("Pluto Pushback awards unassigned reserve ships")
+            if totals != story_fleet_awards["pluto_pushback"]:
                 raise ValueError(
-                    "Pluto Pushback awards two unassigned Frigates and "
-                    "one unassigned Dreadnought on finished: use "
-                    "--victory-grant MISSION:12:2:0 and "
-                    "--victory-grant MISSION:7:1:0"
+                    "Pluto Pushback FleetShip awards must match its Unity "
+                    "ending and remain unassigned career reserves"
                 )
         if mission_stories.get(index) == "titania_beenoculars":
             # The source ending delegate awards the prototype Carrier and
             # its source SavedSquad only after a successful evacuation.
-            if (len(grants) != 1 or grants[0][1:3] != (5, 1) or
+            if (len(grants) != 1 or
+                    {grants[0][1]: grants[0][2]} !=
+                        story_fleet_awards["titania_beenoculars"] or
                     len(squad_grants) != 1 or
                     grants[0][3] != squad_grants[0][1] or
                     mission_grants.get(index, "victory") != "victory"):
                 raise ValueError(
-                    "Titania Beenoculars grants one Carrier in a new "
-                    "SavedSquad on victory only"
+                    "Titania Beenoculars FleetShip and SavedSquad grants "
+                    "must match its victory-only Unity ending"
                 )
         if mission_stories.get(index) == "neptune_seize_means":
             # Source Neptune1Ending grants exactly five Factory FleetShips
             # to the unassigned CurrentShips reserve ONLY on victory.
-            if grants != [(index, 9, 5, 0)] or 9 not in args.shop_types:
+            if (len(grants) != 1 or
+                    {grants[0][1]: grants[0][2]} !=
+                        story_fleet_awards["neptune_seize_means"] or
+                    grants[0][3] != 0 or
+                    not set(story_fleet_awards["neptune_seize_means"]).issubset(
+                        args.shop_types)):
                 raise ValueError(
-                    "Neptune Seize the Means requires --shop-types 9 and "
-                    "--victory-grant MISSION:9:5:0"
+                    "Neptune Seize the Means requires source-priced reserve "
+                    "ship classes and the Unity victory grant"
                 )
         if mission_stories.get(index) == "pluto_bluer_pastures":
             quotas = {18: 5, 13: 8, 12: 4, 7: 2}

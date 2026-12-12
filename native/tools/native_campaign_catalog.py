@@ -239,6 +239,33 @@ def load_original_campaign_fleet_grant_conditions() -> dict[int, str]:
     return grants
 
 
+def load_original_campaign_fixed_fleet_awards() -> dict[
+    int, tuple[tuple[int, int], ...]
+]:
+    """Read fixed ship counts from ending calls with literal award amounts."""
+    endings, ship_types, methods_by_mission = _original_campaign_ending_sources()
+    awards = {}
+    for mission_id, method_names in methods_by_mission.items():
+        rows = []
+        for method_name in method_names:
+            body = _csharp_method_body(endings, method_name)
+            for match in re.finditer(
+                r"AddShipsToFleet\s*\(\s*ConfigData\.ShipTypes\.([A-Za-z_]\w*)"
+                r"\s*,\s*(\d+)\s*\)", body,
+            ):
+                ship_name, amount = match.groups()
+                if ship_name not in ship_types:
+                    raise ValueError(f"unknown Unity reward ship type {ship_name}")
+                rows.append((ship_types[ship_name], int(amount)))
+        types = [kind for kind, _ in rows]
+        # Branching threshold rewards such as Pluto IV have several authored
+        # amounts for the same class and are represented by their dedicated
+        # evacuation contract instead of a fixed grant list.
+        if rows and len(types) == len(set(types)):
+            awards[mission_id] = tuple(rows)
+    return awards
+
+
 def _source_reward_condition(body: str, award_position: int) -> str:
     condition = "finished"
     for block in re.finditer(r"\bif\s*\(([^)]*)\)\s*\{", body):
