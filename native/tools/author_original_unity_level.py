@@ -956,7 +956,11 @@ def _source_saved_squad_selection(
     scene: dict, side: int, specs: list[tuple[str, int, bool, bool]],
     excluded_saved_squad_ids: set[int] | None = None,
 ) -> list[int]:
-    """Mirror Unity GetSquadByComposition over the complete source save roster."""
+    """Mirror GetSquadByComposition's global first-match search.
+
+    Unity searches CurrentShips.GetSavedSquads() without checking Side. The
+    selected SavedSquad retains its own side when LevelConstructor spawns it.
+    """
     if (scene.get("schema_version", 0) >= 69 and
             any(type(squad.get("saved_squad_is_loaded_into_level")) is not bool
                 for squad in scene.get("squads", []))):
@@ -973,8 +977,7 @@ def _source_saved_squad_selection(
             alive = [ship for ship in squad.get("ships", [])
                      if isinstance(ship, dict) and ship.get("is_dead") is False]
             types = {ship.get("ship_type") for ship in alive}
-            if (squad.get("side") != side or
-                    squad.get("is_loaded_into_level") is not False or
+            if (squad.get("is_loaded_into_level") is not False or
                     saved_id in excluded or
                     not is_int(saved_id, 1, (1 << 63) - 1) or
                     not is_int(order, 0, (1 << 31) - 1) or
@@ -990,8 +993,7 @@ def _source_saved_squad_selection(
             members = [ships.get(ship_id) for ship_id in squad.get("member_ids", [])]
             alive = [ship for ship in members if ship is not None and ship.get("health", 0) > 0]
             types = {ship.get("ship_type") for ship in alive}
-            if (squad.get("side") != side or
-                    squad.get("saved_squad_is_loaded_into_level") is True or
+            if (squad.get("saved_squad_is_loaded_into_level") is True or
                     saved_id in excluded or
                     not is_int(saved_id, 1, (1 << 63) - 1) or
                     not is_int(order, 0, (1 << 31) - 1) or
