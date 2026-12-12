@@ -1783,42 +1783,58 @@ def native_game_run(
             raise ValueError("Authored source AI queue has an unknown, repeated or empty squad owner")
         scripted.add(row["squad_item_id"])
     mission_id = scene.get("source_level_options_id")
-    if (mission_id in (1, 2) and scene.get("activate_hivemind") is False and
-            hivemind is not None):
+    deferred_original_missions = {1: 0, 2: 0, 3: 0, 4: 1, 9: 3, 10: 3, 11: 3}
+    if (is_original_campaign_mission and
+            mission_id in deferred_original_missions and
+            scene.get("activate_hivemind") is False):
         deferred_hivemind = True
-    if deferred_hivemind:
+    campaign_hivemind_profile = (
+        is_original_campaign_mission and hivemind is None and
+        (scene.get("activate_hivemind") is True or deferred_hivemind)
+    )
+    if campaign_hivemind_profile and hivemind is None:
+        # Authored campaign packages remain portable. The player's saved
+        # HiveMind profile is bound by the campaign host at launch; network
+        # identity and credentials do not belong in source Level content.
+        if (deferred_hivemind and scene.get("activate_hivemind") is not False) or (
+                not deferred_hivemind and scene.get("activate_hivemind") is not True):
+            raise ValueError("Original campaign HiveMind activation does not match its source prelude")
+    elif deferred_hivemind:
         # These source campaign episodes deliberately delay the
         # first HiveMind command until their original narrative/event
         # release. The catalog's ID/map are source-authored, not inferred
         # from the Level name or a synthetic mission template.
-        deferred_original_missions = {1: 0, 2: 0, 3: 0, 4: 1, 9: 3, 10: 3, 11: 3}
-        mission_id = scene.get("source_level_options_id")
         if (scene.get("activate_hivemind") is not False or
-                hivemind is None or
                 mission_id not in deferred_original_missions or
                 scene.get("source_level_map_index") !=
-                    deferred_original_missions[mission_id] or
+                    deferred_original_missions[mission_id]):
+            raise ValueError("Deferred HiveMind requires the exact original source prelude")
+        if hivemind is not None and (
                 not isinstance(hivemind, dict) or
                 hivemind.get("issue_source_commands") is not True):
-            raise ValueError("Deferred HiveMind requires the exact original source prelude and real server")
+            raise ValueError("Deferred HiveMind requires an authentic source-command profile")
         viewer = (scene.get("targeting_context") or {}).get("user_side")
-        if (viewer not in (1, 2) or
-                not any(s.get("side") == viewer and s.get("user_controlled") is True
-                        for s in scene["squads"]) or
-                not any(s.get("side") == 3 - viewer and
-                        s.get("is_hivemind_controlled") is True and
-                        isinstance(s.get("opponent_id_decimal"), str) and
-                        s["opponent_id_decimal"].isdigit() and
-                        int(s["opponent_id_decimal"]) > 0
-                        for s in scene["squads"])):
-            raise ValueError("Deferred HiveMind lacks authentic player and source server squad owners")
-    elif bool(scene.get("activate_hivemind")) != (hivemind is not None):
+        if viewer not in (1, 2) or not any(
+                s.get("side") == viewer and s.get("user_controlled") is True
+                for s in scene["squads"]):
+            raise ValueError("Deferred HiveMind lacks the original player squad owner")
+        if hivemind is not None and not any(
+                s.get("side") == 3 - viewer and
+                s.get("is_hivemind_controlled") is True and
+                isinstance(s.get("opponent_id_decimal"), str) and
+                s["opponent_id_decimal"].isdigit() and
+                int(s["opponent_id_decimal"]) > 0
+                for s in scene["squads"]):
+            raise ValueError("Deferred HiveMind lacks authentic source server squad owners")
+    elif not campaign_hivemind_profile and bool(scene.get("activate_hivemind")) != (hivemind is not None):
         raise ValueError("Original HiveMind activation must match a supplied authentic network connection")
     if hivemind is not None and not isinstance(hivemind, dict):
         raise ValueError("Native HiveMind source must be an existing native host configuration")
     by_ship = {ship["entity_id"]: ship for ship in ships}
     for squad in scene["squads"]:
         if squad.get("user_controlled") is True or squad["item_id"] in scripted:
+            continue
+        if campaign_hivemind_profile and hivemind is None:
             continue
         if (hivemind is not None and squad.get("is_hivemind_controlled") is True):
             continue
@@ -1924,6 +1940,10 @@ def native_game_run(
         "rounds_per_window": 16,
         "delivery_every": 16,
         "timing_sample_period": 500,
+        **({"campaign_hivemind_profile": True}
+           if is_original_campaign_mission and hivemind is None and
+           (scene.get("activate_hivemind") is True or deferred_hivemind)
+           else {}),
         **({"physics_workers": workers} if workers is not None else {}),
         **({"navigation_workers": navigation_workers} if navigation_workers is not None else {}),
         **({"hivemind": hivemind} if hivemind is not None else {}),

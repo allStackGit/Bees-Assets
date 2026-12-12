@@ -801,22 +801,22 @@ impl Objective {
 /// operator as BEES_NATIVE_HIVEMIND_FLEET_CONFIG. Authentication secrets
 /// remain environment-owned and are never included in the battle archive.
 #[derive(Clone)]
-struct NativeHiveMindFleet {
-    network: Value,
-    opponent_id: u64,
+pub(super) struct NativeHiveMindFleet {
+    pub(super) network: Value,
+    pub(super) opponent_id: u64,
     /// A distinct original BeesServer opponent for the second spectator
     /// faction. Both share the ONE authenticated Game and command socket.
-    second_opponent_id: Option<u64>,
-    initial_delay_seconds: i32,
-    controlled_side: i32,
+    pub(super) second_opponent_id: Option<u64>,
+    pub(super) initial_delay_seconds: i32,
+    pub(super) controlled_side: i32,
 }
 
 impl NativeHiveMindFleet {
-    fn controls(&self, side: i32) -> bool {
+    pub(super) fn controls(&self, side: i32) -> bool {
         self.controlled_side == 0 || self.controlled_side == side
     }
 
-    fn opponent_for_side(&self, side: i32) -> u64 {
+    pub(super) fn opponent_for_side(&self, side: i32) -> u64 {
         if self.controlled_side == 0 && side == 2 {
             self.second_opponent_id.expect("two-faction HiveMind profile was validated")
         } else {
@@ -830,7 +830,7 @@ fn has_hivemind_profile(save_root: &Path) -> bool {
         save_root.join("hivemind-fleet.json").exists()
 }
 
-fn configured_hivemind_fleet(save_root: &Path)
+pub(super) fn configured_hivemind_fleet(save_root: &Path)
     -> Result<Option<NativeHiveMindFleet>, Box<dyn Error>>
 {
     // Match the existing saved LAN host configuration: a portable native

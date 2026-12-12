@@ -871,6 +871,10 @@ struct NativeStageConfig {
 struct RunConfig {
     run_id: String,
     stage_name: String,
+    /// Bind original campaign HiveMind ownership from the player's saved
+    /// profile at launch; mission packages contain no endpoint or identity.
+    #[serde(default)]
+    campaign_hivemind_profile: bool,
     #[serde(default)]
     imported_freeplay_fleet: Option<ImportedFreeplayTracking>,
     /// Legacy Unity-exported Stage assets. Omit both when native_stage is
@@ -2998,6 +3002,7 @@ struct CampaignMission<'a> {
     campaign_id: &'a str,
     mission_id: &'a str,
     campaign_objective: Option<bees_gameplay::campaign_dialogue::CampaignObjectiveKind>,
+    campaign_hivemind: Option<&'a fleet_builder::NativeHiveMindFleet>,
     carrier_reward_suppression: bool,
     player_side: i32,
     deployed_squads: Option<&'a [i64]>,
@@ -3206,6 +3211,7 @@ impl CampaignReplaySetup {
             campaign_id: &self.campaign_id,
             mission_id: &self.mission_id,
             campaign_objective: None,
+            campaign_hivemind: None,
             carrier_reward_suppression: false,
             player_side: self.player_side,
             deployed_squads: self.deployed_squads.as_deref(),
@@ -5598,12 +5604,25 @@ fn launch_catalog_battle(
     // cannot launch a stale roster if another client edited the account.
     let mut progress = catalog.load_progress(output_root)?;
     let config = resolve(catalog_root, entry.config_for(&progress));
-    let campaign_objective = if entry.mission.is_some() {
-        let authored: RunConfig = serde_json::from_slice(&fs::read(&config)?)?;
+    let campaign_run = if entry.mission.is_some() {
+        Some(serde_json::from_slice::<RunConfig>(&fs::read(&config)?)?)
+    } else { None };
+    let campaign_objective = if let Some(authored) = &campaign_run {
         if authored.levels.len() != 1 {
             return Err(invalid("a campaign mission needs exactly one authored Level").into());
         }
         authored.levels[0].campaign_dialogue.map(|spec| spec.objective_kind())
+    } else { None };
+    let campaign_hivemind = if campaign_run.as_ref()
+        .is_some_and(|run| run.campaign_hivemind_profile)
+    {
+        let mission = entry.mission.as_ref().expect("profile flag belongs to mission");
+        let mut profile = fleet_builder::configured_hivemind_fleet(output_root)?
+            .ok_or_else(|| invalid(
+                "this original campaign mission needs a HiveMind profile in the player's native save",
+            ))?;
+        profile.controlled_side = 3 - mission.player_side;
+        Some(profile)
     } else { None };
     let fish_tank_unlock_path = if entry.mission.is_some() &&
         (interactive || env::var_os("BEES_NATIVE_REMOTE_LISTEN").is_some()) &&
@@ -5903,6 +5922,7 @@ fn launch_catalog_battle(
             fish_tank_unlock_path: fish_tank_unlock_path.as_deref(),
             campaign_id, mission_id: &mission.id, player_side: mission.player_side,
             campaign_objective,
+            campaign_hivemind: campaign_hivemind.as_ref(),
             carrier_reward_suppression: suppress_carrier_grant && mission.victory_grants
                 .iter().any(|grant| grant.ship_type == 5),
             deployed_squads: None,
@@ -14771,6 +14791,18 @@ fn run_battle(
     let mut fish_tank_unlock_path = mission.and_then(|mission| mission.fish_tank_unlock_path);
     let config_bytes = fs::read(config_path)?;
     let mut config: RunConfig = serde_json::from_slice(&config_bytes)?;
+    if config.campaign_hivemind_profile {
+        let profile = mission.and_then(|mission| mission.campaign_hivemind)
+            .ok_or_else(|| invalid(
+                "original campaign HiveMind profile was not bound by the campaign launcher",
+            ))?;
+        if config.hivemind.is_some() {
+            return Err(invalid(
+                "campaign profile binding cannot override a packaged HiveMind connection",
+            ).into());
+        }
+        config.hivemind = Some(serde_json::from_value(profile.network.clone())?);
+    }
     if let Some(tracking) = &config.imported_freeplay_fleet {
         let mut source = HashSet::new();
         let mut battle = HashSet::new();
@@ -15007,6 +15039,25 @@ fn run_battle(
             let started = Instant::now();
             let mut parsed = NativePhysicalScene::parse_scene_with_assets(&source_json, &assets)
                 .map_err(|error| contextual("exported Level", error))?;
+            if config.campaign_hivemind_profile {
+                let profile = mission.and_then(|mission| mission.campaign_hivemind)
+                    .ok_or_else(|| invalid("campaign HiveMind profile is unavailable"))?;
+                parsed.hivemind_initial_command_delay_seconds =
+                    Some(profile.initial_delay_seconds);
+                for squad in &mut parsed.source_squads {
+                    let mobile = squad.members.iter().any(|id| parsed.entities.iter().any(|entity|
+                        matches!(entity, NativeAuthoredEntity::Ship(ship)
+                            if ship.entity_id == *id && ship.motion.mobile)
+                    ));
+                    squad.hivemind = Some(
+                        bees_gameplay::level_host::NativeHiveMindSquadSource {
+                            opponent_id: profile.opponent_for_side(squad.side),
+                            hivemind_controlled: profile.controls(squad.side),
+                            immobile: !mobile,
+                        },
+                    );
+                }
+            }
             parsed.apply_campaign_setup_options(
                 level.activate_fog_of_war, level.activate_mining,
                 level.activate_collision_asteroids,

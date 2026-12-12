@@ -917,10 +917,14 @@ def author_human_campaign_fleet(output: Path, save_directory: Path,
         actual_positions = sorted(tuple(row["position"]) for row in scene["mining_asteroids"])
         if actual_positions != sorted(tuple(point) for point in expected_positions):
             raise ValueError("native campaign author did not preserve source mining sites")
-    if mission["id"] in (4, 5, 6, 7, 8):
+    if mission["id"] in (5, 6, 7, 8):
         # The source missions run the Bee HiveMind for their reinforcement
         # fleets; native campaign scenes must activate that same controller.
         scene["activate_hivemind"] = True
+    elif mission["id"] == 4:
+        # Neptune I starts behind its dialogue gate. The source activates
+        # HiveMind only after the briefing releases player control.
+        scene["activate_hivemind"] = False
     elif mission["id"] in (9, 10, 11):
         # Uranus missions start the HiveMind only after their Carrier gate.
         scene["activate_hivemind"] = False
