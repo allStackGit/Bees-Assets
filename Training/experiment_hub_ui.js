@@ -1308,6 +1308,31 @@ function hubThroughputWeights(points) {
     }
     return weights;
 }
+// Focus a short new run without changing any recorded step coordinates.
+function hubComparisonRecentRange(runs, usable, mode) {
+    if(mode==='full')return null;
+    let earliest=Infinity,latest=-Infinity,newest=null;
+    for(const run of runs) {
+        if(run.job.evaluation_history_only)continue;
+        let first=Infinity,last=-Infinity;
+        for(const point of run.valid) {
+            if(!usable(point)||point.evaluation_identity)continue;
+            const step=point.steps_completed;
+            if(!Number.isSafeInteger(step)||step<0)continue;
+            first=Math.min(first,step);last=Math.max(last,step);
+        }
+        if(!Number.isFinite(first))continue;
+        earliest=Math.min(earliest,first);latest=Math.max(latest,last);
+        const created=Date.parse(run.job.created_at);
+        if(!newest||created>newest.created||created===newest.created&&last>newest.last)
+            newest={first,last,created};
+    }
+    if(!newest||!Number.isFinite(earliest)||newest.last!==latest)return null;
+    const span=newest.last-newest.first,full=latest-earliest;
+    if(!(span>0)||!(full>span))return null;
+    if(mode==='auto'&&span>=full*0.02)return null;
+    return {min:Math.max(earliest,newest.first-span),max:latest};
+}
 // A chart axis is either the recorded project step counter or an explicit,
 // correctly unit-tagged trainer measurement. Never infer elapsed training
 // time from asynchronous Hub heartbeat arrival or host utilization.
@@ -2136,6 +2161,8 @@ document.addEventListener('DOMContentLoaded', () => {
             typeof value.curriculum==='boolean'&&sampleCount(value.samples));
     const comparisonAxes=savedMap(savedView.compareAxes,projectPreferenceKey,
         value=>['steps_completed','elapsed_training_seconds','active_training_time'].includes(value));
+    const comparisonRanges=savedMap(savedView.compareRanges,projectPreferenceKey,
+        value=>['auto','full','recent'].includes(value));
     const comparisonChartQueries=savedMap(savedView.compareQueries,projectPreferenceKey,
         value=>typeof value==='string'&&value.length<=512);
     const jobMetricChoicesByProject=new Map();
@@ -2153,6 +2180,7 @@ document.addEventListener('DOMContentLoaded', () => {
             compareRollingSizes:Object.fromEntries(comparisonChartRollingSizes),
             compareGlobalSettings:Object.fromEntries(comparisonChartGlobalSettings),
             compareAxes:Object.fromEntries(comparisonAxes),
+            compareRanges:Object.fromEntries(comparisonRanges),
             compareQueries:Object.fromEntries(comparisonChartQueries),
             beesTrainMetrics:jobMetricChoicesByProject.has('bees_native')
                 ?[...jobMetricChoicesByProject.get('bees_native')]:null,
@@ -3138,6 +3166,22 @@ document.addEventListener('DOMContentLoaded', () => {
     globalCurriculumLabel.append(globalCurriculum,
         document.createTextNode(' Curriculum changes'));
     (globalChartRolling.closest('label')||globalChartRolling).after(globalCurriculumLabel);
+    const comparisonRangeLabel=document.createElement('label');
+    const comparisonRange=document.createElement('select');
+    comparisonRange.id='hub-compare-range';
+    comparisonRange.title='Focus on the newest measured run and preceding context without changing cumulative step coordinates.';
+    comparisonRange.append(new Option('Auto focus short runs','auto'),
+        new Option('Full history','full'),new Option('Latest run + context','recent'));
+    comparisonRangeLabel.append(document.createTextNode(' Chart range '),comparisonRange);
+    globalCurriculumLabel.after(comparisonRangeLabel);
+    function chartRangeMode() {
+        return comparisonRanges.get(project)||(project==='bees_native'?'auto':'full');
+    }
+    comparisonRange.addEventListener('change',()=>{
+        comparisonRanges.set(project,comparisonRange.value);
+        saveView();
+        refreshComparisonKeepingViewport();
+    });
     function globalChartSettings() {
         if(!comparisonChartGlobalSettings.has(project))
             comparisonChartGlobalSettings.set(project,{
@@ -3147,6 +3191,8 @@ document.addEventListener('DOMContentLoaded', () => {
         return comparisonChartGlobalSettings.get(project);
     }
     function syncGlobalChartControls() {
+        comparisonRange.value=chartRangeMode();
+        comparisonRange.disabled=$('hub-compare-x-axis').value!=='steps_completed';
         const settings=globalChartSettings();
         const charts=[...$('hub-compare-plots').children]
             .filter(element=>element.dataset.project===project)
@@ -4061,7 +4107,9 @@ document.addEventListener('DOMContentLoaded', () => {
                     ?'Recorded active training time; pauses may be excluded.'
                     :'Project step counts, not wall-clock time.')+
             (clockWithoutSamples.length?' '+clockWithoutSamples.length+
-                ' run(s) lack measurements for this axis.':''));
+                ' run(s) lack measurements for this axis.':'')+
+            (selectedAxis==='steps_completed'&&chartRangeMode()!=='full'
+                ?' Recent-run focus applies to training plots when appropriate. Select Full history to restore the entire range.':''));
         if(grouped.size) {
             const explanation=document.createElement('li');
             explanation.textContent='Source timestamps indicate when a trusted adapter published a summary. Charts are observational; no training decisions use chart data.';
@@ -4801,7 +4849,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 (identity?hubEvaluationMeasureDescription(identity.measure)||hubMetricDescription(metricKey):hubMetricDescription(metricKey))+
                 (identity?' '+hubEvaluationMetricSummary(runs,metricKey,identity):'');
             const signature=JSON.stringify({
-                project,xKey,metricKey,
+                project,xKey,metricKey,range:chartRangeMode(),
                 runs:runs.map(run=>({
                     id:run.job.id,label:hubJobLabel(run.job),
                     slot:run.slot,color:run.color,
@@ -4839,7 +4887,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if(!wasPinned)tooltip.hidden=true;
         svg.onpointermove=null;
         svg.onpointerleave=null;
-        const axisLabel=comparisonAxisLabel(xKey);
+        let axisLabel=comparisonAxisLabel(xKey);
         const genericKey=key.startsWith('metric:')?key.slice(7):null;
         const displayIdentity=genericKey?hubEvaluationMetricPresentation(runs,genericKey):null;
         // Independent evaluations are checkpoint observations, not trainer
@@ -4917,6 +4965,19 @@ document.addEventListener('DOMContentLoaded', () => {
         const visible=run=>comparisonChartRunVisibility.get(
             project+'|'+key+'|'+run.job.id)!==false;
         const series=allSeries.filter(visible);
+        const focus=xKey==='steps_completed'&&!discreteEvaluation
+            ?hubComparisonRecentRange(series,usable,chartRangeMode()):null;
+        if(focus) {
+            // Compute interval weights on the complete source history first.
+            // Draw and export only the retained real observations in view.
+            for(const run of allSeries)
+                run.valid=run.valid.filter(point=>{
+                    const step=hubComparisonAxisValue(point,xKey);
+                    return step!==null&&step>=focus.min&&step<=focus.max;
+                });
+            axisLabel+=' (recent run + context)';
+            svg.setAttribute('aria-label',metric.label+' by '+axisLabel.toLowerCase());
+        }
         for(const run of allSeries) {
             const checkbox=document.createElement('input');
             checkbox.type='checkbox';
