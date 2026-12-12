@@ -24,6 +24,8 @@ from native_training_artifacts import atomic_json, file_sha256, sync_directory
 from native_campaign_catalog import (
     load_original_campaign_catalog, load_original_campaign_levels,
     load_pluto_bluer_pastures_contract, load_titania_beenoculars_waves,
+    load_titania_minesweeper_reinforcement_wave,
+    load_uranus_new_threat_reinforcement_wave,
 )
 
 
@@ -1180,13 +1182,19 @@ def _source_uranus_defensive_waves(scene: dict, player_side: int) -> list[dict]:
 
 def _source_uranus_new_threat_wave(scene: dict, player_side: int) -> list[dict]:
     """Translate Uranus III's delayed reinforcement from its source callback."""
+    source_due, source_types, spawn_offset = \
+        load_uranus_new_threat_reinforcement_wave()
     source_file = (Path(__file__).resolve().parents[2] /
                    "Scripts/Levels/Level.Campaign.Uranus3.cs")
     source = source_file.read_text(encoding="utf-8")
-    timer = "ScaledTimer reinforcements = new ScaledTimer(60f, () =>"
-    if source.count(timer) != 1:
-        raise ValueError("Unity Uranus III must define one 60-second reinforcement timer")
-    timer_start = source.index(timer)
+    timers = list(re.finditer(
+        r"ScaledTimer\s+reinforcements\s*=\s*new\s+ScaledTimer\s*\(\s*"
+        r"([0-9]+(?:\.[0-9]+)?)f\s*,\s*\(\)\s*=>\s*\{",
+        source,
+    ))
+    if len(timers) != 1 or float(timers[0].group(1)) != source_due:
+        raise ValueError("Unity Uranus III reinforcement timer disagrees with its source contract")
+    timer_start = timers[0].start()
     add = source.find("AddReinforcementSquads(new List<SavedSquad>()", timer_start)
     if add < 0:
         raise ValueError("Unity Uranus III delayed reinforcement call is unavailable")
@@ -1206,13 +1214,6 @@ def _source_uranus_new_threat_wave(scene: dict, player_side: int) -> list[dict]:
             r"\s*(\d+)(?:,\s*(true|false))?(?:,\s*(true|false))?\)",
             source[opening + 1:closing],
         )]
-    expected = [
-        ("Honeybee", 2, True, True),
-        ("Wasp", 2, True, True),
-        ("Hornet", 4, True, True),
-        ("YellowJacket", 4, True, True),
-        ("YellowJacket", 4, True, True),
-    ]
     call_end = source.find(");", closing)
     callback_end = source.find("});", closing)
     callback = source[timer_start:callback_end] if callback_end >= 0 else ""
@@ -1220,7 +1221,11 @@ def _source_uranus_new_threat_wave(scene: dict, player_side: int) -> list[dict]:
         r"\}\s*,\s*spawnPositions\[0\]\s*,\s*spawnPositions\[1\]\s*\)",
         source[closing:call_end + 2] if call_end >= 0 else "",
     )
-    if (specs != expected or not route or callback_end < 0 or
+    type_values = _source_ship_type_values()
+    if (not specs or any(name not in type_values or count < 1
+                         for name, count, _, _ in specs) or
+            tuple(type_values[name] for name, _, _, _ in specs) != source_types or
+            not route or callback_end < 0 or
             "AddReinforcementsToHivemindCommandQueue();" not in callback or
             "Uranus_ANewThreat.GetRange(7, 2)" not in callback):
         raise ValueError("Unity Uranus III delayed wave composition, route, or follow-up changed")
@@ -1235,12 +1240,15 @@ def _source_uranus_new_threat_wave(scene: dict, player_side: int) -> list[dict]:
                 for value in home)):
         raise ValueError("Original Uranus III needs a finite source Bee starting position")
     selected = _source_saved_squad_selection(scene, 3 - player_side, specs)
-    return [{"after_seconds": 60, "saved_squad_ids": selected,
-             "spawn": [home[0] + 100, home[1]], "entry": home}]
+    return [{"after_seconds": source_due, "saved_squad_ids": selected,
+             "spawn": [home[0] + spawn_offset[0], home[1] + spawn_offset[1]],
+             "entry": home}]
 
 
 def _source_titania_minesweeper_wave(scene: dict, player_side: int) -> list[dict]:
     """Translate Titania I's timed patrol reinforcement from Unity source."""
+    source_due, source_types, source_spawn, source_entry = \
+        load_titania_minesweeper_reinforcement_wave()
     source_file = (Path(__file__).resolve().parents[2] /
                    "Scripts/Levels/Titania1Minesweeper.cs")
     source = source_file.read_text(encoding="utf-8")
@@ -1250,26 +1258,34 @@ def _source_titania_minesweeper_wave(scene: dict, player_side: int) -> list[dict
         raise ValueError("Unity Titania I source method boundaries are unavailable")
     method = source[start:end]
     match = re.search(
-        r"ScaledTimer\s+reinforcements\s*=\s*new ScaledTimer\(90f,\s*\(\)\s*=>\s*\{"
-        r"\s*AddReinforcementSquads\(new List<SavedSquad>\(\)\s*\{(.*?)\}\s*,\s*"
-        r"new Vector2\(325,\s*-225\),\s*new Vector2\(200,\s*-225\)\)",
+        r"ScaledTimer\s+reinforcements\s*=\s*new\s+ScaledTimer\s*\(\s*"
+        r"([0-9]+(?:\.[0-9]+)?)f\s*,\s*\(\)\s*=>\s*\{\s*"
+        r"AddReinforcementSquads\(new List<SavedSquad>\(\)\s*\{(.*?)\}\s*,\s*"
+        r"new Vector2\(\s*(-?[0-9]+(?:\.[0-9]+)?)\s*,\s*"
+        r"(-?[0-9]+(?:\.[0-9]+)?)\s*\),\s*new Vector2\(\s*"
+        r"(-?[0-9]+(?:\.[0-9]+)?)\s*,\s*(-?[0-9]+(?:\.[0-9]+)?)\s*\)\s*\)",
         method, re.S,
     )
     if not match:
         raise ValueError("Unity Titania I reinforcement timer or route changed")
+    source_values = _source_ship_type_values()
     specs = [(name, int(count), fewer == "true", more == "true")
         for name, count, fewer, more in re.findall(
             r"GetSquadByComposition\(this,\s*ConfigData\.ShipTypes\.(\w+),"
             r"\s*(\d+)(?:,\s*(true|false))?(?:,\s*(true|false))?\)",
-            match.group(1),
+            match.group(2),
         )]
-    expected = [("Hornet", 9, True, True), ("Wasp", 6, True, True),
-                ("Leafcutter", 3, True, True)]
-    if specs != expected:
+    spawn = (float(match.group(3)), float(match.group(4)))
+    entry = (float(match.group(5)), float(match.group(6)))
+    if (float(match.group(1)) != source_due or
+            spawn != source_spawn or entry != source_entry or
+            not specs or any(name not in source_values or count < 1
+                             for name, count, _, _ in specs) or
+            tuple(source_values[name] for name, _, _, _ in specs) != source_types):
         raise ValueError("Unity Titania I source reinforcement composition changed")
     selected = _source_saved_squad_selection(scene, 3 - player_side, specs)
-    return [{"after_seconds": 90, "saved_squad_ids": selected,
-             "spawn": [325, -225], "entry": [200, -225]}]
+    return [{"after_seconds": source_due, "saved_squad_ids": selected,
+             "spawn": list(source_spawn), "entry": list(source_entry)}]
 
 
 def _validate_source_campaign_options(
