@@ -64,7 +64,7 @@ pub(crate) fn source_prefab_for_polygon(health: i32, vertices: &[[f32; 2]]) -> O
 
 pub(super) fn spawn(
     world: &mut CombatWorld, random: &mut RandomStream, bounds: Aabb, half: Vec2,
-    count_range: Option<[u8; 2]>,
+    count_range: Option<[u8; 2]>, authored_positions: Option<&[[f32; 2]]>,
 ) -> Result<i32, CombatWorldError> {
     let [minimum, maximum] = count_range.unwrap_or([1, 5]);
     if minimum > maximum || maximum > 64 {
@@ -73,14 +73,28 @@ pub(super) fn spawn(
     // Unity draws the count before entering its pooled spawn loop, including
     // for a fixed-count mission where Random.Next(1) still advances the RNG.
     let count = minimum + random.unity_next(u32::from(maximum - minimum) + 1) as u8;
+    if authored_positions.is_some_and(|positions| positions.len() != usize::from(count)) {
+        return Err(CombatWorldError::InvalidObstacle);
+    }
     if count == 0 { return Ok(0); }
     let palette = PALETTE.get_or_init(load_palette).as_ref()
         .ok_or(CombatWorldError::InvalidObstacle)?;
     let inset = Vec2::new(half.x - 64.0, half.y - 64.0);
     let mut discovery: i32 = 0;
-    for _ in 0..count {
+    for index in 0..count {
         let prototype = &palette[random.unity_next(palette.len() as u32) as usize];
-        let position = random_coordinate(random, bounds, inset);
+        // Source mission methods sometimes reposition pooled asteroids after
+        // Setup. Consume the same random placement draw before applying that
+        // source-authored coordinate so prefab selection and later RNG draws
+        // remain aligned with the Level setup sequence.
+        let randomized_position = random_coordinate(random, bounds, inset);
+        let position = authored_positions.map_or(randomized_position, |positions|
+            Vec2::new(positions[index as usize][0], positions[index as usize][1]));
+        if !position.is_finite() || position.x < bounds.min.x || position.x > bounds.max.x ||
+            position.y < bounds.min.y || position.y > bounds.max.y
+        {
+            return Err(CombatWorldError::InvalidObstacle);
+        }
         world.spawn_authored_mining_asteroid(
             Pose { position, rotation_degrees: prototype.rotation_degrees },
             prototype.layer, prototype.health, Arc::clone(&prototype.outline),

@@ -69,6 +69,10 @@ struct GameScene {
     /// FreePlay keeps the canonical 1..=5 default when this is omitted.
     #[serde(default)]
     mining_asteroid_spawn_count_range: Option<[u8; 2]>,
+    /// Source mission methods that reposition pooled MiningAsteroids after
+    /// setup may provide the resulting map-local coordinates here.
+    #[serde(default)]
+    mining_asteroid_positions: Option<Vec<[f32; 2]>>,
     /// Generate Unity's ordinary FreePlay rectangle field during setup.
     #[serde(default)]
     randomize_static_obstacles: bool,
@@ -1492,6 +1496,19 @@ impl NativePhysicalScene {
         ) {
             return Err(invalid("invalid authored mining asteroid spawn count range"));
         }
+        if raw.mining_asteroid_positions.as_ref().is_some_and(|positions|
+            !raw.randomize_mining_asteroids || !raw.activate_mining ||
+                !raw.mining_asteroids.is_empty() || positions.is_empty() ||
+                positions.len() > 64 || positions.iter().any(|[x, y]|
+                    !x.is_finite() || !y.is_finite() ||
+                    *x < min.x || *x > max.x || *y < min.y || *y > max.y) ||
+                !raw.mining_asteroid_spawn_count_range.is_some_and(|[low, high]|
+                    low == high && usize::from(low) == positions.len())
+        ) {
+            return Err(invalid(
+                "authored mining positions require a matching fixed-count unplaced source field",
+            ));
+        }
         let mut world_ids = ship_sides.keys().copied().collect::<HashSet<_>>();
         world_ids.extend(special_weapon_ids.iter().copied());
         for resource in raw.mining_asteroids {
@@ -1932,6 +1949,7 @@ impl NativePhysicalScene {
             native_initial_full_asteroids: Some(raw.initial_random_full_asteroids),
             randomize_mining_asteroids: raw.randomize_mining_asteroids,
             mining_asteroid_spawn_count_range: raw.mining_asteroid_spawn_count_range,
+            mining_asteroid_positions: raw.mining_asteroid_positions,
             randomize_static_obstacles: raw.randomize_static_obstacles,
             fleet_templates,
             fleet_template_squads,

@@ -2217,6 +2217,8 @@ pub struct NativePhysicalScene {
     randomize_mining_asteroids: bool,
     #[serde(default)]
     mining_asteroid_spawn_count_range: Option<[u8; 2]>,
+    #[serde(default)]
+    mining_asteroid_positions: Option<Vec<[f32; 2]>>,
     randomize_static_obstacles: bool,
     // Native authored reserve classes: complete physical source prototypes,
     // deliberately excluded from the gameplay and training World.
@@ -7283,6 +7285,7 @@ impl NativePhysicalScene {
             initial_full_asteroids: setup.initial_full_asteroids,
             randomize_mining_asteroids: self.randomize_mining_asteroids,
             mining_asteroid_spawn_count_range: self.mining_asteroid_spawn_count_range,
+            mining_asteroid_positions: self.mining_asteroid_positions,
             randomize_static_obstacles: self.randomize_static_obstacles,
             rl_training_obstacle_corridor_half_width,
             rl_training_obstacle_seed: (self.source_episode.is_some() &&
@@ -10457,6 +10460,7 @@ impl NativePhysicalScene {
             native_initial_full_asteroids: None,
             randomize_mining_asteroids: false,
             mining_asteroid_spawn_count_range: None,
+            mining_asteroid_positions: None,
             randomize_static_obstacles: false,
             bee_side: raw.bee_side,
             human_side: raw.human_side,
