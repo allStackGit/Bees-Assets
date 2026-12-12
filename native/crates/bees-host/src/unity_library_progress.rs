@@ -67,9 +67,12 @@ pub(super) struct UnityLibraryProgress {
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct SourceProfile {
+    // Keep a stable identity field required so an empty or unrelated JSON
+    // object cannot be accepted as a save. Older profiles still contain it.
+    #[serde(rename = "SavedSquadId")]
+    _saved_squad_id: i32,
     // Older local saves contain only a shared CurrentLevel field. Unity's
-    // current per-mode fields read as zero when absent, so preserve that
-    // default instead of rejecting an otherwise valid legacy profile.
+    // current per-mode fields read as zero when absent.
     #[serde(default, rename = "CurrentHumanCampaignLevel")]
     _human_campaign_level: u32,
     #[serde(default, rename = "CurrentHumanChallengeLevel")]

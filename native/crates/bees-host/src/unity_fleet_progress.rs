@@ -103,6 +103,8 @@ pub(super) enum HistoricalOutcome {
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct UnityCareerProfile {
+    #[serde(rename = "SavedSquadId")]
+    _saved_squad_id: i32,
     #[serde(default)]
     current_human_campaign_level: usize,
     #[serde(default)]
