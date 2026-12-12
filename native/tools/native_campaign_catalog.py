@@ -233,6 +233,27 @@ def load_original_campaign_score_victory_gates() -> dict[int, bool]:
     return gates
 
 
+def load_original_campaign_defeat_skip_targets() -> dict[int, int]:
+    """Read original defeat endings that jump over persisted campaign levels."""
+    endings, _, _ = _original_campaign_ending_sources()
+    skips = {}
+    for mission in load_original_campaign_catalog():
+        method_name = mission["completion_method"]
+        body = _csharp_method_body(endings, method_name)
+        targets = [
+            (int(match.group(1)), _source_reward_condition(body, match.start()))
+            for match in re.finditer(r"SetCurrentLevel\s*\(\s*(\d+)\s*\)", body)
+        ]
+        if targets:
+            if len(targets) != 1 or targets[0][1] != "defeat":
+                raise ValueError(f"{method_name} has an unsupported campaign skip route")
+            target = targets[0][0]
+            if target <= mission["id"] + 1:
+                raise ValueError(f"{method_name} does not skip a later campaign mission")
+            skips[mission["id"]] = target
+    return skips
+
+
 def load_original_campaign_fleet_grant_conditions() -> dict[int, str]:
     """Read when original ending methods award additional FleetShips."""
     endings, _, methods_by_mission = _original_campaign_ending_sources()

@@ -33,6 +33,7 @@ from native_campaign_catalog import (
     load_original_campaign_mode_unlocks,
     load_original_campaign_advance_conditions,
     load_original_campaign_score_victory_gates,
+    load_original_campaign_defeat_skip_targets,
     load_original_campaign_fleet_grant_conditions,
     load_original_campaign_fixed_fleet_awards,
     load_pluto_evacuation_reward_tiers,
@@ -983,6 +984,7 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
     source_mode_unlocks = load_original_campaign_mode_unlocks()
     source_advances = load_original_campaign_advance_conditions()
     source_score_gates = load_original_campaign_score_victory_gates()
+    source_skip_targets = load_original_campaign_defeat_skip_targets()
     source_grant_conditions = load_original_campaign_fleet_grant_conditions()
     source_fleet_awards = load_original_campaign_fixed_fleet_awards()
     source_evacuation_tiers = load_pluto_evacuation_reward_tiers()
@@ -1048,24 +1050,34 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
     mission_outcomes = {}
     for index, prior, result in args.mission_unlock_any:
         mission_outcomes.setdefault(index, []).append((prior, result))
-    # Source Neptune I failure skips Of Production, just as Uranus I
-    # failure skips On the Defensive. The later Level requires a genuine
-    # prior defeat OR a genuine completed intermediate mission receipt.
-    # Never fake the skipped stage as an authored success.
-    source_skips = {
-        ("neptune_seize_means", "neptune_of_production",
-         "neptune_pressing_forward"),
-        ("uranus_on_the_offensive", "uranus_on_the_defensive",
-         "uranus_new_threat"),
+    # Source SetCurrentLevel defeat jumps create real skip routes. The
+    # later mission accepts that genuine defeat or completion of each
+    # intervening source stage; it never fabricates a successful receipt.
+    story_by_source_id = {
+        source_id: story for source_id, (_, story, _) in enumerate(
+            ORIGINAL_CAMPAIGN_LEVELS
+        )
     }
-    for index, story in mission_stories.items():
-        if ((story, mission_stories.get(index + 1),
-             mission_stories.get(index + 2)) in source_skips and
-                index + 2 not in mission_dependencies and
-                index + 2 not in mission_outcomes):
-            mission_dependencies[index + 2] = []
-            mission_outcomes[index + 2] = [
-                (index, "defeat"), (index + 1, "finished"),
+    mission_by_story = {story: index for index, story in mission_stories.items()}
+    for source_id, target_id in source_skip_targets.items():
+        source_story = story_by_source_id[source_id]
+        target_story = story_by_source_id[target_id]
+        skipped_stories = [story_by_source_id[item]
+                           for item in range(source_id + 1, target_id)]
+        required_stories = [source_story, *skipped_stories, target_story]
+        if not all(story in mission_by_story for story in required_stories):
+            continue
+        source_index = mission_by_story[source_story]
+        target_index = mission_by_story[target_story]
+        skipped_indices = [mission_by_story[story] for story in skipped_stories]
+        if not (source_index < target_index and
+                all(source_index < skipped < target_index for skipped in skipped_indices)):
+            raise ValueError("original campaign defeat skip missions are out of source order")
+        if target_index not in mission_dependencies and target_index not in mission_outcomes:
+            mission_dependencies[target_index] = []
+            mission_outcomes[target_index] = [
+                (source_index, "defeat"),
+                *((skipped, "finished") for skipped in skipped_indices),
             ]
     shop_unlocks = dict(args.shop_unlock)
     source_shop_unlocks = {}
