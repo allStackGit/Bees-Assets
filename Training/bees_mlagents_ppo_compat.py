@@ -7475,9 +7475,12 @@ class _PocaDualPlanPrefetcher:
         self.primary_oom = 0
         self.workspace_shape = None
         self.workspace_cache = None
+        self.submit_seconds = self.submit_max_seconds = 0.
+        self.resource_seconds = self.device_wait_seconds = 0.
 
     def submit(self, cache, indices, rows, *, alignment=1):
         from mlagents.torch_utils import torch
+        started = time.perf_counter()
         if self.pending is not None:
             raise RuntimeError("Unconsumed PPO minibatch plan.")
         if rows:
@@ -7519,19 +7522,22 @@ class _PocaDualPlanPrefetcher:
                 # or discarded future has joined its previous prefetch, so
                 # its producer fence can be recorded again safely.
                 self.fence.record(torch.cuda.current_stream(devices[0]))
-                self.stream.wait_event(self.fence)
-                gpu_source = (source, local, devices[0], self.stream, previous, shape)
+                gpu_source = (source, local, devices[0], self.stream, self.fence, previous, shape)
         self.pending = self.executor.submit(self._build, snapshots, needs_cpu_staging, gpu_source)
+        elapsed = time.perf_counter()-started
+        self.submit_seconds += elapsed
+        self.submit_max_seconds = max(self.submit_max_seconds,elapsed)
 
-    @staticmethod
-    def _build(snapshots, needs_cpu_staging, gpu_source):
+    def _build(self, snapshots, needs_cpu_staging, gpu_source):
         from mlagents.torch_utils import torch
         plans = tuple(_poca_dual_input_plan(snapshot) for snapshot in snapshots)
         budget = 0
         if needs_cpu_staging:
             # Sample cgroup RAM immediately before staging, outside the
             # optimizer submission thread and after CPU plan construction.
+            started = time.perf_counter()
             _, available = _poca_cpu_resources()
+            self.resource_seconds += time.perf_counter()-started
             budget = 0 if available is None else min(512*1024**2, max(
                 0, available-POCA_PACKED_GROUP_CACHE_MIN_RAM_RESERVE_BYTES))
         used = 0
@@ -7540,14 +7546,16 @@ class _PocaDualPlanPrefetcher:
                 used += _poca_stage_dual_plan_cpu(plan, snapshot, budget-used)
         rejection = None
         if gpu_source is not None:
-            source, local, device, stream, previous, shape = gpu_source
+            source, local, device, stream, fence, previous, shape = gpu_source
             # Driver queries can block. Run them on the lookahead worker,
             # at the actual allocation boundary, not before the optimizer
             # submits the current minibatch.
+            started = time.perf_counter()
             free, total = torch.cuda.mem_get_info(device)
             reserve, comparable = _poca_workspace_reserve(previous, shape, total)
             reusable = (max(0,torch.cuda.memory_reserved(device)-torch.cuda.memory_allocated(device))
                         if sys.platform.startswith("linux") else 0)
+            self.resource_seconds += time.perf_counter()-started
             room = max(0,free+reusable-reserve)
             if not comparable or room <= 0:
                 return plans, used, "headroom" if comparable else "workspace"
@@ -7575,8 +7583,13 @@ class _PocaDualPlanPrefetcher:
                 # Source ownership extends through the producer barrier.
                 try:
                     with torch.no_grad(), torch.cuda.device(device), torch.cuda.stream(stream):
+                        # The owner records the fence; only an admitted
+                        # producer needs to submit the corresponding wait.
+                        stream.wait_event(fence)
                         ready = _poca_materialize_forward_plan(source, local, device, plans[0])
+                    started = time.perf_counter()
                     stream.synchronize()
+                    self.device_wait_seconds += time.perf_counter()-started
                     # The completed GPU inputs own their storage. Do not
                     # retain the now-unused pinned host copy during PPO.
                     plans[0].pop("staged_cpu", None)
@@ -15087,7 +15100,11 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             **({"primary_prefetch_workspace_rejected":dual_prefetcher.primary_workspace_rejected,
                 "primary_prefetch_headroom_rejected":dual_prefetcher.primary_headroom_rejected,
                 "primary_prefetch_input_rejected":dual_prefetcher.primary_input_rejected,
-                "primary_prefetch_oom":dual_prefetcher.primary_oom} if dual_prefetcher is not None else {}),
+                "primary_prefetch_oom":dual_prefetcher.primary_oom,
+                "primary_prefetch_submit_seconds":dual_prefetcher.submit_seconds,
+                "primary_prefetch_submit_max_seconds":dual_prefetcher.submit_max_seconds,
+                "primary_prefetch_resource_seconds":dual_prefetcher.resource_seconds,
+                "primary_prefetch_device_wait_seconds":dual_prefetcher.device_wait_seconds} if dual_prefetcher is not None else {}),
             "compact_observation_dense_bytes": (tensor_cache or {}).get("compact_observation_dense_bytes"),
             "compact_observation_packed_bytes": (tensor_cache or {}).get("compact_observation_packed_bytes"),
             "compact_observation_unique_rows": (tensor_cache or {}).get("compact_observation_unique_rows"),
