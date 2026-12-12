@@ -1655,6 +1655,7 @@ function beesLiveActorBlock(snapshot,job) {
     if(learner?.project_id!=='bees_native'||learner.status!=='running'||
         !(learner.frozen_parameters?.wan_actors>0)||learner.capacity_released_at||
         !learner.dispatch_id||learner.live_execution?.state!=='running'||
+        learner.live_execution.dispatch_id!==learner.dispatch_id||
         owner?.status!=='connected'||!supportsJobRuntime(owner,learner)||
         !snapshot.reservations.some(l=>l.id===learner.lease_id&&
             l.job_id===learner.id&&l.machine_id===owner.id&&l.project_id==='bees_native'&&

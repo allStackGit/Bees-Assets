@@ -9667,7 +9667,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     }
                 }));
             if(j.project_id==='bees_native'&&j.frozen_parameters?.wan_actors>0&&j.resource_bundle)
-                actions.append(button('Duplicate WAN group',()=>duplicateBeesWanGroup(j)));
+                actions.append(button('Duplicate original WAN group',()=>duplicateBeesWanGroup(j)));
             if(j.project_id==='bees_native'&&j.frozen_parameters?.wan_actors>0&&j.status==='running') {
                 actions.append(button('Attach remote actor',async()=>{
                     try {
@@ -9692,12 +9692,16 @@ document.addEventListener('DOMContentLoaded', () => {
                         const entered=prompt('Actor CPU/RAM (MiB)/GPU allocation as JSON:',JSON.stringify(defaults));
                         if(entered===null)return;
                         const resources=JSON.parse(entered);
-                        const envs=prompt('Initial Unity players (fixed process count; adjust after measuring):','4');
+                        const envs=prompt('Initial Unity players: ',String(Math.max(1,Math.min(4,resources.cpus,Math.floor((resources.ram_mb-2048)/2048)))));
                         if(envs===null)return;
+                        const adaptive=confirm('Enable adaptive actor population? OK: adaptive, Cancel: fixed.');
+                        const processes=prompt('Initial actor processes (1–8, no more than initial Unity players):','1');
+                        if(processes===null)return;
                         if(!confirm('Reserve '+host.id+' as an independent actor for '+(j.run_name||j.configuration_name)+
                             '? The running learner is unchanged. Start the actor after its lease is acknowledged.'))return;
                         await action('hub/distributed/bees/attach',{confirm_queue:true,learner_job_id:j.id,
                             actor:{machine_id:host.id,resources,envs:Number(envs),
+                                auto_envs:adaptive,actor_processes:Number(processes),
                                 device:resources.gpu_count===1?'cuda':'cpu'}});
                         feedback('hub-job-message','Remote actor reserved; use Start native job once its lease is acknowledged.');
                         await reload();
