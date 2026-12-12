@@ -129,6 +129,10 @@ def original_campaign_source_artifacts() -> tuple[Path, ...]:
         root / "Scripts" / "ConfigData.Types.cs",
         levels / "CampaignMissionCatalog.cs",
         levels / "Titania1Minesweeper.cs",
+        levels / "Titania2Beenoculars.cs",
+        levels / "Titania2ReinforcementRouting.cs",
+        levels / "Level.Titania2Enhancements.cs",
+        levels / "TitaniaRouteState.cs",
         *sorted(levels.glob("Level.Campaign*.cs")),
         root / "native" / "assets" / "unity-freeplay-environment.json",
         root / "native" / "assets" / "unity-freeplay-maps.json",
@@ -326,22 +330,13 @@ def apply_source_campaign_starting_positions(scene: dict) -> None:
     homes = [None, None]
     homes[player_side - 1] = source_map.get("player_home")
     homes[ai_side - 1] = source_map.get("ai_home")
-    captured_homes = scene.get("starting_positions")
     for option_name, side in (("UserStartingPosition", player_side),
                               ("AIStartingPosition", ai_side)):
         option = source_level[option_name]
         point = [option["x"], option["y"]]
-        # Titania II's setup moves the saved human squad after Level.Setup;
-        # its resulting position is produced by the native source staging pass.
-        if mission_id == 8 and option_name == "UserStartingPosition":
-            if (not isinstance(captured_homes, list) or len(captured_homes) != 2 or
-                    not isinstance(captured_homes[side - 1], dict)):
-                raise ValueError("Original Titania II has no captured source deployment anchor")
-            homes[side - 1] = [
-                captured_homes[side - 1].get("x"),
-                captured_homes[side - 1].get("y"),
-            ]
-            continue
+        # Titania II's source setup stages the final living fleet around its
+        # planet after deployment. Keep the map/LevelOptions home here; the
+        # native staging pass applies the script-authored final placement.
         if point != [0, 0]:
             homes[side - 1] = point
     if (any(not isinstance(home, list) or len(home) != 2 or
