@@ -332,6 +332,10 @@ def author_collection(source_manifest: Path, destination: Path,
             campaign_save_directory / "campaign_saved_squads_data.json",
             campaign_save_directory / "campaign_fleet_data.json",
         ]
+        for filename in ("user_progress.json", "starting-settings.json"):
+            optional_source = campaign_save_directory / filename
+            if optional_source.exists():
+                campaign_save_sources.append(optional_source)
         if campaign_save_sql_source is not None:
             campaign_save_sources.append(campaign_save_sql_source)
         export_manifest = campaign_save_directory / "bees-unity-export.json"

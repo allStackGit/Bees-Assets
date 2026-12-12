@@ -294,9 +294,12 @@ def campaign_database_roster(scene: dict, save_directory: Path) -> list[dict]:
         raise ValueError("Campaign save source must be a directory")
     squad_path = directory / "campaign_saved_squads_data.json"
     fleet_path = directory / "campaign_fleet_data.json"
+    starting_settings_path = directory / "starting-settings.json"
     manifest_path = directory / "bees-unity-export.json"
     progress_path = directory / "user_progress.json"
     paths = [squad_path, fleet_path]
+    if starting_settings_path.exists():
+        paths.append(starting_settings_path)
     if progress_path.exists():
         paths.append(progress_path)
     if manifest_path.exists():
@@ -318,6 +321,9 @@ def campaign_database_roster(scene: dict, save_directory: Path) -> list[dict]:
     fleet = json.loads(payloads[fleet_path].decode("utf-8-sig"))
     progress = (json.loads(payloads[progress_path].decode("utf-8-sig"))
                 if progress_path in payloads else None)
+    if starting_settings_path in payloads and not isinstance(
+            json.loads(payloads[starting_settings_path].decode("utf-8-sig")), dict):
+        raise ValueError("Campaign starting settings must be a JSON object")
     if (not isinstance(squads, list) or not isinstance(fleet, list) or
             (progress is not None and not isinstance(progress, dict))):
         raise ValueError("Campaign saved squads, fleet or progress data is malformed")
@@ -332,7 +338,7 @@ def campaign_database_roster(scene: dict, save_directory: Path) -> list[dict]:
                 not isinstance(manifest.get("files_sha256"), dict)):
             raise ValueError("Campaign save manifest is not a Unity save export")
         hashes = manifest["files_sha256"]
-        for path in (squad_path, fleet_path, progress_path):
+        for path in (squad_path, fleet_path, starting_settings_path, progress_path):
             if path not in payloads:
                 continue
             expected = hashes.get(path.name)
@@ -2639,6 +2645,9 @@ def author(output: Path, source_path: Path, matrix_path: Path,
         progress_file = campaign_save_directory / "user_progress.json"
         if progress_file.exists():
             campaign_save_files.append(progress_file)
+        starting_settings_file = campaign_save_directory / "starting-settings.json"
+        if starting_settings_file.exists():
+            campaign_save_files.append(starting_settings_file)
         manifest = campaign_save_directory / "bees-unity-export.json"
         if manifest.exists():
             campaign_save_files.append(manifest)

@@ -28,12 +28,14 @@ EXPORT_FILES = {
     "campaign_fleet_data.json": 16 * 1024 * 1024,
     "campaign_saved_squads_data.json": 16 * 1024 * 1024,
     "campaign_levels_data.json": 16 * 1024 * 1024,
+    "starting-settings.json": 64 * 1024,
     "challenge_fleet_data.json": 16 * 1024 * 1024,
     "challenge_saved_squads_data.json": 16 * 1024 * 1024,
     "challenge_levels_data.json": 16 * 1024 * 1024,
 }
 SQL_FILENAMES = {Path(name).stem for name in EXPORT_FILES}
 SHARED_LEVEL_FILES = {"campaign_levels_data", "challenge_levels_data"}
+GLOBAL_SETTINGS_FILES = {"starting-settings"}
 INSERT_HEADER = re.compile(
     r"INSERT\s+INTO\s+`stored_user_data`\s*\((.*?)\)\s*VALUES\s*",
     re.IGNORECASE | re.DOTALL,
@@ -175,11 +177,16 @@ def read_user_rows(path: Path, requested_user: int, shared_user: int) -> dict[st
             filename = row.get("filename", "")
             if filename not in SQL_FILENAMES:
                 continue
-            if user_id not in (requested_user, shared_user):
-                continue
-            if user_id == shared_user and user_id != requested_user and filename not in SHARED_LEVEL_FILES:
-                continue
-            rank = 2 if user_id == requested_user else 1
+            if filename in GLOBAL_SETTINGS_FILES:
+                if user_id != 0:
+                    continue
+                rank = 2
+            else:
+                if user_id not in (requested_user, shared_user):
+                    continue
+                if user_id == shared_user and user_id != requested_user and filename not in SHARED_LEVEL_FILES:
+                    continue
+                rank = 2 if user_id == requested_user else 1
             edited = row.get("edited_date", "")
             try:
                 row_id = int(row.get("ID", "0"))
@@ -199,6 +206,8 @@ def write_bundle(output: Path, rows: dict[str, str]) -> None:
     for filename, limit in EXPORT_FILES.items():
         stem = Path(filename).stem
         if stem not in rows:
+            if filename == "starting-settings.json":
+                continue
             raise ValueError(f"dump does not contain required save data {stem!r}")
         contents = rows[stem]
         try:
