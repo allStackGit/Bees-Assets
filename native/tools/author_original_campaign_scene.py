@@ -322,9 +322,11 @@ def uranus_three_barge_squad(save_directory: Path, scene: dict) -> dict:
                 float(ship_offset.group(2)) * evaluate(y) * 1.5]
                for x, y in formation[:3]]
 
-    progress = json.loads(
-        (save_directory / "user_progress.json").read_text(encoding="utf-8-sig"),
-    )
+    progress = scene.get("_source_campaign_progress")
+    if not isinstance(progress, dict):
+        progress = json.loads(
+            (save_directory / "user_progress.json").read_text(encoding="utf-8-sig"),
+        )
     frontier = progress.get("FleetId") if isinstance(progress, dict) else None
     saved_frontier = progress.get("SavedSquadId") if isinstance(progress, dict) else None
     number = progress.get("HumanCampaignSavedSquadNumber") if isinstance(progress, dict) else None

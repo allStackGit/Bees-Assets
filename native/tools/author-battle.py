@@ -803,6 +803,7 @@ def author(args) -> tuple[dict, dict, dict]:
     run["fragment_spawn"]["half_map_extents"] = extents
     if set(scene.get("layout", {})) - {
         "add_static_boxes", "add_static_polygons", "add_static_circles", "add_map_borders",
+        "add_fire_tanks",
     }:
         raise ValueError("source layout contains squad-relative changes that cannot be safely cloned")
     if not math.isfinite(args.spacing) or args.spacing < 12:

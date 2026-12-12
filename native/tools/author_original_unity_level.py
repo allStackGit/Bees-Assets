@@ -900,7 +900,7 @@ def campaign_database_roster(scene: dict, save_directory: Path) -> list[dict]:
                       if isinstance(targeting_context, dict) else None)
     mission_id = scene.get("source_level_options_id")
     first_run_campaign = (
-        not squads and type(mission_id) is int and 0 <= mission_id <= 3 and
+        not squads and type(mission_id) is int and 0 <= mission_id <= 11 and
         (progress is None or (
             isinstance(progress, dict) and
             progress.get("HasStartedHumanCampaign") is False and
@@ -1077,6 +1077,12 @@ def campaign_database_roster(scene: dict, save_directory: Path) -> list[dict]:
                     not isinstance(members, list) or
                     signature(members) != signature(source_members)):
                 raise ValueError("Campaign DB and source Level disagree on saved-squad state")
+    if isinstance(progress, dict):
+        scene["_source_campaign_progress"] = {
+            key: progress.get(key) for key in (
+                "FleetId", "SavedSquadId", "HumanCampaignSavedSquadNumber",
+            )
+        }
     return roster
 
 
