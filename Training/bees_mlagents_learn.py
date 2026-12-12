@@ -1180,22 +1180,24 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
             # pass completes. Keep the old path for mixed/local policies
             # and terminal-only frames; those still need collector actions.
             from bees_arena_shared_actions import early_release_available
-            early = (slots is not None and not sent and all(remaining.values())
+            unsent = [slot for slot in idle_workers if slot_key(slot) not in sent]
+            early = (slots is not None and bool(unsent)
+                     and all(remaining[slot_key(slot)] for slot in unsent)
                      and len(shared_batches)==len(behavior_entries)
                      and early_release_available()
                      and all(getattr(slot.worker, "action_memory", None) is not None
                              and sum(bool(len(pair[0])) for pair in
                                      slot.previous_step.current_all_step_result.values()) ==
                                  remaining[slot_key(slot)]
-                             for slot in idle_workers)
+                             for slot in unsent)
                      and all(sum(target[4]-target[3] for target in getattr(
                                  steps,"_bees_shared_action_targets",()))==len(steps)
                              for _,_,steps,_ in cohorts))
             grants = {}
             if early:
                 boundaries = {(slot.worker.action_memory.path.name,slot.arena):slot.boundary
-                              for slot in idle_workers}
-                for slot in idle_workers:
+                              for slot in unsent}
+                for slot in unsent:
                     grants.setdefault(slot.worker, []).append((slot,slot.arm_actions()))
                 for _,_,steps,_ in cohorts:
                     steps._bees_early_action_targets = tuple(
@@ -1219,6 +1221,10 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                     for slot,_ in members:
                         slot.early_pending = True
                         slot.waiting = True
+                    if getattr(player,"mapped_control",False):
+                        # arm_actions published directly to the mapped header.
+                        # This player has no communicator STEP obligation.
+                        continue
                     try:
                         player.send_arena_actions([packet for _,packet in members])
                     except UnityCommunicationException as exc:

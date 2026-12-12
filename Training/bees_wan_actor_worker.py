@@ -2737,7 +2737,7 @@ def run_local_inference_owner(directory: Path) -> int:
             add_stage(work_coalesced_requests=appended_requests,
                       work_coalesced_agents=appended_agents)
 
-    def dispatch_once():
+    def dispatch_once(*, prepare=True):
         while retire_wave():
             pass
         for future,(key,group,slot) in tuple(preparing.items()):
@@ -2814,7 +2814,7 @@ def run_local_inference_owner(directory: Path) -> int:
         used_slots={item[6] for item in active.values()}
         used_slots.update(item[2] for item in preparing.values())
         used_slots.update(item[2] for item in ready)
-        while (work and not capture_waiting
+        while (prepare and work and not capture_waiting
                and len(preparing)+len(ready)<preparation_width):
             slot=next((i for i in range(len(input_slots)) if i not in used_slots),None)
             if slot is None:
@@ -2887,7 +2887,12 @@ def run_local_inference_owner(directory: Path) -> int:
                             graph_cache.renew_curriculum()
                     close_primary_lease()
                     publish_statistics(time.monotonic(),memory_changed=True)
-            capture_waiting=dispatch_once() if (work or preparing or ready) else False
+            # Launch finished host plans first, then admit already waiting
+            # requests before freezing more cohorts. This is not a timed
+            # gather: an empty queue immediately starts preparation below.
+            can_admit=(not overflow and carried_item is None and not pending_empty()
+                       and bool(work) and len(preparing)+len(ready)<preparation_width)
+            capture_waiting=dispatch_once(prepare=not can_admit) if (work or preparing or ready) else False
             staged=bool(work or preparing or ready)
             # At an idle dispatch boundary all host plans and GPU transfers
             # have retired. Reap every lane, including idle preparation
@@ -2921,6 +2926,8 @@ def run_local_inference_owner(directory: Path) -> int:
                            or queued_requests>=64 or queued_agents>=wave_target
                            or (overflow and (work or
                                len(preparing)+len(ready)>=preparation_width))):
+                if can_admit and not capture_waiting:
+                    capture_waiting=dispatch_once()
                 wait_dispatch(capture_waiting)
                 continue
             try:
@@ -2932,6 +2939,8 @@ def run_local_inference_owner(directory: Path) -> int:
                     first,carried_item = carried_item,None
             except queue.Empty:
                 if staged:
+                    if can_admit and not capture_waiting:
+                        capture_waiting=dispatch_once()
                     wait_dispatch(capture_waiting)
                     continue
                 while retire_wave():
@@ -2947,6 +2956,8 @@ def run_local_inference_owner(directory: Path) -> int:
                 continue
             if staged and first[1][0]!="infer":
                 carried_item=first
+                if can_admit:
+                    dispatch_once()
                 continue
             # A policy bind, retirement or snapshot replacement cannot
             # change model storage until all earlier actions are delivered.
@@ -3305,6 +3316,8 @@ def run_local_inference_owner(directory: Path) -> int:
             # request keys until every associated device operation retires.
             grouped_keys.update(execution)
             queue_cohorts(execution)
+            if can_admit:
+                dispatch_once()
             now = time.monotonic()
             publish_statistics(now,memory_changed=shared_primary or overflow)
             if now - window_start >= 30:
