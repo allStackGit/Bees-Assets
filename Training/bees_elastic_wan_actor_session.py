@@ -1512,12 +1512,15 @@ class ElasticActorSession(worker.ActorSession):
                             best_count=retained,best_rate=None,rates={},
                             direction=1,sample=None,completion_seen=None,
                             other_topology=None,trial_started=None)
-            capacity["retry_at"]=now+1800+(self.actor_id%16)*10
+            # Initial independent screening is not a failed coupled probe.
+            # Continue the actual learner-throughput search promptly.
+            capacity["retry_at"]=now+60+(self.actor_id%16)*5
             print(f"[Bees remote capacity] local discovery finished: {reason}; "
                   f"choices={choices}",flush=True)
 
-        context=(state.get("control_epoch"),state.get("curriculum_stage"),
-                 state.get("curriculum_replay_probability"))
+        # Replay feedback probability changes continuously within a stage
+        # to maintain its configured mixture; it is not a stage transition.
+        context=(state.get("control_epoch"),state.get("curriculum_stage"))
         previous_context=capacity.get("local_context")
         capacity["local_context"]=context
         if previous_context is not None and previous_context!=context:
@@ -1770,7 +1773,9 @@ class ElasticActorSession(worker.ActorSession):
             started=capacity.pop("probe_started",None)
             delay=capacity.pop("probe_retry_delay",None)
             if delay is None:
-                delay=trial_retry_delay(1.,0.,now-started) if started is not None else 1800
+                # An interrupted comparison is not a measured zero-SPS
+                # candidate. Restore and retry a fresh baseline soon.
+                delay=60
             capacity.update(retry_at=now+delay,sample=None,peak_memory=0,
                             global_axis_index=next_index,global_best=None,best_rate=None,
                             direction=capacity.get("next_direction",1),other_topology=None,completion_seen=None,rates={})
@@ -1953,8 +1958,7 @@ class ElasticActorSession(worker.ActorSession):
             return
         others=tuple(sorted((str(key),value,tuple(profiles[str(key)]),revisions[str(key)])
                             for key,value in registered.items() if str(key)!=str(self.actor_id)))
-        context=(state.get("control_epoch"),state.get("curriculum_stage"),
-                 state.get("curriculum_replay_probability"),others)
+        context=(state.get("control_epoch"),state.get("curriculum_stage"),others)
         if capacity["other_topology"] is None:
             if self._group_capacity and capacity.get("memory_topology") != others:
                 capacity["memory"].clear()

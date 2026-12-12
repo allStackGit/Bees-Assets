@@ -630,13 +630,14 @@ class ElasticWanBroker(base.WanActorBroker):
         ]
         self._pending_experience_limit = 2 * max(buffer_sizes, default=16384)
         self._curriculum_window_size = max(buffer_sizes, default=16384)
-        # Retain a bounded working reservoir, not every available RAM byte.
-        # Gradually withhold new simulator work between one and two PPO
-        # buffers. Keep a full update in reserve without letting additional
-        # accepted trajectories age across several policy publications.
-        # Already-issued decisions and admitted uploads still finish.
+        # Keep a bounded working reservoir. Do not park a fraction of
+        # every machine while it is still filling: slow producers and small
+        # actor groups otherwise lose entire Unity players for a policy cycle.
+        # Pause only at the high-water mark and resume with a full update
+        # still in reserve. Actual memory/FD admission remains independent.
         self._pool_supply_target_steps = 2 * self._curriculum_window_size
         self._pool_supply_resume_steps = self._curriculum_window_size
+        self._pool_supply_paused = False
         self._pool_memory = None
         self._pool_fd_capacity = 0
         self._pool_handoff_target_steps = max(8192, min(65536, self._curriculum_window_size//4))
@@ -1443,11 +1444,11 @@ class ElasticWanBroker(base.WanActorBroker):
         if self._pool_memory is None:
             return 4
         _, queued, _ = self._trajectory_batches.usage()
-        remaining = self._pool_supply_target_steps-queued
-        span = self._pool_supply_target_steps-self._pool_supply_resume_steps
-        # Round up so at least a fraction of workers may run below the
-        # hard high-water limit. No binary pause/resume hysteresis.
-        return max(0,min(4,(4*remaining+span-1)//span))
+        if queued >= self._pool_supply_target_steps:
+            self._pool_supply_paused = True
+        elif queued <= self._pool_supply_resume_steps:
+            self._pool_supply_paused = False
+        return 0 if self._pool_supply_paused else 4
 
     def _pool_metrics_locked(self):
         if self._pool_memory is None:

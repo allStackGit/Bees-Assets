@@ -26,6 +26,10 @@ def trial_retry_delay(reference, candidate, seconds, overhead=60):
     Charge transition/warmup separately. This is an opportunity-cost estimate,
     not a guaranteed global bound across independently scheduled workers.
     """
+    if reference > 0 and candidate >= reference * (1 + MIN_GAIN):
+        # The new incumbent pays back the transition rather than losing
+        # throughput. Continue climbing instead of waiting over an hour.
+        return 60
     loss = max(0., 1-candidate/reference) if reference > 0 else 1.
     return max(MIN_RETRY_SECONDS, (max(0.,seconds)*loss+overhead)/EXPLORATION_FRACTION)
 

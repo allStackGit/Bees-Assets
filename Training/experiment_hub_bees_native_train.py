@@ -2249,7 +2249,6 @@ def main():
                     "rates":{},"reason":None,"external_topology":None,
                     "curriculum_stage":None,
                     "next_direction":1,"probe_started":None,"restore_count":None,
-                    "baseline_only":False,
                     "telemetry_lost_at":None,"telemetry_retry_at":0.0,
                     "bootstrap_done":False,"bootstrap_sample":None,
                     "bootstrap_rates":{},"bootstrap_finished":False,
@@ -2615,7 +2614,6 @@ def main():
             restore=state["best_count"] if state["probe_started"] is not None else state["restore_count"]
             state.update(telemetry_lost_at=None,telemetry_retry_at=0.0,
                          restore_count=restore,probe_started=None,
-                         baseline_only=state["bootstrap_done"],
                          baseline=None,settled=False,best_rate=None,best_count=None,
                          rates={},direction=1,trial_started=None,deadline=now+30,reason=None,
                          bootstrap_sample=None,bootstrap_rates={},bootstrap_rate_windows={},bootstrap_finished=False)
@@ -3076,10 +3074,6 @@ def main():
         rates[count]=rate
         best_count=qualified_population(rates)
         state.update(best_rate=rates[best_count],best_count=best_count,trial_started=None)
-        if state["baseline_only"]:
-            state.update(baseline_only=False,settled=True,retry_at=now+1800,
-                         reason="remeasured incumbent after context change")
-            return
         if candidate:
             duration=max(elapsed,now-(state["probe_started"] or now))
             delay=trial_retry_delay(reference,rate,elapsed,
@@ -3412,7 +3406,6 @@ def main():
             restore=(adaptive_state["best_count"] if adaptive_state["probe_started"] is not None
                      else adaptive_state["restore_count"])
             adaptive_state.update(external_topology=remote_topology,curriculum_stage=stage,
-                baseline_only=known and adaptive_state["bootstrap_done"],
                 restore_count=restore,probe_started=None,
                 settled=False,
                 best_rate=None,best_count=None,rates={},baseline=None,
@@ -3469,7 +3462,7 @@ def main():
             # The previous environment optimum was measured with a different
             # GPU assignment. Re-open population search at the retained route.
             adaptive_state.update(settled=False,best_rate=None,best_count=None,
-                                  baseline_only=True,probe_started=None,
+                                  probe_started=None,
                                   baseline=None,direction=1,trial_started=None,deadline=now+30,rates={},reason=None,
                                   measured_route=gpu_trial["best_count"])
             due_env=True

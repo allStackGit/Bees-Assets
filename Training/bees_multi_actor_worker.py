@@ -362,13 +362,13 @@ def run_group(args: Any) -> int:
         if baseline is not None:
             elapsed=max(0,time.monotonic()-probe.get("candidate_started",time.monotonic()))
             measured=candidate["seconds"] if candidate is not None else elapsed
-            rate=candidate["optimizer"] if candidate is not None else 0.
-            delay=trial_retry_delay(baseline["optimizer"],rate,measured,
-                                   overhead=max(60,elapsed-measured))
+            delay=(trial_retry_delay(baseline["optimizer"],candidate["optimizer"],measured,
+                                     overhead=max(60,elapsed-measured))
+                   if candidate is not None else 60)
             sign=1 if probe["candidate"]>probe["original"] else -1
             probe_direction=sign if count==probe["candidate"] else -sign
         else:
-            delay=1800
+            delay=60
         probe = None
         probe_after = time.monotonic()+delay
         publish_layout(count, False)
