@@ -530,6 +530,44 @@ def _campaign_simulate_pluto2_completion(
     return squads, fleet
 
 
+def _campaign_simulate_pluto3_completion(
+    fleet: list[dict], progress: dict,
+) -> list[dict]:
+    """Apply Pluto III's fixed FleetShip rewards before Pluto IV."""
+    root = Path(__file__).resolve().parents[2]
+    source = (root / "Scripts/Levels/Level.Campaign.Endings.cs").read_text(
+        encoding="utf-8-sig",
+    )
+    match = re.search(r"public\s+void\s+Pluto3Ending\s*\([^)]*\)\s*\{", source)
+    if match is None:
+        raise ValueError("Unity Pluto III completion method is unavailable")
+    method = _csharp_block_text(source, source.find("{", match.start(), match.end()))
+    added = [(name, int(count)) for name, count in re.findall(
+        r"CurrentShips\.AddShipsToFleet\(ConfigData\.ShipTypes\.(\w+),\s*(\d+)\)",
+        method,
+    )]
+    if added != [("Frigate", 2), ("Dreadnought", 1)]:
+        raise ValueError("Unity Pluto III completion rewards changed")
+    types = _source_ship_type_values()
+    frontier = progress.get("FleetId")
+    fleet_ids = [row.get("i") for row in fleet if isinstance(row, dict)]
+    if (not is_int(frontier, 0, (1 << 63) - 100) or
+            any(not is_int(value, -(1 << 63), (1 << 63) - 1)
+                for value in fleet_ids) or
+            len(fleet_ids) != len(set(fleet_ids)) or
+            (fleet_ids and frontier < max(fleet_ids))):
+        raise ValueError("Unity Pluto III FleetShip identity frontier is invalid")
+    next_id = frontier + 1
+    for name, count in added:
+        if name not in types:
+            raise ValueError(f"Unity Pluto III completion names unknown ship type {name}")
+        for _ in range(count):
+            fleet.append({"i": next_id, "t": types[name], "d": 0})
+            next_id += 1
+    progress["FleetId"] = next_id - 1
+    return fleet
+
+
 def _source_gunship_pair_offsets(gameplay: str) -> list[list[float]]:
     """Resolve the two small-ship formation positions from Unity source."""
     ship_offset = re.search(
@@ -794,7 +832,7 @@ def campaign_database_roster(scene: dict, save_directory: Path) -> list[dict]:
     targeting_side = (targeting_context.get("user_side")
                       if isinstance(targeting_context, dict) else None)
     mission_id = scene.get("source_level_options_id")
-    if (not squads and type(mission_id) is int and 0 <= mission_id <= 2 and
+    if (not squads and type(mission_id) is int and 0 <= mission_id <= 3 and
             isinstance(progress, dict) and
             progress.get("HasStartedHumanCampaign") is False and
             progress.get("CurrentHumanCampaignLevel") == 0 and
@@ -814,6 +852,8 @@ def campaign_database_roster(scene: dict, save_directory: Path) -> list[dict]:
             squads, fleet = _campaign_simulate_pluto2_completion(
                 squads, fleet, progress, player_side,
             )
+        if mission_id >= 3:
+            fleet = _campaign_simulate_pluto3_completion(fleet, progress)
     fleet_by_id = {ship["i"]: ship for ship in fleet}
 
     loaded_ids = {
