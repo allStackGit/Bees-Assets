@@ -4227,7 +4227,10 @@ class ExperimentHub {
         if(lease.evaluator_owner&&lease.status!=='released')
             throw Error('The independent evaluator owns this reservation until its container exits.');
         if(lease.status!=='released') {
-            this.releaseIn(next,lease);
+            const job=next.jobs.find(item=>item.id===lease.job_id);
+            if(job?.project_id==='bees_rollout'&&job.status==='waiting_adapter')
+                this.cancelUnstartedJob(next,job,now());
+            else this.releaseIn(next,lease);
             this.commit(next);
         }
         this.leaseReceipts.delete(lease.id);
@@ -4367,7 +4370,7 @@ class ExperimentHub {
             const job=next.jobs.find(j=>j.id===move.job_id);
             if(!job||job.adapter!=='unconfigured'||job.status!=='waiting_adapter'||job.dispatch_id)
                 throw Error('Only an unstarted non-Bees job claim can move.');
-            if(job.resource_bundle||job.distributed_rollout_managed===true||
+            if(job.resource_bundle||job.project_id==='bees_rollout'||job.distributed_rollout_managed===true||
                 job.project_id==='tinybrains_rollout'&&next.jobs.some(parent=>
                     parent.id===job.frozen_parameters?.learner_job_id&&
                     parent.distributed_rollout_managed===true))

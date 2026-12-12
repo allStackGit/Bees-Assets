@@ -124,7 +124,7 @@ class ElasticActorSession(worker.ActorSession):
             "limit": limit, "next_poll": 0.0, "retry_at": 0.0,
             "granted": False, "sample": None, "best_rate": None,
             "best_count": int(self.env_count), "direction": 1,
-            "start_count": int(self.env_count), "deadline": 0.0,
+            "deadline": 0.0,
             "memory": {}, "memory_bytes": None, "peak_memory": 0,
             "other_topology": None, "completion_seen": None,"rates":{},
             "local_discovery": self._parallel_supply or not self._group_capacity,
@@ -1623,6 +1623,11 @@ class ElasticActorSession(worker.ActorSession):
             backlog = self._upload_pending>active
         signature = (state.get("control_epoch"),state.get("learning_team_epoch"),
                      state.get("topology_epoch"),active)
+        if trial is not None and signature[:3]!=trial[2]:
+            self._active_upload_workers=trial[0]
+            self._fixed_upload_trial=self._fixed_upload_sample=None
+            self._fixed_upload_retry=now+120
+            return
         previous = self._fixed_upload_sample
         if previous is None or previous[0]!=signature or now-previous[1]>90:
             self._fixed_upload_sample = (signature,now,accepted,backlog)
@@ -1640,7 +1645,7 @@ class ElasticActorSession(worker.ActorSession):
             else:
                 self._fixed_upload_retry = now+30
             self._fixed_upload_sample = None
-        elif not backlog and not previous[3] and active>1:
+        elif now>=self._fixed_upload_retry and not backlog and not previous[3] and active>1:
             # Unused lanes do not need to consume CPU budget or memory.
             self._active_upload_workers = active-1
             self._fixed_upload_sample = None

@@ -380,7 +380,7 @@ class WindowsSupervisor {
         if(!this.crypto.timingSafeEqual(Buffer.from(expected,'hex'),
             Buffer.from(reply.receipt_hmac,'hex')))
             throw Error('Windows owner terminal receipt authentication failed.');
-        return {state:reply.state,active:false,owner_verified:true,exit_code:reply.exit_code,...counters};
+        return {state:reply.state,active:false,owner_verified:true,terminal_receipt_verified:true,exit_code:reply.exit_code,...counters};
     }
     verifyReply(record,report) {
         // Match .NET Math.Round's midpoint-to-even rule used by the
@@ -405,7 +405,7 @@ class WindowsSupervisor {
         const cpuSeconds=Number.isFinite(report.cpu_time_seconds)&&
             report.cpu_time_seconds>=0&&report.cpu_time_seconds<=1e12
             ?report.cpu_time_seconds:null;
-        return {state:report.state,active:report.active,
+        return {state:report.state,active:report.active,owner_verified:true,
             exit_code:terminal.has(report.state)&&exitCode!==null&&exitCode<=4294967295?exitCode:null,
             cpu_time_ns:integer('cpu_time_ns'),
             cpu_time_seconds:cpuSeconds,
@@ -475,7 +475,7 @@ class WindowsSupervisor {
             if(observation.active)state='stop_requested';
             else if(terminal.has(state)) {
                 if(!checkpointStop&&state!=='failed')state='stopped';
-                else if(!observation.owner_verified)state='stop_requested';
+                else if(!observation.terminal_receipt_verified)state='stop_requested';
                 else state=state==='finished'?'stopped':'failed';
             }
         }
@@ -488,7 +488,7 @@ class WindowsSupervisor {
                 x.job_id===jobId?updated:x));
         return {state,active:observation.active,
             checkpoint_stop_verified:checkpointStop&&state==='stopped'&&
-                observation.owner_verified===true&&observation.exit_code===0,
+                observation.terminal_receipt_verified===true&&observation.exit_code===0,
             diagnostic:updated.diagnostic,
             cpu_time_ns:observation.cpu_time_ns??null,
             // Keep the owner's verified decimal-seconds counter when the
