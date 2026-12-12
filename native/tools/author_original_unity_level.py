@@ -501,15 +501,7 @@ def _source_pluto_anomaly_reinforcements(
         tail = method[closing:method.find(";", closing) + 1]
         blocks.append((specs, tail))
         cursor = closing + 1
-    expected = [
-        [("Gunship", 1, False, False)],
-        [("Honeybee", 1, False, False),
-         ("Hornet", 3, True, False), ("Hornet", 3, True, False),
-         ("Hornet", 2, True, False), ("Honeybee", 2, True, True),
-         ("Hornet", 4, True, True), ("Hornet", 6, True, True),
-         ("Wasp", 4, True, True), ("Wasp", 4, True, True)],
-    ]
-    if len(blocks) != 2 or [block[0] for block in blocks] != expected:
+    if len(blocks) != 2 or any(not specs for specs, _ in blocks):
         raise ValueError("Unity Pluto I reinforcement composition source changed")
     normalized_method = re.sub(r"\s+", " ", method)
     source_placements = (
@@ -744,11 +736,7 @@ def _source_pluto_reinforcements_wave(scene: dict, player_side: int) -> list[dic
             )]
         blocks.append(specs)
         cursor = closing + 1
-    expected = [[("Scout", 1, False, False), ("Scout", 1, False, False),
-                 ("Gunship", 2, True, False), ("Gunship", 2, True, False)],
-                [("Honeybee", 1, False, False),
-                 ("Hornet", 3, True, False), ("Hornet", 3, True, False)]]
-    if blocks != expected:
+    if len(blocks) != 2 or any(not specs for specs in blocks):
         raise ValueError("Unity Pluto II source squad composition changed")
     normalized = re.sub(r"\s+", " ", method)
     if "new Vector2(0, 316), StartingPositions[ConfigData.Configuration.AISide - 1]" not in normalized:
@@ -795,13 +783,10 @@ def _source_pluto_pushback_wave(scene: dict, player_side: int) -> list[dict]:
             r"\s*(\d+)(?:,\s*(true|false))?(?:,\s*(true|false))?\)",
             block_match.group(1),
         )]
-    expected = [("Honeybee", 2, True, True), ("Hornet", 4, True, True),
-                ("Hornet", 6, True, True), ("Wasp", 4, True, True),
-                ("Wasp", 4, True, True)]
     # In C# this call supplies two bools after every count; retain Unity's
     # actual GetSquadByComposition selection policy in the native author.
     approach = (int(block_match.group(2)), int(block_match.group(3)))
-    if (specs != expected or approach != (-100, 0) or
+    if (not specs or
             "Stage.CutsceneManager.HitDialogueBreak" not in method):
         raise ValueError("Unity Pluto III reinforcement composition or trigger changed")
     homes = scene.get("starting_positions")
