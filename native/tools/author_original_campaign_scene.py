@@ -26,6 +26,7 @@ from author_original_unity_level import (
     _source_pluto_reinforcements_starting_squads,
     _source_saved_squad_selection,
     _source_ship_type_values,
+    _source_uranus_offensive_groups,
     campaign_database_roster,
     source_campaign_level_contract,
 )
@@ -314,6 +315,27 @@ def author_human_campaign_fleet(output: Path, source_run: Path, seed: int,
     types = _source_ship_type_values()
     counts_by_type: dict[int, int] = {}
     positions_by_type: dict[int, list[list[float]]] = {}
+    source_enemy_groups = source_context.get("source_uranus_offensive_groups", [])
+    enemy_counts_by_type: dict[int, int] = {}
+    enemy_positions_by_type: dict[int, list[list[float]]] = {}
+    source_roster = {row["saved_squad_id"]: row
+                     for row in source_context.get("saved_squad_roster", [])}
+    for group in source_enemy_groups:
+        for saved_id in group["saved_squad_ids"]:
+            saved = source_roster.get(saved_id)
+            if saved is None or saved["side"] != 3 - source_context["human_side"]:
+                raise ValueError("Uranus I source Bee group is absent from its saved roster")
+            living = [member for member in saved["ships"]
+                      if member["is_dead"] is False]
+            if not living or len({member["ship_type"] for member in living}) != 1:
+                raise ValueError("Uranus I source Bee groups must be living homogeneous squads")
+            for member in living:
+                kind = member["ship_type"]
+                enemy_counts_by_type[kind] = enemy_counts_by_type.get(kind, 0) + 1
+                enemy_positions_by_type.setdefault(kind, []).append([
+                    group["spawn"][axis] + member["offset"][axis]
+                    for axis in (0, 1)
+                ])
     titanian_centers = None
     if mission["id"] == 8:
         maps = json.loads(MAPS.read_text(encoding="utf-8"))
@@ -367,6 +389,9 @@ def author_human_campaign_fleet(output: Path, source_run: Path, seed: int,
 
     requested = [
         f"{kind}:{count}" for kind, count in counts_by_type.items()
+    ]
+    enemy_requested = [
+        f"{kind}:{count}" for kind, count in enemy_counts_by_type.items()
     ]
     challenge = load_script(
         f"bees_campaign_map_author_{mission['id']}", "author-challenge.py",
@@ -432,11 +457,14 @@ def author_human_campaign_fleet(output: Path, source_run: Path, seed: int,
         map_scene_path.write_text(json.dumps(map_scene), encoding="utf-8")
         hull_scene_path.write_text(json.dumps(hull_catalog), encoding="utf-8")
         human_side = source_context["human_side"]
+        bee_request = (",".join(requested) if human_side == 1 else
+                       ",".join(enemy_requested) if source_enemy_groups else
+                       f"{types['Honeybee']}:1")
+        human_request = (",".join(requested) if human_side == 2 else
+                         f"{types['Gunship']}:1")
         arguments = [
-            str(output), "--bees", ",".join(requested) if human_side == 1
-            else f"{types['Honeybee']}:1",
-            "--humans", ",".join(requested) if human_side == 2
-            else f"{types['Gunship']}:1",
+            str(output), "--bees", bee_request,
+            "--humans", human_request,
             "--control", "humans",
             "--host-side", str(source_context["human_side"]),
             "--title", mission["name"], "--map-background", map_scene["map_background"],
@@ -457,7 +485,7 @@ def author_human_campaign_fleet(output: Path, source_run: Path, seed: int,
                 str(evacuation_duration),
             ])
         args = battle.battle_parser().parse_args(arguments)
-        args.bees = args.bees if human_side == 1 else []
+        args.bees = args.bees if human_side == 1 or source_enemy_groups else []
         args.humans = args.humans if human_side == 2 else []
         args.allow_campaign_empty_side = True
         args.ship_identity_base = 1_000_000
@@ -466,6 +494,8 @@ def author_human_campaign_fleet(output: Path, source_run: Path, seed: int,
         args.authored_ship_positions = {
             source_context["human_side"]: positions_by_type,
         }
+        if source_enemy_groups:
+            args.authored_ship_positions[3 - human_side] = enemy_positions_by_type
         if mining_positions:
             args.mining_asteroids = mining_positions
         scene, _, _ = battle.author(args)
@@ -481,6 +511,9 @@ def author_human_campaign_fleet(output: Path, source_run: Path, seed: int,
         # The source missions run the Bee HiveMind for their reinforcement
         # fleets; native campaign scenes must activate that same controller.
         scene["activate_hivemind"] = True
+    elif mission["id"] == 9:
+        # Uranus I starts the HiveMind only after the Carrier briefing gate.
+        scene["activate_hivemind"] = False
 
     remaining_by_type = {
         kind: [ship for ship in sorted(scene["ships"], key=lambda row: row["entity_id"])
@@ -490,7 +523,10 @@ def author_human_campaign_fleet(output: Path, source_run: Path, seed: int,
     }
     authored = [squad for squad in scene["squads"]
                 if squad["side"] == source_context["human_side"]]
-    if sum(len(rows) for rows in remaining_by_type.values()) != len(scene["ships"]):
+    if sum(len(rows) for rows in remaining_by_type.values()) + sum(
+            1 for ship in scene["ships"]
+            if ship["side"] == 3 - source_context["human_side"]
+    ) != len(scene["ships"]):
         raise ValueError("native campaign fleet author created an unexpected opposing ship")
     objective_ship = None
     objective_squad = None
@@ -565,6 +601,61 @@ def author_human_campaign_fleet(output: Path, source_run: Path, seed: int,
         objective_ship.pop("fleet_ship_id", None)
         objective_ship["user_controlled"] = False
         output_squads.append(objective_squad)
+    if source_enemy_groups:
+        enemy_side = 3 - source_context["human_side"]
+        enemy_by_type = {
+            kind: [ship for ship in sorted(scene["ships"],
+                                            key=lambda row: row["entity_id"])
+                   if ship["side"] == enemy_side and ship["ship_type"] == kind]
+            for kind in enemy_counts_by_type
+        }
+        enemy_templates = [squad for squad in scene["squads"]
+                           if squad["side"] == enemy_side]
+        if not enemy_templates:
+            raise ValueError("native Uranus I author created no Bee squad template")
+        next_squad_id = max((squad["item_id"] for squad in scene["squads"]),
+                            default=0) + 1
+        template = enemy_templates[0]
+        for group in source_enemy_groups:
+            for saved_id in group["saved_squad_ids"]:
+                saved = source_roster[saved_id]
+                members = [member for member in saved["ships"]
+                           if member["is_dead"] is False]
+                ships = []
+                for durable in members:
+                    kind = durable["ship_type"]
+                    if not enemy_by_type.get(kind):
+                        raise ValueError("native Uranus I Bee fleet differs from its source squads")
+                    ships.append(enemy_by_type[kind].pop(0))
+                squad = copy.deepcopy(template)
+                squad.update({
+                    "item_id": next_squad_id,
+                    "members": [ship["entity_id"] for ship in ships],
+                    "saved_squad_id": saved_id,
+                    "name": saved.get("name"),
+                    "shooting_strategy_id": source_shooting_strategy_id(
+                        saved["shooting_strategy"],
+                    ),
+                    "user_controlled": False,
+                    "can_accept_input": False,
+                    "cease_fire": saved["cease_fire"],
+                    "should_chase": saved["should_chase"],
+                })
+                next_squad_id += 1
+                if saved.get("has_custom_color"):
+                    color = saved["custom_color"]
+                    squad["custom_color_rgb"] = [
+                        max(0, min(255, round(color[axis] * 255)))
+                        for axis in ("r", "g", "b")
+                    ]
+                for ship, durable in zip(ships, members):
+                    ship["persistent_fleet"] = False
+                    ship.pop("fleet_ship_id", None)
+                    ship["user_controlled"] = False
+                    ship["formation_offset"] = list(durable["offset"])
+                output_squads.append(squad)
+        if any(enemy_by_type.values()):
+            raise ValueError("native Uranus I author left unassigned source Bee ships")
     scene["squads"] = output_squads
     scene["level_name"] = mission["name"]
     scene["music_location"] = scene["map_background"]
@@ -658,7 +749,7 @@ def campaign_inputs(save_directory: Path, map_index: int, mission_id: int = 0,
         )
         if len(selected_ids) != 4:
             raise ValueError("Unity Pluto II needs its two Scout and two Gunship squads in the save")
-    elif mission_id in (2, 3, 4, 5, 6, 7, 8):
+    elif mission_id in (2, 3, 4, 5, 6, 7, 8, 9):
         if selected_squad_ids is None:
             chosen = level_options.get("ChosenSquads")
             if isinstance(chosen, list):
@@ -678,7 +769,7 @@ def campaign_inputs(save_directory: Path, map_index: int, mission_id: int = 0,
         # native ID 1. CLI and LevelOptions values remain Unity database IDs.
         selected_ids = [saved_id + 1 for saved_id in selected_squad_ids]
     else:
-        raise ValueError("native campaign scene synthesis currently supports Pluto I–IV, Neptune I–III and Titania I–II")
+        raise ValueError("native campaign scene synthesis currently supports Pluto I–IV, Neptune I–III, Titania I–II and Uranus I")
     by_id = {row["saved_squad_id"]: row for row in roster}
     missing = [saved_id for saved_id in selected_ids if saved_id not in by_id]
     if missing:
@@ -706,6 +797,22 @@ def campaign_inputs(save_directory: Path, map_index: int, mission_id: int = 0,
                     "Unity Pluto II source roster changed: expected two Scouts "
                     "and two Gunship squads with their source member counts"
                 )
+    elif mission_id == 9:
+        for saved in selected:
+            living = [member for member in saved["ships"]
+                      if member["is_dead"] is False]
+            if saved["side"] != human_side or not living:
+                raise ValueError(
+                    "Unity Uranus I selected squads must be living Human campaign squads"
+                )
+        groups = _source_uranus_offensive_groups(scene)
+        selected_enemy = {saved_id for group in groups
+                          for saved_id in group["saved_squad_ids"]}
+        loaded_enemy = {saved_id for saved_id in selected_ids
+                        if by_id[saved_id]["side"] != human_side}
+        if loaded_enemy & selected_enemy:
+            raise ValueError("Uranus I source waves cannot reuse a selected loaded Bee squad")
+        scene["source_uranus_offensive_groups"] = groups
     else:
         for saved in selected:
             living = [member for member in saved["ships"] if member["is_dead"] is False]
@@ -835,6 +942,19 @@ def author_pluto_reinforcements(output: Path, save_directory: Path,
     )
 
 
+def author_uranus_offensive(output: Path, save_directory: Path,
+                            source_run: Path, seed: int,
+                            selected_squad_ids: list[int] | None):
+    catalog = load_original_campaign_catalog()
+    mission = catalog[9]
+    scene_context, _, selected = campaign_inputs(
+        save_directory, mission["map_index"], 9, selected_squad_ids,
+    )
+    return author_human_campaign_fleet(
+        output, source_run, seed, mission, scene_context, selected,
+    )
+
+
 def author_pluto_pushback(output: Path, save_directory: Path,
                           source_run: Path, seed: int,
                           selected_squad_ids: list[int] | None):
@@ -941,8 +1061,8 @@ def author_titania_minesweeper(output: Path, save_directory: Path,
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path, help="new native_game_schema scene JSON")
-    parser.add_argument("--mission-id", type=int, choices=(0, 1, 2, 3, 4, 5, 6, 7, 8), default=0,
-                        help="original source campaign mission (0–3: Pluto I–IV; 4–6: Neptune I–III; 7–8: Titania I–II)")
+    parser.add_argument("--mission-id", type=int, choices=(0, 1, 2, 3, 4, 5, 6, 7, 8, 9), default=0,
+                        help="original source campaign mission (0–3: Pluto I–IV; 4–6: Neptune I–III; 7–8: Titania I–II; 9: Uranus I)")
     saves = parser.add_mutually_exclusive_group(required=True)
     saves.add_argument("--save-directory", type=Path)
     saves.add_argument("--sql-dump", type=Path)
@@ -955,7 +1075,7 @@ def main():
     if (args.sql_dump is not None and (args.user_id is None or args.user_id <= 0)) or (
             args.save_directory is not None and args.user_id is not None):
         parser.error("--sql-dump requires --user-id; --user-id cannot accompany --save-directory")
-    if args.mission_id not in (2, 3, 4, 5, 6, 7, 8) and args.selected_squad_id is not None:
+    if args.mission_id not in (2, 3, 4, 5, 6, 7, 8, 9) and args.selected_squad_id is not None:
         parser.error("--selected-squad-id applies only to missions with a persisted selection")
     try:
         with tempfile.TemporaryDirectory(prefix="bees-campaign-save-") as temporary:
@@ -982,6 +1102,9 @@ def main():
                     output, directory, run, seed, args.selected_squad_id,
                 ),
                 7: lambda output, directory, run, seed: author_titania_minesweeper(
+                    output, directory, run, seed, args.selected_squad_id,
+                ),
+                9: lambda output, directory, run, seed: author_uranus_offensive(
                     output, directory, run, seed, args.selected_squad_id,
                 ),
             }[args.mission_id]

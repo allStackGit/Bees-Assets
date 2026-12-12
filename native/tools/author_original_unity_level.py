@@ -2093,6 +2093,77 @@ def _source_saved_squad_selection(
     return selected
 
 
+def _source_uranus_offensive_groups(scene: dict) -> list[dict]:
+    """Resolve Uranus I's three startup Bee deployments from Unity + save data."""
+    source_file = Path(__file__).resolve().parents[2] / \
+        "Scripts/Levels/Level.Campaign.Uranus1.cs"
+    source = source_file.read_text(encoding="utf-8-sig")
+    start = source.find("public void Uranus1OnTheOffensive()")
+    end = source.find("public void SelectedCarrierTrigger()", start)
+    if start < 0 or end < 0:
+        raise ValueError("Unity Uranus I setup method boundaries are unavailable")
+    method = source[start:end]
+    marker = "AddReinforcementSquads(new List<SavedSquad>()"
+    calls = []
+    cursor = 0
+    while (position := method.find(marker, cursor)) >= 0:
+        opening = method.find("{", position + len(marker))
+        depth = 0
+        closing = None
+        for offset in range(opening, len(method)):
+            depth += (method[offset] == "{") - (method[offset] == "}")
+            if depth == 0:
+                closing = offset
+                break
+        if closing is None:
+            raise ValueError("Unity Uranus I source squad list is malformed")
+        specs = [(name, int(count), fewer == "true", more == "true")
+            for name, count, fewer, more in re.findall(
+                r"GetSquadByComposition\(this,\s*ConfigData\.ShipTypes\.(\w+),"
+                r"\s*(\d+)(?:,\s*(true|false))?(?:,\s*(true|false))?\)",
+                method[opening + 1:closing],
+            )]
+        suffix = method[closing + 1:closing + 180]
+        point = re.search(
+            r"new Vector2\(\s*(-?\d+(?:\.\d+)?)\s*,\s*"
+            r"(-?\d+(?:\.\d+)?)\s*\)", suffix,
+        )
+        if not specs:
+            raise ValueError("Unity Uranus I source deployment route is unavailable")
+        spawn = ([float(point.group(1)), float(point.group(2))]
+                 if point is not None else
+                 [0.0, 0.0] if "Vector2.zero" in suffix else None)
+        if spawn is None:
+            raise ValueError("Unity Uranus I source deployment route is unavailable")
+        calls.append({"specs": specs,
+                      "spawn": spawn,
+                      "entry": [0.0, 0.0]})
+        cursor = closing + 1
+    expected = [
+        [("Wasp", 2, True, True), ("Hornet", 4, True, True)],
+        [("Wasp", 2, True, True), ("Leafcutter", 1, False, True),
+         ("Leafcutter", 1, False, True)],
+        [("Bumblebee", 1, False, False), ("YellowJacket", 4, True, True)],
+    ]
+    if [call["specs"] for call in calls] != expected or len(calls) != 3:
+        raise ValueError("Unity Uranus I source deployment compositions changed")
+    player_side = scene.get("targeting_context", {}).get("user_side")
+    if player_side not in (1, 2):
+        raise ValueError("Original Uranus I has no source player side")
+    used: set[int] = set()
+    for call in calls:
+        selected = _source_saved_squad_selection(
+            scene, 3 - player_side, call["specs"], used,
+        )
+        if len(selected) != len(call["specs"]):
+            raise ValueError(
+                "Original Uranus I save roster lacks a source-selected Bee squad"
+            )
+        used.update(selected)
+        call["saved_squad_ids"] = selected
+    return calls
+
+
 def _source_saved_squad_veterans(
     scene: dict, side: int, excluded: set[int] | None = None,
 ) -> list[int]:
