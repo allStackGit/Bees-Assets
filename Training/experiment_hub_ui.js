@@ -376,6 +376,71 @@ function hubWanHistoricalMachine(job,leases) {
     const machines=[...new Set(matches.map(l=>l.machine_id))];
     return machines.length===1?machines[0]:'';
 }
+// Presentation only: report existing authenticated update and runtime facts.
+// No new reservation or native execution prerequisites are introduced.
+function hubBeesReadiness(machine,state,hubUpdate) {
+    const releases=state.software_release_catalog;
+    const native=machine.design_catalog?.bees_native,actor=machine.design_catalog?.bees_rollout;
+    const local=Boolean(native),pin=native||actor;
+    const reports=state.machine_software?.[machine.id]||{};
+    const active=state.machine_active_software?.[machine.id]||{};
+    const requested=(state.machine_software_requests?.[machine.id]||[]).includes('bees')||
+        (machine.bootstrap_projects||[]).includes('bees');
+    if(!pin&&!requested&&!machine.installed_projects?.some(p=>p==='bees_native'||p==='bees_rollout'))return null;
+    const result=(level,reason)=>({level,reason});
+    if(machine.status!=='connected')return result('red','Offline or connection unverified');
+    if(!machine.local_executor_enabled)return result('red','Native execution unavailable');
+    if(machine.native_preflight_passed!==true)
+        return result('red',machine.native_preflight_reason||'Native preflight has not passed');
+    if(pin?.activation_status==='failed')
+        return result('red',pin.activation_issue||'Unity activation failed');
+    for(const component of ['worker','bees']) {
+        if(reports[component]?.status==='failed')
+            return result('red',reports[component].message||component+' update failed');
+        if(releases?.errors?.[component])
+            return result('red',component+' release: '+releases.errors[component]);
+    }
+    if(machine.software_update_blocked)return result('yellow','Software update in progress');
+    if(!pin)return result('yellow','Bees runtime installation pending');
+    if(pin.activation_status!=='active')return result('yellow','Unity activation '+(pin.activation_status||'unverified'));
+    if(pin.selected_release_sha256&&pin.selected_release_sha256!==pin.wan_release_sha256)
+        return result('yellow','Selected Unity build awaiting activation');
+    const latestBees=releases?.bees_platforms?.[machine.agent_platform];
+    if(!latestBees)return result('yellow','Latest Bees release not yet published');
+    const publishedMatches=['wan_key_fingerprint','runtime_version','trainer_sha256','worker_payload_sha256']
+        .every(k=>Boolean(latestBees[k])&&pin[k]===latestBees[k])&&
+        pin.wan_release_sha256===latestBees.sha256;
+    if(!publishedMatches)return result('yellow','Awaiting matching Bees release');
+    if(local) {
+        if(![2,3].includes(pin.native_job_protocol))
+            return result('red','Native learner runner outdated');
+        if(latestBees.learner_machine_id!==machine.id)
+            return result('yellow','Published learner identity differs');
+        if(hubUpdate?.level!=='green')
+            return result(hubUpdate?.level||'yellow',hubUpdate?.reason||'Hub source status not yet verified');
+    }else {
+        for(const [component,latest] of [['worker',releases?.components?.worker],['bees',latestBees]]) {
+            const installed=active[component]||(reports[component]?.status==='active'?reports[component]:null);
+            if(!latest||!installed||installed.version!==latest.version||installed.sha256!==latest.sha256||
+                latest.activation_ready===false)
+                return result('yellow',component+' update pending or active version unverified');
+        }
+        const owner=state.machines.find(m=>m.id===(pin.wan_target_machine_id||latestBees.learner_machine_id));
+        const learner=owner?.design_catalog?.bees_native;
+        if(!learner||owner.status!=='connected'||learner.activation_status!=='active'||
+            !['wan_release_sha256','runtime_version','trainer_sha256','wan_key_fingerprint']
+                .every(k=>Boolean(pin[k])&&pin[k]===learner[k])||
+            pin.wan_direct_host&&(pin.wan_direct_host!==learner.wan_tailnet_host||pin.wan_direct_port!==learner.wan_broker_port))
+            return result('yellow','Awaiting compatible connected learner');
+    }
+    return result('green',local?'Active learner build published; Hub source current':'Current worker and Bees releases; compatible learner');
+}
+function hubReadinessMark(level,label) {
+    const node=document.createElement('strong');
+    node.textContent='● '+label;
+    node.style.color={red:'#b42318',yellow:'#996500',green:'#157347'}[level];
+    return node;
+}
 function hubJobLabel(job,machineName=job?.assigned_machine_id) {
     const configuration=job?.configuration_name||job?.configuration_id||'Unnamed run';
     const base=job?.run_name?job.run_name+' · '+configuration:configuration;
@@ -1958,6 +2023,11 @@ function approvedTinyBrainsProfiles(machines) {
     const commit=status.dataset.commit||null;
     const frontendRevision=status.dataset.frontendRevision||null;
     const initial=status.textContent;
+    const showUpdate=(level,reason)=>{
+        status.dataset.updateLevel=level;
+        status.dataset.updateReason=reason;
+        status.prepend(hubReadinessMark(level,level==='green'?'Current':level==='yellow'?'Update pending':'Update issue'),document.createTextNode(' · '));
+    };
     // Never discard a local draft because a new coordinator/UI release appeared.
     // Surface the update and let the operator reload after saving their work.
     const reloadButton=document.createElement('button');
@@ -2024,6 +2094,7 @@ function approvedTinyBrainsProfiles(machines) {
                     (data.source_commit?.slice(0,12)||'new release')+
                     '). Save any unfinished draft, then reload to use it.';
                 reloadButton.textContent='Reload Hub when ready';
+                showUpdate('yellow','Reload Hub to use the active frontend');
                 return;
             }
             reloadButton.textContent='Reload Hub';
@@ -2052,11 +2123,18 @@ function approvedTinyBrainsProfiles(machines) {
                         data.pending_agent_commit.slice(0,12)+')':'')+
                 (data.activation_reason
                     ?' · '+data.activation_reason:'');
+            if(data.release_error)showUpdate('red',data.release_error);
+            else if(data.pending_source_commit||data.pending_commit||data.pending_agent_commit||data.activation_reason)
+                showUpdate('yellow',data.activation_reason||'Hub source or agent activation pending');
+            else if(!data.latest_source_commit||!data.activated_source_commit)
+                showUpdate('yellow','Latest or active Hub source unverified');
+            else showUpdate('green','Hub source current');
         }catch(error) {
             // Preserve the server-rendered running version, and surface the
             // failed check rather than hiding it behind a permanent spinner.
             status.textContent=initial+' · Update check unavailable: '+
                 String(error.message||error);
+            showUpdate('yellow','Hub source check unavailable');
         }
     }
     checkVersion();
@@ -10549,17 +10627,14 @@ document.addEventListener('DOMContentLoaded', () => {
                     className:'hub-secondary',textContent:'Claims exceed reported capacity'})]:[]));
             const names=[...new Set([...Object.keys(active),...Object.keys(reports),
                 ...(state.machine_software_requests?.[m.id]||[]),...(m.bootstrap_projects||[])])];
-            if(m.installed_projects?.includes('bees_rollout')) {
-                const catalog=m.design_catalog?.bees_rollout;
-                const learner=state.machines.find(other=>other.id===catalog?.wan_target_machine_id)?.design_catalog?.bees_native;
-                const compatible=learner&&['wan_release_sha256','runtime_version','trainer_sha256','wan_key_fingerprint']
-                    .every(key=>catalog[key]===learner[key])&&(!catalog.wan_direct_host||
-                        catalog.wan_direct_host===learner.wan_tailnet_host&&catalog.wan_direct_port===learner.wan_broker_port);
-                const ready=m.status==='connected'&&m.native_preflight_passed===true&&
-                    m.software_update_blocked!==true&&catalog?.activation_status==='active'&&compatible;
-                status.append(Object.assign(document.createElement('div'),{className:'hub-secondary',
-                    textContent:ready?'Bees actor ready for reservation (GPU lease proof at Start)':
-                        'Bees actor installed; awaiting matching release or native qualification'}));
+            const hubVersion=$('hub-version-status')?.dataset;
+            const readiness=hubBeesReadiness(m,state,{level:hubVersion?.updateLevel,reason:hubVersion?.updateReason});
+            if(readiness) {
+                const line=document.createElement('div');
+                line.append(hubReadinessMark(readiness.level,readiness.level==='green'?'Bees ready':
+                    readiness.level==='yellow'?'Bees update pending':'Bees not ready'),
+                    document.createTextNode(' · '+readiness.reason));
+                status.append(line);
             }
             for(const name of names) {
                 const report=reports[name];
