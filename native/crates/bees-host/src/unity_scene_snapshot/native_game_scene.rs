@@ -58,6 +58,11 @@ struct GameScene {
     /// to an inert FleetShip template, not registered Level squads.
     #[serde(default)]
     fleet_template_squads: Vec<GameSquad>,
+    /// Persistent campaign SavedSquads supplied by the native career save.
+    /// These remain available to the existing reinforcement and progression
+    /// paths even when only a subset is materialized in the opening Level.
+    #[serde(default)]
+    saved_squad_roster: Vec<GameSavedSquadRoster>,
     squads: Vec<GameSquad>,
     /// Native-authored physical resources and destructible level objects.
     #[serde(default)]
@@ -288,6 +293,39 @@ struct GameSquad {
     queen_id: Option<i64>,
     #[serde(default)]
     queen_wave_sequence: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GameSavedSquadRoster {
+    saved_squad_id: i64,
+    side: i32,
+    order: usize,
+    battles_fought: u32,
+    #[serde(default)]
+    name: Option<String>,
+    shooting_strategy_id: u8,
+    #[serde(default)]
+    cease_fire: bool,
+    #[serde(default)]
+    should_chase: bool,
+    #[serde(default)]
+    is_matching_speed: bool,
+    #[serde(default)]
+    custom_color_rgb: Option<[u8; 3]>,
+    is_loaded_into_level: bool,
+    ships: Vec<GameSavedSquadShip>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GameSavedSquadShip {
+    fleet_ship_id: i64,
+    ship_type: u8,
+    is_dead: bool,
+    health: i32,
+    max_health: i32,
+    offset: [f32; 2],
 }
 
 #[derive(Deserialize)]
@@ -795,6 +833,65 @@ impl NativePhysicalScene {
         {
             return Err(invalid("invalid native game Level identity, bounds or fixed timestep"));
         }
+        if raw.saved_squad_roster.len() > 32768 {
+            return Err(NativeSnapshotError::InvalidSavedSquadRoster);
+        }
+        let mut saved_squad_ids = HashSet::with_capacity(raw.saved_squad_roster.len());
+        let mut saved_squad_orders = HashSet::with_capacity(raw.saved_squad_roster.len());
+        let mut saved_fleet_ship_ids = HashSet::new();
+        let mut saved_squad_roster = Vec::with_capacity(raw.saved_squad_roster.len());
+        for squad in raw.saved_squad_roster {
+            if squad.saved_squad_id <= 0 ||
+                !matches!(squad.side, side if side == raw.bee_side || side == raw.human_side) ||
+                squad.order > 32767 ||
+                squad.ships.len() > 64 ||
+                !(1..=40).contains(&squad.shooting_strategy_id) ||
+                !saved_squad_ids.insert(squad.saved_squad_id) ||
+                !saved_squad_orders.insert(squad.order)
+            {
+                return Err(NativeSnapshotError::InvalidSavedSquadRoster);
+            }
+            let mut ships = Vec::with_capacity(squad.ships.len());
+            for ship in squad.ships {
+                let offset = Vec2::new(ship.offset[0], ship.offset[1]);
+                if ship.fleet_ship_id <= 0 || ship.max_health <= 0 ||
+                    catalog.by_type(ship.ship_type).is_none() ||
+                    ship.health < 0 || ship.health > ship.max_health ||
+                    !offset.is_finite() || offset.x.abs() > 4096.0 ||
+                    offset.y.abs() > 4096.0 ||
+                    !saved_fleet_ship_ids.insert(ship.fleet_ship_id)
+                {
+                    return Err(NativeSnapshotError::InvalidSavedSquadRoster);
+                }
+                ships.push(NativeSavedSquadRosterShip {
+                    fleet_ship_id: ship.fleet_ship_id,
+                    ship_type: ship.ship_type,
+                    is_dead: ship.is_dead,
+                    health: ship.health,
+                    max_health: ship.max_health,
+                    offset,
+                });
+            }
+            let strategy_index = usize::from(squad.shooting_strategy_id - 1);
+            saved_squad_roster.push(NativeSavedSquadRoster {
+                saved_squad_id: squad.saved_squad_id,
+                side: squad.side,
+                order: squad.order,
+                battles_fought: squad.battles_fought,
+                name: squad.name,
+                shooting: bees_hivemind::protocol::StrategyIdentity {
+                    id: squad.shooting_strategy_id,
+                    name: bees_hivemind::protocol::SHOOTING_STRATEGIES[strategy_index],
+                },
+                cease_fire: squad.cease_fire,
+                should_chase: squad.should_chase,
+                is_matching_speed: squad.is_matching_speed,
+                custom_color_rgb: squad.custom_color_rgb,
+                is_loaded_into_level: squad.is_loaded_into_level,
+                ships,
+            });
+        }
+        saved_squad_roster.sort_unstable_by_key(|squad| squad.order);
         let policy_episode = raw.policy_episode;
         let has_agents = raw.ships.iter().any(|ship| ship.policy.is_some());
         if raw.policy_gameplay && (
@@ -1944,6 +2041,7 @@ impl NativePhysicalScene {
             has_obstacles: raw.randomize_static_obstacles || raw.activate_collision_asteroids,
             command_settings: settings,
             entities,
+            saved_squad_roster,
             initial_discovery: Vec::new(),
             initial_projectiles: Vec::new(),
             native_mission: raw.mission,
