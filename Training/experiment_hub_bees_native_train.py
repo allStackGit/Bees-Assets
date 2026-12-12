@@ -2221,7 +2221,8 @@ def main():
     inference_directory=None
     overflow_route=None
     capacity_handle=None
-    from bees_capacity_search import best_population, next_population_probe
+    from bees_capacity_search import (best_population, qualified_population,
+        next_population_probe, trial_retry_delay, EARLY_LOSS, MIN_GAIN)
     # Trial IDs encode (secondary optimizer share, overflow collector count).
     # Keep the old count-based state machine and use a single atomic route
     # decision for the pair. IDs are internal, not environment counts.
@@ -2247,6 +2248,8 @@ def main():
                     "measured_route":initial_gpu_route,"trial_started":None,
                     "rates":{},"reason":None,"external_topology":None,
                     "curriculum_stage":None,"recheck_rate":None,
+                    "next_direction":1,"probe_started":None,"restore_count":None,
+                    "baseline_only":False,
                     "telemetry_lost_at":None,"telemetry_retry_at":0.0,
                     "bootstrap_done":False,"bootstrap_sample":None,
                     "bootstrap_rates":{},"bootstrap_finished":False,
@@ -2757,7 +2760,7 @@ def main():
         if (ram_room <= 0 and count>collectors
                 and now-state["last_resize"]>=15):
             set_count(max(collectors,count*3//4),"memory headroom",emergency=True)
-            state.update(best_rate=None,best_count=None,settled=False,
+            state.update(restore_count=None,probe_started=None,best_rate=None,best_count=None,settled=False,
                          direction=1,start_count=None,rates={},reason="RAM headroom",
                          bootstrap_sample=None,bootstrap_rates={},bootstrap_rate_windows={},bootstrap_finished=False,
                          bootstrap_done=False,bootstrap_route_rates={},bootstrap_route_finished=False)
@@ -2798,6 +2801,14 @@ def main():
                          baseline=None,settled=True,retry_at=now+1800,
                          best_rate=None,best_count=None,rates={},reason="resize rejected")
             return
+        if state["restore_count"] is not None:
+            incumbent=state.pop("restore_count")
+            state["restore_count"]=None
+            if incumbent<count or (incumbent>count and
+                    (incumbent-count)*estimated_cost<=ram_room and
+                    vram_ratio is not None and vram_ratio<0.90):
+                set_count(incumbent,"restore incumbent after context change")
+                return
         if state["planned_targets"] is not None:
             advance_transition()
             return
@@ -2826,17 +2837,12 @@ def main():
                     # rediscovering inferior smaller populations.
                     state["retry_at"]=now+1800
                 return
-            # First remeasure the retained population. Model progress can
-            # change the cost of a decision even at unchanged topology.
-            # Do not resize a settled population just because a timer fired.
-            recheck=(state["best_rate"] if state["best_count"]==count
-                     and state["reason"]=="measured neighboring populations exhausted"
-                     else None)
+            # Start a fresh paired comparison against the retained population.
+            # Old rates are not evidence for a new policy/workload.
             state.update(settled=False,baseline=None,peak_ratio=0.0,peak_vram=0.0,
-                         trial_started=None,deadline=now+30,recheck_rate=recheck)
-            if recheck is None:
-                state.update(best_rate=None,best_count=None,direction=1,
-                             start_count=None,rates={},reason=None)
+                         trial_started=None,deadline=now+30,recheck_rate=None,
+                         best_rate=None,best_count=None,direction=state["next_direction"],
+                         start_count=None,rates={},reason=None,probe_started=None)
         if vram_ratio is None:
             # A missing sensor must not retain the shared local/remote trial
             # lock indefinitely. Retain the measured safe topology if known.
@@ -2948,17 +2954,9 @@ def main():
             # The optimizer objective subsequently explores around the
             # retained population and can still grow if training improves.
             ordered=sorted(rates)
-            regressed=(len(ordered)>=2 and count>best and rate<=rates[best])
-            previous_count=max((n for n in rates if n<count),default=None)
-            growth=count if peak<0.50 and peak_vram<0.75 else count//2
-            if previous_count is not None:
-                # A flattening supply curve calls for smaller population
-                # increments even when physical RAM is still available.
-                gain=rate/rates[previous_count]-1
-                growth=min(growth,max(collectors,count//2))
-                if gain<0.15:
-                    growth=min(growth,max(collectors,count//4))
-            target=min(upper,count+max(collectors,growth))
+            best=qualified_population(rates)
+            regressed=(len(ordered)>=2 and count!=best)
+            target=min(upper,count+1)
             if (not regressed and target>count and target not in rates and
                     peak_vram<0.90):
                 set_count(target,"bootstrap experience production")
@@ -3023,7 +3021,9 @@ def main():
         # Require several complete PPO cycles. A single long episode
         # burst, graph warmup or policy publication is not a population
         # benchmark, particularly in the later multi-ship curriculum.
-        if elapsed<180 or sample[1]-previous[1]<5:
+        candidate=bool(state["rates"]) and count not in state["rates"]
+        updates=sample[1]-previous[1]
+        if elapsed<(45 if candidate else 180) or updates<(2 if candidate else 5):
             return
         supply_elapsed=(stamp-previous_stamp)/1000
         rows=sample[4]-previous[4]
@@ -3033,6 +3033,11 @@ def main():
         completed_rate=(sample[2]-previous[2])/elapsed
         supply_rate=(accepted-previous_accepted)/supply_elapsed
         rate=min(completed_rate,supply_rate*(sample[2]-previous[2])/rows)
+        if candidate:
+            incumbent=state["rates"][qualified_population(state["rates"])]
+            early=(supply_elapsed>=45 and rate<incumbent*(1-EARLY_LOSS))
+            if not early and (elapsed<120 or updates<4):
+                return
         utilization=(usage-cpu)/(max(now-wall_start,1e-9)*1e6*job["cpu_quota"])
         update_rate=(sample[1]-previous[1])/elapsed
         optimizer_busy=max(0.0,(sample[3]-previous[3])/elapsed)
@@ -3068,23 +3073,25 @@ def main():
             state.update(settled=True,retry_at=now+1800,reason="GPU memory headroom")
             set_count(state["best_count"],"leased GPU memory headroom")
             return
-        if state["recheck_rate"] is not None:
-            reference=state["recheck_rate"]
-            state["recheck_rate"]=None
-            if abs(rate/reference-1)<=0.10:
-                # Keep the original search evidence rather than combining
-                # stale alternative measurements with a new incumbent rate.
-                state.update(settled=True,retry_at=now+1800,trial_started=None)
-                log(f"[Bees adaptive collectors] retained population recheck: "
-                    f"{rate/reference:.1%} of qualified rate; no resize.",flush=True)
-                return
-            log(f"[Bees adaptive collectors] workload drift: "
-                f"{rate/reference:.1%} of qualified rate; reopen population search.",flush=True)
-            rates.clear()
-            state.update(best_rate=None,best_count=None,direction=1,reason=None)
+        reference=state["best_rate"]
         rates[count]=rate
-        best_count=best_population(rates)
+        best_count=qualified_population(rates)
         state.update(best_rate=rates[best_count],best_count=best_count,trial_started=None)
+        if state["baseline_only"]:
+            state.update(baseline_only=False,settled=True,retry_at=now+1800,
+                         reason="remeasured incumbent after context change")
+            return
+        if candidate:
+            duration=max(elapsed,now-(state["probe_started"] or now))
+            delay=trial_retry_delay(reference,rate,elapsed,
+                                    overhead=max(60,duration-elapsed+30))
+            state.update(settled=True,retry_at=now+delay,probe_started=None,
+                         next_direction=state["direction"] if best_count==count else -state["direction"],
+                         reason="measured neighboring populations exhausted")
+            log(f"[Bees adaptive collectors] paired trial {rate/reference:.1%} of incumbent; "
+                f"retain {best_count} players, next probe in {delay/60:.1f} minutes.",flush=True)
+            set_count(best_count,"retain qualified incumbent")
+            return
         # No CPU-busy or optimizer-busy proxy decides optimality. Only
         # completed optimizer work and measured memory headroom do.
         upper=min(64*collectors,count+room)
@@ -3142,7 +3149,8 @@ def main():
                 state["memory_retry_count"]=best_count+1
             set_count(best_count,"retain highest measured sustainable throughput")
         else:
-            set_count(target,"measure coarse-to-fine optimizer throughput")
+            state["probe_started"]=now
+            set_count(target,"measure one neighboring population")
 
     def gpu_route_memory():
         primary=leased_vram_ratio([leased_pcis[0]])
@@ -3427,10 +3435,13 @@ def main():
         stage,remote_topology=topology
         if (adaptive_state["external_topology"]!=remote_topology
                 or adaptive_state["curriculum_stage"]!=stage):
-            # A curriculum boundary changes episode lengths and inference
-            # shapes, just as a remote topology change changes supply.
-            # Never compare a candidate against a different workload stage.
+            # Keep the incumbent allocation, but never compare measurements
+            # across curriculum or remote topology changes.
+            known=adaptive_state["external_topology"] is not None
+            restore=adaptive_state["best_count"] if adaptive_state["probe_started"] is not None else None
             adaptive_state.update(external_topology=remote_topology,curriculum_stage=stage,
+                baseline_only=known and adaptive_state["bootstrap_done"],
+                restore_count=restore,probe_started=None,
                 recheck_rate=None,settled=False,
                 best_rate=None,best_count=None,rates={},baseline=None,
                 direction=1,trial_started=None,deadline=now+30,
@@ -3478,6 +3489,7 @@ def main():
             # The previous environment optimum was measured with a different
             # GPU assignment. Re-open population search at the retained route.
             adaptive_state.update(settled=False,best_rate=None,best_count=None,
+                                  baseline_only=True,probe_started=None,
                                   baseline=None,direction=1,start_count=None,
                                   trial_started=None,deadline=now+30,rates={},reason=None,
                                   measured_route=gpu_trial["best_count"],recheck_rate=None)
