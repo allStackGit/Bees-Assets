@@ -344,9 +344,21 @@ def campaign_database_roster(scene: dict, save_directory: Path) -> list[dict]:
     if starting_settings_path in payloads and not isinstance(
             json.loads(payloads[starting_settings_path].decode("utf-8-sig")), dict):
         raise ValueError("Campaign starting settings must be a JSON object")
-    if configuration_path in payloads and not isinstance(
-            json.loads(payloads[configuration_path].decode("utf-8-sig")), dict):
-        raise ValueError("Campaign source configuration must be a JSON object")
+    source_configuration = None
+    if configuration_path in payloads:
+        source_configuration = json.loads(
+            payloads[configuration_path].decode("utf-8-sig"),
+        )
+        if not isinstance(source_configuration, dict):
+            raise ValueError("Campaign source configuration must be a JSON object")
+        human_side = source_configuration.get("HumanSide")
+        bee_side = source_configuration.get("BeeSide")
+        rotation = source_configuration.get("RotationMultiplier")
+        if (type(human_side) is not int or human_side not in (1, 2) or
+                type(bee_side) is not int or bee_side not in (1, 2) or
+                human_side == bee_side or
+                type(rotation) is not int or not 1 <= rotation <= (1 << 31) - 1):
+            raise ValueError("Campaign global configuration has invalid faction or rotation settings")
     source_ship_stats = None
     if ship_stats_path in payloads:
         source_ship_stats = json.loads(payloads[ship_stats_path].decode("utf-8-sig"))
@@ -355,6 +367,14 @@ def campaign_database_roster(scene: dict, save_directory: Path) -> list[dict]:
     if (not isinstance(squads, list) or not isinstance(fleet, list) or
             (progress is not None and not isinstance(progress, dict))):
         raise ValueError("Campaign saved squads, fleet or progress data is malformed")
+    if source_configuration is not None:
+        campaign_sides = {
+            source_configuration["HumanSide"], source_configuration["BeeSide"],
+        }
+        if any(not isinstance(squad, dict) or
+               type(squad.get("Side")) is not int or squad.get("Side") not in campaign_sides
+               for squad in squads):
+            raise ValueError("Campaign saved squad faction disagrees with global configuration")
     if len(squads) > CAMPAIGN_SAVE_RECORD_LIMIT or len(fleet) > CAMPAIGN_SAVE_RECORD_LIMIT:
         raise ValueError("Campaign save source exceeds the native roster record limit")
     if manifest_path.exists():
