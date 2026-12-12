@@ -56,20 +56,32 @@ from native_campaign_catalog import (
 # Source CampaignMissionCatalog.cs is the original persisted level index.
 # A fully original campaign must retain every scenario in this order. The
 # existing native Level/story adapters remain the only gameplay path.
-ORIGINAL_CAMPAIGN_LEVELS = (
-    ("Anomaly", "pluto_anomaly", 0),
-    ("Reinforcements", "pluto_reinforcements", 0),
-    ("Pushback", "pluto_pushback", 0),
-    ("Bluer Pastures", "pluto_bluer_pastures", 0),
-    ("Seize the Means", "neptune_seize_means", 1),
-    ("Of Production", "neptune_of_production", 1),
-    ("Pressing Forward", "neptune_pressing_forward", 1),
-    ("Minesweeper", "titania_minesweeper", 2),
-    ("Beenoculars", "titania_beenoculars", 2),
-    ("On the Offensive", "uranus_on_the_offensive", 3),
-    ("On the Defensive", "uranus_on_the_defensive", 3),
-    ("A New Threat", "uranus_new_threat", 3),
+ORIGINAL_CAMPAIGN_STORIES = (
+    "pluto_anomaly",
+    "pluto_reinforcements",
+    "pluto_pushback",
+    "pluto_bluer_pastures",
+    "neptune_seize_means",
+    "neptune_of_production",
+    "neptune_pressing_forward",
+    "titania_minesweeper",
+    "titania_beenoculars",
+    "uranus_on_the_offensive",
+    "uranus_on_the_defensive",
+    "uranus_new_threat",
 )
+
+
+def original_campaign_levels(definitions=None):
+    """Bind native story adapters to the live Unity ID/name/map catalog."""
+    definitions = (load_original_campaign_catalog() if definitions is None
+                   else definitions)
+    if len(definitions) != len(ORIGINAL_CAMPAIGN_STORIES):
+        raise ValueError("the original campaign needs one native story adapter per source mission")
+    return tuple(
+        (mission["name"], story, mission["map_index"])
+        for mission, story in zip(definitions, ORIGINAL_CAMPAIGN_STORIES)
+    )
 
 
 def bind_original_campaign(args):
@@ -80,13 +92,7 @@ def bind_original_campaign(args):
     original mission, all branch variants and physical FleetShip lineage.
     """
     definitions = load_original_campaign_catalog()
-    expected = [
-        (index, name, map_index) for index, (name, _, map_index)
-        in enumerate(ORIGINAL_CAMPAIGN_LEVELS)
-    ]
-    actual = [(row["id"], row["name"], row["map_index"]) for row in definitions]
-    if actual != expected or len(definitions) != len(ORIGINAL_CAMPAIGN_LEVELS):
-        raise ValueError("the original persisted campaign IDs, maps, or order changed")
+    campaign_levels = original_campaign_levels(definitions)
     expected_setups = [
         "Pluto1Anomaly", "Pluto2Reinforcements", "Pluto3Pushback",
         "Pluto4BluerPasturesCampaign", "Neptune1SeizeTheMeans",
@@ -96,13 +102,13 @@ def bind_original_campaign(args):
     ]
     if [row["setup_method"] for row in definitions] != expected_setups:
         raise ValueError("the original campaign setup methods changed")
-    if len(args.mission) != len(ORIGINAL_CAMPAIGN_LEVELS) or args.player_side != 2:
+    if len(args.mission) != len(campaign_levels) or args.player_side != 2:
         raise ValueError(
             "the complete original campaign requires exactly twelve real "
             "native Human-side mission runs, in source level order"
         )
     expected_stories = [(index, story) for index, (_, story, _)
-                        in enumerate(ORIGINAL_CAMPAIGN_LEVELS, 1)]
+                        in enumerate(campaign_levels, 1)]
     if args.mission_story and args.mission_story != expected_stories:
         raise ValueError(
             "--original-campaign cannot omit, reorder or rename an original mission story"
@@ -941,6 +947,7 @@ def uranus_defensive_mining_source(scene: dict) -> bool:
 
 
 def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict, dict]:
+    campaign_levels = original_campaign_levels()
     title = args.title.strip()
     slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
     if not 1 <= len(title) <= 80 or not slug:
@@ -998,34 +1005,34 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
     _, _, titania_survival_durations = load_titania_beenoculars_waves()
     story_codex = {
         story: list(source_codex.get(index, ()))
-        for index, (_, story, _) in enumerate(ORIGINAL_CAMPAIGN_LEVELS, 1)
+        for index, (_, story, _) in enumerate(campaign_levels, 1)
     }
     story_freeplay = {
         story: list(source_freeplay.get(index, ()))
-        for index, (_, story, _) in enumerate(ORIGINAL_CAMPAIGN_LEVELS, 1)
+        for index, (_, story, _) in enumerate(campaign_levels, 1)
     }
     story_advances = {
         story: source_advances[index - 1]
-        for index, (_, story, _) in enumerate(ORIGINAL_CAMPAIGN_LEVELS, 1)
+        for index, (_, story, _) in enumerate(campaign_levels, 1)
     }
     story_score_gates = {
         story: source_score_gates.get(index - 1, False)
-        for index, (_, story, _) in enumerate(ORIGINAL_CAMPAIGN_LEVELS, 1)
+        for index, (_, story, _) in enumerate(campaign_levels, 1)
     }
     story_grant_conditions = {
         story: source_grant_conditions.get(index - 1)
-        for index, (_, story, _) in enumerate(ORIGINAL_CAMPAIGN_LEVELS, 1)
+        for index, (_, story, _) in enumerate(campaign_levels, 1)
     }
     story_fleet_awards = {
         story: dict(source_fleet_awards.get(index - 1, ()))
-        for index, (_, story, _) in enumerate(ORIGINAL_CAMPAIGN_LEVELS, 1)
+        for index, (_, story, _) in enumerate(campaign_levels, 1)
     }
     story_evacuation_tiers = {
         "pluto_bluer_pastures": list(source_evacuation_tiers),
     }
     story_shop_awards = {
         story: list(source_shop_awards.get(index - 1, ()))
-        for index, (_, story, _) in enumerate(ORIGINAL_CAMPAIGN_LEVELS, 1)
+        for index, (_, story, _) in enumerate(campaign_levels, 1)
     }
     if args.original_campaign:
         # These source endings add unassigned FleetShip reserves. Their exact
@@ -1083,7 +1090,7 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
     # intervening source stage; it never fabricates a successful receipt.
     story_by_source_id = {
         source_id: story for source_id, (_, story, _) in enumerate(
-            ORIGINAL_CAMPAIGN_LEVELS
+            campaign_levels
         )
     }
     mission_by_story = {story: index for index, story in mission_stories.items()}
@@ -1153,20 +1160,11 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
         # Original CampaignMissionCatalog.MapIndex 0..3, not the
         # independently selected MapData.Location soundtrack. Even old
         # Unity captures must render the selected story's actual map.
-        source_map = {
-            "pluto_anomaly": "pluto",
-            "pluto_reinforcements": "pluto",
-            "pluto_pushback": "pluto",
-            "pluto_bluer_pastures": "pluto",
-            "neptune_seize_means": "neptune",
-            "neptune_of_production": "neptune",
-            "neptune_pressing_forward": "neptune",
-            "titania_minesweeper": "titania",
-            "titania_beenoculars": "titania",
-            "uranus_on_the_offensive": "uranus",
-            "uranus_on_the_defensive": "uranus",
-            "uranus_new_threat": "uranus",
-        }[story]
+        source_map_index = next(
+            map_index for _, authored_story, map_index in campaign_levels
+            if authored_story == story
+        )
+        source_map = ("pluto", "neptune", "titania", "uranus")[source_map_index]
         if scene.get("map_background") not in (None, source_map):
             raise ValueError(
                 f"mission {index} map disagrees with original CampaignMissionCatalog"
