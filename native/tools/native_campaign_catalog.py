@@ -216,6 +216,19 @@ def load_original_campaign_advance_conditions() -> dict[int, str]:
     return advances
 
 
+def load_original_campaign_mineral_collection_missions() -> frozenset[int]:
+    """Read endings that collect surviving ships' mined minerals for the player."""
+    endings, _, methods_by_mission = _original_campaign_ending_sources()
+    missions = set()
+    for mission_id, method_names in methods_by_mission.items():
+        if any(re.search(
+                r"\bCollectMinedMineralsForPlayer\s*\(\s*\)\s*;",
+                _csharp_method_body(endings, method_name))
+               for method_name in method_names):
+            missions.add(mission_id)
+    return frozenset(missions)
+
+
 def load_original_campaign_score_victory_gates() -> dict[int, bool]:
     """Read whether Unity banks each ending's score only after victory."""
     endings, _, methods_by_mission = _original_campaign_ending_sources()

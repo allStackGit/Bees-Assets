@@ -32,6 +32,7 @@ from native_campaign_catalog import (
     load_original_campaign_freeplay_awards,
     load_original_campaign_mode_unlocks,
     load_original_campaign_advance_conditions,
+    load_original_campaign_mineral_collection_missions,
     load_original_campaign_score_victory_gates,
     load_original_campaign_defeat_skip_targets,
     load_original_campaign_shop_unlocks,
@@ -984,6 +985,8 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
     source_freeplay = load_original_campaign_freeplay_awards()
     source_mode_unlocks = load_original_campaign_mode_unlocks()
     source_advances = load_original_campaign_advance_conditions()
+    source_mineral_collection_missions = \
+        load_original_campaign_mineral_collection_missions()
     source_score_gates = load_original_campaign_score_victory_gates()
     source_skip_targets = load_original_campaign_defeat_skip_targets()
     source_shop_awards = load_original_campaign_shop_unlocks()
@@ -1048,7 +1051,10 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
         if (story == "neptune_seize_means" and
                 mission_grants.get(index, "victory") != "victory"):
             raise ValueError(f"mission {index} awards Factories only on victory")
-        if story in mining_stories:
+        collects_source_minerals = (
+            args.original_campaign and index - 1 in source_mineral_collection_missions
+        ) or (not args.original_campaign and story in mining_stories)
+        if collects_source_minerals:
             if mission_banks.get(index, "finished") != "finished":
                 raise ValueError(f"mission {index} banks surviving fleet minerals on either outcome")
             mission_banks[index] = "finished"
@@ -2137,7 +2143,11 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
         mission = {
             "id": ident, "player_side": args.player_side,
             "record_fleet_stats": True, "persist_fleet_losses": True,
-            "bank_player_minerals": story is None or story in mining_stories,
+            "bank_player_minerals": (
+                index - 1 in source_mineral_collection_missions
+                if args.original_campaign else
+                story is None or story in mining_stories
+            ),
         }
         if args.original_campaign:
             source_level = args.original_campaign_levels[index - 1]
