@@ -435,10 +435,17 @@ def attach_source_campaign_context(scene: dict, mission: dict,
         squad.get("saved_squad_id") for squad in scene.get("squads", [])
         if squad.get("saved_squad_id") is not None
     }
-    roster = [
-        {**row, "is_loaded_into_level": row["saved_squad_id"] in loaded_ids}
-        for row in source_context["saved_squad_roster"]
-    ]
+    if mission["id"] in (0, 1):
+        # Pluto I/II load only their source-selected opening squads. Reserved
+        # reinforcement SavedSquads can already have physical templates in
+        # this native source scene, so scene membership alone is not the
+        # Unity loaded-state contract.
+        roster = [dict(row) for row in source_context["saved_squad_roster"]]
+    else:
+        roster = [
+            {**row, "is_loaded_into_level": row["saved_squad_id"] in loaded_ids}
+            for row in source_context["saved_squad_roster"]
+        ]
     native_roster = []
     for row in roster:
         custom_color = row.get("custom_color") if row.get("has_custom_color") else None

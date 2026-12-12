@@ -1071,7 +1071,8 @@ def campaign_database_roster(scene: dict, save_directory: Path) -> list[dict]:
                 ship.get("fleet_ship_id"), ship.get("ship_type"), ship.get("is_dead")
             ) for ship in ships if isinstance(ship, dict))
             if (captured.get("side") != row["side"] or
-                    captured.get("saved_squad_order") != row["saved_squad_order"] or
+                    captured.get("saved_squad_order", captured.get("order")) !=
+                    row["saved_squad_order"] or
                     captured.get("battles_fought") != row["battles_fought"] or
                     captured.get("is_loaded_into_level") != row["is_loaded_into_level"] or
                     not isinstance(members, list) or
@@ -1518,9 +1519,11 @@ def native_campaign_source(scene: dict, mission_id: int,
     )
     source_level = levels[mission_id]
     maps_path = Path(__file__).resolve().parents[1] / "assets" / "unity-freeplay-maps.json"
-    maps = read(maps_path)
+    maps = json.loads(maps_path.read_text(encoding="utf-8-sig"))
     map_index = source_level["MapIndex"]
-    if not isinstance(maps, list) or not 0 <= map_index < len(maps):
+    if (not isinstance(maps, list) or len(maps) != 4 or
+            any(not isinstance(row, dict) for row in maps) or
+            type(map_index) is not int or not 0 <= map_index < len(maps)):
         raise ValueError("native campaign GameScene has no source map")
     source_map = maps[map_index]
     bounds = scene.get("bounds")
@@ -1552,7 +1555,12 @@ def native_campaign_source(scene: dict, mission_id: int,
     result["source_level_supply_player_side"] = human_side
     result["min"] = {"x": bounds["min"][0], "y": bounds["min"][1]}
     result["max"] = {"x": bounds["max"][0], "y": bounds["max"][1]}
-    result["half_map_extents"] = source_map["half_extents"]
+    half_extents = source_map["half_extents"]
+    if (not isinstance(half_extents, list) or len(half_extents) != 2 or
+            any(type(value) not in (int, float) or not math.isfinite(value) or value <= 0
+                for value in half_extents)):
+        raise ValueError("native campaign source map has invalid half extents")
+    result["half_map_extents"] = {"x": half_extents[0], "y": half_extents[1]}
     result["fixed_dt_seconds"] = result.get("fixed_dt_seconds", 0.02)
     result["targeting_context"] = {"has_player": True, "user_side": human_side}
     result["campaign_level_options"] = list(levels)
@@ -1578,6 +1586,13 @@ def native_campaign_source(scene: dict, mission_id: int,
         ship["has_bound_policy"] = ship.get("policy") is not None
     for squad in squads:
         squad["member_ids"] = list(squad.get("members", []))
+        # Native campaign source scenes carry persistent SavedSquad IDs but
+        # omit this Unity snapshot bit. In the authored scene, every such
+        # squad is already physically loaded; unpersisted story squads are
+        # not candidates in Unity's next GetSquadByComposition search.
+        squad["saved_squad_is_loaded_into_level"] = (
+            squad.get("saved_squad_id") is not None
+        )
 
     borders = {row.get("prefab_name") for row in source_map.get("borders", [])}
     obstacles = []
