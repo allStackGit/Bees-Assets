@@ -23,13 +23,20 @@ function filesForJob(folder,allowBeesCandidate=false,rolloutOnly=false,live=fals
             .sort((a,b)=>a.name.localeCompare(b.name));
         // A large rollout history must not hide the small root diagnostics.
         // Bound the eligible scan for live actors before counting JSONL rows.
-        const eligible=live&&rolloutOnly?found.filter(item=>item.isDirectory()||/\.(?:log|json)$/i.test(item.name)):found;
-        entries+=eligible.length;
-        if(entries>2000) {
-            if(!rolloutOnly)throw Error('Job artifact scan exceeded its entry limit.');
-            console.warn('[artifact mirror] Rollout scan limit reached; root diagnostics retained: '+path.basename(root));
-            break;
+        let eligible=live&&rolloutOnly?found.filter(item=>item.isDirectory()||/\.(?:log|json)$/i.test(item.name)):found;
+        if(rolloutOnly) {
+            // Retain nested actor/inference logs before raw episode histories,
+            // including in a terminal job with thousands of history segments.
+            const priority=item=>/\.(?:log|json)$/i.test(item.name)?0:item.isDirectory()?1:2;
+            eligible.sort((a,b)=>priority(a)-priority(b)||a.name.localeCompare(b.name));
         }
+        if(entries+eligible.length>2000) {
+            if(!rolloutOnly)throw Error('Job artifact scan exceeded its entry limit.');
+            console.warn('[artifact mirror] Rollout scan limit reached; diagnostics prioritized: '+path.basename(root));
+            eligible=eligible.slice(0,Math.max(0,2000-entries));
+        }
+        entries+=eligible.length;
+        if(!eligible.length&&entries>=2000)break;
         for(const item of eligible) {
             const relative=next.prefix+item.name;
             if(item.isSymbolicLink())continue;
