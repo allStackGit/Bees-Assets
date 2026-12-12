@@ -61,9 +61,8 @@ def original_level(document, number):
         raise ValueError("original Challenge map requires Pluto, Neptune, Titania or Uranus")
     if level.get("Mining") != 0 or not isinstance(level.get("EnemySquads"), list):
         raise ValueError("unsupported Challenge resource/squad contract")
-    if level.get("Obstacles") not in ("", "No") or (
-            level["Obstacles"] == "" and not level.get("ObstacleList")):
-        raise ValueError("Challenge requires unported random/named obstacle generation")
+    if level.get("Obstacles") not in ("", "No"):
+        raise ValueError("Challenge requires an unsupported named obstacle layout")
     if type(level.get("SupplyCapacity")) is not int or level["SupplyCapacity"] <= 0:
         raise ValueError("invalid original Challenge supply capacity")
     return level
@@ -146,6 +145,12 @@ def original_obstacles(scene, level):
     if level["Obstacles"] == "No" and obstacles:
         raise ValueError("disabled original obstacle mode cannot have placements")
     if not obstacles:
+        if level["Obstacles"] == "":
+            # Unity's source random obstacle mode uses the native world's
+            # Unity-compatible random stream and the same obstacle prefab
+            # geometry. An empty list with an empty mode string means random
+            # terrain; "No" means no terrain.
+            scene["randomize_static_obstacles"] = True
         return 0
     layout = scene.setdefault("layout", {})
     if layout.get("add_static_boxes") or layout.get("add_static_polygons"):
