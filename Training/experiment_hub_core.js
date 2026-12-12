@@ -964,8 +964,12 @@ function gpuStartBlock(job,lease,machine) {
             return 'Docker GPU Start requires a fresh physical PCI lease.';
         return null; // Docker verifies device denial and HIP before container creation.
     }
-    if(job.gpu_qualification?.current!==true)
-        return 'Current device access and HIP runtime qualification for this exact GPU lease are required.';
+    if(job.gpu_qualification?.current!==true) {
+        const proof=job.gpu_qualification;
+        if(proof?.lease_id===lease.id&&proof.status==='rejected')
+            return 'GPU startup failed: '+(proof.diagnostic||'device access rejected');
+        return 'Waiting for Linux GPU device access and runtime verification.';
+    }
     return null;
 }
 function nativeResourceBlock(job,lease) {
@@ -1390,6 +1394,12 @@ function beesWinnerOptimizer(parent,value) {
     return {seed:parent.frozen_parameters.seed,
         hyperparameters:copy(parent.frozen_parameters.hyperparameters||{})};
 }
+function approveBeesAssignment(job) {
+    job.pending_bees_bundle_start={lease_id:job.lease_id,machine_id:job.assigned_machine_id,
+        configuration_sha256:job.configuration_sha256};
+    job.release_on_terminal=true;
+    job.status_reason='Assigned to training; waiting for worker startup.';
+}
 function beesWanJob(job) {
     return job?.project_id==='bees_rollout'||
         job?.project_id==='bees_native'&&job.frozen_parameters?.wan_actors>0;
@@ -1722,20 +1732,10 @@ function beesWanGroupBlock(snapshot,job) {
         // Start. Verify its live lease and runtime only when starting it.
         if(actor.id!==job.id)continue;
         const host=snapshot.machines.find(m=>m.id===actor.assigned_machine_id);
-        const lease=snapshot.reservations.find(item=>
-            item.id===actor.lease_id&&
-            item.job_id===actor.id&&
-            item.project_id===actor.project_id&&
-            item.machine_id===actor.assigned_machine_id&&
-            item.status==='acknowledged'&&item.receipt_fresh===true&&
-            item.issued_by==='experiment-hub');
-        if(!host||host.status!=='connected'||host.local_executor_enabled!==true||
-            host.native_preflight_passed!==true||
-            !beesWanRouteMatches(host.design_catalog?.bees_rollout,
-                snapshot.machines.find(m=>m.id===learner.assigned_machine_id))||
-            !supportsJobRuntime(host,actor)||!lease||
-            nativeResourceBlock(actor,lease)||gpuStartBlock(actor,lease,host))
-            return 'Every Bees remote actor needs its original live owner, exact Unity source and acknowledged resource/GPU proof.';
+        if(!beesWanRouteMatches(host?.design_catalog?.bees_rollout,
+            snapshot.machines.find(m=>m.id===learner.assigned_machine_id)))
+            return 'The actor broker route differs from its assigned learner.';
+
     }
     return null;
 }
@@ -2775,16 +2775,11 @@ class ExperimentHub {
         // coordinator restart. A dispatched operation may have run.
         const resetEvaluators=(s.evaluator_actions||[]).some(action=>
             ['pending','dispatched'].includes(action.status));
-        const resetInstallStarts=s.jobs.some(job=>job.pending_install_start||job.pending_bees_bundle_start);
+        const resetInstallStarts=s.jobs.some(job=>job.pending_install_start);
         if(resetBundles||resetDistributed||resetQueuedDistributed||
             resetEvaluators||resetInstallStarts) {
             const next=copy(s);
             for(const job of next.jobs) {
-                if(job.pending_bees_bundle_start) {
-                    delete job.pending_bees_bundle_start;
-                    if(job.status==='waiting_adapter'&&!job.dispatch_id)
-                        job.status_reason='Coordinator restarted; reauthorize the remaining Bees bundle Starts.';
-                }
                 if(job.pending_install_start) {
                     // An install may finish while the coordinator is down.
                     // An ordinary restart is not renewed Start approval.
@@ -4164,6 +4159,7 @@ class ExperimentHub {
                     job.gpu_qualification.diagnostic=
                         'Lease released before GPU access proof completed.';
                 }
+                delete job.pending_bees_bundle_start;
                 job.lease_id=null;
                 job.assigned_machine_id=null;
                 job.assigned_at=null;
@@ -8022,13 +8018,14 @@ class ExperimentHub {
                 actors:selectedChoices.map(choice=>choice.actor)};
         }
         const {bundleId,jobs,leases}=this.queueBeesDistributedGroupIn(next,value,snapshot);
+        for(const job of jobs)approveBeesAssignment(job);
         this.commit(next);
         return {
             bundle_id:bundleId,
             members:jobs.map(copy),
             leases:leases.map(lease=>({...copy(lease),receipt_fresh:false})),
             starts_authorized:0,
-            note:'All remote Bees actors and one authoritative PPO learner are now reserved. Use resource-bundle Start only after authenticated broker tunnels and lease receipts are ready.',
+            note:'Training submitted. Assigned workers start automatically as their leases and runtimes become ready.',
         };
     }
     queueBeesLiveActor(value) {
@@ -8095,10 +8092,10 @@ class ExperimentHub {
         const block=beesLiveActorBlock(snapshot,{...job,assigned_machine_id:machine.id});
         if(block)throw Error(block);
         const lease=this.claimJobIn(next,job,machine.id,machine);
-        job.release_on_terminal=true;
+        approveBeesAssignment(job);
         this.commit(next);
         return {job:copy(job),lease:{...copy(lease),receipt_fresh:false},
-            note:'Actor reserved independently; Start once native lease and device readiness are verified.'};
+            note:'Actor assigned. It starts automatically when its original lease is ready.'};
     }
     queueBeesDistributedGroupIn(next,value,snapshot,learnerOverrides=undefined) {
         if(!object(value)||value.confirm_queue!==true||
@@ -8405,19 +8402,22 @@ class ExperimentHub {
             ['pending','needs_review'].includes(plan.status));
         const bees=members[0].project_id==='bees_native'&&
             members.slice(1).every(job=>job.project_id==='bees_rollout');
-        // Manual Bees launches are explicitly authorized against the
-        // complete frozen membership, but only ready members dispatch.
-        // Scheduled/automated and other project bundles keep their
-        // existing all-ready approval contract.
-        const elastic=bees&&origin==='operator'&&!pending;
-        const learner=members[0];
-        if(elastic&&!nativeStartReadiness(snapshot,learner).eligible&&
-            !(learner.dispatch_id&&['start_requested','launch_requested','running'].includes(learner.status)))
-            throw Error('The Bees learner must be ready or already active.');
-        const ready=elastic?members.filter(job=>nativeStartReadiness(snapshot,job).eligible):members;
-        const deferred=elastic?members.slice(1).filter(job=>job.status==='waiting_adapter'&&
-            !job.dispatch_id&&job.lease_id&&!ready.includes(job)):[];
-        if(!ready.length&&!deferred.length)throw Error('No remaining Bees bundle members to Start.');
+        // Existing reserved Bees groups use the same assignment path as new
+        // jobs. The operator no longer needs to time a Start to a heartbeat.
+        if(bees&&origin==='operator'&&!pending) {
+            const learner=members[0];
+            if(learner.capacity_released_at||
+                !['waiting_adapter','start_requested','launch_requested','running'].includes(learner.status))
+                throw Error('The original Bees learner is no longer active.');
+            const next=copy(this.state);
+            const waiting=members.filter(job=>job.status==='waiting_adapter'&&!job.dispatch_id&&job.lease_id);
+            if(!waiting.length)throw Error('No remaining Bees bundle members to start.');
+            for(const job of waiting)approveBeesAssignment(next.jobs.find(item=>item.id===job.id));
+            this.commit(next);
+            return {bundle_id:value.bundle_id,starts_authorized:0,remaining_unstarted:waiting.length,
+                dispatches:[],simultaneous_start_guaranteed:false,release_on_terminal:true};
+        }
+        const ready=members;
         for(const job of ready) {
             const readiness=nativeStartReadiness(snapshot,job);
             if(!readiness.eligible)
@@ -8448,14 +8448,6 @@ class ExperimentHub {
             dispatches.push({job_id:selected.id,dispatch_id:selected.dispatch_id,
                 machine_id:selected.assigned_machine_id});
         }
-        for(const job of deferred) {
-            const selected=next.jobs.find(item=>item.id===job.id);
-            const parent=next.jobs.find(item=>item.id===learner.id);
-            selected.pending_bees_bundle_start={lease_id:job.lease_id,machine_id:job.assigned_machine_id,
-                configuration_sha256:job.configuration_sha256,learner_dispatch_id:parent.dispatch_id};
-            if(value.release_on_terminal===true)selected.release_on_terminal=true;
-            selected.status_reason='Bundle Start approved; waiting for this actor’s native readiness.';
-        }
         if(pending) {
             const resolved=next.bundle_start_plans.find(plan=>plan.id===pending.id);
             resolved.status='authorized';
@@ -8464,41 +8456,57 @@ class ExperimentHub {
         }
         this.commit(next);
         return {bundle_id:value.bundle_id,starts_authorized:dispatches.length,
-            ...(elastic?{remaining_unstarted:members.filter(job=>!job.dispatch_id&&!ready.includes(job)&&job.status==='waiting_adapter').length}:{}),
             dispatches,simultaneous_start_guaranteed:false,
             release_on_terminal:value.release_on_terminal===true};
     }
-    // Manual elastic bundle approval includes its original reserved actors.
-    // A later authenticated heartbeat can dispatch each once, without
-    // requiring the operator to repeat Start or retrying an owned process.
+    // Assignment is durable operator intent, independent of heartbeat timing
+    // or coordinator restarts. Only a fresh matching lease can be dispatched.
     advancePendingBeesBundleStarts() {
         if(this.softwareMaintenance||!this.state.jobs.some(job=>job.pending_bees_bundle_start))return;
         const snapshot=this.snapshot(),next=copy(this.state);
         let changed=false;
-        for(const job of snapshot.jobs.filter(item=>item.pending_bees_bundle_start)) {
+        // Learner first; an actor need not delay or gate another worker.
+        const jobs=snapshot.jobs.filter(job=>job.pending_bees_bundle_start)
+            .sort((a,b)=>Number(a.project_id==='bees_rollout')-Number(b.project_id==='bees_rollout'));
+        for(const job of jobs) {
             const approval=job.pending_bees_bundle_start;
             const selected=next.jobs.find(item=>item.id===job.id);
-            const learner=snapshot.jobs.find(item=>item.id===job.frozen_parameters?.learner_job_id);
             const lease=snapshot.reservations.find(item=>item.id===approval.lease_id&&
                 item.job_id===job.id&&item.machine_id===approval.machine_id&&
                 item.project_id===job.project_id&&item.issued_by==='experiment-hub'&&
                 ['offered','acknowledged'].includes(item.status));
-            if(job.project_id!=='bees_rollout'||job.bees_live_actor===true||
-                job.status!=='waiting_adapter'||job.dispatch_id||job.capacity_released_at||
-                job.lease_id!==approval.lease_id||job.assigned_machine_id!==approval.machine_id||
+            const learner=job.project_id==='bees_rollout'?next.jobs.find(item=>
+                item.id===job.frozen_parameters?.learner_job_id):job;
+            if(!beesWanJob(job)||job.status!=='waiting_adapter'||job.dispatch_id||
+                job.capacity_released_at||job.lease_id!==approval.lease_id||
+                job.assigned_machine_id!==approval.machine_id||
                 job.configuration_sha256!==approval.configuration_sha256||!lease||
-                learner?.project_id!=='bees_native'||learner.dispatch_id!==approval.learner_dispatch_id||
-                !['start_requested','launch_requested','running'].includes(learner.status)||
-                learner.capacity_released_at) {
+                learner?.project_id!=='bees_native'||learner.capacity_released_at||
+                !['waiting_adapter','start_requested','launch_requested','running'].includes(learner.status)||
+                (approval.learner_dispatch_id&&learner.dispatch_id!==approval.learner_dispatch_id)) {
                 delete selected.pending_bees_bundle_start;
                 changed=true;continue;
             }
+            const host=snapshot.machines.find(machine=>machine.id===job.assigned_machine_id);
+            const proof=job.gpu_qualification;
+            // Linux GPU device proof is an internal step of the assigned job,
+            // not a separate operator action. Windows uses its pinned UUID.
+            if(job.resources.gpu_count&&host?.agent_platform==='linux'&&
+                !(job.project_id==='bees_native'&&host.design_catalog?.bees_native?.docker_gpu_start===true)&&
+                !proof?.current&&!proof?.cleanup_required&&
+                (proof?.lease_id!==lease.id||proof.status==='verified')&&
+                !gpuProbeBlock(job,lease,host)) {
+                selected.gpu_qualification={request_id:crypto.randomUUID(),lease_id:lease.id,
+                    machine_id:host.id,status:'requested',requested_at:now(),first_offered_at:null};
+                changed=true;continue;
+            }
+            if(job.project_id==='bees_rollout'&&!learner.dispatch_id)continue;
             if(!nativeStartReadiness(snapshot,job).eligible)continue;
             selected.status='start_requested';
             selected.dispatch_id=crypto.randomUUID();
             selected.start_requested_at=now();
             selected.start_first_offered_at=null;
-            selected.status_reason='Approved Bees bundle actor is ready; awaiting native launch.';
+            selected.status_reason='Assigned worker ready; launching native training.';
             delete selected.pending_bees_bundle_start;
             changed=true;
         }
@@ -8515,7 +8523,7 @@ class ExperimentHub {
         ].includes(key)))
             throw Error('Choose an exact group and its unattended Start policy.');
         const members=exactResourceBundle(this.state,value,'confirm_schedule');
-        if(members.some(job=>job.status!=='waiting_adapter'||job.dispatch_id||
+        if(members.some(job=>job.status!=='waiting_adapter'||job.dispatch_id||job.pending_bees_bundle_start||
             !job.lease_id||!job.assigned_machine_id))
             throw Error('Only entirely unstarted, reserved resource bundles can schedule a future Start.');
         const gpu=members.some(job=>job.resources?.gpu_count>0);

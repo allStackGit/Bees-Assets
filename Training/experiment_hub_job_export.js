@@ -152,6 +152,7 @@ function resourceProvenance(snapshot,selectedJobs) {
                     status_reason:child.status_reason??null,
                     execution_diagnostic:child.execution_diagnostic??null,
                     pending_bundle_start:Boolean(child.pending_bees_bundle_start),
+                    gpu_qualification:redactMetadata(child.gpu_qualification??null),
                     frozen_threads:child.frozen_parameters?.threads??null,
                     lease:leaseFor(child),
                 })),

@@ -2478,7 +2478,7 @@ document.addEventListener('DOMContentLoaded', () => {
         panel.innerHTML='<h4>Bees Unity — distributed WAN training</h4>'+
             '<p class="muted">Reserve one authoritative MA-POCA learner and 1–64 independently leased Unity actors. '+
             'Automatically provisioned actors connect directly over Tailnet; previously enrolled actors may use a pinned SSH forward. '+
-            'Uses the Run name, Continue previous job and metric selection from the Train form above. The number of remote actor rows determines this job’s actor count, not the saved Design. Reserving does not start any workload.</p>'+
+            'Uses the Run name, Continue previous job and metric selection from the Train form above. Select the machines and resources; training starts automatically.</p>'+
             '<div class="hub-controls">'+
             '<label>Saved WAN learner <select id="hub-bees-wan-config"></select></label>'+
             '<label>Learner machine <select id="hub-bees-wan-learner"></select></label>'+
@@ -2487,12 +2487,12 @@ document.addEventListener('DOMContentLoaded', () => {
             '<label>Learner exclusive GPUs <select id="hub-bees-wan-learner-gpus"><option value="0">CPU</option><option value="1" selected>1 GPU</option><option value="2">2 GPUs (separate inference)</option></select></label></div>'+
             '<div id="hub-bees-wan-actors"></div>'+
             '<div class="hub-controls"><button type="button" id="hub-bees-wan-add">Add remote actor</button>'+
-            '<button type="button" id="hub-bees-wan-reserve">Reserve Bees WAN group</button>'+
-            '<button type="button" id="hub-bees-wan-auto">Auto-reserve actors</button>'+
+            '<button type="button" id="hub-bees-wan-reserve">Start distributed training</button>'+
+            '<button type="button" id="hub-bees-wan-auto">Auto-select actors and start</button>'+
             '<label><input type="checkbox" id="hub-bees-wan-auto-gpus"> Allow qualified remote GPUs</label></div>'+
             '<p id="hub-bees-wan-availability" class="muted" role="status"></p>'+
             '<p id="hub-bees-wan-result" class="hub-notice" role="status"></p>'+
-            '<h4>Reserved Bees WAN groups — start, stop or cancel</h4>'+
+            '<h4>Distributed Bees jobs — status and stop</h4>'+
             '<p id="hub-bees-wan-bundle-message" class="hub-notice" role="status"></p>'+
             '<div id="hub-bees-wan-bundles"></div>';
         $('hub-resource-bundle-rows').parentElement.insertAdjacentElement('beforebegin',panel);
@@ -2508,8 +2508,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 const learner=wanLearnerSelection(config,machine_id);
                 const actorCount=$('hub-bees-wan-actors').children.length;
                 if(actorCount<1||actorCount>64)throw Error('Add 1–64 remote actor rows for this job.');
-                if(!confirm(wanLineageConfirmation(config,learner)+'Automatically select and reserve '+actorCount+
-                    ' compatible actor machines using their available resources and the selected GPU permission? No jobs will start.'))return;
+                if(!confirm(wanLineageConfirmation(config,learner)+'Automatically select and start '+actorCount+
+                    ' compatible actor machines using their available resources and the selected GPU permission?'))return;
                 const result=await action('hub/distributed/bees',{
                     confirm_queue:true,auto_cpu_actors:true,actor_count:actorCount,
                     allow_actor_gpus:$('hub-bees-wan-auto-gpus').checked,
@@ -2518,8 +2518,7 @@ document.addEventListener('DOMContentLoaded', () => {
                             ram_mb:Number($('hub-bees-wan-learner-ram').value),
                             gpu_count:Number($('hub-bees-wan-learner-gpus').value)}},
                 });
-                feedback('hub-bees-wan-result','Automatically reserved '+result.members.length+
-                    ' native jobs. Review the resource bundle before Start.');
+                feedback('hub-bees-wan-result','Submitted '+result.members.length+' workers for training. Each starts automatically.');
                 await reload();
             }catch(error){
                 feedback('hub-bees-wan-result',String(error.message||error));
@@ -2581,9 +2580,9 @@ document.addEventListener('DOMContentLoaded', () => {
                     };
                 });
                 const learner=wanLearnerSelection(config,learnerMachine);
-                if(!confirm(wanLineageConfirmation(config,learner)+'Reserve the selected Bees learner and '+actors.length+
+                if(!confirm(wanLineageConfirmation(config,learner)+'Start the selected Bees learner and '+actors.length+
                     ' remote Unity actors on '+machines.size+
-                    ' machines? The native WAN resource bundle will not Start automatically.'))return;
+                    ' machines?'))return;
                 const result=await action('hub/distributed/bees',{
                     confirm_queue:true,
                     learner:{
@@ -2595,8 +2594,8 @@ document.addEventListener('DOMContentLoaded', () => {
                     actors,
                 });
                 feedback('hub-bees-wan-result',
-                    'Reserved '+result.members.length+' native jobs in bundle '+
-                    result.bundle_id.slice(-8)+'. Use the resource-bundle Start controls after private tunnels and leases are ready.');
+                    'Submitted '+result.members.length+' native jobs in group '+
+                    result.bundle_id.slice(-8)+'. Workers start automatically.');
                 await reload();
             }catch(error){
                 feedback('hub-bees-wan-result',String(error.message||error));
@@ -2963,14 +2962,13 @@ document.addEventListener('DOMContentLoaded', () => {
             if(beesPanel&&complete&&elasticBees&&members.length>1)
                 row.append(button('Duplicate WAN group',()=>duplicateBeesWanGroup(learner)));
             const canStart=complete&&!unresolvedLaunch&&(elasticBees
-                ?(ready.includes(learner)||Boolean(learner.dispatch_id)&&
-                    ['start_requested','launch_requested','running'].includes(learner.status))&&
+                ?['waiting_adapter','start_requested','launch_requested','running'].includes(learner.status)&&
                     members.some(job=>job.status==='waiting_adapter'&&!job.dispatch_id&&job.lease_id&&!job.pending_bees_bundle_start)
                 :ready.length===members.length);
             const reserved=complete&&members.every(job=>
                 job.status==='waiting_adapter'&&!job.dispatch_id&&
                 Boolean(job.lease_id)&&Boolean(job.assigned_machine_id));
-            if(reserved&&!unresolvedLaunch) {
+            if(reserved&&!unresolvedLaunch&&!elasticBees) {
                 const usesGpu=members.some(job=>job.resources?.gpu_count>0);
                 let keepAcrossRestart=false;
                 if(!usesGpu) {
@@ -3036,7 +3034,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if(canStart)row.append(button(elasticBees?'Start Bees bundle':'Start entire bundle',async()=>{
                 const autoRelease=$('hub-native-release-on-terminal').checked;
                 if(!confirm((elasticBees
-                    ?'Authorize the original reserved Bees bundle members? Ready members start now; remaining workers start automatically once their original leases and native readiness are verified. Coordinator restart disarms pending Starts. '
+                    ?'Start the previously reserved Bees bundle? Each assigned worker starts automatically. '
                     :'Authorize '+members.length+
                     ' independent native Starts across the selected Windows/Linux machines in one durable operation? '+
                     'All members must retain their original leases, fresh native readiness and any GPU access qualification. '+
@@ -9761,13 +9759,13 @@ document.addEventListener('DOMContentLoaded', () => {
                         const adaptive=confirm('Enable adaptive actor population? OK: adaptive, Cancel: fixed.');
                         const processes=prompt('Initial actor processes (1–8, no more than initial Unity players):','1');
                         if(processes===null)return;
-                        if(!confirm('Reserve '+host.id+' as an independent actor for '+(j.run_name||j.configuration_name)+
-                            '? The running learner is unchanged. Start the actor after its lease is acknowledged.'))return;
+                        if(!confirm('Attach and start '+host.id+' for '+(j.run_name||j.configuration_name)+
+                            '? The running learner is unchanged.'))return;
                         await action('hub/distributed/bees/attach',{confirm_queue:true,learner_job_id:j.id,
                             actor:{machine_id:host.id,resources,envs:Number(envs),
                                 auto_envs:adaptive,actor_processes:Number(processes),
                                 device:resources.gpu_count===1?'cuda':'cpu'}});
-                        feedback('hub-job-message','Remote actor reserved; use Start native job once its lease is acknowledged.');
+                        feedback('hub-job-message','Remote actor assigned; it will start automatically.');
                         await reload();
                     }catch(error){feedback('hub-job-message',String(error.message||error));}
                 }));
@@ -9793,6 +9791,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 !probeHoldsClaim)
                 actions.append(document.createTextNode('GPU access verified automatically at Start. '));
             if(!automaticBeesGpuProbe&&j.gpu_probe_block===null&&
+                (!j.pending_bees_bundle_start||proof?.status==='rejected')&&
                 (proof?.status!=='requested'||proof.automation_paused))
                 actions.append(button(proof?.automation_paused?'Resume GPU access probe':
                     proof?.status==='verified'?'Recheck GPU device access':
@@ -10066,8 +10065,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 (j.project_id==='bees_rollout'||j.project_id==='bees_native'&&j.frozen_parameters?.wan_actors>0);
             if(j.status==='waiting_adapter'&&wanBundleMember)
                 actions.append(Object.assign(document.createElement('span'),{
-                    className:'hub-secondary',textContent:'Start from the reserved Bees WAN group above.'}));
-            if(j.status==='waiting_adapter'&&!j.pending_install_start&&!wanBundleMember&&
+                    className:'hub-secondary',textContent:j.pending_bees_bundle_start?'Assigned; starts automatically.':'Start the previously reserved Bees group above.'}));
+            if(j.status==='waiting_adapter'&&!j.pending_install_start&&!j.pending_bees_bundle_start&&!wanBundleMember&&
                 (readiness?.eligible===true||
                     ['courier','tinybrains'].includes(j.project_id)&&
                     machine?.status==='connected'&&machine.local_executor_enabled===true&&
