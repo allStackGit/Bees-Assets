@@ -339,9 +339,9 @@ def author_human_campaign_fleet(output: Path, source_run: Path, seed: int,
         actual_positions = sorted(tuple(row["position"]) for row in scene["mining_asteroids"])
         if actual_positions != sorted(tuple(point) for point in expected_positions):
             raise ValueError("native Neptune author did not preserve its five source mining sites")
-        # Both source Neptune missions release autonomous Bee combat after
-        # their authored briefing flow. Neptune I has no native post-briefing
-        # combat cue yet, so keep its opponent functional at mission start.
+    if mission["id"] in (4, 5, 6):
+        # The source missions run the Bee HiveMind for their reinforcement
+        # fleets; native campaign scenes must activate that same controller.
         scene["activate_hivemind"] = True
 
     remaining_by_type = {
@@ -512,7 +512,7 @@ def campaign_inputs(save_directory: Path, map_index: int, mission_id: int = 0,
         )
         if len(selected_ids) != 4:
             raise ValueError("Unity Pluto II needs its two Scout and two Gunship squads in the save")
-    elif mission_id in (2, 3, 4, 5):
+    elif mission_id in (2, 3, 4, 5, 6):
         if selected_squad_ids is None:
             chosen = level_options.get("ChosenSquads")
             if isinstance(chosen, list):
@@ -532,7 +532,7 @@ def campaign_inputs(save_directory: Path, map_index: int, mission_id: int = 0,
         # native ID 1. CLI and LevelOptions values remain Unity database IDs.
         selected_ids = [saved_id + 1 for saved_id in selected_squad_ids]
     else:
-        raise ValueError("native campaign scene synthesis currently supports Pluto I–IV and Neptune I–II")
+        raise ValueError("native campaign scene synthesis currently supports Pluto I–IV and Neptune I–III")
     by_id = {row["saved_squad_id"]: row for row in roster}
     missing = [saved_id for saved_id in selected_ids if saved_id not in by_id]
     if missing:
@@ -741,11 +741,24 @@ def author_neptune_of_production(output: Path, save_directory: Path,
     )
 
 
+def author_neptune_pressing_forward(output: Path, save_directory: Path,
+                                    source_run: Path, seed: int,
+                                    selected_squad_ids: list[int] | None):
+    catalog = load_original_campaign_catalog()
+    mission = catalog[6]
+    scene_context, _, selected = campaign_inputs(
+        save_directory, mission["map_index"], 6, selected_squad_ids,
+    )
+    return author_human_campaign_fleet(
+        output, source_run, seed, mission, scene_context, selected,
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path, help="new native_game_schema scene JSON")
-    parser.add_argument("--mission-id", type=int, choices=(0, 1, 2, 3, 4, 5), default=0,
-                        help="original source campaign mission (0–3: Pluto I–IV; 4–5: Neptune I–II)")
+    parser.add_argument("--mission-id", type=int, choices=(0, 1, 2, 3, 4, 5, 6), default=0,
+                        help="original source campaign mission (0–3: Pluto I–IV; 4–6: Neptune I–III)")
     saves = parser.add_mutually_exclusive_group(required=True)
     saves.add_argument("--save-directory", type=Path)
     saves.add_argument("--sql-dump", type=Path)
@@ -758,7 +771,7 @@ def main():
     if (args.sql_dump is not None and (args.user_id is None or args.user_id <= 0)) or (
             args.save_directory is not None and args.user_id is not None):
         parser.error("--sql-dump requires --user-id; --user-id cannot accompany --save-directory")
-    if args.mission_id not in (2, 3, 4, 5) and args.selected_squad_id is not None:
+    if args.mission_id not in (2, 3, 4, 5, 6) and args.selected_squad_id is not None:
         parser.error("--selected-squad-id applies only to missions with a persisted selection")
     try:
         with tempfile.TemporaryDirectory(prefix="bees-campaign-save-") as temporary:
@@ -776,6 +789,9 @@ def main():
                     output, directory, run, seed, args.selected_squad_id,
                 ),
                 5: lambda output, directory, run, seed: author_neptune_of_production(
+                    output, directory, run, seed, args.selected_squad_id,
+                ),
+                6: lambda output, directory, run, seed: author_neptune_pressing_forward(
                     output, directory, run, seed, args.selected_squad_id,
                 ),
             }[args.mission_id]

@@ -2606,6 +2606,8 @@ def _source_neptune_seize_waves(scene: dict, player_side: int) -> list[dict]:
         ids = _source_saved_squad_selection(
             scene, 3 - player_side, specs, selected,
         )
+        if len(ids) != len(specs):
+            raise ValueError("Unity Neptune I saved roster cannot satisfy a source enemy group")
         selected.update(ids)
         waves.append({
             "after_seconds": 0.1,
@@ -2614,6 +2616,64 @@ def _source_neptune_seize_waves(scene: dict, player_side: int) -> list[dict]:
             "entry": [0.0, 0.0],
         })
     return waves
+
+
+def _source_neptune_pressing_forward_wave(scene: dict, player_side: int) -> list[dict]:
+    """Translate Neptune III's setup-time blockade deployment."""
+    source_file = (Path(__file__).resolve().parents[2] /
+                   "Scripts/Levels/Neptune3PressingForward.cs")
+    source = source_file.read_text(encoding="utf-8")
+    start = source.find("public void Neptune3PressingForwardCampaign()")
+    end = source.find("public void", start + 1)
+    if start < 0:
+        raise ValueError("Unity Neptune III source mission method is unavailable")
+    method = source[start:end if end >= 0 else len(source)]
+    marker = "AddReinforcementSquads(new List<SavedSquad>()"
+    position = method.find(marker)
+    opening = method.find("{", position + len(marker)) if position >= 0 else -1
+    if opening < 0:
+        raise ValueError("Unity Neptune III source reinforcement list is unavailable")
+    depth = 0
+    closing = None
+    for offset in range(opening, len(method)):
+        depth += (method[offset] == "{") - (method[offset] == "}")
+        if depth == 0:
+            closing = offset
+            break
+    if closing is None:
+        raise ValueError("Unity Neptune III source reinforcement list is malformed")
+    specs = [(name, int(count), fewer == "true", more == "true")
+        for name, count, fewer, more in re.findall(
+            r"GetSquadByComposition\(this,\s*ConfigData\.ShipTypes\.(\w+),"
+            r"\s*(\d+)(?:,\s*(true|false))?(?:,\s*(true|false))?\)",
+            method[opening + 1:closing],
+        )]
+    call_end = method.find(");", closing)
+    if not specs or call_end < 0:
+        raise ValueError("Unity Neptune III source reinforcement call is incomplete")
+    routes = _source_two_route_arguments(method[closing + 1:call_end])
+    if routes != (
+        "CurrentLevelOptions.AIStartingPosition - new Vector2(-100, 0)",
+        "CurrentLevelOptions.AIStartingPosition",
+    ):
+        raise ValueError("Unity Neptune III reinforcement route changed")
+    homes = scene.get("starting_positions")
+    if not isinstance(homes, list) or len(homes) != 2:
+        raise ValueError("Original Neptune III needs both source starting positions")
+    home = homes[2 - player_side]
+    if (not isinstance(home, list) or len(home) != 2 or
+            any(type(value) not in (int, float) or not math.isfinite(value)
+                for value in home)):
+        raise ValueError("Original Neptune III needs a finite Bee starting position")
+    selected = _source_saved_squad_selection(scene, 3 - player_side, specs, set())
+    if len(selected) != len(specs):
+        raise ValueError("Unity Neptune III saved roster cannot satisfy its source blockade")
+    return [{
+        "after_seconds": 0.1,
+        "saved_squad_ids": selected,
+        "spawn": [home[0] + 100.0, home[1]],
+        "entry": home,
+    }]
 
 
 def _source_neptune_production_waves(scene: dict, player_side: int) -> list[dict]:
@@ -3255,6 +3315,9 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
         dialogue["has_factory"] = any(
             ship.get("side") == player_side and ship.get("ship_type") == 9
             for ship in scene["ships"]
+        )
+        dialogue["reinforcements"] = _source_neptune_pressing_forward_wave(
+            scene, player_side,
         )
         kind = "neptune_pressing_forward"
     elif mission_id == 4:
