@@ -2676,6 +2676,117 @@ def _source_neptune_pressing_forward_wave(scene: dict, player_side: int) -> list
     }]
 
 
+def _source_titania_beenoculars_waves(scene: dict, player_side: int) -> list[dict]:
+    """Translate Titania II's four immediate squads and five timed waves."""
+    source_file = (Path(__file__).resolve().parents[2] /
+                   "Scripts/Levels/Titania2Beenoculars.cs")
+    source = source_file.read_text(encoding="utf-8")
+    start = source.find("public void Titania2BeenocularsCampaign()")
+    end = source.find("private void StageTitania2HumanFleetAtCenter", start)
+    if start < 0 or end < 0:
+        raise ValueError("Unity Titania II source mission boundaries are unavailable")
+    method = source[start:end]
+    bounds = scene.get("bounds")
+    minimum = bounds.get("min") if isinstance(bounds, dict) else None
+    maximum = bounds.get("max") if isinstance(bounds, dict) else None
+    if (not isinstance(minimum, list) or not isinstance(maximum, list) or
+            len(minimum) != 2 or len(maximum) != 2):
+        raise ValueError("Original Titania II needs finite authored map bounds")
+    bounds_values = [*minimum, *maximum]
+    if any(type(value) not in (int, float) or not math.isfinite(value)
+           for value in bounds_values):
+        raise ValueError("Original Titania II has invalid authored map bounds")
+
+    timers = [(match.start(), float(match.group(2))) for match in re.finditer(
+        r"ScaledTimer\s+wave(\d+)\s*=\s*new\s+ScaledTimer\(\s*"
+        r"([0-9]+(?:\.[0-9]+)?)f", method,
+    )]
+    if [delay for _, delay in timers] != [60.0, 120.0, 210.0, 300.0, 375.0]:
+        raise ValueError("Unity Titania II source wave timers changed")
+    source_opening, source_timed, _ = load_titania_beenoculars_waves()
+    source_types = _source_ship_type_values()
+    selected_ids, waves = set(), []
+    cursor, marker = 0, "AddTitania2BeeWave(new List<SavedSquad>()"
+    parsed_opening = []
+    parsed_timed: dict[int, list[int]] = {}
+    while (position := method.find(marker, cursor)) >= 0:
+        opening = method.find("{", position + len(marker))
+        depth = 0
+        closing = None
+        for offset in range(opening, len(method)):
+            depth += (method[offset] == "{") - (method[offset] == "}")
+            if depth == 0:
+                closing = offset
+                break
+        if closing is None:
+            raise ValueError("Unity Titania II source squad list is malformed")
+        specs = [(name, int(count), fewer == "true", more == "true")
+            for name, count, fewer, more in re.findall(
+                r"GetSquadByComposition\(this,\s*ConfigData\.ShipTypes\.(\w+),"
+                r"\s*(\d+)(?:,\s*(true|false))?(?:,\s*(true|false))?\)",
+                method[opening + 1:closing],
+            )]
+        call_end = method.find(");", closing)
+        if not specs or call_end < 0:
+            raise ValueError("Unity Titania II source reinforcement call is incomplete")
+        route = _source_call_arguments(method[closing + 1:call_end])
+        if len(route) != 2:
+            raise ValueError("Unity Titania II source lane is incomplete")
+        try:
+            normalized = tuple(float(value.removesuffix("f")) for value in route)
+        except ValueError as error:
+            raise ValueError("Unity Titania II source lane is not numeric") from error
+        due = next((delay for timer_position, delay in reversed(timers)
+                    if timer_position < position), 0.1)
+        horizontal_entry = abs(normalized[0]) >= abs(normalized[1])
+        for squad_index, spec in enumerate(specs):
+            lane_offset = (squad_index - (len(specs) - 1) * 0.5) * 0.16
+            x = normalized[0] if horizontal_entry else normalized[0] + lane_offset
+            y = normalized[1] + lane_offset if horizontal_entry else normalized[1]
+            horizontal = abs(x) >= abs(y)
+            if not horizontal and y > 0:
+                requested_height = max(0.35, min(0.85, abs(x)))
+                requested_side = -1.0 if x < 0 else 1.0
+                x = requested_side
+                y = requested_height
+                horizontal = True
+            positive_edge = horizontal and x >= 0
+            tangent_min = (minimum[1] + 24) if horizontal else (minimum[0] + 24)
+            tangent_max = (maximum[1] - 24) if horizontal else (maximum[0] - 24)
+            normalized_tangent = y if horizontal else x
+            tangent = tangent_min + (tangent_max - tangent_min) * (
+                max(-1.0, min(1.0, normalized_tangent)) + 1.0
+            ) * 0.5
+            if horizontal:
+                spawn = [maximum[0] + 80 if positive_edge else minimum[0] - 80, tangent]
+                entry = [maximum[0] - 28 if positive_edge else minimum[0] + 28, tangent]
+            else:
+                spawn = [tangent, minimum[1] - 80]
+                entry = [tangent, minimum[1] + 28]
+            ids = _source_saved_squad_selection(
+                scene, 3 - player_side, [spec], selected_ids,
+            )
+            selected_ids.update(ids)
+            types = [source_types[spec[0]]]
+            parsed = parsed_opening if due == 0.1 else parsed_timed.setdefault(int(due), [])
+            parsed.extend(types)
+            waves.append({
+                "after_seconds": due,
+                "saved_squad_ids": ids,
+                "spawn": spawn,
+                "entry": entry,
+            })
+        cursor = closing + 1
+    if len(parsed_opening) != len(source_opening) or set(parsed_timed) != set(source_timed):
+        raise ValueError("Unity Titania II source opening or timed waves changed")
+    for due, expected in source_timed.items():
+        if parsed_timed.get(due) != list(expected):
+            raise ValueError("Unity Titania II source timed wave composition changed")
+    if not waves:
+        raise ValueError("Unity Titania II source has no physical reinforcement squads")
+    return waves
+
+
 def _source_neptune_production_waves(scene: dict, player_side: int) -> list[dict]:
     """Translate Neptune II's timed physical SavedSquad arrivals."""
     source_file = (Path(__file__).resolve().parents[2] /
@@ -3353,7 +3464,8 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
             objective = {
                 "defending_side": player_side,
                 "protected_ship_id": targets[0]["entity_id"],
-                "seconds": victory_duration,
+                "seconds": (victory_duration if
+                    scene.get("source_titania_one_won") is True else defeat_duration),
             }
         if not isinstance(objective, dict):
             raise ValueError("Original Titania II survival objective must be an object")
@@ -3372,6 +3484,9 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
                 "Original Titania II requires its source 330/480-second HumanTarget objective"
             )
         dialogue["under_heavy_fire"] = duration == defeat_duration
+        dialogue["reinforcements"] = _source_titania_beenoculars_waves(
+            scene, player_side,
+        )
         kind = "titania_beenoculars"
     elif mission_id == 10:
         # Source Uranus II reads HasMetAlejandraAndEmilia from campaign

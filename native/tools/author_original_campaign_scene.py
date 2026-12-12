@@ -12,6 +12,7 @@ import copy
 from functools import lru_cache
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -31,6 +32,7 @@ from author_original_unity_level import (
 from native_campaign_catalog import (
     load_original_campaign_catalog,
     load_pluto_bluer_pastures_contract,
+    load_titania_beenoculars_waves,
 )
 
 
@@ -158,6 +160,8 @@ def attach_source_campaign_context(scene: dict, mission: dict,
             "user_side": source_context["human_side"],
         },
     })
+    if "source_titania_one_won" in source_context:
+        source_view["source_titania_one_won"] = source_context["source_titania_one_won"]
     source_contract = source_campaign_level_contract(source_view)
     native_mission = {}
     for field in ("survival", "campaign_dialogue"):
@@ -228,6 +232,69 @@ def attach_source_campaign_context(scene: dict, mission: dict,
         scene["mission"] = native_mission
 
 
+def titania2_source_squad_centers(selected: list[dict], center: list[float],
+                                  bounds: dict) -> list[list[float]]:
+    """Port the source ring placement around Titania's protected HumanTarget."""
+    colliders = json.loads(
+        (ROOT / "native/assets/ship-colliders.json").read_text(encoding="utf-8"),
+    )
+    collider_by_type = {row["ship_type"]: row["shape"]
+                        for row in colliders.get("ships", [])}
+    minimum, maximum = bounds["min"], bounds["max"]
+    placements, occupied_radii = [], []
+    for squad in selected:
+        living = [ship for ship in squad["ships"] if ship["is_dead"] is False]
+        extents = [0.0, 0.0]
+        for ship in living:
+            shape = collider_by_type.get(ship["ship_type"])
+            if not isinstance(shape, dict):
+                raise ValueError("Titania II source fleet has no Unity ship collider")
+            if shape.get("kind") == "box":
+                half = shape.get("half_extents")
+            elif shape.get("kind") == "circle":
+                half = [shape.get("radius"), shape.get("radius")]
+            elif shape.get("kind") == "polygon":
+                vertices = shape.get("vertices")
+                if not isinstance(vertices, list) or not vertices:
+                    raise ValueError("Titania II source polygon collider is malformed")
+                half = [max(abs(point[axis]) for point in vertices) for axis in (0, 1)]
+            else:
+                raise ValueError("Titania II source ship collider is unsupported")
+            offset = shape.get("offset", [0.0, 0.0])
+            formation = ship["offset"]
+            for axis in (0, 1):
+                extents[axis] = max(
+                    extents[axis], abs(formation[axis] + offset[axis]) + half[axis],
+                )
+        formation_radius = max(extents) + 8.0
+        placement = None
+        for ring in range(1, 13):
+            for x in range(-ring, ring + 1):
+                for y in range(-ring, ring + 1):
+                    if max(abs(x), abs(y)) != ring:
+                        continue
+                    candidate = [center[0] + x * 24.0, center[1] + y * 24.0]
+                    if (any(candidate[axis] - formation_radius < minimum[axis] or
+                            candidate[axis] + formation_radius > maximum[axis]
+                            for axis in (0, 1)) or
+                            math.dist(candidate, center) < 22.0 + formation_radius or
+                            any(math.dist(candidate, other) <
+                                formation_radius + other_radius
+                                for other, other_radius in zip(placements, occupied_radii))):
+                        continue
+                    placement = candidate
+                    break
+                if placement is not None:
+                    break
+            if placement is not None:
+                break
+        if placement is None:
+            placement = [center[0], center[1] - (22.0 + formation_radius)]
+        placements.append(placement)
+        occupied_radii.append(formation_radius)
+    return placements
+
+
 def author_human_campaign_fleet(output: Path, source_run: Path, seed: int,
                                 mission: dict, source_context: dict,
                                 selected: list[dict]) -> dict:
@@ -235,7 +302,16 @@ def author_human_campaign_fleet(output: Path, source_run: Path, seed: int,
     types = _source_ship_type_values()
     counts_by_type: dict[int, int] = {}
     positions_by_type: dict[int, list[list[float]]] = {}
-    for saved in selected:
+    titanian_centers = None
+    if mission["id"] == 8:
+        maps = json.loads(MAPS.read_text(encoding="utf-8"))
+        max_bounds = maps[mission["map_index"]]["bounds_max"]
+        titanian_centers = titania2_source_squad_centers(
+            selected,
+            source_context["starting_positions"][source_context["human_side"] - 1],
+            {"min": [-max_bounds[0], -max_bounds[1]], "max": max_bounds},
+        )
+    for saved_index, saved in enumerate(selected):
         members = [member for member in saved["ships"] if member["is_dead"] is False]
         if not members or any(member["ship_type"] in (5, 8, 19)
                               for member in members):
@@ -249,18 +325,31 @@ def author_human_campaign_fleet(output: Path, source_run: Path, seed: int,
                 raise ValueError("source campaign saved squad has an unknown native ship class")
             counts_by_type[kind] = counts_by_type.get(kind, 0) + 1
             positions_by_type.setdefault(kind, []).append([
-                source_context["starting_positions"][source_context["human_side"] - 1][axis]
+                (titanian_centers[saved_index][axis] if titanian_centers is not None else
+                 source_context["starting_positions"][source_context["human_side"] - 1][axis])
                 + member["offset"][axis] for axis in (0, 1)
             ])
     if not selected:
         raise ValueError("source campaign mission requires at least one selected Human squad")
 
     objective_ship_type = None
-    if mission["id"] == 3:
+    if mission["id"] in (3, 8):
         objective_ship_type = types.get("HumanTarget")
         if objective_ship_type is None:
             raise ValueError("native ship catalog has no original HumanTarget class")
-        _, target_position, _, _ = load_pluto_bluer_pastures_contract()
+        if mission["id"] == 3:
+            _, target_position, _, _ = load_pluto_bluer_pastures_contract()
+        else:
+            source = (ROOT / "Scripts/Levels/Titania2Beenoculars.cs").read_text(
+                encoding="utf-8",
+            )
+            center = re.search(
+                r"Titania2Center\s*=\s*new Vector2\(\s*(-?\d+(?:\.\d+)?)f?\s*,\s*"
+                r"(-?\d+(?:\.\d+)?)f?\s*\)", source,
+            )
+            if center is None:
+                raise ValueError("Unity Titania II source center is unavailable")
+            target_position = [float(center.group(1)), float(center.group(2))]
         counts_by_type[objective_ship_type] = 1
         positions_by_type[objective_ship_type] = [list(target_position)]
 
@@ -312,7 +401,13 @@ def author_human_campaign_fleet(output: Path, source_run: Path, seed: int,
             "--seed", str(seed), "--minutes", "15", "--spacing", "24",
         ]
         if objective_ship_type is not None:
-            evacuation_duration, _, _, _ = load_pluto_bluer_pastures_contract()
+            if mission["id"] == 3:
+                evacuation_duration, _, _, _ = load_pluto_bluer_pastures_contract()
+            else:
+                victory_duration, defeat_duration = load_titania_beenoculars_waves()[2]
+                evacuation_duration = (victory_duration if
+                    source_context.get("source_titania_one_won") is True
+                    else defeat_duration)
             arguments.extend([
                 "--objective", "survival", "--objective-side", str(human_side),
                 "--protect-type", str(objective_ship_type), "--survive-seconds",
@@ -339,7 +434,7 @@ def author_human_campaign_fleet(output: Path, source_run: Path, seed: int,
         actual_positions = sorted(tuple(row["position"]) for row in scene["mining_asteroids"])
         if actual_positions != sorted(tuple(point) for point in expected_positions):
             raise ValueError("native Neptune author did not preserve its five source mining sites")
-    if mission["id"] in (4, 5, 6):
+    if mission["id"] in (4, 5, 6, 8):
         # The source missions run the Bee HiveMind for their reinforcement
         # fleets; native campaign scenes must activate that same controller.
         scene["activate_hivemind"] = True
@@ -489,6 +584,14 @@ def campaign_inputs(save_directory: Path, map_index: int, mission_id: int = 0,
     }
     roster = campaign_database_roster(scene, save_directory)
     scene["saved_squad_roster"] = roster
+    if mission_id == 8:
+        progress = json.loads(
+            (save_directory / "user_progress.json").read_text(encoding="utf-8-sig"),
+        )
+        prior_result = progress.get("TitaniaOneWon") if isinstance(progress, dict) else None
+        if prior_result is not None and type(prior_result) is not bool:
+            raise ValueError("Unity Titania I campaign result must be a boolean")
+        scene["source_titania_one_won"] = prior_result is True
     level_options = scene["campaign_level_options"][mission_id]
     for field, side in (("UserStartingPosition", human_side),
                         ("AIStartingPosition", 3 - human_side)):
@@ -512,7 +615,7 @@ def campaign_inputs(save_directory: Path, map_index: int, mission_id: int = 0,
         )
         if len(selected_ids) != 4:
             raise ValueError("Unity Pluto II needs its two Scout and two Gunship squads in the save")
-    elif mission_id in (2, 3, 4, 5, 6):
+    elif mission_id in (2, 3, 4, 5, 6, 8):
         if selected_squad_ids is None:
             chosen = level_options.get("ChosenSquads")
             if isinstance(chosen, list):
@@ -532,7 +635,7 @@ def campaign_inputs(save_directory: Path, map_index: int, mission_id: int = 0,
         # native ID 1. CLI and LevelOptions values remain Unity database IDs.
         selected_ids = [saved_id + 1 for saved_id in selected_squad_ids]
     else:
-        raise ValueError("native campaign scene synthesis currently supports Pluto I–IV and Neptune I–III")
+        raise ValueError("native campaign scene synthesis currently supports Pluto I–IV, Neptune I–III and Titania II")
     by_id = {row["saved_squad_id"]: row for row in roster}
     missing = [saved_id for saved_id in selected_ids if saved_id not in by_id]
     if missing:
@@ -754,11 +857,36 @@ def author_neptune_pressing_forward(output: Path, save_directory: Path,
     )
 
 
+def author_titania_beenoculars(output: Path, save_directory: Path,
+                               source_run: Path, seed: int,
+                               selected_squad_ids: list[int] | None):
+    catalog = load_original_campaign_catalog()
+    mission = catalog[8]
+    scene_context, _, selected = campaign_inputs(
+        save_directory, mission["map_index"], 8, selected_squad_ids,
+    )
+    source = (ROOT / "Scripts/Levels/Titania2Beenoculars.cs").read_text(
+        encoding="utf-8",
+    )
+    center = re.search(
+        r"Titania2Center\s*=\s*new Vector2\(\s*(-?\d+(?:\.\d+)?)f?\s*,\s*"
+        r"(-?\d+(?:\.\d+)?)f?\s*\)", source,
+    )
+    if center is None:
+        raise ValueError("Unity Titania II source center is unavailable")
+    scene_context["starting_positions"][scene_context["human_side"] - 1] = [
+        float(center.group(1)), float(center.group(2)),
+    ]
+    return author_human_campaign_fleet(
+        output, source_run, seed, mission, scene_context, selected,
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path, help="new native_game_schema scene JSON")
-    parser.add_argument("--mission-id", type=int, choices=(0, 1, 2, 3, 4, 5, 6), default=0,
-                        help="original source campaign mission (0–3: Pluto I–IV; 4–6: Neptune I–III)")
+    parser.add_argument("--mission-id", type=int, choices=(0, 1, 2, 3, 4, 5, 6, 8), default=0,
+                        help="original source campaign mission (0–3: Pluto I–IV; 4–6: Neptune I–III; 8: Titania II)")
     saves = parser.add_mutually_exclusive_group(required=True)
     saves.add_argument("--save-directory", type=Path)
     saves.add_argument("--sql-dump", type=Path)
@@ -771,7 +899,7 @@ def main():
     if (args.sql_dump is not None and (args.user_id is None or args.user_id <= 0)) or (
             args.save_directory is not None and args.user_id is not None):
         parser.error("--sql-dump requires --user-id; --user-id cannot accompany --save-directory")
-    if args.mission_id not in (2, 3, 4, 5, 6) and args.selected_squad_id is not None:
+    if args.mission_id not in (2, 3, 4, 5, 6, 8) and args.selected_squad_id is not None:
         parser.error("--selected-squad-id applies only to missions with a persisted selection")
     try:
         with tempfile.TemporaryDirectory(prefix="bees-campaign-save-") as temporary:
@@ -792,6 +920,9 @@ def main():
                     output, directory, run, seed, args.selected_squad_id,
                 ),
                 6: lambda output, directory, run, seed: author_neptune_pressing_forward(
+                    output, directory, run, seed, args.selected_squad_id,
+                ),
+                8: lambda output, directory, run, seed: author_titania_beenoculars(
                     output, directory, run, seed, args.selected_squad_id,
                 ),
             }[args.mission_id]
