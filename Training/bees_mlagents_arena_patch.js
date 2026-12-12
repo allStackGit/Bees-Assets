@@ -368,12 +368,6 @@ const RPC=`
             }
             m_BeesMappedReplyBytes = new byte[BeesReplyBytes];
             m_BeesMappedControl = true;
-            VectorSensor.BeesReserveMapped = BeesReserveObservation;
-            VectorSensor.BeesReleaseMapped = (address, positions, capacity) =>
-            {
-                if (positions == IntPtr.Zero) BeesFinishObservation(address, capacity, 0);
-                else BeesFinishIndexedObservation(address, positions, capacity, 0, false);
-            };
             m_BeesActionView.Write(20,1);
         }
 
@@ -429,11 +423,15 @@ const RPC=`
         {
             capacity = 0;
             positions = IntPtr.Zero;
-            if (!m_BeesMappedControl || m_BeesCaptureArena < 0 ||
-                m_BeesTaggedFrames.ContainsKey(m_BeesCaptureArena))
+            if (m_BeesActionView == null || (!m_BeesMappedControl && !m_BeesCompactObservations) ||
+                m_BeesCaptureArena < 0 || m_BeesTaggedFrames.ContainsKey(m_BeesCaptureArena))
                 return IntPtr.Zero;
             var output = m_BeesArenaOutputs[m_BeesCaptureArena];
-            BeesRefreshObservationChunk(output);
+            // Indexed chunks belong to the Linux mapped-control producer.
+            // Tagged RPC (including Windows) uses the same sparse bitmap
+            // capture directly in its existing shared observation slot.
+            if (m_BeesMappedControl)
+                BeesRefreshObservationChunk(output);
             if (output.IndexedObservationView != null)
             {
                 if (output.IndexedObservationReserved) return IntPtr.Zero;
@@ -696,7 +694,7 @@ const RPC=`
 
         private void BeesCloseMappedControl()
         {
-            if (m_BeesMappedControl)
+            if (m_BeesActionView != null)
             {
                 foreach (var output in m_BeesArenaOutputs.Values)
                     output.IndexedObservationView?.Dispose();
@@ -751,6 +749,12 @@ const RPC=`
                 m_BeesSharedContinuous[arena] = new float[BeesActionCapacity * BeesActionWidth];
                 m_BeesSharedDiscrete[arena] = new int[BeesActionCapacity * BeesActionWidth];
             }
+            VectorSensor.BeesReserveMapped = BeesReserveObservation;
+            VectorSensor.BeesReleaseMapped = (address, positions, capacity) =>
+            {
+                if (positions == IntPtr.Zero) BeesFinishObservation(address, capacity, 0);
+                else BeesFinishIndexedObservation(address, positions, capacity, 0, false);
+            };
             m_BeesActionView.Write(16, 1);
         }
 
@@ -882,7 +886,11 @@ const RPC=`
         private ByteString BeesStoreObservation(byte[] compact, int size, IList<float> dense = null)
         {
             int first = BeesWriteObservation(compact,size,dense);
-            if (first < 0) return null;
+            return first < 0 ? null : BeesObservationReference(first,size);
+        }
+
+        private ByteString BeesObservationReference(int first, int size)
+        {
             var reference = m_BeesObservationReference;
             reference[0] = 66; reference[1] = 83; reference[2] = 79; reference[3] = 49; // BSO1
             for (int i = 0; i < 4; i++)
@@ -921,6 +929,17 @@ const RPC=`
             var spec = sensor.GetObservationSpec();
             if (spec.Shape.Length != 1 || spec.Shape[0] != BeesObservationWidth)
                 return sensor.GetObservationProto(m_ObservationWriter);
+            // The tagged RPC path publishes the existing shared bitmap
+            // descriptor, without building a dense list or copying values.
+            // Keep indexed producer rows on their negotiated mapped path.
+            if (vector.BeesTryGetMappedBlocks(out var address, out var positions,
+                out int count, out int capacity) && positions == IntPtr.Zero)
+            {
+                int size = 36 + count * 128;
+                int first = BeesFinishObservation(address, capacity, size);
+                vector.BeesCommitMapped();
+                return BeesObservationDescriptor(sensor, BeesObservationReference(first,size));
+            }
             var values = vector.GetObservations();
             if (values.Count != BeesObservationWidth)
                 return sensor.GetObservationProto(m_ObservationWriter);
