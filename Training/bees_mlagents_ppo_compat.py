@@ -7471,6 +7471,8 @@ class _PocaDualPlanPrefetcher:
         self.primary_headroom_rejected = 0
         self.primary_input_rejected = 0
         self.primary_oom = 0
+        self.workspace_shape = None
+        self.workspace_cache = None
 
     def submit(self, cache, indices, rows, *, alignment=1):
         from mlagents.torch_utils import torch
@@ -7495,20 +7497,13 @@ class _PocaDualPlanPrefetcher:
         # staging also needs a comparable measured full eager workspace.
         if self.optimizer is not None and not _POCA_OPTIMIZATIONS.cuda_graphs:
             source, local = _poca_resolve_forward_source(cache, selections[0], devices[0])
-            shape = _poca_workspace_shape(cache, len(indices))
+            if self.workspace_cache is not cache or self.workspace_shape["batch_size"] != len(indices):
+                self.workspace_shape = _poca_workspace_shape(cache, len(indices))
+                self.workspace_cache = cache
+            shape = self.workspace_shape
             previous = getattr(self.optimizer, "_bees_single_device_workspace", None)
-            free, total = torch.cuda.mem_get_info(0)
-            reserve, comparable = _poca_workspace_reserve(previous, shape, total)
-            # On Linux the caching allocator's unused device blocks can
-            # satisfy this same process's next allocation. Keep the full
-            # measured workspace reserve; never flush the cache for lookahead.
-            reusable = (max(0,torch.cuda.memory_reserved(0)-torch.cuda.memory_allocated(0))
-                        if sys.platform.startswith("linux") else 0)
-            room = max(0,free+reusable-reserve)
-            if not comparable:
+            if previous is None or not _poca_workspace_covers(previous, shape) or previous["peak_extra_bytes"] <= 0:
                 self.primary_workspace_rejected += 1
-            elif room <= 0:
-                self.primary_headroom_rejected += 1
             else:
                 if self.stream is None:
                     # The allocator caches freed blocks by stream. Keep the
@@ -7527,7 +7522,7 @@ class _PocaDualPlanPrefetcher:
                 # its producer fence can be recorded again safely.
                 self.fence.record(torch.cuda.current_stream(devices[0]))
                 self.stream.wait_event(self.fence)
-                gpu_source = (source, local, devices[0], self.stream, room)
+                gpu_source = (source, local, devices[0], self.stream, previous, shape)
         self.pending = self.executor.submit(self._build, snapshots, budget, gpu_source)
 
     @staticmethod
@@ -7540,7 +7535,17 @@ class _PocaDualPlanPrefetcher:
                 used += _poca_stage_dual_plan_cpu(plan, snapshot, budget-used)
         rejection = None
         if gpu_source is not None:
-            source, local, device, stream, room = gpu_source
+            source, local, device, stream, previous, shape = gpu_source
+            # Driver queries can block. Run them on the lookahead worker,
+            # at the actual allocation boundary, not before the optimizer
+            # submits the current minibatch.
+            free, total = torch.cuda.mem_get_info(device)
+            reserve, comparable = _poca_workspace_reserve(previous, shape, total)
+            reusable = (max(0,torch.cuda.memory_reserved(device)-torch.cuda.memory_allocated(device))
+                        if sys.platform.startswith("linux") else 0)
+            room = max(0,free+reusable-reserve)
+            if not comparable or room <= 0:
+                return plans, used, "headroom" if comparable else "workspace"
             counts = source["groupmate_counts"][local]
             maximum = int(counts.max()) if len(counts) else 0
             dedup = plans[0]["dedup"]
@@ -7587,6 +7592,8 @@ class _PocaDualPlanPrefetcher:
         started = time.perf_counter()
         plans, staged_bytes, rejection = future.result()
         self.primary_input_rejected += int(rejection == "input")
+        self.primary_headroom_rejected += int(rejection == "headroom")
+        self.primary_workspace_rejected += int(rejection == "workspace")
         self.primary_oom += int(rejection == "oom")
         self.wait_seconds += time.perf_counter()-started
         selections = (indices[:-rows], indices[-rows:]) if rows else (indices,)

@@ -2055,7 +2055,10 @@ def main():
         learner_threads=max(1,min(4,job["cpu_quota"]//4)) if job["device"]=="cuda" else max(1,job["cpu_quota"]//2)
         child_env.update({"OMP_NUM_THREADS":str(learner_threads),
                           "MKL_NUM_THREADS":str(learner_threads),
-                          "OPENBLAS_NUM_THREADS":str(learner_threads)})
+                          # NumPy work is already parallelized by the
+                          # stage/ingress pools. Avoid nested BLAS teams in
+                          # the GPU learner; retain CPU learner settings.
+                          "OPENBLAS_NUM_THREADS":str(1 if job["device"]=="cuda" else learner_threads)})
         flag_index=command.index("--env-args") if "--env-args" in command else len(command)
         command[flag_index:flag_index]=["--bees-torch-threads",str(learner_threads)]
     if learner_gpu_env:

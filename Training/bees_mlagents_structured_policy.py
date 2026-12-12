@@ -2534,15 +2534,25 @@ class _MaskedAttentionPool(nn.Module):
         # Softmax of one element is one: skip both learned projections and
         # the attention reduction. The graph layout distinguishes this case.
         if (_gpu_inference_plan_active() and padded and single_occupied
-                and _PACKED_ATTENTION_TRITON and segments is not None
-                and entities.device.type == "cuda" and entities.is_contiguous()):
-            offsets, _, _ = segments
-            width = int(entities.shape[1])
-            output = entities.new_empty((batch_size, width))
-            _singleton_inference_pool[(batch_size,)](
-                entities, offsets, output, width, triton.next_power_of_2(width),
-                num_warps=4)
-            return output
+                and not torch.is_grad_enabled()
+                and entities.device.type == "cuda"):
+            if _PACKED_ATTENTION_TRITON and segments is not None and entities.is_contiguous():
+                offsets, _, _ = segments
+                width = int(entities.shape[1])
+                output = entities.new_empty((batch_size, width))
+                _singleton_inference_pool[(batch_size,)](
+                    entities, offsets, output, width, triton.next_power_of_2(width),
+                    num_warps=4)
+                return output
+            # The host proves binary presence and unique real output rows.
+            # Sentinel rows must contribute exactly zero, regardless of
+            # encoder biases. This fixed-shape path also captures on stock
+            # PyTorch CUDA (including Turing without Triton).
+            valid = flat_indices >= 0
+            safe = flat_indices.clamp_min(0)
+            rows = safe if slot_count == 1 else torch.div(safe, slot_count, rounding_mode="floor")
+            values = entities.masked_fill(~valid.unsqueeze(1), 0.0)
+            return entities.new_zeros((batch_size, entities.shape[1])).index_add_(0, rows, values)
 
         if (entities.device.type == "cpu" and not padded and single_occupied
                 and _cpu_inference_plan_active() and not torch.is_grad_enabled()):
@@ -3565,7 +3575,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                         and isinstance(entry.get("active"), torch.Tensor)
                         and (not entry["active"].numel() or
                              (_gpu_inference_plan_active() and graph_padded
-                              and _PACKED_ATTENTION_TRITON and entry.get("single_occupied")))):
+                              and not torch.is_grad_enabled() and entry.get("single_occupied")))):
                     continue
                 layers.append((name, pool.query))
             if len(layers) > 1 and all(type(layer) is nn.Linear and layer.bias is not None
@@ -3591,6 +3601,8 @@ class BeesStructuredObservationEncoder(nn.Module):
             segments = kwargs.get("segments")
             q = kwargs.get("projected_query")
             if (_PACKED_ATTENTION_TRITON and entities.device.type=="cuda"
+                    and not (_gpu_inference_plan_active() and kwargs.get("padded")
+                             and kwargs.get("single_occupied") and not torch.is_grad_enabled())
                     and segments is not None and segments[1]>0
                     and (not kwargs.get("padded") or segments[2]>0)
                     and entities.shape[0]>0 and q is not None

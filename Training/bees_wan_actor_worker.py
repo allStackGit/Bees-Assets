@@ -931,6 +931,11 @@ def _wait_inference_event(event):
     # On ROCm, even a blocking HIP event can busy-spin in synchronize().
     # The asynchronous DMA completion is still mandatory; poll without
     # monopolizing a logical CPU. Completed events take the fast path.
+    if os.name == "nt":
+        # Python 3.10 short sleeps can round up to a Windows scheduler tick.
+        # This event is blocking=True and records after the output DMA.
+        event.synchronize()
+        return
     delay = 0.000025
     while not event.query():
         time.sleep(delay)
