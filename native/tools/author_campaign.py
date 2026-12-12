@@ -34,6 +34,7 @@ from native_campaign_catalog import (
     load_titania_minesweeper_reinforcement_wave,
     load_titania_minesweeper_exit_contract,
     load_pluto_reinforcement_wave,
+    load_pluto_pushback_wave,
     load_titania_beenoculars_waves,
 )
 
@@ -1518,7 +1519,7 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                 source_groups.append(next(iter(types))
                                      if len(types) == 1 and 1 <= len(members) <= 10
                                      else None)
-            authentic_wave = [14, 15, 15, 21, 21]
+            authentic_wave = load_pluto_pushback_wave()
             if (scene.get("native_game_schema") != 1 or
                     scene.get("human_side") != args.player_side or
                     scene.get("activate_hivemind") is not True or
