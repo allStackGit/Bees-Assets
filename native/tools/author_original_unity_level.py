@@ -26,6 +26,7 @@ from native_campaign_catalog import (
     load_titania_minesweeper_reinforcement_wave,
     load_uranus_new_threat_reinforcement_wave,
     load_uranus_defensive_reinforcement_waves,
+    load_mining_field_positions,
 )
 
 
@@ -117,6 +118,29 @@ def source_campaign_stage_palette(scene: dict) -> dict:
         "prefab_numbers": asteroids.get("prefab_numbers"),
         "asteroid_max_speed_exclusive": asteroids.get("max_speed_exclusive"),
     }
+
+
+def original_campaign_source_artifacts() -> tuple[Path, ...]:
+    """Files that own original campaign authoring data and its native imports."""
+    root = Path(__file__).resolve().parents[2]
+    levels = root / "Scripts" / "Levels"
+    sources = [
+        root / "Scripts" / "Data" / "campaign_levels.json",
+        root / "Scripts" / "ConfigData.Types.cs",
+        levels / "CampaignMissionCatalog.cs",
+        levels / "Titania1Minesweeper.cs",
+        *sorted(levels.glob("Level.Campaign*.cs")),
+        root / "native" / "assets" / "unity-freeplay-environment.json",
+        root / "native" / "assets" / "unity-freeplay-maps.json",
+        root / "native" / "assets" / "unity-freeplay-resource-layouts.json",
+        root / "native" / "assets" / "unity-freeplay-mining.json",
+        root / "native" / "tools" / "native_campaign_catalog.py",
+        Path(__file__).resolve(),
+    ]
+    unique = tuple(dict.fromkeys(path.resolve(strict=True) for path in sources))
+    if any(not path.is_file() for path in unique):
+        raise ValueError("Original campaign source contract contains a non-file artifact")
+    return unique
 
 
 def original_timer(source: dict) -> dict | None:
@@ -329,6 +353,42 @@ def apply_source_campaign_starting_positions(scene: dict) -> None:
     ]
 
 
+def apply_source_campaign_mining_positions(scene: dict) -> None:
+    """Take fixed campaign ore coordinates from the source mission methods."""
+    mission_id = scene.get("source_level_options_id")
+    if type(mission_id) is not int or not 0 <= mission_id < 12:
+        return
+    source_level = load_original_campaign_levels()[mission_id]
+    if source_level["Mining"] != 1:
+        return
+    source_methods = {
+        4: ("Scripts/Levels/Level.Campaign.Neptune.cs", "Neptune1SeizeTheMeans", 5),
+        5: ("Scripts/Levels/Level.Campaign.Neptune.cs", "Neptune2OfProduction", 5),
+        10: ("Scripts/Levels/Level.Campaign.Uranus2.cs", "Uranus2OnTheDefensive", 6),
+    }
+    source = source_methods.get(mission_id)
+    if source is None:
+        raise ValueError(
+            f"Original campaign mission {mission_id} has mining enabled without a source field contract"
+        )
+    source_file, setup_method, count = source
+    positions = load_mining_field_positions(source_file, setup_method, count)
+    obstacles = scene.get("obstacles")
+    if not isinstance(obstacles, list):
+        raise ValueError(f"Original campaign mission {mission_id} has no source mining asteroids")
+    mining = sorted((obstacle for obstacle in obstacles
+                     if isinstance(obstacle, dict) and obstacle.get("kind") == "mining"),
+                    key=lambda obstacle: obstacle.get("entity_id", -1))
+    if len(mining) != len(positions) or any(
+            not is_int(obstacle.get("entity_id"), 1, (1 << 63) - 1)
+            for obstacle in mining):
+        raise ValueError(
+            f"Original campaign mission {mission_id} mining count disagrees with its source setup"
+        )
+    for obstacle, (x, y) in zip(mining, positions):
+        obstacle["position"] = {"x": x, "y": y}
+
+
 def required_source(scene: dict) -> tuple[dict, list[float], list[float]]:
     if (not has_supported_full_physical_schema(scene) or
             scene.get("native_game_schema") is not None or
@@ -504,6 +564,7 @@ def native_game_run(
     contract = dict(contract)
     if is_original_campaign_mission:
         apply_source_campaign_starting_positions(scene)
+        apply_source_campaign_mining_positions(scene)
     if (is_original_campaign_mission or
             "campaign_dialogue" not in contract or
             (source_mission == 3 and ("survival" not in contract or
@@ -1972,17 +2033,14 @@ def author(output: Path, source_path: Path, matrix_path: Path,
     identities = [source_identity_path, matrix_path]
     scene = read(source_path)
     source_mission = scene.get("source_level_options_id")
-    if (palette_path is None and type(source_mission) is int and
-            0 <= source_mission < 12):
-        # Pin the checked-in source Stage import that replaces the omitted
-        # physical palette for original campaign missions.
-        stage_source = (Path(__file__).resolve().parents[1] / "assets" /
-                        "unity-freeplay-environment.json")
-        originals.append(stage_source)
-        identities.append(stage_source)
     if palette_path:
         originals.append(palette_path)
         identities.append(palette_path)
+    if type(source_mission) is int and 0 <= source_mission < 12:
+        for source_artifact in original_campaign_source_artifacts():
+            if source_artifact not in identities:
+                originals.append(source_artifact)
+                identities.append(source_artifact)
     if contract_path: originals.append(contract_path)
     if contract_path: identities.append(contract_path)
     if hive_path: originals.append(hive_path)
