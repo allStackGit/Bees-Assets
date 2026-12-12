@@ -102,10 +102,11 @@ def bind_original_campaign(args):
     ]
     if [row["setup_method"] for row in definitions] != expected_setups:
         raise ValueError("the original campaign setup methods changed")
-    if len(args.mission) != len(campaign_levels) or args.player_side != 2:
+    if (len(args.mission) != len(campaign_levels) or
+            args.player_side not in (1, 2)):
         raise ValueError(
             "the complete original campaign requires exactly twelve real "
-            "native Human-side mission runs, in source level order"
+            "native player-side mission runs, in source level order"
         )
     expected_stories = [(index, story) for index, (_, story, _)
                         in enumerate(campaign_levels, 1)]
@@ -1116,7 +1117,7 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
             ]
     shop_unlocks = dict(args.shop_unlock)
     source_shop_unlock_gates = {}
-    if args.player_side == 2 and "pluto_anomaly" in mission_stories.values():
+    if args.original_campaign and "pluto_anomaly" in mission_stories.values():
         for kind in story_fleet_awards["pluto_anomaly"]:
             if kind in shop_unlocks and shop_unlocks[kind]:
                 raise ValueError(f"starting ship class {kind} must be available at campaign start")
@@ -2686,9 +2687,11 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
         "buildable_ships": fleet_classes,
         "codex_initial": args.codex_initial,
     }
-    if args.player_side == 2 and "pluto_anomaly" in mission_stories.values():
+    if args.original_campaign and "pluto_anomaly" in mission_stories.values():
         # UserProgressData's original new-profile VisibleShipTypes.
-        catalog["freeplay_initial"] = [[14], [13, 18]]
+        catalog["freeplay_initial"] = (
+            [[14], [13, 18]] if args.player_side == 2 else [[13, 18], [14]]
+        )
     if fleet_classes or args.victory_squad:
         catalog["max_squad_ships"] = args.max_squad_ships
     library = {

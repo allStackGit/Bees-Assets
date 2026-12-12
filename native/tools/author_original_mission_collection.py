@@ -193,35 +193,41 @@ def validate_original_campaign_sources(configuration: dict, sources: list[Path])
     definitions = load_original_campaign_catalog()
     if len(configuration["missions"]) != len(definitions):
         raise ValueError("original CampaignMissionCatalog no longer matches the twelve-mission authoring contract")
+    player_side = None
     for source, definition in zip(sources, definitions):
         mission_id, name, map_index = (
             definition["id"], definition["name"], definition["map_index"]
         )
         snapshot = json.loads(source.read_text(encoding="utf-8"))
         if isinstance(snapshot, dict) and snapshot.get("native_game_schema") == 1:
+            actual_side = snapshot.get("human_side")
             if (snapshot.get("map_background") !=
                     ("pluto", "neptune", "titania", "uranus")[map_index] or
-                    snapshot.get("human_side") != 2 or snapshot.get("bee_side") != 1):
+                    type(actual_side) is not int or actual_side not in (1, 2) or
+                    snapshot.get("bee_side") != 3 - actual_side):
                 raise ValueError(
                     f"native campaign GameScene {mission_id} is not source mission "
-                    f"{name!r} on the original Human-side map"
+                    f"{name!r} on the configured player-side map"
                 )
-            continue
-        context = snapshot.get("targeting_context") if isinstance(snapshot, dict) else None
-        if (not isinstance(snapshot, dict) or
-                type(snapshot.get("source_level_options_id")) is not int or
-                snapshot.get("source_level_options_id") != mission_id or
-                type(snapshot.get("source_level_map_index")) is not int or
-                snapshot.get("source_level_options_name") != name or
-                snapshot.get("source_level_map_index") != map_index or
-                not isinstance(context, dict) or
-                type(context.get("user_side")) is not int or
-                context.get("user_side") != 2 or
-                context.get("has_player") is not True):
-            raise ValueError(
-                f"source campaign Level {mission_id} is not the original Human-side "
-                f"mission {name!r} on map {map_index}"
-            )
+        else:
+            context = snapshot.get("targeting_context") if isinstance(snapshot, dict) else None
+            actual_side = context.get("user_side") if isinstance(context, dict) else None
+            if (not isinstance(snapshot, dict) or
+                    type(snapshot.get("source_level_options_id")) is not int or
+                    snapshot.get("source_level_options_id") != mission_id or
+                    type(snapshot.get("source_level_map_index")) is not int or
+                    snapshot.get("source_level_options_name") != name or
+                    snapshot.get("source_level_map_index") != map_index or
+                    type(actual_side) is not int or actual_side not in (1, 2) or
+                    context.get("has_player") is not True):
+                raise ValueError(
+                    f"source campaign Level {mission_id} is not the original player-side "
+                    f"mission {name!r} on map {map_index}"
+                )
+        if player_side is None:
+            player_side = actual_side
+        elif actual_side != player_side:
+            raise ValueError("original campaign mission sources disagree about the player side")
 
 
 def frozen_stock_freeplay(
@@ -695,20 +701,30 @@ def publish_original_campaign(collection: Path, options_file: Path, stock_assets
             definition["id"], definition["name"], definition["map_index"]
         )
         if snapshot.get("native_game_schema") == 1:
+            actual_side = snapshot.get("human_side")
             valid_source = (
                 snapshot.get("level_name") == name and
                 snapshot.get("map_background") ==
                 ("pluto", "neptune", "titania", "uranus")[map_index] and
-                snapshot.get("human_side") == 2 and snapshot.get("bee_side") == 1
+                type(actual_side) is int and actual_side in (1, 2) and
+                snapshot.get("bee_side") == 3 - actual_side
             )
+            if index == 0:
+                player_side = actual_side
+            else:
+                valid_source = valid_source and actual_side == player_side
         else:
+            actual_side = (snapshot.get("targeting_context") or {}).get("user_side")
             valid_source = (
                 snapshot.get("source_level_options_id") == mission_id and
                 snapshot.get("source_level_options_name") == name and
                 snapshot.get("source_level_map_index") == map_index and
-                (snapshot.get("targeting_context") or {}).get("user_side") == 2 and
+                type(actual_side) is int and actual_side in (1, 2) and
+                (index == 0 or actual_side == player_side) and
                 (snapshot.get("targeting_context") or {}).get("has_player") is True
             )
+            if index == 0:
+                player_side = actual_side
         if not valid_source:
             raise ValueError(
                 f"source campaign Level {index + 1} is not the original "
@@ -720,7 +736,7 @@ def publish_original_campaign(collection: Path, options_file: Path, stock_assets
     published = collection / "original-campaign"
     command = [
         sys.executable, str(publisher), str(published),
-        "--original-campaign", "--player-side", "2",
+        "--original-campaign", "--player-side", str(player_side),
         "--title", original["title"], "--mission",
         str(mission_paths[0]),
     ]
