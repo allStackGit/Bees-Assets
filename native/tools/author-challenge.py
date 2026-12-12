@@ -15,6 +15,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 LEVELS = ROOT / "Scripts/Data/challenge_levels.json"
+ENVIRONMENT = ROOT / "native/assets/unity-freeplay-environment.json"
 NAMES = ("Barge", "Beacon", "Beehive", "Bumblebee", "CarpenterBee", "Carrier",
          "Cruiser", "Dreadnought", "Drone", "Factory", "FireBarge", "Flagship",
          "Frigate", "Gunship", "Honeybee", "Hornet", "Leafcutter", "Queen",
@@ -164,6 +165,17 @@ def builder_module():
     spec.loader.exec_module(mod)
     return mod
 
+def source_stage_asteroid_rates():
+    """Read the imported Unity Stage cadence used by the source challenge levels."""
+    environment = json.loads(ENVIRONMENT.read_text(encoding="utf-8"))
+    collision = environment.get("collision_asteroids") if isinstance(environment, dict) else None
+    minimum = collision.get("minimum_seconds") if isinstance(collision, dict) else None
+    maximum = collision.get("maximum_seconds") if isinstance(collision, dict) else None
+    if (type(minimum) is not int or type(maximum) is not int or
+            not 1 <= minimum <= maximum <= 3600):
+        raise ValueError("native source environment has invalid Unity Stage asteroid cadence")
+    return minimum, maximum
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output_dir", type=Path)
@@ -182,13 +194,18 @@ def main():
     parser.add_argument("--seed", type=int, default=12345)
     parser.add_argument("--minutes", type=int, default=15)
     parser.add_argument("--stage-asteroid-minimum-rate", type=int,
-                        help="source Stage.AsteroidMinimumSpawnRate (seconds)")
+                        help="override imported Unity Stage minimum (seconds)")
     parser.add_argument("--stage-asteroid-maximum-rate", type=int,
-                        help="source Stage.AsteroidMaxSpawnRate (seconds)")
+                        help="override imported Unity Stage maximum (seconds)")
     args = parser.parse_args()
     try:
         original = json.loads(args.original_levels.read_text(encoding="utf-8"))
         level = original_level(original, args.level)
+        source_minimum, source_maximum = source_stage_asteroid_rates()
+        asteroid_minimum = (source_minimum if args.stage_asteroid_minimum_rate is None
+                            else args.stage_asteroid_minimum_rate)
+        asteroid_maximum = (source_maximum if args.stage_asteroid_maximum_rate is None
+                            else args.stage_asteroid_maximum_rate)
         author = builder_module()
         count = Counter(KINDS[ship["ShipType"]]
                         for squad in level["EnemySquads"] for ship in squad["Ships"])
@@ -266,13 +283,13 @@ def main():
             "player_side": 2, "max_tsv": level["SupplyCapacity"]}
         asteroid_option = level["AsteroidOption"]
         if asteroid_option:
-            minimum = args.stage_asteroid_minimum_rate
-            maximum = args.stage_asteroid_maximum_rate
+            minimum = asteroid_minimum
+            maximum = asteroid_maximum
             if (type(minimum) is not int or type(maximum) is not int or
                     not 1 <= minimum <= maximum <= 3600):
                 raise ValueError(
-                    "Challenge collision asteroids require verified source "
-                    "Stage minimum/maximum spawn rates in seconds"
+                    "source Stage collision-asteroid cadence must be "
+                    "1..3600 seconds with maximum at least minimum"
                 )
             if asteroid_option == 2:
                 minimum = max(1, minimum // 2)
@@ -295,8 +312,8 @@ def main():
             "source_asteroid_option": level["AsteroidOption"],
             "source_asteroid_spawn_rates": (
                 None if not asteroid_option else {
-                    "minimum": args.stage_asteroid_minimum_rate,
-                    "maximum": args.stage_asteroid_maximum_rate,
+                    "minimum": asteroid_minimum,
+                    "maximum": asteroid_maximum,
                 }
             ),
             "original_squads": [{
