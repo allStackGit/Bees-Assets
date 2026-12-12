@@ -972,26 +972,40 @@ if _PACKED_ATTENTION_TRITON:
         a = tl.arange(0, A)
         valid = i < end
         feature = f < WIDTH
-        x = tl.load(X + i[:, None] * WIDTH + f[None, :],
-                    valid[:, None] & feature[None, :], other=0.0)
-        g = tl.load(Grad + row * WIDTH + f, feature, other=0.0)
-        out = tl.load(Out + row * WIDTH + f, feature, other=0.0)
-        unclamped = tl.load(Unclamped + row)
-        w = tl.load(Weights + i, valid, other=0.0)
-        # The maximum is detached; the denominator contributes a gradient
-        # only when its clamp is inactive.
-        correction = tl.sum(g * out, 0) * unclamped
-        ds = w * (tl.sum(x * g[None, :], 1) - correction) * INV_SCALE
-        ds = tl.where(valid, ds, 0.0)
-        tl.store(DX + i[:, None] * WIDTH + f[None, :],
-                 w[:, None] * g[None, :], valid[:, None] & feature[None, :])
-        q = tl.load(Q + row * Q_STRIDE + a, a < ATTENTION, other=0.0)
-        k = tl.load(K + i[:, None] * ATTENTION + a[None, :],
-                    valid[:, None] & (a[None, :] < ATTENTION), other=0.0)
-        tl.store(DQ + row * ATTENTION + a,
-                 tl.sum(k * ds[:, None], 0), a < ATTENTION)
-        tl.store(DK + i[:, None] * ATTENTION + a[None, :],
-                 q[None, :] * ds[:, None], valid[:, None] & (a[None, :] < ATTENTION))
+        # A single fully normalized member has output X, independently
+        # of its attention score. Its query/key derivatives are exactly
+        # zero, but still materialize them so optimizer participation
+        # remains unchanged. Fractional/clamped rows keep the full path.
+        single = False
+        if S == 1:
+            single = ((tl.load(Weights + start) == 1.0) &
+                      (tl.load(Unclamped + row) == 1.0))
+        if single:
+            g = tl.load(Grad + row * WIDTH + f, feature, other=0.0)
+            tl.store(DX + start * WIDTH + f, g, feature)
+            tl.store(DQ + row * ATTENTION + a, 0.0, a < ATTENTION)
+            tl.store(DK + start * ATTENTION + a, 0.0, a < ATTENTION)
+        else:
+            x = tl.load(X + i[:, None] * WIDTH + f[None, :],
+                        valid[:, None] & feature[None, :], other=0.0)
+            g = tl.load(Grad + row * WIDTH + f, feature, other=0.0)
+            out = tl.load(Out + row * WIDTH + f, feature, other=0.0)
+            unclamped = tl.load(Unclamped + row)
+            w = tl.load(Weights + i, valid, other=0.0)
+            # The maximum is detached; the denominator contributes a gradient
+            # only when its clamp is inactive.
+            correction = tl.sum(g * out, 0) * unclamped
+            ds = w * (tl.sum(x * g[None, :], 1) - correction) * INV_SCALE
+            ds = tl.where(valid, ds, 0.0)
+            tl.store(DX + i[:, None] * WIDTH + f[None, :],
+                     w[:, None] * g[None, :], valid[:, None] & feature[None, :])
+            q = tl.load(Q + row * Q_STRIDE + a, a < ATTENTION, other=0.0)
+            k = tl.load(K + i[:, None] * ATTENTION + a[None, :],
+                        valid[:, None] & (a[None, :] < ATTENTION), other=0.0)
+            tl.store(DQ + row * ATTENTION + a,
+                     tl.sum(k * ds[:, None], 0), a < ATTENTION)
+            tl.store(DK + i[:, None] * ATTENTION + a[None, :],
+                     q[None, :] * ds[:, None], valid[:, None] & (a[None, :] < ATTENTION))
 
     @triton.jit(do_not_specialize=["CAPACITY","ROWS"])
     def _packed_attention_backward(
