@@ -42,7 +42,8 @@ def load_manifest(path: Path) -> dict:
     if (not isinstance(manifest, dict) or
             not {"schema_version", "missions"} <= manifest.keys() or
             set(manifest) - {"schema_version", "physics_matrix", "missions", "stock_freeplay",
-                             "campaign_save_directory"} or
+                             "campaign_save_directory", "campaign_save_sql_dump",
+                             "campaign_save_user_id"} or
             manifest["schema_version"] != 1 or
             ("physics_matrix" in manifest and
              (not isinstance(manifest["physics_matrix"], str) or
@@ -51,7 +52,17 @@ def load_manifest(path: Path) -> dict:
             not 1 <= len(manifest["missions"]) <= 128 or
             ("campaign_save_directory" in manifest and
              (not isinstance(manifest["campaign_save_directory"], str) or
-              not manifest["campaign_save_directory"]))):
+              not manifest["campaign_save_directory"])) or
+            ("campaign_save_sql_dump" in manifest and
+             (not isinstance(manifest["campaign_save_sql_dump"], str) or
+              not manifest["campaign_save_sql_dump"])) or
+            ("campaign_save_user_id" in manifest and
+             (type(manifest["campaign_save_user_id"]) is not int or
+              manifest["campaign_save_user_id"] <= 0)) or
+            (("campaign_save_sql_dump" in manifest) !=
+             ("campaign_save_user_id" in manifest)) or
+            ("campaign_save_directory" in manifest and
+             "campaign_save_sql_dump" in manifest)):
         raise ValueError("Original campaign collection needs source manifest schema 1 and 1..128 missions")
     required = {"seed", "max_rounds"}
     optional = {"source", "source_capture", "level_contract", "hivemind_config", "ai_tactics",
@@ -292,6 +303,23 @@ def author_collection(source_manifest: Path, destination: Path,
         absolute(configuration["campaign_save_directory"])
         if "campaign_save_directory" in configuration else None
     )
+    campaign_save_temp = None
+    campaign_save_sql_source = None
+    if "campaign_save_sql_dump" in configuration:
+        campaign_save_sql_source = absolute(configuration["campaign_save_sql_dump"])
+        if not campaign_save_sql_source.is_file():
+            raise ValueError("campaign SQL dump must be a regular local file")
+        campaign_save_temp = tempfile.TemporaryDirectory(
+            prefix="bees-native-campaign-save-",
+        )
+        campaign_save_directory = Path(campaign_save_temp.name) / "unity-save"
+        extractor = Path(__file__).resolve().with_name("extract-unity-sql-save.py")
+        subprocess.run(
+            [sys.executable, str(extractor), str(campaign_save_sql_source),
+             str(campaign_save_directory), "--user-id",
+             str(configuration["campaign_save_user_id"])],
+            check=True,
+        )
     if original_campaign_options is not None and campaign_save_directory is None:
         raise ValueError(
             "complete original campaign authoring requires the extracted "
@@ -304,6 +332,8 @@ def author_collection(source_manifest: Path, destination: Path,
             campaign_save_directory / "campaign_saved_squads_data.json",
             campaign_save_directory / "campaign_fleet_data.json",
         ]
+        if campaign_save_sql_source is not None:
+            campaign_save_sources.append(campaign_save_sql_source)
         export_manifest = campaign_save_directory / "bees-unity-export.json"
         if export_manifest.exists():
             campaign_save_sources.append(export_manifest)
