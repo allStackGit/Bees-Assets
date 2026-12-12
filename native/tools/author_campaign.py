@@ -246,7 +246,8 @@ def titania_beenoculars_waves_match_source(scene: dict, level: dict) -> bool:
         225: [16, 15], 315: [21, 22],
         390: [16, 15], 405: [14, 22],
     }
-    opening_source_types, source_timed_waves = load_titania_beenoculars_waves()
+    opening_source_types, source_timed_waves, source_survival_durations = \
+        load_titania_beenoculars_waves()
     expected.update(source_timed_waves)
     waves = level.get("reinforcements")
     if not isinstance(waves, list):
@@ -1399,7 +1400,7 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                     not isinstance(objective, dict) or
                     objective.get("defending_side") != args.player_side or
                     type(duration) not in (int, float) or
-                    duration not in (330, 480) or
+                    duration not in source_survival_durations or
                     not isinstance(target, dict) or
                     target.get("ship_type") != 23 or
                     target.get("side") != args.player_side or

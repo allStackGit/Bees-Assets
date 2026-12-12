@@ -253,9 +253,9 @@ def load_pluto_reinforcement_wave() -> tuple[
 
 
 def load_titania_beenoculars_waves() -> tuple[
-    tuple[int, ...], dict[int, tuple[int, ...]]
+    tuple[int, ...], dict[int, tuple[int, ...]], tuple[float, float]
 ]:
-    """Read Titania II's opening fleets and five timed waves from source."""
+    """Read Titania II's opening fleets, timed waves and route durations."""
     root = Path(__file__).resolve().parents[2]
     setup_path = root / "Scripts/Levels/Titania2Beenoculars.cs"
     type_path = root / "Scripts/ConfigData.Types.cs"
@@ -276,6 +276,16 @@ def load_titania_beenoculars_waves() -> tuple[
     )
     if len(opening_names) != 4 or any(name not in ship_types for name in opening_names):
         raise ValueError("Titania Beenoculars source opening fleet composition is incomplete")
+    duration_values = {}
+    for name, value in re.findall(
+        r"const\s+float\s+(victorySurvivalDuration|defeatSurvivalDuration)\s*=\s*"
+        r"(\d+(?:\.\d+)?)f\s*;", method,
+    ):
+        if name in duration_values:
+            raise ValueError("Titania Beenoculars source repeats a survival duration")
+        duration_values[name] = float(value)
+    if set(duration_values) != {"victorySurvivalDuration", "defeatSurvivalDuration"}:
+        raise ValueError("Titania Beenoculars source survival durations are incomplete")
     timers = re.finditer(
         r"ScaledTimer\s+wave\d+\s*=\s*new\s+ScaledTimer\s*\(\s*"
         r"(\d+(?:\.\d+)?)f\s*,\s*\(\)\s*=>\s*\{", method,
@@ -296,7 +306,9 @@ def load_titania_beenoculars_waves() -> tuple[
         waves[due] = tuple(ship_types[name] for name in names)
     if len(waves) != 5:
         raise ValueError("Titania Beenoculars source must define five timer waves")
-    return tuple(ship_types[name] for name in opening_names), waves
+    durations = (duration_values["victorySurvivalDuration"],
+                 duration_values["defeatSurvivalDuration"])
+    return tuple(ship_types[name] for name in opening_names), waves, durations
 
 
 def load_uranus_new_threat_reinforcement_wave() -> tuple[
