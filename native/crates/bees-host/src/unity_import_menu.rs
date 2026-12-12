@@ -19,7 +19,7 @@ use super::{NativeLibraryGame, NativeLibraryStockFreeplay, UnityLibraryProgress,
 use unity_freeplay::{FleetFiles, OriginalSourceFiles, StockStartingSettings};
 
 const EXPORT_MANIFEST: &str = "bees-unity-export.json";
-const EXPORT_FILES: [(&str, u64); 11] = [
+const REQUIRED_EXPORT_FILES: [(&str, u64); 11] = [
     ("user_progress.json", 128 * 1024),
     ("user_settings_data.json", 64 * 1024),
     ("fleet_data.json", 16 * 1024 * 1024),
@@ -31,6 +31,11 @@ const EXPORT_FILES: [(&str, u64); 11] = [
     ("challenge_fleet_data.json", 16 * 1024 * 1024),
     ("challenge_saved_squads_data.json", 16 * 1024 * 1024),
     ("challenge_levels_data.json", 16 * 1024 * 1024),
+];
+const OPTIONAL_EXPORT_FILES: [(&str, u64); 3] = [
+    ("configuration.json", 64 * 1024),
+    ("ship-stats.json", 256 * 1024),
+    ("starting-settings.json", 64 * 1024),
 ];
 
 #[derive(Deserialize)]
@@ -56,11 +61,14 @@ impl UnitySaveManifest {
             Err(error) => return Err(error),
         };
         if manifest.schema_version != 1 || manifest.kind != "bees_unity_save_export" ||
-            manifest.files_sha256.len() != EXPORT_FILES.len() ||
-            EXPORT_FILES.iter().any(|(name, _)|
-                manifest.files_sha256.get(*name).is_none_or(|sha|
-                    sha.len() != 64 || !sha.bytes().all(|byte|
-                        byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))))
+            REQUIRED_EXPORT_FILES.iter().any(|(name, _)|
+                !manifest.files_sha256.contains_key(*name)) ||
+            manifest.files_sha256.keys().any(|name|
+                !REQUIRED_EXPORT_FILES.iter().chain(OPTIONAL_EXPORT_FILES.iter())
+                    .any(|(allowed, _)| name.as_str() == *allowed)) ||
+            manifest.files_sha256.values().any(|sha|
+                sha.len() != 64 || !sha.bytes().all(|byte|
+                    byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
         {
             return Err(super::invalid("Unity save export has an invalid manifest"));
         }
@@ -70,7 +78,9 @@ impl UnitySaveManifest {
     fn verify_file(&self, path: &Path) -> io::Result<()> {
         let name = path.file_name().and_then(|name| name.to_str())
             .ok_or_else(|| super::invalid("missing Unity export filename"))?;
-        let &(_, limit) = EXPORT_FILES.iter().find(|(file, _)| *file == name)
+        let &(_, limit) = REQUIRED_EXPORT_FILES.iter()
+            .chain(OPTIONAL_EXPORT_FILES.iter())
+            .find(|(file, _)| *file == name)
             .ok_or_else(|| super::invalid("unrecognized file in the Unity export"))?;
         let metadata = fs::symlink_metadata(path)?;
         if !metadata.file_type().is_file() || metadata.len() > limit {
@@ -164,12 +174,12 @@ pub(super) fn run(
             let verification = UnitySaveManifest::read(folder).and_then(|manifest| {
                 if let Some(manifest) = &manifest {
                     let started = std::time::Instant::now();
-                    for (name, _) in EXPORT_FILES {
+                    for name in manifest.files_sha256.keys() {
                         manifest.verify_file(&folder.join(name))?;
                     }
                     println!("{}", serde_json::json!({
                         "kind": "native_unity_save_export_verified",
-                        "files": EXPORT_FILES.len(),
+                        "files": manifest.files_sha256.len(),
                         "verify_wall_seconds": started.elapsed().as_secs_f64(),
                     }));
                 }

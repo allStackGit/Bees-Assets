@@ -306,11 +306,17 @@ def campaign_database_roster(scene: dict, save_directory: Path) -> list[dict]:
     fleet_path = directory / "campaign_fleet_data.json"
     campaign_levels_path = directory / "campaign_levels_data.json"
     starting_settings_path = directory / "starting-settings.json"
+    configuration_path = directory / "configuration.json"
+    ship_stats_path = directory / "ship-stats.json"
     manifest_path = directory / "bees-unity-export.json"
     progress_path = directory / "user_progress.json"
     paths = [squad_path, fleet_path, campaign_levels_path]
     if starting_settings_path.exists():
         paths.append(starting_settings_path)
+    if configuration_path.exists():
+        paths.append(configuration_path)
+    if ship_stats_path.exists():
+        paths.append(ship_stats_path)
     if progress_path.exists():
         paths.append(progress_path)
     if manifest_path.exists():
@@ -338,6 +344,12 @@ def campaign_database_roster(scene: dict, save_directory: Path) -> list[dict]:
     if starting_settings_path in payloads and not isinstance(
             json.loads(payloads[starting_settings_path].decode("utf-8-sig")), dict):
         raise ValueError("Campaign starting settings must be a JSON object")
+    if configuration_path in payloads and not isinstance(
+            json.loads(payloads[configuration_path].decode("utf-8-sig")), dict):
+        raise ValueError("Campaign source configuration must be a JSON object")
+    if ship_stats_path in payloads and not isinstance(
+            json.loads(payloads[ship_stats_path].decode("utf-8-sig")), list):
+        raise ValueError("Campaign source ship stats must be an array")
     if (not isinstance(squads, list) or not isinstance(fleet, list) or
             (progress is not None and not isinstance(progress, dict))):
         raise ValueError("Campaign saved squads, fleet or progress data is malformed")
@@ -353,7 +365,8 @@ def campaign_database_roster(scene: dict, save_directory: Path) -> list[dict]:
             raise ValueError("Campaign save manifest is not a Unity save export")
         hashes = manifest["files_sha256"]
         for path in (squad_path, fleet_path, campaign_levels_path,
-                     starting_settings_path, progress_path):
+                     starting_settings_path, configuration_path,
+                     ship_stats_path, progress_path):
             if path not in payloads:
                 continue
             expected = hashes.get(path.name)
@@ -2671,8 +2684,12 @@ def author(output: Path, source_path: Path, matrix_path: Path,
         if progress_file.exists():
             campaign_save_files.append(progress_file)
         starting_settings_file = campaign_save_directory / "starting-settings.json"
-        if starting_settings_file.exists():
-            campaign_save_files.append(starting_settings_file)
+        for optional_source in (
+                starting_settings_file,
+                campaign_save_directory / "configuration.json",
+                campaign_save_directory / "ship-stats.json"):
+            if optional_source.exists():
+                campaign_save_files.append(optional_source)
         manifest = campaign_save_directory / "bees-unity-export.json"
         if manifest.exists():
             campaign_save_files.append(manifest)

@@ -333,7 +333,8 @@ def author_collection(source_manifest: Path, destination: Path,
             campaign_save_directory / "campaign_fleet_data.json",
             campaign_save_directory / "campaign_levels_data.json",
         ]
-        for filename in ("user_progress.json", "starting-settings.json"):
+        for filename in ("user_progress.json", "starting-settings.json",
+                         "configuration.json", "ship-stats.json"):
             optional_source = campaign_save_directory / filename
             if optional_source.exists():
                 campaign_save_sources.append(optional_source)

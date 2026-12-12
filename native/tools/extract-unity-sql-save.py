@@ -28,6 +28,8 @@ EXPORT_FILES = {
     "campaign_fleet_data.json": 16 * 1024 * 1024,
     "campaign_saved_squads_data.json": 16 * 1024 * 1024,
     "campaign_levels_data.json": 16 * 1024 * 1024,
+    "configuration.json": 64 * 1024,
+    "ship-stats.json": 256 * 1024,
     "starting-settings.json": 64 * 1024,
     "challenge_fleet_data.json": 16 * 1024 * 1024,
     "challenge_saved_squads_data.json": 16 * 1024 * 1024,
@@ -35,7 +37,8 @@ EXPORT_FILES = {
 }
 SQL_FILENAMES = {Path(name).stem for name in EXPORT_FILES}
 SHARED_LEVEL_FILES = {"campaign_levels_data", "challenge_levels_data"}
-GLOBAL_SETTINGS_FILES = {"starting-settings"}
+GLOBAL_SETTINGS_FILES = {"configuration", "ship-stats", "starting-settings"}
+OPTIONAL_GLOBAL_SETTINGS = {"configuration.json", "ship-stats.json", "starting-settings.json"}
 INSERT_HEADER = re.compile(
     r"INSERT\s+INTO\s+`stored_user_data`\s*\((.*?)\)\s*VALUES\s*",
     re.IGNORECASE | re.DOTALL,
@@ -206,7 +209,7 @@ def write_bundle(output: Path, rows: dict[str, str]) -> None:
     for filename, limit in EXPORT_FILES.items():
         stem = Path(filename).stem
         if stem not in rows:
-            if filename == "starting-settings.json":
+            if filename in OPTIONAL_GLOBAL_SETTINGS:
                 continue
             raise ValueError(f"dump does not contain required save data {stem!r}")
         contents = rows[stem]
