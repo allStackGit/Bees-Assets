@@ -1171,6 +1171,14 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0, ob
         def has_buffered_for(self, eligible):
             return bool(self.ready or any(eligible(row) for row in self.local))
 
+        def remember_ready_readers(self, readers):
+            # The collector already waited on these same connections while
+            # also watching inference and upload wakeups. Cache that result
+            # instead of registering and polling every player pipe again.
+            for reader in readers:
+                if reader in self.connections and reader not in self.ready:
+                    self.ready.append(reader)
+
         def get(self, block=True, timeout=None, *, eligible=None):
             import time
             deadline = None if timeout is None else time.monotonic()+max(0.,timeout)

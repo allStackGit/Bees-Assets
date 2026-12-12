@@ -1608,6 +1608,9 @@ def _install_fast_env_manager(stage_profiler=None):
                                 raise EmptyQueueException
                             if not getattr(self.step_queue,"has_buffered",False):
                                 ready = wait([*readers,wake],timeout=0.05)
+                                remember = getattr(self.step_queue,"remember_ready_readers",None)
+                                if remember is not None:
+                                    remember(conn for conn in ready if conn in readers)
                                 if wake in ready or not ready:
                                     raise EmptyQueueException
                             first_step = self.step_queue.get(timeout=0.001, **queue_options)

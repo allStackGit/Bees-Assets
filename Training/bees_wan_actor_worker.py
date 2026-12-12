@@ -323,7 +323,7 @@ class LocalInferencePool:
 
     def _poll_secondary_bind(self, *, wait=False):
         pending=self.secondary_bind
-        if pending is None or (not wait and not self.secondary.reply_ready.poll(0)):
+        if pending is None or (not wait and not self.secondary.has_ready_reply()):
             return
         key,bound=pending
         attached=self.secondary.receive()
@@ -423,22 +423,31 @@ class LocalInferencePool:
             if reader is None:
                 return None
             readers = (reader,)
-        active = [client.reply_ready for client in (self.primary,self.secondary)
-                  if client is not None and self._owner_pending(client)]
+        clients = [client for client in (self.primary,self.secondary)
+                   if client is not None and self._owner_pending(client)]
+        active = [client.reply_ready for client in clients]
         buffered = (step_queue.has_buffered_for(eligible) if eligible is not None
                     else bool(getattr(step_queue,"has_buffered",False)))
         wakes = [wake_reader] if wake_reader is not None else []
+        # The receiver publishes its in-process queue before signaling the
+        # pipe. No kernel readiness check is necessary to see a buffered reply.
+        if any(client.has_ready_reply() for client in clients):
+            return False
         if buffered:
-            return not any(conn.poll(0) for conn in (*active,*wakes))
+            return not any(conn.poll(0) for conn in wakes)
         if not readers and not active and not wakes:
             return False
         ready = wait([*readers,*active,*wakes],timeout=max(0.0,timeout))
-        # An action reply immediately unblocks simulation. Do not let a
-        # continuously readable Unity queue starve completed inference.
-        return any(conn in ready for conn in readers) and not any(conn in ready for conn in (*active,*wakes))
+        unity_ready = [conn for conn in ready if conn in readers]
+        remember = getattr(step_queue,"remember_ready_readers",None)
+        if remember is not None:
+            remember(unity_ready)
+        # Retain the Unity readiness even if inference wins this wakeup.
+        # Only the rollout thread consumes player responses.
+        return bool(unity_ready) and not any(conn in ready for conn in (*active,*wakes))
 
     def has_ready_reply(self):
-        return any(client.reply_ready.poll(0)
+        return any(client.has_ready_reply()
                    for client in (self.primary,self.secondary)
                    if client is not None and self._owner_pending(client))
 
@@ -462,7 +471,12 @@ class LocalInferencePool:
             if not active:
                 raise RuntimeError("Outstanding inference wave has no owner.")
             remaining = max(0.0,deadline-now) if not delivered else 0.0
-            ready = wait(list(active),timeout=remaining)
+            # A receiver already has the frame in memory. Avoid building a
+            # fresh selector on every nonblocking drain and for every reply
+            # in a batched socket frame. Block on the pipe only if needed.
+            ready = [conn for conn,client in active.items() if client.has_ready_reply()]
+            if not ready and remaining > 0.0:
+                ready = wait(list(active),timeout=remaining)
             if not ready:
                 break
             for conn in ready:
@@ -718,8 +732,17 @@ class LocalInferenceClient:
             if error is not None:
                 return
 
+    def has_ready_reply(self):
+        if self._receiver is None:
+            return self.reply_ready.poll(0)
+        with self._reply_lock:
+            return bool(self._received)
+
     def receive(self):
-        if not self.reply_ready.poll(120):
+        # The rollout thread is the sole consumer, so a buffered frame
+        # remains available until it takes it. Preserve the timed wait for
+        # synchronous clients and for receivers that have no buffered data.
+        if not (self._receiver is not None and self.has_ready_reply()) and not self.reply_ready.poll(120):
             raise TimeoutError("Local GPU inference owner did not respond.")
         if self._receiver is None:
             ok, result = pickle.loads(self.connection.recv_bytes(wan.MAX_DECOMPRESSED_PAYLOAD_BYTES))
