@@ -297,7 +297,11 @@ def attach_source_campaign_context(scene: dict, mission: dict,
             source_context["starting_positions"],
         ),
         "saved_squad_roster": native_roster,
+        "campaign_level_options": copy.deepcopy(
+            source_context["campaign_level_options"],
+        ),
     })
+    apply_source_level_options(scene, mission["id"])
     source_view = dict(scene)
     source_view["saved_squad_roster"] = roster
     source_view["squads"] = [
@@ -307,7 +311,7 @@ def attach_source_campaign_context(scene: dict, mission: dict,
             "saved_squad_is_loaded_into_level": bool(
                 squad.get("saved_squad_id")
             ),
-            "saved_squad_order": next((row["order"] for row in
+            "saved_squad_order": next((row["saved_squad_order"] for row in
                 source_context["saved_squad_roster"]
                 if row["saved_squad_id"] == squad.get("saved_squad_id")), index),
         }
@@ -902,7 +906,7 @@ def author_human_campaign_fleet(output: Path, source_run: Path, seed: int,
 
 
 def source_save(save_directory: Path | None, sql_dump: Path | None,
-                user_id: int | None, temporary: tempfile.TemporaryDirectory):
+                user_id: int | None, temporary: str | Path):
     if save_directory is not None:
         directory = save_directory.resolve(strict=True)
         if not directory.is_dir():
@@ -913,7 +917,7 @@ def source_save(save_directory: Path | None, sql_dump: Path | None,
     sql_dump = sql_dump.resolve(strict=True)
     if not sql_dump.is_file():
         raise ValueError("campaign SQL dump must be a regular file")
-    directory = Path(temporary.name) / "unity-save"
+    directory = Path(temporary) / "unity-save"
     extractor = TOOLS / "extract-unity-sql-save.py"
     subprocess.run(
         [sys.executable, str(extractor), str(sql_dump), str(directory),
