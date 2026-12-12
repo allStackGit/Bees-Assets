@@ -4069,6 +4069,10 @@ class ExperimentHub {
         if(controls.paused===true)return 'Automatic Bees evaluations are paused.';
         if(this.state.jobs.find(j=>j.id===jobId)?.bees_evaluation_paused===true)
             return 'Evaluation scheduling for this run is paused.';
+        const machine=this.snapshot().machines.find(m=>m.id===machineId);
+        const activation=machine?.design_catalog?.bees_native?.activation_status;
+        if(activation==='pending'||activation==='failed')
+            return 'Waiting for the selected Bees Unity release to activate before scheduling another evaluation.';
         // Do not consume capacity needed by a currently placeable training job.
         // An already running evaluator is not preempted by a priority change.
         if(controls.priority==='training') {
@@ -7407,6 +7411,10 @@ class ExperimentHub {
                 ['offered','acknowledged'].includes(x.status)
             ).map(x=>({
                 id:x.id,status:x.status,project_id:x.project_id,resources:copy(x.resources),
+                // This coordinator-owned evaluator has its own frozen image,
+                // player and runtime mounts. It is not an agent dispatch.
+                ...(x.evaluator_owner==='bees-local'&&!x.job_id
+                    ?{evaluator_owner:'bees-local'}:{}),
                 // This is an expected PCI binding, not GPU isolation or
                 // a process launch token. The agent checks it against sysfs.
                 gpu_bindings:physicalGpuBindings(machine,report,x.resources,x.gpu_bindings)||[],

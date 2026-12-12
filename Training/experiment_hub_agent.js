@@ -433,7 +433,13 @@ async function main() {
                 ['pending','failed'].includes(releaseStatus.activation_status)&&
                 Array.isArray(response.lease_offers)&&response.lease_offers.every(offer=>
                     typeof offer.project_id==='string'&&
-                    !['bees_native','bees_rollout'].includes(offer.project_id)));
+                    (!['bees_native','bees_rollout'].includes(offer.project_id)||
+                        // The independent evaluator is coordinator-owned and
+                        // uses a verified immutable historical runtime. Keep
+                        // its capacity claim, but do not pin the live adapter.
+                        offer.project_id==='bees_native'&&
+                        offer.evaluator_owner==='bees-local'&&
+                        offer.resources?.gpu_count===0)));
             // A shutdown requested while this HTTP call was pending cannot
             // execute a newly offered native Start or evaluator directive.
             // The replacement owner must reconcile any durable offer.
