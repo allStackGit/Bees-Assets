@@ -34,6 +34,7 @@ from native_campaign_catalog import (
     load_original_campaign_advance_conditions,
     load_original_campaign_fleet_grant_conditions,
     load_original_campaign_fixed_fleet_awards,
+    load_pluto_evacuation_reward_tiers,
     load_mining_field_positions,
     load_uranus_new_threat_reinforcement_wave,
     load_uranus_defensive_reinforcement_waves,
@@ -982,6 +983,7 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
     source_advances = load_original_campaign_advance_conditions()
     source_grant_conditions = load_original_campaign_fleet_grant_conditions()
     source_fleet_awards = load_original_campaign_fixed_fleet_awards()
+    source_evacuation_tiers = load_pluto_evacuation_reward_tiers()
     story_codex = {
         story: list(source_codex.get(index, ()))
         for index, (_, story, _) in enumerate(ORIGINAL_CAMPAIGN_LEVELS, 1)
@@ -1001,6 +1003,9 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
     story_fleet_awards = {
         story: dict(source_fleet_awards.get(index - 1, ()))
         for index, (_, story, _) in enumerate(ORIGINAL_CAMPAIGN_LEVELS, 1)
+    }
+    story_evacuation_tiers = {
+        "pluto_bluer_pastures": list(source_evacuation_tiers),
     }
     explicit_codex = {}
     for index, kind, condition in args.mission_codex:
@@ -2259,6 +2264,9 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                 ]
         if mission_stories.get(index) == "pluto_bluer_pastures":
             mission["evacuation_rewards"] = True
+            mission["evacuation_reward_tiers"] = story_evacuation_tiers[
+                "pluto_bluer_pastures"
+            ]
         if mission_stories.get(index) == "neptune_pressing_forward":
             # Level.Campaign.Endings.Neptune3Ending permanently marks all
             # Factory FleetShips dead on a loss, including owned reserves.
@@ -2459,13 +2467,16 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                     "ship classes and the Unity victory grant"
                 )
         if mission_stories.get(index) == "pluto_bluer_pastures":
-            quotas = {18: 5, 13: 8, 12: 4, 7: 2}
+            quotas = {
+                reward["ship_type"]: reward["count"]
+                for reward in story_evacuation_tiers["pluto_bluer_pastures"][0]["ships"]
+            }
             counts = {kind: sum(count for _, actual, count, _ in grants
                                 if actual == kind) for kind in quotas}
             if counts != quotas or any(kind not in quotas for _, kind, _, _ in grants):
                 raise ValueError(
-                    "Pluto evacuation must source its maximum Scout 5, "
-                    "Gunship 8, Frigate 4, Dreadnought 2 rewards"
+                    "Pluto evacuation maximum FleetShip grants must match "
+                    "the Unity source reward tier"
                 )
         for new_id in awarded_this_mission:
             granted_squad_origin[new_id] = index

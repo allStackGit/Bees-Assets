@@ -266,6 +266,65 @@ def load_original_campaign_fixed_fleet_awards() -> dict[
     return awards
 
 
+def load_pluto_evacuation_reward_tiers() -> tuple[dict, ...]:
+    """Read Pluto IV's quest-point thresholds and FleetShip rewards."""
+    root = Path(__file__).resolve().parents[2]
+    try:
+        source = (root / "Scripts/Levels/Level.Campaign.Endings.cs").read_text(
+            encoding="utf-8")
+        types_source = (root / "Scripts/ConfigData.Types.cs").read_text(
+            encoding="utf-8")
+    except OSError as error:
+        raise ValueError("cannot read Pluto IV source evacuation rewards") from error
+    method = _csharp_method_body(source, "Pluto4Ending")
+    switch = re.search(r"switch\s*\(\s*_questPoints\s*\)\s*\{", method)
+    if switch is None:
+        raise ValueError("Pluto IV source reward switch is missing")
+    switch_body = _csharp_block(method, method.find("{", switch.start(), switch.end()))
+    cases = list(re.finditer(r"\bcase\s*(\d+|>\s*\d+)\s*:|\bdefault\s*:",
+                             switch_body))
+    if not cases or cases[-1].group(0).strip() != "default:":
+        raise ValueError("Pluto IV source reward switch needs a final default tier")
+    ship_types = _unity_ship_type_ids(types_source)
+    descending = []
+    prior_minimum = 61
+    for index, case in enumerate(cases):
+        end = cases[index + 1].start() if index + 1 < len(cases) else len(switch_body)
+        body = switch_body[case.end():end]
+        label = case.group(1)
+        if label is None:
+            minimum, maximum = 0, prior_minimum - 1
+        elif label.startswith(">"):
+            minimum = int(label[1:].strip()) + 1
+            maximum = prior_minimum - 1
+        else:
+            minimum = maximum = int(label)
+        awards = []
+        for ship_name, amount in re.findall(
+            r"AddShipsToFleet\s*\(\s*ConfigData\.ShipTypes\.([A-Za-z_]\w*)"
+            r"\s*,\s*(\d+)\s*\)", body,
+        ):
+            if ship_name not in ship_types:
+                raise ValueError(f"unknown Pluto IV reward ship type {ship_name}")
+            awards.append({"ship_type": ship_types[ship_name], "count": int(amount)})
+        if (minimum > maximum or not awards or
+                len({row["ship_type"] for row in awards}) != len(awards)):
+            raise ValueError("Pluto IV source contains an invalid evacuation reward tier")
+        descending.append({
+            "minimum_evacuated": minimum,
+            "maximum_evacuated": maximum,
+            "ships": awards,
+        })
+        prior_minimum = minimum
+    ascending = sorted(descending, key=lambda row: row["minimum_evacuated"])
+    if (ascending[0]["minimum_evacuated"] != 0 or
+            ascending[-1]["maximum_evacuated"] != 60 or
+            any(left["maximum_evacuated"] + 1 != right["minimum_evacuated"]
+                for left, right in zip(ascending, ascending[1:]))):
+        raise ValueError("Pluto IV source evacuation tiers must cover exactly 0..60")
+    return tuple(descending)
+
+
 def _source_reward_condition(body: str, award_position: int) -> str:
     condition = "finished"
     for block in re.finditer(r"\bif\s*\(([^)]*)\)\s*\{", body):

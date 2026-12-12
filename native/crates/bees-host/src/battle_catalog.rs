@@ -233,9 +233,12 @@ pub struct Mission {
     #[serde(default)]
     grant_on: AdvanceOn,
     /// Source Pluto IV evacuation pays a varying subset of its authored
-    /// maximum fleet rewards, derived from the *real* survival clock.
+    /// maximum fleet rewards, derived from the *real* survival clock and
+    /// the threshold table authored from Unity's ending method.
     #[serde(default)]
     pub evacuation_rewards: bool,
+    #[serde(default)]
+    evacuation_reward_tiers: Vec<CampaignEvacuationRewardTier>,
     on_victory: Option<MissionRoute>,
     on_defeat: Option<MissionRoute>,
 }
@@ -262,6 +265,21 @@ pub enum CampaignModeUnlock {
     BeeFreeplay,
     HumanChallenge,
     FishTank,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CampaignEvacuationReward {
+    ship_type: u8,
+    count: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CampaignEvacuationRewardTier {
+    minimum_evacuated: u32,
+    maximum_evacuated: u32,
+    ships: Vec<CampaignEvacuationReward>,
 }
 
 #[derive(Deserialize)]
@@ -320,19 +338,12 @@ impl OutcomePrerequisite {
     }
 }
 
-/// Pluto IV / Bluer Pastures: actual source reward tiers, based on the
-/// number evacuated before the physical HumanTarget is destroyed or
-/// the 300.49-second survival clock expires. Types come from Unity's
-/// ConfigData.ShipTypes: Scout, Gunship, Frigate, Dreadnought.
-pub(crate) fn pluto_evacuation_reward_count(ship_type: u8, evacuated: u32) -> u32 {
-    match ship_type {
-        18 => 5,
-        13 => if evacuated == 60 { 8 } else if evacuated > 50 { 6 }
-              else if evacuated > 15 { 4 } else { 1 },
-        12 => if evacuated == 60 { 4 } else if evacuated > 35 { 2 } else { 0 },
-        7 => if evacuated > 50 { 2 } else { 0 },
-        _ => 0,
-    }
+fn evacuation_reward_count(mission: &Mission, ship_type: u8, evacuated: u32) -> u32 {
+    mission.evacuation_reward_tiers.iter()
+        .find(|tier| tier.minimum_evacuated <= evacuated &&
+            evacuated <= tier.maximum_evacuated)
+        .and_then(|tier| tier.ships.iter().find(|reward| reward.ship_type == ship_type))
+        .map_or(0, |reward| reward.count)
 }
 
 pub(super) fn surviving_fleet_minerals(
@@ -357,6 +368,41 @@ impl Mission {
 
     pub fn grants_on_finished(&self) -> bool {
         matches!(self.grant_on, AdvanceOn::Finished)
+    }
+
+    fn evacuation_rewards_valid(&self) -> bool {
+        if !self.evacuation_rewards {
+            return self.evacuation_reward_tiers.is_empty();
+        }
+        if self.evacuation_reward_tiers.is_empty() { return false; }
+        let mut tiers = self.evacuation_reward_tiers.iter().collect::<Vec<_>>();
+        tiers.sort_by_key(|tier| tier.minimum_evacuated);
+        if tiers.first().is_none_or(|tier| tier.minimum_evacuated != 0) ||
+            tiers.last().is_none_or(|tier| tier.maximum_evacuated != 60) ||
+            tiers.iter().any(|tier| tier.minimum_evacuated > tier.maximum_evacuated ||
+                tier.ships.is_empty() || {
+                    let mut types = HashSet::new();
+                    tier.ships.iter().any(|reward| reward.ship_type >= 23 ||
+                        reward.count == 0 || !types.insert(reward.ship_type))
+                }) ||
+            tiers.windows(2).any(|pair|
+                pair[0].maximum_evacuated.checked_add(1) !=
+                    Some(pair[1].minimum_evacuated))
+        {
+            return false;
+        }
+        let maximum = tiers.iter().find(|tier|
+            tier.minimum_evacuated <= 60 && tier.maximum_evacuated >= 60
+        ).expect("validated evacuation tiers cover 60");
+        let mut expected = HashMap::new();
+        for reward in &maximum.ships {
+            expected.insert(reward.ship_type, reward.count);
+        }
+        let mut authored = HashMap::new();
+        for grant in &self.victory_grants {
+            *authored.entry(grant.ship_type).or_insert(0_u32) += grant.count;
+        }
+        expected == authored
     }
 
     pub fn advances_on_finished(&self) -> bool {
@@ -1985,19 +2031,13 @@ impl BattleCatalog {
                     (!mission.persist_fleet_losses || !mission.record_fleet_stats)) ||
                 (mission.grants_on_finished() &&
                     !matches!(mission.advance_on, AdvanceOn::Finished)) ||
-                (mission.evacuation_rewards && !mission.grants_on_finished()) ||
+                (mission.evacuation_rewards &&
+                    (!mission.grants_on_finished() || !mission.evacuation_rewards_valid())) ||
                 (mission.defeat_salvage_prices.is_some_and(|prices|
                     !mission.record_fleet_stats ||
                     prices.iter().any(|&price| price == 0 || price > i32::MAX as u64))) ||
-                (mission.evacuation_rewards && {
-                    let classes = [(18, 5), (13, 8), (12, 4), (7, 2)];
-                    classes.iter().any(|&(kind, count)|
-                        mission.victory_grants.iter()
-                            .filter(|grant| grant.ship_type == kind)
-                            .map(|grant| grant.count).sum::<u32>() != count) ||
-                    mission.victory_grants.iter().any(|grant|
-                        !classes.iter().any(|&(kind, _)| kind == grant.ship_type))
-                }) ||
+                (!mission.evacuation_rewards &&
+                    !mission.evacuation_reward_tiers.is_empty()) ||
                 earlier.contains(mission.id.as_str()) ||
                 matches!(&mission.intermission,
                     Some(CampaignIntermission::TitaniaToUranus {
@@ -3462,7 +3502,7 @@ impl BattleCatalog {
                         .filter(|(kind, _)| {
                             if let Some(evacuated) = outcome.evacuated_personnel {
                                 let count = selected.entry(*kind).or_default();
-                                if *count >= pluto_evacuation_reward_count(*kind, evacuated) {
+                                if *count >= evacuation_reward_count(mission, *kind, evacuated) {
                                     return false;
                                 }
                                 *count += 1;
