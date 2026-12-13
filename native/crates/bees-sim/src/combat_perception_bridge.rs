@@ -732,7 +732,8 @@ pub fn collect_learned_mining_asteroids(
 /// MapObject.Collider and MapObject.Health belong to the native gameplay
 /// world, not to an observation-only list. Collect only living MapObjects
 /// that Hive Mind discovery has actually learned for the observing side.
-/// Fire Tanks cannot be registered until their real explosion is ported.
+/// Generic objects and Fire Tanks share the same source observation shape;
+/// their physical behavior remains owned by CombatWorld.
 pub fn collect_learned_map_objects(
     world: &CombatWorld,
     observing_side: i32,
@@ -767,18 +768,22 @@ pub fn collect_learned_map_objects(
                 obstacle.entity_id,
             ));
         };
+        let position = Vec2::new(
+            (bounds.min.x + bounds.max.x) * 0.5,
+            (bounds.min.y + bounds.max.y) * 0.5,
+        );
         let half_extents = Vec2::new(
             (bounds.max.x - bounds.min.x).abs() * 0.5,
             (bounds.max.y - bounds.min.y).abs() * 0.5,
         );
-        if !body.pose.position.is_finite() || !half_extents.is_finite() {
+        if !position.is_finite() || !half_extents.is_finite() {
             output.clear();
             return Err(CombatPerceptionError::InvalidAuthoredMetadata);
         }
         output.push(MapObjectObservation {
             id: obstacle.entity_id,
             kind: object.kind,
-            position: body.pose.position,
+            position,
             half_extents,
             health_fraction: object.health_fraction(),
             alive: object.alive(),
