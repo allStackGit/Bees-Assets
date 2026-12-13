@@ -3837,7 +3837,7 @@ class BrokerBackpressure(RuntimeError):
 
 
 @contextmanager
-def _policy_cache_lock(directory,timeout):
+def _policy_cache_lock(directory,timeout,*,poll_interval=0.025):
     """One downloader per job-local cache, released by the OS on process exit."""
     path = directory / "download.lock"
     with path.open("a+b") as handle:
@@ -3864,9 +3864,10 @@ def _policy_cache_lock(directory,timeout):
                 acquire()
                 break
             except OSError:
-                if time.monotonic()>=deadline:
+                remaining = deadline-time.monotonic()
+                if remaining<=0:
                     raise BrokerUnavailable("Waiting for the machine's policy download.")
-                time.sleep(0.025)
+                time.sleep(min(poll_interval,remaining))
         try:
             yield
         finally:
@@ -4652,7 +4653,9 @@ class BrokerClient:
         try:
             # Reuse the existing cross-platform, OS-released file lock in
             # a separate job-private directory, independent of policy I/O.
-            with _policy_cache_lock(directory, .05):
+            # Optional tuning must not impose policy-download wait times
+            # on every trajectory request or its acknowledgement.
+            with _policy_cache_lock(directory, .005, poll_interval=.001):
                 path = directory / "encoding.json"
                 try:
                     if path.stat().st_size<=32768:
@@ -4671,7 +4674,7 @@ class BrokerClient:
                 if before!=after:
                     atomic_write_text(path,json.dumps({
                         "session":self._encoding_session,"state":vars(encoding)
-                    }),encoding="utf-8")
+                    }),encoding="utf-8",retry_delays=())
         except (OSError,BrokerUnavailable):
             # An unavailable optional cache must not interrupt an upload.
             # Do not start duplicate exploratory requests on lock contention.
