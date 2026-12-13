@@ -1374,13 +1374,13 @@ impl CombatWorld {
     pub(super) fn advance_beam_projectiles(&mut self)
         -> Result<(), CombatWorldError>
     {
-        for index in 0..self.projectiles.len() {
-            if !self.physics.projectiles()[index].active {
-                continue;
-            }
+        let mut active_slot = 0;
+        while active_slot < self.physics.active_projectile_indices().len() {
+            let index = self.physics.active_projectile_indices()[active_slot];
             let ImpactBehavior::Beam {
                 length_scale, just_spawned, ..
             } = &self.projectiles[index].behavior else {
+                active_slot += 1;
                 continue;
             };
             // A just-created beam enters the physics step with its prefab's
@@ -1391,6 +1391,7 @@ impl CombatWorld {
                 } = &mut self.projectiles[index].behavior {
                     *just_spawned = false;
                 }
+                active_slot += 1;
                 continue;
             }
             let old_length = *length_scale;
@@ -1399,6 +1400,8 @@ impl CombatWorld {
             let beam_id = self.projectiles[index].entity_id;
             let Some(&ship_index) = self.ship_by_id.get(&owner_id) else {
                 self.end_projectile(index);
+                // Retirement removes this active slot and shifts the next
+                // projectile into its place.
                 continue;
             };
             if !self.physics.ships()[ship_index].active ||
@@ -1457,6 +1460,7 @@ impl CombatWorld {
             } = &mut self.projectiles[index].behavior {
                 *length_scale = new_length;
             }
+            active_slot += 1;
         }
         Ok(())
     }
