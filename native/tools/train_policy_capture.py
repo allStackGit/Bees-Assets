@@ -78,6 +78,16 @@ def _agent_decision_periods(context, agents):
 OPPONENT_IDENTITY = np.dtype([
     ("ship", "<u8"), ("binding_revision", "<u8"), ("team", "u1"),
 ])
+OBSERVATION_VALIDATION_CHUNK_ROWS = 256
+
+
+def _validate_finite_observations(rows):
+    """Check capture observations in bounded vectorized blocks."""
+    observations = rows["observations"]
+    for start in range(0, len(rows), OBSERVATION_VALIDATION_CHUNK_ROWS):
+        stop = min(len(rows), start + OBSERVATION_VALIDATION_CHUNK_ROWS)
+        if not np.isfinite(observations[start:stop]).all():
+            raise ValueError("nonfinite policy boundary observation")
 
 
 def _cached_action_masks(row, cache):
@@ -696,6 +706,12 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
             owned_frame = rows.copy() if copy_full_frame else None
         source_rows = owned_frame if owned_frame is not None else rows
         if generation is None:
+            # With one matching manifest, every boundary belongs to the
+            # optimizer's validated episode set. Check the same full rows in
+            # bounded NumPy blocks instead of dispatching one finite scan per
+            # observation. Mixed-manifest inputs retain the selective path.
+            if all_episodes_match:
+                _validate_finite_observations(source_rows)
             for row in source_rows:
                 key = int(row["world"]), int(row["episode"])
                 if key not in all_terminals:
@@ -711,7 +727,9 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
                 # Every boundary (including an opponent retirement) must
                 # provide a finite observation, even if the learner will
                 # not retain those features for optimization.
-                if not np.isfinite(row["observations"]).all():
+                if not all_episodes_match and not np.isfinite(
+                    row["observations"]
+                ).all():
                     raise ValueError("nonfinite policy boundary observation")
                 if key not in learner_agents_by_episode:
                     context = terminals[key]["evaluation_context"]
