@@ -14648,7 +14648,7 @@ fn run_campaign_game_menu(
         if let Some(mission) = &entry.mission {
             let original_challenge = matches!(catalog.campaign_id.as_deref(),
                 Some("original-human-challenge" | "original-bee-challenge"));
-            if !hosted && original_challenge && mission.id == "challenge-00" &&
+            if original_challenge && mission.id == "challenge-00" &&
                 !progress.completed(&mission.id) &&
                 !seen_intermission.contains(&mission.id)
             {

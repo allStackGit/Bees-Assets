@@ -623,12 +623,13 @@ pub fn show_campaign_intermission(
     // A travel intermission owns presentation only: no physical World,
     // mission receipt, or fleet changes are created until battle launch.
     let commander_name = super::campaign_dialogue::load_commander_name(audio_settings.parent());
+    let commander_name = commander_name.as_deref();
     let lines = intermissions.iter().copied().flat_map(|intermission|
         intermission.lines().enumerate().map(move |(index, (speaker, message))| {
             let message = if intermission ==
                 super::campaign_dialogue::NativeCampaignIntermission::ChallengeStarted && index == 3
             {
-                commander_name.as_deref().map_or_else(|| message.to_owned(), |name|
+                commander_name.map_or_else(|| message.to_owned(), |name|
                     format!("The goal is to make it as far as possible before you run out of ships. As the name implies, Challenge Mode will challenge your strategic and leadership skills, so use this opportunity to sharpen your abilities. Good luck Commander {name}!"))
             } else { message.to_owned() };
             (intermission.title(), speaker, message)
