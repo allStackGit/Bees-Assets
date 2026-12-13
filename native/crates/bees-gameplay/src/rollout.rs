@@ -8,6 +8,7 @@
 
 use bees_hivemind::session::{HiveMindSession, SquadLifetime};
 use bees_sim::policy::Decision;
+use bees_sim::policy_batch::PolicyBatchError;
 use bees_sim::simulation::{Simulation, StepError, World};
 use std::num::NonZeroUsize;
 use std::time::Instant;
@@ -385,6 +386,17 @@ where
             // below; only policy perception has no consumer on this tick.
             counts.worlds_without_due_agents += 1;
         } else {
+            let capacity = start.checked_add(expected).ok_or(
+                NativeBatchedStepError::Dispatch {
+                    index,
+                    error: NativeInferenceError::Batch(
+                        PolicyBatchError::CapacityOverflow,
+                    ),
+                },
+            )?;
+            batch.reserve_agents(capacity).map_err(|error|
+                NativeBatchedStepError::Dispatch { index, error }
+            )?;
             build_observations(index, world, batch).map_err(|error|
                 NativeBatchedStepError::Source { index, error }
             )?;

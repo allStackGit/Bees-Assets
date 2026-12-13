@@ -276,6 +276,15 @@ impl NativeLevelInferenceBatch {
         -> Result<(), NativeInferenceError>
     {
         self.batch.reserve_agents(count)?;
+        let statistics = count.checked_mul(BEHAVIOR_STATS_PER_ROW)
+            .ok_or(NativeInferenceError::Batch(
+                PolicyBatchError::CapacityOverflow,
+            ))?;
+        self.behavior_statistics.try_reserve(
+            statistics.saturating_sub(self.behavior_statistics.len()),
+        ).map_err(|_| NativeInferenceError::Batch(
+            PolicyBatchError::AllocationFailed,
+        ))?;
         self.keyed_decisions.try_reserve(
             count.saturating_sub(self.keyed_decisions.len()),
         ).map_err(|_| NativeInferenceError::Batch(
