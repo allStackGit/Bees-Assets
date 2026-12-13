@@ -5,6 +5,21 @@ Read the full goal and fresh root AGENTS.md before further work. The complete
 Unity replacement remains incomplete. The latest Experiment Hub and queue
 work has been merged locally.
 
+## 2026-12-13 current status
+
+Native capture now validates per-controller decision clocks and supports late
+admissions and physical-controller rebinding as separate PPO trajectory
+lifetimes in `native/tools/train_policy_capture.py`. This supersedes the
+2026-11-10 note below that listed those cohorts as unsupported.
+
+The largest open training gap remains replacing the ML-Agents buffer and
+trainer dependencies with native-owned bounded experience storage and a
+persistent PPO/MA-POCA learner. The 5x end-to-end throughput target and
+equivalent-workload learning quality are not yet measured. The latest learner
+and inference allocation changes are committed on `rewrite/unified-native`;
+they have not been qualified with the Rust or training runtime in this
+environment.
+
 ## 2026-11-10 asteroid fallback in gameplay
 
 Ordinary turrets use ordered asteroid proximity contacts for fallback and
