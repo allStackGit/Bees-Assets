@@ -537,11 +537,41 @@ def source_authored_campaign_mission(scene: dict, run: dict,
     mission_id = run.get("source_campaign_mission_id")
     if mission_id is None:
         return
-    if (type(mission_id) is not int or not 0 <= mission_id < 12 or
-            run["levels"][0].get("level_id") != mission_id + 1 or
-            scene.get("level_name") !=
-                load_original_campaign_catalog()[mission_id]["name"]):
-        raise ValueError("native campaign run and scene have mismatched source mission identities")
+    catalog_mission = (
+        load_original_campaign_catalog()[mission_id]
+        if type(mission_id) is int and 0 <= mission_id < 12 else None
+    )
+    if catalog_mission is None:
+        source_identity_matches = False
+    elif "source_level_options_id" in scene:
+        # Database-authored Levels preserve the account's saved title, and
+        # native_campaign_source adapts them to the older scene schema before
+        # packaging. The stable source ID is the campaign identity; the
+        # campaign catalog owns the native display title.
+        source_identity_matches = scene.get("source_level_options_id") == mission_id
+    elif scene.get("native_game_schema") == 1:
+        # The collection author keeps the checked-in GameScene intact while
+        # its campaign-specific source ID remains on the run. These scenes
+        # preserve the user's saved title, so verify the authored planet.
+        source_identity_matches = scene.get("map_background") == (
+            "pluto", "neptune", "titania", "uranus",
+        )[catalog_mission["map_index"]]
+    else:
+        source_identity_matches = scene.get("level_name") == catalog_mission["name"]
+    # A collection-authored source mission is a one-Level run whose local
+    # Level ID is always 1. Older campaign scene authoring assigned the
+    # campaign ordinal instead. The durable source mission ID above is the
+    # identity across both forms.
+    level_id = run["levels"][0].get("level_id")
+    if (catalog_mission is None or
+            level_id not in (1, mission_id + 1) or
+            not source_identity_matches):
+        raise ValueError(
+            "native campaign run and scene have mismatched source mission identities "
+            f"(mission={mission_id!r}, level={level_id!r}, "
+            f"scene_source={scene.get('source_level_options_id')!r}, "
+            f"scene_title={scene.get('level_name')!r})"
+        )
     if story is None:
         return
     if story != ORIGINAL_CAMPAIGN_STORIES[mission_id]:
@@ -585,7 +615,7 @@ def source_authored_campaign_mission(scene: dict, run: dict,
                 normalized.pop("saved_squad_ids")
             if (normalized.get("squad_item_ids") == [] and
                     normalized.get("saved_squad_ids") == []):
-                normalized.pop("saved_squad_ids")
+                normalized.pop("squad_item_ids")
             normalized_waves.append(normalized)
         mechanics["reinforcements"] = normalized_waves
 
@@ -629,9 +659,29 @@ def source_authored_campaign_mission(scene: dict, run: dict,
         mechanics["scripted_queues"] = normalized_queues
 
     for key, value in mechanics.items():
-        if key in level and level[key] != value:
-            raise ValueError(f"source campaign scene and run disagree on {key}")
-        level[key] = value
+        existing = level.get(key)
+        if isinstance(existing, dict) and isinstance(value, dict):
+            # The physical scene and single-mission run are authored by
+            # separate source adapters. Preserve run-side defaults such as
+            # the extraction activation radius when the scene's older
+            # campaign contract does not carry that field, while still
+            # rejecting disagreement on fields both sources define.
+            merged = copy.deepcopy(existing)
+            for field, source_value in value.items():
+                if field in merged and merged[field] != source_value:
+                    raise ValueError(
+                        f"source campaign scene and run disagree on {key}.{field} "
+                        f"for mission {mission_id}"
+                    )
+                merged[field] = copy.deepcopy(source_value)
+            level[key] = merged
+        else:
+            if key in level and existing != value:
+                raise ValueError(
+                    f"source campaign scene and run disagree on {key} "
+                    f"for mission {mission_id}"
+                )
+            level[key] = value
     # Mission mechanics now have one owner: the packaged campaign Level.
     scene.pop("mission", None)
 

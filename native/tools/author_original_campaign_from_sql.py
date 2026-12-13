@@ -23,6 +23,7 @@ CAMPAIGN_AUTHOR = ROOT / "native/tools/author_campaign.py"
 COLLECTION_AUTHOR = ROOT / "native/tools/author_original_mission_collection.py"
 SAVE_EXTRACTOR = ROOT / "native/tools/extract-unity-sql-save.py"
 MAX_RUN_SEED = (1 << 64) - 1
+MAX_NATIVE_ROUNDS = (1 << 63) - 1
 
 
 def author_campaign(sql_dump: Path, user_id: int, output: Path,
@@ -58,7 +59,7 @@ def author_campaign(sql_dump: Path, user_id: int, output: Path,
                         "source_campaign_mission_id": mission_id,
                         "seed": seed + mission_id,
                         # Source campaigns have no practical mission timer.
-                        "max_rounds": MAX_RUN_SEED,
+                        "max_rounds": MAX_NATIVE_ROUNDS,
                     }
                     for mission_id in range(12)
                 ],
