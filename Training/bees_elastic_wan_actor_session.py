@@ -1888,7 +1888,13 @@ class ElasticActorSession(worker.ActorSession):
             # Capture one broker-clock observation of the complete topology.
             # Supply probes compare machine-local profiles; coupled probes
             # additionally require all other actors to retain their profiles.
-            if all(k in revisions and k in profiles and profiles[k] and k in counts for k in groups):
+            members=[k for k in sorted(groups) if groups[k]==self._supply_group]
+            others=[k for k in sorted(groups) if groups[k]!=self._supply_group]
+            def known(keys):
+                return all(k in revisions and k in profiles and profiles[k] and k in counts for k in keys)
+            supply_open=self._parallel_supply and broker_supply_is_uncongested(state)
+            supply_probe=self._allocation["process_probe"]=="supply"
+            if known(members) and (known(others) or supply_probe or supply_open):
                 self._process_measurement = {
                     "session": self.session_id, "clock": state.get("sampled_monotonic_ns"),
                     "observed": now, "allocation_revision": self._allocation["revision"],
@@ -1897,13 +1903,12 @@ class ElasticActorSession(worker.ActorSession):
                     "experiences": state.get("completed_ppo_experiences"),
                     "accepted_global": sum(state.get(key,0) for key in (
                         "accepted_team_0_steps_total","accepted_team_1_steps_total","accepted_other_steps_total")),
-                    "other": [[k, counts[k], revisions[k], profiles[k]] for k in sorted(groups)
-                              if groups[k] != self._supply_group],
-                    "members": [[k, counts[k], revisions[k], profiles[k]] for k in sorted(groups)
-                                if groups[k] == self._supply_group],
+                    "other": [[k, counts[k], revisions[k], profiles[k]] for k in others]
+                             if known(others) else None,
+                    "members": [[k, counts[k], revisions[k], profiles[k]] for k in members],
                     "exclusive": state.get("capacity_trial_actor") == self.actor_id and self._process_probe_granted,
                     "supply_granted": self._allocation["process_probe"]=="supply" and self._process_probe_granted,
-                    "supply_open": self._parallel_supply and broker_supply_is_uncongested(state),
+                    "supply_open": supply_open,
                     "coupled_active": bool(state.get("capacity_trial_active")),
                     "idle": not state.get("capacity_trial_active") and state.get("supply_trial_count")==0,
                     "completed": state.get("completed_ppo_monotonic_ns"),
@@ -1911,6 +1916,7 @@ class ElasticActorSession(worker.ActorSession):
                     "minibatches": state.get("completed_ppo_minibatches"),
                     "consumed": state.get("consumed_steps_by_group", {}).get(self._supply_group, 0),
                     "accepted": state.get("accepted_steps_by_group", {}).get(self._supply_group, 0),
+                    "ppo_delivered": state.get("ppo_delivered_steps_by_group", {}).get(self._supply_group, 0),
                     "ram": used/limit, "vram": vram, "stable": stable,
                 }
             else:
