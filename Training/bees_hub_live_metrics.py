@@ -269,23 +269,25 @@ def native_heap_sample():
 # Reclaim only substantial unused glibc pages at an already completed
 # optimizer boundary. malloc_trim never frees checked-out allocations.
 # A failed/ineffective trim is not retried on every update.
-_last_heap_trim_update = -60
+_next_heap_trim_update = 0
 
 
 def trim_idle_native_heap(sample):
-    global _last_heap_trim_update
-    if not configured() or not sys_platform_linux():
+    global _next_heap_trim_update
+    import sys
+    if not configured() or not sys.platform.startswith("linux"):
         return {}
     updates = completed_ppo_work()["completed_ppo_updates"]
-    free = sample.get("host_heap_free_bytes", 0)
-    arena = sample.get("host_heap_arena_bytes", 0)
-    if (updates - _last_heap_trim_update < 60
-            or free < 512*1024**2 or free*5 < arena):
+    # Absolute reclaimable size matters even in a large live heap.
+    if updates < _next_heap_trim_update or sample.get("host_heap_free_bytes", 0) < 512*1024**2:
         return {}
-    _last_heap_trim_update = updates
+    _next_heap_trim_update = updates+60
     import ctypes
     try:
         import psutil
+    except ImportError:
+        return {}
+    try:
         process = psutil.Process()
         before = process.memory_info().rss
         trim = ctypes.CDLL(None).malloc_trim
@@ -295,16 +297,17 @@ def trim_idle_native_heap(sample):
         trimmed = trim(0)
         elapsed = time.perf_counter()-started
         after = process.memory_info().rss
+        released = max(0,before-after)
+        # A productive, inexpensive trim can recur sooner. A fragmented
+        # heap with few releasable pages must not pay the same scan cost
+        # every time the periodic diagnostic is sampled.
+        if released >= 64*1024**2 and elapsed < 0.1:
+            _next_heap_trim_update = updates+20
         return {"host_heap_trim_seconds": elapsed,
                 "host_heap_trim_released_pages": int(bool(trimmed)),
-                "host_heap_trim_rss_reduction_bytes": max(0,before-after)}
-    except (ImportError, AttributeError, OSError):
+                "host_heap_trim_rss_reduction_bytes": released}
+    except (AttributeError, OSError, psutil.Error):
         return {}
-
-
-def sys_platform_linux():
-    import sys
-    return sys.platform.startswith("linux")
 
 
 # A single bounded allocation-site capture, at comparable completed-update

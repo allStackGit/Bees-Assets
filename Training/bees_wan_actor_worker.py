@@ -4814,11 +4814,11 @@ class BrokerClient:
             if not self._local_shared_trajectory_upload:
                 if codec is not None:
                     request_seconds = time.perf_counter()-started
+                    steps = _trajectory_step_count(payload["trajectories"])
                     with self._encoding_lock:
                         local.encoding.observe_codec(codec,size,len(body),compress_seconds,
                                                      request_seconds,upload_headers)
-                        local.encoding.observe_batch(_trajectory_step_count(payload["trajectories"]),
-                                                     request_seconds,upload_headers)
+                        local.encoding.observe_batch(steps,request_seconds,upload_headers)
                     local.needs_credit = upload_headers.get("X-Bees-Upload-Pressure")=="1"
                     self._admission_pressure = local.needs_credit
                 else:
