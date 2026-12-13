@@ -5540,7 +5540,7 @@ impl CombatWorld {
         // concurrent shots, not to every shot ever fired. World IDs remain
         // monotonic even when a dormant physical/metadata slot is recycled.
         if let Some(&index) = self.free_projectile_slots.last() {
-            self.physics.replace_ended_projectile(index, body)?;
+            self.physics.replace_ended_projectile_prevalidated(index, body)?;
             self.free_projectile_slots.pop();
             self.projectile_slot_reuses += 1;
             self.projectile_by_id.remove(&self.projectiles[index].entity_id);

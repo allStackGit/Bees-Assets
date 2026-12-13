@@ -2748,6 +2748,25 @@ impl KinematicPhysics {
     pub fn replace_ended_projectile(
         &mut self,
         index: usize,
+        projectile: ProjectileBody,
+    ) -> Result<(), PhysicsError> {
+        let slot = self.projectiles.get(index)
+            .ok_or(PhysicsError::MissingProjectileSlot)?;
+        if slot.active {
+            return Err(PhysicsError::ActiveProjectileSlot);
+        }
+        if self.projectiles.iter().any(|other| other.id == projectile.id) {
+            return Err(PhysicsError::DuplicateEntityId);
+        }
+        self.replace_ended_projectile_prevalidated(index, projectile)
+    }
+
+    /// CombatWorld validates replacement IDs against its monotonic allocator
+    /// and active entity maps before using this path, avoiding a historical
+    /// body scan for every pooled shot.
+    pub(crate) fn replace_ended_projectile_prevalidated(
+        &mut self,
+        index: usize,
         mut projectile: ProjectileBody,
     ) -> Result<(), PhysicsError> {
         let slot = self.projectiles.get_mut(index)
@@ -2770,13 +2789,17 @@ impl KinematicPhysics {
     pub fn replace_ended_obstacle(
         &mut self,
         index: usize,
-        mut obstacle: ObstacleBody,
+        obstacle: ObstacleBody,
     ) -> Result<(), PhysicsError> {
-        let slot = self.obstacles.get_mut(index)
+        let slot = self.obstacles.get(index)
             .ok_or(PhysicsError::MissingObstacleSlot)?;
         if slot.active {
             return Err(PhysicsError::ActiveObstacleSlot);
         }
+        if self.obstacles.iter().any(|other| other.id == obstacle.id) {
+            return Err(PhysicsError::DuplicateEntityId);
+        }
+        let slot = &mut self.obstacles[index];
         obstacle.update_hull();
         *slot = obstacle;
         if slot.active {
