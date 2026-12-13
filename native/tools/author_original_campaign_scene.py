@@ -10,6 +10,7 @@ the campaign database. No Unity runtime capture is required.
 import argparse
 import ast
 import copy
+import hashlib
 from functools import lru_cache
 import importlib.util
 import json
@@ -1230,6 +1231,73 @@ def current_campaign_mission(save_directory: Path) -> int:
     return mission_id
 
 
+def write_playable_run(output: Path, source_run: Path, scene_path: Path,
+                       scene: dict, mission_id: int, seed: int) -> None:
+    """Pair an authored source scene with the native CLI's single-run config."""
+    if type(seed) is not int or seed < 0:
+        raise ValueError("native campaign run seed must be a nonnegative integer")
+    bounds = scene.get("bounds")
+    if (not isinstance(bounds, dict) or
+            not isinstance(bounds.get("min"), list) or
+            not isinstance(bounds.get("max"), list) or
+            len(bounds["min"]) != 2 or len(bounds["max"]) != 2 or
+            any(type(value) not in (int, float) or not math.isfinite(value)
+                for value in (*bounds["min"], *bounds["max"])) or
+            any(bounds["min"][axis] >= bounds["max"][axis]
+                for axis in (0, 1))):
+        raise ValueError("native campaign scene has invalid map bounds")
+    stage_name = scene.get("stage_name")
+    if not isinstance(stage_name, str) or not stage_name.strip():
+        raise ValueError("native campaign scene has no source Stage name")
+    try:
+        run = json.loads(source_run.read_text(encoding="utf-8-sig"))
+    except json.JSONDecodeError as error:
+        raise ValueError("native campaign run template is malformed") from error
+    if not isinstance(run, dict):
+        raise ValueError("native campaign run template must be an object")
+    scene_digest = hashlib.sha256(json.dumps(
+        scene, sort_keys=True, separators=(",", ":"),
+    ).encode("utf-8")).hexdigest()[:12]
+    run_id = f"unity-campaign-{mission_id}-{seed}-{scene_digest}"
+    run["run_id"] = run_id
+    run["stage_name"] = stage_name
+    run["native_stage"] = {}
+    run["fragment_spawn"] = {
+        "map_bounds": {"min": bounds["min"], "max": bounds["max"]},
+        "half_map_extents": [
+            (bounds["max"][axis] - bounds["min"][axis]) / 2
+            for axis in (0, 1)
+        ],
+        "training_health_ratio": None,
+    }
+    run["connection_checkpoint"] = f"{run_id}.connection.json"
+    run["notifications"] = f"{run_id}.events.jsonl"
+    run["next_squad_item_id"] = max(
+        run.get("next_squad_item_id", 1),
+        max((row.get("item_id", 0) for row in scene.get("squads", [])
+             if isinstance(row, dict) and type(row.get("item_id")) is int),
+            default=0) + 1,
+    )
+    run["max_rounds"] = 45_000
+    run["episodes_per_world"] = 1
+    run["levels"] = [{
+        "scene": os.path.relpath(scene_path.resolve(), output.parent.resolve())
+            .replace(os.sep, "/"),
+        "world_id": 1,
+        "level_id": mission_id + 1,
+        "seed": seed,
+    }]
+
+    output = output.resolve()
+    if output.exists() or output.is_symlink() or not output.parent.is_dir():
+        raise FileExistsError("native campaign run output must be a new path with an existing parent")
+    with tempfile.TemporaryDirectory(prefix=f".{output.name}.stage-", dir=output.parent) as temp:
+        staged = Path(temp) / "run.json"
+        atomic_json(staged, run)
+        os.rename(staged, output)
+        sync_directory(output.parent)
+
+
 def campaign_inputs(save_directory: Path, map_index: int, mission_id: int = 0,
                     selected_squad_ids: list[int] | None = None):
     configuration_path = save_directory / "configuration.json"
@@ -1678,6 +1746,8 @@ def main():
     parser.add_argument("--user-id", type=int,
                         help="select one account when the SQL dump has multiple complete saves")
     parser.add_argument("--source-run", type=Path, default=SOURCE_RUN)
+    parser.add_argument("--run-output", type=Path,
+                        help="also write a native run.json that launches the authored scene")
     parser.add_argument("--seed", type=int, default=12345)
     parser.add_argument("--selected-squad-id", type=int, action="append", default=None,
                         help="Human campaign squad ID selected in the source squad maker; repeatable for missions with a persisted selection")
@@ -1687,6 +1757,14 @@ def main():
         parser.error("--user-id must be positive and can only accompany --sql-dump")
     if args.mission_id not in (2, 3, 4, 5, 6, 7, 8, 9, 10, 11) and args.selected_squad_id is not None:
         parser.error("--selected-squad-id applies only to missions with a persisted selection")
+    if args.run_output is not None:
+        scene_output = args.output.resolve()
+        run_output = args.run_output.resolve()
+        if scene_output == run_output:
+            parser.error("--run-output must differ from the scene output")
+        if (run_output.exists() or run_output.is_symlink() or
+                not run_output.parent.is_dir()):
+            parser.error("--run-output must be a new path with an existing parent")
     try:
         with tempfile.TemporaryDirectory(prefix="bees-campaign-save-") as temporary:
             saves = source_save(args.save_directory, args.sql_dump, args.user_id, temporary)
@@ -1731,8 +1809,15 @@ def main():
             scene = scene_author(
                 args.output, saves, args.source_run.resolve(strict=True), args.seed,
             )
+            if args.run_output is not None:
+                write_playable_run(
+                    args.run_output, args.source_run.resolve(strict=True),
+                    args.output.resolve(strict=True), scene, mission_id, args.seed,
+                )
         print(json.dumps({
             "output": str(args.output.resolve()),
+            "run_output": (str(args.run_output.resolve())
+                           if args.run_output is not None else None),
             "source_mission_id": mission_id,
             "source_mission": load_original_campaign_catalog()[mission_id]["name"],
             "ship_count": len(scene["ships"]),
