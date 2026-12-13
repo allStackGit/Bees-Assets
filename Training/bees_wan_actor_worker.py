@@ -2369,19 +2369,21 @@ def run_local_inference_owner(directory: Path) -> int:
         last_metric_at = now
 
     # Only the dispatcher touches GPU streams, models and graph entries.
-    # Two bounded CPU preparation lanes can assemble the next cohort
-    # independently while existing execution streams finish. Each input
-    # slot belongs to exactly one preparation or outstanding DMA.
+    # Bounded CPU preparation lanes can assemble the next cohorts while
+    # existing execution streams finish. Keep a separate ready-plan credit
+    # so completed plans do not unnecessarily idle the preparation lanes.
+    # Each input slot belongs to exactly one preparation, ready plan or DMA.
     from concurrent.futures import ThreadPoolExecutor
     active = {}
-    preparation_width = min(2,len(graph_cache.streams))
+    preparation_width = min(2 if overflow else 4,len(graph_cache.streams))
+    ready_credit = 0 if overflow else preparation_width
     prepare_executor = ThreadPoolExecutor(max_workers=preparation_width,
                                          thread_name_prefix="bees-infer-prepare")
     # At most two ordered replays of one captured graph per primary
     # stream. Each submission keeps independent host input/output buffers.
     # Borrowers keep a single submission under their learner-priority lease.
     execution_width = len(graph_cache.streams)*(1 if overflow else 2)
-    input_slots = [{} for _ in range(execution_width+preparation_width)]
+    input_slots = [{} for _ in range(execution_width+preparation_width+ready_credit)]
     # Windows cannot unlink mapped files. Keep a single shared cache per
     # live player, with slot-owned borrows and an explicit retirement fence.
     # Linux keeps its preparation LRU and persistent HIP registrations.
@@ -2873,6 +2875,10 @@ def run_local_inference_owner(directory: Path) -> int:
             add_stage(work_coalesced_requests=appended_requests,
                       work_coalesced_agents=appended_agents)
 
+    def preparation_available():
+        return (len(preparing)<preparation_width and
+                len(preparing)+len(ready)<preparation_width+ready_credit)
+
     def dispatch_once(*, prepare=True):
         while retire_wave():
             pass
@@ -2951,8 +2957,7 @@ def run_local_inference_owner(directory: Path) -> int:
         used_slots={item[6] for item in active.values()}
         used_slots.update(item[2] for item in preparing.values())
         used_slots.update(item[2] for item in ready)
-        while (prepare and work and not capture_waiting
-               and len(preparing)+len(ready)<preparation_width):
+        while prepare and work and not capture_waiting and preparation_available():
             slot=next((i for i in range(len(input_slots)) if i not in used_slots),None)
             if slot is None:
                 break
@@ -3029,7 +3034,7 @@ def run_local_inference_owner(directory: Path) -> int:
             # requests before freezing more cohorts. This is not a timed
             # gather: an empty queue immediately starts preparation below.
             can_admit=(not overflow and carried_item is None and not pending_empty()
-                       and bool(work) and len(preparing)+len(ready)<preparation_width)
+                       and bool(work) and preparation_available())
             capture_waiting=dispatch_once(prepare=not can_admit) if (work or preparing or ready) else False
             staged=bool(work or preparing or ready)
             # At an idle dispatch boundary all host plans and GPU transfers
@@ -3063,7 +3068,7 @@ def run_local_inference_owner(directory: Path) -> int:
             if staged and (capture_waiting or carried_item is not None
                            or queued_requests>=64 or queued_agents>=wave_target
                            or (overflow and (work or
-                               len(preparing)+len(ready)>=preparation_width))):
+                               not preparation_available()))):
                 if can_admit and not capture_waiting:
                     capture_waiting=dispatch_once()
                 wait_dispatch(capture_waiting)
