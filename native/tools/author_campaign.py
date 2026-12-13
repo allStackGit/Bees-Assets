@@ -131,6 +131,42 @@ def read(path: Path) -> dict:
     return value
 
 
+def infer_original_campaign_player_side(run_paths: list[Path]) -> int:
+    """Use the authored human side in the source Level snapshots.
+
+    A native campaign generated from a persisted Unity save may put the
+    human on either side. The scene already records that identity; defaulting
+    the publisher to Bee side silently rejects valid side-2 saves.
+    """
+    sides = set()
+    for run_path in run_paths:
+        run = read(run_path)
+        levels = run.get("levels")
+        if (not isinstance(levels, list) or len(levels) != 1 or
+                not isinstance(levels[0], dict) or
+                not isinstance(levels[0].get("scene"), str)):
+            raise ValueError(
+                f"cannot infer original campaign player side from {run_path}"
+            )
+        scene_path = (run_path.parent / levels[0]["scene"]).resolve(strict=True)
+        scene = read(scene_path)
+        human_side = scene.get("human_side")
+        local_side = scene.get("local_player_side")
+        if (type(human_side) is not int or human_side not in (1, 2) or
+                (local_side is not None and
+                 (type(local_side) is not int or local_side != human_side))):
+            raise ValueError(
+                f"authored original campaign scene has inconsistent player side: {scene_path}"
+            )
+        sides.add(human_side)
+    if len(sides) != 1:
+        raise ValueError(
+            "original campaign scenes must agree on their source human side; "
+            "set --player-side only after resolving the authored saves"
+        )
+    return sides.pop()
+
+
 def same_point(actual, expected) -> bool:
     return (isinstance(actual, list) and len(actual) == 2 and
             isinstance(expected, (list, tuple)) and len(expected) == 2 and
@@ -3475,7 +3511,8 @@ def main() -> None:
                         help="authored game-only battle.run.json; repeat in mission order")
     parser.add_argument("--original-campaign", action="store_true",
                         help="bind all 12 original persisted campaign missions and their native story rules in canonical source order")
-    parser.add_argument("--player-side", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--player-side", type=int, choices=(1, 2), default=None,
+                        help="player side (inferred from authored original campaign scenes; defaults to 1 for other campaigns)")
     parser.add_argument("--title", default="Native Fleet Campaign")
     parser.add_argument("--persist-enemy-losses", action="store_true",
                         help="carry permanent, source-authored enemy FleetShip casualties between all campaign missions; temporary reinforcement ships are excluded")
@@ -3538,9 +3575,13 @@ def main() -> None:
     args = parser.parse_args()
     if args.original_campaign:
         try:
+            if args.player_side is None:
+                args.player_side = infer_original_campaign_player_side(args.mission)
             bind_original_campaign(args)
         except (ValueError, OSError) as error:
             parser.error(str(error))
+    elif args.player_side is None:
+        args.player_side = 1
     if (any(mission > len(args.mission) for mission, _ in args.mission_story) or
             len({mission for mission, _ in args.mission_story}) != len(args.mission_story)):
         parser.error("--mission-story needs distinct existing mission indices")
