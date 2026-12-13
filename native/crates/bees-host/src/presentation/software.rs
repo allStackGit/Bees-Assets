@@ -3561,16 +3561,14 @@ impl NativeSoftwareRenderer {
                 return None;
             }
         }
+        let targets_enemy = matches!(mode,
+            Mode::Attack | Mode::Circle | Mode::RightSwipe |
+            Mode::LeftSwipe | Mode::InAndOut | Mode::FullRetreat);
         let id = view.combat.render_ships()
             .filter_map(|(ship, body)| {
                 if selected_side.is_none() ||
                     selected_side.is_some_and(|side|
-                        if matches!(mode, Mode::Attack | Mode::Circle | Mode::RightSwipe |
-                            Mode::LeftSwipe | Mode::InAndOut) {
-                            ship.side == side
-                        } else {
-                            ship.side != side
-                        }) ||
+                        if targets_enemy { ship.side == side } else { ship.side != side }) ||
                     (mode == Mode::Guard && !view.roster.owning_squad(ship.entity_id)
                         .is_some_and(|owner| view.is_local_player_squad(owner))) ||
                     (mode == Mode::Heal && ship.ship_type != bees_sim::combat_world::BEEHIVE_TYPE) ||
