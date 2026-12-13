@@ -811,15 +811,21 @@ def author(args) -> tuple[dict, dict, dict]:
     name = args.title.strip()
     if not 1 <= len(name) <= 80:
         raise ValueError("battle title must contain 1..80 non-whitespace characters")
-    if not 1 <= args.minutes <= 60 or not 0 <= args.seed < 1 << 64:
-        raise ValueError("minutes must be 1..60 and seed must fit an unsigned 64-bit integer")
+    if ((not args.no_game_timeout and not 1 <= args.minutes <= 60) or
+            not 0 <= args.seed < 1 << 64):
+        raise ValueError("minutes must be 1..60 unless the source game timeout is unbounded, and seed must fit an unsigned 64-bit integer")
     slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
     if not slug:
         raise ValueError("battle title must contain a letter or digit")
     dt = scene["fixed_dt_seconds"]
     if not isinstance(dt, (float, int)) or not math.isfinite(dt) or dt <= 0:
         raise ValueError("invalid authored native fixed time step")
-    rounds = round(args.minutes * 60 / dt)
+    rounds = (2**32 - 1 if args.no_game_timeout else
+              round(args.minutes * 60 / dt))
+    if args.no_game_timeout and (args.trainable or
+            scene.get("policy_episode") is not None or
+            any(ship.get("policy") is not None for ship in scene.get("ships", []))):
+        raise ValueError("unbounded source game timeout is only valid for non-policy gameplay")
     if args.objective_side is not None and args.objective_side not in (1, 2):
         raise ValueError("objective owner must be side 1 or 2")
     if not 1 <= rounds < 1 << 32:
@@ -2759,6 +2765,8 @@ def battle_parser() -> argparse.ArgumentParser:
                         help="authored original Map.SpriteRenderer for the native game window, independent of soundtrack, physics and training")
     parser.add_argument("--seed", type=int, default=12345)
     parser.add_argument("--minutes", type=int, default=4)
+    parser.add_argument("--no-game-timeout", action="store_true",
+                        help="preserve a source Stage with no practical game timeout (non-policy gameplay only)")
     parser.add_argument("--objective", choices=(
                         "elimination", "survival", "extraction",
                         "escort", "demolition", "target_ship"),

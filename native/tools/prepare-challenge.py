@@ -271,7 +271,8 @@ def main():
     parser.add_argument("--stage-asteroid-maximum-rate", type=int,
                         help="override the imported Unity Stage maximum (seconds)")
     parser.add_argument("--seed", type=int, default=12345)
-    parser.add_argument("--minutes", type=int, default=15)
+    parser.add_argument("--minutes", type=int,
+                        help="optional finite override; original Unity Challenge has no practical Stage timeout")
     parser.add_argument("--install-into-library", type=Path,
                         help="existing native game root library.json to extend atomically")
     parser.add_argument("--unlock-after", metavar="CAMPAIGN:MISSION",
@@ -291,8 +292,8 @@ def main():
         gate = parts
     if not 1 <= args.max_squad_size <= 1024:
         parser.error("max squad size must be the actual source value in 1..1024")
-    if args.minutes < 1 or args.seed < 0:
-        parser.error("seed must be nonnegative and minutes positive")
+    if (args.minutes is not None and args.minutes < 1) or args.seed < 0:
+        parser.error("seed must be nonnegative and an optional minutes override must be positive")
     try:
         install_path = (args.install_into_library.expanduser().absolute()
                         if args.install_into_library is not None else None)
@@ -365,8 +366,9 @@ def main():
                     "--player-identity-map", str(identity_path),
                     "--source-run", str(runs.get(map_index, SOURCE_RUN)),
                     "--seed", str(args.seed + index),
-                    "--minutes", str(args.minutes),
                 ]
+                if args.minutes is not None:
+                    command.extend(["--minutes", str(args.minutes)])
                 if map_index in scenes:
                     command.extend(["--source-scene", str(scenes[map_index])])
                 for path in args.archetype_scene:

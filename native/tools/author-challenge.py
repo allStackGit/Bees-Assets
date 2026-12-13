@@ -309,7 +309,8 @@ def main():
     parser.add_argument("--player-identity-map", type=Path,
                         help="shared physical class/ordinal identities for a multi-stage Challenge career")
     parser.add_argument("--seed", type=int, default=12345)
-    parser.add_argument("--minutes", type=int, default=15)
+    parser.add_argument("--minutes", type=int,
+                        help="optional finite override; original Unity Challenge has no practical Stage timeout")
     parser.add_argument("--stage-asteroid-minimum-rate", type=int,
                         help="override imported Unity Stage minimum (seconds)")
     parser.add_argument("--stage-asteroid-maximum-rate", type=int,
@@ -347,7 +348,8 @@ def main():
                 "--map-background", original_planet,
                 "--source-scene", str(source_scene_path),
                 "--source-run", str(args.source_run), "--seed", str(args.seed),
-                "--minutes", str(args.minutes), "--spacing",
+                "--no-game-timeout" if args.minutes is None else "--minutes",
+                *([] if args.minutes is None else [str(args.minutes)]), "--spacing",
                 "50" if any(k in count for k in (2, 17)) else "24",
             ]
             if level["FogOfWar"]:
