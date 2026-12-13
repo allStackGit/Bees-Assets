@@ -3563,7 +3563,7 @@ impl NativeSoftwareRenderer {
         }
         let targets_enemy = matches!(mode,
             Mode::Attack | Mode::Circle | Mode::RightSwipe |
-            Mode::LeftSwipe | Mode::InAndOut | Mode::FullRetreat);
+            Mode::LeftSwipe | Mode::InAndOut);
         let id = view.combat.render_ships()
             .filter_map(|(ship, body)| {
                 if selected_side.is_none() ||
