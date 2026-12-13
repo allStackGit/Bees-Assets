@@ -7311,12 +7311,16 @@ impl CombatWorld {
             // Unity Surrender calls Ship.Kill, not EndKill. Preserve all
             // physical death effects and permanent casualty attribution,
             // including stationary hulls, carriers and healing cascades.
-            // The authored ship slots do not move when physics retires
-            // them, so no temporary roster allocation is necessary.
-            for index in 0..self.ships.len() {
+            // Walk only live physics slots. Retirement removes the current
+            // slot and shifts the next live ship into its place.
+            let mut active_slot = 0;
+            while active_slot < self.physics.active_ship_indices().len() {
+                let index = self.physics.active_ship_indices()[active_slot];
                 if self.ships[index].side != side ||
-                    self.ships[index].vitals.is_dead() ||
-                    !self.physics.ships()[index].active { continue; }
+                    self.ships[index].vitals.is_dead() {
+                    active_slot += 1;
+                    continue;
+                }
                 let id = self.ships[index].entity_id;
                 self.ships[index].vitals.kill_without_hit();
                 self.reservations.target_health_changed(id, 0);
