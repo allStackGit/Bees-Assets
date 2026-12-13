@@ -3268,6 +3268,7 @@ def main():
         if state["settled"]:
             if now<state["retry_at"]:
                 return
+            state.pop("pressure_since",None)
             objective=("local_supply" if topology is not None and topology[3]
                        and decode_gpu_route(state["count"])[0]==0 else "optimizer")
             state.update(settled=False,sample=None,trial_started=now,probe_started=None,objective=objective,
@@ -3276,13 +3277,13 @@ def main():
         if state["population"] is None:
             state["population"]=population
         if state["objective"]=="local_supply" and (topology is None or not topology[3]):
-            if topology is not None:
-                route(state["best_count"],"central supply pressure during inference placement")
+            state["sample"]=None
+            if topology is not None and now-state.setdefault("pressure_since",now)>=25:
+                route(state["best_count"],"sustained central supply pressure during inference placement")
                 state.update(settled=True,rates={},best_rate=None,best_cost=None,
                              objective="optimizer",retry_at=now+30,probe_started=None)
-            else:
-                state["sample"]=None
             return
+        state.pop("pressure_since",None)
         if now<state["deadline"]:
             return
         if state["trial_started"] is None:
@@ -3597,8 +3598,12 @@ def main():
             return
         trial.update(phase=None,selected=local_arenas_per_process,reason=reason,sample=None,
                      retry_at=time.monotonic()+60)
-        trial["measured"].add(trial["candidate_density"])
-        trial["measured"].add(trial["incumbent_density"])
+        if trial["candidate_density"] in trial["rates"]:
+            trial["measured"].add(trial["candidate_density"])
+        else:
+            trial["retry_at"]=time.monotonic()+300
+        if trial["incumbent_density"] in trial["rates"]:
+            trial["measured"].add(trial["incumbent_density"])
         if trial["changed"]:
             # A restarted collector has new process-local counters. Reuse
             # neither old population windows nor GPU placement evidence.
@@ -3641,7 +3646,7 @@ def main():
             # repeat a previously rejected layout at the same operating point.
             context=(topology[0],arenas,gpu_trial["count"])
             if trial.get("layout_context")!=context:
-                trial.update(layout_context=context,measured=set())
+                trial.update(layout_context=context,measured=set(),rates={})
             if sum(int(path.read_text()) for path in adaptive_targets)!=incumbent:
                 return False
             options=[]
@@ -3834,6 +3839,9 @@ def main():
                 adaptive_state.update(supply_qualified=False,settled=False,bootstrap_done=True,
                     baseline=None,best_rate=None,rates={},trial_started=None,probe_started=None,
                     deadline=max(adaptive_state["deadline"],now+30),reason="central supply pressure")
+                if gpu_trial["objective"]=="local_supply":
+                    gpu_trial.update(objective="optimizer",rates={},sample=None,best_rate=None,
+                                     best_cost=None,population=None,retry_at=now)
                 adaptive_state.pop("qualified_pressure_at",None)
         else:
             adaptive_state.pop("qualified_pressure_at",None)
