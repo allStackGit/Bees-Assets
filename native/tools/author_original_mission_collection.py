@@ -378,7 +378,11 @@ def author_collection(source_manifest: Path, destination: Path,
             optional_source = campaign_save_directory / filename
             if optional_source.exists():
                 campaign_save_sources.append(optional_source)
-        if original_challenge_options is not None:
+        if original_campaign_options is not None:
+            # A complete original campaign collection also authors the
+            # source Challenge. Its defaults come from the same checked-in
+            # Unity definitions and extracted SQL save; an options file is
+            # only needed to override those defaults.
             challenge_fleet_source = campaign_save_directory / "challenge_fleet_data.json"
             if challenge_fleet_source.exists():
                 campaign_save_sources.append(challenge_fleet_source)
@@ -639,7 +643,7 @@ def author_collection(source_manifest: Path, destination: Path,
             )
             suite["native_game_libraries"][0]["game_count"] = published["native_library_games"]
             suite["original_campaign"] = published
-            if original_challenge_options is not None:
+            if original_campaign_options is not None:
                 challenge = publish_original_challenge(
                     stage, original_challenge_options, campaign_save_directory,
                     stock_assets,
@@ -997,7 +1001,7 @@ def _default_challenge_loadouts(fleet: str, levels: list[dict]) -> list[str]:
     return loadouts
 
 
-def publish_original_challenge(collection: Path, options_file: Path,
+def publish_original_challenge(collection: Path, options_file: Path | None,
                                save_directory: Path | None = None,
                                stock_assets: dict | None = None) -> dict:
     """Use the existing native Challenge author, fleet ledger and menu gate.
@@ -1009,9 +1013,20 @@ def publish_original_challenge(collection: Path, options_file: Path,
     optionally override them with verified native sources.
     """
     collection = collection.resolve(strict=True)
-    options_file = options_file.resolve(strict=True)
-    options_sha = file_sha256(options_file)
-    plan = json.loads(options_file.read_text(encoding="utf-8"))
+    if options_file is None:
+        # The original Challenge's ten maps, capacities and rules are
+        # checked into Scripts/Data/challenge_levels.json. The player's
+        # inventory and squad limit come from this same user's SQL save.
+        # Keep this canonical value in the receipt so default-authored
+        # careers have stable provenance just like explicit plans.
+        plan = {"schema_version": 1}
+        options_sha = hashlib.sha256(
+            json.dumps(plan, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+    else:
+        options_file = options_file.resolve(strict=True)
+        options_sha = file_sha256(options_file)
+        plan = json.loads(options_file.read_text(encoding="utf-8"))
     required = {"schema_version"}
     if (not isinstance(plan, dict) or
             not required.issubset(plan) or
@@ -1157,7 +1172,7 @@ def publish_original_challenge(collection: Path, options_file: Path,
     finally:
         if remove_deck_configuration:
             deck_configuration.unlink(missing_ok=True)
-    if file_sha256(options_file) != options_sha:
+    if options_file is not None and file_sha256(options_file) != options_sha:
         raise ValueError("source Challenge fleet or map plan changed during publication")
     challenged = collection / "original-challenge"
     catalog_path = challenged / "challenge.catalog.json"
