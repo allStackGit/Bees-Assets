@@ -41,6 +41,11 @@ pub(super) struct ExtractionState {
     last_mobile_extracted: bool,
     escort_ship_id: Option<i64>,
     escort_delivered: bool,
+    /// Source retreat button is a narrative/UI action separate from the
+    /// already active physical exit zone. Clicking it hides the button and
+    /// starts the authored retreat dialogue without creating another zone.
+    #[serde(default)]
+    retreat_button_pressed: bool,
 }
 
 impl ExtractionState {
@@ -55,6 +60,7 @@ impl ExtractionState {
         self.escort_ship_id == authored.escort_ship_id &&
         (!self.escort_delivered || self.escort_ship_id.is_some()) &&
         (!self.escort_delivered || self.active) &&
+        (!self.retreat_button_pressed || (self.zone.retreat_on_exit && self.active)) &&
         // The final fleet hull cannot have been extracted before the
         // Level's physical exit trigger was activated.
         (!self.last_mobile_extracted || self.active)
@@ -81,6 +87,7 @@ impl CombatWorld {
             active: zone.retreat_on_exit && !zone.requires_player_activation, zone,
             last_mobile_extracted: false,
             escort_ship_id: None, escort_delivered: false,
+            retreat_button_pressed: false,
         });
         Ok(())
     }
@@ -128,10 +135,15 @@ impl CombatWorld {
         self.extraction.as_ref().is_some_and(|state| state.zone.retreat_on_exit)
     }
 
-    /// Authoritative and side-scoped; a second button press cannot reset
-    /// an active retreat or add another physical collider to the World.
+    /// The source retreat button may be used after a physical exit was
+    /// created at mission start. Its one-shot UI action is distinct from
+    /// whether that exit is already active.
     pub fn retreat_activation_available(&self, side: i32) -> bool {
-        self.pending_player_retreat_side() == Some(side)
+        self.extraction.as_ref().is_some_and(|state|
+            state.zone.retreat_on_exit && state.zone.player_side == side &&
+                !state.retreat_button_pressed &&
+                (state.active || state.zone.requires_player_activation)
+        )
     }
 
     /// Public source mission state, without revealing an uncreated exit
@@ -143,14 +155,13 @@ impl CombatWorld {
         ).map(|state| state.zone.player_side)
     }
 
-    /// Only the source game retreat button transitions this authored
-    /// campaign's exit to active. The activation bit is already part of
-    /// the physical extraction checkpoint; no duplicate story timer or
-    /// client-side approximation is involved.
+    /// Record the source retreat button press and open the physical exit
+    /// only for authored missions whose zone is gated. The press itself is
+    /// checkpointed so campaign dialogue remains one-shot after recovery.
     pub fn player_retreat_activated(&self, side: i32) -> bool {
         self.extraction.as_ref().is_some_and(|state|
-            state.zone.retreat_on_exit && state.zone.requires_player_activation &&
-            state.zone.player_side == side && state.active
+            state.zone.retreat_on_exit && state.zone.player_side == side &&
+                state.retreat_button_pressed
         )
     }
 
@@ -159,7 +170,9 @@ impl CombatWorld {
     /// the source collider on later real physics steps.
     pub fn activate_player_retreat(&mut self, side: i32) -> bool {
         if !self.retreat_activation_available(side) { return false; }
-        self.extraction.as_mut().expect("preflighted withdrawal zone").active = true;
+        let state = self.extraction.as_mut().expect("preflighted withdrawal zone");
+        state.active = true;
+        state.retreat_button_pressed = true;
         true
     }
 

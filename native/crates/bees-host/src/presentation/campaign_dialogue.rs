@@ -7,6 +7,10 @@ use bees_gameplay::campaign_dialogue::{CampaignCue, UploadMilestone};
 pub(crate) fn cutscene_dialogue_delay_seconds(cue: CampaignCue) -> f32 {
     match cue {
         CampaignCue::PlutoAnomalyBriefing => 5.0,
+        // Both source retreat buttons close their panel immediately and
+        // schedule the matching dialogue line on a one-second ScaledTimer.
+        CampaignCue::NeptuneProductionRetreatOpened |
+        CampaignCue::UranusDefensiveRetreatOpened => 1.0,
         // These source Level methods start their opening line/section from a
         // 1.5-second ScaledTimer after opening the mission's pause panel.
         CampaignCue::PlutoReinforcementsBriefing |
