@@ -174,8 +174,6 @@ def original_release_arguments(parser, args, extra: list[str]) -> list[str]:
         if args.original_campaign_options is not None or args.original_challenge_options is not None:
             parser.error("original career options require a source manifest or SQL dump")
         return []
-    if not source_sql and args.original_campaign_options is None:
-        parser.error("--original-source-manifest requires --original-campaign-options")
     if source_sql and args.original_source_user_id <= 0:
         parser.error("--original-source-user-id must be positive")
     if any(item.split("=", 1)[0] in ("--library", "--original-collection", "--campaign-library",
@@ -303,24 +301,22 @@ def main(argv: list[str] | None = None) -> None:
             write_sql_campaign_manifest(
                 original_manifest, original_sql, args.original_source_user_id,
             )
-            campaign_options = args.original_campaign_options
-            if campaign_options is None:
+        if original_manifest is not None:
+            if original_sql is not None:
+                original_args.extend((
+                    "--source-manifest-label",
+                    "Unity source campaign catalog with selected SQL save profile",
+                ))
+            if args.original_campaign_options is None:
                 campaign_options = stage / "original-campaign-options.json"
                 campaign_options.write_text(json.dumps({
                     "schema_version": 1,
                     "title": "Original Bees Campaign",
                     "arguments": [],
                 }, indent=2) + "\n", encoding="utf-8")
-            original_args = [
-                "--source-manifest-label",
-                "Unity source campaign catalog with selected SQL save profile",
-                "--original-campaign-options",
-                str(campaign_options.resolve(strict=True)),
-            ]
-            if args.original_challenge_options is not None:
-                original_args.extend(("--original-challenge-options",
-                                      str(args.original_challenge_options.resolve(strict=True))))
-            else:
+                original_args.extend(("--original-campaign-options",
+                                      str(campaign_options.resolve(strict=True))))
+            if original_sql is not None and args.original_challenge_options is None:
                 challenge_options = stage / "original-challenge-options.json"
                 challenge_options.write_text(json.dumps({
                     "schema_version": 1,
