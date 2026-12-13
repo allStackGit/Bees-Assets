@@ -2,7 +2,7 @@
 //! machines through the existing HiveMind user-data store. Multiplayer
 //! credentials remain local while safe connection preferences are preserved.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -50,6 +50,7 @@ pub fn encode_profile(root: &Path) -> io::Result<String> {
         return Err(invalid("native profile contains no saved data"));
     }
 
+    let mut portable_paths = HashMap::new();
     let mut files = Vec::with_capacity(paths.len());
     for relative in paths {
         let path = root.join(&relative);
@@ -69,6 +70,7 @@ pub fn encode_profile(root: &Path) -> io::Result<String> {
         #[cfg(not(windows))]
         let path = path.to_owned();
         validate_portable_path(&path)?;
+        register_portable_path(&mut portable_paths, &path)?;
         let contents = if relative == Path::new("multiplayer.json") ||
             relative == Path::new("multiplayer-host.json")
         {
@@ -102,15 +104,13 @@ pub fn restore_profile(contents: &str, destination: &Path) -> io::Result<usize> 
     }
 
     let mut decoded = Vec::with_capacity(backup.files.len());
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = HashMap::new();
     let mut total = 0usize;
     for file in backup.files {
         let relative = Path::new(&file.path);
         validate_portable_path(&file.path)
             .map_err(|_| invalid("native profile backup contains an unsafe path"))?;
-        if !seen.insert(file.path.clone()) {
-            return Err(invalid("native profile backup contains an unsafe or duplicate path"));
-        }
+        register_portable_path(&mut seen, &file.path)?;
         let bytes = base64::engine::general_purpose::STANDARD.decode(file.contents)
             .map_err(|error| invalid(format!("invalid native profile file encoding: {error}")))?;
         if bytes.len() as u64 > MAX_FILE_BYTES {
@@ -350,6 +350,31 @@ fn validate_portable_path(path: &str) -> io::Result<()> {
                 upper.strip_prefix(prefix).is_some_and(|number| matches!(number, "¹" | "²" | "³"))
             }) {
             return Err(invalid("native profile backup contains a reserved Windows device name"));
+        }
+    }
+    Ok(())
+}
+
+/// Track every path component using a case-folded key and its original
+/// spelling. Windows cannot represent two names that differ only by case;
+/// rejecting those archives on both platforms keeps backups portable and
+/// prevents restore from silently merging distinct Linux directories.
+fn register_portable_path(
+    paths: &mut HashMap<String, (String, bool)>, path: &str,
+) -> io::Result<()> {
+    let components = path.split('/').collect::<Vec<_>>();
+    for index in 0..components.len() {
+        let original = components[..=index].join("/");
+        let key = original.to_uppercase();
+        let is_directory = index + 1 != components.len();
+        match paths.get(&key) {
+            Some((existing, existing_is_directory))
+                if existing != &original || !existing_is_directory || !is_directory =>
+            {
+                return Err(invalid("native profile contains paths that collide on Windows"));
+            }
+            Some(_) => {}
+            None => { paths.insert(key, (original, is_directory)); }
         }
     }
     Ok(())
