@@ -32,7 +32,7 @@ def read_managed_allocation(path, max_envs):
             or type(value["cpus"]) is not int or value["cpus"] < 1
             or type(value["group_size"]) is not int or not 1 <= value["group_size"] <= 8
             or type(value["paused"]) is not bool
-            or type(value["process_probe"]) is not bool
+            or (type(value["process_probe"]) is not bool and value["process_probe"] != "supply")
             or (value["process_probe"] and not value["paused"])):
         raise ValueError("Invalid managed actor allocation.")
     profile = value["profile"]
@@ -194,8 +194,9 @@ class ElasticActorSession(worker.ActorSession):
         if value["revision"] <= self._allocation["revision"]:
             raise ValueError("Managed actor allocation revision did not advance.")
         previous = self._remote_capacity
-        if self._process_probe_granted and not value["process_probe"]:
-            self.client.capacity_trial(self.session_id, "release")
+        if self._process_probe_granted and value["process_probe"] != self._allocation["process_probe"]:
+            operation="supply-release" if self._allocation["process_probe"]=="supply" else "release"
+            self.client.capacity_trial(self.session_id, operation)
             self._process_probe_granted = False
             self._process_probe_granted_at = None
         if previous is not None:
@@ -1736,9 +1737,11 @@ class ElasticActorSession(worker.ActorSession):
         capacity["next_poll"] = now + 10
         if self._allocation is not None:
             if self._allocation["process_probe"]:
-                # The permanent first actor is the machine trial owner. The
-                # ordinary capacity lock excludes other machines and learners.
-                self._process_probe_granted = self.client.capacity_trial(self.session_id, "acquire")
+                # The permanent first actor owns the machine trial. While
+                # the learner is uncongested, share the global lease but
+                # exclude competing supply probes in this machine group.
+                operation="supply-acquire" if self._allocation["process_probe"]=="supply" else "acquire"
+                self._process_probe_granted = self.client.capacity_trial(self.session_id, operation)
                 self._process_probe_granted_at = time.monotonic() if self._process_probe_granted else None
             else:
                 self._process_probe_granted = False
@@ -1881,8 +1884,10 @@ class ElasticActorSession(worker.ActorSession):
             revisions = state.get("registered_execution_revisions", {})
             profiles = state.get("registered_execution_profiles", {})
             counts = state.get("registered_env_counts", {})
+            from bees_runtime_capacity import broker_supply_is_uncongested
             # Capture one broker-clock observation of the complete topology.
-            # Measurements must not span a changed execution profile or control epoch.
+            # Supply probes compare machine-local profiles; coupled probes
+            # additionally require all other actors to retain their profiles.
             if all(k in revisions and k in profiles and profiles[k] and k in counts for k in groups):
                 self._process_measurement = {
                     "session": self.session_id, "clock": state.get("sampled_monotonic_ns"),
@@ -1897,6 +1902,9 @@ class ElasticActorSession(worker.ActorSession):
                     "members": [[k, counts[k], revisions[k], profiles[k]] for k in sorted(groups)
                                 if groups[k] == self._supply_group],
                     "exclusive": state.get("capacity_trial_actor") == self.actor_id and self._process_probe_granted,
+                    "supply_granted": self._allocation["process_probe"]=="supply" and self._process_probe_granted,
+                    "supply_open": self._parallel_supply and broker_supply_is_uncongested(state),
+                    "coupled_active": bool(state.get("capacity_trial_active")),
                     "idle": not state.get("capacity_trial_active") and state.get("supply_trial_count")==0,
                     "completed": state.get("completed_ppo_monotonic_ns"),
                     "updates": state.get("completed_ppo_updates"),
