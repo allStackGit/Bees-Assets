@@ -2838,7 +2838,7 @@ def main():
             advance_transition()
             return
         if not stable:
-            state.update(baseline=None,peak_ratio=0.0,peak_vram=0.0)
+            state.update(baseline=None,bootstrap_sample=None,peak_ratio=0.0,peak_vram=0.0)
             return
         if now<state["deadline"]:
             return
@@ -2891,7 +2891,7 @@ def main():
             release_capacity_trial()
             return
         if not state["bootstrap_done"]:
-            delivered=[sample.get("staged_steps_total" if pool_enabled else
+            delivered=[sample.get("accepted_steps_total" if pool_enabled else
                                   "broker_ppo_delivered_steps_total") for sample in samples]
             if any(type(x) is not int or x<0 for x in delivered):
                 state["bootstrap_sample"]=None
@@ -2965,18 +2965,17 @@ def main():
             if state["bootstrap_finished"] or pressure:
                 state["bootstrap_sample"]=None
                 return
-            # Include short optimizer-active intervals in wall-clock supply
-            # samples rather than restarting a 25s timer on every update.
-            # The final objective still counts only completed optimizer work.
-            current=(now,sum(delivered) if pool_enabled else max(delivered))
+            # Count only broker-acknowledged rows, and check each collector
+            # independently so a restarted counter cannot hide in the sum.
+            current=(now,tuple(delivered) if pool_enabled else (max(delivered),))
             previous=state["bootstrap_sample"]
-            if previous is None or current[1]<previous[1]:
+            if previous is None or any(a<b for a,b in zip(current[1],previous[1])):
                 state["bootstrap_sample"]=current
                 return
             elapsed=now-previous[0]
             if elapsed<25:
                 return
-            rate=(current[1]-previous[1])/elapsed
+            rate=sum(a-b for a,b in zip(current[1],previous[1]))/elapsed
             state["bootstrap_sample"]=current
             if rate<=0:
                 return
@@ -3458,7 +3457,7 @@ def main():
             release_capacity_trial()
             return
         stage,remote_topology,pool_enabled,supply_open=topology
-        # Local bootstrap measures only local staged rows, with the existing
+        # Local bootstrap measures only local accepted rows, with the existing
         # broker-pressure and memory gates. Remote supply probes can coexist
         # with it; they must not reset its local population windows. The
         # coupled optimizer/GPU trials still require an identical topology.
@@ -3520,6 +3519,30 @@ def main():
         if overflow_route is not None and gpu_trial["count"]:
             if not gpu_route_memory_safe(gpu_trial["count"],gpu_route_memory()):
                 adapt_gpu_placement()
+        # A qualified supply-only population is not an optimizer optimum.
+        # Do not wait for its periodic retry when sustained congestion appears.
+        if (adaptive_state["supply_qualified"] and pool_enabled and not supply_open
+                and gpu_trial["settled"] and adaptive_state["planned_targets"] is None):
+            since=adaptive_state.setdefault("qualified_pressure_at",now)
+            if now-since>=25:
+                adaptive_state.update(supply_qualified=False,settled=False,bootstrap_done=True,
+                    baseline=None,best_rate=None,rates={},trial_started=None,probe_started=None,
+                    deadline=max(adaptive_state["deadline"],now+30),reason="central supply pressure")
+                adaptive_state.pop("qualified_pressure_at",None)
+        else:
+            adaptive_state.pop("qualified_pressure_at",None)
+        # A changed GPU route changes local service capacity. Requalify the
+        # population under the new route, using the appropriate trial lease.
+        if (gpu_trial["settled"] and gpu_trial["count"]==gpu_trial["best_count"]
+                and adaptive_state["measured_route"]!=gpu_trial["best_count"]):
+            if now<gpu_trial["deadline"]:
+                return
+            adaptive_state.update(settled=False,supply_qualified=False,best_rate=None,best_count=None,
+                probe_started=None,baseline=None,direction=1,trial_started=None,deadline=now+30,
+                rates={},reason=None,measured_route=gpu_trial["best_count"],
+                bootstrap_done=not supply_open,bootstrap_sample=None,bootstrap_rates={},
+                bootstrap_rate_windows={},bootstrap_finished=False)
+            adaptive_state.pop("bootstrap_backlog_at",None)
         # Requalify local production periodically while the learner has
         # headroom, without waiting for every remote actor to stop tuning.
         # A coupled GPU trial retains exclusive ownership until it finishes.
@@ -3553,26 +3576,18 @@ def main():
         # independently. Legacy broker and coupled trials remain exclusive.
         shared_supply=(native_wan and pool_enabled and
                        ((not adaptive_state["bootstrap_done"] and due_env and not gpu_active) or
-                        (capacity_shared and adaptive_state["planned_targets"] is not None)))
+                        (capacity_shared and (adaptive_state["planned_targets"] is not None
+                                              or now<adaptive_state["deadline"]))))
         if not acquire_capacity_trial(shared=shared_supply):
             # A remote search must not suppress local emergency contraction.
             adapt_environments(safety_only=True)
             return
-        if (gpu_trial["settled"] and gpu_trial["count"]==gpu_trial["best_count"]
-                and adaptive_state["measured_route"]!=gpu_trial["best_count"]):
-            # The previous environment optimum was measured with a different
-            # GPU assignment. Re-open population search at the retained route.
-            adaptive_state.update(settled=False,supply_qualified=False,best_rate=None,best_count=None,
-                                  probe_started=None,
-                                  baseline=None,direction=1,trial_started=None,deadline=now+30,rates={},reason=None,
-                                  measured_route=gpu_trial["best_count"])
-            due_env=True
-            gpu_active=False
         if not gpu_active and due_env:
             adapt_environments(supply_open=supply_open if native_wan and pool_enabled else None)
         if capacity_shared:
             if ((adaptive_state["bootstrap_done"] or adaptive_state["settled"])
-                    and adaptive_state["planned_targets"] is None):
+                    and adaptive_state["planned_targets"] is None
+                    and now>=adaptive_state["deadline"]):
                 release_capacity_trial()
             return
         if adaptive_state["settled"] and adaptive_state["planned_targets"] is None:
