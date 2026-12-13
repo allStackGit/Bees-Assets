@@ -950,10 +950,10 @@ def uranus_defensive_mining_source(scene: dict) -> bool:
                      if isinstance(obstacles, list) else None)
     if not isinstance(asteroids, list) or len(asteroids) != 6:
         return False
-    authored = load_mining_field_positions(
+    authored = list(load_mining_field_positions(
         "Scripts/Levels/Level.Campaign.Uranus2.cs",
         "Uranus2OnTheDefensive", 6,
-    )
+    ))
     locations = []
     seen = set()
     for asteroid in asteroids:
@@ -2316,6 +2316,38 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
             # result inside the same mission method. Reuse its immutable
             # physical scene and authored waves for the lost-route clock.
             variants["defeat"][index] = (index - 1, None)
+        if (args.original_campaign and
+                mission_stories.get(index) == "titania_beenoculars" and
+                not any(grant[0] == index for grant in args.victory_grant) and
+                not any(grant[0] == index for grant in args.victory_squad)):
+            # Titania2CampaignEndingWithCarrierUnlock creates one Carrier
+            # SavedSquad only on victory. Allocate its durable identity after
+            # the imported roster frontier and preserve a real player squad
+            # template for the campaign award.
+            roster = scene.get("saved_squad_roster")
+            templates = [squad.get("saved_squad_id")
+                         for squad in scene.get("squads", [])
+                         if isinstance(squad, dict) and
+                         squad.get("side") == args.player_side and
+                         squad.get("user_controlled") is True and
+                         type(squad.get("saved_squad_id")) is int and
+                         squad["saved_squad_id"] > 0]
+            roster_ids = [row.get("saved_squad_id") for row in roster or []
+                          if isinstance(row, dict)]
+            if (story_fleet_awards["titania_beenoculars"] != {5: 1} or
+                    not isinstance(roster, list) or not templates or
+                    any(type(saved_id) is not int or saved_id <= 0
+                        for saved_id in roster_ids)):
+                raise ValueError(
+                    "Titania II source save lacks its Carrier award or "
+                    "player SavedSquad template"
+                )
+            allocated_ids = [saved_id for _, saved_id, _ in args.victory_squad]
+            allocated_ids.extend(saved_id for _, _, _, saved_id
+                                 in args.victory_grant if saved_id > 0)
+            new_saved_id = max([*roster_ids, *allocated_ids], default=0) + 1
+            args.victory_squad.append((index, new_saved_id, min(templates)))
+            args.victory_grant.append((index, 5, 1, new_saved_id))
         if stable_roster is None:
             stable_roster = provenance["player_fleet_contract"]
         elif provenance["player_fleet_contract"] != stable_roster:
@@ -2577,10 +2609,10 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                     mission_stories.get(index - 1) != "titania_minesweeper" or
                     variants["defeat"][index][0] != index - 1 or
                     run["levels"][0]["survival"]["seconds"] !=
-                        titania_survival_durations[0]):
+                        titania_survival_durations[1]):
                 raise ValueError(
                     "Titania Beenoculars needs the preceding Minesweeper "
-                    "and its source-derived victory route duration"
+                    "and its source-derived defeat route duration"
                 )
         if mission_stories.get(index) == "uranus_on_the_defensive":
             # Source HasMetAlejandraAndEmilia can be established by the
