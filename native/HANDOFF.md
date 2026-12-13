@@ -433,26 +433,31 @@ real model training and distributed performance gains remain unverified.
 
 ## Continue here
 
-The source-authored ordinary-game HiveMind request cadence, dynamic strategy
-bans, out-of-bounds return-home orders, and accepted-targeting continuation are
-implemented in the current native host through the existing connection owner.
-The scheduler advances on the source quarter-second timer and admits requests
-only for ready Levels. Treat these paths as implemented but still needing
-qualification against authentic Unity exports; the receipts below do not cover
-the current cadence integration.
+The items below are already present in the current source and should not be
+reimplemented:
 
-Next qualify earned targeting credit and schema25 activity from real exports.
-Then close asteroid/MapObject targeting, authored dynamic factories and scripted
-Carrier/Drone lifecycle.
+- `RunNetwork` drives the source quarter-second HiveMind timer in rendered and
+  fixed-step sessions, gates each Level on its own setup acknowledgement, and
+  routes accepted targeting through the canonical command owner (`launch.rs`,
+  `source_command_scheduler.rs`, `runtime.rs`).
+- Physical MapObject aim/fire and scripted bombardment use the shared CombatWorld
+  and real projectile contacts (`player_inputs.rs`, `commands.rs`, `combat_world`).
+- Scout Beacon and Queen wave squads retain validated parent ownership and
+  source HiveMind authority; Carrier death reassigns or clears Drone/Striker
+  parent links, and reinforcement placement groups real Carrier children with
+  their constructor (`squads.rs`, `policy_only_metadata.rs`, `carrier.rs`,
+  `reinforcements.rs`).
 
-The shared playable/headless/policy Level already uses canonical CombatWorld,
-roster, commands, navigation, physical weapons and episode outcomes. All5 ranged
-HiveMind commands, capability redirects, player input, sighting and Fire Barge
-credit were integrated before this merge; prior executable receipts remain in the
-qualification directory but are not new proof for changed paths.
+Those paths still need qualification against authentic Unity exports and live
+services; existing synthetic receipts do not prove production parity. Check the
+specific path before reopening that work.
 
-Full replacement still needs ordinary game launcher/modes, finished presentation/
-sprites/animation/audio/input, authoritative persistence, connected optimizer/
-trajectory/checkpoints, distributed learning, evaluation and experiment scheduling,
-Windows/Linux execution and measured speed improvements. Keep one authoritative
-gameplay implementation across client, headless simulation, policies and evaluation.
+The largest unfinished architecture item is the purpose-built learner. Capture
+and optimization still depend on ML-Agents trainer settings, AgentBuffer, POCA
+trajectory handling, and `Training/bees_mlagents_ppo_compat.py`. Replace that
+dependency incrementally while preserving action/observation contracts,
+checkpoint state and MA-POCA learning mathematics. Then measure complete matched
+training sessions against the optimized Unity baseline. Windows/Linux execution,
+sustained 5x throughput, bounded long-run memory, finished audio/presentation,
+and production deployment remain unverified or incomplete. Keep one authoritative
+gameplay implementation across the client, headless simulation, policies and evaluation.
