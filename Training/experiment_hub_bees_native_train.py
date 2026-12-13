@@ -3433,13 +3433,8 @@ def main():
                     or any(not profiles.get(key) or type(revisions.get(key)) is not int
                            for key in remote_ids)):
                 return None
-            pending=snapshot.get("pending_remote_experiences")
-            queued=snapshot.get("experience_pool_queued_steps")
-            target=snapshot.get("experience_pool_handoff_target_steps")
-            supply_open=(pool_enabled and type(target) is int and target>0
-                         and all(type(n) is int and 0<=n<4*target for n in (pending,queued))
-                         and snapshot.get("experience_pool_memory_pressure")==0
-                         and snapshot.get("experience_pool_supply_paused")==0)
+            from bees_runtime_capacity import broker_supply_is_uncongested
+            supply_open=pool_enabled and broker_supply_is_uncongested(snapshot)
             return stage,tuple(sorted((key,registered[key],tuple(profiles[key]),revisions[key])
                                       for key in remote_ids)),pool_enabled,supply_open
         except (OSError,ValueError,KeyError,TypeError):
