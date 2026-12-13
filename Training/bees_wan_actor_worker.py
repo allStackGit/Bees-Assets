@@ -977,7 +977,10 @@ def _remote_inference_limits(total, free, compute_units, *, concurrent, cuda=Fal
     # Actual graph allocator reservations and free VRAM gate every capture.
     # Small remote networks need many shapes but their graph pools are much
     # smaller than the former 64 MiB-per-entry planning assumption.
-    entries = min(384 if concurrent else 64, max(8, budget//(16*1024**2)))
+    # Exeter measured roughly 4 MiB reserved per captured graph. Allow
+    # additional recurring layouts before falling back to eager launches;
+    # the actual allocator/free-memory gates still apply before capture.
+    entries = min(384 if concurrent else 64, max(8, budget//(8*1024**2)))
     return lanes, budget, min_free, entries
 
 
@@ -1288,7 +1291,7 @@ class _InferenceGraphCache:
         self.stage(policy, layout, indices, features, device)
         return self._replay_entry(key, entry)
 
-    def execute(self, policy, packed, masks, forward):
+    def execute(self, policy, packed, masks, forward, *, independent_output=False):
         from bees_mlagents_structured_policy import _training_packed_entity_plan
         torch = self.torch
         plan = _training_packed_entity_plan(packed)
@@ -1365,7 +1368,10 @@ class _InferenceGraphCache:
         graph.replay()
         self.captures += 1
         self.capture_seconds += time.perf_counter()-capture_started
-        host = torch.empty(output.shape,dtype=output.dtype,device="cpu",pin_memory=True)
+        # Shared-owner completions already lease independent pinned output
+        # slots. Do not allocate an unused pinned output for each capture.
+        host = (None if independent_output else
+                torch.empty(output.shape,dtype=output.dtype,device="cpu",pin_memory=True))
         self.entries[key] = (graph,inputs,output,host)
         self.remember_layout(key[0],key[1])
         self.candidates.pop(key,None)
@@ -1604,7 +1610,8 @@ def _evaluate_structured_inference(policy, decisions, ids, graph_cache=None, *, 
         if graph_cache is None:
             output,host = forward(packed,masks),None
         else:
-            output,host = graph_cache.execute(policy,packed,masks,forward)
+            output,host = graph_cache.execute(policy,packed,masks,forward,
+                                              independent_output=independent_output)
         return _finish_structured_inference(policy, count, output, host,
                                             defer=defer, independent_output=independent_output,
                                             graph_cache=graph_cache,raw_rows=raw_rows,
