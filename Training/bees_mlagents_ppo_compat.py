@@ -2537,6 +2537,9 @@ def _build_poca_group_obs_cache(
             FACTION_INDEX,
         )
         key_positions = np.asarray(key_indices, dtype=np.intp)
+        actual_members = int(np.sum(counts, dtype=np.int64))
+        unique_sources = np.empty(actual_members, dtype=np.int64)
+        unique_count = 0
 
         def candidate_key(bits):
             # Compact six uint32 values into one immutable dict key instead of
@@ -2549,22 +2552,22 @@ def _build_poca_group_obs_cache(
             key = candidate_key(bits)
             focal_candidates.setdefault(key, []).append(row_index)
 
-        unique_sources = []
         unique_candidates = {}
         focal_to_unique = {}
         position_lookups = []
         input_rows = 0
 
-        def source_row(source):
-            kind, first, second = source
-            if kind == "focal":
-                return focal[first]
+        def source_row(source_code):
+            if source_code < 0:
+                return focal[-source_code - 1]
+            first, second = divmod(int(source_code), max_groupmates)
             return np.asarray(
                 field[first][second],
                 dtype=np.float32,
             )
 
         def intern_group_row(row, source):
+            nonlocal unique_count
             nonlocal input_rows
             input_rows += 1
             row = np.asarray(row, dtype=np.float32)
@@ -2581,10 +2584,9 @@ def _build_poca_group_obs_cache(
                 ):
                     unique_index = focal_to_unique.get(focal_index)
                     if unique_index is None:
-                        unique_index = len(unique_sources)
-                        unique_sources.append(
-                            ("focal", int(focal_index), -1)
-                        )
+                        unique_sources[unique_count] = -int(focal_index) - 1
+                        unique_count += 1
+                        unique_index = unique_count - 1
                         focal_to_unique[focal_index] = unique_index
                         unique_candidates.setdefault(key, []).append(
                             unique_index
@@ -2602,8 +2604,11 @@ def _build_poca_group_obs_cache(
                 ):
                     return unique_index
 
-            unique_index = len(unique_sources)
-            unique_sources.append(source)
+            unique_index = unique_count
+            unique_sources[unique_count] = (
+                int(source[1]) * max_groupmates + int(source[2])
+            )
+            unique_count += 1
             unique_candidates.setdefault(key, []).append(unique_index)
             return unique_index
 
@@ -2627,7 +2632,7 @@ def _build_poca_group_obs_cache(
                 )
             position_lookups.append(lookup)
 
-        unique_rows = len(unique_sources)
+        unique_rows = unique_count
         values_bytes = (
             unique_rows
             * BEES_OBSERVATION_SIZE
@@ -2643,8 +2648,10 @@ def _build_poca_group_obs_cache(
                 (unique_rows, BEES_OBSERVATION_SIZE),
                 dtype=np.float32,
             )
-            for unique_index, source in enumerate(unique_sources):
-                unique_values[unique_index] = source_row(source)
+            for unique_index in range(unique_count):
+                unique_values[unique_index] = source_row(
+                    int(unique_sources[unique_index])
+                )
             shared_values = _poca_cpu_tensor(
                 unique_values,
                 torch.float32,
