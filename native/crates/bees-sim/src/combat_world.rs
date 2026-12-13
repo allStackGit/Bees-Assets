@@ -3550,7 +3550,7 @@ impl CombatWorld {
     pub fn render_asteroid_pieces(&self)
         -> impl Iterator<Item = &AsteroidPieceState> + '_
     {
-        self.pieces.iter().filter(|piece| piece.active)
+        self.active_piece_slots.iter().map(|&index| &self.pieces[index])
     }
 
     pub fn projectiles(&self) -> &[CombatProjectile] { &self.projectiles }
@@ -3714,7 +3714,7 @@ impl CombatWorld {
         AsteroidFragmentPoolMeasurements {
             active_shards: self.active_shard_prototypes.len(),
             inactive_shards: self.pooled_shard_prototypes.len(),
-            active_pieces: self.pieces.iter().filter(|piece| piece.active).count(),
+            active_pieces: self.active_piece_slots.len(),
             inactive_pieces: self.pooled_piece_prototypes.len(),
             created_shard_profiles: self.fragment_pool_work.created_shard_profiles,
             reused_shard_profiles: self.fragment_pool_work.reused_shard_profiles,
