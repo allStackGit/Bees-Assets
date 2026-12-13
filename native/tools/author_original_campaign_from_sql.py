@@ -58,10 +58,10 @@ def author_campaign(sql_dump: Path, user_id: int, output: Path,
             manifest = staging / "source-manifest.json"
             manifest.write_text(json.dumps({
                 "schema_version": 1,
-                "campaign_save_directory": str(save),
+                "campaign_save_directory": "unity-save",
                 "stock_freeplay": {
-                    "configuration": str(save / "configuration.json"),
-                    "starting_settings": str(save / "starting-settings.json"),
+                    "configuration": "unity-save/configuration.json",
+                    "starting_settings": "unity-save/starting-settings.json",
                 },
                 "missions": [
                     {
@@ -84,6 +84,8 @@ def author_campaign(sql_dump: Path, user_id: int, output: Path,
                 sys.executable, str(COLLECTION_AUTHOR),
                 str(manifest), str(package),
                 "--original-campaign-options", str(options),
+                "--source-manifest-label",
+                f"SQL save user {user_id}; checked-in Campaign, Challenge, and FreePlay sources",
             ], cwd=ROOT, check=True)
             os.replace(package, output)
             return
