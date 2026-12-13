@@ -1200,16 +1200,28 @@ def _dynamic_trajectories(rollout, horizon, behavior_id, measurements=None):
             cache_key = team, next_tick
             statuses = group_status_cache.get(cache_key)
             if statuses is None:
-                statuses = {
-                    mate: AgentStatus(
+                statuses = {}
+                reused_actions = 0
+                for mate in members:
+                    if not (starts[mate] <= tick < closing[mate] and
+                            mate in latest):
+                        continue
+                    mate_action = actions.get(mate)
+                    if mate_action is None:
+                        mate_action = latest_actions.get(mate)
+                    if mate_action is None:
+                        mate_action = initial_action_tuple
+                    else:
+                        reused_actions += 1
+                    statuses[mate] = AgentStatus(
                         [latest[mate]["observations"]], 0.0,
-                        actions.get(
-                            mate, latest_actions.get(mate, initial_action_tuple),
-                        ), closing[mate] <= next_tick,
+                        mate_action, closing[mate] <= next_tick,
                     )
-                    for mate in members if
-                    starts[mate] <= tick < closing[mate] and mate in latest
-                }
+                if measurements is not None and reused_actions:
+                    measurements["dynamic_group_action_cache_reuses"] = (
+                        measurements.get("dynamic_group_action_cache_reuses", 0)
+                        + reused_actions
+                    )
                 group_status_cache[cache_key] = statuses
             group_status = [
                 statuses[mate] for mate in members
@@ -2238,6 +2250,8 @@ def main():
             capture_stats.get("dynamic_policy_learner_decision_rows", 0),
         "dynamic_policy_peak_live_agents":
             capture_stats.get("dynamic_policy_peak_live_agents", 0),
+        "dynamic_group_action_cache_reuses":
+            capture_stats.get("dynamic_group_action_cache_reuses", 0),
         "dynamic_next_group_cache_builds":
             capture_stats.get("dynamic_next_group_cache_builds", 0),
         "dynamic_next_group_cache_hits":
