@@ -884,64 +884,68 @@ def publish_original_campaign(collection: Path, options_file: Path, stock_assets
 
 def _original_challenge_defaults(
     save_directory: Path, stock_assets: dict | None = None,
-) -> tuple[str, int]:
-    """Read the player roster and squad limit from the checked-in Unity export."""
-    root = Path(__file__).resolve().parents[2]
-    hulls = json.loads((root / "native/assets/unity-freeplay-hulls.json").read_text(encoding="utf-8"))
-    human_types = {
-        ship["ship_type"] for ship in hulls["ships"]
-        if ship.get("side") == 2 and type(ship.get("ship_type")) is int
-    }
-    enum_values = set(_source_ship_type_values().values())
-    if not human_types or not human_types.issubset(enum_values):
-        raise ValueError("checked-in Unity human hull catalog is invalid")
+    *, need_fleet: bool = True, need_limit: bool = True,
+) -> tuple[str | None, int | None]:
+    """Read only missing Challenge defaults from checked-in Unity sources."""
+    fleet = None
+    if need_fleet:
+        root = Path(__file__).resolve().parents[2]
+        hulls = json.loads((root / "native/assets/unity-freeplay-hulls.json").read_text(encoding="utf-8"))
+        human_types = {
+            ship["ship_type"] for ship in hulls["ships"]
+            if ship.get("side") == 2 and type(ship.get("ship_type")) is int
+        }
+        enum_values = set(_source_ship_type_values().values())
+        if not human_types or not human_types.issubset(enum_values):
+            raise ValueError("checked-in Unity human hull catalog is invalid")
+        fleet_path = save_directory / "challenge_fleet_data.json"
+        counts: dict[int, int] = {}
+        if fleet_path.is_file():
+            rows = json.loads(fleet_path.read_text(encoding="utf-8"))
+            if not isinstance(rows, list) or len(rows) > 2048:
+                raise ValueError("Unity Challenge fleet export is invalid")
+            for row in rows:
+                if (not isinstance(row, dict) or type(row.get("t")) is not int or
+                        type(row.get("d")) is not int or row["d"] not in (0, 1) or
+                        row["t"] not in human_types):
+                    raise ValueError("Unity Challenge fleet contains an invalid player ship")
+                if row["d"] == 0:
+                    counts[row["t"]] = counts.get(row["t"], 0) + 1
+        else:
+            settings_path = save_directory / "starting-settings.json"
+            if not settings_path.is_file():
+                raise ValueError("Unity SQL export is missing the Challenge fleet and starting settings")
+            settings = json.loads(settings_path.read_text(encoding="utf-8-sig"))
+            starting = settings.get("HumanChallengeStartingShips") if isinstance(settings, dict) else None
+            if not isinstance(starting, list):
+                raise ValueError("Unity starting settings have no Challenge player fleet")
+            stat_types = _source_ship_stat_type_values()
+            for entry in starting:
+                if not isinstance(entry, dict):
+                    raise ValueError("Unity Challenge starting fleet entry is invalid")
+                for name, count in entry.items():
+                    ship_type = stat_types.get(name)
+                    if ship_type not in human_types or type(count) is not int or count < 0:
+                        raise ValueError("Unity Challenge starting fleet contains an invalid hull")
+                    counts[ship_type] = counts.get(ship_type, 0) + count
+        if not counts or sum(counts.values()) > 2048:
+            raise ValueError("Unity Challenge player fleet has no usable ships")
+        fleet = ",".join(f"{ship_type}:{counts[ship_type]}" for ship_type in sorted(counts))
 
-    fleet_path = save_directory / "challenge_fleet_data.json"
-    counts: dict[int, int] = {}
-    if fleet_path.is_file():
-        rows = json.loads(fleet_path.read_text(encoding="utf-8"))
-        if not isinstance(rows, list) or len(rows) > 2048:
-            raise ValueError("Unity Challenge fleet export is invalid")
-        for row in rows:
-            if (not isinstance(row, dict) or type(row.get("t")) is not int or
-                    type(row.get("d")) is not int or row["d"] not in (0, 1) or
-                    row["t"] not in human_types):
-                raise ValueError("Unity Challenge fleet contains an invalid player ship")
-            if row["d"] == 0:
-                counts[row["t"]] = counts.get(row["t"], 0) + 1
-    else:
-        settings_path = save_directory / "starting-settings.json"
-        if not settings_path.is_file():
-            raise ValueError("Unity SQL export is missing the Challenge fleet and starting settings")
-        settings = json.loads(settings_path.read_text(encoding="utf-8-sig"))
-        starting = settings.get("HumanChallengeStartingShips") if isinstance(settings, dict) else None
-        if not isinstance(starting, list):
-            raise ValueError("Unity starting settings have no Challenge player fleet")
-        stat_types = _source_ship_stat_type_values()
-        for entry in starting:
-            if not isinstance(entry, dict):
-                raise ValueError("Unity Challenge starting fleet entry is invalid")
-            for name, count in entry.items():
-                ship_type = stat_types.get(name)
-                if ship_type not in human_types or type(count) is not int or count < 0:
-                    raise ValueError("Unity Challenge starting fleet contains an invalid hull")
-                counts[ship_type] = counts.get(ship_type, 0) + count
-    if not counts or sum(counts.values()) > 2048:
-        raise ValueError("Unity Challenge player fleet has no usable ships")
-    fleet = ",".join(f"{ship_type}:{counts[ship_type]}" for ship_type in sorted(counts))
-
-    configuration_path = save_directory / "configuration.json"
-    configuration = (
-        json.loads(configuration_path.read_text(encoding="utf-8-sig"))
-        if configuration_path.is_file() else {}
-    )
-    squad_limit = configuration.get("MaxSquadSize")
-    if squad_limit is None and isinstance(stock_assets, dict):
-        settings = stock_assets.get("starting_settings")
-        if isinstance(settings, dict):
-            squad_limit = settings.get("MaxSquadSize")
-    if type(squad_limit) is not int or not 1 <= squad_limit <= 1024:
-        raise ValueError("Unity Configuration.MaxSquadSize is invalid")
+    squad_limit = None
+    if need_limit:
+        configuration_path = save_directory / "configuration.json"
+        configuration = (
+            json.loads(configuration_path.read_text(encoding="utf-8-sig"))
+            if configuration_path.is_file() else {}
+        )
+        squad_limit = configuration.get("MaxSquadSize")
+        if squad_limit is None and isinstance(stock_assets, dict):
+            settings = stock_assets.get("starting_settings")
+            if isinstance(settings, dict):
+                squad_limit = settings.get("MaxSquadSize")
+        if type(squad_limit) is not int or not 1 <= squad_limit <= 1024:
+            raise ValueError("Unity Configuration.MaxSquadSize is invalid")
     return fleet, squad_limit
 
 
@@ -988,14 +992,15 @@ def publish_original_challenge(collection: Path, options_file: Path,
             type(plan.get("minutes", 15)) is not int or
             not 1 <= plan.get("minutes", 15) <= 1440):
         raise ValueError("original Challenge plan is invalid")
+    derived_fleet = derived_limit = None
     if "fleets" not in plan or "max_squad_size" not in plan:
         if save_directory is None:
             raise ValueError("Unity SQL export is required to derive Challenge defaults")
         derived_fleet, derived_limit = _original_challenge_defaults(
             save_directory, stock_assets,
+            need_fleet="fleets" not in plan,
+            need_limit="max_squad_size" not in plan,
         )
-    else:
-        derived_fleet, derived_limit = "", plan["max_squad_size"]
     fleets = plan.get("fleets", [derived_fleet] * 10)
     max_squad_size = plan.get("max_squad_size", derived_limit)
     levels_source = Path(__file__).resolve().parents[2] / (
