@@ -4128,9 +4128,10 @@ impl CombatWorld {
                 (target_body.motion.position - motion.position).length_squared() <
                     ((max_range as i32 / 2) as f32).powi(2);
             let mut in_range = false;
-            for slot in 0..5 {
-                let has_contact = self.ship_weapons.get(&ship_id).is_some_and(|weapons|
-                    weapons.range_contacts[slot].contains(target_id));
+            let contact_slots = self.ship_weapons.get(&ship_id).map_or(
+                [false; 5], |weapons| std::array::from_fn(|slot|
+                    weapons.range_contacts[slot].contains(target_id)));
+            for (slot, has_contact) in contact_slots.into_iter().enumerate() {
                 if has_contact && self.is_weapon_ship_target_valid(ship_id, slot, target_id)? {
                     in_range = true;
                     break;
