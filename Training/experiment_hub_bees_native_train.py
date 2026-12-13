@@ -2346,7 +2346,7 @@ def main():
                     reservation.close()
         local_workers.clear()
 
-    def continuation_population(density):
+    def continuation_population(density=None):
         # The parent measurement is a startup hint, never a qualification
         # for the new topology. Re-measure optimizer throughput in this run.
         if not resume or not job.get("auto_envs"):
@@ -2376,12 +2376,20 @@ def main():
                 return None
             env = saved["environment"]
             target = env.get("target")
-            if (env.get("arenas_per_process") != density or type(target) is not int
-                    or not collectors <= target <= 64*collectors):
+            saved_density=env.get("arenas_per_process")
+            if (type(saved_density) is not int or not 1<=saved_density<=16
+                    or (density is not None and saved_density!=density)
+                    or type(target) is not int or not collectors <= target <= 64*collectors):
                 return None
             # A stopped trial is not a failed measurement. Retain a measured
             # population no larger than the last requested allocation, even
             # when the run ended before optimizer search converged.
+            density_evidence=saved.get("arena_density",{})
+            if density is None and (not isinstance(density_evidence,dict)
+                    or density_evidence.get("phase") is not None
+                    or density_evidence.get("selected")!=saved_density
+                    or str(saved_density) not in density_evidence.get("rates",{})):
+                return None
             candidates = {}
             for name in ("rates", "bootstrap_supply_rates"):
                 for key, rate in env.get(name, {}).items():
@@ -2407,7 +2415,7 @@ def main():
                     or not 0 < old_memory["working_set_bytes"] <= 0.75*limit
                     or not 0 < old_memory["limit_bytes"] <= limit):
                 return None
-            return count
+            return (saved_density,count) if density is None else count
         except (OSError, ValueError, KeyError, TypeError, StopIteration, RuntimeError, AttributeError):
             # Missing diagnostics must never prevent a checkpoint continuation.
             return None
@@ -2509,6 +2517,12 @@ def main():
                     if arenas % density == 0 and arenas // density >= minimum_players)
         else:
             local_arenas_per_process=int(requested)
+            if not 1<=local_arenas_per_process<=16:
+                raise ValueError("Local Unity arena group must be between 1 and 16.")
+        inherited=(continuation_population() if requested is None and job.get("auto_envs") and shared_gpu else None)
+        if inherited is not None:
+            local_arenas_per_process,population_override=inherited
+            log(f"[Bees arena density] seed continuation with qualified {local_arenas_per_process} arenas/player",flush=True)
         if not 1<=local_arenas_per_process<=16:
             raise ValueError("Local Unity arena group must be between 1 and 16.")
         if job.get("auto_envs"):
@@ -3586,7 +3600,7 @@ def main():
             if not acquire_capacity_trial():
                 return False
             trial.update(attempted=True,phase="baseline",context=topology[:2],
-                started=now,sample=None,incumbent_density=density,
+                started=now,sample=None,ready_since=None,pressure_since=None,incumbent_density=density,
                 incumbent_count=incumbent,candidate_density=candidate,
                 candidate_count=count,changed=False,reason="measuring equal-arena incumbent")
             log(f"[Bees arena density] qualify {incumbent}x{density} versus {count}x{candidate}",flush=True)
@@ -3597,9 +3611,23 @@ def main():
                 or now-trial["started"]>300 or not density_memory_safe()):
             finish_density("density comparison interrupted; retain incumbent")
             return True
+        if topology is not None and not topology[3]:
+            if trial["pressure_since"] is None:
+                trial["pressure_since"]=now
+            elif now-trial["pressure_since"]>=25:
+                finish_density("central supply pressure; retain incumbent")
+                return True
+        else:
+            trial["pressure_since"]=None
         sample=density_sample(topology)
         if sample is None:
-            trial["sample"]=None
+            trial.update(sample=None,ready_since=None)
+            return True
+        # Do not count old-layout queued experience or startup/warmup
+        # immediately after the replacement registers.
+        if trial["ready_since"] is None:
+            trial["ready_since"]=now
+        if now-trial["ready_since"]<30:
             return True
         previous=trial["sample"]
         if previous is None:
@@ -3621,8 +3649,15 @@ def main():
             if not density_memory_safe(trial["candidate_count"]-trial["incumbent_count"]):
                 finish_density("insufficient memory for alternate arena density")
                 return True
-            trial.update(phase="candidate",changed=True,sample=None,reason="measuring alternate arena density")
-            restart_density(trial["candidate_density"],trial["candidate_count"])
+            trial.update(phase="candidate",changed=True,sample=None,ready_since=None,
+                         pressure_since=None,reason="measuring alternate arena density")
+            try:
+                restart_density(trial["candidate_density"],trial["candidate_count"])
+            except (OSError,ValueError,RuntimeError,subprocess.SubprocessError) as exc:
+                # The alternate layout is optional. Reclaim any partially
+                # launched candidate and return to the known configuration.
+                finish_density("alternate density launch failed: "+str(exc))
+                return True
             trial["started"]=time.monotonic()
             return True
         baseline=trial["rates"][trial["incumbent_density"]]
@@ -4206,6 +4241,9 @@ def main():
                             raise RuntimeError(message)
                     for process, _, _ in local_workers:
                         if process is not None and process.poll() is not None:
+                            if density_trial["phase"]=="candidate":
+                                finish_density("alternate density collector exited: "+str(process.returncode))
+                                break
                             raise RuntimeError("Isolated Bees collector exited before the learner: "+str(process.returncode))
             poll_evaluation(not stopped)
             try:
