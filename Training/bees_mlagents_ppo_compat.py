@@ -6700,7 +6700,7 @@ def _poca_residual_attention(module, inp, mask):
     heads = module.attention.n_heads
     head_size = module.attention.head_size
     norm = F.layer_norm(inp, (embedding,), eps=1e-5)
-    from bees_mlagents_structured_policy import learner_linear
+    from bees_mlagents_structured_policy import learner_linear, learner_bmm
     if width == 1 and not torch.is_grad_enabled():
         # In the no-grad critic, singleton attention does not consume Q/K.
         # There is no optimizer participation to preserve, so perform
@@ -6744,11 +6744,11 @@ def _poca_residual_attention(module, inp, mask):
             q = q.reshape(batch * heads, width, head_size)
             k = k.reshape(batch * heads, width, head_size)
             v = v.reshape(batch * heads, width, head_size)
-            scores = torch.bmm(q, k.transpose(1, 2)).reshape(batch, heads, width, width)
+            scores = learner_bmm(q, k.transpose(1, 2)).reshape(batch, heads, width, width)
             blocked = mask[:, None, None, :]
             scores = (1.0 - blocked) * scores / math.sqrt(embedding) + blocked * module.attention.NEG_INF
             weights = torch.softmax(scores, dim=-1).reshape(batch * heads, width, width)
-            output = torch.bmm(weights, v).reshape(batch, heads, width, head_size)
+            output = learner_bmm(weights, v).reshape(batch, heads, width, head_size)
         output = output.transpose(1, 2).reshape(batch, width, embedding)
     output = F.layer_norm(
         learner_linear(output, module.fc_out.weight, module.fc_out.bias) + norm,
