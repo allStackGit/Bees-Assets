@@ -14729,6 +14729,15 @@ fn run_campaign_game_menu(
         let result = launch_catalog_battle(
             &catalog, entry, root, output_root, &mut number, CatalogBattleMode::Local, fish_tank_target,
         );
+        if matches!(catalog.campaign_id.as_deref(),
+            Some("original-human-challenge" | "original-bee-challenge")) &&
+            entry.mission.as_ref().is_some_and(|mission| mission.id == "challenge-00")
+        {
+            // LevelIntro checks the current Challenge level on every retry.
+            // Retire this menu-loop guard after returning from the attempt;
+            // the committed completion record suppresses it after a win.
+            seen_intermission.remove("challenge-00");
+        }
         if entry.mission.is_some() && result.is_ok() {
             // Unity's Build button stays available while the player remains
             // in fleet preparation, even if an order spent the final TSV.
