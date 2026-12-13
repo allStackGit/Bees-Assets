@@ -4419,7 +4419,10 @@ class BeesStructuredActionModel(_OriginalActionModel):
                 or len(dists.discrete)!=len(BEES_DISCRETE_BRANCHES)):
             return super()._sample_action(dists)
         probs = getattr(dists.discrete[0],"batched_probs",None)
-        if (probs is None or probs.device.type!="cuda"
+        if (probs is None
+                or not (probs.device.type=="cuda" or
+                        (probs.device.type=="cpu" and _cpu_inference_plan_active()
+                         and torch.is_inference_mode_enabled()))
                 or probs.shape[1:]!=(2*BEES_WEAPON_SLOTS,2)
                 or not all(getattr(dist,"batched_probs",None) is probs
                            and getattr(dist,"slot",None)==slot
@@ -4430,6 +4433,13 @@ class BeesStructuredActionModel(_OriginalActionModel):
             continuous = dists.continuous.deterministic_sample()
             binary = probs.argmax(dim=-1)
             special = dists.discrete[-1].deterministic_sample()
+        elif probs.device.type=="cpu":
+            # Keep the vendor continuous and special samplers. Sample the
+            # ten masked binary branches together, retaining probability
+            # validation and exact zero/one behavior.
+            continuous = dists.continuous.sample()
+            binary = torch.bernoulli(probs[...,1]).long()
+            special = dists.discrete[-1].sample()
         else:
             # Independent inverse-CDF draws avoid multinomial's general
             # sampling machinery and host-side distribution validation in
@@ -4490,7 +4500,10 @@ class BeesStructuredActionModel(_OriginalActionModel):
         weapon_layers = (self.weapon_aim.location, self.weapon_aim.concentration_logits,
                          self.weapon_aim.change_logits, self.weapon_fire)
         packed_heads = (
-            inputs.device.type == "cuda" and inputs.dtype == torch.float32
+            (inputs.device.type == "cuda" or
+             (inputs.device.type == "cpu" and _cpu_inference_plan_active()
+              and torch.is_inference_mode_enabled() and not torch.is_grad_enabled()))
+            and inputs.dtype == torch.float32
             and not torch.onnx.is_in_onnx_export()
             and projected_std is not None
             and all(type(dist) is GaussianDistribution and not dist.conditional_sigma
@@ -4518,7 +4531,7 @@ class BeesStructuredActionModel(_OriginalActionModel):
                 weapon_local + weapon_global.unsqueeze(1)
             ).split((2, 1, 2, 2), dim=2)
             concentration = concentration.squeeze(-1)
-            if (_PACKED_ATTENTION_TRITON
+            if (_PACKED_ATTENTION_TRITON and location.device.type=="cuda"
                     and location.shape[0]>=(1 if _gpu_inference_plan_active() else 64)
                     and location.dtype==concentration.dtype==torch.float32):
                 loc,rho = _CircularParameters.apply(location,concentration)
