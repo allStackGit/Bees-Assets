@@ -3,8 +3,8 @@ from __future__ import annotations
 
 MIN_GAIN = 0.01
 EARLY_LOSS = 0.15
-MIN_RETRY_SECONDS = 1800
-EXPLORATION_FRACTION = 0.01
+MIN_RETRY_SECONDS = 300
+EXPLORATION_FRACTION = 0.10
 
 
 def best_population(rates):
@@ -21,7 +21,7 @@ def qualified_population(rates, min_gain=MIN_GAIN):
 
 
 def trial_retry_delay(reference, candidate, seconds, overhead=60):
-    """Recover estimated lost training time at a one-percent budget.
+    """Recover estimated lost training time at a ten-percent exploration budget.
 
     Charge transition/warmup separately. This is an opportunity-cost estimate,
     not a guaranteed global bound across independently scheduled workers.
@@ -63,14 +63,28 @@ def next_population_probe(rates, current, minimum, upper, direction, step_floor=
 
 
 def next_supply_probe(rates, current, minimum, upper, step_floor=1):
-    """Cold-start discovery: walk one neighbor while it improves materially."""
+    """Cold-start discovery: climb improving neighbors and check both directions."""
     if current not in rates:
         raise ValueError("Supply search requires a measured current point.")
-    if len(rates)==1:
-        return next_population_probe(rates,current,minimum,upper,1,step_floor)[0]
     incumbent=qualified_population(rates)
-    if incumbent!=current:
-        return None
-    previous=list(rates)[-2]
-    candidate=max(minimum,min(upper,current+(1 if current>previous else -1)*max(1,step_floor)))
-    return candidate if minimum<=candidate<=upper and candidate!=current and candidate not in rates else None
+    # Explore both sides of the retained incumbent, not just the
+    # initially preferred direction. A poor neighbor is evidence about
+    # that point, not the unmeasured opposite side.
+    stride=max(1,step_floor)
+    preferred=(1 if current>=incumbent else -1)
+    if current!=incumbent:
+        preferred=-preferred
+    elif len(rates)>1:
+        previous=list(rates)[-2]
+        preferred=1 if current>previous else -1
+    for sign in (preferred,-preferred):
+        candidate=max(minimum,min(upper,incumbent+sign*stride))
+        if candidate==incumbent or candidate in rates:
+            continue
+        # Do not jump over an already measured inferior point when
+        # a different step size is chosen at the next population.
+        if any(min(incumbent,candidate)<n<max(incumbent,candidate)
+               and rates[n]<rates[incumbent]*(1+MIN_GAIN) for n in rates):
+            continue
+        return candidate
+    return None
