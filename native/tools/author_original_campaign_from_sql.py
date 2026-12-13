@@ -9,6 +9,7 @@ scene bundle.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -19,12 +20,13 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 SCENE_AUTHOR = ROOT / "native/tools/author_original_campaign_scene.py"
 CAMPAIGN_AUTHOR = ROOT / "native/tools/author_campaign.py"
+COLLECTION_AUTHOR = ROOT / "native/tools/author_original_mission_collection.py"
 SAVE_EXTRACTOR = ROOT / "native/tools/extract-unity-sql-save.py"
 MAX_RUN_SEED = (1 << 64) - 1
 
 
 def author_campaign(sql_dump: Path, user_id: int, output: Path,
-                    seed: int, title: str) -> None:
+                    seed: int, title: str, complete_game: bool = False) -> None:
     if user_id <= 0:
         raise ValueError("SQL save user ID must be positive")
     if type(seed) is not int or seed < 0 or seed > MAX_RUN_SEED - 11:
@@ -41,6 +43,41 @@ def author_campaign(sql_dump: Path, user_id: int, output: Path,
         prefix=".bees-original-campaign-", dir=output.parent,
     ) as temporary:
         staging = Path(temporary)
+        if complete_game:
+            # The source manifest is derived entirely from the checked-in
+            # twelve-mission catalog and this SQL save. The collection
+            # author extracts the save once, authors the campaign, and
+            # installs Challenge into that same native game library.
+            manifest = staging / "source-manifest.json"
+            manifest.write_text(json.dumps({
+                "schema_version": 1,
+                "campaign_save_sql_dump": str(sql_dump),
+                "campaign_save_user_id": user_id,
+                "missions": [
+                    {
+                        "source_campaign_mission_id": mission_id,
+                        "seed": seed + mission_id,
+                        # Source campaigns have no practical mission timer.
+                        "max_rounds": MAX_RUN_SEED,
+                    }
+                    for mission_id in range(12)
+                ],
+            }, sort_keys=True) + "\n", encoding="utf-8")
+            options = staging / "campaign-options.json"
+            options.write_text(json.dumps({
+                "schema_version": 1,
+                "title": title,
+                "arguments": [],
+            }, sort_keys=True) + "\n", encoding="utf-8")
+            package = staging / "package"
+            subprocess.run([
+                sys.executable, str(COLLECTION_AUTHOR),
+                str(manifest), str(package),
+                "--original-campaign-options", str(options),
+            ], cwd=ROOT, check=True)
+            os.replace(package, output)
+            return
+
         scenes = staging / "scenes"
         runs = staging / "runs"
         scenes.mkdir()
@@ -88,13 +125,16 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=1985,
                         help="base deterministic mission seed (each mission adds its source ID)")
     parser.add_argument("--title", default="Original Campaign")
+    parser.add_argument("--complete-game", action="store_true",
+                        help="also author all original encounters and install the ten-level Challenge career from the same SQL save")
     args = parser.parse_args()
     try:
         author_campaign(args.sql_dump, args.user_id, args.output,
-                        args.seed, args.title)
+                        args.seed, args.title, args.complete_game)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.error(str(error))
-    print(f"Authored complete native campaign: {args.output.resolve()}")
+    result_kind = "complete native game collection" if args.complete_game else "complete native campaign"
+    print(f"Authored {result_kind}: {args.output.resolve()}")
 
 
 if __name__ == "__main__":
