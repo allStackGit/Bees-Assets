@@ -1783,6 +1783,7 @@ def native_game_run(
     max_rounds: int, cell: float, workers: int | None,
     navigation_workers: int | None, hivemind: dict | None,
     ai_tactics: str | None, deferred_hivemind: bool,
+    campaign_mission_id: int | None = None,
 ) -> dict:
     bounds, half_extents, ships = required_source(scene)
     source_mission = scene.get("source_level_options_id")
@@ -2019,6 +2020,8 @@ def native_game_run(
         "rounds_per_window": 16,
         "delivery_every": 16,
         "timing_sample_period": 500,
+        **({"source_campaign_mission_id": campaign_mission_id}
+           if campaign_mission_id is not None else {}),
         **({"campaign_hivemind_profile": True}
            if is_original_campaign_mission and hivemind is None and
            (scene.get("activate_hivemind") is True or deferred_hivemind)
@@ -3999,11 +4002,12 @@ def author(output: Path, source_path: Path, matrix_path: Path,
     run = native_game_run(
         scene, matrix, palette, mission, seed, max_rounds, cell,
         physics_workers, navigation_workers, hive, ai_tactics,
-        deferred_hivemind,
+        deferred_hivemind, campaign_mission_id,
     )
     identity = hashlib.sha256(json.dumps(
         [originals_sha, seed, max_rounds, cell, physics_workers,
-         navigation_workers, ai_tactics, deferred_hivemind], sort_keys=True,
+         navigation_workers, ai_tactics, deferred_hivemind,
+         campaign_mission_id], sort_keys=True,
         separators=(",", ":"),
     ).encode("utf-8")).hexdigest()
     run["run_id"] = "native-unity-" + identity[:20]

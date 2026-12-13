@@ -37,6 +37,7 @@ from native_campaign_catalog import (
     load_original_campaign_score_victory_gates,
     load_original_campaign_defeat_skip_targets,
     load_original_campaign_shop_unlocks,
+    load_original_campaign_initial_shop_types,
     load_original_campaign_fleet_grant_conditions,
     load_original_campaign_fixed_fleet_awards,
     load_pluto_evacuation_reward_tiers,
@@ -130,7 +131,7 @@ def read(path: Path) -> dict:
 
 def same_point(actual, expected) -> bool:
     return (isinstance(actual, list) and len(actual) == 2 and
-            isinstance(expected, list) and len(expected) == 2 and
+            isinstance(expected, (list, tuple)) and len(expected) == 2 and
             all(type(a) in (int, float) and type(b) in (int, float) and
                 abs(a - b) <= 0.00001
                 for a, b in zip(actual, expected)))
@@ -516,6 +517,16 @@ def source_hivemind_authority(squad: dict, captured: bool) -> dict:
     }
 
 
+def source_campaign_hivemind_ready(run: dict) -> bool:
+    """Accept a source campaign's saved-profile binding or an explicit live config."""
+    if run.get("campaign_hivemind_profile") is True:
+        return run.get("hivemind") is None
+    network = run.get("hivemind")
+    return (isinstance(network, dict) and
+            network.get("issue_source_commands") is True and
+            network.get("reconnect_game_id") is None)
+
+
 def input_mission(run_path: Path, player_side: int,
                   story: str | None = None,
                   require_career_fleet: bool = True) -> tuple[dict, dict, dict]:
@@ -649,7 +660,8 @@ def input_mission(run_path: Path, player_side: int,
     # permits a complete campaign or challenge series against live HiveMind
     # without introducing a scripted stand-in or duplicate simulation.
     hivemind = run.get("hivemind")
-    if hivemind is not None:
+    campaign_profile = run.get("campaign_hivemind_profile") is True
+    if hivemind is not None or campaign_profile:
         # Uranus III is captured before its Carrier introduction has
         # enabled Stage.ActivateHiveMind. The native launcher explicitly
         # releases the same post-briefing gate, with source squad ownership.
@@ -658,6 +670,11 @@ def input_mission(run_path: Path, player_side: int,
                    scene.get("activate_hivemind") is False and
                    (scene.get("native_game_schema") == 1 or
                     scene.get("schema_version") == 35))
+        source_mission_id = run.get("source_campaign_mission_id")
+        campaign_profile_prelude = (
+            campaign_profile and source_mission_id in {1, 2, 3, 4, 9, 10, 11} and
+            scene.get("activate_hivemind") is False
+        )
         # A genuine schema-35 Unity physical snapshot already contains
         # the original Squad.IsHiveMindControlled, Squad.IsImmobile and
         # OpponentId values. The canonical Rust importer binds these exact
@@ -667,44 +684,74 @@ def input_mission(run_path: Path, player_side: int,
             scene.get("native_game_schema") is None
         )
         if (not (scene.get("native_game_schema") == 1 or legacy_physical) or
-                not isinstance(hivemind, dict) or
-                hivemind.get("issue_source_commands") is not True or
-                hivemind.get("reconnect_game_id") is not None or
-                (scene.get("activate_hivemind") is not True and not prelude) or
+                not source_campaign_hivemind_ready(run) or
+                (scene.get("activate_hivemind") is not True and
+                 not prelude and not campaign_profile_prelude) or
                 not isinstance(scene.get("squads"), list) or
                 not isinstance(scene.get("ships"), list) or
                 any(isinstance(ship.get("policy"), dict)
                     for ship in scene["ships"])):
             raise ValueError(
-                "campaign HiveMind mission requires a fresh real native source-command Game"
+                "campaign HiveMind mission requires a fresh real native source-command Game "
+                f"(native_schema={scene.get('native_game_schema')}, "
+                f"legacy_physical={legacy_physical}, "
+                f"profile={campaign_profile}, "
+                f"hivemind_config={isinstance(hivemind, dict)}, "
+                f"activation={scene.get('activate_hivemind')}, "
+                f"source_mission_id={source_mission_id}, "
+                f"profile_prelude={campaign_profile_prelude}, "
+                f"scene_squads={isinstance(scene.get('squads'), list)}, "
+                f"scene_ships={isinstance(scene.get('ships'), list)})"
             )
         player_owned, remote_owned = 0, 0
-        opponent_ids = set()
-        for squad in scene["squads"]:
-            source = source_hivemind_authority(squad, legacy_physical)
-            if (not isinstance(source, dict) or
-                    type(source.get("opponent_id")) is not int or
-                    source["opponent_id"] <= 0 or
-                    type(source.get("hivemind_controlled")) is not bool or
-                    type(source.get("immobile")) is not bool):
-                raise ValueError("HiveMind campaign squad lacks explicit original source authority")
-            opponent_ids.add(source["opponent_id"])
-            if squad.get("side") == player_side:
-                if (source["hivemind_controlled"] or
-                        not squad.get("user_controlled") or
-                        not squad.get("can_accept_input")):
-                    raise ValueError("HiveMind mission must preserve campaign player command ownership")
-                player_owned += 1
-            elif squad.get("side") == 3 - player_side:
-                if (not source["hivemind_controlled"] or
-                        squad.get("user_controlled") or
-                        squad.get("can_accept_input")):
-                    raise ValueError("HiveMind mission opponent requires exclusive server ownership")
-                remote_owned += 1
-            else:
-                raise ValueError("HiveMind mission has an unknown player faction")
-        if player_owned == 0 or remote_owned == 0 or len(opponent_ids) != 1:
-            raise ValueError("HiveMind campaign requires one verified source opponent and player")
+        if campaign_profile:
+            if (scene.get("native_game_schema") != 1 or
+                    type(source_mission_id) is not int or
+                    not 0 <= source_mission_id < 12 or
+                    (scene.get("activate_hivemind") is False and
+                     not campaign_profile_prelude)):
+                raise ValueError("portable HiveMind ownership requires an original campaign Level and source prelude")
+            for squad in scene["squads"]:
+                side = squad.get("side")
+                if side == player_side and squad.get("user_controlled") is True:
+                    player_owned += 1
+                elif side == 3 - player_side and squad.get("user_controlled") is not True:
+                    remote_owned += 1
+                else:
+                    raise ValueError("portable HiveMind campaign has invalid player-side squad ownership")
+            if player_owned == 0 or (remote_owned == 0 and not campaign_profile_prelude):
+                raise ValueError(
+                    "portable HiveMind campaign needs player squads and, outside a "
+                    "source-authored prelude, opponent squads "
+                    f"(mission_id={source_mission_id}, player={player_owned}, "
+                    f"opponent={remote_owned}, sides={sorted({squad.get('side') for squad in scene['squads']})})"
+                )
+        else:
+            opponent_ids = set()
+            for squad in scene["squads"]:
+                source = source_hivemind_authority(squad, legacy_physical)
+                if (not isinstance(source, dict) or
+                        type(source.get("opponent_id")) is not int or
+                        source["opponent_id"] <= 0 or
+                        type(source.get("hivemind_controlled")) is not bool or
+                        type(source.get("immobile")) is not bool):
+                    raise ValueError("HiveMind campaign squad lacks explicit original source authority")
+                opponent_ids.add(source["opponent_id"])
+                if squad.get("side") == player_side:
+                    if (source["hivemind_controlled"] or
+                            not squad.get("user_controlled")):
+                        raise ValueError("HiveMind mission must preserve campaign player ownership")
+                    player_owned += 1
+                elif squad.get("side") == 3 - player_side:
+                    if (not source["hivemind_controlled"] or
+                            squad.get("user_controlled") or
+                            squad.get("can_accept_input")):
+                        raise ValueError("HiveMind mission opponent requires exclusive server ownership")
+                    remote_owned += 1
+                else:
+                    raise ValueError("HiveMind mission has an unknown player faction")
+            if player_owned == 0 or remote_owned == 0 or len(opponent_ids) != 1:
+                raise ValueError("HiveMind campaign requires one verified source opponent and player")
     # Migration snapshots are the original game's observed initial state.
     # Keep their original field schema for the native importer; never
     # synthesize the missing rules from a second game model.
@@ -789,8 +836,12 @@ def input_mission(run_path: Path, player_side: int,
                     squad.get("saved_squad_id") not in (None, 0)):
                 raise ValueError("transient campaign squad cannot own a SavedSquad identity")
             continue
-        if not squad["user_controlled"] or not squad["can_accept_input"]:
-            raise ValueError("durable player squad must own explicit input authority")
+        # Player ownership is durable; input availability is a live mission
+        # gate. Original tutorial scripts disable a player's saved squad
+        # during dialogue and enable it later, so a source-valid campaign
+        # squad need not accept input at the initial snapshot boundary.
+        if not squad["user_controlled"]:
+            raise ValueError("durable player squad must retain player ownership")
         if len(set(members)) != len(members) or assigned_fleet.intersection(members):
             raise ValueError("player FleetShip appears in multiple squad memberships")
         assigned_fleet.update(members)
@@ -1002,6 +1053,13 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
     source_shop_awards = load_original_campaign_shop_unlocks()
     source_grant_conditions = load_original_campaign_fleet_grant_conditions()
     source_fleet_awards = load_original_campaign_fixed_fleet_awards()
+    if args.original_campaign:
+        source_buildable = {
+            kind for rows in source_shop_awards.values() for kind, _ in rows
+        }
+        args.shop_types = sorted(set(args.shop_types) |
+                                set(load_original_campaign_initial_shop_types()) |
+                                source_buildable)
     source_evacuation_tiers = load_pluto_evacuation_reward_tiers()
     _, _, titania_survival_durations = load_titania_beenoculars_waves()
     story_codex = {
@@ -1414,8 +1472,7 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
             )
             if (scene.get("human_side") != args.player_side or
                     scene.get("activate_hivemind") is not False or
-                    not isinstance(run.get("hivemind"), dict) or
-                    run["hivemind"].get("issue_source_commands") is not True or
+                    not source_campaign_hivemind_ready(run) or
                     first_id is None or composition != [
                         [18], [18], [13, 13], [13, 13]] or
                     any(source_ships.get(member, {}).get("side") != args.player_side
@@ -1428,7 +1485,15 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                 raise ValueError(
                     "Pluto Reinforcements requires four original player "
                     "squads, inactive initial HiveMind, and the authentic "
-                    "Honeybee/Hornet wave after the Scout-selection tutorial"
+                    "Honeybee/Hornet wave after the Scout-selection tutorial "
+                    f"(mission_id={run.get('source_campaign_mission_id')}, "
+                    f"activation={scene.get('activate_hivemind')}, "
+                    f"profile_ready={source_campaign_hivemind_ready(run)}, "
+                    f"first_id={first_id}, composition={composition}, "
+                    f"combat_waves={len(combat)}, honeybees_and_hornets={honeybees_and_hornets}, "
+                    f"authored_entry={authored_entry}, source_spawn={source_spawn}, "
+                    f"wave_spawn={combat[0].get('spawn') if combat else None}, "
+                    f"wave_entry={combat[0].get('entry') if combat else None}, home={home})"
                 )
             level["campaign_dialogue"] = {
                 "pluto_reinforcements": {
@@ -1447,8 +1512,7 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
             if (scene.get("native_game_schema") != 1 or
                     scene.get("human_side") != args.player_side or
                     scene.get("activate_hivemind") is not True or
-                    not isinstance(run.get("hivemind"), dict) or
-                    run["hivemind"].get("issue_source_commands") is not True or
+                    not source_campaign_hivemind_ready(run) or
                     not isinstance(objective, dict) or
                     objective.get("defending_side") != args.player_side or
                     type(duration) not in (int, float) or
@@ -1576,8 +1640,7 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
             if (scene.get("native_game_schema") != 1 or
                     scene.get("human_side") != args.player_side or
                     scene.get("activate_hivemind") is not True or
-                    not isinstance(run.get("hivemind"), dict) or
-                    run["hivemind"].get("issue_source_commands") is not True or
+                    not source_campaign_hivemind_ready(run) or
                     not source_groups or
                     not source_types_in_order(source_groups, authentic_wave) or
                     level.get("campaign_dialogue") is not None or
@@ -1606,8 +1669,7 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                     not mining_fields_match_source(
                         scene, "Scripts/Levels/Level.Campaign.Neptune.cs",
                         "Neptune1SeizeTheMeans", 5) or
-                    not isinstance(run.get("hivemind"), dict) or
-                    run["hivemind"].get("issue_source_commands") is not True or
+                    not source_campaign_hivemind_ready(run) or
                     level.get("campaign_dialogue") is not None or
                     any(level.get(name) is not None for name in
                         ("survival", "demolition", "escort", "extraction", "groups"))):
@@ -1670,8 +1732,7 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                     not same_point(zone.get("half_extents"), [25, 128]) or
                     scene.get("activate_mining") is not True or
                     scene.get("activate_hivemind") is not True or
-                    not isinstance(run.get("hivemind"), dict) or
-                    run["hivemind"].get("issue_source_commands") is not True or
+                    not source_campaign_hivemind_ready(run) or
                     not mining_fields_match_source(
                         scene, "Scripts/Levels/Level.Campaign.Neptune.cs",
                         "Neptune2OfProduction", 5) or
@@ -1738,8 +1799,7 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                      ship.get("side") == 3 - args.player_side]
             if (scene.get("human_side") != args.player_side or
                     scene.get("activate_hivemind") is not False or
-                    not isinstance(run.get("hivemind"), dict) or
-                    run["hivemind"].get("issue_source_commands") is not True or
+                    not source_campaign_hivemind_ready(run) or
                     len(enemy) != 1 or
                     type(enemy[0].get("entity_id")) is not int or
                     enemy[0]["entity_id"] <= 0 or
@@ -1811,8 +1871,7 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
             )
             if (scene.get("human_side") != args.player_side or
                     scene.get("activate_hivemind") is not False or
-                    not isinstance(run.get("hivemind"), dict) or
-                    run["hivemind"].get("issue_source_commands") is not True or
+                    not source_campaign_hivemind_ready(run) or
                     len(candidates) != 1 or not follows_60 or
                     level.get("campaign_dialogue") is not None or
                     any(level.get(name) is not None for name in
@@ -1945,8 +2004,7 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                         break
             if (scene.get("human_side") != args.player_side or
                     scene.get("activate_hivemind") is not False or
-                    not isinstance(run.get("hivemind"), dict) or
-                    run["hivemind"].get("issue_source_commands") is not True or
+                    not source_campaign_hivemind_ready(run) or
                     scene.get("activate_mining") is not True or
                     not uranus_defensive_mining_source(scene) or
                     not isinstance(zone, dict) or
@@ -2092,6 +2150,55 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
             source_path, args.player_side, mission_stories.get(index),
         )
         apply_story(index, scene, run)
+        if (args.original_campaign and
+                mission_stories.get(index) == "pluto_anomaly" and
+                not any(grant[0] == index for grant in args.victory_grant) and
+                not any(grant[0] == index for grant in args.victory_squad)):
+            # Pluto I creates two SavedSquads in its ending from the source
+            # Gunship and Scout squads, then allocates the authored ships
+            # into those squads and the existing Gunship. Derive all IDs
+            # from the complete source save roster, never CLI guesses.
+            roster = scene.get("saved_squad_roster")
+            physical = {ship.get("entity_id"): ship for ship in scene.get("ships", [])
+                        if isinstance(ship, dict)}
+            saved_ids = [row.get("saved_squad_id") for row in roster or []
+                         if isinstance(row, dict)]
+            if (source_fleet_awards.get(0) != ((13, 3), (18, 1)) or
+                    not isinstance(roster, list) or
+                    any(type(saved_id) is not int or saved_id <= 0
+                        for saved_id in saved_ids)):
+                raise ValueError("Pluto Anomaly source save lacks its complete durable squad frontier")
+            template_by_type = {}
+            for squad in sorted(scene.get("squads", []),
+                                key=lambda row: row.get("saved_squad_id", 1 << 63)):
+                saved_id = squad.get("saved_squad_id")
+                if (squad.get("side") != args.player_side or
+                        type(saved_id) is not int or saved_id <= 0):
+                    continue
+                members = [physical.get(ship_id) for ship_id in squad_members(squad)]
+                kinds = {ship.get("ship_type") for ship in members
+                         if isinstance(ship, dict) and ship.get("persistent_fleet")}
+                if len(members) and len(kinds) == 1 and all(
+                        isinstance(ship, dict) and ship.get("persistent_fleet")
+                        for ship in members):
+                    template_by_type.setdefault(next(iter(kinds)), saved_id)
+            if 13 not in template_by_type or 18 not in template_by_type:
+                raise ValueError("Pluto Anomaly source scene lacks its original Gunship and Scout squad templates")
+            new_gunship_id = max(saved_ids, default=0) + 1
+            new_scout_id = new_gunship_id + 1
+            if new_scout_id in set(saved_ids):
+                raise ValueError("Pluto Anomaly source SavedSquad frontier is exhausted")
+            gunship_template = template_by_type[13]
+            scout_template = template_by_type[18]
+            args.victory_squad.extend((
+                (index, new_gunship_id, gunship_template),
+                (index, new_scout_id, scout_template),
+            ))
+            args.victory_grant.extend((
+                (index, 13, 1, gunship_template),
+                (index, 13, 2, new_gunship_id),
+                (index, 18, 1, new_scout_id),
+            ))
         if (mission_stories.get(index) == "titania_beenoculars" and
                 index not in variants["defeat"]):
             # Unity selects 330/480 seconds from the preceding Minesweeper

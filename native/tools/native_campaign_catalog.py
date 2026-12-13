@@ -343,6 +343,33 @@ def load_original_campaign_shop_unlocks() -> dict[
     return unlocks
 
 
+def load_original_campaign_initial_shop_types() -> tuple[int, ...]:
+    """Read first-run purchasable classes from Unity's saved progress defaults."""
+    root = Path(__file__).resolve().parents[2]
+    progress_path = root / "Scripts/Data/UserProgressData.cs"
+    types_path = root / "Scripts/ConfigData.Types.cs"
+    try:
+        source = progress_path.read_text(encoding="utf-8-sig")
+        types_source = types_path.read_text(encoding="utf-8-sig")
+    except OSError as error:
+        raise ValueError("cannot read original campaign starting shop classes") from error
+    assignment = re.search(r"defaultJsonData\s*=\s*(.*?);", source, re.DOTALL)
+    literals = re.findall(r'"((?:\\.|[^"\\])*)"', assignment.group(1)) if assignment else []
+    if not literals:
+        raise ValueError("Unity default progress has no starting campaign shop classes")
+    try:
+        progress = json.loads("".join(json.loads(f'"{literal}"') for literal in literals))
+    except (json.JSONDecodeError, TypeError) as error:
+        raise ValueError("Unity default campaign progress is malformed") from error
+    unlocked = progress.get("UnlockedCampaignShips") if isinstance(progress, dict) else None
+    ship_types = _unity_ship_type_ids(types_source)
+    if (not isinstance(unlocked, list) or not unlocked or
+            any(not isinstance(name, str) or name not in ship_types for name in unlocked) or
+            len(set(unlocked)) != len(unlocked)):
+        raise ValueError("Unity default campaign shop classes are invalid")
+    return tuple(sorted(ship_types[name] for name in unlocked))
+
+
 def load_original_campaign_fleet_grant_conditions() -> dict[int, str]:
     """Read when original ending methods award additional FleetShips."""
     endings, _, methods_by_mission = _original_campaign_ending_sources()
