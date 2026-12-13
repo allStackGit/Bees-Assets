@@ -38,7 +38,9 @@ from native_campaign_catalog import (
 # silently lag behind the schema it will hand to NativePhysicalScene.
 FULL_PHYSICAL_SOURCE_SCHEMA_MIN = 35
 SOURCE_CAMPAIGN_OPTIONS_SCHEMA_MIN = 72
-SOURCE_DERIVED_REINFORCEMENT_MISSIONS = (0, 1, 2, 3, 5, 7, 10, 11)
+SOURCE_OWNED_CAMPAIGN_FIELDS = frozenset({
+    "reinforcements", "scripted_queues", "extraction",
+})
 CAMPAIGN_SAVE_FILE_LIMIT = 16 * 1024 * 1024
 CAMPAIGN_SAVE_MANIFEST_LIMIT = 8192
 CAMPAIGN_SAVE_RECORD_LIMIT = 32768
@@ -1814,8 +1816,6 @@ def native_game_run(
             (source_mission == 3 and ("survival" not in contract or
                                       not contract.get("reinforcements"))) or
             (source_mission == 8 and "survival" not in contract) or
-            (source_mission in SOURCE_DERIVED_REINFORCEMENT_MISSIONS and
-             not contract.get("reinforcements")) or
             (source_mission == 0 and not contract.get("scripted_queues"))):
         derived_campaign = source_campaign_level_contract(scene, contract)
         source_dialogue = derived_campaign.pop("campaign_dialogue", {})
@@ -1850,10 +1850,11 @@ def native_game_run(
                         )
                     fields.setdefault(name, value)
         for field, value in derived_campaign.items():
-            if (source_mission in SOURCE_DERIVED_REINFORCEMENT_MISSIONS and
-                    field == "reinforcements" and not contract.get(field)) or (
-                    source_mission in (0, 1, 2, 3) and field == "scripted_queues" and
-                    not contract.get(field)):
+            if field in SOURCE_OWNED_CAMPAIGN_FIELDS:
+                if field in contract and contract[field] != value:
+                    raise ValueError(
+                        f"Original campaign {field} disagrees with its Unity source"
+                    )
                 contract[field] = value
             else:
                 contract.setdefault(field, value)
@@ -2045,7 +2046,7 @@ def native_game_run(
 
 
 def _source_pluto_anomaly_reinforcements(
-    scene: dict, actors: dict, derive_reinforcements: bool = True,
+    scene: dict, actors: dict,
 ) -> tuple[list[dict], list[dict]]:
     """Translate Pluto I's two AddReinforcementSquads calls by saved fleet identity."""
     source_file = (Path(__file__).resolve().parents[2] /
@@ -2148,9 +2149,9 @@ def _source_pluto_anomaly_reinforcements(
         is_int(squad.get("saved_squad_id"), 1, (1 << 63) - 1)}
     if len(initial_bee_squads) != 1:
         raise ValueError("Original Pluto I needs one owning squad for its initial Honeybee")
-    selected = (_source_saved_squad_selection(
+    selected = _source_saved_squad_selection(
         scene, 3 - actors["player_side"], blocks[1][0], initial_bee_squads,
-    ) if derive_reinforcements else [])
+    )
     bee_owners = [squad for squad in scene.get("squads", [])
         if squad.get("side") == 3 - actors["player_side"] and
         actors["Honeybee"] in squad.get("member_ids", [])]
@@ -2192,7 +2193,7 @@ def _source_pluto_anomaly_reinforcements(
             }],
         },
     ]
-    return (waves if derive_reinforcements else []), queues
+    return waves, queues
 
 
 @lru_cache(maxsize=1)
@@ -3724,16 +3725,11 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
             "gunship_briefing_after_entry": True,
             "gunship_contact_briefing": True,
         })
-        reinforcements = (level_contract or {}).get("reinforcements")
-        scripted_queues = (level_contract or {}).get("scripted_queues")
-        if not reinforcements or not scripted_queues:
-            derived_waves, derived_queues = _source_pluto_anomaly_reinforcements(
-                scene, actors, derive_reinforcements=not bool(reinforcements),
-            )
-            if not reinforcements:
-                dialogue["reinforcements"] = derived_waves
-            if not scripted_queues:
-                dialogue["scripted_queues"] = derived_queues
+        derived_waves, derived_queues = _source_pluto_anomaly_reinforcements(
+            scene, actors,
+        )
+        dialogue["reinforcements"] = derived_waves
+        dialogue["scripted_queues"] = derived_queues
         kind = "pluto_anomaly"
     elif mission_id == 1:
         _source_pluto_reinforcements_starting_squads(scene, player_side)
@@ -3755,10 +3751,9 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
             raise ValueError("Original Pluto II requires its two authored player Scout squads")
         scout_ids = sorted(scouts)
         dialogue["scout_id"] = scout_ids[0][1]
-        if not (level_contract or {}).get("reinforcements"):
-            dialogue["reinforcements"] = _source_pluto_reinforcements_wave(
-                scene, player_side,
-            )
+        dialogue["reinforcements"] = _source_pluto_reinforcements_wave(
+            scene, player_side,
+        )
         kind = "pluto_reinforcements"
     elif mission_id == 2:
         dialogue["reinforcements"] = _source_pluto_pushback_wave(scene, player_side)
@@ -3929,7 +3924,7 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
             "protected_ship_id": dialogue["protected_ship_id"],
             "seconds": source_duration,
         }
-    if mission_id == 5 and not (level_contract or {}).get("extraction"):
+    if mission_id == 5:
         # Neptune II creates the actual exit after its briefing. The Unity
         # Exit Zone prefab owns layer 20; the script owns its position and
         # scale and ends the campaign battle when the last mobile player
@@ -3944,7 +3939,7 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
             "retreat_on_exit": True,
             "requires_player_activation": False,
         }
-    if mission_id == 7 and not (level_contract or {}).get("extraction"):
+    if mission_id == 7:
         # The source creates Titania's center exit after the proximity cue.
         # Preserve its real prefab layer, footprint and activation radius.
         center, half_extents, activation_radius = \
@@ -3957,7 +3952,7 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
             "layer": 20,
             "activation_from_center": True,
         }
-    if mission_id == 10 and not (level_contract or {}).get("extraction"):
+    if mission_id == 10:
         # Uranus II creates this retreat Zone after the source briefing.
         # Its prefab supplies layer 20; the checked-in mission method sets
         # the exact footprint and sends any entering player ship to safety.
