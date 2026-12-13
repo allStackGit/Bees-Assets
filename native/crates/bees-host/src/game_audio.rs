@@ -29,6 +29,13 @@ const MAX_DELAYED_EXPLOSIONS: usize = 256;
 pub(crate) const BEEHIVE_FINAL_BLAST_SECONDS: f32 = 1.4;
 const MUSIC_VOLUME: f32 = 0.14;
 const EFFECT_VOLUME: f32 = 0.30;
+// AudioController.SetupMusic schedules each loop with the serialized
+// IntroLength from Prefabs/UI/Audio.prefab. Use those authored clock values
+// rather than deriving loop timing from MP3 metadata, which can differ by
+// encoder padding and is unavailable when an intro clip is missing.
+const PLUTO_INTRO_LENGTH_SECONDS: f32 = 17.142;
+const NEPTUNE_INTRO_LENGTH_SECONDS: f32 = 14.545;
+const URANUS_INTRO_LENGTH_SECONDS: f32 = 27.826;
 const TITANIA_INTRO_END: f32 = 26.565_215;
 const TITANIA_LOOP_END: f32 = 185.461_18;
 
@@ -578,17 +585,16 @@ impl NativeGameAudio {
         }
     }
 
-    fn add_music_intro(&mut self, path: &Path) -> Duration {
-        let Some(handle) = self.handle.as_ref() else { return Duration::ZERO };
+    fn add_music_intro(&mut self, path: &Path) {
+        let Some(handle) = self.handle.as_ref() else { return };
         let Ok(file) = File::open(path) else {
             self.measurements.music_tracks_missing += 1;
-            return Duration::ZERO;
+            return;
         };
         let Ok(source) = Decoder::new(BufReader::new(file)) else {
             self.measurements.music_tracks_missing += 1;
-            return Duration::ZERO;
+            return;
         };
-        let duration = source.total_duration().unwrap_or(Duration::ZERO);
         if let Ok(sink) = Sink::try_new(handle) {
             sink.set_volume(self.music_volume());
             sink.append(source);
@@ -596,7 +602,6 @@ impl NativeGameAudio {
             self.music.push(sink);
             self.measurements.music_tracks_started += 1;
         }
-        duration
     }
 
     fn add_music_loop(&mut self, path: &Path, delay: Duration) {
@@ -703,28 +708,32 @@ impl NativeGameAudio {
             NativeMusicLocation::Pluto |
             NativeMusicLocation::Neptune |
             NativeMusicLocation::Uranus => {
-                let (intro, loops): (&str, &[&str]) = match location {
+                let (intro, loops, intro_length_seconds): (&str, &[&str], f32) = match location {
                     NativeMusicLocation::Pluto => (
                         "Pluto/Intros/Pluto Intro.mp3",
                         &["Pluto/Loops/Pluto Location Loop.mp3",
                           "Pluto/Loops/Pluto Human Loop.mp3",
                           "Pluto/Loops/Pluto Bees Loop.mp3"],
+                        PLUTO_INTRO_LENGTH_SECONDS,
                     ),
                     NativeMusicLocation::Neptune => (
                         "Neptune/Intros/Neptune Intro.mp3",
                         &["Neptune/Loops/Neptune Location Loop.mp3",
                           "Neptune/Loops/Neptune Human Loop.mp3",
                           "Neptune/Loops/Neptune Bees Loop.mp3"],
+                        NEPTUNE_INTRO_LENGTH_SECONDS,
                     ),
                     NativeMusicLocation::Uranus => (
                         "Uranus/Intros/Uranus Intro.mp3",
                         &["Uranus/Loops/Uranus Location Loop.mp3",
                           "Uranus/Loops/Uranus Human Loop.mp3",
                           "Uranus/Loops/Uranus Bees Loop.mp3"],
+                        URANUS_INTRO_LENGTH_SECONDS,
                     ),
                     NativeMusicLocation::Titania => unreachable!(),
                 };
-                let duration = self.add_music_intro(&root.join(intro));
+                self.add_music_intro(&root.join(intro));
+                let duration = Duration::from_secs_f32(intro_length_seconds);
                 for &name in loops {
                     self.add_music_loop(&root.join(name), duration);
                 }
