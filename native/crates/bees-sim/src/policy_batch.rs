@@ -286,6 +286,25 @@ impl PolicyBatch {
         groupmate_counts: &[u32],
         output: &mut Vec<PolicyDimensionActivity>,
     ) -> Result<(), PocaActivityBatchError> {
+        self.poca_dimension_activity_inner(groupmate_counts, output, true)
+    }
+
+    /// Export activity for a batch whose outputs were validated and then
+    /// made immutable by its owner. The caller must enforce that lifecycle.
+    pub fn poca_dimension_activity_after_validated_outputs(
+        &self,
+        groupmate_counts: &[u32],
+        output: &mut Vec<PolicyDimensionActivity>,
+    ) -> Result<(), PocaActivityBatchError> {
+        self.poca_dimension_activity_inner(groupmate_counts, output, false)
+    }
+
+    fn poca_dimension_activity_inner(
+        &self,
+        groupmate_counts: &[u32],
+        output: &mut Vec<PolicyDimensionActivity>,
+        validate_actions: bool,
+    ) -> Result<(), PocaActivityBatchError> {
         if groupmate_counts.len() != self.len() {
             output.clear();
             return Err(PocaActivityBatchError::WrongGroupmateCount {
@@ -307,38 +326,40 @@ impl PolicyBatch {
             action.discrete.copy_from_slice(
                 &self.discrete[first_disc..first_disc + DISCRETE_BRANCHES.len()],
             );
-            if let Err(cause) = action.validate() {
-                output.clear();
-                return Err(PocaActivityBatchError::InvalidActions(
-                    PolicyBatchError::InvalidAction {
-                        row, cause,
-                    },
-                ));
-            }
-            if !mask.valid() {
-                output.clear();
-                return Err(PocaActivityBatchError::InvalidActions(
-                    PolicyBatchError::InvalidActionMask { row },
-                ));
-            }
-            for slot in 0..WEAPON_SLOTS {
-                if action.discrete[slot] == 1 && !mask.fire[slot] {
+            if validate_actions {
+                if let Err(cause) = action.validate() {
                     output.clear();
                     return Err(PocaActivityBatchError::InvalidActions(
-                        PolicyBatchError::MaskedAction {
-                            row, branch: slot, choice: 1,
+                        PolicyBatchError::InvalidAction {
+                            row, cause,
                         },
                     ));
                 }
-            }
-            let special = action.discrete[SPECIAL_BRANCH];
-            if !mask.special[usize::from(special)] {
-                output.clear();
-                return Err(PocaActivityBatchError::InvalidActions(
-                    PolicyBatchError::MaskedAction {
-                        row, branch: SPECIAL_BRANCH, choice: special,
-                    },
-                ));
+                if !mask.valid() {
+                    output.clear();
+                    return Err(PocaActivityBatchError::InvalidActions(
+                        PolicyBatchError::InvalidActionMask { row },
+                    ));
+                }
+                for slot in 0..WEAPON_SLOTS {
+                    if action.discrete[slot] == 1 && !mask.fire[slot] {
+                        output.clear();
+                        return Err(PocaActivityBatchError::InvalidActions(
+                            PolicyBatchError::MaskedAction {
+                                row, branch: slot, choice: 1,
+                            },
+                        ));
+                    }
+                }
+                let special = action.discrete[SPECIAL_BRANCH];
+                if !mask.special[usize::from(special)] {
+                    output.clear();
+                    return Err(PocaActivityBatchError::InvalidActions(
+                        PolicyBatchError::MaskedAction {
+                            row, branch: SPECIAL_BRANCH, choice: special,
+                        },
+                    ));
+                }
             }
             let start = row * OBSERVATION_FLOATS;
             let result = policy_dimension_activity_for_validated_action(

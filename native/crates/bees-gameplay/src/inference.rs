@@ -613,8 +613,12 @@ impl NativeLevelInferenceBatch {
                 NativeInferenceError::NotFinalized,
             ));
         }
-        self.batch.poca_dimension_activity(groupmate_counts, output)
-            .map_err(NativePocaExportError::Activity)
+        // finalize() validated the exact action buffers and this wrapper
+        // forbids mutation after finalization. Reuse that proof instead of
+        // repeating action validation during PPO activity export.
+        self.batch.poca_dimension_activity_after_validated_outputs(
+            groupmate_counts, output,
+        ).map_err(NativePocaExportError::Activity)
     }
 
     /// World and controller instance must both still match the row's
