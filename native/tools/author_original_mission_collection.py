@@ -889,12 +889,12 @@ def publish_original_challenge(collection: Path, options_file: Path) -> dict:
     plan = json.loads(options_file.read_text(encoding="utf-8"))
     required = {
         "schema_version", "fleets", "max_squad_size",
-        "asteroid_minimum_rate", "asteroid_maximum_rate",
     }
     if (not isinstance(plan, dict) or
             not required.issubset(plan) or
             set(plan) - required - {"seed", "minutes", "map_missions",
-                                   "archetype_missions"} or
+                                   "archetype_missions", "asteroid_minimum_rate",
+                                   "asteroid_maximum_rate"} or
             plan["schema_version"] != 1 or
             ("map_missions" in plan and
              not isinstance(plan["map_missions"], dict)) or
@@ -902,16 +902,20 @@ def publish_original_challenge(collection: Path, options_file: Path) -> dict:
             len(plan["fleets"]) != 10 or
             any(not isinstance(fleet, str) or not fleet or
                 len(fleet) > 1024 for fleet in plan["fleets"]) or
-            any(type(plan.get(name)) is not int or
-                not 1 <= plan[name] <= 1024
-                for name in ("max_squad_size", "asteroid_minimum_rate",
-                             "asteroid_maximum_rate")) or
-            plan["asteroid_minimum_rate"] > plan["asteroid_maximum_rate"] or
+            type(plan.get("max_squad_size")) is not int or
+            not 1 <= plan["max_squad_size"] <= 1024 or
+            (("asteroid_minimum_rate" in plan) !=
+             ("asteroid_maximum_rate" in plan)) or
+            any(name in plan and (type(plan[name]) is not int or
+                                  not 1 <= plan[name] <= 3600)
+                for name in ("asteroid_minimum_rate", "asteroid_maximum_rate")) or
+            ("asteroid_minimum_rate" in plan and
+             plan["asteroid_minimum_rate"] > plan["asteroid_maximum_rate"]) or
             type(plan.get("seed", 12345)) is not int or
             not 0 <= plan.get("seed", 12345) < (1 << 32) or
             type(plan.get("minutes", 15)) is not int or
             not 1 <= plan.get("minutes", 15) <= 1440):
-        raise ValueError("original Challenge needs complete source map, fleet and asteroid authoring")
+        raise ValueError("original Challenge needs its source fleet and squad-size configuration")
     levels_source = Path(__file__).resolve().parents[2] / (
         "Scripts/Data/challenge_levels.json"
     )
@@ -965,13 +969,16 @@ def publish_original_challenge(collection: Path, options_file: Path) -> dict:
         str(Path(__file__).resolve().with_name("prepare-challenge.py")),
         str(collection / "original-challenge"),
         "--max-squad-size", str(plan["max_squad_size"]),
-        "--stage-asteroid-minimum-rate", str(plan["asteroid_minimum_rate"]),
-        "--stage-asteroid-maximum-rate", str(plan["asteroid_maximum_rate"]),
         "--seed", str(plan.get("seed", 12345)),
         "--minutes", str(plan.get("minutes", 15)),
         "--install-into-library", str(library_path),
         "--unlock-after", gate,
     ]
+    if "asteroid_minimum_rate" in plan:
+        command.extend((
+            "--stage-asteroid-minimum-rate", str(plan["asteroid_minimum_rate"]),
+            "--stage-asteroid-maximum-rate", str(plan["asteroid_maximum_rate"]),
+        ))
     for map_index in sorted(paths):
         scene_path, run_path = paths[map_index]
         command.extend(("--map-scene", f"{map_index}={scene_path}"))
