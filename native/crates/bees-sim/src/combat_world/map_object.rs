@@ -60,6 +60,11 @@ impl CombatWorld {
             object.kind != MapObjectKind::FireTank || !debris.valid()) {
             return Err(CombatWorldError::InvalidObstacle);
         }
+        if object.fire_tank_smoke_elapsed_seconds.is_some_and(|elapsed|
+            object.kind != MapObjectKind::FireTank ||
+            !elapsed.is_finite() || elapsed < 0.0) {
+            return Err(CombatWorldError::InvalidObstacle);
+        }
         // Validate at the world boundary as well as in the constructor:
         // canonical object records expose their fields for snapshots.
         if let Some(config) = object.fire_tank {
