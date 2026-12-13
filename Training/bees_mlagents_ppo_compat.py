@@ -3443,14 +3443,24 @@ def _poca_prepare_compact_group_obs(
                     np.int64,
                     copy=False,
                 )
-                values = packed_position.values.index_select(
-                    0,
-                    torch.as_tensor(
-                        selected_ids,
-                        dtype=torch.long,
-                        device=packed_position.values.device,
-                    ),
+                source_values = packed_position.values
+                selected_indices = torch.as_tensor(
+                    selected_ids,
+                    dtype=torch.long,
+                    device=source_values.device,
                 )
+                if source_values.device.type == "cpu":
+                    values = torch.empty(
+                        (len(selected_ids), *source_values.shape[1:]),
+                        dtype=source_values.dtype,
+                        device=torch.device("cpu"),
+                        pin_memory=True,
+                    )
+                    torch.index_select(
+                        source_values, 0, selected_indices, out=values,
+                    )
+                else:
+                    values = source_values.index_select(0, selected_indices)
                 if values.device.type != "cpu":
                     raise RuntimeError(
                         "POCA CPU group preparation received a non-CPU packed cache."
