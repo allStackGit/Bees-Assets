@@ -1282,17 +1282,14 @@ def write_playable_run(output: Path, source_run: Path, scene_path: Path,
              if isinstance(row, dict) and type(row.get("item_id")) is int),
             default=0) + 1,
     )
-    # Unity Stage.TimeoutTime defaults to int.MaxValue seconds when unset.
-    # The native session clock uses u64 fixed ticks, so preserve that exact
-    # effective source timeout instead of imposing a shorter wall duration.
+    # Unity Stage.TimeoutTime defaults to int.MaxValue seconds but accumulates
+    # in a float timer, whose precision stalls long before it can expire.
+    # Keep the native session open-ended, matching that source behavior.
     fixed_dt = scene.get("fixed_dt_seconds")
     if (type(fixed_dt) not in (int, float) or
             not math.isfinite(fixed_dt) or fixed_dt <= 0):
         raise ValueError("source campaign scene has an invalid fixed-step duration")
-    timeout_ticks = ((1 << 31) - 1) / fixed_dt
-    if not math.isfinite(timeout_ticks) or timeout_ticks >= 1 << 64:
-        raise ValueError("source campaign Stage timeout exceeds the native Level clock")
-    run["max_rounds"] = math.ceil(timeout_ticks)
+    run["max_rounds"] = (1 << 64) - 1
     run["episodes_per_world"] = 1
     run["levels"] = [{
         "scene": os.path.relpath(scene_path.resolve(), output.parent.resolve())

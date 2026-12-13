@@ -820,14 +820,11 @@ def author(args) -> tuple[dict, dict, dict]:
     dt = scene["fixed_dt_seconds"]
     if not isinstance(dt, (float, int)) or not math.isfinite(dt) or dt <= 0:
         raise ValueError("invalid authored native fixed time step")
-    source_timeout_ticks = (((1 << 31) - 1) / dt
-                            if args.no_game_timeout else None)
-    if (source_timeout_ticks is not None and
-            (not math.isfinite(source_timeout_ticks) or
-             source_timeout_ticks >= 1 << 64)):
-        raise ValueError("Unity Stage timeout exceeds the native Level clock")
-    rounds = (math.ceil(source_timeout_ticks) if source_timeout_ticks is not None else
-              round(args.minutes * 60 / dt))
+    # Unity's default Stage timeout is int.MaxValue seconds, accumulated
+    # by a float timer that loses sub-minute precision after about 194 days.
+    # Preserve it as an effectively open-ended native Level budget.
+    rounds = ((1 << 64) - 1 if args.no_game_timeout else
+              math.ceil(args.minutes * 60 / dt))
     if args.no_game_timeout and (args.trainable or
             scene.get("policy_episode") is not None or
             any(ship.get("policy") is not None for ship in scene.get("ships", []))):
@@ -1835,6 +1832,10 @@ def author(args) -> tuple[dict, dict, dict]:
         "scene": "battle.scene.json", "world_id": 1, "level_id": 1,
         "seed": args.seed, "scripted_queues": queues,
     }]
+    if (not args.no_game_timeout and not args.trainable and
+            scene.get("policy_episode") is None and not any(
+            ship.get("policy") is not None for ship in scene.get("ships", []))):
+        run["levels"][0]["game_timeout_seconds"] = args.minutes * 60
     if waves:
         # Unity AddReinforcementSquads deploys each independent SavedSquad
         # in its own constructor call, but all squads from one timer are
