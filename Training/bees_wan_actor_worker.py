@@ -3910,6 +3910,7 @@ class BrokerClient:
         self._admission_lock = threading.Lock()
         self._upload_sequence = 0
         self._encoding_session = None
+        self._network_encoding = None
         self._encoding_lock = threading.Lock()
         self._encoding_totals = {"raw_upload_requests_total":0,
                                  "network_numeric_upload_requests_total":0,
@@ -4250,8 +4251,10 @@ class BrokerClient:
             and bool(os.environ.get("BEES_LOCAL_UPLOAD_SOCKET"))
             and hasattr(os,"memfd_create")
         )
-        if self._encoding_session != value.get("session_id"):
-            self._encoding_session = value.get("session_id")
+        with self._encoding_lock:
+            if self._encoding_session != value.get("session_id"):
+                self._encoding_session = value.get("session_id")
+                self._network_encoding = None
         self._upload_receipts_enabled = value.get("idempotent_trajectory_upload") is True
         self._local_shared_slab_upload = (
             self._local_shared_trajectory_upload and value.get("local_shared_slab_upload") is True)
@@ -4625,13 +4628,22 @@ class BrokerClient:
                                         LocalTrajectoryParts,compress_trajectory_parts)
 
         local = self._upload_connections
-        if getattr(local,"encoding_session",None)!=self._encoding_session:
-            local.encoding_session = self._encoding_session
-            local.encoding = UploadEncoding()
-            local.encoded_cohort = None
-            local.needs_credit = False
-        if not hasattr(local,"encoding"):
-            local.encoding = UploadEncoding()
+        # All direct WAN lanes on this actor traverse the same link. Share
+        # learned codec/link estimates rather than starting a fresh series
+        # of raw and compressed experiments whenever a lane is enabled.
+        # Keep receipts, request bodies and sockets strictly lane-owned.
+        with self._encoding_lock:
+            if getattr(local,"encoding_session",None)!=self._encoding_session:
+                local.encoding_session = self._encoding_session
+                local.encoding = UploadEncoding()
+                local.encoded_cohort = None
+                local.needs_credit = False
+            if self._network_direct_receive and not self._local_shared_trajectory_upload:
+                if self._network_encoding is None:
+                    self._network_encoding = UploadEncoding()
+                local.encoding = self._network_encoding
+            elif not hasattr(local,"encoding"):
+                local.encoding = UploadEncoding()
         cached = getattr(local,"encoded_cohort",None)
         if cached is not None and cached[0] is payload:
             body,raw,size,encode_seconds,codec,compress_seconds,numeric = cached[1:]
@@ -4693,15 +4705,17 @@ class BrokerClient:
                 raise ValueError("WAN trajectory exceeds decoded size limit.")
             numeric = (isinstance(serialized,LocalTrajectoryParts) and bool(serialized.parts)
                        and bytes(serialized.parts[0][:8])==_NUMERIC_FRAME_MAGIC)
-            raw = self._local_shared_trajectory_upload or (
-                size<=wan.MAX_COMPRESSED_PAYLOAD_BYTES and (
-                self._raw_trajectory_upload or (self._adaptive_trajectory_upload and
-                    local.encoding.choose_raw(size,wan.MAX_COMPRESSED_PAYLOAD_BYTES,self.timeout))))
+            raw = self._local_shared_trajectory_upload
+            if not self._network_direct_receive and not raw:
+                raw = (size<=wan.MAX_COMPRESSED_PAYLOAD_BYTES and (
+                    self._raw_trajectory_upload or (self._adaptive_trajectory_upload and
+                        local.encoding.choose_raw(size,wan.MAX_COMPRESSED_PAYLOAD_BYTES,self.timeout))))
             codec = None
             compress_seconds = 0.0
             if self._network_direct_receive and not self._local_shared_trajectory_upload:
-                codec = local.encoding.choose_codec(self._network_codecs,size,
-                    wan.MAX_COMPRESSED_PAYLOAD_BYTES,self.timeout)
+                with self._encoding_lock:
+                    codec = local.encoding.choose_codec(self._network_codecs,size,
+                        wan.MAX_COMPRESSED_PAYLOAD_BYTES,self.timeout)
                 compress_started = time.perf_counter()
                 body = compress_trajectory_parts(serialized,codec)
                 if len(body)>wan.MAX_COMPRESSED_PAYLOAD_BYTES:
@@ -4790,7 +4804,8 @@ class BrokerClient:
                         # original cohort if the alternate encoding fails.
                         pass
             if raw:
-                local.encoding.raw_failed()
+                with self._encoding_lock:
+                    local.encoding.raw_failed()
             raise
         except BaseException:
             local.encoded_cohort = None
@@ -4799,10 +4814,11 @@ class BrokerClient:
             if not self._local_shared_trajectory_upload:
                 if codec is not None:
                     request_seconds = time.perf_counter()-started
-                    local.encoding.observe_codec(codec,size,len(body),compress_seconds,
-                                                 request_seconds,upload_headers)
-                    local.encoding.observe_batch(_trajectory_step_count(payload["trajectories"]),
-                                                 request_seconds,upload_headers)
+                    with self._encoding_lock:
+                        local.encoding.observe_codec(codec,size,len(body),compress_seconds,
+                                                     request_seconds,upload_headers)
+                        local.encoding.observe_batch(_trajectory_step_count(payload["trajectories"]),
+                                                     request_seconds,upload_headers)
                     local.needs_credit = upload_headers.get("X-Bees-Upload-Pressure")=="1"
                     self._admission_pressure = local.needs_credit
                 else:
@@ -7435,8 +7451,9 @@ class ActorSession:
                 measured = getattr(self.client._upload_connections,"encoding",None)
                 network_batch = self.client._network_direct_receive and not local_frames and measured is not None
                 if network_batch:
-                    target_steps = measured.batch_steps
-                    coalesce_window = min(0.05,max(0.005,measured.batch_rtt))
+                    with self.client._encoding_lock:
+                        target_steps = measured.batch_steps
+                        coalesce_window = min(0.05,max(0.005,measured.batch_rtt))
                 batch_limit = 64 if local_frames else MAX_COALESCED_UPLOAD_BATCHES
                 coalesce_deadline = time.monotonic() + coalesce_window
                 while len(batches) < batch_limit:

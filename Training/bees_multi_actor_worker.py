@@ -204,7 +204,11 @@ def run_group(args: Any) -> int:
     revision = 0
     transition = None
     probe = None
-    probe_after = time.monotonic()+1800
+    # CPU workers benefit from independent Python/inference owners. Do
+    # not wait half an hour to start the first measured process trial.
+    # Readiness, local calibration and the exclusive learner trial still
+    # gate the actual comparison. GPU workers retain their warmup period.
+    probe_after = time.monotonic()+(120 if args.torch_device.lower()=="cpu" else 1800)
     probe_direction = 1
     port_reservations = {}
     port_by_index = {0: args.local_base_port}
@@ -500,6 +504,12 @@ def run_group(args: Any) -> int:
                 else:
                     child_env.setdefault("OMP_NUM_THREADS", str(child_cpus))
                     child_env.setdefault("MKL_NUM_THREADS", str(child_cpus))
+                # Torch sizes its own intra-op pool. NumPy operations and
+                # independent actors should not start additional BLAS teams.
+                child_env["OPENBLAS_NUM_THREADS"] = "1"
+                child_env.setdefault("OMP_WAIT_POLICY", "PASSIVE")
+                child_env.setdefault("KMP_BLOCKTIME", "0")
+                child_env.setdefault("GOMP_SPINCOUNT", "0")
             health_file = child_root / "health.json"
             health_token = configure_child_health(child_env, health_file)
             metrics_file = child_root / "throughput.json"
