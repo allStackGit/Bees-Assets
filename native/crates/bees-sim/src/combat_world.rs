@@ -4459,14 +4459,6 @@ impl CombatWorld {
         for steering in self.game_ship_steering.values_mut() {
             steering.advance_rendered_movement_timers(dt);
         }
-        let nearby = &self.nearby_asteroids_by_ship;
-        self.asteroid_navigation_refresh.retain(|ship_id, _|
-            nearby.contains_key(ship_id)
-        );
-        let timers = &self.asteroid_navigation_refresh;
-        self.pending_asteroid_navigation_refresh.retain(|ship_id|
-            nearby.contains_key(ship_id) && timers.contains_key(ship_id)
-        );
         for (&ship_id, timer) in &mut self.asteroid_navigation_refresh {
             if let Some(due) = timer.begin_update(dt) {
                 timer.finish_update(due);
@@ -4482,6 +4474,8 @@ impl CombatWorld {
             nearby.get_mut().retain(|&id| id != asteroid_id);
             if nearby.get().is_empty() {
                 nearby.remove();
+                self.asteroid_navigation_refresh.remove(&ship_id);
+                self.pending_asteroid_navigation_refresh.remove(&ship_id);
             }
         }
     }
@@ -4534,13 +4528,9 @@ impl CombatWorld {
     fn advance_asteroid_navigation_refresh(
         &mut self, dt: f32,
     ) -> Result<u64, CombatWorldError> {
-        let nearby = &self.nearby_asteroids_by_ship;
-        self.asteroid_navigation_refresh.retain(|ship_id, _| nearby.contains_key(ship_id));
         let mut ready = std::mem::take(&mut self.ready_asteroid_navigation_ships);
         ready.clear();
         if self.rendered_game_clock {
-            self.pending_asteroid_navigation_refresh
-                .retain(|ship_id| nearby.contains_key(ship_id));
             ready.extend(self.pending_asteroid_navigation_refresh.drain());
         } else {
             for (&ship_id, timer) in &mut self.asteroid_navigation_refresh {
@@ -7057,9 +7047,16 @@ impl CombatWorld {
             source != entity_id && target != entity_id
         });
         self.asteroid_ship_contacts_consumed.retain(|&(_, asteroid)| asteroid != entity_id);
-        self.nearby_asteroids_by_ship.retain(|_, nearby| {
+        let refresh = &mut self.asteroid_navigation_refresh;
+        let pending_refresh = &mut self.pending_asteroid_navigation_refresh;
+        self.nearby_asteroids_by_ship.retain(|ship_id, nearby| {
             nearby.retain(|&id| id != entity_id);
-            !nearby.is_empty()
+            let keep = !nearby.is_empty();
+            if !keep {
+                refresh.remove(ship_id);
+                pending_refresh.remove(ship_id);
+            }
+            keep
         });
         self.free_obstacle_slots.push(index);
         if with_breakup {
