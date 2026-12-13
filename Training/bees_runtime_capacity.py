@@ -246,6 +246,17 @@ def broker_supply_has_capacity(state):
 
 
 
+def broker_supply_is_uncongested(state):
+    """Require a small learner backlog as well as available pool storage."""
+    if state.get("experience_pool_enabled") != 1 or broker_supply_has_capacity(state) is not True:
+        return False
+    target = state.get("experience_pool_handoff_target_steps")
+    pending = state.get("pending_remote_experiences")
+    queued = state.get("experience_pool_queued_steps")
+    return (type(target) is int and target > 0
+            and all(type(n) is int and 0 <= n < 4*target for n in (pending, queued)))
+
+
 # A learner process owns one reusable native CPU work pool. Independent
 # device submissions retain their own single-thread lanes, so preparation
 # cannot serialize the two GPU streams. Scope shutdown joins that scope's
