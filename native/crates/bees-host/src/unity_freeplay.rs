@@ -4462,9 +4462,10 @@ pub(super) fn prepare_generated_fish_tank(
         squads: std::mem::take(&mut rosters[0]), tracking_baseline: None,
         fleet_inspection: None, created_squad_ids: Vec::new(),
     };
+    let setup = fish_tank_environment_setup(seed);
     let mut variant = prepare_generated_freeplay_run(
         1, seed, FreeplayOpposition::Saved(SavedOpposition(std::mem::take(&mut rosters[1]))),
-        originals, Some(starting_fleet), None, false,
+        originals, Some(starting_fleet), Some(setup), false,
     )?;
     let scene_path = PathBuf::from(variant.run["levels"][0]["scene"].as_str()
         .ok_or_else(|| invalid("generated Fish Tank has no physical scene"))?);
@@ -4499,6 +4500,28 @@ pub(super) fn prepare_generated_fish_tank(
     }
     variant.detach_owned_fleet();
     Ok(variant)
+}
+
+fn fish_tank_environment_setup(seed: u64) -> FreeplaySetup {
+    let mut random = RandomStream::new(seed ^ 0x510e_527f_ade6_82d1);
+    // Level.RandomizeOptions uses independent coin tosses for terrain and
+    // collision asteroids in HiveMind training. AsteroidOption 1 and 2 both
+    // occur, with the source's extra coin selecting doubled spawn frequency.
+    let static_obstacles = random.unity_next(2) == 0;
+    let asteroids = random.unity_next(2) == 0;
+    let asteroid_option = if !asteroids { 0 }
+        else if random.unity_next(2) == 0 { 1 } else { 2 };
+    let mining = !static_obstacles && !asteroids && random.unity_next(2) == 0;
+    FreeplaySetup {
+        map_index: -1,
+        terrain: if static_obstacles { "" } else { "No" },
+        minimum_map_size: 0,
+        asteroid_option,
+        // Fish Tank disables the user controller, so Unity never enables fog.
+        fog_of_war: 0,
+        mining: i32::from(mining),
+        supply: None,
+    }
 }
 
 fn fish_tank_squad_count_range() -> io::Result<(usize, usize)> {
