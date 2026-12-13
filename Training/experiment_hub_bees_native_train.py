@@ -3483,7 +3483,7 @@ def main():
         # Only the experience-pool supply screen measures local rows
         # independently. Legacy broker and coupled trials remain exclusive.
         shared_supply=(native_wan and pool_enabled and
-                       (not adaptive_state["bootstrap_done"] or
+                       ((not adaptive_state["bootstrap_done"] and due_env and not gpu_active) or
                         (capacity_shared and adaptive_state["planned_targets"] is not None)))
         if not acquire_capacity_trial(shared=shared_supply):
             # A remote search must not suppress local emergency contraction.
