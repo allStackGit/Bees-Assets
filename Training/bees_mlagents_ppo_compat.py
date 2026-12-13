@@ -7688,6 +7688,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 f"minibatches={completed_minibatches}/{total_minibatches} "
                 f"seconds={update_seconds:.6f} "
                 f"cache_storage={device_cache['storage']} "
+                f"source_buffer_fields_released={device_cache.get('source_fields_released', 0)} "
                 "diagnostics=off",
                 flush=True,
             )
