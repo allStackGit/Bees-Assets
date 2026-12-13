@@ -753,7 +753,12 @@ if _PACKED_ATTENTION_TRITON:
         groups = left.shape[0] if grouped else 1
         if rows<2048 or lh>64 or rh>64:
             right = right.to(torch.bfloat16)
-            weight = (torch.bmm(left.transpose(1,2),right) if grouped else left.T@right).float()
+            # Native fallback reduces over the live entity count. Bucket
+            # that reduction dimension too, keeping the bias sum exact.
+            extra = _gemm_row_padding(rows) if _rocm_learner_gemm(left) else 0
+            lhs = torch.nn.functional.pad(left,(0,0,0,extra)) if extra else left
+            rhs = torch.nn.functional.pad(right,(0,0,0,extra)) if extra else right
+            weight = (torch.bmm(lhs.transpose(1,2),rhs) if grouped else lhs.T@rhs).float()
             return weight,left.sum(dim=-2).float() if need_bias else None
         # Halifax's gfx1201 qualification favors larger tiles for long,
         # wide reductions. Keep the established geometry for short or
@@ -2126,6 +2131,47 @@ def _inference_projection(values,weight,bias=None,slope=None):
     return out.reshape(*values.shape[:-1],n)
 
 
+def _gemm_row_padding(rows):
+    """Bound shape cardinality with at most about 3.125% extra rows."""
+    if rows < 64:
+        return 0
+    quantum = 1 << max(0, (rows-1).bit_length()-6)
+    return (-rows) % quantum
+
+
+def _rocm_learner_gemm(values):
+    # Both ROCm BLAS backends cache problem descriptors for the process
+    # lifetime. Do not change CPU, CUDA, export or packed rollout paths.
+    return (values.device.type == "cuda" and bool(torch.version.hip)
+            and not _gpu_inference_plan_active()
+            and not torch.onnx.is_in_onnx_export())
+
+
+def _linear_gemm_input(values, columns=0):
+    if (_rocm_learner_gemm(values) and values.ndim in (2,3)
+            and values.shape[-1] and (values.ndim==2 or values.is_contiguous())):
+        rows = values.numel()//values.shape[-1]
+        extra = _gemm_row_padding(rows)
+        if extra:
+            # Combine row and BF16 feature alignment in one allocation.
+            return torch.nn.functional.pad(values.reshape(rows,values.shape[-1]),
+                                           (0,columns,0,extra)), rows
+    return (torch.nn.functional.pad(values,(0,columns)) if columns else values), None
+
+
+def _linear_gemm_output(output, values, rows):
+    if rows is None:
+        return output
+    # Slice before consumers see the output. Autograd supplies zero
+    # gradients for the discarded tail, including bias/weight reductions.
+    return output[:rows].reshape(*values.shape[:-1],output.shape[-1])
+
+
+def _bucket_linear(values, weight, bias=None):
+    x, rows = _linear_gemm_input(values)
+    return _linear_gemm_output(torch.nn.functional.linear(x,weight,bias),values,rows)
+
+
 def learner_linear(values, weight, bias=None, *, keep_bf16=False):
     """Use low-latency FP32 inference or native BF16 aligned learner work.
 
@@ -2143,14 +2189,15 @@ def learner_linear(values, weight, bias=None, *, keep_bf16=False):
             if padding:
                 # Pad after conversion to reduce temporary bytes. Zero
                 # columns contribute no parameter or activation gradient.
-                aligned_values = torch.nn.functional.pad(values.to(torch.bfloat16), (0, padding))
+                aligned_values, rows = _linear_gemm_input(values.to(torch.bfloat16), padding)
                 aligned_weight = torch.nn.functional.pad(weight.to(torch.bfloat16), (0, padding))
-                result = torch.nn.functional.linear(aligned_values, aligned_weight, bias)
+                result = _linear_gemm_output(
+                    torch.nn.functional.linear(aligned_values, aligned_weight, bias), values, rows)
             else:
-                result = torch.nn.functional.linear(values, weight, bias)
+                result = _bucket_linear(values, weight, bias)
         record_kernel_dispatch("bf16_linear", values.device)
         return result if keep_bf16 else result.float()
-    return torch.nn.functional.linear(values, weight, bias)
+    return _bucket_linear(values, weight, bias)
 
 
 def _learner_sequence(layers, values):
@@ -2185,7 +2232,8 @@ def _learner_sequence(layers, values):
         # If its admission fails, restore the original FP32 interface.
         if values.dtype==torch.bfloat16:
             values = values.float()
-        if type(layer) is nn.Linear and (_LEARNER_BF16 or _gpu_inference_plan_active()):
+        if type(layer) is nn.Linear and (_LEARNER_BF16 or _gpu_inference_plan_active()
+                                        or _rocm_learner_gemm(values)):
             keep_bf16 = (_PACKED_ATTENTION_TRITON and index+2<len(layers)
                          and type(layers[index+1]) is nn.LayerNorm
                          and type(layers[index+2]) in (Swish,nn.SiLU))
@@ -2287,16 +2335,20 @@ class _LearnerMLP(nn.Sequential):
                 padding = (-first.in_features) % 8
                 with torch.autocast(device_type="cuda", dtype=torch.bfloat16,
                                     cache_enabled=False):
-                    if padding:
-                        x = F.pad(values.to(torch.bfloat16), (0, padding))
-                        weight = F.pad(first.weight.to(torch.bfloat16), (0, padding))
-                    else:
-                        x, weight = values, first.weight
+                    x, rows = _linear_gemm_input(
+                        values.to(torch.bfloat16) if padding else values, padding)
+                    weight = (F.pad(first.weight.to(torch.bfloat16), (0, padding))
+                              if padding else first.weight)
+                    # Keep the same padded rows through both row-local
+                    # projections; do not allocate a second padded input.
                     hidden = F.leaky_relu(F.linear(x, weight, first.bias),
                                           negative_slope=self[1].negative_slope)
-                    output = F.linear(hidden, second.weight, second.bias)
+                    output = _linear_gemm_output(
+                        F.linear(hidden, second.weight, second.bias), values, rows)
                 record_kernel_dispatch("bf16_mlp", values.device)
                 return self[3](output.float())
+            return _learner_sequence(self, values)
+        if _rocm_learner_gemm(values):
             return _learner_sequence(self, values)
         return super().forward(values)
 
@@ -2374,11 +2426,17 @@ def _group_fixed_encoders(encoders, inputs):
         out = _GroupedSmallMLP.apply(x,w,b,second_weight,second_bias)
         record_kernel_dispatch("bf16_fused_grouped_mlp",x.device)
         return out.unbind(0)
+    rows = x.shape[1]
+    extra = _gemm_row_padding(rows) if _rocm_learner_gemm(x) else 0
+    if extra:
+        x = F.pad(x,(0,0,0,extra))
     hidden = F.leaky_relu(batched_linear(b.unsqueeze(1), x, w, all(first_precision)))
-    second_precision = _learner_bf16_eligible(hidden[0], encoders[0][2].weight)
+    # Precision admission must depend on the real rows, not padding.
+    second_precision = _learner_bf16_eligible(hidden[0,:rows], encoders[0][2].weight)
     w = torch.stack([m[2].weight for m in encoders])
     b = torch.stack([m[2].bias for m in encoders]).unsqueeze(1)
-    return F.leaky_relu(batched_linear(b, hidden, w, second_precision)).unbind(0)
+    output = batched_linear(b, hidden, w, second_precision)
+    return F.leaky_relu(output[:,:rows] if extra else output).unbind(0)
 
 
 def _pool_single_occupied_entity(
@@ -2988,7 +3046,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                 # need a dense layout to preserve the reference softmax,
                 # including its denominator clamp and masked score bias.
                 score = self.entity_weapon_pool.score
-                logits = torch.nn.functional.linear(active_embedding, score.weight).reshape(-1)
+                logits = _bucket_linear(active_embedding, score.weight).reshape(-1)
                 if active_padded:
                     logits = logits.masked_fill(~valid, 0.0)
                     dense_logits = flat_presence.new_zeros(flat_presence.shape).index_add(0, safe, logits)
