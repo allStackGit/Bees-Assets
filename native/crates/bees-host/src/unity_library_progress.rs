@@ -403,6 +403,14 @@ impl UnityLibraryProgress {
                     .max(profile.bee_campaign_wins);
                 existing.bee_challenge_wins = existing.bee_challenge_wins
                     .max(profile.bee_challenge_wins);
+                existing.freeplay_bee_wins = existing.freeplay_bee_wins
+                    .max(profile.freeplay_bee_wins);
+                existing.freeplay_human_wins = existing.freeplay_human_wins
+                    .max(profile.freeplay_human_wins);
+                existing.fish_tank_bee_wins = existing.fish_tank_bee_wins
+                    .max(profile.fish_tank_bee_wins);
+                existing.fish_tank_human_wins = existing.fish_tank_human_wins
+                    .max(profile.fish_tank_human_wins);
                 existing.bee_campaign_unlocked |= profile.bee_campaign_unlocked;
                 existing.bee_challenge_unlocked |= profile.bee_challenge_unlocked;
                 existing.bee_freeplay_unlocked |= profile.bee_freeplay_unlocked;
@@ -425,6 +433,10 @@ impl UnityLibraryProgress {
                 expected.bee_challenge_level = existing.bee_challenge_level;
                 expected.bee_campaign_wins = existing.bee_campaign_wins;
                 expected.bee_challenge_wins = existing.bee_challenge_wins;
+                expected.freeplay_bee_wins = existing.freeplay_bee_wins;
+                expected.freeplay_human_wins = existing.freeplay_human_wins;
+                expected.fish_tank_bee_wins = existing.fish_tank_bee_wins;
+                expected.fish_tank_human_wins = existing.fish_tank_human_wins;
                 expected.bee_campaign_unlocked = existing.bee_campaign_unlocked;
                 expected.bee_challenge_unlocked = existing.bee_challenge_unlocked;
                 expected.bee_freeplay_unlocked = existing.bee_freeplay_unlocked;
