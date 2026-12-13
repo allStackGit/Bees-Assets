@@ -7,9 +7,15 @@ use bees_gameplay::campaign_dialogue::{CampaignCue, UploadMilestone};
 pub(crate) fn cutscene_dialogue_delay_seconds(cue: CampaignCue) -> f32 {
     match cue {
         CampaignCue::PlutoAnomalyBriefing => 5.0,
-        // Level.Uranus1OnTheOffensive starts this briefing from a 1.5-second
-        // ScaledTimer after opening the mission's initial pause panel.
-        CampaignCue::UranusOffensiveBriefing => 1.5,
+        // These source Level methods start their opening line/section from a
+        // 1.5-second ScaledTimer after opening the mission's pause panel.
+        CampaignCue::PlutoReinforcementsBriefing |
+        CampaignCue::PlutoPushbackBriefing { .. } |
+        CampaignCue::PlutoEvacuationBriefing { .. } |
+        CampaignCue::NeptuneSeizeBriefing |
+        CampaignCue::NeptuneProductionBriefing |
+        CampaignCue::UranusOffensiveBriefing |
+        CampaignCue::UranusNewThreatBriefing => 1.5,
         _ => 0.0,
     }
 }
