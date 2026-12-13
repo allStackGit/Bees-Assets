@@ -735,14 +735,16 @@ explicit inputs, not inferred from visual ship classes. The immutable
 `native/assets` geometry and projectiles are still shared by all worlds.
 The optional embedded `layout` supports additional static geometry and
 squad instantiation/omission exactly like a run's `native_layout` field.
-A run may use the legacy `collision_matrix` and `stage_palette` paths
-**or** the native `native_stage` object, but not both. The latter accepts
+A run may use the legacy `collision_matrix` and `stage_palette` paths, a
+native `native_stage` object, or omit both to use checked-in project defaults.
+The native object accepts
 `collision_matrix_rows` (32 symmetric bitmasks) and
 `asteroid_prefab_numbers` (ordered verified prefab IDs). Those fields and the
 optional shard/piece prefab lists may be omitted to use the checked-in Unity
 Physics2D matrix and Stage prefab lists imported by
 `native/tools/import-unity-freeplay-environment.mjs`; explicit fields retain
-custom Stage overrides.
+custom Stage overrides. Legacy and native Stage assets cannot be supplied
+together.
 
 For native MA-POCA training, see
 `native/examples/native-duel.policy.scene.json`: it defines actual

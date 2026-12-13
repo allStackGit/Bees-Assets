@@ -6170,6 +6170,9 @@ fn load_native_fleet_edit_source(run_path: &Path)
             native.shard_prefab_numbers.as_deref(),
             native.piece_prefab_numbers.as_deref(),
         ),
+        (None, None, None) => NativeSceneAssets::from_native_stage_with_project_assets(
+            None, None, &run.stage_name, fragments, None, None,
+        ),
         (None, Some(matrix), Some(palette)) => NativeSceneAssets::load(
             &resolve(config_root, matrix), &resolve(config_root, palette),
             &run.stage_name, fragments,
@@ -9264,7 +9267,7 @@ const SAVED_LEVEL_PALETTE: &str = "stage-palette.json";
 fn can_archive_named_freeplay_level(run: &RunConfig) -> bool {
     let supported_stage = matches!(
         (&run.native_stage, &run.collision_matrix, &run.stage_palette),
-        (Some(_), None, None) | (None, Some(_), Some(_))
+        (Some(_), None, None) | (None, Some(_), Some(_)) | (None, None, None)
     );
     run.levels.len() == 1 && supported_stage && run.model_manifest.is_none() &&
         run.model_updates.is_empty() && run.hivemind.is_none() && run.python.is_none() &&
@@ -9348,7 +9351,7 @@ fn save_freeplay_level(
     if let Some(assets) = archived_assets {
         let mut archived: Value = serde_json::from_slice(&bytes)?;
         archived["levels"][0]["scene"] = json!("scene.json");
-        if run.native_stage.is_none() {
+        if run.native_stage.is_none() && run.collision_matrix.is_some() {
             archived["collision_matrix"] = json!(SAVED_LEVEL_MATRIX);
             archived["stage_palette"] = json!(SAVED_LEVEL_PALETTE);
         }
@@ -14784,6 +14787,9 @@ fn load_run_stage_assets_with(
             &config.stage_name, fragment_settings,
             native.shard_prefab_numbers.as_deref(),
             native.piece_prefab_numbers.as_deref(),
+        ).map_err(|error| contextual("stage assets", error)),
+        (None, None, None) => NativeSceneAssets::from_native_stage_with_project_assets(
+            None, None, &config.stage_name, fragment_settings, None, None,
         ).map_err(|error| contextual("stage assets", error)),
         (None, Some(matrix), Some(palette)) =>
             legacy(matrix, palette, &config.stage_name, fragment_settings),
