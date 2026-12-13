@@ -282,14 +282,31 @@ impl CombatWorld {
     /// MapObject.OnTriggerEnter2D runs directly when the physics contact
     /// arrives. Other obstacle contacts still belong to Projectile.FixedUpdate.
     pub(super) fn dispatch_projectile_obstacle_entries(&mut self, dt: f32) -> Result<u64, CombatWorldError> {
-        if self.map_objects.is_empty() {
+        let has_destroyed_map_object_this_tick = self.events.iter().any(|event|
+            matches!(event, CombatEvent::MapObjectDestroyed { .. }));
+        if self.map_objects.is_empty() && !has_destroyed_map_object_this_tick {
             self.pending_obstacle_contacts.extend_from_slice(self.physics.obstacle_trigger_entries());
             return Ok(0);
         }
         let mut map_object_impacts = 0;
         for index in 0..self.physics.obstacle_trigger_entries().len() {
             let contact = self.physics.obstacle_trigger_entries()[index];
-            let Some(&obstacle) = self.obstacle_by_id.get(&contact.obstacle_id) else { continue };
+            let Some(&obstacle) = self.obstacle_by_id.get(&contact.obstacle_id) else {
+                // Unity Destroy is deferred through the current callback
+                // batch. MapObject.OnTriggerEnter still invokes each other
+                // projectile's KillSequence after the first shot destroys
+                // the object, even though its native collider is retired
+                // immediately. Preserve those already-queued continuations.
+                if self.map_object_destroyed_this_tick(contact.obstacle_id) {
+                    let Some(&shot) = self.projectile_by_id.get(&contact.projectile_id) else { continue };
+                    if !self.physics.projectiles()[shot].active { continue; }
+                    self.update_policy_projectile_near_pass(shot, dt);
+                    let previous_events = self.events.len();
+                    self.resolve_destroyed_map_object_contact(shot)?;
+                    map_object_impacts += u64::from(self.events.len() != previous_events);
+                }
+                continue;
+            };
             if self.obstacles[obstacle].kind == ObstacleKind::MapObject {
                 let Some(&shot) = self.projectile_by_id.get(&contact.projectile_id) else { continue };
                 if !self.physics.projectiles()[shot].active { continue; }
@@ -304,6 +321,25 @@ impl CombatWorld {
             }
         }
         Ok(map_object_impacts)
+    }
+
+    /// Complete the source MapObject callback for another contact already
+    /// queued in the same physics step as the object's destruction. Health
+    /// and Fire Tank death effects are idempotent after Kill, but every
+    /// incoming projectile still receives its virtual KillSequence.
+    fn resolve_destroyed_map_object_contact(
+        &mut self,
+        shot_index: usize,
+    ) -> Result<(), CombatWorldError> {
+        let rocket = matches!(&self.projectiles[shot_index].behavior, ImpactBehavior::Rocket { .. });
+        let splitter = matches!(&self.projectiles[shot_index].behavior, ImpactBehavior::Splitter { .. });
+        if rocket {
+            self.spawn_rocket_explosion(shot_index)?;
+        } else if splitter {
+            self.spawn_split_children(shot_index, None)?;
+        }
+        self.end_projectile(shot_index);
+        Ok(())
     }
 
     /// An actual physics contact with a registered MapObject. We deliberately
