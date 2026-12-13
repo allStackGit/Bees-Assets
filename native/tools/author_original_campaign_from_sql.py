@@ -20,12 +20,15 @@ ROOT = Path(__file__).resolve().parents[2]
 SCENE_AUTHOR = ROOT / "native/tools/author_original_campaign_scene.py"
 CAMPAIGN_AUTHOR = ROOT / "native/tools/author_campaign.py"
 SAVE_EXTRACTOR = ROOT / "native/tools/extract-unity-sql-save.py"
+MAX_RUN_SEED = (1 << 64) - 1
 
 
 def author_campaign(sql_dump: Path, user_id: int, output: Path,
                     seed: int, title: str) -> None:
     if user_id <= 0:
         raise ValueError("SQL save user ID must be positive")
+    if type(seed) is not int or seed < 0 or seed > MAX_RUN_SEED - 11:
+        raise ValueError("base seed must leave room for all twelve native u64 mission seeds")
     sql_dump = sql_dump.resolve(strict=True)
     if not sql_dump.is_file():
         raise ValueError("SQL dump must be a regular file")
