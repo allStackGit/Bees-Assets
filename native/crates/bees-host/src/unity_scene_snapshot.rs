@@ -3942,20 +3942,8 @@ impl NativePhysicalScene {
             .filter(|squad| squad.side == side && !squad.members.is_empty())
             .map(|squad| squad.members.clone()).collect::<Vec<_>>();
         let mut occupied = Vec::<(Vec2, f32)>::new();
-        // Opposing deployed fleets are already physical obstacles to
-        // central staging. Do not place a purchased human squad directly
-        // over an enemy launch formation or an authored neutral hull.
-        for entity in &self.entities {
-            let NativeAuthoredEntity::Ship(ship) = entity else { continue };
-            if ship.side == side || ship.vitals.is_dead() { continue; }
-            let position = ship.motion.position;
-            let radius = ship.game_movement.half_width
-                .max(ship.game_movement.half_height) + 8.0;
-            if !position.is_finite() || !radius.is_finite() || radius <= 0.0 {
-                return Err(invalid("Titania II opposing fleet has invalid staging geometry"));
-            }
-            occupied.push((position, radius));
-        }
+        // Unity's occupied-center list contains only player squads staged
+        // earlier in this same source routine.
         // Resolve every squad against the unmodified physical scene.
         // A later blocked fleet must not leave earlier hulls relocated
         // when this one-time source Stage operation fails.
@@ -4020,34 +4008,12 @@ impl NativePhysicalScene {
                     }
                 }
             }
-            // Source fallback prefers the lower center lane and then
-            // lets SetStartingPosition find nearby valid formation slots.
-            // Do the same against the authoritative physical obstacles
-            // rather than failing a dense but otherwise playable map.
-            if placement.is_none() {
-                let lower = center + Vec2::new(0.0, -(22.0 + radius));
-                if clear(lower) {
-                    placement = Some(lower);
-                } else {
-                    'fallback: for ring in 1_i32..=32 {
-                        for x in -ring..=ring {
-                            for y in -ring..=ring {
-                                if x.abs().max(y.abs()) != ring { continue; }
-                                let candidate = lower + Vec2::new(
-                                    x as f32 * 8.0, y as f32 * 8.0,
-                                );
-                                if clear(candidate) {
-                                    placement = Some(candidate);
-                                    break 'fallback;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            let destination = placement.ok_or(invalid(
-                "Titania II has no physically clear central formation placement",
-            ))?;
+            // Unity returns this lower lane unconditionally after its 24-unit
+            // ring search, even when it overlaps another squad, an obstacle
+            // or the map edge.
+            let destination = placement.unwrap_or_else(||
+                center + Vec2::new(0.0, -(22.0 + radius))
+            );
             let delta = destination - old_center;
             for index in group {
                 let NativeAuthoredEntity::Ship(ship) = &self.entities[index] else {
