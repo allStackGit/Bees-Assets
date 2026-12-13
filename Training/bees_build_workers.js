@@ -506,14 +506,7 @@ async function buildRuntimeOnly(arg,python) {
     const baseManifest=JSON.parse(fs.readFileSync(base.manifest_path,'utf8'));
     if (await sha256(base.manifest_path)!==base.release_sha256 || !base.runtime_version)
         throw Error('Runtime-only build requires a verified installed runtime and player release.');
-    // Reject uncommitted runtime sources (including new modules). Unity
-    // assets are deliberately not rebuilt or represented as new player bytes.
-    const status=()=>String(runSync('git',['status','--porcelain','--untracked-files=all','--','Training'],{
-        cwd:paths.assetsRoot,timeout:30000,maxBuffer:16*1024*1024,
-    }).stdout||'');
-    const mutableRuntime=()=>status().split(/\r?\n/).some(line=>
-        /Training\/[^/]+\.(?:py|txt|yaml|json)(?:"|$)/.test(line));
-    if(mutableRuntime())throw Error('Commit training runtime source changes before packaging.');
+    // Package committed Python bytes, not the mutable working checkout.
     const commit=getGitShortSha();
     const buildId='offline-runtime-'+new Date().toISOString().replace(/[-:]/g,'').replace(/\.\d{3}Z$/,'Z')+
         '-'+commit+'-'+crypto.randomBytes(3).toString('hex');
@@ -522,10 +515,10 @@ async function buildRuntimeOnly(arg,python) {
     const archive=path.join(root,'bees-runtime.zip');
     const packager=path.join(paths.assetsRoot,'Training','bees_release_runtime.py');
     const packaged=JSON.parse(String(runSync(python,['-B',packager,'package',
-        '--assets-root',paths.assetsRoot,'--output',archive,'--build-id',buildId,'--source-commit',commit],{
+        '--assets-root',paths.assetsRoot,'--output',archive,'--build-id',buildId,'--source-commit',commit,'--committed-source'],{
         cwd:paths.assetsRoot,timeout:120000,maxBuffer:1024*1024,
     }).stdout||''));
-    if(getGitShortSha()!==commit||mutableRuntime()||packaged.source_commit!==commit||
+    if(getGitShortSha()!==commit||packaged.source_commit!==commit||
         packaged.build_id!==buildId||packaged.archive!==archive||
         packaged.archive_sha256!==await sha256(archive)||packaged.archive_size_bytes!==fs.statSync(archive).size||
         !/^[0-9a-f]{64}$/.test(String(packaged.runtime_version||'')))
