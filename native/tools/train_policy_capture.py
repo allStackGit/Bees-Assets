@@ -80,6 +80,21 @@ OPPONENT_IDENTITY = np.dtype([
 ])
 
 
+def _cached_action_masks(row, cache):
+    """Reuse action-mask arrays across the bounded ABI mask space."""
+    key = bytes(row["fire_allowed"]), bytes(row["special_allowed"])
+    masks = cache.get(key)
+    if masks is None:
+        masks = tuple(
+            [np.array([False, not bit]) for bit in row["fire_allowed"]]
+            + [row["special_allowed"] == 0]
+        )
+        cache[key] = masks
+    # Each experience retains its own outer container; the PPO path only
+    # reads these shared arrays while converting them into its tensor batch.
+    return list(masks)
+
+
 class GroupRewardSeries:
     """Compact source-order group rewards with float64 journal precision.
 
@@ -1100,7 +1115,9 @@ def _record_training_row(agent, row, learning_agents, measurements):
         )
 
 
-def _dynamic_trajectories(rollout, horizon, behavior_id, measurements=None):
+def _dynamic_trajectories(
+    rollout, horizon, behavior_id, measurements, action_mask_cache,
+):
     """Reconstruct real per-controller decision intervals for late agents.
 
     A Queen child or deployed reinforcement has its own fixed decision
@@ -1229,8 +1246,7 @@ def _dynamic_trajectories(rollout, horizon, behavior_id, measurements=None):
                 statuses[mate] for mate in members
                 if mate != agent and mate in statuses
             ]
-            masks = [np.array([False, not bit]) for bit in row["fire_allowed"]]
-            masks.append(row["special_allowed"] == 0)
+            masks = _cached_action_masks(row, action_mask_cache)
             reward_ticks, reward_amounts = prefixes[team]
             reward_key = team, next_tick
             reward = interval_reward_cache.get(reward_key)
@@ -1345,10 +1361,12 @@ def trajectories(rollouts, horizon, behavior_id, measurements=None):
     from mlagents.trainers.torch_entities.action_log_probs import LogProbsTuple
     from mlagents_envs.base_env import ActionTuple
 
+    action_mask_cache = {}
     for rollout in rollouts:
         if len(rollout) == 8:
             yield from _dynamic_trajectories(
                 rollout, horizon, behavior_id, measurements,
+                action_mask_cache,
             )
             continue
         key, teams, frames, closing, boundaries, rewards, learning_agents = rollout
@@ -1419,8 +1437,7 @@ def trajectories(rollouts, horizon, behavior_id, measurements=None):
                     # The status records are immutable, but each experience
                     # still owns a distinct group list for ML-Agents.
                     group_status = [statuses[mate] for mate in mates]
-                mask = [np.array([False, not bit]) for bit in row["fire_allowed"]]
-                mask.append(row["special_allowed"] == 0)
+                mask = _cached_action_masks(row, action_mask_cache)
                 if interval_rewards is None:
                     times, amounts = reward_prefix[team]
                     reward = float(amounts[bisect_right(times, end)] -
