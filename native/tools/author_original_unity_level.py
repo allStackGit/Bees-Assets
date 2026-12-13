@@ -1834,10 +1834,20 @@ def native_game_run(
                     raise ValueError(
                         f"Native {mission_kind} dialogue contract must be an object"
                     )
-                # The physical source owns required actor identities and
-                # defaults; an explicit mission contract may refine them,
-                # but a partial object must not erase omitted source fields.
+                # Mission actor identities and player ownership come from
+                # the live source scene. Reject a conflicting contract
+                # instead of silently binding dialogue/objectives to a
+                # different ship. Save-dependent flags remain refinable.
+                source_identities = {
+                    "player_side", "scout_id", "honeybee_id", "gunship_id",
+                    "protected_ship_id", "bumblebee_id", "barges",
+                }
                 for name, value in source_fields.items():
+                    if (name in source_identities and name in fields and
+                            fields[name] != value):
+                        raise ValueError(
+                            f"Native {mission_kind} {name} disagrees with its source identity"
+                        )
                     fields.setdefault(name, value)
         for field, value in derived_campaign.items():
             if (source_mission in SOURCE_DERIVED_REINFORCEMENT_MISSIONS and
