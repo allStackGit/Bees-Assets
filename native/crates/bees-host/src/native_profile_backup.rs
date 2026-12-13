@@ -232,20 +232,43 @@ fn private_profile_paths(root: &Path) -> HashSet<PathBuf> {
                 continue;
             };
             let configured = Path::new(configured);
-            let relative = if configured.is_absolute() {
-                let Ok(relative) = configured.strip_prefix(root) else { continue };
-                relative
+            let lexical = if configured.is_absolute() {
+                configured.strip_prefix(root).ok().and_then(normalize_relative_path)
             } else {
-                configured
+                normalize_relative_path(configured)
             };
-            if !relative.as_os_str().is_empty() &&
-                relative.components().all(|part| matches!(part, Component::Normal(_)))
-            {
-                excluded.insert(relative.to_path_buf());
+            if let Some(relative) = lexical {
+                excluded.insert(relative);
+            }
+            let candidate = if configured.is_absolute() {
+                configured.to_path_buf()
+            } else {
+                root.join(configured)
+            };
+            if let Ok(canonical) = candidate.canonicalize() {
+                if let Ok(relative) = canonical.strip_prefix(root) {
+                    if let Some(relative) = normalize_relative_path(relative) {
+                        excluded.insert(relative);
+                    }
+                }
             }
         }
     }
     excluded
+}
+
+fn normalize_relative_path(path: &Path) -> Option<PathBuf> {
+    let mut relative = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(name) => relative.push(name),
+            Component::CurDir => {}
+            Component::ParentDir if !relative.pop() => return None,
+            Component::ParentDir => {}
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    (!relative.as_os_str().is_empty()).then_some(relative)
 }
 
 /// Preserve server addresses and play roles so restored profiles keep their
