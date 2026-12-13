@@ -1934,6 +1934,10 @@ def run_local_inference_owner(directory: Path) -> int:
     def add_stage(**values):
         with stage_lock:
             stage_totals.update(values)
+    stage_maxima={}
+    def observe_maximum(name,elapsed):
+        with stage_lock:
+            stage_maxima[name]=max(stage_maxima.get(name,0.0),elapsed)
     metrics_path = os.environ.get("BEES_LOCAL_INFERENCE_METRICS_PATH")
     metrics_job = os.environ.get("BEES_HUB_WAN_JOB_ID")
     last_metric_at = 0.0
@@ -2305,6 +2309,7 @@ def run_local_inference_owner(directory: Path) -> int:
             gpu_capacity["gpu_memory_used_fraction"] = (total-free)/total
         with stage_lock:
             stages=dict(stage_totals)
+            stages.update(stage_maxima)
         return {
             **gpu_capacity,**stages,
             "schema_version": 1, "job_id": metrics_job, "sampled_monotonic": now,
@@ -2559,7 +2564,9 @@ def run_local_inference_owner(directory: Path) -> int:
                 if not output.ready():
                     continue
                 del active[ticket]
-                add_stage(device_completion_wall_seconds=time.perf_counter()-submitted,
+                elapsed=time.perf_counter()-submitted
+                observe_maximum("device_completion_max_seconds",elapsed)
+                add_stage(device_completion_wall_seconds=elapsed,
                           device_completion_count=1,
                           completion_queue_wait_wall_seconds=0.0,
                           completion_queue_wait_count=1)
@@ -2623,6 +2630,7 @@ def run_local_inference_owner(directory: Path) -> int:
                 submitted=time.perf_counter()
                 add_stage(device_launch_wall_seconds=submitted-lease_entered,
                           device_launch_count=1)
+                observe_maximum("device_launch_max_seconds",submitted-lease_entered)
                 if callable(output) and hasattr(output,"ready"):
                     graph_key=graph_cache.prepared_key(policy,host_plan)
                     if graph_key not in graph_cache.entries:
@@ -2704,6 +2712,7 @@ def run_local_inference_owner(directory: Path) -> int:
             add_stage(preparation_start_wait_wall_seconds=sum(
                 assembly_started-at for at in queued),
                 preparation_start_wait_count=len(queued))
+            observe_maximum("preparation_start_wait_max_seconds",assembly_started-min(queued))
         policy=policies[key]
         stage_cpu=time.thread_time()
         from bees_mlagents_structured_policy import CompactLocalDecisions, BEES_OBSERVATION_SIZE
@@ -3026,6 +3035,20 @@ def run_local_inference_owner(directory: Path) -> int:
                 add_stage(dispatch_capacity_wait_wall_seconds=time.perf_counter()-started,
                           dispatch_capacity_wait_count=1)
 
+    def independent_control(item):
+        # These operations do not mutate a policy, graph or mapping. A
+        # prefetch-only connection cannot invalidate an outstanding action.
+        owner,message,_=item
+        command=message[0]
+        if command in ("stats","prefetch"):
+            return True
+        if command=="snapshot-ready":
+            return not (message[2]=="ready" and message[4] is None
+                        and any(binding[0]!="prefetch"
+                                for _,binding,_ in snapshot_waiters.get(message[1],())))
+        return (command=="disconnect" and owner not in references
+                and owner not in mapping_owners.values())
+
     next_mapping_reap = 0.0
     # The existing supervisor and broker use this job-scoped atomic status
     # record. Standalone/remote owners without it retain the stable cache.
@@ -3103,7 +3126,8 @@ def run_local_inference_owner(directory: Path) -> int:
             # work is still executing. Never wait for all execution lanes
             # to free before beginning host preparation.
             queued_requests,queued_agents=work_population()
-            if staged and (capture_waiting or carried_item is not None
+            if staged and not (carried_item is not None and independent_control(carried_item)) and (
+                           capture_waiting or carried_item is not None
                            or queued_requests>=64 or queued_agents>=wave_target
                            or (overflow and (work or
                                not preparation_available()))):
@@ -3137,7 +3161,7 @@ def run_local_inference_owner(directory: Path) -> int:
                     graph_cache.finish_timings()
                     publish_statistics(time.monotonic())
                 continue
-            if staged and first[1][0]!="infer":
+            if staged and first[1][0]!="infer" and not independent_control(first):
                 carried_item=first
                 if can_admit:
                     dispatch_once()
@@ -3145,17 +3169,7 @@ def run_local_inference_owner(directory: Path) -> int:
             # A policy bind, retirement or snapshot replacement cannot
             # change model storage until all earlier actions are delivered.
             command=first[1][0]
-            snapshot_mutates=(command=="snapshot-ready" and first[1][2]=="ready"
-                and first[1][4] is None
-                and any(binding[0]!="prefetch"
-                        for _,binding,_ in snapshot_waiters.get(first[1][1],())))
-            mutates=(command not in ("infer","stats","prefetch","snapshot-ready")
-                     or snapshot_mutates)
-            # A snapshot-only connection owns no model references. Its
-            # closure cannot invalidate any graph or in-flight action.
-            if (command=="disconnect" and first[0] not in references
-                    and first[0] not in mapping_owners.values()):
-                mutates=False
+            mutates=command!="infer" and not independent_control(first)
             if command=="bind":
                 # A local bind is either a reference-only cache hit or
                 # an asynchronous snapshot request. Actual weight loading
