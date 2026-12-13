@@ -67,6 +67,9 @@ async function inspectOfflineWorkers(manifestPath, sourceSha) {
         manifest.artifacts.length !== DEFINITIONS.length) {
         throw Error('Unsupported or incomplete offline Unity worker manifest.');
     }
+    if (manifest.reused_player_release_sha256) {
+        throw Error('A runtime-only Hub release is not a freshly compiled offline Unity build.');
+    }
     if (manifest.source_dirty !== false) {
         throw Error('Worker build was made with uncommitted/unknown source modifications; rebuild from a clean committed checkout.');
     }
