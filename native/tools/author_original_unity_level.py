@@ -3991,10 +3991,12 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
             "protected_ship_id": dialogue["protected_ship_id"],
             "seconds": source_duration,
             "failure_damage": failure_damage,
+            "end_when_defenders_eliminated": False,
         }
     if mission_id == 3 and (level_contract or {}).get("survival"):
         derived["survival"] = dict((level_contract or {})["survival"])
         derived["survival"]["failure_damage"] = source_failure_damage
+        derived["survival"]["end_when_defenders_eliminated"] = False
     if mission_id == 5:
         # Neptune II creates the actual exit after its briefing. The Unity
         # Exit Zone prefab owns layer 20; the script owns its position and

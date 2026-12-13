@@ -379,7 +379,11 @@ struct SurvivalConfig {
     seconds: f32,
     #[serde(default)]
     failure_damage: Option<i32>,
+    #[serde(default = "survival_ends_on_defender_elimination")]
+    end_when_defenders_eliminated: bool,
 }
+
+fn survival_ends_on_defender_elimination() -> bool { true }
 
 /// End the mission on the canonical MapObject's physical destruction,
 /// or defend it until the deadline. Never derive success from a dialogue cue.
@@ -1337,6 +1341,7 @@ fn make_setup(
             protected_ship_id: objective.protected_ship_id,
             seconds: objective.seconds,
             failure_damage: objective.failure_damage,
+            end_when_defenders_eliminated: objective.end_when_defenders_eliminated,
         }),
         demolition: level.demolition.map(|objective| bees_sim::episode_terminal::DemolitionObjective {
             attacking_side: objective.attacking_side,
@@ -15763,6 +15768,7 @@ fn run_battle(
             bees_sim::episode_terminal::SurvivalObjective {
                 defending_side: o.defending_side, protected_ship_id: o.protected_ship_id,
                 seconds: o.seconds, failure_damage: o.failure_damage,
+                end_when_defenders_eliminated: o.end_when_defenders_eliminated,
             }
         ).or_else(|| authored.and_then(|m| m.survival));
         let effective_demolition = level.demolition.map(|o|

@@ -2076,6 +2076,10 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                     objective["failure_damage"] != failure_damage):
                 raise ValueError("Pluto evacuation damage limit disagrees with its Unity source")
             objective["failure_damage"] = failure_damage
+            if ("end_when_defenders_eliminated" in objective and
+                    objective["end_when_defenders_eliminated"] is not False):
+                raise ValueError("Pluto evacuation must continue after its fleet is lost")
+            objective["end_when_defenders_eliminated"] = False
             if level.get("campaign_dialogue") is not None:
                 raise ValueError("Pluto evacuation already has a conflicting story owner")
             level["campaign_dialogue"] = {

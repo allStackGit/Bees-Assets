@@ -211,7 +211,11 @@ pub struct SurvivalObjective {
     pub seconds: f32,
     #[serde(default)]
     pub failure_damage: Option<i32>,
+    #[serde(default = "survival_ends_on_defender_elimination")]
+    pub end_when_defenders_eliminated: bool,
 }
+
+fn survival_ends_on_defender_elimination() -> bool { true }
 
 #[derive(Clone, Copy, Debug)]
 pub struct SurvivalStatus {
@@ -372,10 +376,12 @@ impl NativeEpisodeTerminal {
         self.deployed_elimination_player_side == recovered.deployed_elimination_player_side &&
         self.survival.as_ref().map(|v| (
             v.objective.defending_side, v.objective.protected_ship_id,
-            v.objective.seconds, v.deadline_tick,
+            v.objective.seconds, v.objective.failure_damage,
+            v.objective.end_when_defenders_eliminated, v.deadline_tick,
         )) == recovered.survival.as_ref().map(|v| (
             v.objective.defending_side, v.objective.protected_ship_id,
-            v.objective.seconds, v.deadline_tick,
+            v.objective.seconds, v.objective.failure_damage,
+            v.objective.end_when_defenders_eliminated, v.deadline_tick,
         )) &&
         self.demolition.as_ref().map(|v| (
             v.objective.attacking_side, v.objective.target_map_object_id,
@@ -901,7 +907,9 @@ impl NativeEpisodeTerminal {
             // *deployed* mobile defender has been killed. Treat reserve
             // identity as authoritative, exactly as demolition and escort
             // already do, instead of ending a multi-wave defense early.
-            let defenders_eliminated = defenders_dead &&
+            // Pluto IV's source ends only on its HumanTarget damage check or
+            // clock; the human fleet's elimination does not close that Level.
+            let defenders_eliminated = objective.end_when_defenders_eliminated && defenders_dead &&
                 !world.has_reserved_future_ships_on_side(objective.defending_side);
             let winner = if target_dead || target_damage_limit_reached || defenders_eliminated {
                 attacker_side
