@@ -7047,27 +7047,17 @@ def _poca_minibatch_team_groups(cache):
     maximum = int(counts.max())
     if not 0<maximum<=len(group.fields[0]):
         return None
-    # Each member is a pool row, and each focal row has its own identity.
-    # Teams therefore contain at most maximum+1 eligible focal samples.
-    # Repeated observations without the same entire team cannot join them.
-    keys = np.full((size,maximum+1),-1,dtype=np.int64)
-    keys[:,0] = group.focal_ids
+    # Use the same exact-team identity and admission rules as the critic
+    # itself. The update-wide focal identities are already row indices.
+    groups = []
     for i,position in enumerate(group.fields[0][:maximum]):
         rows = np.flatnonzero(counts>i)
         ids = position.lookup[rows]
         if (ids<0).any():
             return None
-        keys[rows,i+1] = ids
-    keys.sort(axis=1)
-    packed = keys.view(np.dtype((np.void,keys.shape[1]*keys.itemsize))).reshape(-1)
-    _,inverse = np.unique(packed,return_inverse=True)
-    inverse = inverse.reshape(-1)
-    groups = int(inverse.max())+1
-    # Match the existing critic reuse admission: don't alter the batching
-    # strategy for workloads without substantial reusable team values.
-    if size-groups<max(32,(size+3)//4):
-        return None
-    return inverse,groups
+        groups.append((rows,ids))
+    plan = _poca_unique_team_rows(size,groups)
+    return None if plan is None else (plan[1],len(plan[0]))
 
 
 def _poca_shuffle_team_minibatches(order, used, team_groups):

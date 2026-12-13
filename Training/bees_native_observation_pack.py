@@ -6,6 +6,7 @@ both passes. Compile trusted, versioned source once in a private directory;
 no installed runtime or shared cache is modified.
 """
 from functools import lru_cache
+from math import prod
 import threading
 import ctypes as ct
 import os
@@ -1328,7 +1329,7 @@ def compact_block_gatherer(pools, owners, rows, ids, offsets):
 
 def _graph_scratch(scratch,key,shape,dtype):
     storage=scratch.get(key)
-    size=int(np.prod(shape))
+    size=prod(shape)
     if storage is None or storage.size<size or storage.dtype!=np.dtype(dtype):
         storage=np.empty(max(1,1 << max(0,(size-1).bit_length())),dtype=dtype)
         scratch[key]=storage
@@ -1390,7 +1391,7 @@ def _graph_destinations(families,batch,quantum,attention,meta,fixed_shapes,
             segments.append((f,1 << (min(slots,capacities[f])-1).bit_length()))
     fixed_dest=_graph_scratch(scratch,"fixed_dest",(3,2),np.int64)
     for f,shape in enumerate(fixed_shapes):
-        width=int(np.prod(shape))
+        width=prod(shape)
         fixed_dest[f]=(feature_size,width)
         feature_size+=batch*width
     mask_size=0
@@ -1418,7 +1419,9 @@ def prepare_mapped_graph_parts(parts, *, width, families, ranges, batch, quantum
     from bees_arena_shared_actions import IndexedObservationRow
     counts_list=[]
     encodings_list=[]
-    for a in parts:
+    sources=(_PTR*len(parts))()
+    positions=(_PTR*len(parts))()
+    for i,a in enumerate(parts):
         if isinstance(a,IndexedObservationRow):
             pos,val = a.positions,a.values
             if (pos.ndim!=1 or pos.dtype!=np.uint16 or val.dtype!=np.float32
@@ -1427,19 +1430,23 @@ def prepare_mapped_graph_parts(parts, *, width, families, ranges, batch, quantum
                 return None
             counts_list.append(1)
             encodings_list.append(len(pos))
+            sources[i]=val.ctypes.data
+            positions[i]=pos.ctypes.data
             continue
         if (not isinstance(a,np.ndarray) or not a.flags.c_contiguous
                 or not a.flags.aligned or not len(a)):
             return None
+        address=a.ctypes.data
         if a.dtype==np.float32 and a.ndim==2 and a.shape[1]==width:
             counts_list.append(len(a))
             encodings_list.append(-1)
-        elif (a.dtype==np.uint8 and a.ndim==1 and a.ctypes.data%4==0
+        elif (a.dtype==np.uint8 and a.ndim==1 and address%4==0
               and 36<=len(a)<width*4 and (len(a)-36)%128==0):
             counts_list.append(1)
             encodings_list.append((len(a)-36)//128)
         else:
             return None
+        sources[i]=address
     n=sum(counts_list)
     nf=len(families)
     if (not 0<n<=batch or (exact and (n!=batch or attention or layout_selector is not None))
@@ -1457,10 +1464,6 @@ def prepare_mapped_graph_parts(parts, *, width, families, ranges, batch, quantum
     encodings=_graph_scratch(scratch,"mapped_encodings",(len(parts),),np.int64)
     encodings[:]=encodings_list
     lookups=_graph_scratch(scratch,"mapped_lookups",(n,(width+31)//32),np.int16)
-    sources=(_PTR*len(parts))(*((part.values if isinstance(part,IndexedObservationRow) else part).ctypes.data
-                               for part in parts))
-    positions=(_PTR*len(parts))(*(part.positions.ctypes.data if isinstance(part,IndexedObservationRow) else 0
-                                 for part in parts))
     meta=_graph_scratch(scratch,"meta",(nf,2),np.int64)
     masks=_graph_scratch(scratch,"dense_masks",(n,nf),np.uint64)
     if not native.dense_graph_scan(sources,positions,counts.ctypes.data,encodings.ctypes.data,
