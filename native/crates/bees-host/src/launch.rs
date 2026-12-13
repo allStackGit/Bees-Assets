@@ -887,6 +887,10 @@ struct RunConfig {
     /// profile at launch; mission packages contain no endpoint or identity.
     #[serde(default)]
     campaign_hivemind_profile: bool,
+    /// Original campaign mission identity retained by scene authoring and
+    /// publication. Gameplay derives its mechanics from the validated Level.
+    #[serde(default)]
+    source_campaign_mission_id: Option<u8>,
     #[serde(default)]
     imported_freeplay_fleet: Option<ImportedFreeplayTracking>,
     /// Legacy Unity-exported Stage assets. Omit both when native_stage is
@@ -14853,6 +14857,11 @@ fn run_battle(
     let mut fish_tank_unlock_path = mission.and_then(|mission| mission.fish_tank_unlock_path);
     let config_bytes = fs::read(config_path)?;
     let mut config: RunConfig = serde_json::from_slice(&config_bytes)?;
+    if config.source_campaign_mission_id.is_some_and(|mission_id| mission_id >= 12) {
+        return Err(invalid(
+            "source_campaign_mission_id must identify one of the twelve original missions",
+        ).into());
+    }
     if config.campaign_hivemind_profile {
         let profile = mission.and_then(|mission| mission.campaign_hivemind)
             .ok_or_else(|| invalid(
