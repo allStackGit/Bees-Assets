@@ -38,6 +38,7 @@ def atomic_write_text(
     value: str,
     *,
     encoding: str = "utf-8",
+    retry_delays: Sequence[float] = ATOMIC_REPLACE_RETRY_DELAYS,
 ) -> None:
     """Atomically publish text while tolerating brief Windows sharing violations."""
     path = path.expanduser().resolve()
@@ -47,7 +48,7 @@ def atomic_write_text(
     )
     try:
         temporary.write_text(value, encoding=encoding)
-        for attempt in range(len(ATOMIC_REPLACE_RETRY_DELAYS) + 1):
+        for attempt in range(len(retry_delays) + 1):
             try:
                 os.replace(temporary, path)
                 return
@@ -58,9 +59,9 @@ def atomic_write_text(
                     or getattr(exc, "errno", None)
                     in (errno.EACCES, errno.EPERM, errno.EBUSY)
                 )
-                if not transient or attempt >= len(ATOMIC_REPLACE_RETRY_DELAYS):
+                if not transient or attempt >= len(retry_delays):
                     raise
-                time.sleep(ATOMIC_REPLACE_RETRY_DELAYS[attempt])
+                time.sleep(retry_delays[attempt])
     finally:
         try:
             temporary.unlink()
