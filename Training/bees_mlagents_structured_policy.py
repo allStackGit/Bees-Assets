@@ -2172,6 +2172,24 @@ def _bucket_linear(values, weight, bias=None):
     return _linear_gemm_output(torch.nn.functional.linear(x,weight,bias),values,rows)
 
 
+def learner_bmm(left, right):
+    """Stabilize batch counts for remaining native attention matmuls."""
+    batch = left.shape[0]
+    extra = _gemm_row_padding(batch) if _rocm_learner_gemm(left) else 0
+    if not extra:
+        return torch.bmm(left, right)
+
+    def pad(value):
+        # Retain the original transpose layout for contiguous Q/K/V
+        # operands so padding does not also change GEMM orientation.
+        if not value.is_contiguous() and value.transpose(1,2).is_contiguous():
+            return torch.nn.functional.pad(
+                value.transpose(1,2),(0,0,0,0,0,extra)).transpose(1,2)
+        return torch.nn.functional.pad(value,(0,0,0,0,0,extra))
+
+    return torch.bmm(pad(left),pad(right))[:batch]
+
+
 def learner_linear(values, weight, bias=None, *, keep_bf16=False):
     """Use low-latency FP32 inference or native BF16 aligned learner work.
 
@@ -2349,7 +2367,10 @@ class _LearnerMLP(nn.Sequential):
                 return self[3](output.float())
             return _learner_sequence(self, values)
         if _rocm_learner_gemm(values):
-            return _learner_sequence(self, values)
+            # _mlp constructs only row-local linear/LeakyReLU layers.
+            # Reuse one padded input on the ordinary FP32/no-grad path.
+            x, rows = _linear_gemm_input(values)
+            return _linear_gemm_output(super().forward(x), values, rows)
         return super().forward(values)
 
 
@@ -2515,7 +2536,7 @@ def _attention_weighted_sum(entities, weights):
     # multiplication combines the multiply and reduction without writing
     # an entity-sized intermediate to device memory.
     if entities.device.type == "cuda" and not torch.onnx.is_in_onnx_export():
-        return torch.bmm(weights.unsqueeze(1), entities).squeeze(1)
+        return learner_bmm(weights.unsqueeze(1), entities).squeeze(1)
     return torch.sum(entities * weights.unsqueeze(2), dim=1)
 
 
@@ -2563,7 +2584,7 @@ class _MaskedAttentionPool(nn.Module):
         q = q.unsqueeze(1)
         if q.device.type == "cuda" and not torch.onnx.is_in_onnx_export():
             # No [batch, slots, attention_width] product temporary.
-            scores = torch.bmm(q, k.transpose(1, 2)).squeeze(1) / self.scale
+            scores = learner_bmm(q, k.transpose(1, 2)).squeeze(1) / self.scale
         else:
             scores = torch.sum(q * k, dim=2) / self.scale
         return _fixed_masked_pool(entities, scores, presence)
