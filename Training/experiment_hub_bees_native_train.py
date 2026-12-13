@@ -2103,7 +2103,7 @@ def main():
     for key in ("BEES_LEARNER_GPU_LOCK","BEES_SECONDARY_LEARNER_GPU_LOCK",
                 "BEES_SECONDARY_LEARNER_SHARE","BEES_PRIMARY_INFERENCE_GPU_LOCK",
                 "BEES_LOCAL_INFERENCE_OVERFLOW","BEES_LOCAL_INFERENCE_ROUTE",
-                "BEES_LOCAL_INFERENCE_PRIORITY_LOCK"):
+                "BEES_LOCAL_INFERENCE_PRIORITY_LOCK","BEES_INFERENCE_GPU_LOCK"):
         child_env.pop(key,None)
     capacity_lock = root/"capacity-trial.lock"
     if native_wan:
@@ -2242,7 +2242,7 @@ def main():
             poll_evaluation(False)
 
     child=None
-    inference_owners=[]
+    inference_owner=None
     inference_directory=None
     capacity_handle=None
     capacity_shared=False
@@ -2303,16 +2303,16 @@ def main():
         return True
 
     def close_local_inference():
-        nonlocal inference_directory
-        for owner in inference_owners:
-            if owner.poll() is None:
-                owner.terminate()
+        nonlocal inference_directory,inference_owner
+        if inference_owner is not None:
+            if inference_owner.poll() is None:
+                inference_owner.terminate()
                 try:
-                    owner.wait(timeout=10)
+                    inference_owner.wait(timeout=10)
                 except subprocess.TimeoutExpired:
-                    owner.kill()
-                    owner.wait(timeout=10)
-        inference_owners.clear()
+                    inference_owner.kill()
+                    inference_owner.wait(timeout=10)
+            inference_owner=None
         if inference_directory is not None:
             inference_directory.cleanup()
             inference_directory=None
@@ -2420,7 +2420,7 @@ def main():
         if not actor_script.is_file():
             raise ValueError("Frozen Bees runtime lacks the isolated actor.")
         cpu_budget=job["cpu_quota"]
-        nonlocal inference_directory, local_arenas_per_process
+        nonlocal inference_directory,inference_owner,local_arenas_per_process
         actor_device=job["device"] if job.get("inference_device") in ("learner","separate") else "cpu"
         shared_gpu = actor_device == "cuda" and (collectors > 1 or dual_enabled)
         threads=1 if actor_device=="cuda" else min(64,max(1,cpu_budget//(2*collectors)))
@@ -2430,34 +2430,26 @@ def main():
             inference_directory=tempfile.TemporaryDirectory(prefix="bees-infer-",dir="/tmp")
             directory=Path(inference_directory.name)/"primary"
 
-            def launch_owner(directory, selector, metric_file):
-                directory.mkdir(mode=0o700)
-                with (directory/"key").open("xb") as secret:
-                    os.chmod(secret.name,0o600)
-                    secret.write(secrets.token_bytes(32))
-                owner_env=child_env.copy()
-                for key in ("BEES_LEARNER_GPU_LOCK","BEES_SECONDARY_LEARNER_GPU_LOCK",
-                            "BEES_SECONDARY_LEARNER_SHARE","BEES_PRIMARY_INFERENCE_GPU_LOCK"):
-                    owner_env.pop(key,None)
-                owner_env.update(selector)
-                owner_env.update({"OMP_NUM_THREADS":"1","MKL_NUM_THREADS":"1",
-                                  "OPENBLAS_NUM_THREADS":"1","BEES_HUB_EVAL_THREADS":"1",
-                                  "BEES_LOCAL_INFERENCE_METRICS_PATH":str(root/metric_file)})
-                owner=_launch_logged(root/(metric_file.removesuffix(".json")+".log"),[sys.executable,"-B",
-                    str(training_script.with_name("bees_wan_actor_worker.py")),
-                    "--local-inference-owner",str(directory)],env=owner_env,
-                    cwd=str(directory),start_new_session=True)
-                inference_owners.append(owner)
-                deadline=time.monotonic()+90
-                while not (directory/"inference.sock").exists():
-                    if owner.poll() is not None or time.monotonic()>=deadline:
-                        raise RuntimeError("Shared Bees GPU inference owner failed to start.")
-                    if stopped or observe_stop_marker():
-                        return False
-                    time.sleep(0.1)
-                return True
-            if not launch_owner(directory,collector_gpu_env,"inference-live.json"):
-                return
+            directory.mkdir(mode=0o700)
+            with (directory/"key").open("xb") as secret:
+                os.chmod(secret.name,0o600)
+                secret.write(secrets.token_bytes(32))
+            owner_env=child_env.copy()
+            owner_env.update(collector_gpu_env)
+            owner_env.update({"OMP_NUM_THREADS":"1","MKL_NUM_THREADS":"1",
+                              "OPENBLAS_NUM_THREADS":"1","BEES_HUB_EVAL_THREADS":"1",
+                              "BEES_LOCAL_INFERENCE_METRICS_PATH":str(root/"inference-live.json")})
+            inference_owner=_launch_logged(root/"inference-live.log",[sys.executable,"-B",
+                str(training_script.with_name("bees_wan_actor_worker.py")),
+                "--local-inference-owner",str(directory)],env=owner_env,
+                cwd=str(directory),start_new_session=True)
+            deadline=time.monotonic()+90
+            while not (directory/"inference.sock").exists():
+                if inference_owner.poll() is not None or time.monotonic()>=deadline:
+                    raise RuntimeError("Shared Bees GPU inference owner failed to start.")
+                if stopped or observe_stop_marker():
+                    return
+                time.sleep(0.1)
             actor_device="cpu"
         elif shared_gpu:
             # Density trials replace only the collectors/players. Keep
@@ -2749,8 +2741,10 @@ def main():
                 state.update(planned_targets=None,transition_started=None)
                 return
             state.update(planned_targets=planned,transition_started=now,
-                         baseline=None,peak_ratio=0.0,peak_vram=0.0,trial_started=None,
+                         baseline=None,peak_ratio=0.0,peak_vram=0.0,
                          bootstrap_sample=None)
+            if state["bootstrap_done"]:
+                state["trial_started"]=None
             state.pop("bootstrap_backlog_at",None)
             log(f"[Bees adaptive collectors] {count}->{total} environments: {reason}",flush=True)
             advance_transition(emergency=emergency)
@@ -2763,7 +2757,7 @@ def main():
                 and now-state["last_resize"]>=15):
             set_count(max(collectors,count*3//4),"memory headroom",emergency=True)
             state.update(restore_count=None,probe_started=None,best_rate=None,best_count=None,settled=False,
-                         direction=1,rates={},reason="RAM headroom",
+                         direction=1,rates={},reason="RAM headroom",trial_started=None,
                          bootstrap_sample=None,bootstrap_rates={},bootstrap_rate_windows={},bootstrap_finished=False,
                          bootstrap_done=False,supply_qualified=False)
             return
@@ -2784,7 +2778,7 @@ def main():
                 return
         if safety_only:
             # Wake the existing population trial scheduler, without resizing
-            # outside its shared lock or interrupting a GPU placement trial.
+            # outside its shared lock.
             if state["settled"] and now>=state["deadline"] and memory_retry_ready():
                 state["retry_at"]=now
             return
@@ -2884,11 +2878,13 @@ def main():
             timed_out=now-state["trial_started"]>=900
             delivered=[sample.get("accepted_steps_total" if pool_enabled else
                                   "broker_ppo_delivered_steps_total") for sample in samples]
-            if any(type(x) is not int or x<0 for x in delivered):
+            if not timed_out and any(type(x) is not int or x<0 for x in delivered):
                 state["bootstrap_sample"]=None
                 state.pop("bootstrap_backlog_at",None)
                 return
-            if pool_enabled:
+            if timed_out:
+                pressure=True
+            elif pool_enabled:
                 # A full decoded handoff window plus at least a PPO-scale
                 # reservoir is evidence of supply exceeding consumption,
                 # long before memory pressure appears. These are broker-wide
@@ -2936,7 +2932,7 @@ def main():
                         set_count(best,"retain measured supply baseline before optimizer search")
                     if local_qualified:
                         state.update(settled=True,best_count=best,best_rate=None,
-                                     retry_at=now+300,reason="measured local supply optimum")
+                                     retry_at=now+1800,reason="measured local supply optimum")
                 log("[Bees adaptive collectors] supply screen complete; "+
                     ("retain independent supply optimum." if local_qualified else
                      "switch to optimizer throughput objective."),flush=True)
@@ -3045,7 +3041,6 @@ def main():
             inference_sample=None
         if state["baseline"] is None:
             state["baseline"]=(sample,now,usage,accepted,stamp,inference_sample)
-            state["trial_started"]=now
             return
         previous,wall_start,cpu,previous_accepted,previous_stamp,previous_inference=state["baseline"]
         elapsed=sample[0]-previous[0]
@@ -3111,7 +3106,7 @@ def main():
         state.update(best_rate=rates[best_count],best_count=best_count,trial_started=None)
         if candidate:
             # Reuse a measured winner only while this exclusive round still
-            # owns the same curriculum, topology and GPU route. Yield after
+            # owns the same curriculum and topology. Yield after
             # a bounded number of gains so remote coordinates get a turn.
             if best_count==count and peak_vram<0.90:
                 following,direction=next_population_probe(
@@ -3358,10 +3353,11 @@ def main():
                 return False
             density=local_arenas_per_process
             arenas=incumbent*density
-            # A new workload/population needs new evidence. Do not
-            # repeat a previously rejected layout at the same operating point.
-            context=(topology[0],arenas)
-            if trial.get("layout_context")!=context:
+            # A density change replaces every local Unity player. Do not
+            # repeat rejected layouts just because population tuning changed
+            # the arena count. Reconsider when the curriculum changes.
+            context=topology[0]
+            if trial.get("layout_context")!=context or "measured" not in trial:
                 trial.update(layout_context=context,measured=set(),rates={})
             if sum(int(path.read_text()) for path in adaptive_targets)!=incumbent:
                 return False
@@ -3379,7 +3375,7 @@ def main():
             candidate,count=options[0]
             if not acquire_capacity_trial():
                 return False
-            trial.update(attempted=True,phase="baseline",context=topology[:2],
+            trial.update(attempted=True,phase="baseline",context=topology[:2],rates={},
                 started=now,sample=None,ready_since=None,pressure_since=None,incumbent_density=density,
                 incumbent_count=incumbent,candidate_density=candidate,
                 candidate_count=count,changed=False,reason="measuring equal-arena incumbent")
@@ -3564,7 +3560,8 @@ def main():
             roots=[(os.getpid(),"supervisor")]
             if child is not None:
                 roots.append((child.pid,"learner"))
-            roots.extend((owner.pid,"inference") for owner in inference_owners)
+            if inference_owner is not None:
+                roots.append((inference_owner.pid,"inference"))
             roots.extend((proc.pid,"collector") for proc,_,_ in local_workers if proc is not None)
 
             def sample_process(proc, role):
@@ -3932,16 +3929,11 @@ def main():
             if not stopped:
                 observe_stop_marker()
                 if not stopped:
-                    for index, owner in enumerate(inference_owners):
-                        status = owner.poll()
-                        if status is not None:
-                            role = "primary" if index == 0 else "overflow"
-                            # Emit the causal exit before cooperative learner
-                            # checkpoint/export cleanup can flood the log.
-                            message = (f"Shared Bees GPU inference owner {role} "
-                                       f"(pid={owner.pid}, returncode={status}) exited before the learner.")
-                            log("[Bees native Hub] " + message, file=sys.stderr, flush=True)
-                            raise RuntimeError(message)
+                    if inference_owner is not None and inference_owner.poll() is not None:
+                        message=(f"Shared Bees GPU inference owner (pid={inference_owner.pid}, "
+                                 f"returncode={inference_owner.returncode}) exited before the learner.")
+                        log("[Bees native Hub] "+message,file=sys.stderr,flush=True)
+                        raise RuntimeError(message)
                     for process, _, _ in local_workers:
                         if process is not None and process.poll() is not None:
                             if density_trial["phase"]=="candidate":
