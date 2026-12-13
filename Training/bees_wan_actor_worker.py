@@ -4704,6 +4704,7 @@ class BrokerClient:
             elif not hasattr(local,"encoding"):
                 local.encoding = UploadEncoding()
         cached = getattr(local,"encoded_cohort",None)
+        sample_codec = None
         if cached is not None and cached[0] is payload:
             body,raw,size,encode_seconds,codec,compress_seconds,numeric = cached[1:]
         else:
@@ -4779,6 +4780,7 @@ class BrokerClient:
                             wan.MAX_COMPRESSED_PAYLOAD_BYTES,self.timeout,
                             backlogged=getattr(local,"transport_backlog",False),allow_probe=probe,
                             owner=local.tuning_probe_owner))
+                sample_codec = codec
                 compress_started = time.perf_counter()
                 body = compress_trajectory_parts(serialized,codec)
                 if len(body)>wan.MAX_COMPRESSED_PAYLOAD_BYTES:
@@ -4880,17 +4882,20 @@ class BrokerClient:
             if not self._local_shared_trajectory_upload:
                 if codec is not None:
                     request_seconds = time.perf_counter()-started
-                    steps = _trajectory_step_count(payload["trajectories"])
+                    # Retries omit failed request time, and fallback encodings
+                    # include another codec's work. Neither is a comparable
+                    # tuning sample. Still release the exploration on ack.
+                    sample_steps = (_trajectory_step_count(payload["trajectories"])
+                        if sample_codec == codec and not getattr(local,"needs_credit",False)
+                        and upload_headers.get("X-Bees-Upload-Pressure")!="1" else 0)
                     with self._encoding_lock:
                         def observe(encoding, _):
                             encoding.observe_codec(codec,size,len(body),compress_seconds,
-                                request_seconds,upload_headers,steps=steps,
-                                backlogged=(getattr(local,"transport_backlog",False)
-                                    and not getattr(local,"needs_credit",False)
-                                    and upload_headers.get("X-Bees-Upload-Pressure")!="1"),
+                                request_seconds,upload_headers,steps=sample_steps,
+                                backlogged=getattr(local,"transport_backlog",False),
                                 owner=local.tuning_probe_owner)
-                            if steps:
-                                encoding.observe_batch(steps,request_seconds,upload_headers)
+                            if sample_steps:
+                                encoding.observe_batch(sample_steps,request_seconds,upload_headers)
                         self._network_tuning(local.encoding,observe)
                     local.needs_credit = upload_headers.get("X-Bees-Upload-Pressure")=="1"
                     self._admission_pressure = local.needs_credit
@@ -7521,14 +7526,15 @@ class ActorSession:
                                    if local_frames else
                                    min(0.05,max(0.005,recent_upload_seconds*0.5)))
                 target_steps = 1024 if local_frames else 512
-                measured = getattr(self.client._upload_connections,"encoding",None)
                 network_batch = self.client._network_direct_receive and not local_frames
                 backlogged = (network_batch and not self.client._admission_pressure and
                               self._upload_queue.qsize()>=max(1,self._active_upload_workers))
-                if network_batch and measured is not None:
+                if network_batch:
                     with self.client._encoding_lock:
-                        target_steps = measured.batch_steps
-                        coalesce_window = min(0.05,max(0.005,measured.batch_rtt))
+                        measured = self.client._network_encoding
+                        if measured is not None:
+                            target_steps = measured.batch_steps
+                            coalesce_window = min(0.05,max(0.005,measured.batch_rtt))
                 if backlogged:
                     # Drain already queued compatible cohorts up to the
                     # existing hard bound; never wait to manufacture a backlog.
