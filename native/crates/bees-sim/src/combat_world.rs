@@ -5662,6 +5662,10 @@ impl CombatWorld {
             .ok_or(CombatWorldError::UnknownProjectile)?;
         let target_index = *self.ship_by_id.get(&target_id)
             .ok_or(CombatWorldError::UnknownShip)?;
+        // These contacts were captured while both colliders were active.
+        // A prior projectile in this same ordered batch may since have
+        // killed the target; Unity's basic Projectile.ShipCollision still
+        // consumes that queued entry, so do not discard it on retirement.
         if !self.physics.projectiles()[shot_index].active ||
             !self.physics.ships()[target_index].active {
             return Err(CombatWorldError::Reservation(ReservationError::TargetUnavailable));
@@ -6184,7 +6188,8 @@ impl CombatWorld {
             return Ok(());
         };
         if !self.physics.projectiles()[shot_index].active ||
-            !self.physics.ships()[ship_index].active {
+            (!self.physics.ships()[ship_index].active &&
+                !self.ships[ship_index].vitals.is_dead()) {
             return Ok(());
         }
 
