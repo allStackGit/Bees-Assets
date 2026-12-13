@@ -41,7 +41,7 @@ fn geometry(slots: &[Placement]) -> (Vec2, f32, f32) {
 }
 
 fn place_at_center(radius: f32, occupied: &[(Vec2, f32)],
-                   obstacles: &[ObstacleBody], min: Vec2, max: Vec2) -> Option<Vec2> {
+                   obstacles: &[ObstacleBody], min: Vec2, max: Vec2) -> Vec2 {
     let clear = |candidate: Vec2| {
         let separation = radius + 22.0;
         candidate.x - radius >= min.x && candidate.x + radius <= max.x &&
@@ -62,27 +62,16 @@ fn place_at_center(radius: f32, occupied: &[(Vec2, f32)],
                 if x.abs().max(y.abs()) != ring { continue; }
                 let candidate = TITANIA_II_CENTER +
                     Vec2::new(x as f32 * 24.0, y as f32 * 24.0);
-                if clear(candidate) { return Some(candidate); }
+                if clear(candidate) { return candidate; }
             }
         }
     }
-    // The original Stage then tries the lower central deployment lane,
-    // followed by progressively larger 8-unit rings around that lane.
-    // Crowded but playable Titania scenes must not fail construction merely
-    // because the first ring search was occupied.
+    // Unity FindTitania2HumanSquadPlacement logs a warning and returns this
+    // lower central lane after exhausting its 24-unit rings. Preserve that
+    // source fallback even when its circle overlaps an obstacle or the map
+    // edge; the source still deploys the squad there.
     let lower = TITANIA_II_CENTER + Vec2::new(0.0, -(22.0 + radius));
-    if clear(lower) { return Some(lower); }
-    for ring in 1i32..=32 {
-        for x in -ring..=ring {
-            for y in -ring..=ring {
-                if x.abs().max(y.abs()) != ring { continue; }
-                let candidate = lower + Vec2::new(x as f32 * 8.0, y as f32 * 8.0);
-                if clear(candidate) { return Some(candidate); }
-            }
-        }
-    }
-    // A scene that has no physically clear destination remains unchanged.
-    None
+    lower
 }
 
 /// Resolve immutable authored obstacle bodies using the same source prefabs
@@ -368,8 +357,7 @@ impl<A> NativeAuthoredLevel<NativePolicyOnlyMetadata, A> {
                 return Err("Titania II fleet size is nonfinite");
             }
             let chosen = place_at_center(radius, &occupied, &obstacles,
-                bounds.min, bounds.max)
-                .ok_or("Titania II cannot place player fleet inside the physical map")?;
+                bounds.min, bounds.max);
             for slot in &mut slots {
                 slot.position = chosen + slot.position - formation_center;
                 if !slot.position.is_finite() {
