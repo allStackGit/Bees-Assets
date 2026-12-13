@@ -2381,6 +2381,8 @@ def main():
             capture_stats.get("dynamic_policy_learner_decision_rows", 0),
         "dynamic_policy_peak_live_agents":
             capture_stats.get("dynamic_policy_peak_live_agents", 0),
+        "dynamic_observation_history_refs_pruned":
+            capture_stats.get("dynamic_observation_history_refs_pruned", 0),
         "dynamic_group_action_cache_reuses":
             capture_stats.get("dynamic_group_action_cache_reuses", 0),
         "dynamic_next_group_cache_builds":
