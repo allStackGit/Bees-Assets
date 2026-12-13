@@ -495,6 +495,111 @@ def source_campaign_hivemind_ready(run: dict) -> bool:
             network.get("reconnect_game_id") is None)
 
 
+def source_authored_campaign_mission(scene: dict, run: dict,
+                                     story: str | None) -> None:
+    """Move native source-level story mechanics into the campaign Level."""
+    mission_id = run.get("source_campaign_mission_id")
+    if mission_id is None:
+        return
+    if (type(mission_id) is not int or not 0 <= mission_id < 12 or
+            run["levels"][0].get("level_id") != mission_id + 1 or
+            scene.get("level_name") !=
+                load_original_campaign_catalog()[mission_id]["name"]):
+        raise ValueError("native campaign run and scene have mismatched source mission identities")
+    if story is None:
+        return
+    if story != ORIGINAL_CAMPAIGN_STORIES[mission_id]:
+        raise ValueError("native campaign source mission does not match its original story")
+    native = scene.get("mission")
+    if native is None:
+        return
+    if not isinstance(native, dict):
+        raise ValueError("native source campaign mission mechanics are malformed")
+    level = run["levels"][0]
+    mechanics = copy.deepcopy(native)
+    mechanics.pop("campaign_dialogue", None)
+    mechanics.pop("target_ship", None)
+
+    waves = mechanics.get("reinforcements")
+    if waves is not None:
+        if not isinstance(waves, list):
+            raise ValueError("native source campaign reinforcements are malformed")
+        normalized_waves = []
+        for wave in waves:
+            if not isinstance(wave, dict) or not isinstance(wave.get("activation"), dict):
+                raise ValueError("native source campaign wave activation is malformed")
+            activation = wave["activation"]
+            if len(activation) != 1:
+                raise ValueError("native source campaign wave activation must have one trigger")
+            if "OnCampaignCue" in activation:
+                normalized = {"on_campaign_cue": activation["OnCampaignCue"]}
+            elif "AfterSeconds" in activation:
+                normalized = {"after_seconds": activation["AfterSeconds"]}
+            else:
+                raise ValueError("native source campaign wave has an unsupported trigger")
+            normalized.update({key: copy.deepcopy(value) for key, value in wave.items()
+                               if key != "activation"})
+            # The native scene schema carries both selectors as arrays;
+            # the campaign Level contract uses exactly one selector.
+            if (normalized.get("squad_item_ids") == [] and
+                    normalized.get("saved_squad_ids")):
+                normalized.pop("squad_item_ids")
+            if (normalized.get("saved_squad_ids") == [] and
+                    normalized.get("squad_item_ids")):
+                normalized.pop("saved_squad_ids")
+            if (normalized.get("squad_item_ids") == [] and
+                    normalized.get("saved_squad_ids") == []):
+                normalized.pop("saved_squad_ids")
+            normalized_waves.append(normalized)
+        mechanics["reinforcements"] = normalized_waves
+
+    queues = mechanics.get("scripted_queues")
+    if queues is not None:
+        if not isinstance(queues, list):
+            raise ValueError("native source campaign command queues are malformed")
+        normalized_queues = []
+        for queue in queues:
+            if not isinstance(queue, dict) or not isinstance(queue.get("orders"), list):
+                raise ValueError("native source campaign command queue is malformed")
+            source_activation = queue.get("activation")
+            if source_activation == "Immediate":
+                activation = {"kind": "immediate"}
+            elif isinstance(source_activation, dict) and len(source_activation) == 1:
+                if "OnCampaignCue" in source_activation:
+                    activation = {"kind": "on_campaign_cue",
+                                  "cue": source_activation["OnCampaignCue"]}
+                elif "AfterSeconds" in source_activation:
+                    activation = {"kind": "after_seconds",
+                                  "seconds": source_activation["AfterSeconds"]}
+                else:
+                    raise ValueError("native source campaign queue has an unsupported trigger")
+            else:
+                raise ValueError("native source campaign queue activation is malformed")
+            orders = []
+            for order in queue["orders"]:
+                if not isinstance(order, dict) or len(order) != 1:
+                    raise ValueError("native source campaign order must have one action")
+                name, fields = next(iter(order.items()))
+                if not isinstance(name, str) or not isinstance(fields, dict):
+                    raise ValueError("native source campaign order is malformed")
+                kind = re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower()
+                orders.append({"kind": kind, **copy.deepcopy(fields)})
+            normalized_queues.append({
+                **{key: copy.deepcopy(value) for key, value in queue.items()
+                   if key not in ("activation", "orders")},
+                "activation": activation,
+                "orders": orders,
+            })
+        mechanics["scripted_queues"] = normalized_queues
+
+    for key, value in mechanics.items():
+        if key in level and level[key] != value:
+            raise ValueError(f"source campaign scene and run disagree on {key}")
+        level[key] = value
+    # Mission mechanics now have one owner: the packaged campaign Level.
+    scene.pop("mission", None)
+
+
 def input_mission(run_path: Path, player_side: int,
                   story: str | None = None,
                   require_career_fleet: bool = True) -> tuple[dict, dict, dict]:
@@ -539,6 +644,7 @@ def input_mission(run_path: Path, player_side: int,
         # replay the full physical fleet, not only its two template hulls.
         # No separate ship stats, combat simulation or roster interpreter.
         scene, run, _ = materialize_native_fleet_layout(scene, run)
+    source_authored_campaign_mission(scene, run, story)
     # The original Fish Tank has no player. Both factions receive real
     # HiveMind requests through the same command owner as ordinary play.
     if spectator:

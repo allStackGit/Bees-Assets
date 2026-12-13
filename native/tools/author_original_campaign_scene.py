@@ -604,9 +604,9 @@ def attach_source_campaign_context(scene: dict, mission: dict,
                 "player_side": source_context["human_side"],
                 "center": [-512.0, 0.0],
                 "half_extents": [25.0, 128.0],
-                "activation_radius": 80.0,
-                "layer": 0,
-                "requires_player_activation": True,
+                "layer": 20,
+                "retreat_on_exit": True,
+                "requires_player_activation": False,
             }
         elif mission["id"] == 7:
             center, half_extents, activation_radius = \
@@ -1345,6 +1345,12 @@ def write_playable_run(output: Path, source_run: Path, scene_path: Path,
     ).encode("utf-8")).hexdigest()[:12]
     run_id = f"unity-campaign-{mission_id}-{seed}-{scene_digest}"
     run["run_id"] = run_id
+    run["source_campaign_mission_id"] = mission_id
+    # Later original campaign missions hand source HiveMind squads to the
+    # authenticated campaign profile. Pluto I's opening physical encounter
+    # is fully authored in its scene and does not use that controller.
+    if mission_id > 0:
+        run["campaign_hivemind_profile"] = True
     run["stage_name"] = stage_name
     run["native_stage"] = {}
     run["fragment_spawn"] = {
