@@ -26,6 +26,11 @@ pub(super) struct UnityLibraryProgress {
     pub bee_campaign_wins: u32,
     #[serde(default)]
     pub bee_challenge_wins: u32,
+    /// Preserve the legacy Unity profile field even though current Unity
+    /// gameplay no longer reads it. A native migration must not discard
+    /// persisted profile data merely because the source stopped consuming it.
+    #[serde(default)]
+    pub hivemind_mined_tsv: u32,
     pub freeplay_bee_wins: u32,
     pub freeplay_human_wins: u32,
     pub fish_tank_bee_wins: u32,
@@ -85,6 +90,8 @@ struct SourceProfile {
     bee_campaign_wins: u32,
     #[serde(default)]
     bee_challenge_wins: u32,
+    #[serde(default, rename = "HivemindMinedTSV")]
+    hivemind_mined_tsv: u32,
     #[serde(default)]
     bee_free_play_wins: u32,
     #[serde(default)]
@@ -328,6 +335,7 @@ impl UnityLibraryProgress {
             bee_challenge_level: input.bee_challenge_level,
             bee_campaign_wins: input.bee_campaign_wins,
             bee_challenge_wins: input.bee_challenge_wins,
+            hivemind_mined_tsv: input.hivemind_mined_tsv,
             freeplay_bee_wins: input.bee_free_play_wins,
             freeplay_human_wins: input.human_free_play_wins,
             fish_tank_bee_wins: input.bee_fish_tank_wins,
@@ -406,6 +414,8 @@ impl UnityLibraryProgress {
                     .max(profile.bee_campaign_wins);
                 existing.bee_challenge_wins = existing.bee_challenge_wins
                     .max(profile.bee_challenge_wins);
+                existing.hivemind_mined_tsv = existing.hivemind_mined_tsv
+                    .max(profile.hivemind_mined_tsv);
                 existing.freeplay_bee_wins = existing.freeplay_bee_wins
                     .max(profile.freeplay_bee_wins);
                 existing.freeplay_human_wins = existing.freeplay_human_wins
@@ -436,6 +446,7 @@ impl UnityLibraryProgress {
                 expected.bee_challenge_level = existing.bee_challenge_level;
                 expected.bee_campaign_wins = existing.bee_campaign_wins;
                 expected.bee_challenge_wins = existing.bee_challenge_wins;
+                expected.hivemind_mined_tsv = existing.hivemind_mined_tsv;
                 expected.freeplay_bee_wins = existing.freeplay_bee_wins;
                 expected.freeplay_human_wins = existing.freeplay_human_wins;
                 expected.fish_tank_bee_wins = existing.fish_tank_bee_wins;
