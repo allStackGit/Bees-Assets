@@ -12816,7 +12816,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
             status: if training_available {
                 "  [MA-POCA native training]"
             } else {
-                "  [Install native training runtime]"
+                "  [Install or configure MA-POCA Python runtime]"
             },
             unlocked: training_available,
         });

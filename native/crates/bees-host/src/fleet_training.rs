@@ -1027,7 +1027,15 @@ fn pin_trainer_config(
 /// A game-only release can play without Python or Rust. Keep training
 /// actions inaccessible unless their canonical runtime is actually present.
 pub(super) fn training_available() -> bool {
-    converter_script().is_ok()
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        if converter_script().is_err() { return false; }
+        let python = env::var_os("BEES_NATIVE_PYTHON")
+            .unwrap_or_else(|| std::ffi::OsString::from(
+                if cfg!(windows) { "python" } else { "python3" }
+            ));
+        preflight_training_python(&python).is_ok()
+    })
 }
 
 fn preflight_training_python(python: &std::ffi::OsStr) -> Result<(), Box<dyn Error>> {
