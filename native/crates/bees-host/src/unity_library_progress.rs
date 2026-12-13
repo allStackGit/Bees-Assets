@@ -162,6 +162,22 @@ pub(super) fn decode_json<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> io::R
 }
 
 impl UnityLibraryProgress {
+    fn merge_types(existing: &mut Vec<u8>, imported: &[u8]) {
+        existing.extend_from_slice(imported);
+        existing.sort_unstable();
+        existing.dedup();
+    }
+
+    fn merge_optional_types(existing: &mut Option<Vec<u8>>, imported: &Option<Vec<u8>>) {
+        if let Some(imported) = imported {
+            if let Some(existing) = existing {
+                Self::merge_types(existing, imported);
+            } else {
+                *existing = Some(imported.clone());
+            }
+        }
+    }
+
     /// A missing progress record is the native equivalent of Unity creating
     /// its first UserProgressData file. Use it to show the source first-run
     /// commander-name prompt before any campaign dialogue is authored.
@@ -348,11 +364,13 @@ impl UnityLibraryProgress {
                 for (old, supplied) in existing.freeplay_visible_ships.iter_mut()
                     .zip(&profile.freeplay_visible_ships)
                 {
-                    if old.is_none() { old.clone_from(supplied); }
+                    Self::merge_optional_types(old, supplied);
                 }
-                if existing.campaign_unlocked_ships.is_none() {
-                    existing.campaign_unlocked_ships = profile.campaign_unlocked_ships.clone();
-                }
+                Self::merge_types(&mut existing.codex_known, &profile.codex_known);
+                Self::merge_optional_types(
+                    &mut existing.campaign_unlocked_ships,
+                    &profile.campaign_unlocked_ships,
+                );
                 // Presentation preferences belong to the imported profile.
                 // A reimport may refresh them without re-seeding the career.
                 if let Some(name) = &profile.commander_name {
@@ -360,12 +378,23 @@ impl UnityLibraryProgress {
                 }
                 existing.campaign_tooltips = profile.campaign_tooltips.or(existing.campaign_tooltips);
                 existing.mouse_edge_scrolling = profile.mouse_edge_scrolling.or(existing.mouse_edge_scrolling);
-                if existing.has_met_scientists.is_none() {
-                    existing.has_met_scientists = profile.has_met_scientists;
-                }
+                existing.has_met_scientists = match (
+                    existing.has_met_scientists,
+                    profile.has_met_scientists,
+                ) {
+                    (Some(existing), Some(imported)) => Some(existing || imported),
+                    (existing, imported) => existing.or(imported),
+                };
                 existing.has_seen_carrier_intro |= profile.has_seen_carrier_intro;
                 existing.has_seen_build_interface |= profile.has_seen_build_interface;
                 existing.has_played_before |= profile.has_played_before;
+                existing.has_started_human_campaign = match (
+                    existing.has_started_human_campaign,
+                    profile.has_started_human_campaign,
+                ) {
+                    (Some(existing), Some(imported)) => Some(existing || imported),
+                    (existing, imported) => existing.or(imported),
+                };
                 existing.bee_campaign_level = existing.bee_campaign_level
                     .max(profile.bee_campaign_level);
                 existing.bee_challenge_level = existing.bee_challenge_level
@@ -376,14 +405,18 @@ impl UnityLibraryProgress {
                     .max(profile.bee_challenge_wins);
                 existing.bee_campaign_unlocked |= profile.bee_campaign_unlocked;
                 existing.bee_challenge_unlocked |= profile.bee_challenge_unlocked;
-                if existing.has_started_human_campaign.is_none() {
-                    existing.has_started_human_campaign = profile.has_started_human_campaign;
-                }
+                existing.bee_freeplay_unlocked |= profile.bee_freeplay_unlocked;
+                existing.human_challenge_unlocked |= profile.human_challenge_unlocked;
+                existing.human_freeplay_unlocked |= profile.human_freeplay_unlocked;
+                existing.fish_tank_unlocked |= profile.fish_tank_unlocked;
+                existing.queen_unlocked |= profile.queen_unlocked;
                 let mut expected = profile.clone();
                 expected.commander_name.clone_from(&existing.commander_name);
                 expected.campaign_tooltips = existing.campaign_tooltips;
                 expected.mouse_edge_scrolling = existing.mouse_edge_scrolling;
+                expected.codex_known.clone_from(&existing.codex_known);
                 expected.campaign_unlocked_ships.clone_from(&existing.campaign_unlocked_ships);
+                expected.freeplay_visible_ships.clone_from(&existing.freeplay_visible_ships);
                 expected.has_met_scientists = existing.has_met_scientists;
                 expected.has_seen_carrier_intro = existing.has_seen_carrier_intro;
                 expected.has_seen_build_interface = existing.has_seen_build_interface;
@@ -394,6 +427,11 @@ impl UnityLibraryProgress {
                 expected.bee_challenge_wins = existing.bee_challenge_wins;
                 expected.bee_campaign_unlocked = existing.bee_campaign_unlocked;
                 expected.bee_challenge_unlocked = existing.bee_challenge_unlocked;
+                expected.bee_freeplay_unlocked = existing.bee_freeplay_unlocked;
+                expected.human_challenge_unlocked = existing.human_challenge_unlocked;
+                expected.human_freeplay_unlocked = existing.human_freeplay_unlocked;
+                expected.fish_tank_unlocked = existing.fish_tank_unlocked;
+                expected.queen_unlocked = existing.queen_unlocked;
                 expected.has_started_human_campaign = existing.has_started_human_campaign;
                 if existing != expected {
                     return Err(io::Error::new(ErrorKind::AlreadyExists,
