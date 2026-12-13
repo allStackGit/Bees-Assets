@@ -756,12 +756,12 @@ def author_human_campaign_fleet(output: Path, save_directory: Path,
                 "source campaign Carrier children cannot be saved as standalone "
                 "FleetShips"
             )
+        squad_center = titania2_squad_center(saved, members)
         for member in members:
             kind = member["ship_type"]
             if kind not in types.values():
                 raise ValueError("source campaign saved squad has an unknown native ship class")
             counts_by_type[kind] = counts_by_type.get(kind, 0) + 1
-            squad_center = titania2_squad_center(saved, members)
             starting_position = squad_center if squad_center is not None else (
                 [300.0, 300.0] if saved.get("saved_squad_id") ==
                 source_context.get("source_uranus_barge_saved_squad_id") else
