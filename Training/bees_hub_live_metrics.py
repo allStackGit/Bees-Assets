@@ -266,50 +266,6 @@ def native_heap_sample():
         return {}
 
 
-# Reclaim only substantial unused glibc pages at an already completed
-# optimizer boundary. malloc_trim never frees checked-out allocations.
-# A failed/ineffective trim is not retried on every update.
-_next_heap_trim_update = 0
-
-
-def trim_idle_native_heap(sample):
-    global _next_heap_trim_update
-    import sys
-    if not configured() or not sys.platform.startswith("linux"):
-        return {}
-    updates = completed_ppo_work()["completed_ppo_updates"]
-    # Absolute reclaimable size matters even in a large live heap.
-    if updates < _next_heap_trim_update or sample.get("host_heap_free_bytes", 0) < 512*1024**2:
-        return {}
-    _next_heap_trim_update = updates+60
-    import ctypes
-    try:
-        import psutil
-    except ImportError:
-        return {}
-    try:
-        process = psutil.Process()
-        before = process.memory_info().rss
-        trim = ctypes.CDLL(None).malloc_trim
-        trim.argtypes = [ctypes.c_size_t]
-        trim.restype = ctypes.c_int
-        started = time.perf_counter()
-        trimmed = trim(0)
-        elapsed = time.perf_counter()-started
-        after = process.memory_info().rss
-        released = max(0,before-after)
-        # A productive, inexpensive trim can recur sooner. A fragmented
-        # heap with few releasable pages must not pay the same scan cost
-        # every time the periodic diagnostic is sampled.
-        if released >= 64*1024**2 and elapsed < 0.1:
-            _next_heap_trim_update = updates+20
-        return {"host_heap_trim_seconds": elapsed,
-                "host_heap_trim_released_pages": int(bool(trimmed)),
-                "host_heap_trim_rss_reduction_bytes": released}
-    except (AttributeError, OSError, psutil.Error):
-        return {}
-
-
 # A single bounded allocation-site capture, at comparable completed-update
 # boundaries after startup. The trainer thread owns the tracker; Memray also
 # observes allocations on the optimizer and preparation threads.
@@ -414,8 +370,6 @@ def publish_ppo_update(seconds: float, materialize_seconds: float,
                     "primary_prefetch_device_wait_seconds", "host_heap_arena_bytes", "host_heap_free_bytes",
                     "host_heap_mmap_bytes", "host_heap_in_use_bytes",
                     "host_heap_arena_count", "host_python_allocated_blocks",
-                    "host_heap_trim_seconds", "host_heap_trim_released_pages",
-                    "host_heap_trim_rss_reduction_bytes",
                     "host_gpu_device_allocations", "host_gpu_device_frees",
                     "host_gpu_allocation_retries", "host_gpu_allocator_segments",
                     "host_gpu_inactive_split_bytes",
