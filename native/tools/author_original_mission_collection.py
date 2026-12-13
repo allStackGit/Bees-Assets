@@ -901,14 +901,19 @@ def _original_challenge_defaults(
         fleet_path = save_directory / "challenge_fleet_data.json"
         counts: dict[int, int] = {}
         if fleet_path.is_file():
+            if fleet_path.is_symlink() or fleet_path.stat().st_size > 16 * 1024 * 1024:
+                raise ValueError("Unity Challenge fleet export is not a bounded regular file")
             rows = json.loads(fleet_path.read_text(encoding="utf-8"))
             if not isinstance(rows, list) or len(rows) > 2048:
                 raise ValueError("Unity Challenge fleet export is invalid")
+            fleet_ids: set[int] = set()
             for row in rows:
-                if (not isinstance(row, dict) or type(row.get("t")) is not int or
+                if (not isinstance(row, dict) or type(row.get("i")) is not int or
+                        row["i"] in fleet_ids or type(row.get("t")) is not int or
                         type(row.get("d")) is not int or row["d"] not in (0, 1) or
                         row["t"] not in human_types):
                     raise ValueError("Unity Challenge fleet contains an invalid player ship")
+                fleet_ids.add(row["i"])
                 if row["d"] == 0:
                     counts[row["t"]] = counts.get(row["t"], 0) + 1
         else:
