@@ -744,7 +744,8 @@ optional shard/piece prefab lists may be omitted to use the checked-in Unity
 Physics2D matrix and Stage prefab lists imported by
 `native/tools/import-unity-freeplay-environment.mjs`; explicit fields retain
 custom Stage overrides. Legacy and native Stage assets cannot be supplied
-together.
+together. The source Stage `asteroid_max_speed_exclusive` may also be omitted
+when that imported project palette supplies the Stage defaults.
 
 For native MA-POCA training, see
 `native/examples/native-duel.policy.scene.json`: it defines actual

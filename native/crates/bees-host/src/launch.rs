@@ -152,7 +152,10 @@ struct BoundsConfig {
 struct FragmentConfig {
     map_bounds: BoundsConfig,
     half_map_extents: [f32; 2],
-    asteroid_max_speed_exclusive: u32,
+    /// Original Stage.AsteroidMaxSpeed. Native project-default palettes may
+    /// omit it; custom Stage palettes must supply their exact value.
+    #[serde(default)]
+    asteroid_max_speed_exclusive: Option<u32>,
     training_health_ratio: Option<f32>,
 }
 
@@ -931,6 +934,28 @@ struct RunConfig {
     delivery_every: u32,
     timing_sample_period: Option<u32>,
     levels: Vec<LevelConfig>,
+}
+
+fn configured_asteroid_max_speed(run: &RunConfig) -> io::Result<u32> {
+    if let Some(speed) = run.fragment_spawn.asteroid_max_speed_exclusive {
+        return Ok(speed);
+    }
+    let uses_project_palette = match (
+        run.native_stage.as_ref(),
+        run.collision_matrix.as_ref(),
+        run.stage_palette.as_ref(),
+    ) {
+        (None, None, None) => true,
+        (Some(stage), None, None) => stage.asteroid_prefab_numbers.is_none(),
+        _ => false,
+    };
+    if uses_project_palette {
+        return NativeSceneAssets::project_asteroid_max_speed_exclusive()
+            .ok_or_else(|| invalid("checked-in Unity Stage palette is invalid"));
+    }
+    Err(invalid(
+        "fragment_spawn.asteroid_max_speed_exclusive is required for a custom Stage palette",
+    ))
 }
 
 /// Launcher-owned state which cannot be reconstructed from World tick alone.
@@ -6149,8 +6174,7 @@ fn load_native_fleet_edit_source(run_path: &Path)
             min: vec2(bounds.min), max: vec2(bounds.max),
         },
         half_map_extents: vec2(run.fragment_spawn.half_map_extents),
-        asteroid_max_speed_exclusive:
-            run.fragment_spawn.asteroid_max_speed_exclusive,
+        asteroid_max_speed_exclusive: configured_asteroid_max_speed(&run)?,
         training_health_ratio: run.fragment_spawn.training_health_ratio,
     };
     if !fragments.valid() {
@@ -14768,8 +14792,7 @@ fn load_run_stage_assets_with(
             min: vec2(bounds.min), max: vec2(bounds.max),
         },
         half_map_extents: vec2(config.fragment_spawn.half_map_extents),
-        asteroid_max_speed_exclusive:
-            config.fragment_spawn.asteroid_max_speed_exclusive,
+        asteroid_max_speed_exclusive: configured_asteroid_max_speed(config)?,
         training_health_ratio: config.fragment_spawn.training_health_ratio,
     };
     if !fragment_settings.valid() {

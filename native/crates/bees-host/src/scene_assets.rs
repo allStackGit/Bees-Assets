@@ -53,9 +53,16 @@ struct ProjectEnvironment {
 
 #[derive(serde::Deserialize)]
 struct ProjectAsteroidPalette {
+    max_speed_exclusive: u32,
     prefab_numbers: Vec<u8>,
     shard_prefab_numbers: Vec<u8>,
     piece_prefab_numbers: Vec<u8>,
+}
+
+fn project_environment() -> Option<&'static ProjectEnvironment> {
+    PROJECT_ENVIRONMENT.get_or_init(||
+        serde_json::from_str(PROJECT_ENVIRONMENT_JSON).map_err(|_| ()))
+        .as_ref().ok()
 }
 
 /// Real setup work, distinct from in-game simulation steps per second.
@@ -113,6 +120,14 @@ pub struct NativeSceneAssets {
 }
 
 impl NativeSceneAssets {
+    /// Original Stage.AsteroidMaxSpeed, imported from the checked-in Stage
+    /// prefab. A missing value in native run configuration can inherit this
+    /// only when the default Stage prefab palette is also in use.
+    pub fn project_asteroid_max_speed_exclusive() -> Option<u32> {
+        project_environment()
+            .map(|source| source.collision_asteroids.max_speed_exclusive)
+    }
+
     pub fn load(
         unity_collision_matrix_path: &Path,
         unity_stage_palette_path: &Path,
@@ -191,9 +206,8 @@ impl NativeSceneAssets {
         let needs_project_palette = prefab_numbers.is_none() ||
             shard_prefab_numbers.is_none() || piece_prefab_numbers.is_none();
         let project_palette = if needs_project_palette {
-            let source = PROJECT_ENVIRONMENT.get_or_init(||
-                serde_json::from_str(PROJECT_ENVIRONMENT_JSON).map_err(|_| ()))
-                .as_ref().map_err(|_| NativeSceneAssetError::StagePalette(
+            let source = project_environment().ok_or_else(||
+                NativeSceneAssetError::StagePalette(
                     FullAsteroidSpawnError::InvalidPrefabPalette,
                 ))?;
             if source.collision_asteroids.prefab_numbers.is_empty() ||
