@@ -2259,6 +2259,12 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers):
                 trajectory_baselines,
                 trajectory_next,
             )
+            # The completed AgentBuffer now owns the rollout fields needed
+            # by PPO. Release step wrappers, teammate status objects and
+            # bootstrap observation lists before completing the next row.
+            trajectory.steps.clear()
+            trajectory.next_obs.clear()
+            trajectory.next_group_obs.clear()
             offset = end
 
 
