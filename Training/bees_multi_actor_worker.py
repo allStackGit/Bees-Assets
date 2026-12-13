@@ -25,11 +25,12 @@ from bees_process_safety import (
 import bees_elastic_wan_actor_session as session_module
 import bees_wan_actor_worker as worker
 from bees_capacity_search import MIN_GAIN, EARLY_LOSS, trial_retry_delay, sustainable_minibatch_rate
+from bees_runtime_capacity import MAX_REMOTE_ACTOR_PROCESSES
 
 
 def partition_environments(total: int, actors: int, capacity: int = 64) -> list[int]:
     from bees_runtime_capacity import MAX_NATIVE_REMOTE_ENVS
-    if not 1 <= actors <= 8 or not actors <= total <= capacity <= MAX_NATIVE_REMOTE_ENVS:
+    if not 1 <= actors <= MAX_REMOTE_ACTOR_PROCESSES or not actors <= total <= capacity <= MAX_NATIVE_REMOTE_ENVS:
         raise ValueError("multi-actor population must fit its reserved machine capacity")
     per, remainder = divmod(total, actors)
     return [per + (index < remainder) for index in range(actors)]
@@ -207,7 +208,7 @@ def run_group(args: Any) -> int:
     inherited=os.environ.get("BEES_ACTOR_CPU_BUDGET")
     if inherited is not None:
         available_cpus=min(available_cpus,max(1,int(inherited)))
-    maximum_actors = max(args.actors, min(8, available_cpus, args.env_capacity))
+    maximum_actors = max(args.actors, min(MAX_REMOTE_ACTOR_PROCESSES, available_cpus, args.env_capacity))
     revision = 0
     transition = None
     probe = None
@@ -626,8 +627,17 @@ def run_group(args: Any) -> int:
                                  or (sample.get("supply_open") and not sample.get("coupled_active")))
                             and all(v.get("adaptive_local_discovery") is False and not v.get("adaptive_trial_active") for v in values)
                             and len(sample.get("members", [])) == count):
-                        candidate = next(n for n in (count+probe_direction,count-probe_direction)
-                                         if 1<=n<=maximum_actors)
+                        slots=sample.get("free_actor_slots")
+                        # Never start a process-count increase that cannot
+                        # claim a learner slot. The broker still arbitrates
+                        # simultaneous claims made by different machines.
+                        candidates=[n for n in (count+probe_direction,count-probe_direction)
+                                    if 1<=n<=maximum_actors
+                                    and (n<count or (type(slots) is int and slots>=n-count))]
+                        if not candidates:
+                            probe_after=now+60
+                            continue
+                        candidate=candidates[0]
                         probe = {"phase":"baseline", "original":count, "candidate":candidate,
                                  "supply":bool(sample.get("supply_open")),
                                  "baseline_profiles":baseline, "candidate_profiles":candidate_profiles(baseline,candidate),

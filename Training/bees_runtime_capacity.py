@@ -7,6 +7,8 @@ from pathlib import Path
 # Native WAN worker slots and communicator blocks share this upper bound.
 # It is an address-space limit, not a target population or CPU reservation.
 MAX_NATIVE_REMOTE_ENVS = 512
+# Protocol bound; live process expansion is limited by CPU, memory, and broker slots.
+MAX_REMOTE_ACTOR_PROCESSES = 64
 
 
 def cgroup_memory_sample(cg, *, maximum=None):

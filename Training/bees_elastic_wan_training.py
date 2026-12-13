@@ -1050,8 +1050,12 @@ class ElasticWanBroker(base.WanActorBroker):
                 self._condition.wait(remaining)
             active = self._active_snapshot_locked()
             self._expire_capacity_trial_locked()
+            self._expire_claims_locked(time.monotonic())
+            occupied=set(self._registrations)
+            occupied.update(claim["actor_id"] for claim in self._claims.values())
             return {
                 "session_id": self.session_id,
+                "free_actor_slots": max(0,self.options.max_actors-len(occupied)),
                 "policy_epoch": self._policy_epoch,
                 "capacity_trial_active": self._capacity_trial is not None,
                 "capacity_trial_actor": self._capacity_trial[0] if self._capacity_trial is not None else None,

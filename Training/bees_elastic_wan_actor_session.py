@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Mapping, Optional
 
 import bees_wan_actor_worker as worker
+from bees_runtime_capacity import MAX_REMOTE_ACTOR_PROCESSES
 
 
 WORKER_ENVS_TARGET_ENV = "BEES_TRAINING_WORKER_ENVS_FILE"
@@ -30,7 +31,7 @@ def read_managed_allocation(path, max_envs):
             or type(value["revision"]) is not int or value["revision"] < 0
             or type(value["env_limit"]) is not int or not 1 <= value["env_limit"] <= max_envs
             or type(value["cpus"]) is not int or value["cpus"] < 1
-            or type(value["group_size"]) is not int or not 1 <= value["group_size"] <= 8
+            or type(value["group_size"]) is not int or not 1 <= value["group_size"] <= MAX_REMOTE_ACTOR_PROCESSES
             or type(value["paused"]) is not bool
             or (type(value["process_probe"]) is not bool and value["process_probe"] != "supply")
             or (value["process_probe"] and not value["paused"])):
@@ -1897,6 +1898,7 @@ class ElasticActorSession(worker.ActorSession):
             if known(members) and (known(others) or supply_probe or supply_open):
                 self._process_measurement = {
                     "session": self.session_id, "clock": state.get("sampled_monotonic_ns"),
+                    "free_actor_slots": state.get("free_actor_slots"),
                     "observed": now, "allocation_revision": self._allocation["revision"],
                     "control": state.get("control_epoch"), "topology": state.get("topology_epoch"),
                     "stage": state.get("curriculum_stage"),
