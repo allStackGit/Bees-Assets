@@ -2865,6 +2865,13 @@ def main():
         # at a tiny population it can take minutes to gather the next one.
         # Switch to completed optimizer throughput only after supply
         # screening finishes or broker pressure persists across a window.
+        if capacity_shared and not pool_enabled:
+            # Never measure global learner consumption under a shared lease.
+            state.update(bootstrap_sample=None,bootstrap_rates={},bootstrap_rate_windows={},
+                         bootstrap_finished=False)
+            state.pop("bootstrap_backlog_at",None)
+            release_capacity_trial()
+            return
         if not state["bootstrap_done"]:
             delivered=[sample.get("staged_steps_total" if pool_enabled else
                                   "broker_ppo_delivered_steps_total") for sample in samples]
@@ -3351,7 +3358,7 @@ def main():
         # A local-only job still uses the broker and may change curriculum
         # stages. Do not compare optimizer samples across those boundaries.
         if not native_wan and not job.get("curriculum"):
-            return None,()
+            return None,(),False
         try:
             snapshot=json.loads((root/"wan-status.json").read_text())
             if (snapshot.get("job_id")!=job["job_id"] or
@@ -3361,14 +3368,17 @@ def main():
             if job.get("curriculum") and (type(stage) is not int or stage<1):
                 return None
             if not native_wan:
-                return stage,()
+                return stage,(),False
             registered=snapshot["registered_env_counts"]
             local_ids=set()
+            pool_enabled=snapshot.get("experience_pool_enabled")==1
             for index in range(collectors):
                 report=root/f"collector-{index}-throughput.json"
                 if time.time()-report.stat().st_mtime>30:
                     return None
-                local_ids.add(str(json.loads(report.read_text())["actor_id"]))
+                sample=json.loads(report.read_text())
+                local_ids.add(str(sample["actor_id"]))
+                pool_enabled=pool_enabled and sample.get("broker_experience_pool_enabled")==1
             if len(local_ids)!=collectors or not local_ids.issubset(registered):
                 return None
             profiles=snapshot.get("registered_execution_profiles",{})
@@ -3379,20 +3389,9 @@ def main():
                            for key in remote_ids)):
                 return None
             return stage,tuple(sorted((key,registered[key],tuple(profiles[key]),revisions[key])
-                                      for key in remote_ids))
+                                      for key in remote_ids)),pool_enabled
         except (OSError,ValueError,KeyError,TypeError):
             return None
-
-    def all_local_pool_enabled():
-        try:
-            for index in range(collectors):
-                report=root/f"collector-{index}-throughput.json"
-                if (time.time()-report.stat().st_mtime>30 or
-                        json.loads(report.read_text()).get("broker_experience_pool_enabled")!=1):
-                    return False
-            return True
-        except (OSError,ValueError,TypeError):
-            return False
 
     def tune_capacity():
         if not adaptive_targets:
@@ -3406,17 +3405,18 @@ def main():
             # Discard the interrupted measurement window, not qualified
             # evidence. The next known topology is still compared against
             # the last known identity before any trials resume.
-            adaptive_state.update(baseline=None)
+            adaptive_state.update(baseline=None,bootstrap_sample=None)
+            adaptive_state.pop("bootstrap_backlog_at",None)
             gpu_trial.update(sample=None)
             release_capacity_trial()
             return
-        stage,remote_topology=topology
+        stage,remote_topology,pool_enabled=topology
         # Local bootstrap measures only local staged rows, with the existing
         # broker-pressure and memory gates. Remote supply probes can coexist
         # with it; they must not reset its local population windows. The
         # coupled optimizer/GPU trials still require an identical topology.
         independent_supply=(native_wan and not adaptive_state["bootstrap_done"]
-                            and all_local_pool_enabled())
+                            and pool_enabled)
         if (independent_supply
                 and adaptive_state["external_topology"] is not None
                 and adaptive_state["curriculum_stage"]==stage):
@@ -3482,8 +3482,9 @@ def main():
             return
         # Only the experience-pool supply screen measures local rows
         # independently. Legacy broker and coupled trials remain exclusive.
-        shared_supply=(independent_supply or
-                       (capacity_shared and adaptive_state["planned_targets"] is not None))
+        shared_supply=(native_wan and pool_enabled and
+                       (not adaptive_state["bootstrap_done"] or
+                        (capacity_shared and adaptive_state["planned_targets"] is not None)))
         if not acquire_capacity_trial(shared=shared_supply):
             # A remote search must not suppress local emergency contraction.
             adapt_environments(safety_only=True)
