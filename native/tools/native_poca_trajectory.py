@@ -53,6 +53,44 @@ class NativePocaTrajectory(NamedTuple):
         )
 
         buffer = AgentBuffer()
+        observation_fields = [
+            buffer[(ObservationKeyPrefix.OBSERVATION, index)]
+            for index in range(len(self.steps[0].obs))
+        ]
+        next_observation_fields = [
+            buffer[(ObservationKeyPrefix.NEXT_OBSERVATION, index)]
+            for index in range(len(self.steps[0].obs))
+        ]
+        group_observation_fields = [
+            buffer[(ObservationKeyPrefix.GROUP_OBSERVATION, index)]
+            for index in range(len(self.steps[0].obs))
+        ]
+        next_group_observation_fields = [
+            buffer[(ObservationKeyPrefix.NEXT_GROUP_OBSERVATION, index)]
+            for index in range(len(self.steps[0].obs))
+        ]
+        group_continuous_field = buffer[BufferKey.GROUP_CONTINUOUS_ACTION]
+        group_discrete_field = buffer[BufferKey.GROUP_DISCRETE_ACTION]
+        groupmate_rewards_field = buffer[BufferKey.GROUPMATE_REWARDS]
+        group_reward_field = buffer[BufferKey.GROUP_REWARD]
+        group_next_continuous_field = buffer[BufferKey.GROUP_NEXT_CONT_ACTION]
+        group_next_discrete_field = buffer[BufferKey.GROUP_NEXT_DISC_ACTION]
+        masks_field = buffer[BufferKey.MASKS]
+        done_field = buffer[BufferKey.DONE]
+        group_dones_field = buffer[BufferKey.GROUP_DONES]
+        continuous_action_field = buffer[BufferKey.CONTINUOUS_ACTION]
+        discrete_action_field = buffer[BufferKey.DISCRETE_ACTION]
+        next_continuous_action_field = buffer[BufferKey.NEXT_CONT_ACTION]
+        next_discrete_action_field = buffer[BufferKey.NEXT_DISC_ACTION]
+        continuous_log_probs_field = buffer[BufferKey.CONTINUOUS_LOG_PROBS]
+        discrete_log_probs_field = buffer[BufferKey.DISCRETE_LOG_PROBS]
+        action_mask_field = buffer[BufferKey.ACTION_MASK]
+        previous_action_field = buffer[BufferKey.PREV_ACTION]
+        environment_rewards_field = buffer[BufferKey.ENVIRONMENT_REWARDS]
+        memory_field = (
+            buffer[BufferKey.MEMORY]
+            if self.steps[0].memory is not None else None
+        )
         obs = self.steps[0].obs
         for step_index, experience in enumerate(self.steps):
             is_last_step = step_index == len(self.steps) - 1
@@ -62,10 +100,8 @@ class NativePocaTrajectory(NamedTuple):
             )
             observation_count = len(obs)
             for index in range(observation_count):
-                buffer[(ObservationKeyPrefix.OBSERVATION, index)].append(obs[index])
-                buffer[(ObservationKeyPrefix.NEXT_OBSERVATION, index)].append(
-                    next_obs[index]
-                )
+                observation_fields[index].append(obs[index])
+                next_observation_fields[index].append(next_obs[index])
 
             teammate_continuous = []
             teammate_discrete = []
@@ -74,10 +110,10 @@ class NativePocaTrajectory(NamedTuple):
                 teammate_rewards.append(status.reward)
                 teammate_continuous.append(status.action.continuous)
                 teammate_discrete.append(status.action.discrete)
-            buffer[BufferKey.GROUP_CONTINUOUS_ACTION].append(teammate_continuous)
-            buffer[BufferKey.GROUP_DISCRETE_ACTION].append(teammate_discrete)
-            buffer[BufferKey.GROUPMATE_REWARDS].append(teammate_rewards)
-            buffer[BufferKey.GROUP_REWARD].append(experience.group_reward)
+            group_continuous_field.append(teammate_continuous)
+            group_discrete_field.append(teammate_discrete)
+            groupmate_rewards_field.append(teammate_rewards)
+            group_reward_field.append(experience.group_reward)
 
             next_continuous = []
             next_discrete = []
@@ -88,8 +124,8 @@ class NativePocaTrajectory(NamedTuple):
             for status in next_statuses:
                 next_continuous.append(status.action.continuous)
                 next_discrete.append(status.action.discrete)
-            buffer[BufferKey.GROUP_NEXT_CONT_ACTION].append(next_continuous)
-            buffer[BufferKey.GROUP_NEXT_DISC_ACTION].append(next_discrete)
+            group_next_continuous_field.append(next_continuous)
+            group_next_discrete_field.append(next_discrete)
 
             for index in range(observation_count):
                 group_obs = [status.obs[index] for status in experience.group_status]
@@ -102,24 +138,20 @@ class NativePocaTrajectory(NamedTuple):
                         status.obs[index]
                         for status in self.steps[step_index + 1].group_status
                     ]
-                buffer[(ObservationKeyPrefix.GROUP_OBSERVATION, index)].append(
-                    group_obs
-                )
-                buffer[(ObservationKeyPrefix.NEXT_GROUP_OBSERVATION, index)].append(
-                    group_next_obs
-                )
+                group_observation_fields[index].append(group_obs)
+                next_group_observation_fields[index].append(group_next_obs)
 
             if experience.memory is not None:
-                buffer[BufferKey.MEMORY].append(experience.memory)
-            buffer[BufferKey.MASKS].append(1.0)
-            buffer[BufferKey.DONE].append(experience.done)
-            buffer[BufferKey.GROUP_DONES].append(
+                if memory_field is None:
+                    memory_field = buffer[BufferKey.MEMORY]
+                memory_field.append(experience.memory)
+            masks_field.append(1.0)
+            done_field.append(experience.done)
+            group_dones_field.append(
                 [status.done for status in experience.group_status]
             )
-            buffer[BufferKey.CONTINUOUS_ACTION].append(
-                experience.action.continuous
-            )
-            buffer[BufferKey.DISCRETE_ACTION].append(experience.action.discrete)
+            continuous_action_field.append(experience.action.continuous)
+            discrete_action_field.append(experience.action.discrete)
 
             if not is_last_step:
                 next_action = self.steps[step_index + 1].action
@@ -128,24 +160,20 @@ class NativePocaTrajectory(NamedTuple):
             else:
                 next_continuous_action = np.zeros_like(experience.action.continuous)
                 next_discrete_action = np.zeros_like(experience.action.discrete)
-            buffer[BufferKey.NEXT_CONT_ACTION].append(next_continuous_action)
-            buffer[BufferKey.NEXT_DISC_ACTION].append(next_discrete_action)
-            buffer[BufferKey.CONTINUOUS_LOG_PROBS].append(
-                experience.action_probs.continuous
-            )
-            buffer[BufferKey.DISCRETE_LOG_PROBS].append(
-                experience.action_probs.discrete
-            )
+            next_continuous_action_field.append(next_continuous_action)
+            next_discrete_action_field.append(next_discrete_action)
+            continuous_log_probs_field.append(experience.action_probs.continuous)
+            discrete_log_probs_field.append(experience.action_probs.discrete)
 
             if experience.action_mask is not None:
                 mask = 1 - np.concatenate(experience.action_mask)
-                buffer[BufferKey.ACTION_MASK].append(mask, padding_value=1)
+                action_mask_field.append(mask, padding_value=1)
             else:
                 action_shape = experience.action.discrete.shape
-                buffer[BufferKey.ACTION_MASK].append(
+                action_mask_field.append(
                     np.ones(action_shape, dtype=np.float32), padding_value=1
                 )
-            buffer[BufferKey.PREV_ACTION].append(experience.prev_action)
-            buffer[BufferKey.ENVIRONMENT_REWARDS].append(experience.reward)
+            previous_action_field.append(experience.prev_action)
+            environment_rewards_field.append(experience.reward)
             obs = next_obs
         return buffer
