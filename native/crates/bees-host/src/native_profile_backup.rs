@@ -157,6 +157,17 @@ pub fn restore_profile(contents: &str, destination: &Path) -> io::Result<usize> 
         if bytes.len() as u64 > MAX_FILE_BYTES {
             return Err(invalid("native profile backup contains an oversized file"));
         }
+        // The cloud backup is untrusted input. Export already removes local
+        // credentials, but an older or modified remote record could put them
+        // back into these settings. Enforce the same machine-local boundary
+        // before any restored bytes are staged on disk.
+        let bytes = if relative == Path::new("multiplayer.json") ||
+            relative == Path::new("multiplayer-host.json")
+        {
+            sanitize_multiplayer_settings(relative, &bytes)?
+        } else {
+            bytes
+        };
         total = total.checked_add(bytes.len())
             .ok_or_else(|| invalid("native profile size overflow"))?;
         decoded.push((relative.to_path_buf(), bytes));
