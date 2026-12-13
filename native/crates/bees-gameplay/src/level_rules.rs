@@ -1400,6 +1400,9 @@ pub struct NativeLevelState<M, A> {
     /// multiple extractions for the same ship during one combat phase.
     mining_credit_totals: HashMap<i64, i32>,
     mining_credit_order: Vec<i64>,
+    /// Reused IDs whose same-tick extraction/warp is followed by a death
+    /// callback. Capacity follows the largest departure batch in this Level.
+    safe_departure_ships: HashSet<i64>,
 }
 
 impl<M, A> NativeLevelState<M, A> {
@@ -1534,6 +1537,7 @@ impl<M, A> NativeLevelState<M, A> {
         self.survivor_offsets.clear();
         self.mining_credit_totals.clear();
         self.mining_credit_order.clear();
+        self.safe_departure_ships.clear();
     }
 
     pub fn restore_recovery_owners(
@@ -1627,6 +1631,7 @@ impl<M, A> NativeLevelState<M, A> {
             scheduled_frame_deferred_level_timer_seconds: 0.0,
             mining_credit_totals: HashMap::new(),
             mining_credit_order: Vec::new(),
+            safe_departure_ships: HashSet::new(),
         }
     }
 
@@ -2279,15 +2284,15 @@ where
         // not scan all events once per departing ship. A nested Beehive
         // casualty with EndKill still loses its mined TSV unless that
         // specific hull has its own authenticated departure receipt.
-        let mut safe_departures = HashSet::new();
+        state.safe_departure_ships.clear();
         for event in state.combat.events() {
             match event {
                 CombatEvent::ShipExtracted { ship_id, .. } |
                 CombatEvent::ShipWarped { ship_id, .. } => {
-                    safe_departures.insert(*ship_id);
+                    state.safe_departure_ships.insert(*ship_id);
                 }
                 CombatEvent::ShipDied { victim_id, end_kill, .. } => {
-                    if !*end_kill || !safe_departures.contains(victim_id) {
+                    if !*end_kill || !state.safe_departure_ships.contains(victim_id) {
                         state.metadata.retire_mined_credit_on_death(*victim_id);
                     }
                 }
