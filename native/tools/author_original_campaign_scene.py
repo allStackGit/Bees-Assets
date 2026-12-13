@@ -839,6 +839,9 @@ def author_human_campaign_fleet(output: Path, save_directory: Path,
         map_scene["starting_positions"] = copy.deepcopy(
             source_context["starting_positions"],
         )
+        source_obstacle_name = source_context["campaign_level_options"][
+            mission["id"]
+        ]["Obstacles"]
         if mission["id"] == 7:
             resources = json.loads(
                 (ROOT / "native/assets/unity-freeplay-resource-layouts.json").read_text(
@@ -870,12 +873,24 @@ def author_human_campaign_fleet(output: Path, save_directory: Path,
                 }
                 for index, tank in enumerate(resources["fire_tanks"])
             ]
-        elif mission["id"] == 8:
-            walls = json.loads(
+        elif source_obstacle_name != "No":
+            resource_layouts = json.loads(
                 (ROOT / "native/assets/unity-freeplay-resource-layouts.json").read_text(
                     encoding="utf-8",
                 ),
-            )["Bee-noculars"]["walls"]
+            )
+            resources = resource_layouts.get(source_obstacle_name)
+            if not isinstance(resources, dict):
+                raise ValueError(
+                    f"Unity campaign obstacle layout {source_obstacle_name!r} "
+                    "has no native prefab import"
+                )
+            walls = resources.get("walls")
+            tanks = resources.get("fire_tanks")
+            if not isinstance(walls, list) or not isinstance(tanks, list):
+                raise ValueError(
+                    f"Unity campaign obstacle layout {source_obstacle_name!r} is malformed"
+                )
             obstacle_base = 10_000_000
             map_scene.setdefault("layout", {})["add_static_boxes"] = [
                 {
@@ -887,6 +902,19 @@ def author_human_campaign_fleet(output: Path, save_directory: Path,
                     "authored_health": wall["health"],
                 }
                 for index, wall in enumerate(walls)
+            ]
+            map_scene["layout"]["add_fire_tanks"] = [
+                {
+                    "entity_id": 20_000_000 + index,
+                    "position": tank["position"],
+                    "rotation_degrees": tank["rotation_degrees"],
+                    "layer": tank["layer"],
+                    "local_vertices": tank["local_vertices"],
+                    "max_health": tank["max_health"],
+                    "explosion_power": tank["explosion_power"],
+                    "linked_obstacle_id": obstacle_base + tank["wall"],
+                }
+                for index, tank in enumerate(tanks)
             ]
         mining_positions = []
         if mission["id"] in (4, 5, 10):
