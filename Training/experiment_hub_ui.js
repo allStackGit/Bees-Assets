@@ -8442,9 +8442,6 @@ document.addEventListener('DOMContentLoaded', () => {
     // Shared inventory: verified immutable checkpoints whose source policy
     // ABI is approved by the machine that owns their model bytes.
     async function beesFrozenCheckpointChoices(parameters) {
-        const response=await fetch('/api/hub/progress?project_id=bees_native',{cache:'no-store'});
-        const data=await response.json();
-        if(!response.ok)throw Error(data.error||'Checkpoint history unavailable');
         const choices=[],seen=new Set();
         const add=(job,sha,step)=>{
             if(!/^[a-f0-9]{64}$/.test(sha||'')||!job.assigned_machine_id||seen.has(job.id+sha))return;
@@ -8453,7 +8450,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const coordinate=step===0?'checkpoint 0 (untrained)':'checkpoint '+(step??'?');
             choices.push(new Option(hubJobLabel(job)+' · '+coordinate+' · '+sha.slice(0,8)+' · '+job.assigned_machine_id,JSON.stringify(pin)));
         };
-        for(const job of state.jobs.filter(j=>{
+        const eligible=state.jobs.filter(j=>{
             if(j.project_id!=='bees_native'||!parameters?.worker_payload_sha256)return false;
             const source=j.frozen_parameters||{};
             const owner=state.machines.find(machine=>machine.id===j.assigned_machine_id);
@@ -8463,12 +8460,21 @@ document.addEventListener('DOMContentLoaded', () => {
             return current&&Array.isArray(entry.compatible_opponent_runtimes)
                 ?entry.compatible_opponent_runtimes.includes(source.runtime_version)
                 :source.worker_payload_sha256===parameters.worker_payload_sha256;
-        })) {
+        });
+        if(!eligible.length)return choices;
+        const query=new URLSearchParams({project_id:'bees_native',scope:'checkpoints'});
+        for(const job of eligible)query.append('job_id',job.id);
+        const response=await fetch('/api/hub/progress?'+query,{cache:'no-store',
+            signal:AbortSignal.timeout(60000)});
+        const data=await response.json();
+        if(!response.ok)throw Error(data.error||'Checkpoint history unavailable');
+        const receipts=new Map((data.evaluations||[]).map(row=>[row.job_id,row.points]));
+        for(const job of eligible) {
             const baseline=job.bees_baseline_checkpoint;
             if(baseline)add(job,baseline.checkpoint_sha256,baseline.steps_completed);
             if(job.checkpoint_ready_verified||job.checkpoint_stop_verified)
                 add(job,job.checkpoint_model_sha256,job.final_progress?.steps_completed);
-            for(const receipt of data.evaluations?.find(item=>item.job_id===job.id)?.points||[])
+            for(const receipt of receipts.get(job.id)||[])
                 if(receipt.dispatch_id===job.dispatch_id)add(job,receipt.checkpoint_sha256,receipt.steps_completed);
         }
         return choices;
