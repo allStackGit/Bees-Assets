@@ -1539,6 +1539,10 @@ pub struct CombatWorld {
     shard_profile_order: ActiveProfileOrder,
     pooled_shard_prototypes: Vec<FragmentPrototype>,
     pieces: Vec<AsteroidPieceState>,
+    /// Active visual pieces in physical-slot order. Reused slots are
+    /// reinserted by index so fade callbacks keep the same order as the
+    /// historical dense-slot scan without visiting inactive pool entries.
+    active_piece_slots: Vec<usize>,
     piece_profile_order: ActiveProfileOrder,
     free_piece_slots: Vec<usize>,
     pooled_piece_prototypes: Vec<FragmentPrototype>,
@@ -1762,6 +1766,7 @@ impl CombatWorld {
             shard_profile_order: ActiveProfileOrder::default(),
             pooled_shard_prototypes: Vec::new(),
             pieces: Vec::new(),
+            active_piece_slots: Vec::new(),
             piece_profile_order: ActiveProfileOrder::default(),
             free_piece_slots: Vec::new(),
             pooled_piece_prototypes: Vec::new(),
@@ -3158,6 +3163,9 @@ impl CombatWorld {
         self.pooled_shard_prototypes = pools.pooled_shards;
         self.asteroid_shard_family = pools.shard_families;
         self.pieces = pools.pieces;
+        self.active_piece_slots = self.pieces.iter().enumerate()
+            .filter_map(|(index, piece)| piece.active.then_some(index))
+            .collect();
         self.piece_profile_order = pools.piece_order;
         self.free_piece_slots = pools.free_piece_slots;
         self.pooled_piece_prototypes = pools.pooled_pieces;
@@ -5213,7 +5221,9 @@ impl CombatWorld {
             .ok_or(CombatWorldError::EntityIdExhausted)?;
         self.observe_entity_frontier(frontier);
         self.piece_profile_order.insert(piece.entity_id);
+        let slot = self.pieces.len();
         self.pieces.push(piece);
+        self.activate_asteroid_piece_slot(slot);
         Ok(())
     }
 
@@ -7069,18 +7079,30 @@ impl CombatWorld {
     /// Pieces are visual/non-colliding ObstacleType.AsteroidPiece entities.
     /// They still have world-local IDs, motion, fade state and pooling.
     fn advance_asteroid_pieces(&mut self, dt: f32) {
-        for index in 0..self.pieces.len() {
-            if !self.pieces[index].active { continue; }
+        let mut cursor = 0;
+        while cursor < self.active_piece_slots.len() {
+            let index = self.active_piece_slots[cursor];
             self.pieces[index].advance(dt);
             if !self.pieces[index].active {
                 self.reclaim_asteroid_piece(index);
+            } else {
+                cursor += 1;
             }
+        }
+    }
+
+    fn activate_asteroid_piece_slot(&mut self, index: usize) {
+        if let Err(position) = self.active_piece_slots.binary_search(&index) {
+            self.active_piece_slots.insert(position, index);
         }
     }
 
     /// Finish pool and profile bookkeeping after either the source fade timer
     /// or base Obstacle.Kill retires an asteroid fragment.
     fn reclaim_asteroid_piece(&mut self, index: usize) {
+        if let Ok(position) = self.active_piece_slots.binary_search(&index) {
+            self.active_piece_slots.remove(position);
+        }
         let piece = &self.pieces[index];
         self.piece_profile_order.remove(piece.entity_id);
         self.pooled_piece_prototypes.push(piece.prototype);
@@ -7197,8 +7219,11 @@ impl CombatWorld {
                 );
                 if let Some(slot) = self.free_piece_slots.pop() {
                     self.pieces[slot] = piece;
+                    self.activate_asteroid_piece_slot(slot);
                 } else {
+                    let slot = self.pieces.len();
                     self.pieces.push(piece);
+                    self.activate_asteroid_piece_slot(slot);
                 }
                 self.piece_profile_order.insert(piece_id);
                 self.events.push(CombatEvent::AsteroidPieceSpawned {
