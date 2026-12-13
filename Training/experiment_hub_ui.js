@@ -9923,7 +9923,9 @@ document.addEventListener('DOMContentLoaded', () => {
                         const envs=prompt('Initial Unity players: ',String(Math.max(1,Math.min(4,resources.cpus,Math.floor((resources.ram_mb-2048)/2048)))));
                         if(envs===null)return;
                         const adaptive=confirm('Enable adaptive actor population? OK: adaptive, Cancel: fixed.');
-                        const processes=prompt('Initial actor processes (1–8, no more than initial Unity players):','1');
+                        const defaultProcesses=adaptive&&resources.gpu_count===0&&
+                            resources.cpus>=16&&resources.ram_mb>=16384&&Number(envs)>=4?2:1;
+                        const processes=prompt('Initial actor processes (1–8, no more than initial Unity players):',String(defaultProcesses));
                         if(processes===null)return;
                         if(!confirm('Attach and start '+host.id+' for '+(j.run_name||j.configuration_name)+
                             '? The running learner is unchanged.'))return;

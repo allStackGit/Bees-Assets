@@ -1652,6 +1652,13 @@ function beesWanRouteMatches(pin,owner) {
 function beesActorOwnsCapacity(job) {
     return job.project_id==='bees_rollout'&&job.status!=='cancelled'&&!job.capacity_released_at;
 }
+// Uncalibrated CPU-only actors on a sufficiently large lease can start
+// independent collectors immediately. Keep explicit and measured layouts
+// authoritative; the adaptive search still qualifies later changes.
+function beesParallelCpuStart(actor,budget) {
+    return actor.auto_envs===true&&actor.device==='cpu'&&
+        budget.cpus>=16&&budget.ram_mb>=16384&&actor.envs>=4?2:1;
+}
 function beesActorSlots(job) {
     const initial=job.frozen_parameters.actor_processes??1;
     return job.frozen_parameters.auto_envs===true?
@@ -8089,7 +8096,7 @@ class ExperimentHub {
                 !['cpu','memory'].every(key=>machine.execution_capabilities?.cgroup_controllers?.includes(key)))))
             throw Error('Live attachment needs a running WAN learner and a connected, active native actor runtime.');
         const budget=resourceRequest(actor.resources);
-        const count=actor.actor_processes??1;
+        const count=actor.actor_processes??beesParallelCpuStart(actor,budget);
         if(actor.envs>budget.cpus||!Number.isSafeInteger(count)||count<1||
             count>Math.min(8,actor.envs)||
             (actor.device==='cuda'?
@@ -8242,8 +8249,11 @@ class ExperimentHub {
         // actors are implementation slots, not Hub jobs. This conservative
         // startup layout can subsequently tune each actor's population.
         const processCounts=value.actors.map(actor=>actor.actor_processes??1);
-        const desiredCounts=value.actors.map(actor=>actor.actor_processes??Math.max(1,
-            Math.min(8,Math.ceil(resourceRequest(actor.resources).cpus/16),Math.floor(actor.envs/4))));
+        const desiredCounts=value.actors.map(actor=>{
+            const budget=resourceRequest(actor.resources);
+            return actor.actor_processes??Math.max(beesParallelCpuStart(actor,budget),
+                Math.min(8,Math.ceil(budget.cpus/16),Math.floor(actor.envs/4)));
+        });
         let processSlots=processCounts.reduce((a,b)=>a+b,0);
         if(processSlots>64)throw Error('Bees remote actor process layout exceeds the broker slot budget.');
         while(processSlots<64) {
