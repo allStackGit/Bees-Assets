@@ -126,10 +126,15 @@ class NativePocaTrajectory(NamedTuple):
             teammate_continuous = []
             teammate_discrete = []
             teammate_rewards = []
+            group_dones = []
+            group_observations = [[] for _ in range(observation_count)]
             for status in experience.group_status:
                 teammate_rewards.append(status.reward)
                 teammate_continuous.append(status.action.continuous)
                 teammate_discrete.append(status.action.discrete)
+                group_dones.append(status.done)
+                for index, teammate_observation in enumerate(status.obs):
+                    group_observations[index].append(teammate_observation)
             group_continuous_field.append(teammate_continuous)
             group_discrete_field.append(teammate_discrete)
             groupmate_rewards_field.append(teammate_rewards)
@@ -137,6 +142,7 @@ class NativePocaTrajectory(NamedTuple):
 
             next_continuous = []
             next_discrete = []
+            next_group_observations = [[] for _ in range(observation_count)]
             next_statuses = (
                 self.steps[step_index + 1].group_status
                 if not is_last_step else experience.group_status
@@ -144,22 +150,21 @@ class NativePocaTrajectory(NamedTuple):
             for status in next_statuses:
                 next_continuous.append(status.action.continuous)
                 next_discrete.append(status.action.discrete)
+                if not is_last_step:
+                    for index, teammate_observation in enumerate(status.obs):
+                        next_group_observations[index].append(teammate_observation)
+            if is_last_step:
+                for teammate in self.next_group_obs:
+                    for index, teammate_observation in enumerate(teammate):
+                        next_group_observations[index].append(teammate_observation)
             group_next_continuous_field.append(next_continuous)
             group_next_discrete_field.append(next_discrete)
 
             for index in range(observation_count):
-                group_obs = [status.obs[index] for status in experience.group_status]
-                if is_last_step:
-                    group_next_obs = [
-                        teammate[index] for teammate in self.next_group_obs
-                    ]
-                else:
-                    group_next_obs = [
-                        status.obs[index]
-                        for status in self.steps[step_index + 1].group_status
-                    ]
-                group_observation_fields[index].append(group_obs)
-                next_group_observation_fields[index].append(group_next_obs)
+                group_observation_fields[index].append(group_observations[index])
+                next_group_observation_fields[index].append(
+                    next_group_observations[index]
+                )
 
             if experience.memory is not None:
                 if memory_field is None:
@@ -167,9 +172,7 @@ class NativePocaTrajectory(NamedTuple):
                 memory_field.append(experience.memory)
             masks_field.append(1.0)
             done_field.append(experience.done)
-            group_dones_field.append(
-                [status.done for status in experience.group_status]
-            )
+            group_dones_field.append(group_dones)
             continuous_action_field.append(experience.action.continuous)
             discrete_action_field.append(experience.action.discrete)
 
