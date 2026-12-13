@@ -173,8 +173,6 @@ class ElasticActorSession(worker.ActorSession):
 
     @property
     def _allocation_upload_limit(self):
-        if self._allocation is None:
-            return self.upload_workers
         return min(self.upload_workers, self._effective_actor_cpus or self.upload_workers)
 
     def _read_managed_allocation(self):
@@ -242,8 +240,6 @@ class ElasticActorSession(worker.ActorSession):
         if self._allocation is not None:
             os.environ["BEES_ACTOR_CPU_BUDGET"] = str(self._allocation["cpus"])
         super().start()
-        if self._effective_actor_cpus is not None:
-            self._active_upload_workers=min(self._active_upload_workers,self._effective_actor_cpus)
         if self._allocation is not None and self._allocation["profile"] is not None:
             envs, threads, lanes, gather = self._allocation["profile"]
             worker.atomic_write_text(self._env_target_path, str(envs)+"\n", encoding="ascii")
