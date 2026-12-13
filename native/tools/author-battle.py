@@ -820,7 +820,7 @@ def author(args) -> tuple[dict, dict, dict]:
     dt = scene["fixed_dt_seconds"]
     if not isinstance(dt, (float, int)) or not math.isfinite(dt) or dt <= 0:
         raise ValueError("invalid authored native fixed time step")
-    rounds = (2**32 - 1 if args.no_game_timeout else
+    rounds = (math.ceil(((1 << 31) - 1) / dt) if args.no_game_timeout else
               round(args.minutes * 60 / dt))
     if args.no_game_timeout and (args.trainable or
             scene.get("policy_episode") is not None or
@@ -828,7 +828,7 @@ def author(args) -> tuple[dict, dict, dict]:
         raise ValueError("unbounded source game timeout is only valid for non-policy gameplay")
     if args.objective_side is not None and args.objective_side not in (1, 2):
         raise ValueError("objective owner must be side 1 or 2")
-    if not 1 <= rounds < 1 << 32:
+    if not 1 <= rounds < 1 << 64:
         raise ValueError("battle duration cannot be represented as native fixed ticks")
 
     # Blueprints always come from full, explicit native ship definitions.
@@ -2766,7 +2766,7 @@ def battle_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed", type=int, default=12345)
     parser.add_argument("--minutes", type=int, default=4)
     parser.add_argument("--no-game-timeout", action="store_true",
-                        help="preserve a source Stage with no practical game timeout (non-policy gameplay only)")
+                        help="preserve Unity Stage.TimeoutTime's int.MaxValue-second default (non-policy gameplay only)")
     parser.add_argument("--objective", choices=(
                         "elimination", "survival", "extraction",
                         "escort", "demolition", "target_ship"),
