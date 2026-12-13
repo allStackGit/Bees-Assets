@@ -1081,13 +1081,38 @@ impl NativeDecisionCadence {
         if ship_id <= 0 || !self.bound_at_tick.contains_key(&ship_id) {
             return false;
         }
-        if period == self.period {
-            self.agent_periods.remove(&ship_id);
-        } else {
-            self.agent_periods.insert(ship_id, period);
-        }
+        self.set_agent_period_value(ship_id, period);
         self.rebuild_due_phases();
         true
+    }
+
+    /// Apply a roster-sized period change and rebuild the due-phase index
+    /// once, rather than once per controller during mass binding.
+    pub fn set_agent_periods(
+        &mut self, periods: impl IntoIterator<Item = (i64, NonZeroU32)>,
+    ) -> usize {
+        let mut changed = 0;
+        for (ship_id, period) in periods {
+            if ship_id <= 0 || !self.bound_at_tick.contains_key(&ship_id) {
+                continue;
+            }
+            changed += usize::from(self.set_agent_period_value(ship_id, period));
+        }
+        if changed > 0 {
+            self.rebuild_due_phases();
+        }
+        changed
+    }
+
+    fn set_agent_period_value(&mut self, ship_id: i64, period: NonZeroU32) -> bool {
+        if period == self.period {
+            self.agent_periods.remove(&ship_id).is_some()
+        } else if self.agent_periods.get(&ship_id) == Some(&period) {
+            false
+        } else {
+            self.agent_periods.insert(ship_id, period);
+            true
+        }
     }
 
     fn rebuild_due_phases(&mut self) {
@@ -1358,6 +1383,8 @@ pub struct NativeLevelState<M, A> {
     /// Individual agent clocks follow the active native policy registry.
     /// The source's default decision period is 5 physics steps.
     pub decisions: NativeDecisionCadence,
+    /// Reused roster-change batch for per-controller cadence updates.
+    decision_period_updates: Vec<(i64, NonZeroU32)>,
     pub campaign_dialogue: Option<crate::campaign_dialogue::CampaignDialogue>,
     /// Gesture-selected weapon groups belong to the authoritative Level.
     /// Controller 0 is local play; authenticated network controllers use
@@ -1530,6 +1557,7 @@ impl<M, A> NativeLevelState<M, A> {
         // the next step rather than retaining stale pre-restore entries.
         self.command_friendlies.clear();
         self.command_bomber_contacts.clear();
+        self.decision_period_updates.clear();
         self.hivemind_observers.clear();
         self.first_sightings.clear();
         self.formation_changed_squads.clear();
@@ -1606,6 +1634,7 @@ impl<M, A> NativeLevelState<M, A> {
         Self {
             combat, events, metadata, allocate_minion,
             decisions: NativeDecisionCadence::new(period),
+            decision_period_updates: Vec::new(),
             campaign_dialogue: None,
             held_fire_ships: HashMap::new(),
             point_fire_ships: BTreeSet::new(),
@@ -2225,17 +2254,25 @@ where
             &mut state.combat, &mut state.events, completed_tick,
         )?;
         if state.decisions.synchronize(&state.combat, completed_tick) {
+            state.decision_period_updates.clear();
             for (ship_id, binding_revision) in
                 state.combat.bound_policy_agent_bindings()
             {
-                if let Some(period) = state.metadata.decision_period_for_agent(ship_id) {
-                    state.decisions.set_agent_period(ship_id, period);
-                }
-                let period = state.decisions.period_for_agent(ship_id).get();
+                let period = if let Some(period) =
+                    state.metadata.decision_period_for_agent(ship_id)
+                {
+                    state.decision_period_updates.push((ship_id, period));
+                    period
+                } else {
+                    state.decisions.period_for_agent(ship_id)
+                };
                 state.events.set_policy_controller_decision_period(
                     completed_tick, ship_id, binding_revision, period,
                 );
             }
+            state.decisions.set_agent_periods(
+                state.decision_period_updates.iter().copied(),
+            );
         }
         counts.vision = state.refresh_vision_and_rewards(completed_tick)
             .map_err(NativeLevelStepError::Vision)?;
