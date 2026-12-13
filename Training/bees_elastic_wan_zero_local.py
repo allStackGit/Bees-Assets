@@ -148,7 +148,8 @@ class _VersionedTrajectory:
             return
         self.broker.record_ppo_trajectory_delivered(
             self.step_count, getattr(self.trajectory, "curriculum_battle_identity", None),
-            getattr(self.trajectory, "curriculum_battle_probability", None))
+            getattr(self.trajectory, "curriculum_battle_probability", None),
+            supply_group=self.supply_group)
         self._ppo_delivered_accounted = True
         self._pending_released = True
         self._reservation_finalizer.detach()
