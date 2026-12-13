@@ -47,13 +47,22 @@ def author_campaign(sql_dump: Path, user_id: int, output: Path,
         if complete_game:
             # The source manifest is derived entirely from the checked-in
             # twelve-mission catalog and this SQL save. The collection
-            # author extracts the save once, authors the campaign, and
-            # installs Challenge into that same native game library.
+            # author consumes one extraction, authors the campaign,
+            # installs Challenge, and includes the source FreePlay settings
+            # in that same native game library.
+            save = staging / "unity-save"
+            subprocess.run([
+                sys.executable, str(SAVE_EXTRACTOR), str(sql_dump), str(save),
+                "--user-id", str(user_id),
+            ], cwd=ROOT, check=True)
             manifest = staging / "source-manifest.json"
             manifest.write_text(json.dumps({
                 "schema_version": 1,
-                "campaign_save_sql_dump": str(sql_dump),
-                "campaign_save_user_id": user_id,
+                "campaign_save_directory": str(save),
+                "stock_freeplay": {
+                    "configuration": str(save / "configuration.json"),
+                    "starting_settings": str(save / "starting-settings.json"),
+                },
                 "missions": [
                     {
                         "source_campaign_mission_id": mission_id,
