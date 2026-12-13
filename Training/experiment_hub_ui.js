@@ -3430,12 +3430,15 @@ document.addEventListener('DOMContentLoaded', () => {
         select.id='hub-compare-'+slot;
         label.htmlFor=select.id;
         label.textContent='Run '+compareSerial;
-        select.addEventListener('change',()=>{saveComparisonRuns();renderComparison();});
+        select.addEventListener('change',()=>{
+            saveComparisonRuns();renderComparison();loadComparison();
+        });
         const remove=button('Remove',()=>{
             compareSlots.splice(compareSlots.indexOf(slot),1);
             row.remove();
             saveComparisonRuns();
             renderComparison();
+            loadComparison();
         });
         remove.title='Remove from comparison (does not modify the job)';
         const controls=document.createElement('div');
@@ -3643,26 +3646,61 @@ document.addEventListener('DOMContentLoaded', () => {
         elapsed_training_seconds:{label:'Reported elapsed training seconds'},
         active_training_time:{label:'Reported active training seconds'},
     };
+    function comparisonRunIds(projectId) {
+        return [...new Set((savedCompareRuns.get(projectId)||[]).filter(Boolean))].sort();
+    }
     async function loadComparison() {
         if(!state)return;
         const requested=project;
-        // A slow request must be allowed to complete. Replacing its serial
-        // every poll could discard every response indefinitely.
+        // Scope only native Bees; the legacy bridge and other project
+        // dashboards retain their existing full-history contract.
+        const scoped=['bees_native','bees_rollout'].includes(requested);
         if(comparisonRequests.has(requested))return;
+        // Establish the default selection from the registry before requesting
+        // history. An empty explicit selection must not mean every job.
+        if(scoped&&(selectionProject!==requested||!savedCompareRuns.has(requested)))
+            refreshComparisonKeepingViewport();
+        const ids=scoped?comparisonRunIds(requested):null;
+        const selectionKey=JSON.stringify(ids);
+        const prior=comparisonProject===requested?comparisonData:null;
+        const query=new URLSearchParams({project_id:requested});
+        if(scoped) {
+            query.set('scope','selected');
+            for(const id of ids) {
+                query.append('job_id',id);
+                const token=prior?.comparison_revisions?.[id];
+                if(token)query.append('known',id+':'+token);
+            }
+        }
         comparisonRequests.add(requested);
+        const selectionChanged=()=>scoped&&
+            JSON.stringify(comparisonRunIds(requested))!==selectionKey;
         try {
-            const response=await fetch('/api/hub/progress?project_id='+
-                encodeURIComponent(requested),{cache:'no-store',
-                    signal:AbortSignal.timeout(60000)});
+            const response=await fetch('/api/hub/progress?'+query,{cache:'no-store',
+                signal:AbortSignal.timeout(60000)});
             const body=await response.json();
             if(!response.ok)throw Error(body.error||'Progress series unavailable');
-            if(requested!==project)return;
+            if(requested!==project||selectionChanged())return;
+            if(scoped) {
+                const selected=new Set(ids);
+                const unchanged=new Set(body.comparison_unchanged||[]);
+                // Retain only selected runs. An omitted changed run is empty,
+                // not permission to preserve obsolete points or diagnostics.
+                for(const field of ['samples','evaluations','evaluation_regressions',
+                    'evaluation_diagnostics','evaluation_open_diagnostics']) {
+                    body[field]=[
+                        ...(prior?.[field]||[]).filter(row=>
+                            selected.has(row.job_id)&&unchanged.has(row.job_id)),
+                        ...(body[field]||[]).filter(row=>selected.has(row.job_id)),
+                    ];
+                }
+            }
             comparisonData=body;
             comparisonProject=requested;
             comparisonError=null;
             if(tab==='compare')refreshComparisonKeepingViewport();
         }catch(error){
-            if(requested!==project)return;
+            if(requested!==project||selectionChanged())return;
             // A transient progress-request failure must not erase already
             // verified chart observations or the selected metrics.
             if(comparisonProject!==requested)comparisonData=null;
@@ -3671,6 +3709,10 @@ document.addEventListener('DOMContentLoaded', () => {
             if(tab==='compare')refreshComparisonKeepingViewport();
         }finally{
             comparisonRequests.delete(requested);
+            // A selection edit during a request needs its own history now,
+            // not an obsolete response or a wait for the next poll.
+            if(requested===project&&tab==='compare'&&selectionChanged())
+                loadComparison();
         }
     }
     // Automatic comparison updates replace several panels and charts. Keep
@@ -11121,6 +11163,7 @@ document.addEventListener('DOMContentLoaded', () => {
         addComparisonSlot();
         saveComparisonRuns();
         renderComparison();
+        loadComparison();
     });
     $('hub-historical-import-submit').addEventListener('click',async()=>{
         const input=$('hub-historical-audit-file'),file=input.files?.[0];

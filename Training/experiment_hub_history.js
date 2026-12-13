@@ -333,6 +333,11 @@ class ProgressHistory {
         }
         return chartGameplayPoints(prior?[prior,latest]:[latest]).at(-1);
     }
+    revision(jobId) {
+        const entry=this.byJob.get(jobId);
+        return entry?[entry.last_received_ms,entry.points.length,
+            entry.points.at(-1)?.source_modified_at]:null;
+    }
     snapshot(projectId,knownJobs) {
         const known=new Set(knownJobs.filter(j=>j.project_id===projectId)
             .map(j=>j.id));

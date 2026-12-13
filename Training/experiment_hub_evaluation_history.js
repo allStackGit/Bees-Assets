@@ -881,6 +881,17 @@ class EvaluationHistory {
             return null;
         }
     }
+    // A successful append advances the archive byte position, including
+    // diagnostics and late evaluation receipts on completed jobs.
+    revision(job) {
+        try {
+            const stored=this.load(job.id,job.project_id);
+            return [stored.segment,stored.size];
+        }catch {
+            // Never certify an unreadable archive as unchanged.
+            return null;
+        }
+    }
     snapshot(projectId,jobs) {
         const samples=[],regressions=[],diagnostics=[],openDiagnostics=[];
         for(const job of jobs) {

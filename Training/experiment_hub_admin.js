@@ -92,8 +92,19 @@ function route(hub,method,pathname,query,value,bees) {
         if(pathname==='/api/hub/evaluation/targets')
             return {status:200,data:{targets:hub.evaluationTargets(
                 query.get('project_id'),query.get('machine_id'),query.get('suite_id'))}};
-        if(pathname==='/api/hub/progress')
-            return {status:200,data:hub.progressComparison(query.get('project_id'))};
+        if(pathname==='/api/hub/progress') {
+            const projectId=query.get('project_id');
+            if(query.get('scope')!=='selected'&&!query.has('job_id'))
+                return {status:200,data:hub.progressComparison(projectId)};
+            const known=new Map();
+            for(const item of query.getAll('known')) {
+                const split=item.indexOf(':');
+                if(split!==-1&&/^[a-f0-9]{64}$/.test(item.slice(split+1)))
+                    known.set(item.slice(0,split),item.slice(split+1));
+            }
+            return {status:200,data:hub.progressComparison(
+                projectId,query.getAll('job_id'),known)};
+        }
         if(pathname==='/api/hub/state')
             return {status:200,data:{...hub.snapshot(),
                 historical_evaluation_jobs:hub.historicalEvaluations(),

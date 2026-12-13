@@ -3923,16 +3923,42 @@ class ExperimentHub {
             throw Error('Historical evaluation imports require a registered TinyBrains project.');
         return this.evaluationHistory.importHistorical(value,this.state.jobs.map(j=>j.id));
     }
-    progressComparison(projectId) {
+    progressComparison(projectId,jobIds=null,known=new Map()) {
         this.project(projectId);
-        const chart=this.progressHistory.snapshot(projectId,this.state.jobs);
-        const comparisonJobs=[...this.state.jobs,...this.historicalEvaluations()];
+        let comparisonJobs=[...this.state.jobs,...this.historicalEvaluations()];
+        let revisions=null,unchanged=null;
+        if(jobIds!==null) {
+            const selected=new Set(jobIds);
+            comparisonJobs=comparisonJobs.filter(job=>
+                job.project_id===projectId&&selected.has(job.id));
+            // Tokens are valid only for this coordinator lifetime. A restart,
+            // recovery or archive replacement cannot certify an old response.
+            this.comparisonEpoch??=crypto.randomUUID();
+            revisions={};unchanged=[];
+            comparisonJobs=comparisonJobs.filter(job=>{
+                const evaluation=this.evaluationHistory.revision(job);
+                if(evaluation===null)return true;
+                const token=crypto.createHash('sha256').update(JSON.stringify([
+                    this.comparisonEpoch,job.id,
+                    this.progressHistory.revision(job.id),evaluation,
+                    job.evaluation_monitor,job.evaluation_suite_definitions,
+                ])).digest('hex');
+                revisions[job.id]=token;
+                if(known.get(job.id)!==token)return true;
+                unchanged.push(job.id);
+                return false;
+            });
+        }
+        const chart=this.progressHistory.snapshot(projectId,
+            jobIds===null?this.state.jobs:comparisonJobs);
         const evaluations=this.evaluationHistory.snapshot(projectId,comparisonJobs);
         return {...chart,evaluations:evaluations.samples,
             evaluation_regressions:evaluations.regressions,
             evaluation_diagnostics:evaluations.diagnostics,
             evaluation_open_diagnostics:evaluations.open_diagnostics,
-            evaluation_storage_warning:evaluations.storage_warning};
+            evaluation_storage_warning:evaluations.storage_warning,
+            ...(revisions===null?{}:{comparison_revisions:revisions,
+                comparison_unchanged:unchanged})};
     }
     // These are conservative coordinator-side claims, NOT operating system
     // isolation or an authorization to execute a workload.
