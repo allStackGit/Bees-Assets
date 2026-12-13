@@ -1,4 +1,4 @@
-//! Bounded reads for credential files that must never follow a swapped link.
+//! Bounded identity-checked reads for files that must not follow a swapped link.
 
 use std::fs;
 use std::io::{self, Read};
@@ -7,9 +7,21 @@ use std::path::Path;
 pub(crate) fn read_bounded_regular_file(
     path: &Path, max_bytes: u64, label: &str,
 ) -> io::Result<(fs::Metadata, Vec<u8>)> {
+    read_bounded_regular_file_with_empty(path, max_bytes, label, false)
+}
+
+pub(crate) fn read_bounded_regular_file_allow_empty(
+    path: &Path, max_bytes: u64, label: &str,
+) -> io::Result<(fs::Metadata, Vec<u8>)> {
+    read_bounded_regular_file_with_empty(path, max_bytes, label, true)
+}
+
+fn read_bounded_regular_file_with_empty(
+    path: &Path, max_bytes: u64, label: &str, allow_empty: bool,
+) -> io::Result<(fs::Metadata, Vec<u8>)> {
     let metadata = fs::symlink_metadata(path)?;
     if !metadata.is_file() || metadata.file_type().is_symlink() ||
-        metadata.len() == 0 || metadata.len() > max_bytes
+        (!allow_empty && metadata.len() == 0) || metadata.len() > max_bytes
     {
         return Err(io::Error::new(io::ErrorKind::InvalidInput,
             format!("{label} must be a bounded regular file")));

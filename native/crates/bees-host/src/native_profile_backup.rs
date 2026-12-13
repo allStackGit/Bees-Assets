@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -84,13 +84,13 @@ pub fn encode_profile(root: &Path) -> io::Result<String> {
         {
             return Err(invalid("native profile backup exceeds HiveMind's 6 MiB limit"));
         }
-        let mut bytes = Vec::with_capacity(metadata.len() as usize);
-        fs::File::open(&source_path)?.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 != metadata.len() || bytes.len() as u64 > MAX_FILE_BYTES {
+        let (opened_metadata, bytes) = crate::private_file::read_bounded_regular_file_allow_empty(
+            &source_path, MAX_FILE_BYTES, "native profile file",
+        )?;
+        if opened_metadata.len() != metadata.len() || bytes.len() as u64 != metadata.len() {
             return Err(invalid("native profile changed while it was being read"));
         }
-        let contents = if is_profile_settings_path(&archive_relative)
-        {
+        let contents = if is_profile_settings_path(&archive_relative) {
             sanitize_multiplayer_settings(&archive_relative, &bytes)?
         } else {
             bytes
