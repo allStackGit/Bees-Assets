@@ -694,11 +694,67 @@ impl NativePolicyOnlyMetadata {
         roster: &NativeSquadRoster,
         plan: NativeScriptedQueuePlan,
     ) -> Result<(), &'static str> {
+        self.enqueue_live_scripted_queue_authorized(roster, plan, &HashSet::new())
+    }
+
+    /// Variant for authentic campaign callbacks that can authorize the same
+    /// MapObject bombardment orders as an initially staged mission queue.
+    /// The target must be live in CombatWorld and either be this mission's
+    /// authored demolition target or an exact FireTank discovery cue from
+    /// the current completed tick. This preserves the source campaign's
+    /// authored knowledge boundary for queues added after Level staging.
+    pub fn enqueue_live_scripted_queue_with_map_objects(
+        &mut self,
+        roster: &NativeSquadRoster,
+        world: &CombatWorld,
+        events: &NativeLevelEventProcessor,
+        completed_tick: u64,
+        campaign: Option<CampaignDialogueSpec>,
+        authored_fire_tanks: &HashSet<i64>,
+        demolition_target: Option<(i32, i64)>,
+        plan: NativeScriptedQueuePlan,
+    ) -> Result<(), &'static str> {
+        let owner = roster.source_order().iter().copied()
+            .find(|owner| owner.squad_id == plan.squad_item_id)
+            .ok_or("live scripted queue requires a registered source squad")?;
+        let squad = roster.get(owner).ok_or("missing scripted source squad")?;
+        let mut authorized = HashSet::new();
+        for order in &plan.orders {
+            let NativeScriptedOrder::BombardMapObject { target_map_object_id } = order
+                else { continue };
+            let target = *target_map_object_id;
+            world.map_object_aim_point(target)
+                .ok_or("live scripted MapObject target is no longer available")?;
+            let demolition = demolition_target == Some((squad.side, target));
+            let spotted_fire_tank = authored_fire_tanks.contains(&target) &&
+                matches!(campaign,
+                    Some(CampaignDialogueSpec::TitaniaMinesweeper { player_side })
+                        if player_side == squad.side) &&
+                NativeMissionEvent::CampaignCue(
+                    NativeMissionCue::FireTankSpottedObject { object_id: target },
+                ).valid_for(campaign, |_| false,
+                    |id| authored_fire_tanks.contains(&id), |_| false) &&
+                events.campaign_cue_fired(completed_tick, |cue|
+                    NativeMissionCue::FireTankSpottedObject { object_id: target }
+                        .matches(cue));
+            if !demolition && !spotted_fire_tank {
+                return Err("live scripted MapObject target lacks an authored demolition or exact discovery authorization");
+            }
+            authorized.insert(target);
+        }
+        self.enqueue_live_scripted_queue_authorized(roster, plan, &authorized)
+    }
+
+    fn enqueue_live_scripted_queue_authorized(
+        &mut self,
+        roster: &NativeSquadRoster,
+        plan: NativeScriptedQueuePlan,
+        authorized_map_objects: &HashSet<i64>,
+    ) -> Result<(), &'static str> {
         if plan.squad_item_id <= 0 || plan.orders.is_empty() ||
             plan.orders.len() > 256 || plan.orders.iter().any(|order| !order.valid() ||
                 matches!(order, NativeScriptedOrder::Scouting { human_side, .. }
-                    if *human_side != self.player.human_side) ||
-                matches!(order, NativeScriptedOrder::BombardMapObject { .. })) ||
+                    if *human_side != self.player.human_side)) ||
             !matches!(plan.activation, NativeScriptedActivation::Immediate) {
             return Err("invalid live scripted command plan");
         }
@@ -713,6 +769,13 @@ impl NativePolicyOnlyMetadata {
             squad.members.iter().any(|id| !self.player.ships.contains_key(id))
         {
             return Err("live scripted command source lacks formation or settings");
+        }
+        if plan.orders.iter().any(|order|
+            matches!(order, NativeScriptedOrder::BombardMapObject {
+                target_map_object_id,
+            } if !authorized_map_objects.contains(target_map_object_id)))
+        {
+            return Err("live scripted MapObject bombardment requires physical target authorization");
         }
         let mut target_owners = BTreeMap::new();
         for order in &plan.orders {
