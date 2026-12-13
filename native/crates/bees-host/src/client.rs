@@ -342,7 +342,7 @@ pub struct NativeClient {
     spectator_follow: Option<i64>,
     spectator_press: Option<Vec2>,
     dialogue_sequence: Option<u32>,
-    dialogue_not_before: Option<Instant>,
+    dialogue_delay_remaining: f32,
     dialogue_carrier_tutorial: bool,
     dialogue_line: usize,
     dialogue_pause_started: Option<(u32, usize, Instant)>,
@@ -542,7 +542,7 @@ impl NativeClient {
             playback: false, fish_tank_series: None, fish_tank_history: None,
             fish_tank_offer: false, fish_tank_offer_press: None,
             spectator_follow: None, spectator_press: None,
-            dialogue_sequence: None, dialogue_not_before: None,
+            dialogue_sequence: None, dialogue_delay_remaining: 0.0,
             dialogue_carrier_tutorial: false,
             dialogue_line: 0,
             dialogue_pause_started: None, dialogue_reveal: None,
@@ -1458,6 +1458,15 @@ impl NativeClient {
         let realtime_elapsed = now.duration_since(self.previous_frame).as_secs_f32();
         self.realtime_frame_delta_seconds = realtime_elapsed;
         let elapsed = realtime_elapsed.min(0.1);
+        if self.dialogue_delay_remaining > 0.0 {
+            let scale = if self.paused || self.show_controls_help || self.battle_menu_open {
+                0.0
+            } else {
+                self.battle_speed()
+            };
+            self.dialogue_delay_remaining = (self.dialogue_delay_remaining -
+                elapsed * scale).max(0.0);
+        }
         self.previous_frame = now;
         let owner = (view.world_id, view.episode_revision);
         if self.selection_owner != Some(owner) {
@@ -1498,7 +1507,7 @@ impl NativeClient {
             self.show_controls_help = false;
             self.submitted_selection.clear();
             self.dialogue_sequence = None;
-            self.dialogue_not_before = None;
+            self.dialogue_delay_remaining = 0.0;
             self.dialogue_carrier_tutorial = false;
             self.dialogue_pause_started = None;
             self.held_fire_target = None;
@@ -1557,15 +1566,15 @@ impl NativeClient {
             let first_presentation = self.dialogue_sequence != Some(sequence);
             if first_presentation {
                 self.dialogue_sequence = Some(sequence);
-                let delay = crate::presentation::campaign_dialogue::
+                self.dialogue_delay_remaining = crate::presentation::campaign_dialogue::
                     cutscene_dialogue_delay_seconds(cue);
-                self.dialogue_not_before = (delay > 0.0)
-                    .then(|| now + Duration::from_secs_f32(delay));
                 self.dialogue_carrier_tutorial = !self.playback &&
                     !self.controls.has_seen_carrier_intro() &&
                     view.campaign_dialogue_side.is_some_and(|side| view.offers_carrier_tutorial(side));
                 self.dialogue_line = 0;
                 self.dialogue_pause_started = None;
+                self.dialogue_reveal = None;
+                self.dialogue_reveal_forced = false;
                 self.dialogue_intercom_played = false;
                 self.pluto_finale_camera = Default::default();
             }
@@ -1575,7 +1584,7 @@ impl NativeClient {
             };
             let pages = CampaignPages { cue, carrier_tutorial: self.dialogue_carrier_tutorial };
             let count = pages.count();
-            let intro_ready = self.dialogue_not_before.is_none_or(|at| now >= at);
+            let intro_ready = self.dialogue_delay_remaining <= 0.0;
             let prior_line = self.dialogue_line;
             let show_tooltips = self.controls.show_campaign_tooltips();
             let practice = view.pluto_fleet_practice;
@@ -1597,19 +1606,11 @@ impl NativeClient {
             self.dialogue_line = skip_disabled_tooltip_lines(
                 cue, self.dialogue_line, show_tooltips || practicing,
             );
-            if self.dialogue_reveal.as_ref().is_none_or(|(prior, index, _)|
+            if intro_ready && self.dialogue_reveal.as_ref().is_none_or(|(prior, index, _)|
                 *prior != sequence || *index != self.dialogue_line)
             {
                 self.dialogue_reveal = Some((sequence, self.dialogue_line, now));
                 self.dialogue_reveal_forced = false;
-            }
-            if intro_ready {
-                if let Some(not_before) = self.dialogue_not_before {
-                    if self.dialogue_reveal.is_some_and(|(_, _, started)| started < not_before) {
-                        self.dialogue_reveal = Some((sequence, self.dialogue_line, not_before));
-                        self.dialogue_reveal_forced = false;
-                    }
-                }
             }
             let tooltip_end = pages.tooltip_end(self.dialogue_line);
             if fleet_practice_input.is_none() && close {

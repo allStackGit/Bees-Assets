@@ -4700,7 +4700,7 @@ pub fn connect_remote_with_trust(
     let mut drag_start: Option<(Vec2, Vec2)> = None;
     let mut last_middle:Option<(f32,f32)>=None;
     let mut dialogue_key:Option<(u64,u64,u64)>=None;
-    let mut dialogue_not_before: Option<Instant> = None;
+    let mut dialogue_delay_remaining = 0.0_f32;
     let mut dialogue_line=0usize;
     let mut carrier_tutorial = false;
     let mut dialogue_intercom_played = false;
@@ -5288,10 +5288,9 @@ pub fn connect_remote_with_trust(
             ).ok();
             if cue!=dialogue_key {
                 dialogue_key=cue;dialogue_line=0;dialogue_pause_started=None;
-                dialogue_not_before = authored_cue
-                    .map(super::campaign_dialogue::cutscene_dialogue_delay_seconds)
-                    .filter(|seconds| *seconds > 0.0)
-                    .map(|seconds| now + Duration::from_secs_f32(seconds));
+                dialogue_delay_remaining = authored_cue
+                    .map_or(0.0, super::campaign_dialogue::cutscene_dialogue_delay_seconds);
+                dialogue_reveal_scope = None;
                 carrier_tutorial = state["campaign_dialogue"]["carrier_tutorial"] == true &&
                     !controls.has_seen_carrier_intro();
                 dialogue_intercom_played = false;
@@ -5299,8 +5298,12 @@ pub fn connect_remote_with_trust(
             }
             let pages = authored_cue.map(|cue| super::campaign_dialogue::CampaignPages { cue, carrier_tutorial });
             let count = pages.map_or(0, |pages| pages.count());
-            let intro_ready = dialogue_not_before.is_none_or(|at| now >= at);
-            dialogue_intro_waiting = !intro_ready && dialogue_not_before.is_some();
+            let game_speed = state["game_speed"].as_f64()
+                .map_or(1.0, |speed| (speed as f32).max(0.0));
+            dialogue_delay_remaining = (dialogue_delay_remaining - elapsed * game_speed)
+                .max(0.0);
+            let intro_ready = dialogue_delay_remaining <= 0.0;
+            dialogue_intro_waiting = !intro_ready && dialogue_delay_remaining > 0.0;
             let mut select_carrier_squads = false;
             if let Some(pages) = pages.filter(|_| count > 0) {
                 let prior_line = dialogue_line;
@@ -5327,17 +5330,11 @@ pub fn connect_remote_with_trust(
                         cue, index, controls.show_campaign_tooltips() || practicing,
                     ));
                 dialogue_line = skip_tooltips(dialogue_line);
-                if let Some(key) = dialogue_key.filter(|_| dialogue_line < count) {
-                    if dialogue_reveal_scope != Some((key, dialogue_line)) {
-                        dialogue_reveal_scope = Some((key, dialogue_line));
-                        dialogue_reveal_started = now;
-                        dialogue_reveal_forced = false;
-                    }
-                }
                 if intro_ready {
-                    if let Some(not_before) = dialogue_not_before {
-                        if dialogue_reveal_started < not_before {
-                            dialogue_reveal_started = not_before;
+                    if let Some(key) = dialogue_key.filter(|_| dialogue_line < count) {
+                        if dialogue_reveal_scope != Some((key, dialogue_line)) {
+                            dialogue_reveal_scope = Some((key, dialogue_line));
+                            dialogue_reveal_started = now;
                             dialogue_reveal_forced = false;
                         }
                     }
