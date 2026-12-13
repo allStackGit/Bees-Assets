@@ -1089,6 +1089,39 @@ def original_release_collection(root: Path) -> tuple[Path, dict]:
     return owned(menu_name), source
 
 
+def embedded_original_collection(library: Path) -> dict | None:
+    """Verify the source-derived collection wired into the default menu."""
+    default_library = (ROOT / "native/examples/native-library.json").resolve()
+    if library.resolve() != default_library:
+        return None
+    collection_root = default_library.parent / "original-game-collection"
+    if not (collection_root / "collection-receipt.json").is_file():
+        return None
+    _, source = original_release_collection(collection_root)
+    embedded_menu = json.loads(
+        (collection_root / "native-library.json").read_text(encoding="utf-8"),
+    )
+    default_menu = json.loads(default_library.read_text(encoding="utf-8"))
+    expected_games = [
+        {**game, "config": f"original-game-collection/{game['config']}"}
+        for game in embedded_menu["games"]
+    ]
+    default_games = {
+        game["id"]: game for game in default_menu["games"]
+        if game["id"].startswith("original-")
+    }
+    if (len(default_games) != len(expected_games) or
+            any(default_games.get(game["id"]) != game for game in expected_games)):
+        raise ValueError("built-in original games differ from their published collection")
+    expected_stock = {
+        key: f"original-game-collection/{value}"
+        for key, value in embedded_menu.get("stock_freeplay", {}).items()
+    }
+    if default_menu.get("stock_freeplay") != expected_stock:
+        raise ValueError("built-in Stock FreePlay differs from its published collection")
+    return source
+
+
 def verify_original_release(manifest: dict, games: list[dict], catalogs: dict,
                             stock_roles: set[str]) -> dict | None:
     if "original_source" not in manifest:
@@ -1478,6 +1511,8 @@ def main() -> None:
     original_source = None
     if args.original_collection is not None:
         library, original_source = original_release_collection(args.original_collection)
+    else:
+        original_source = embedded_original_collection(library)
     audio = original_audio_paths()
     staging = Path(tempfile.mkdtemp(prefix=".bees-native-", dir=output.parent))
     try:
