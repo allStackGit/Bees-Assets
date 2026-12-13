@@ -2309,12 +2309,21 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                 (index, 13, 2, new_gunship_id),
                 (index, 18, 1, new_scout_id),
             ))
-        if (mission_stories.get(index) == "titania_beenoculars" and
-                index not in variants["defeat"]):
-            # Unity selects 330/480 seconds from the preceding Minesweeper
-            # result inside the same mission method. Reuse its immutable
-            # physical scene and authored waves for the lost-route clock.
-            variants["defeat"][index] = (index - 1, None)
+        if mission_stories.get(index) == "titania_beenoculars":
+            # The captured source save identifies which Minesweeper branch
+            # it represents. Author the other branch against that prior
+            # mission outcome, reusing this physical scene and wave plan.
+            base_duration = run["levels"][0]["survival"]["seconds"]
+            if base_duration == titania_survival_durations[0]:
+                alternate_outcome = "defeat"
+            elif base_duration == titania_survival_durations[1]:
+                alternate_outcome = "victory"
+            else:
+                raise ValueError(
+                    "Titania Beenoculars duration disagrees with its source route"
+                )
+            if index not in variants[alternate_outcome]:
+                variants[alternate_outcome][index] = (index - 1, None)
         if (args.original_campaign and
                 mission_stories.get(index) == "titania_beenoculars" and
                 not any(grant[0] == index for grant in args.victory_grant) and
@@ -2604,14 +2613,20 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
             # TitaniaRouteState carries the preceding real Minesweeper
             # result. Both route clocks come from the same source method and
             # share its physical scene and timed Bee waves.
+            base_duration = run["levels"][0]["survival"]["seconds"]
+            alternate_outcome = (
+                "defeat" if base_duration == titania_survival_durations[0]
+                else "victory" if base_duration == titania_survival_durations[1]
+                else None
+            )
             if (index <= 1 or
                     mission_stories.get(index - 1) != "titania_minesweeper" or
-                    variants["defeat"][index][0] != index - 1 or
-                    run["levels"][0]["survival"]["seconds"] !=
-                        titania_survival_durations[1]):
+                    alternate_outcome is None or
+                    index not in variants[alternate_outcome] or
+                    variants[alternate_outcome][index][0] != index - 1):
                 raise ValueError(
                     "Titania Beenoculars needs the preceding Minesweeper "
-                    "and its source-derived defeat route duration"
+                    "and the matching source-derived alternate outcome route"
                 )
         if mission_stories.get(index) == "uranus_on_the_defensive":
             # Source HasMetAlejandraAndEmilia can be established by the
@@ -2875,22 +2890,25 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                     f"{outcome} or finished gate on mission {previous}"
                 )
             if variant_path is None:
-                if (outcome != "defeat" or
-                        mission_stories.get(index) != "titania_beenoculars"):
+                if mission_stories.get(index) != "titania_beenoculars":
                     raise ValueError("only Titania Beenoculars has a source-derived route variant")
+                variant_duration = (
+                    titania_survival_durations[0]
+                    if outcome == "victory" else titania_survival_durations[1]
+                )
                 variant_origin = source_path
                 variant_scene = copy.deepcopy(scene)
                 variant_run = copy.deepcopy(run)
                 variant_run["levels"][0]["campaign_dialogue"] = None
                 variant_run["levels"][0]["survival"]["seconds"] = \
-                    titania_survival_durations[1]
+                    variant_duration
                 fixed_dt = variant_scene.get("fixed_dt_seconds")
                 if (type(fixed_dt) not in (int, float) or
                         not math.isfinite(fixed_dt) or fixed_dt <= 0):
                     raise ValueError("Titania Beenoculars route needs the source fixed-step duration")
                 variant_run["max_rounds"] = max(
                     variant_run["max_rounds"],
-                    math.ceil(titania_survival_durations[1] / fixed_dt),
+                    math.ceil(variant_duration / fixed_dt),
                 )
                 provenance_variant = copy.deepcopy(provenance)
             else:
@@ -2901,12 +2919,13 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                 )
             apply_story(index, variant_scene, variant_run)
             if (mission_stories.get(index) == "titania_beenoculars" and
-                    (outcome != "defeat" or previous != index - 1 or
+                    (previous != index - 1 or
                     variant_run["levels"][0]["survival"]["seconds"] !=
-                        titania_survival_durations[1])):
+                        (titania_survival_durations[0] if outcome == "victory"
+                         else titania_survival_durations[1]))):
                 raise ValueError(
-                    "Titania Beenoculars defeat variant must preserve the "
-                    "source duration after losing Minesweeper"
+                    "Titania Beenoculars outcome variant must preserve its "
+                    "source duration from the preceding Minesweeper result"
                 )
             if provenance_variant["player_fleet_contract"] != stable_roster:
                 raise ValueError(
