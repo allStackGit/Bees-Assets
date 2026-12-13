@@ -534,6 +534,10 @@ def attach_source_campaign_context(scene: dict, mission: dict,
             "user_side": source_context["human_side"],
         },
     })
+    # Unity's per-level options are source-authoring input only. The native
+    # scene stores their resolved gameplay fields above and rejects unknown
+    # runtime keys, so keep this table on source_view and out of scene JSON.
+    scene.pop("campaign_level_options", None)
     if "source_titania_one_won" in source_context:
         source_view["source_titania_one_won"] = source_context["source_titania_one_won"]
     source_contract = source_campaign_level_contract(source_view)
