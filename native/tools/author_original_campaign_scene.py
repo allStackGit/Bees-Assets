@@ -1282,7 +1282,10 @@ def write_playable_run(output: Path, source_run: Path, scene_path: Path,
              if isinstance(row, dict) and type(row.get("item_id")) is int),
             default=0) + 1,
     )
-    run["max_rounds"] = 45_000
+    # Unity Stage.TimeoutTime defaults to int.MaxValue when unset. Keep the
+    # native session alive for the full representable Level tick horizon;
+    # mission victory/defeat conditions end ordinary play much sooner.
+    run["max_rounds"] = (1 << 32) - 1
     run["episodes_per_world"] = 1
     run["levels"] = [{
         "scene": os.path.relpath(scene_path.resolve(), output.parent.resolve())
