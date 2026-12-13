@@ -45,7 +45,7 @@ def load_manifest(path: Path) -> dict:
     if (not isinstance(manifest, dict) or
             not {"schema_version", "missions"} <= manifest.keys() or
             set(manifest) - {"schema_version", "physics_matrix", "missions", "stock_freeplay",
-                             "campaign_save_directory", "campaign_save_sql_dump",
+                             "campaign_save_directory", "campaign_save_sql_dump", "source_sql_sha256",
                              "campaign_save_user_id"} or
             manifest["schema_version"] != 1 or
             ("physics_matrix" in manifest and
@@ -62,6 +62,9 @@ def load_manifest(path: Path) -> dict:
             ("campaign_save_user_id" in manifest and
              (type(manifest["campaign_save_user_id"]) is not int or
               manifest["campaign_save_user_id"] <= 0)) or
+            ("source_sql_sha256" in manifest and
+             (not isinstance(manifest["source_sql_sha256"], str) or
+              re.fullmatch(r"[0-9a-f]{64}", manifest["source_sql_sha256"]) is None)) or
             (("campaign_save_sql_dump" in manifest) !=
              ("campaign_save_user_id" in manifest)) or
             ("campaign_save_directory" in manifest and
@@ -615,6 +618,8 @@ def author_collection(source_manifest: Path, destination: Path,
             "kind": "native_original_campaign_source_collection",
             "source_manifest_sha256": manifest_sha,
             "source_manifest": source_manifest_label or str(source_manifest),
+            **({"source_sql_sha256": configuration["source_sql_sha256"]}
+               if "source_sql_sha256" in configuration else {}),
             "physics_matrix_sha256": collision_matrix_sha,
             "source_capture_indexes": [
                 {"path": str(path), "sha256": digest}

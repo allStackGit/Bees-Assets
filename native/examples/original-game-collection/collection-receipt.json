@@ -184,5 +184,6 @@
       "path": "stock-freeplay/starting-settings.json",
       "sha256": "8beb3a25e499a80e2dffb7cc0820a3e60edfad8007fd358efdf49ad23599e794"
     }
-  }
+  },
+  "source_sql_sha256": "ca47d46d2834f596b1021e037b4bab85bbc119bce1057f47e294eb9eb8e4910d"
 }

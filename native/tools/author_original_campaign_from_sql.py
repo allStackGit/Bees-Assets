@@ -11,6 +11,7 @@ can supply those source records without replacing the user's saved fleet.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -83,6 +84,7 @@ def author_campaign(sql_dump: Path | None, save_directory: Path | None,
             manifest.write_text(json.dumps({
                 "schema_version": 1,
                 "campaign_save_directory": "unity-save",
+                "source_sql_sha256": file_sha256(sql_dump),
                 "stock_freeplay": {
                     "configuration": "unity-save/configuration.json",
                     "starting_settings": "unity-save/starting-settings.json",
@@ -184,6 +186,14 @@ def prepare_fresh_campaign_save(sql_dump: Path, save: Path, staging: Path) -> No
     )
     (save / "campaign_fleet_data.json").write_text("[]\n", encoding="utf-8")
     (save / "campaign_saved_squads_data.json").write_text("[]\n", encoding="utf-8")
+
+
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def main() -> None:

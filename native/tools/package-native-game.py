@@ -1060,6 +1060,12 @@ def original_release_collection(root: Path) -> tuple[Path, dict]:
         "source_library_sha256": menu_sha,
         "campaign_id": primary["id"],
     }
+    source_sql_sha = receipt.get("source_sql_sha256")
+    if source_sql_sha is not None:
+        if (not isinstance(source_sql_sha, str) or
+                re.fullmatch(r"[0-9a-f]{64}", source_sql_sha) is None):
+            raise ValueError("original collection has an invalid SQL source digest")
+        source["source_sql_sha256"] = source_sql_sha
     challenge_name = "challenge-link-receipt.json"
     if (root / challenge_name).exists() or any(item["kind"] == "challenge" for item in games):
         challenge, _ = document(challenge_name)
@@ -1098,6 +1104,10 @@ def embedded_original_collection(library: Path) -> dict | None:
     if not (collection_root / "collection-receipt.json").is_file():
         return None
     _, source = original_release_collection(collection_root)
+    checked_in_sql = ROOT / "SampleData/bees_test(1).sql"
+    if (not checked_in_sql.is_file() or
+            source.get("source_sql_sha256") != file_sha256(checked_in_sql)):
+        raise ValueError("built-in original collection is stale against its checked-in SQL source")
     embedded_menu = json.loads(
         (collection_root / "native-library.json").read_text(encoding="utf-8"),
     )
@@ -1130,10 +1140,13 @@ def verify_original_release(manifest: dict, games: list[dict], catalogs: dict,
     if (not isinstance(source, dict) or
             not {"collection_sha256", "source_library_sha256", "campaign_id", "stock_freeplay"} <= source.keys() or
             set(source) - {"collection_sha256", "source_library_sha256", "campaign_id",
-                           "challenge_id", "stock_freeplay"} or
+                           "challenge_id", "stock_freeplay", "source_sql_sha256"} or
             any(not isinstance(source.get(field), str) or
                 re.fullmatch(r"[0-9a-f]{64}", source[field]) is None
                 for field in ("collection_sha256", "source_library_sha256")) or
+            ("source_sql_sha256" in source and
+             (not isinstance(source["source_sql_sha256"], str) or
+              re.fullmatch(r"[0-9a-f]{64}", source["source_sql_sha256"]) is None)) or
             source["stock_freeplay"] != sorted(stock_roles)):
         raise ValueError("invalid original source declaration in native release")
     campaign = source["campaign_id"]
