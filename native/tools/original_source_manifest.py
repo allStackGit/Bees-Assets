@@ -25,6 +25,8 @@ CHALLENGE_AUTHORING_FILES = (
     "native/tools/import-unity-polygon-obstacle.mjs",
     "native/tools/import-unity-projectile-colliders.mjs",
     "native/tools/import-unity-ship-colliders.mjs",
+    "native/tools/unity-asteroid-colliders.mjs",
+    "native/tools/unity-box-obstacle-colliders.mjs",
     "native/tools/unity-freeplay-maps.mjs",
     "native/assets/asteroid-colliders.json",
     "native/assets/asteroid-fragments.json",
