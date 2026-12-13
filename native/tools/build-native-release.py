@@ -167,7 +167,12 @@ def archive_release(directory: Path, archive: Path) -> None:
 
 def original_release_arguments(parser, args, extra: list[str]) -> list[str]:
     source_sql = args.original_source_sql_dump is not None
-    fresh_campaign = args.original_source_fresh_campaign
+    # A source-only SQL dump has no player profile to select. Treat that
+    # common release-build input as a fresh campaign automatically; a
+    # supplied ID continues to opt into authoring from that saved profile.
+    fresh_campaign = args.original_source_fresh_campaign or (
+        source_sql and args.original_source_user_id is None
+    )
     if source_sql and args.original_source_manifest is not None:
         parser.error("choose --original-source-manifest or --original-source-sql-dump")
     if fresh_campaign and not source_sql:
@@ -251,11 +256,11 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--original-source-manifest", type=Path,
                         help="author the original campaign from local Unity source data before packaging")
     parser.add_argument("--original-source-sql-dump", type=Path,
-                        help="author original careers from checked-in Unity sources and a SQL database dump")
+                        help="author original careers from checked-in Unity sources and a SQL dump; without a user ID, starts a fresh new-player career")
     parser.add_argument("--original-source-user-id", type=int,
                         help="stored_user_data userId to use with --original-source-sql-dump")
     parser.add_argument("--original-source-fresh-campaign", action="store_true",
-                        help="build a new-player Campaign, Challenge and FreePlay library from checked-in Unity sources and SQL source data, without a saved account")
+                        help="explicitly select a new-player Campaign, Challenge and FreePlay library from checked-in Unity sources and SQL data")
     parser.add_argument("--original-campaign-options", type=Path,
                         help="optional campaign title and source-approved authoring options (SQL mode defaults to the original campaign title)")
     parser.add_argument("--original-challenge-options", type=Path,
@@ -309,7 +314,9 @@ def main(argv: list[str] | None = None) -> None:
     ) as staging_name:
         stage = Path(staging_name)
         collection = None
-        if original_sql is not None and args.original_source_fresh_campaign:
+        if original_sql is not None and (
+                args.original_source_fresh_campaign or
+                args.original_source_user_id is None):
             collection = stage / "original"
             subprocess.run([
                 sys.executable, str(FRESH_CAMPAIGN_AUTHOR),
