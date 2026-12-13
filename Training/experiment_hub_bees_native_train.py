@@ -2259,6 +2259,7 @@ def main():
     local_workers=[]
     adaptive_targets=[]
     local_arenas_per_process=1
+    density_trial={"attempted":False,"phase":None,"selected":None,"rates":{},"reason":None}
     adaptive_state={"baseline":None,"best_rate":None,"best_count":None,
                     "settled":False,"deadline":0.0,"last_resize":0.0,
                     "peak_ratio":0.0,"peak_vram":0.0,
@@ -2411,7 +2412,7 @@ def main():
             # Missing diagnostics must never prevent a checkpoint continuation.
             return None
 
-    def launch_local_workers():
+    def launch_local_workers(*, density_override=None, population_override=None):
         if not actor_pipeline:
             return
         actor_script=training_script.with_name("bees_elastic_wan_actor_worker.py")
@@ -2422,7 +2423,7 @@ def main():
         actor_device=job["device"] if job.get("inference_device") in ("learner","separate") else "cpu"
         shared_gpu = actor_device == "cuda" and (collectors > 1 or dual_enabled)
         threads=1 if actor_device=="cuda" else min(64,max(1,cpu_budget//(2*collectors)))
-        if shared_gpu:
+        if shared_gpu and inference_directory is None:
             # Only this process receives the local inference GPU. The actor
             # processes keep CPU-only templates and independent Unity managers.
             inference_directory=tempfile.TemporaryDirectory(prefix="bees-infer-",dir="/tmp")
@@ -2468,12 +2469,18 @@ def main():
                 if not launch_owner(secondary,learner_gpu_env,"overflow-inference-live.json",borrow=True):
                     return
             actor_device="cpu"
+        elif shared_gpu:
+            # Density trials replace only the collectors/players. Keep
+            # the inference owners and their exact selected GPU route.
+            directory=Path(inference_directory.name)/"primary"
+            secondary=Path(inference_directory.name)/"overflow"
+            actor_device="cpu"
         # Treat the configured starting environment count as independent
         # arenas. Adaptive trials resize communicator/player processes; each
         # process owns several independent Unity Levels and their agent groups.
         # Preserve exact fixed arena populations and avoid changing remote
         # actor/eval recipes. An explicit trusted override can qualify other group sizes.
-        requested=os.environ.get("BEES_LOCAL_ARENAS_PER_PROCESS")
+        requested=os.environ.get("BEES_LOCAL_ARENAS_PER_PROCESS") if density_override is None else density_override
         if requested is None:
             # Amortize each Unity player, communicator, GC pool and IPC
             # exchange across independent arenas. On larger shared-GPU
@@ -2506,7 +2513,8 @@ def main():
             raise ValueError("Local Unity arena group must be between 1 and 16.")
         if job.get("auto_envs"):
             initial_processes=max(collectors,math.ceil(job["num_envs"]/local_arenas_per_process))
-            retained = continuation_population(local_arenas_per_process)
+            retained = (population_override if population_override is not None else
+                        continuation_population(local_arenas_per_process))
             if retained is not None:
                 initial_processes = retained
                 log(f"[Bees adaptive collectors] seed continuation at {retained} previously measured players; requalify local supply on current topology.", flush=True)
@@ -2549,7 +2557,7 @@ def main():
                         "BEES_HUB_WAN_STATUS_PATH","BEES_HUB_WAN_JOB_ID"):
                 actor_env.pop(key,None)
             actor_root=episode_root/f"collector-{index}"
-            actor_root.mkdir(mode=0o700)
+            actor_root.mkdir(mode=0o700,exist_ok=True)
             actor_env.update({
                 "BEES_TRAINING_LOG_DIR":str(actor_root),
                 "BEES_TRAINING_STOP_FILE":str(stop_file),
@@ -3453,11 +3461,183 @@ def main():
         except (OSError,ValueError,KeyError,TypeError):
             return None
 
+    def density_memory_safe(extra_players=0):
+        # Read actual current memory, including the learner reservoir.
+        # Admission uses the existing conservative per-player PSS estimate.
+        try:
+            cg=Path("/sys/fs/cgroup")
+            relative=next(line.split(":",2)[2] for line in Path("/proc/self/cgroup").read_text().splitlines()
+                          if line.startswith("0::"))
+            candidate=cg/relative.lstrip("/")
+            if (candidate/"memory.current").is_file():
+                cg=candidate
+            memory=cgroup_memory_sample(cg)
+            limit=memory["limit_bytes"]
+            estimate=adaptive_state.get("estimated_player_bytes")
+            vram=leased_vram_ratio(leased_pcis)
+            return (type(limit) is int and limit>0 and type(estimate) is int and estimate>0
+                    and vram is not None and vram<0.90
+                    and memory["working_set_bytes"]+extra_players*estimate
+                        < limit-experience_memory_reserve(limit,learner=True))
+        except (OSError,ValueError,KeyError,TypeError,StopIteration,RuntimeError):
+            return False
+
+    def density_sample(topology):
+        if topology is None or not topology[2] or not topology[3]:
+            return None
+        try:
+            status=json.loads((root/"wan-status.json").read_text())
+            stamp=status["reported_at_unix_ms"]
+            if (status.get("job_id")!=job["job_id"] or
+                    type(stamp) is not int or not 0<=time.time()*1000-stamp<=30000
+                    or status.get("curriculum_stage")!=topology[0]):
+                return None
+            from bees_runtime_capacity import broker_supply_is_uncongested
+            if not broker_supply_is_uncongested(status):
+                return None
+            accepted=status["accepted_steps_by_group"]
+            delivered=status["ppo_delivered_steps_by_group"]
+            groups=status["registered_supply_groups"]
+            registered=status["registered_env_counts"]
+            counters=[]
+            for index,target in enumerate(adaptive_targets):
+                expected=int(target.read_text())
+                report=root/f"collector-{index}-throughput.json"
+                if time.time()-report.stat().st_mtime>30:
+                    return None
+                sample=json.loads(report.read_text())
+                actor=str(sample["actor_id"])
+                group=job["job_id"]+f"-local-{index}"
+                if (sample.get("arenas_per_process")!=local_arenas_per_process
+                        or sample.get("env_count")!=expected
+                        or sample.get("local_env_count")!=expected
+                        or sample.get("resize_in_progress") is not False
+                        or registered.get(actor)!=expected or groups.get(actor)!=group):
+                    return None
+                pair=(accepted.get(group,0),delivered.get(group,0))
+                if any(type(value) is not int or value<0 for value in pair):
+                    return None
+                counters.append(pair)
+            return stamp,tuple(counters)
+        except (OSError,ValueError,KeyError,TypeError,AttributeError):
+            return None
+
+    def restart_density(density,count):
+        log(f"[Bees arena density] replace collectors: {count} players x {density} arenas",flush=True)
+        close_local_workers()
+        adaptive_targets.clear()
+        for index in range(collectors):
+            # Previous process counters must not qualify a new layout.
+            (root/f"collector-{index}-throughput.json").unlink(missing_ok=True)
+        if stopped or observe_stop_marker():
+            return
+        launch_local_workers(density_override=density,population_override=count)
+
+    def finish_density(reason, keep=False):
+        trial=density_trial
+        if not keep and trial["phase"]=="candidate":
+            restart_density(trial["incumbent_density"],trial["incumbent_count"])
+        trial.update(phase=None,selected=local_arenas_per_process,reason=reason,sample=None)
+        if trial["changed"]:
+            # A restarted collector has new process-local counters. Reuse
+            # neither old population windows nor GPU placement evidence.
+            now=time.monotonic()
+            adaptive_state.update(bootstrap_done=False,supply_qualified=False,
+                settled=False,best_count=None,best_rate=None,rates={},baseline=None,
+                bootstrap_sample=None,bootstrap_rates={},bootstrap_rate_windows={},
+                bootstrap_finished=False,trial_started=None,probe_started=None,
+                restore_count=None,planned_targets=None,transition_started=None,
+                deadline=now+30,retry_at=now,reason=reason,
+                peak_ratio=0.0,peak_vram=0.0,last_resize=now)
+            adaptive_state.pop("bootstrap_backlog_at",None)
+            gpu_trial.update(settled=True,best_count=gpu_trial["count"],
+                rates={},sample=None,population=None,best_rate=None,best_cost=None,
+                retry_at=now+30,reason="requalify after arena density trial")
+        release_capacity_trial()
+        log("[Bees arena density] "+reason,flush=True)
+
+    def adapt_density(topology):
+        """One paired, equal-arena layout comparison per job, before borrowing GPUs."""
+        trial=density_trial
+        now=time.monotonic()
+        if trial["phase"] is None:
+            if (trial["attempted"] or topology is None or not topology[3]
+                    or inference_directory is None or local_arenas_per_process<2
+                    or os.environ.get("BEES_LOCAL_ARENAS_PER_PROCESS") is not None
+                    or not adaptive_state["settled"] or adaptive_state["planned_targets"] is not None
+                    or now<adaptive_state["deadline"] or not gpu_trial["settled"]
+                    or gpu_trial["count"]!=0 or gpu_trial["rates"]
+                    or adaptive_state["curriculum_stage"]!=topology[0]
+                    or adaptive_state["external_topology"]!=topology[1]):
+                return False
+            incumbent=adaptive_state["best_count"]
+            if type(incumbent) is not int or incumbent<collectors:
+                return False
+            density=local_arenas_per_process
+            candidate=density//2
+            arenas=incumbent*density
+            if arenas%candidate:
+                return False
+            count=arenas//candidate
+            if (count>min(64*collectors,job["cpu_quota"])
+                    or sum(int(path.read_text()) for path in adaptive_targets)!=incumbent
+                    or not density_memory_safe(count-incumbent)):
+                return False
+            if not acquire_capacity_trial():
+                return False
+            trial.update(attempted=True,phase="baseline",context=topology[:2],
+                started=now,sample=None,incumbent_density=density,
+                incumbent_count=incumbent,candidate_density=candidate,
+                candidate_count=count,changed=False,reason="measuring equal-arena incumbent")
+            log(f"[Bees arena density] qualify {incumbent}x{density} versus {count}x{candidate}",flush=True)
+        if stopped or observe_stop_marker():
+            release_capacity_trial()
+            return True
+        if ((topology is not None and topology[:2]!=trial["context"])
+                or now-trial["started"]>300 or not density_memory_safe()):
+            finish_density("density comparison interrupted; retain incumbent")
+            return True
+        sample=density_sample(topology)
+        if sample is None:
+            trial["sample"]=None
+            return True
+        previous=trial["sample"]
+        if previous is None:
+            trial["sample"]=sample
+            return True
+        elapsed=(sample[0]-previous[0])/1000
+        deltas=[(a-c,b-d) for (a,b),(c,d) in zip(sample[1],previous[1])]
+        if elapsed<0 or any(min(pair)<0 for pair in deltas):
+            trial["sample"]=sample
+            return True
+        if elapsed<90:
+            return True
+        rate=min(sum(pair[0] for pair in deltas),sum(pair[1] for pair in deltas))/elapsed
+        if rate<=0:
+            finish_density("no useful PPO ingress during density comparison")
+            return True
+        trial["rates"][local_arenas_per_process]=rate
+        if trial["phase"]=="baseline":
+            if not density_memory_safe(trial["candidate_count"]-trial["incumbent_count"]):
+                finish_density("insufficient memory for alternate arena density")
+                return True
+            trial.update(phase="candidate",changed=True,sample=None,reason="measuring alternate arena density")
+            restart_density(trial["candidate_density"],trial["candidate_count"])
+            trial["started"]=time.monotonic()
+            return True
+        baseline=trial["rates"][trial["incumbent_density"]]
+        keep=rate>=baseline*(1+MIN_GAIN)
+        finish_density(f"density {local_arenas_per_process} measured {rate:.2f} vs {baseline:.2f} PPO ingress SPS; "
+                       +("retain candidate" if keep else "restore incumbent"),keep=keep)
+        return True
+
     def tune_capacity():
         if not adaptive_targets:
             return
         now=time.monotonic()
         topology=external_topology()
+        if adapt_density(topology):
+            return
         if topology is None:
             # Do not compare rates from unknown remote topology. Safety
             # pressure is handled independently of optimization evidence.
@@ -3878,7 +4058,7 @@ def main():
                  "secondary_share":share,"overflow_request_slots":overflow_count,"overflow_request_slots_total":collectors,
                  "best":gpu_trial["best_count"],"population":gpu_trial["population"],
                  "rates":gpu_trial["rates"],"reason":gpu_trial["reason"]}
-            settled=bool(environment["settled"] and not environment["transitioning"] and
+            settled=bool(density_trial["phase"] is None and environment["settled"] and not environment["transitioning"] and
                 environment["target"]==environment["best"] and now>=adaptive_state["deadline"] and
                 (not gpu["enabled"] or (gpu["settled"] and gpu["route"]==gpu["best"] and
                     gpu["route"]==environment["measured_route"] and
@@ -3888,6 +4068,7 @@ def main():
             record={"schema_version":1,"job_id":job["job_id"],"sampled_monotonic":now,
                     "settled":settled,"search_complete":complete,
                     "environment":environment,"gpu":gpu,
+                    "arena_density":{key:density_trial[key] for key in ("attempted","phase","selected","rates","reason")},
                     "external_topology":adaptive_state["external_topology"],
                     "curriculum_stage":adaptive_state["curriculum_stage"]}
             temporary=root/"capacity-live.tmp"
