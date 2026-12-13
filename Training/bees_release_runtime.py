@@ -161,7 +161,19 @@ def package_runtime(
         raise ValueError(f"Training directory does not exist: {training_root}")
 
     files = _runtime_source_files(training_root)
-    entries = _entries_from_files(files)
+    payloads = {}
+    for path in files:
+        if path.is_symlink():
+            raise ValueError("Training runtime source cannot be redirected: " + path.name)
+        payload = path.read_bytes()
+        if path.suffix == ".py":
+            try:
+                compile(payload, str(path), "exec")
+            except SyntaxError as exc:
+                raise ValueError("Invalid Python runtime source: " + str(exc)) from exc
+        payloads[path.name] = payload
+    entries = [{"path": name, "size": len(payload), "sha256": _sha256_bytes(payload)}
+               for name, payload in payloads.items()]
     runtime_version = _runtime_version(entries)
     manifest = {
         "schema_version": SCHEMA_VERSION,
@@ -189,8 +201,8 @@ def package_runtime(
             compression=zipfile.ZIP_DEFLATED,
             compresslevel=9,
         ) as bundle:
-            for path in files:
-                bundle.writestr(_zip_info(path.name), path.read_bytes())
+            for name, payload in payloads.items():
+                bundle.writestr(_zip_info(name), payload)
             bundle.writestr(_zip_info(VERSION_NAME), version_bytes)
             bundle.writestr(_zip_info(MANIFEST_NAME), manifest_bytes)
         os.replace(temporary, output)
