@@ -1685,8 +1685,18 @@ def main():
     elif int(os.environ.get("WORLD_SIZE", "1")) > 1:
         parser.error("distributed native learner must request the full torchrun world")
     install_bees_actor()
-    from bees_mlagents_ppo_compat import install_value_estimate_key_fix
+    from bees_mlagents_ppo_compat import (
+        install_continuous_sigma_guard,
+        install_inactive_continuous_action_masking,
+        install_value_estimate_key_fix,
+    )
     install_value_estimate_key_fix()
+    # The capture learner constructs POCATrainer directly, outside the
+    # ML-Agents launcher. Install the same Bees PPO/POCA implementation as
+    # the ordinary trainer so its configured minibatch optimizations, action
+    # masks, group weighting, and sigma guard apply to native captures too.
+    install_inactive_continuous_action_masking()
+    install_continuous_sigma_guard()
     set_torch_config(TorchSettings(device=str(device)))
     # Every native CUDA/ROCm PPO minibatch previously forced multiple
     # GPU-to-CPU scalar synchronizations for diagnostic losses and
