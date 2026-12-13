@@ -1078,6 +1078,26 @@ def _validate_dynamic_episode(
     )
 
 
+def _record_training_row(agent, row, learning_agents, measurements):
+    """Count and validate one decision during trajectory row assembly."""
+    if measurements is None:
+        return
+    if agent not in learning_agents:
+        measurements["native_capture_opponent_steps"] = (
+            measurements.get("native_capture_opponent_steps", 0) + 1
+        )
+        return
+    mission_present = row["observations"][NATIVE_MISSION_ACTIVE_INDEX]
+    if mission_present == 1.0:
+        measurements["native_capture_mission_learner_decisions"] = (
+            measurements.get("native_capture_mission_learner_decisions", 0) + 1
+        )
+    elif mission_present != 0.0:
+        raise ValueError(
+            "native mission observation flag is neither zero nor one"
+        )
+
+
 def _dynamic_trajectories(rollout, horizon, behavior_id, measurements=None):
     """Reconstruct real per-controller decision intervals for late agents.
 
@@ -1097,6 +1117,7 @@ def _dynamic_trajectories(rollout, horizon, behavior_id, measurements=None):
     decision_ticks = defaultdict(list)
     for tick, frame in frames:
         for agent, row in frame.items():
+            _record_training_row(agent, row, learning_agents, measurements)
             if agent in learning_agents:
                 decision_ticks[agent].append(tick)
                 decision_rows[agent].append(row)
@@ -1323,10 +1344,13 @@ def trajectories(rollouts, horizon, behavior_id, measurements=None):
         previous = {}
         initial_action = np.zeros(6, dtype=np.int32)
         for (tick, frame), (next_tick, following) in zip(frames, frames[1:]):
-            actions = {
-                agent: ActionTuple(row["sampled_continuous"], row["discrete"].astype(np.int32))
-                for agent, row in frame.items() if agent in learning_agents
-            }
+            actions = {}
+            for agent, row in frame.items():
+                _record_training_row(agent, row, learning_agents, measurements)
+                if agent in learning_agents:
+                    actions[agent] = ActionTuple(
+                        row["sampled_continuous"], row["discrete"].astype(np.int32),
+                    )
             # Keep the tiny 1v1 path allocation-free. For large mixed-team
             # batches, index the frame once instead of scanning every enemy
             # for each MA-POCA groupmate query. Preserve frame order.
@@ -1733,8 +1757,6 @@ def main():
     processing_cpu_started = time.process_time()
     terminal_steps = 0
     episode_keys = set()
-    opponent_steps = 0
-    mission_learner_decisions = 0
     capture_stats = {}
     capture_read_wall_seconds = 0.0
     trajectory_ingest_wall_seconds = 0.0
@@ -1766,28 +1788,10 @@ def main():
             # Dynamic Queen/reinforcement cohorts carry an additional
             # per-agent start clock, but both paths have the same first
             # seven required episode fields.
-            key, _, ticks, _, _, _, learning_agents = rollout[:7]
+            key = rollout[0]
             if key in episode_keys:
                 parser.error("the same completed episode was supplied more than once")
             episode_keys.add(key)
-            # Fuse mission-evidence accounting into the existing
-            # learner/opponent partition walk. This is the *actual*
-            # optimizer's source decision data, not a guessed Level plan
-            # or a separate training-only observation encoder.
-            for _, frame in ticks:
-                for agent, row in frame.items():
-                    if agent not in learning_agents:
-                        opponent_steps += 1
-                    else:
-                        mission_present = row["observations"][
-                            NATIVE_MISSION_ACTIVE_INDEX
-                        ]
-                        if mission_present == 1.0:
-                            mission_learner_decisions += 1
-                        elif mission_present != 0.0:
-                            raise ValueError(
-                                "native mission observation flag is neither zero nor one"
-                            )
             for trajectory in trajectories(
                 (rollout,), settings.time_horizon, behavior.behavior_id,
                 capture_stats,
@@ -1796,6 +1800,10 @@ def main():
                 terminal_steps += int(trajectory.done_reached)
             trajectory_ingest_wall_seconds += time.perf_counter() - ingest_started
             trajectory_ingest_cpu_seconds += time.process_time() - ingest_cpu_started
+    opponent_steps = capture_stats.get("native_capture_opponent_steps", 0)
+    mission_learner_decisions = capture_stats.get(
+        "native_capture_mission_learner_decisions", 0,
+    )
     # Mission flags and durable physical terminal records must reconcile
     # exactly. This also catches a goal accidentally encoded in a plain
     # elimination battle, even without a parent collector summary.
