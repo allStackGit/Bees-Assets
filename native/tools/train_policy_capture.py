@@ -1777,15 +1777,36 @@ def main():
     )
     pending_trajectories = []
     pending_experiences = 0
+    trajectory_batch_count = 0
+    trajectory_batch_trajectories = 0
+    trajectory_batch_experiences = 0
+    trajectory_batch_max_experiences = 0
+    trajectory_batch_wall_seconds = 0.0
+    trajectory_batch_cpu_seconds = 0.0
 
     def flush_pending_trajectories():
         nonlocal pending_trajectories
         nonlocal pending_experiences, terminal_steps
+        nonlocal trajectory_batch_count, trajectory_batch_trajectories
+        nonlocal trajectory_batch_experiences, trajectory_batch_max_experiences
+        nonlocal trajectory_batch_wall_seconds, trajectory_batch_cpu_seconds
         if not pending_trajectories:
             return
         batch, pending_trajectories = pending_trajectories, []
+        batch_experiences = pending_experiences
         pending_experiences = 0
+        batch_wall_started = time.perf_counter()
+        batch_cpu_started = time.process_time()
         _process_poca_trajectory_batch(trainer, batch)
+        trajectory_batch_wall_seconds += time.perf_counter() - batch_wall_started
+        trajectory_batch_cpu_seconds += time.process_time() - batch_cpu_started
+        trajectory_batch_count += 1
+        trajectory_batch_trajectories += len(batch)
+        trajectory_batch_experiences += batch_experiences
+        trajectory_batch_max_experiences = max(
+            trajectory_batch_max_experiences,
+            batch_experiences,
+        )
         terminal_steps += sum(int(trajectory.done_reached) for trajectory in batch)
 
     episode_keys = set()
@@ -2248,6 +2269,16 @@ def main():
         "capture_read_and_validation_cpu_seconds": capture_read_cpu_seconds,
         "trajectory_assembly_and_ingest_wall_seconds": trajectory_ingest_wall_seconds,
         "trajectory_ingest_cpu_seconds": trajectory_ingest_cpu_seconds,
+        "trajectory_value_batch_count": trajectory_batch_count,
+        "trajectory_value_batch_trajectories": trajectory_batch_trajectories,
+        "trajectory_value_batch_experiences": trajectory_batch_experiences,
+        "trajectory_value_batch_max_experiences": trajectory_batch_max_experiences,
+        "trajectory_value_batch_wall_seconds": trajectory_batch_wall_seconds,
+        "trajectory_value_batch_cpu_seconds": trajectory_batch_cpu_seconds,
+        "trajectory_value_batch_experiences_per_second": (
+            trajectory_batch_experiences / trajectory_batch_wall_seconds
+            if trajectory_batch_wall_seconds else None
+        ),
         "optimizer_update_wall_seconds": update_wall_seconds,
         "optimizer_update_cpu_seconds": update_cpu_seconds,
         "optimizer_steps_per_update_second": steps / update_wall_seconds if update_wall_seconds else None,
