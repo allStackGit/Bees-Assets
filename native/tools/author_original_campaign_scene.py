@@ -650,6 +650,82 @@ def author_human_campaign_fleet(output: Path, save_directory: Path,
     enemy_positions_by_type: dict[int, list[list[float]]] = {}
     source_roster = {row["saved_squad_id"]: row
                      for row in source_context.get("saved_squad_roster", [])}
+    titania2_center = None
+    titania2_occupied: list[tuple[list[float], float]] = []
+    if mission["id"] == 8:
+        source = (ROOT / "Scripts/Levels/Titania2Beenoculars.cs").read_text(
+            encoding="utf-8",
+        )
+        center_match = re.search(
+            r"Titania2Center\s*=\s*new Vector2\(\s*(-?\d+(?:\.\d+)?)f?\s*,\s*"
+            r"(-?\d+(?:\.\d+)?)f?\s*\)", source,
+        )
+        if center_match is None:
+            raise ValueError("Unity Titania II source center is unavailable")
+        titania2_center = [float(center_match.group(1)), float(center_match.group(2))]
+        titania_map = json.loads(MAPS.read_text(encoding="utf-8"))[mission["map_index"]]
+        gameplay = (ROOT / "Scripts/ConfigData.Gameplay.cs").read_text(
+            encoding="utf-8-sig",
+        )
+        sizes_block = re.search(
+            r"ShipSizes\s*=\s*new Dictionary<ShipTypes, Vector2Int>\s*\{(.*?)\};",
+            gameplay, re.DOTALL,
+        )
+        if sizes_block is None:
+            raise ValueError("Unity source ShipSizes table is unavailable")
+        titania2_ship_sizes = {
+            types[name]: (int(width) / 8.0, int(height) / 8.0)
+            for name, width, height in re.findall(
+                r"\{\s*ShipTypes\.(\w+)\s*,\s*new Vector2Int\(\s*(\d+)\s*,\s*(\d+)\s*\)\s*\}",
+                sizes_block.group(1),
+            ) if name in types
+        }
+        if not titania2_ship_sizes:
+            raise ValueError("Unity source ShipSizes table has no campaign hulls")
+        half_extent = min(titania_map["bounds_max"])
+
+    def titania2_squad_center(saved: dict, members: list[dict]) -> list[float] | None:
+        if titania2_center is None:
+            return None
+        if any(member["ship_type"] not in titania2_ship_sizes for member in members):
+            raise ValueError("Titania II source squad contains an unknown native hull")
+        # Match Squad.GetWidth/GetHeight using the saved formation offsets
+        # and Unity's actual source ShipSizes table (pixels / 8 units).
+        left = min(member["offset"][0] - titania2_ship_sizes[member["ship_type"]][0] * 0.5
+                   for member in members)
+        right = max(member["offset"][0] + titania2_ship_sizes[member["ship_type"]][0] * 0.5
+                    for member in members)
+        bottom = min(member["offset"][1] - titania2_ship_sizes[member["ship_type"]][1] * 0.5
+                     for member in members)
+        top = max(member["offset"][1] + titania2_ship_sizes[member["ship_type"]][1] * 0.5
+                  for member in members)
+        radius = max(right - left, top - bottom) * 0.5 + 8.0
+        for ring in range(1, 13):
+            for x in range(-ring, ring + 1):
+                for y in range(-ring, ring + 1):
+                    if max(abs(x), abs(y)) != ring:
+                        continue
+                    candidate = [titania2_center[0] + x * 24.0,
+                                 titania2_center[1] + y * 24.0]
+                    if any(abs(candidate[axis]) + radius > half_extent
+                           for axis in (0, 1)):
+                        continue
+                    dx = candidate[0] - titania2_center[0]
+                    dy = candidate[1] - titania2_center[1]
+                    if math.hypot(dx, dy) < 22.0 + radius:
+                        continue
+                    if any(math.hypot(candidate[0] - occupied[0][0],
+                                      candidate[1] - occupied[0][1]) <
+                           radius + occupied[1]
+                           for occupied in titania2_occupied):
+                        continue
+                    titania2_occupied.append((candidate, radius))
+                    return candidate
+        raise ValueError(
+            f"Unity Titania II could not stage SavedSquad {saved['saved_squad_id']} "
+            "within the authored map"
+        )
+
     for group in source_enemy_groups:
         for saved_id in group["saved_squad_ids"]:
             saved = source_roster.get(saved_id)
@@ -685,7 +761,8 @@ def author_human_campaign_fleet(output: Path, save_directory: Path,
             if kind not in types.values():
                 raise ValueError("source campaign saved squad has an unknown native ship class")
             counts_by_type[kind] = counts_by_type.get(kind, 0) + 1
-            starting_position = (
+            squad_center = titania2_squad_center(saved, members)
+            starting_position = squad_center if squad_center is not None else (
                 [300.0, 300.0] if saved.get("saved_squad_id") ==
                 source_context.get("source_uranus_barge_saved_squad_id") else
                 source_context["starting_positions"][source_context["human_side"] - 1]
