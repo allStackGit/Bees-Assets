@@ -7429,6 +7429,24 @@ impl CombatWorld {
                 }
             }
         }
+
+        // Unity invokes Projectile.FixedUpdate even when neither contact
+        // queue received an entry. Those shots still expire after crossing
+        // their authored range, so collision-group dispatch cannot own the
+        // complete lifetime pass. Shots handled above have already had this
+        // check at their callback boundary; repeating the strict predicate
+        // here is inert for them and covers every contact-free live shot.
+        let mut slot = 0;
+        while slot < self.physics.active_projectile_indices().len() {
+            let index = self.physics.active_projectile_indices()[slot];
+            if !self.projectiles[index].is_explosion() &&
+                !matches!(&self.projectiles[index].behavior, ImpactBehavior::StrikerBomb(_)) &&
+                self.physics.projectiles()[index].motion.has_exceeded_range() {
+                self.end_projectile(index);
+            } else {
+                slot += 1;
+            }
+        }
         self.processing_contacts.clear();
         self.processing_obstacle_contacts.clear();
 
