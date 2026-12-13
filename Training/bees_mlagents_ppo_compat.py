@@ -7111,6 +7111,13 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 "Bees factorized POCA requires the cached feed-forward "
                 "minibatch path; refusing to fall back to full group observations."
             )
+        # The cached optimizer will not read these source rows again. Release
+        # them before optional GPU promotion so source, CPU cache, and GPU cache
+        # do not all remain live through the transfer peak.
+        source_fields_released = _poca_release_cached_update_buffer_fields(
+            update_buffer,
+            tensor_cache,
+        )
         materialize_seconds = time.perf_counter() - materialize_started
         _poca_record_timing("materialize", materialize_seconds)
 
@@ -7135,10 +7142,6 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             tensor_cache, device_cache = _promote_poca_update_tensor_cache(
                 tensor_cache
             )
-        source_fields_released = _poca_release_cached_update_buffer_fields(
-            update_buffer,
-            tensor_cache,
-        )
         device_cache["source_fields_released"] = source_fields_released
         if diagnostics_enabled:
             workload_profile.update(
