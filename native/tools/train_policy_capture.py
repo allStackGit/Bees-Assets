@@ -1850,6 +1850,7 @@ def main():
             if key in episode_keys:
                 parser.error("the same completed episode was supplied more than once")
             episode_keys.add(key)
+            trajectory = None
             for trajectory in trajectories(
                 (rollout,), settings.time_horizon, behavior.behavior_id,
                 capture_stats,
@@ -1874,6 +1875,11 @@ def main():
                     flush_pending_trajectories()
             trajectory_ingest_wall_seconds += time.perf_counter() - ingest_started
             trajectory_ingest_cpu_seconds += time.process_time() - ingest_cpu_started
+            # Pending trajectories own the observations needed by PPO. The
+            # episode frame dictionaries and the final loop-variable
+            # trajectory are no longer inputs; release them before decoding
+            # another episode so two rollout containers do not overlap.
+            del rollout, trajectory
     ingest_started = time.perf_counter()
     ingest_cpu_started = time.process_time()
     flush_pending_trajectories()
