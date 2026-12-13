@@ -2190,11 +2190,6 @@ where
         let mut bans = self.driver.strategy_request_bans(
             &self.simulation, owner, std::iter::empty::<String>(),
         ).map_err(DurableConnectionError::GameplayRequest)?;
-        if !source.activate_mining {
-            bans = bees_gameplay::squad_composition::banned_strategy_names(
-                &[bees_hivemind::dispatch::LocalCommandKind::Mining], bans,
-            );
-        }
         bans = add_no_enemy_strategy_bans(matchup.enemy.is_some(), bans);
         self.connection.request_strategy(
             owner, matchup.enemy, matchup.matchup,

@@ -384,7 +384,6 @@ where
 #[derive(Clone, Debug)]
 pub struct NativeSourceStrategyRequestInputs {
     pub matchup: crate::strategy_matchup::NativeSourceStrategyMatchup,
-    pub activate_mining: bool,
 }
 
 #[derive(Debug)]
@@ -1056,7 +1055,7 @@ impl NativeLevelBatchDriver {
         &self, simulation: &Simulation<NativeLevelState<M, A>, NativeLevelRules>,
         owner: SquadLifetime, existing: impl IntoIterator<Item=String>,
     ) -> Result<Vec<String>, NativeStrategyRequestError>
-    where M: NativeLevelRewardMetadata + NativeLevelCommandContext,
+    where M: NativeLevelRewardMetadata + NativeLevelActivationContext,
           A: FnMut(SquadLifetime, i64) -> Result<SquadLifetime, SquadRosterError>,
     {
         let index = self.locate_live_owner(simulation, owner)
@@ -1090,7 +1089,10 @@ impl NativeLevelBatchDriver {
                 &[LocalCommandKind::ClosestFriendly], names,
             );
         }
-        let combat = &simulation.world(index).expect("located world").state.combat;
+        let source_world = simulation.world(index).expect("located world");
+        let activate_mining = source_world.state.metadata.source_mining_enabled()
+            .ok_or(NativeStrategyRequestError::MissingSourceBans)?;
+        let combat = &source_world.state.combat;
         let [bee_side, human_side] = events.sides();
         let mut dynamic = Vec::with_capacity(3);
         use bees_sim::combat_world::{
@@ -1127,7 +1129,7 @@ impl NativeLevelBatchDriver {
             obstacle.kind == bees_sim::obstacle::ObstacleKind::MiningAsteroid &&
             obstacle.live()
         );
-        if !owns_miner || !has_mining_target {
+        if !activate_mining || !owns_miner || !has_mining_target {
             dynamic.push(LocalCommandKind::Mining);
         }
         Ok(crate::squad_composition::banned_strategy_names(&dynamic, names))
@@ -1194,15 +1196,13 @@ impl NativeLevelBatchDriver {
         }
         // Must know the actual Level.ActivateMining value before
         // emitting any server request, even when no miners are present.
-        let activate_mining = state.metadata.source_mining_enabled()
+        state.metadata.source_mining_enabled()
             .ok_or(NativeStrategyRequestError::MissingSourceBans)?;
         let matchup = state.metadata.source_strategy_matchup(
             &mut state.combat, state.events.roster(), owner,
             selection.enemy,
         ).map_err(NativeStrategyRequestError::Source)?;
-        Ok(matchup.map(|matchup| NativeSourceStrategyRequestInputs {
-            matchup, activate_mining,
-        }))
+        Ok(matchup.map(|matchup| NativeSourceStrategyRequestInputs { matchup }))
     }
 
     /// Correlate one real BeesServer GetStrategyResponse to the connection's
