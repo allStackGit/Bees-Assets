@@ -300,7 +300,14 @@ def write_stock_freeplay(root: Path, stock: dict) -> tuple[dict, dict]:
 
 def author_collection(source_manifest: Path, destination: Path,
                       original_campaign_options: Path | None = None,
-                      original_challenge_options: Path | None = None) -> dict:
+                      original_challenge_options: Path | None = None,
+                      source_manifest_label: str | None = None) -> dict:
+    if source_manifest_label is not None and (
+            not isinstance(source_manifest_label, str) or
+            not source_manifest_label.strip() or
+            len(source_manifest_label) > 256 or
+            any(ord(character) < 32 for character in source_manifest_label)):
+        raise ValueError("source manifest label must be a short printable description")
     source_manifest = source_manifest.resolve(strict=True)
     if original_campaign_options is not None:
         original_campaign_options = original_campaign_options.resolve(strict=True)
@@ -603,7 +610,7 @@ def author_collection(source_manifest: Path, destination: Path,
             "schema_version": 1,
             "kind": "native_original_campaign_source_collection",
             "source_manifest_sha256": manifest_sha,
-            "source_manifest": str(source_manifest),
+            "source_manifest": source_manifest_label or str(source_manifest),
             "physics_matrix_sha256": collision_matrix_sha,
             "source_capture_indexes": [
                 {"path": str(path), "sha256": digest}
@@ -1136,11 +1143,14 @@ def main():
     parser.add_argument("--original-challenge-options", type=Path,
                         help="original ten-level Challenge fleet/planet plan; "
                              "install the unlocked career in the same native game menu")
+    parser.add_argument("--source-manifest-label",
+                        help="stable printable provenance label for a generated manifest")
     args = parser.parse_args()
     result = author_collection(
         args.manifest, args.output_directory,
         original_campaign_options=args.original_campaign_options,
         original_challenge_options=args.original_challenge_options,
+        source_manifest_label=args.source_manifest_label,
     )
     print(json.dumps(result, sort_keys=True), flush=True)
 

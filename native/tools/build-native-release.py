@@ -309,6 +309,8 @@ def main(argv: list[str] | None = None) -> None:
                     "arguments": [],
                 }, indent=2) + "\n", encoding="utf-8")
             original_args = [
+                "--source-manifest-label",
+                "Unity source campaign catalog with selected SQL save profile",
                 "--original-campaign-options",
                 str(campaign_options.resolve(strict=True)),
             ]
