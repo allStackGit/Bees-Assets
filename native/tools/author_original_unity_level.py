@@ -1307,7 +1307,11 @@ def original_campaign_source_artifacts() -> tuple[Path, ...]:
         levels / "Level.RandomSquadSetup.cs",
         levels / "Level.Environment.cs",
         levels / "LevelConstructor.cs",
+        levels / "CampaignScenarioDriver.cs",
+        levels / "CampaignObjectiveRules.cs",
         levels / "Level.Campaign.Shared.cs",
+        levels / "Level.Ending.cs",
+        root / "Scripts" / "CampaignDialogueOverrides.cs",
         levels / "Titania1Minesweeper.cs",
         levels / "Titania2Beenoculars.cs",
         levels / "Titania2ReinforcementRouting.cs",
@@ -1325,6 +1329,30 @@ def original_campaign_source_artifacts() -> tuple[Path, ...]:
         root / "native" / "assets" / "unity-freeplay-maps.json",
         root / "native" / "assets" / "unity-freeplay-resource-layouts.json",
         root / "native" / "assets" / "unity-freeplay-mining.json",
+        # Imported physical assets used when source campaign scenes are
+        # converted into native map colliders and asteroid lifecycle data.
+        root / "native" / "assets" / "asteroid-colliders.json",
+        root / "native" / "assets" / "asteroid-fragments.json",
+        root / "native" / "assets" / "box-obstacle-colliders.json",
+        root / "native" / "assets" / "polygon-obstacle-colliders.json",
+        root / "native" / "assets" / "projectile-colliders.json",
+        root / "native" / "assets" / "unity-physics-matrix.json",
+        # Campaign extraction and packaging are part of the authored result,
+        # not merely invocation wrappers around this scene author.
+        root / "native" / "tools" / "author_original_campaign_scene.py",
+        root / "native" / "tools" / "author_original_campaign_from_sql.py",
+        root / "native" / "tools" / "author_original_mission_collection.py",
+        root / "native" / "tools" / "author_campaign.py",
+        root / "native" / "tools" / "extract-unity-sql-save.py",
+        root / "native" / "tools" / "author-titania2-waves.py",
+        # Keep source import changes visible in receipts even before a
+        # checked-in generated catalog is refreshed.
+        root / "native" / "tools" / "import-unity-asteroid-colliders.mjs",
+        root / "native" / "tools" / "import-unity-asteroid-fragments.mjs",
+        root / "native" / "tools" / "import-unity-box-obstacle-colliders.mjs",
+        root / "native" / "tools" / "import-unity-polygon-obstacle.mjs",
+        root / "native" / "tools" / "import-unity-projectile-colliders.mjs",
+        root / "native" / "tools" / "import-unity-freeplay-environment.mjs",
         root / "native" / "tools" / "native_campaign_catalog.py",
         Path(__file__).resolve(),
     ]
