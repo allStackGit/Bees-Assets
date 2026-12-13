@@ -46,6 +46,7 @@ function usage() {
         'Usage: node Training/bees_build_workers.js [--platform linux|windows|both]',
         '       [--unity-editor /absolute/path/to/Editor/Unity] [--python EXECUTABLE]',
         '       [--install-root /absolute/worker/install/root] [--activate]',
+        '       [--runtime-only] (reuse the currently installed Unity player release)',
         '       [--settings-snapshot /absolute/bees-training-settings.json]',
         '       [--inventory /absolute/private/machines.json] [--machine ID]...',
         '       [--apply] [--activate]',
@@ -69,7 +70,7 @@ function usage() {
 
 function options(argv) {
     const result = { platform: 'linux', editor: '', python: '', installRoot: '',
-        inventory: '', machines: [], apply: false, activate: false,
+        inventory: '', machines: [], apply: false, activate: false, runtimeOnly: false,
         settingsSnapshot: path.join(paths.beesRoot,'TrainingSettings','bees-training-settings.json') };
     for (let i = 0; i < argv.length; i++) {
         if (argv[i] === '-h' || argv[i] === '--help') return { help: true };
@@ -99,6 +100,9 @@ function options(argv) {
             if (result.machines.includes(value))
                 throw Error('--machine cannot be selected twice: '+value);
             result.machines.push(value);
+        } else if (name === '--runtime-only') {
+            result.runtimeOnly = true;
+            continue;
         } else if (name === '--apply') {
             result.apply = true;
             continue;
@@ -110,6 +114,8 @@ function options(argv) {
         }
         i++;
     }
+    if (result.runtimeOnly && !result.installRoot)
+        throw Error('--runtime-only requires the local installed base release (--install-root).');
     if (result.installRoot && result.inventory && !result.apply)
         throw Error('Local --install-root with remote --inventory requires --apply.');
     if (result.machines.length && !result.inventory)
@@ -276,14 +282,15 @@ async function build(argv = process.argv.slice(2)) {
     }
     if (arg.inventory && process.platform !== 'linux')
         throw Error('Remote Unity distribution from the build command requires a Linux SSH operator host.');
+    const python = arg.python
+        ? resolveCommand(arg.python)
+        : resolveCommand(process.platform === 'win32' ? 'python' : 'python3');
+    if (arg.runtimeOnly) return buildRuntimeOnly(arg,python);
     const version = projectVersion();
     const {readSnapshot}=require('./bees_capture_training_settings');
     const settings=readSnapshot(arg.settingsSnapshot,paths.assetsRoot);
     console.log('Frozen training settings: '+crypto.createHash('sha256').update(settings).digest('hex'));
     const editor = resolveUnityEditor({ unityEditor: arg.editor });
-    const python = arg.python
-        ? resolveCommand(arg.python)
-        : resolveCommand(process.platform === 'win32' ? 'python' : 'python3');
     assertUnityProjectAvailableForBatchBuild();
     require('./bees_mlagents_arena_patch').prepare(paths.beesRoot);
     // Resolve the required embedded package before taking the source snapshot.
@@ -488,6 +495,53 @@ async function buildPreparedWorkers(arg,{version,settings,editor,python},normali
             runtime_version:runtime.runtime_version,
         },
     };
+    return publishWorkerBuild(arg,python,root,manifest);
+}
+
+async function buildRuntimeOnly(arg,python) {
+    const installer=path.join(paths.assetsRoot,'Training','bees_hub_worker_install.py');
+    const base=JSON.parse(String(runSync(python,['-B',installer,'current','--root',arg.installRoot],{
+        cwd:paths.assetsRoot,timeout:180000,maxBuffer:1024*1024,
+    }).stdout||'').trim());
+    const baseManifest=JSON.parse(fs.readFileSync(base.manifest_path,'utf8'));
+    if (await sha256(base.manifest_path)!==base.release_sha256 || !base.runtime_version)
+        throw Error('Runtime-only build requires a verified installed runtime and player release.');
+    // Reject uncommitted runtime sources (including new modules). Unity
+    // assets are deliberately not rebuilt or represented as new player bytes.
+    const status=()=>String(runSync('git',['status','--porcelain','--untracked-files=all','--','Training'],{
+        cwd:paths.assetsRoot,timeout:30000,maxBuffer:16*1024*1024,
+    }).stdout||'');
+    const mutableRuntime=()=>status().split(/\r?\n/).some(line=>
+        /Training\/[^/]+\.(?:py|txt|yaml|json)(?:"|$)/.test(line));
+    if(mutableRuntime())throw Error('Commit training runtime source changes before packaging.');
+    const commit=getGitShortSha();
+    const buildId='offline-runtime-'+new Date().toISOString().replace(/[-:]/g,'').replace(/\.\d{3}Z$/,'Z')+
+        '-'+commit+'-'+crypto.randomBytes(3).toString('hex');
+    const root=path.join(paths.buildsRoot,'OfflineWorkers',buildId);
+    fs.mkdirSync(root,{recursive:true});
+    const archive=path.join(root,'bees-runtime.zip');
+    const packager=path.join(paths.assetsRoot,'Training','bees_release_runtime.py');
+    const packaged=JSON.parse(String(runSync(python,['-B',packager,'package',
+        '--assets-root',paths.assetsRoot,'--output',archive,'--build-id',buildId,'--source-commit',commit],{
+        cwd:paths.assetsRoot,timeout:120000,maxBuffer:1024*1024,
+    }).stdout||''));
+    if(getGitShortSha()!==commit||mutableRuntime()||packaged.source_commit!==commit||
+        packaged.build_id!==buildId||packaged.archive!==archive||
+        packaged.archive_sha256!==await sha256(archive)||packaged.archive_size_bytes!==fs.statSync(archive).size||
+        !/^[0-9a-f]{64}$/.test(String(packaged.runtime_version||'')))
+        throw Error('Runtime-only build source or archive identity changed.');
+    const manifest={...baseManifest,build_id:buildId,created_utc:new Date().toISOString(),
+        source_commit:commit,reused_player_release_sha256:base.release_sha256,
+        player_source_commit:baseManifest.player_source_commit||baseManifest.source_commit,
+        runtime:{archive:'bees-runtime.zip',archive_sha256:packaged.archive_sha256,
+            archive_bytes:packaged.archive_size_bytes,runtime_version:packaged.runtime_version}};
+    console.log('Packaging updated Python runtime; retaining the exact verified Unity player release '+base.release_sha256);
+    return publishWorkerBuild(arg,python,root,manifest);
+}
+
+async function publishWorkerBuild(arg,python,root,manifest) {
+    const artifacts=manifest.artifacts;
+    const hostPlatform=process.platform==='linux'?'linux':process.platform==='win32'?'windows':null;
     const manifestPath = path.join(root, 'worker-build-manifest.json');
     fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + os.EOL, {
         encoding: 'utf8',
@@ -506,7 +560,7 @@ async function buildPreparedWorkers(arg,{version,settings,editor,python},normali
             '-B', installer, 'install',
             '--root', arg.installRoot,
             '--manifest', manifestPath,
-            '--archive', path.join(root, TARGETS[hostPlatform].archive),
+            ...(manifest.reused_player_release_sha256?[]:['--archive',path.join(root,TARGETS[hostPlatform].archive)]),
             ...(activateLocalNow ? ['--activate'] : []),
         ];
         const receipt = JSON.parse(String(runSync(python, command, {
@@ -517,6 +571,8 @@ async function buildPreparedWorkers(arg,{version,settings,editor,python},normali
         if (receipt.release_sha256 !== releaseSha ||
             receipt.platform !== matching.platform ||
             receipt.player_tree_sha256 !== matching.player_tree_sha256 ||
+            receipt.runtime_version !== manifest.runtime.runtime_version ||
+            receipt.runtime_sha256 !== manifest.runtime.archive_sha256 ||
             (activateLocalNow && receipt.activated !== true))
             throw Error('Local Unity worker installer did not return the expected verified release receipt.');
         console.log('Host worker release installed: ' + receipt.release_sha256);
