@@ -2937,7 +2937,7 @@ def main():
                 # In an uncongested WAN pool, measured local supply is a
                 # useful objective in its own right. Do not require a global
                 # population comparison merely to qualify a local maximum.
-                local_qualified=(capacity_shared and pool_enabled and not pressure and not timed_out
+                local_qualified=((capacity_shared or not native_wan) and pool_enabled and not pressure and not timed_out
                                  and state["bootstrap_finished"] and bool(rates))
                 state.update(bootstrap_done=True,bootstrap_sample=None,
                              bootstrap_finished=True,baseline=None,trial_started=None,deadline=now+30,
@@ -3143,7 +3143,10 @@ def main():
                          probe_started=None,
                          next_direction=state["direction"] if best_count==count else -state["direction"],
                          reason="measured neighboring populations exhausted")
-            gpu_trial["retry_at"]=max(gpu_trial["retry_at"],now+delay)
+            # A failed population probe says nothing about an unmeasured
+            # GPU placement. Do not postpone the first route comparison.
+            if gpu_trial["rates"]:
+                gpu_trial["retry_at"]=max(gpu_trial["retry_at"],now+delay)
             log(f"[Bees adaptive collectors] paired trial {rate/reference:.1%} of incumbent; "
                 f"retain {best_count} players, next probe in {delay/60:.1f} minutes.",flush=True)
             set_count(best_count,"retain qualified incumbent")
@@ -3385,7 +3388,11 @@ def main():
             # At the dedicated baseline, measure both borrowing directions.
             # Else compare the adjacent shares/counts within the same family.
             share,slots=decode_gpu_route(best_count)
-            neighbors=((gpu_route_width,1) if best_count==0 else
+            # With spare learner capacity, qualify borrowing inference
+            # first; if the reservoir is growing, qualify extra PPO first.
+            from bees_runtime_capacity import broker_supply_is_uncongested
+            initial_neighbors=(1,gpu_route_width) if broker_supply_is_uncongested(status) else (gpu_route_width,1)
+            neighbors=(initial_neighbors if best_count==0 else
                        (best_count+gpu_route_width,best_count-gpu_route_width)
                        if share else (best_count+1,best_count-1))
             state["pending_routes"]=[n for n in neighbors if gpu_route_memory_safe(n,ratios)]
@@ -3410,8 +3417,6 @@ def main():
     def external_topology():
         # A local-only job still uses the broker and may change curriculum
         # stages. Do not compare optimizer samples across those boundaries.
-        if not native_wan and not job.get("curriculum"):
-            return None,(),False,False
         try:
             snapshot=json.loads((root/"wan-status.json").read_text())
             if (snapshot.get("job_id")!=job["job_id"] or
@@ -3420,11 +3425,12 @@ def main():
             stage=snapshot.get("curriculum_stage")
             if job.get("curriculum") and (type(stage) is not int or stage<1):
                 return None
+            from bees_runtime_capacity import broker_supply_is_uncongested
+            pool_enabled=snapshot.get("experience_pool_enabled")==1
             if not native_wan:
-                return stage,(),False,False
+                return stage,(),pool_enabled,broker_supply_is_uncongested(snapshot)
             registered=snapshot["registered_env_counts"]
             local_ids=set()
-            pool_enabled=snapshot.get("experience_pool_enabled")==1
             for index in range(collectors):
                 report=root/f"collector-{index}-throughput.json"
                 if time.time()-report.stat().st_mtime>30:
@@ -3441,7 +3447,6 @@ def main():
                     or any(not profiles.get(key) or type(revisions.get(key)) is not int
                            for key in remote_ids)):
                 return None
-            from bees_runtime_capacity import broker_supply_is_uncongested
             supply_open=pool_enabled and broker_supply_is_uncongested(snapshot)
             return stage,tuple(sorted((key,registered[key],tuple(profiles[key]),revisions[key])
                                       for key in remote_ids)),pool_enabled,supply_open
@@ -3592,14 +3597,15 @@ def main():
             adapt_environments(safety_only=True)
             return
         if not gpu_active and due_env:
-            adapt_environments(supply_open=supply_open if native_wan and pool_enabled else None)
+            adapt_environments(supply_open=supply_open if pool_enabled else None)
         if capacity_shared:
             if ((adaptive_state["bootstrap_done"] or adaptive_state["settled"])
                     and adaptive_state["planned_targets"] is None
                     and now>=adaptive_state["deadline"]):
                 release_capacity_trial()
             return
-        if adaptive_state["settled"] and adaptive_state["planned_targets"] is None:
+        if (adaptive_state["settled"] and adaptive_state["planned_targets"] is None
+                and now>=adaptive_state["deadline"]):
             adapt_gpu_placement()
         if (adaptive_state["settled"] and adaptive_state["planned_targets"] is None
                 and (overflow_route is None or gpu_trial["settled"])
