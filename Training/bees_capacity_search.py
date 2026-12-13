@@ -15,7 +15,7 @@ def qualified_population(rates, min_gain=MIN_GAIN):
     """The first observation is the incumbent; require a meaningful gain."""
     incumbent = next(iter(rates))
     for candidate, rate in rates.items():
-        if rate >= rates[incumbent] * (1 + min_gain):
+        if rate > rates[incumbent] and rate >= rates[incumbent] * (1 + min_gain):
             incumbent = candidate
     return incumbent
 
@@ -108,7 +108,7 @@ def next_supply_probe(rates, current, minimum, upper, step_floor=1):
         preferred=1 if current>previous else -1
     for sign in (preferred,-preferred):
         candidate=max(minimum,min(upper,incumbent+sign*stride))
-        if candidate==incumbent or candidate in rates:
+        if not minimum<=candidate<=upper or (candidate-incumbent)*sign<=0 or candidate in rates:
             continue
         # Do not jump over an already measured inferior point when
         # a different step size is chosen at the next population.

@@ -2424,10 +2424,17 @@ class ElasticWanBroker(base.WanActorBroker):
         if current_wires[0] != current_wires[1]:
             raise ValueError("Current self-play roles must use identical policy weights.")
         self.ensure_server_alive()
-        prepared = {
-            name: (encoded, identity, base.hashlib.sha256(encoded).hexdigest())
-            for name, (encoded, identity) in cohort.items()
-        }
+        # The two learning roles own one immutable wire snapshot. Reuse
+        # its bytes and transport digest even for separately encoded but
+        # identical role inputs. Frozen roles may also share an object.
+        prepared = {}
+        digests = {}
+        for name, wire in cohort.items():
+            encoded, identity = current_wires[0] if name in current else wire
+            key = id(encoded)
+            if key not in digests:
+                digests[key] = base.hashlib.sha256(encoded).hexdigest()
+            prepared[name] = (encoded, identity, digests[key])
         with self._condition:
             if set(self._policy_snapshots) != expected:
                 raise RuntimeError("Hybrid policy roles have not completed initial registration.")

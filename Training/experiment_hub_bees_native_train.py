@@ -619,10 +619,11 @@ def stage_parent_checkpoint(root: Path, job: dict) -> bool:
         if Path(directory) != behavior:
             return False
         candidate = Path(name)
-        return (candidate.suffix in (".pt", ".onnx") and
-                candidate.stem.startswith("BeesRL1v1-") and
-                candidate.stem.removeprefix("BeesRL1v1-").isdecimal() and
-                candidate.stem != boundary)
+        stem = name.removesuffix(".pair.json") if name.endswith(".pair.json") else candidate.stem
+        return ((candidate.suffix in (".pt", ".onnx") or name.endswith(".pair.json"))
+                and stem.startswith("BeesRL1v1-")
+                and stem.removeprefix("BeesRL1v1-").isdecimal()
+                and stem != boundary)
 
     total, count = 0, 0
     for directory, dirs, files in os.walk(source, followlinks=False):
@@ -1373,6 +1374,14 @@ def record_model(root: Path, job: dict):
     # that exact file to checkpoint.pt. Do not seal mismatched generations.
     if not os.path.samefile(checkpoint, latest) and sha256_file(latest) != checkpoint_sha:
         raise RuntimeError("Final Bees optimizer does not match the latest saved checkpoint.")
+    proof = latest.with_suffix(".pair.json")
+    if proof.exists():
+        if proof.is_symlink() or not proof.is_file() or proof.stat().st_size > 4096:
+            raise RuntimeError("Invalid final Bees checkpoint pair record.")
+        identity = json.loads(proof.read_text(encoding="utf-8"))
+        if identity != {"schema_version": 1, "step": saved_step,
+                        "checkpoint_sha256": checkpoint_sha, "model_sha256": model_sha}:
+            raise RuntimeError("Final Bees checkpoint pair differs from its committed identity.")
     if job["continuation_of_job_id"] is not None:
         parent_receipt = json.loads((root.parent / job["continuation_of_job_id"] /
                                     "model.json").read_text(encoding="utf-8"))
