@@ -3473,11 +3473,11 @@ def main():
             # A requested route can perform no useful borrowed work or
             # exhaust fresh experience. Never retain it as the fallback
             # merely because the dedicated baseline was also inconclusive.
+            state.update(best_count=0,best_rate=None,best_cost=None)
             if state["count"]!=0:
                 set_gpu_route(0,"establish executable dedicated baseline")
             if 0 in state["rates"]:
-                state.update(best_count=0,best_rate=None,best_cost=None,
-                             settled=True,retry_at=now+1800,
+                state.update(settled=True,retry_at=now+1800,
                              reason="no feasible measured GPU placement")
             return
         incumbent=state["best_count"]
