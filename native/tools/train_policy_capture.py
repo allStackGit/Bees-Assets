@@ -984,7 +984,7 @@ def _validate_dynamic_episode(
     starts = {agent: (admissions[agent][3] if agent in admissions else 0)
               for agent in teams}
     ticks = list(episode_ticks.items())
-    if any(a >= b for (a, _), (b, _) in zip(ticks, ticks[1:])):
+    if any(a >= b for (a, _), (b, _) in pairwise(ticks)):
         raise ValueError("non-monotonic dynamic policy decision ticks")
 
     by_agent = defaultdict(list)
@@ -1037,7 +1037,7 @@ def _validate_dynamic_episode(
                 raise ValueError("active group agent omitted its due policy decision")
             continue
         if decisions[0] != first_due or decisions[-1] >= end or (
-            any(b - a != agent_period for a, b in zip(decisions, decisions[1:]))
+            any(b - a != agent_period for a, b in pairwise(decisions))
         ) or not 0 < end - decisions[-1] <= agent_period:
             raise ValueError("dynamic policy decision schedule differs from binding clock")
 
