@@ -211,11 +211,10 @@ def run_group(args: Any) -> int:
     revision = 0
     transition = None
     probe = None
-    # CPU workers benefit from independent Python/inference owners. Do
-    # not wait half an hour to start the first measured process trial.
-    # Readiness, local calibration and the exclusive learner trial still
-    # gate the actual comparison. GPU workers retain their warmup period.
-    probe_after = time.monotonic()+(120 if args.torch_device.lower()=="cpu" else 1800)
+    # CPU and GPU workers can both be limited by their Python owners.
+    # The readiness, calibration and measured settling gates provide the
+    # warmup; do not delay the first GPU process trial by half an hour.
+    probe_after = time.monotonic()+120
     probe_direction = 1
     port_reservations = {}
     port_by_index = {0: args.local_base_port}
@@ -325,7 +324,8 @@ def run_group(args: Any) -> int:
                 or sample.get("ram", 1) >= 0.85 or sample.get("vram", 1) >= 0.95
                 or type(sample.get("clock")) is not int or sample["clock"]<=0
                 or any(type(sample.get(k)) is not int or sample[k]<0 for k in ("accepted","consumed"))
-                or (not supply and (any(type(sample.get(k)) is not int or sample[k]<=0
+                or (supply and (type(sample.get("ppo_delivered")) is not int or sample["ppo_delivered"]<0))
+                or (not supply and (sample.get("other") is None or any(type(sample.get(k)) is not int or sample[k]<=0
                        for k in ("completed","updates","minibatches","experiences"))
                     or type(sample.get("accepted_global")) is not int or sample["accepted_global"]<0))):
             p.pop("window", None)
@@ -361,15 +361,13 @@ def run_group(args: Any) -> int:
             if elapsed<120:
                 return None
             accepted=sample["accepted"]-first["accepted"]
-            consumed=sample["consumed"]-first["consumed"]
-            if accepted<0 or consumed<0 or (not baseline and (accepted==0 or consumed==0)):
+            delivered=sample["ppo_delivered"]-first["ppo_delivered"]
+            if accepted<0 or delivered<0 or (not baseline and min(accepted,delivered)==0):
                 p.pop("window",None)
                 return None
-            rate=accepted/elapsed
-            # Do not qualify a candidate merely by accumulating undelivered
-            # work while downstream consumption has stopped.
-            if consumed==0:
-                rate=0.0
+            # Neither a drained earlier backlog nor newly queued but
+            # undelivered experience can qualify the candidate on its own.
+            rate=min(accepted,delivered)/elapsed
         else:
             elapsed=(sample["completed"]-first["completed"])/1e9
             if elapsed<(45 if baseline else 120) or sample["updates"]-first["updates"]<2:
@@ -532,12 +530,9 @@ def run_group(args: Any) -> int:
                     "MKL_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1",
                 })
             elif args.torch_device.lower() == "cpu":
-                if args.torch_threads is not None:
-                    child_env["OMP_NUM_THREADS"] = str(args.torch_threads)
-                    child_env["MKL_NUM_THREADS"] = str(args.torch_threads)
-                else:
-                    child_env.setdefault("OMP_NUM_THREADS", str(child_cpus))
-                    child_env.setdefault("MKL_NUM_THREADS", str(child_cpus))
+                threads=min(child_cpus,args.torch_threads) if args.torch_threads is not None else child_cpus
+                child_env["OMP_NUM_THREADS"] = str(threads)
+                child_env["MKL_NUM_THREADS"] = str(threads)
                 # Torch sizes its own intra-op pool. NumPy operations and
                 # independent actors should not start additional BLAS teams.
                 child_env["OPENBLAS_NUM_THREADS"] = "1"
@@ -579,7 +574,7 @@ def run_group(args: Any) -> int:
             if shared_gpu:
                 command.extend(["--torch-threads", "1"])
             elif args.torch_threads is not None:
-                command.extend(["--torch-threads", str(args.torch_threads)])
+                command.extend(["--torch-threads", str(min(child_cpus,args.torch_threads))])
             if args.graphics:
                 command.append("--graphics")
             process = launch_logged(
@@ -627,7 +622,8 @@ def run_group(args: Any) -> int:
                 if transition is None and probe is None and ready and now >= probe_after and maximum_actors > 1:
                     baseline = live_profiles(values)
                     if (baseline is not None and isinstance(sample, dict)
-                            and (sample.get("idle") or (sample.get("supply_open") and not sample.get("coupled_active")))
+                            and ((sample.get("idle") and sample.get("other") is not None)
+                                 or (sample.get("supply_open") and not sample.get("coupled_active")))
                             and all(v.get("adaptive_local_discovery") is False and not v.get("adaptive_trial_active") for v in values)
                             and len(sample.get("members", [])) == count):
                         candidate = next(n for n in (count+probe_direction,count-probe_direction)
@@ -669,7 +665,7 @@ def run_group(args: Any) -> int:
                                     base = probe["baseline"]["rate"]
                                     probe["candidate_rate"]=rate
                                     improved = rate["rate"] >= base*(1+MIN_GAIN)
-                                    unit="accepted machine steps/sec" if probe["supply"] else "sustainable minibatches/sec"
+                                    unit="sustainable machine PPO ingress steps/sec" if probe["supply"] else "sustainable minibatches/sec"
                                     print(f"[Bees WAN process search] {probe['original']}={base:.3f} "
                                           f"{count}={rate['rate']:.3f} {unit}; "
                                           f"machine consumption={rate['consumed']:.1f}/sec", flush=True)
