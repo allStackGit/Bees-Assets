@@ -3228,6 +3228,7 @@ def _select_poca_update_tensor_cache(
     *,
     device_override=None,
     non_blocking: bool = False,
+    pin_cpu_output: bool = False,
     groupmate_obs_override=None,
 ):
     """Gather one shuffled PPO minibatch from the materialized cache."""
@@ -3253,6 +3254,24 @@ def _select_poca_update_tensor_cache(
         local_index = index_tensor
         if tensor.device != index_device:
             local_index = index_tensor.to(device=tensor.device)
+        pin_output = (
+            tensor.device.type == "cpu"
+            and (pin_cpu_output or (non_blocking and device.type == "cuda"))
+        )
+        if pin_output:
+            # Gather directly into the pinned transfer buffer. The prior
+            # index_select(...).pin_memory() path first copied the same
+            # minibatch into pageable memory, then copied it again to pin it.
+            selected = torch.empty(
+                (len(indices), *tensor.shape[1:]),
+                dtype=tensor.dtype,
+                device=torch.device("cpu"),
+                pin_memory=True,
+            )
+            torch.index_select(tensor, 0, local_index, out=selected)
+            if selected.device == device:
+                return selected
+            return selected.to(device=device, non_blocking=non_blocking)
         selected = tensor.index_select(0, local_index)
         if selected.device == device:
             return selected
@@ -4688,6 +4707,7 @@ class _PocaCpuMinibatchPreparer:
                 indices,
                 device_override=torch.device("cpu"),
                 non_blocking=False,
+                pin_cpu_output=True,
                 groupmate_obs_override=[],
             )
             selected["prepared_groupmate_obs"] = (
