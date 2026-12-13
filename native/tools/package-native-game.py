@@ -1096,12 +1096,17 @@ def original_release_collection(root: Path) -> tuple[Path, dict]:
     if (root / challenge_name).exists() or any(item["kind"] == "challenge" for item in games):
         challenge, _ = document(challenge_name)
         gate = {"campaign_id": primary["id"], "mission_id": "mission-012"}
+        challenge_source = ROOT / "Scripts/Data/challenge_levels.json"
         if (challenge.get("schema_version") != 1 or
                 challenge.get("kind") != "native_original_challenge_collection_published" or
                 challenge.get("collection_receipt_sha256") != receipt_sha or
                 challenge.get("native_library_sha256") != menu_sha or
                 challenge.get("campaign_unlock") != f"{primary['id']}:mission-012"):
             raise ValueError("original Challenge publication does not match the campaign")
+        if (challenge_source.is_symlink() or not challenge_source.is_file() or
+                challenge.get("source_challenge_catalog_sha256") !=
+                    file_sha256(challenge_source)):
+            raise ValueError("original Challenge assets are stale against Unity source levels")
         entry = career("challenge", challenge.get("challenge_catalog"),
                        challenge.get("challenge_catalog_sha256"), "challenge-{:02d}", 0, 10)
         if entry.get("unlock_after") != gate:
