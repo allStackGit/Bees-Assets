@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 
+from author_original_unity_level import _campaign_default_progress
 
 ROOT = Path(__file__).resolve().parents[2]
 SCENE_AUTHOR = ROOT / "native/tools/author_original_campaign_scene.py"
@@ -31,10 +32,13 @@ MAX_NATIVE_ROUNDS = (1 << 63) - 1
 
 def author_campaign(sql_dump: Path | None, save_directory: Path | None,
                     user_id: int | None, output: Path,
-                    seed: int, title: str, complete_game: bool = False) -> None:
+                    seed: int, title: str, complete_game: bool = False,
+                    fresh_campaign: bool = False) -> None:
+    if fresh_campaign and (sql_dump is None or save_directory is not None or user_id is not None):
+        raise ValueError("--fresh-campaign requires --sql-dump and cannot be combined with --save-directory or --user-id")
     if sql_dump is None and save_directory is None:
         raise ValueError("provide a SQL dump, an extracted Unity save directory, or both")
-    if sql_dump is not None and save_directory is None and (user_id is None or user_id <= 0):
+    if sql_dump is not None and save_directory is None and not fresh_campaign and (user_id is None or user_id <= 0):
         raise ValueError("SQL save user ID must be positive")
     if save_directory is not None and user_id is not None:
         raise ValueError("--user-id is only used when extracting a save from SQL")
@@ -64,7 +68,9 @@ def author_campaign(sql_dump: Path | None, save_directory: Path | None,
             # installs Challenge, and includes the source FreePlay settings
             # in that same native game library.
             save = staging / "unity-save"
-            if save_directory is not None:
+            if fresh_campaign:
+                prepare_fresh_campaign_save(sql_dump, save, staging)
+            elif save_directory is not None:
                 shutil.copytree(save_directory, save, symlinks=True)
                 if sql_dump is not None:
                     merge_source_sql(sql_dump, save, staging)
@@ -103,7 +109,8 @@ def author_campaign(sql_dump: Path | None, save_directory: Path | None,
                 str(manifest), str(package),
                 "--original-campaign-options", str(options),
                 "--source-manifest-label",
-                (f"SQL save user {user_id}" if save_directory is None else
+                ("fresh campaign from checked-in Unity defaults and SQL source data" if fresh_campaign else
+                 f"SQL save user {user_id}" if save_directory is None else
                  "extracted Unity save directory" +
                  (" plus shared SQL source data" if sql_dump is not None else "")) +
                 "; checked-in Campaign, Challenge, and FreePlay sources",
@@ -116,7 +123,9 @@ def author_campaign(sql_dump: Path | None, save_directory: Path | None,
         scenes.mkdir()
         runs.mkdir()
         save = staging / "unity-save"
-        if save_directory is not None:
+        if fresh_campaign:
+            prepare_fresh_campaign_save(sql_dump, save, staging)
+        elif save_directory is not None:
             shutil.copytree(save_directory, save, symlinks=True)
             if sql_dump is not None:
                 merge_source_sql(sql_dump, save, staging)
@@ -165,6 +174,18 @@ def merge_source_sql(sql_dump: Path, save: Path, staging: Path) -> None:
             shutil.copyfile(candidate, destination)
 
 
+def prepare_fresh_campaign_save(sql_dump: Path, save: Path, staging: Path) -> None:
+    """Build the minimal save that Unity's first-campaign path creates."""
+    save.mkdir()
+    merge_source_sql(sql_dump, save, staging)
+    (save / "user_progress.json").write_text(
+        json.dumps(_campaign_default_progress(), sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    (save / "campaign_fleet_data.json").write_text("[]\n", encoding="utf-8")
+    (save / "campaign_saved_squads_data.json").write_text("[]\n", encoding="utf-8")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sql-dump", type=Path,
@@ -173,6 +194,8 @@ def main() -> None:
                         help="already extracted Unity save files; combine with --sql-dump to fill missing shared source data")
     parser.add_argument("--user-id", type=int,
                         help="account ID selecting one complete save from the SQL dump")
+    parser.add_argument("--fresh-campaign", action="store_true",
+                        help="author from Unity's first-campaign defaults and the SQL dump's source settings, without a player save")
     parser.add_argument("--output", type=Path, required=True,
                         help="new native campaign directory; existing paths are never overwritten")
     parser.add_argument("--seed", type=int, default=1985,
@@ -183,7 +206,7 @@ def main() -> None:
     args = parser.parse_args()
     try:
         author_campaign(args.sql_dump, args.save_directory, args.user_id, args.output,
-                        args.seed, args.title, args.complete_game)
+                        args.seed, args.title, args.complete_game, args.fresh_campaign)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.error(str(error))
     result_kind = "complete native game collection" if args.complete_game else "complete native campaign"
