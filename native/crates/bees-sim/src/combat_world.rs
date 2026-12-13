@@ -3696,9 +3696,11 @@ impl CombatWorld {
 
             self.pooled_piece_prototypes
                 .extend(previous.pooled_piece_prototypes.iter().copied());
-            let active_pieces: HashMap<_, _> = previous.pieces.iter()
-                .filter(|piece| piece.active)
-                .map(|piece| (piece.entity_id, piece.prototype)).collect();
+            let active_pieces: HashMap<_, _> = previous.active_piece_slots.iter()
+                .map(|&index| {
+                    let piece = &previous.pieces[index];
+                    (piece.entity_id, piece.prototype)
+                }).collect();
             self.pooled_piece_prototypes
                 .extend(previous.piece_profile_order.ordered_ids()
                     .into_iter().filter_map(|id| active_pieces.get(&id).copied()));
