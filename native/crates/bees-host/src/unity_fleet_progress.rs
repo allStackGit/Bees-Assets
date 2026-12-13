@@ -105,10 +105,15 @@ pub(super) enum HistoricalOutcome {
 struct UnityCareerProfile {
     #[serde(rename = "SavedSquadId")]
     _saved_squad_id: i32,
+    // The original pre-side-specific save stored one `CurrentLevel` for its
+    // single campaign. Preserve that progress when importing those profiles;
+    // modern per-side fields always take precedence when present.
     #[serde(default)]
-    current_human_campaign_level: usize,
+    current_level: Option<usize>,
     #[serde(default)]
-    current_bee_campaign_level: usize,
+    current_human_campaign_level: Option<usize>,
+    #[serde(default)]
+    current_bee_campaign_level: Option<usize>,
     #[serde(default)]
     current_human_challenge_level: usize,
     #[serde(default)]
@@ -120,9 +125,14 @@ struct UnityCareerProfile {
     #[serde(default)]
     challenge_score: i32,
     #[serde(default)]
-    bee_campaign_wins: u32,
+    bee_campaign_wins: Option<u32>,
     #[serde(default)]
-    human_campaign_wins: u32,
+    human_campaign_wins: Option<u32>,
+    // These counters belonged to the original single campaign format.
+    #[serde(default)]
+    bee_wins: Option<u32>,
+    #[serde(default)]
+    human_wins: Option<u32>,
     #[serde(default)]
     bee_challenge_wins: u32,
     #[serde(default)]
@@ -149,8 +159,11 @@ impl CareerOpening {
                 resume_outcomes,
             },
             Some(super::battle_catalog::UnityCareerMode::Campaign) => {
-                let next_level = if bee_side { profile.current_bee_campaign_level }
-                    else { profile.current_human_campaign_level };
+                let next_level = if bee_side {
+                    profile.current_bee_campaign_level.or(profile.current_level)
+                } else {
+                    profile.current_human_campaign_level.or(profile.current_level)
+                }.unwrap_or(0);
                 if !bee_side {
                     if let Some(outcomes) = &mut resume_outcomes {
                         use bees_host::presentation::NativeCampaignPreparation::{
@@ -185,8 +198,8 @@ impl CareerOpening {
                     next_level,
                     balance: u64::from(profile.mined_tsv),
                     score: i64::from(profile.campaign_score),
-                    bee_wins: u64::from(profile.bee_campaign_wins),
-                    human_wins: u64::from(profile.human_campaign_wins),
+                    bee_wins: u64::from(profile.bee_campaign_wins.or(profile.bee_wins).unwrap_or(0)),
+                    human_wins: u64::from(profile.human_campaign_wins.or(profile.human_wins).unwrap_or(0)),
                     resume_outcomes,
                 }
             },
