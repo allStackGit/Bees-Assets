@@ -1126,8 +1126,10 @@ def _dynamic_trajectories(rollout, horizon, behavior_id, measurements=None):
     next_index = defaultdict(int)
     experiences = defaultdict(list)
     previous = {}
+    latest_actions = {}
     initial_action = np.zeros(6, dtype=np.int32)
     initial_continuous = np.zeros(16, dtype=np.float32)
+    initial_action_tuple = ActionTuple(initial_continuous, initial_action)
     # Maintain only *living* learning teammates in source group-ID order.
     # A Queen can create thousands of sequential minions without thousands
     # of concurrent ships: rescanning every historical member at each
@@ -1162,10 +1164,18 @@ def _dynamic_trajectories(rollout, horizon, behavior_id, measurements=None):
             # retirement tick. Do not retain their 7,743-float feature rows
             # for the remainder of a many-wave episode.
             latest.pop(agent, None)
+            latest_actions.pop(agent, None)
             decision_ticks.pop(agent, None)
             decision_rows.pop(agent, None)
             left += 1
         latest.update(frame)
+        actions = {
+            agent: ActionTuple(
+                row["sampled_continuous"], row["discrete"].astype(np.int32),
+            )
+            for agent, row in frame.items() if agent in learning_agents
+        }
+        latest_actions.update(actions)
         # Multiple same-phase agents share the identical teammate state.
         # Cache only for this decision tick; older frames are never held
         # as a second cross-episode observation store.
@@ -1186,22 +1196,15 @@ def _dynamic_trajectories(rollout, horizon, behavior_id, measurements=None):
             done = next_tick == closing[agent]
             team = teams[agent]
             members = team_members[team]
-            actions = ActionTuple(
-                row["sampled_continuous"], row["discrete"].astype(np.int32),
-            )
+            action = actions[agent]
             cache_key = team, next_tick
             statuses = group_status_cache.get(cache_key)
             if statuses is None:
                 statuses = {
                     mate: AgentStatus(
                         [latest[mate]["observations"]], 0.0,
-                        ActionTuple(
-                            (latest[mate]["sampled_continuous"]
-                             if "sampled_continuous" in latest[mate].dtype.names
-                             else initial_continuous),
-                            (latest[mate]["discrete"].astype(np.int32)
-                             if "discrete" in latest[mate].dtype.names
-                             else initial_action),
+                        actions.get(
+                            mate, latest_actions.get(mate, initial_action_tuple),
                         ), closing[mate] <= next_tick,
                     )
                     for mate in members if
@@ -1233,13 +1236,13 @@ def _dynamic_trajectories(rollout, horizon, behavior_id, measurements=None):
                 )
             steps = experiences[agent]
             steps.append(AgentExperience(
-                [row["observations"]], 0.0, done, actions,
+                [row["observations"]], 0.0, done, action,
                 LogProbsTuple(
                     row["continuous_log_probs"], row["discrete_log_probs"],
                 ), masks, previous.get(agent, initial_action), False, None,
                 group_status, reward,
             ))
-            previous[agent] = actions.discrete
+            previous[agent] = action.discrete
             if not done and len(steps) < horizon:
                 continue
 
