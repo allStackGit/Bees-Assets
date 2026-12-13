@@ -71,13 +71,19 @@ def population_step(count):
 
 def next_population_probe(rates, current, minimum, upper, direction, step_floor=1,
                           min_relative_gain=MIN_GAIN, refinement_floor=1):
-    """One adjacent candidate per established-incumbent measurement round."""
+    """Climb at most three improving neighbors under one unchanged trial lease.
+
+    A loss ends the round; the owner restores the qualified incumbent and
+    charges the exploration cost before trying the other direction.
+    """
     if not rates or current not in rates:
         raise ValueError("Population search requires a measured current point.")
-    if len(rates)>1:
+    if len(rates)>=4:
+        return None, direction
+    if len(rates)>1 and qualified_population(rates,min_relative_gain)!=current:
         return None, direction
     preferred = 1 if direction>=0 else -1
-    for sign in (preferred,-preferred):
+    for sign in ((preferred,) if len(rates)>1 else (preferred,-preferred)):
         candidate=max(minimum,min(upper,current+sign*max(1,step_floor)))
         if (minimum<=candidate<=upper and candidate!=current
                 and candidate not in rates):

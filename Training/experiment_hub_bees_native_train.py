@@ -3162,6 +3162,17 @@ def main():
         best_count=qualified_population(rates)
         state.update(best_rate=rates[best_count],best_count=best_count,trial_started=None)
         if candidate:
+            # Reuse a measured winner only while this exclusive round still
+            # owns the same curriculum, topology and GPU route. Yield after
+            # a bounded number of gains so remote coordinates get a turn.
+            if best_count==count and peak_vram<0.90:
+                following,direction=next_population_probe(
+                    rates,count,collectors,min(64*collectors,count+room),
+                    state["direction"],step_floor=population_step(count))
+                if following is not None and direction==state["direction"]:
+                    state["probe_started"]=now
+                    set_count(following,"climb qualified neighboring population")
+                    return
             duration=max(elapsed,now-(state["probe_started"] or now))
             delay=trial_retry_delay(reference,rate,elapsed,
                                     overhead=max(60,duration-elapsed+30))
@@ -3175,7 +3186,7 @@ def main():
                          reason="measured neighboring populations exhausted")
             # A failed population probe says nothing about an unmeasured
             # GPU placement. Do not postpone the first route comparison.
-            if gpu_trial["rates"]:
+            if gpu_trial["rates"] and best_count!=count:
                 gpu_trial["retry_at"]=max(gpu_trial["retry_at"],now+delay)
             log(f"[Bees adaptive collectors] paired trial {rate/reference:.1%} of incumbent; "
                 f"retain {best_count} players, next probe in {delay/60:.1f} minutes.",flush=True)

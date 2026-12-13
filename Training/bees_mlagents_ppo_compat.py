@@ -12866,8 +12866,10 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             trainer._bees_poca_next_cache = False
             return
         cpus,available = _poca_cpu_resources()
-        busy = (len(getattr(trainer,"_bees_poca_preparation",None) or ())
-                +len(getattr(trainer,"_bees_poca_value_input",None) or ()))
+        busy = (sum(not future.done() for future, _ in
+                    (getattr(trainer,"_bees_poca_preparation",None) or ()))
+                +sum(not future.done() for _, future in
+                     (getattr(trainer,"_bees_poca_value_input",None) or ())))
         if busy+2>poca_stage_workers(cpus):
             return
         # Only a narrow metadata union and final numerical tensors are
@@ -12996,7 +12998,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         cpus,available = _poca_cpu_resources()
         from bees_runtime_capacity import poca_stage_workers,PocaExecutor
         lanes = poca_stage_workers(cpus)
-        preparing = (len(getattr(trainer,"_bees_poca_preparation",()))
+        preparing = (sum(not future.done() for future, _ in
+                         getattr(trainer,"_bees_poca_preparation",()))
                      +_poca_next_cache_lanes(trainer))
         # Keep at least one lane for trajectory preparation and bound
         # retained critic plans independently of the PPO buffer size.
@@ -13585,9 +13588,12 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             return
         futures = ([update] if update is not None else [])
         if preparing:
-            # Preparation retires in FIFO order; later futures cannot
-            # make progress until the first one completes.
+            # FIFO retirement still depends on the head, but a completed
+            # follower frees a preparation lane. Wake to refill it without
+            # treating already-completed followers as a permanent wakeup.
             futures.append(preparing[0][0])
+            futures.extend(future for future, _ in list(preparing)[1:]
+                           if not future.done())
         with source.not_empty:
             already_queued = bool(source._qsize())
         if already_queued and not futures:
@@ -13962,7 +13968,14 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         from bees_hub_live_metrics import learner_gpu_priority, publish_ppo_update, secondary_learner_share
         # Snapshot one placement per logical update and prepare compact slot
         # metadata before taking either GPU away from inference.
-        requested_secondary_share = secondary_learner_share()
+        requested_route_share = secondary_learner_share()
+        requested_secondary_share = requested_route_share
+        # A real OOM is stronger evidence than our estimated workspace.
+        # Retry only after a bounded recovery interval, rather than on every
+        # frozen buffer. The controller still sees the requested route and
+        # the actual number of dual minibatches completed.
+        if time.monotonic() < getattr(self.optimizer, "_bees_dual_retry_at", 0.0):
+            requested_secondary_share = 0
         from mlagents.torch_utils import default_device
         if default_device().type == "cuda" and _poca_dual_options_compatible():
             _poca_prepare_dual_presence(tensor_cache)
@@ -13983,6 +13996,17 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 workload_profile, diagnostic_profile_seconds, requested_secondary_share,
             )
         gpu_phase_seconds = time.perf_counter() - gpu_started
+        if cache_metrics.get("secondary_forward_oom", 0):
+            failures = getattr(self.optimizer, "_bees_dual_oom_streak", 0) + 1
+            delay = 30 * 2**min(failures-1, 3)
+            self.optimizer._bees_dual_oom_streak = failures
+            self.optimizer._bees_dual_retry_at = time.monotonic() + delay
+            print(f"[Bees PPO] secondary forward OOM; retry borrowed GPU after {delay}s",
+                  flush=True)
+        elif cache_metrics.get("secondary_minibatches", 0):
+            self.optimizer._bees_dual_oom_streak = 0
+            self.optimizer._bees_dual_retry_at = 0.0
+        cache_metrics["secondary_share"] = requested_route_share
         # Only scalar metrics survive a completed PPO update. Release the
         # consumed future and cache before sampling pinned-host residency.
         del tensor_cache,prepared_static,prepared_future
