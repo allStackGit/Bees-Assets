@@ -15,7 +15,10 @@ class _RoundStatistics:
 class NativePocaRound:
     """Own the batch, policy, and optimizer state used by a native training round."""
 
-    def __init__(self, behavior_name, trainer_settings, seed, update_policy):
+    def __init__(
+        self, behavior_name, trainer_settings, seed, update_policy,
+        optimizer_type,
+    ):
         from mlagents.trainers.buffer import AgentBuffer
 
         self.brain_name = behavior_name
@@ -33,6 +36,7 @@ class NativePocaRound:
         self.policies = {}
         self._step = 0
         self._update_policy_impl = update_policy
+        self._optimizer_type = optimizer_type
         self._stats_reporter = _RoundStatistics()
         self.stats_reporter = self._stats_reporter
 
@@ -49,11 +53,9 @@ class NativePocaRound:
         )
 
     def add_policy(self, parsed_behavior_id, policy):
-        from mlagents.trainers.poca.optimizer_torch import TorchPOCAOptimizer
-
         self.policy = policy
         self.policies[parsed_behavior_id.behavior_id] = policy
-        self.optimizer = TorchPOCAOptimizer(policy, self.trainer_settings)
+        self.optimizer = self._optimizer_type(policy, self.trainer_settings)
         for name in self.optimizer.reward_signals:
             self.collected_rewards[name] = defaultdict(float)
         self._step = policy.get_current_step()

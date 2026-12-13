@@ -1680,7 +1680,9 @@ def main():
     from mlagents.trainers.behavior_id_utils import BehaviorIdentifiers
     from mlagents.trainers.settings import TorchSettings, TrainerSettings
     from mlagents.torch_utils import set_torch_config
-    from bees_mlagents_ppo_compat import native_poca_update_policy
+    from bees_mlagents_ppo_compat import (
+        native_poca_optimizer_type, native_poca_update_policy,
+    )
     from native_poca_round import NativePocaRound
 
     try:
@@ -1812,6 +1814,7 @@ def main():
         torch.distributed.barrier()
     trainer = NativePocaRound(
         behavior.brain_name, settings, 0, native_poca_update_policy,
+        native_poca_optimizer_type(),
     )
     policy = trainer.create_policy(behavior, mlagents_behavior_spec())
     for name, module in policy.get_modules().items():

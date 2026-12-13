@@ -87,6 +87,7 @@ class PocaLearnerOptimizationOptions:
 _POCA_OPTIMIZATIONS = PocaLearnerOptimizationOptions()
 _NATIVE_DISTRIBUTED_SHUFFLE_SEED = None
 _NATIVE_POCA_UPDATE_POLICY = None
+_NATIVE_POCA_OPTIMIZER_TYPE = None
 
 
 def native_poca_update_policy(round_context) -> bool:
@@ -95,6 +96,14 @@ def native_poca_update_policy(round_context) -> bool:
     if update is None:
         raise RuntimeError("Bees MA-POCA update kernel has not been installed")
     return update(round_context)
+
+
+def native_poca_optimizer_type():
+    """Return the Bees-owned minibatch optimizer installed for native rounds."""
+    optimizer_type = _NATIVE_POCA_OPTIMIZER_TYPE
+    if optimizer_type is None:
+        raise RuntimeError("Bees MA-POCA optimizer has not been installed")
+    return optimizer_type
 
 
 def configure_native_distributed_shuffle(seed: int) -> None:
@@ -6043,6 +6052,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
     global _ORIGINAL_BC_UPDATE_BATCH
     global _ORIGINAL_BC_LOSS
     global _NATIVE_POCA_UPDATE_POLICY
+    global _NATIVE_POCA_OPTIMIZER_TYPE
 
     if _ORIGINAL_ACTION_MODEL_FORWARD is not None:
         return None
@@ -8706,6 +8716,11 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
     )
     POCATrainer._update_policy = weighted_poca_update_policy
     _NATIVE_POCA_UPDATE_POLICY = weighted_poca_update_policy
+    _NATIVE_POCA_OPTIMIZER_TYPE = type(
+        "NativePocaOptimizer",
+        (TorchPOCAOptimizer,),
+        {"__module__": __name__, "update": masked_poca_update},
+    )
     POCATrainer.advance = batched_poca_advance
     POCATrainer.save_model = pipelined_poca_save_model
     POCATrainer._append_to_update_buffer = compact_poca_append_update_buffer
@@ -8750,6 +8765,7 @@ def restore_inactive_continuous_action_masking() -> None:
     global _ORIGINAL_BC_UPDATE_BATCH
     global _ORIGINAL_BC_LOSS
     global _NATIVE_POCA_UPDATE_POLICY
+    global _NATIVE_POCA_OPTIMIZER_TYPE
 
     if _ORIGINAL_ACTION_MODEL_FORWARD is None:
         return
@@ -8771,6 +8787,7 @@ def restore_inactive_continuous_action_masking() -> None:
     )
     POCATrainer._update_policy = _ORIGINAL_POCA_UPDATE_POLICY
     _NATIVE_POCA_UPDATE_POLICY = None
+    _NATIVE_POCA_OPTIMIZER_TYPE = None
     POCATrainer.advance = _ORIGINAL_POCA_ADVANCE
     POCATrainer.save_model = _ORIGINAL_POCA_SAVE_MODEL
     POCATrainer._append_to_update_buffer = _ORIGINAL_POCA_APPEND_UPDATE_BUFFER
