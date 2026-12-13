@@ -138,6 +138,7 @@ class ElasticActorSession(worker.ActorSession):
             "local_deadline": time.monotonic()+15,
             "local_pressure": None, "local_reason": "initial worker calibration",
             "local_pressure_retry": "available",
+            "local_recheck_at": time.monotonic()+1800,
             "local_selected_rate": None, "local_selected_count": None,
             "local_axis": None, "local_choices": {},
             "global_axis_index":0,"global_best":None,
@@ -1521,8 +1522,9 @@ class ElasticActorSession(worker.ActorSession):
                             best_count=retained,best_rate=None,rates={},
                             direction=1,sample=None,completion_seen=None,
                             other_topology=None,trial_started=None)
-            # Initial independent screening is not a failed coupled probe.
-            # Continue the actual learner-throughput search promptly.
+            # Keep independent calibration between probes. Coupled trials
+            # can resume promptly if the learner actually becomes congested.
+            capacity["local_recheck_at"]=now+1800
             capacity["retry_at"]=now+60+(self.actor_id%16)*5
             print(f"[Bees remote capacity] local discovery finished: {reason}; "
                   f"choices={choices}",flush=True)
@@ -1555,8 +1557,11 @@ class ElasticActorSession(worker.ActorSession):
         if now<capacity["local_deadline"]:
             return
 
-        from bees_runtime_capacity import broker_supply_has_capacity
+        from bees_runtime_capacity import broker_supply_has_capacity, broker_supply_is_uncongested
         supply_has_capacity = broker_supply_has_capacity(state)
+        if (self._parallel_supply and state.get("experience_pool_enabled")==1
+                and supply_has_capacity is True):
+            supply_has_capacity=broker_supply_is_uncongested(state)
         fields=(("upload_rejected_pool_full_total",) if state.get("experience_pool_enabled")==1
                 else ("broker_backpressure_total","upload_rejected_body_budget_total","upload_decoder_waits_total"))
         pressure=tuple(state.get(key) for key in fields)
@@ -1921,18 +1926,28 @@ class ElasticActorSession(worker.ActorSession):
             return
         if paused:
             return
-        if (not capacity["local_discovery"] and capacity["local_pressure_retry"]=="pending"
-                and not capacity["granted"] and stable and now>=capacity["retry_at"]
-                and not state.get("capacity_trial_active")):
-            from bees_runtime_capacity import broker_supply_has_capacity
-            if broker_supply_has_capacity(state) is True and vram<0.90:
-                # Start a fresh measurement of the interrupted coordinate,
-                # not a continuation of samples taken under backpressure.
-                capacity.update(local_discovery=True, local_pressure_retry="used",
-                                supply_started=None, local_sample=None, local_rates={},
-                                local_pressure=None, local_deadline=now+15, peak_memory=0,
-                                local_reason="resume calibration after central pressure")
-                print("[Bees remote capacity] resuming interrupted supply discovery",flush=True)
+        if (self._parallel_supply and not capacity["local_discovery"]
+                and not capacity["granted"] and stable and vram<0.90
+                and not (self._allocation and self._allocation["process_probe"])):
+            from bees_runtime_capacity import broker_supply_is_uncongested
+            if broker_supply_is_uncongested(state):
+                interrupted=capacity["local_pressure_retry"]=="pending"
+                if (not state.get("capacity_trial_active") and now>=capacity["retry_at"]
+                        and (interrupted or now>=capacity["local_recheck_at"])):
+                    # A new independent measurement never reuses samples
+                    # taken under pressure or a different workload.
+                    capacity.update(local_discovery=True, local_pressure_retry="used",
+                                    supply_started=None,local_sample=None,local_rates={},
+                                    local_pressure=None,local_deadline=now+15,peak_memory=0,
+                                    local_recheck_at=now+1800,
+                                    local_reason="requalify independent worker supply")
+                    if not interrupted:
+                        capacity.update(local_axis=None,local_choices={})
+                    print("[Bees remote capacity] requalifying independent supply",flush=True)
+                else:
+                    # Uncongested production is not a reason to take the
+                    # exclusive learner-wide optimizer lease.
+                    return
         if capacity["local_discovery"]:
             if self._parallel_supply:
                 granted=self.client.capacity_trial(self.session_id, "supply-acquire")
