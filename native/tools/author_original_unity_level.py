@@ -3813,6 +3813,30 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
         if len(protected) != 1 or not is_int(protected[0], 1, (1 << 63) - 1):
             raise ValueError("Original Pluto IV needs one authored player HumanTarget")
         dialogue["protected_ship_id"] = protected[0]
+        objective = (level_contract or {}).get("survival")
+        if objective is not None:
+            source_duration, target_position, _, _ = \
+                load_pluto_bluer_pastures_contract()
+            target = next(ship for ship in scene["ships"]
+                          if ship.get("entity_id") == protected[0])
+            position = target.get("position")
+            if isinstance(position, dict):
+                position = [position.get("x"), position.get("y")]
+            seconds = objective.get("seconds") if isinstance(objective, dict) else None
+            if (not isinstance(objective, dict) or
+                    objective.get("defending_side") != player_side or
+                    type(seconds) not in (int, float) or
+                    not math.isfinite(seconds) or
+                    abs(seconds - source_duration) > 0.01 or
+                    objective.get("protected_ship_id") != protected[0] or
+                    not isinstance(position, list) or len(position) != 2 or
+                    any(type(value) not in (int, float) or not math.isfinite(value)
+                        for value in position) or
+                    any(abs(value - expected) > 0.001
+                        for value, expected in zip(position, target_position))):
+                raise ValueError(
+                    "Original Pluto IV survival objective disagrees with its Unity duration or HumanTarget"
+                )
         officer_bits = {18: 1, 12: 2, 13: 4, 7: 8}
         dialogue["speaker_mask"] = 0
         for ship in scene.get("ships", []):
