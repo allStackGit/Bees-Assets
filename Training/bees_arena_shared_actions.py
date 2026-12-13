@@ -687,18 +687,55 @@ class MappedLocalDecisions:
                                      self.group_id,self.group_reward)
 
 
+class WindowsActionMappingPool:
+    """Share a file mapping only while at least one inference slot borrows it."""
+
+    def __init__(self, directory):
+        import threading
+        self.directory = directory
+        self.lock = threading.Lock()
+        self.active = {}
+
+    def borrow(self, name):
+        with self.lock:
+            entry = self.active.get(name)
+            if entry is None:
+                memory = ActionMemory.open(self.directory, name)
+                self.active[name] = (memory, 1)
+                return memory
+            memory, count = entry
+            self.active[name] = (memory, count + 1)
+            return memory
+
+    def release(self, memory):
+        name = memory.path.name
+        with self.lock:
+            current, count = self.active[name]
+            if current is not memory:
+                raise RuntimeError("Shared inference mapping generation differs.")
+            if count == 1:
+                memory.close()
+                del self.active[name]
+            else:
+                self.active[name] = (memory, count - 1)
+
+
 class ActionMappings:
     """Inference owner cache; unique filenames cannot be rebound on resize."""
-    def __init__(self, directory):
+    def __init__(self, directory, *, borrow_pool=None):
         self.directory = Path(directory)
         self.mappings = OrderedDict()
         self.dma = None
+        self.borrow_pool = borrow_pool
 
     def _evict(self, name):
         memory = self.mappings[name]
         if self.dma is not None:
             self.dma.unregister(memory)
-        memory.close()
+        if self.borrow_pool is None:
+            memory.close()
+        else:
+            self.borrow_pool.release(memory)
         del self.mappings[name]
 
     def reap_retired(self, protected=()):
@@ -717,8 +754,13 @@ class ActionMappings:
         if memory is None:
             # New player generation: release retired mappings before opening
             # another one. The steady-state cache hit performs no filesystem IO.
-            self.reap_retired(protected)
-            memory = ActionMemory.open(self.directory, name)
+            if self.borrow_pool is None:
+                self.reap_retired(protected)
+                memory = ActionMemory.open(self.directory, name)
+            else:
+                # Every slot explicitly closes before its completion. A
+                # different slot may still own a disjoint arena's rows.
+                memory = self.borrow_pool.borrow(name)
         self.mappings[name] = memory
         if len(self.mappings) > 256:
             candidate = next((key for key, item in self.mappings.items()
@@ -849,7 +891,10 @@ class ActionMappings:
         if self.dma is not None:
             self.dma.close()
         for memory in self.mappings.values():
-            memory.close()
+            if self.borrow_pool is None:
+                memory.close()
+            else:
+                self.borrow_pool.release(memory)
         self.mappings.clear()
 
 

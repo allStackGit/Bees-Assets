@@ -2375,13 +2375,19 @@ def run_local_inference_owner(directory: Path) -> int:
     # existing input-slot credit owns it until completion. Linux keeps the
     # independent preparation LRU and persistent HIP registration cache.
     windows_slot_mappings = [None for _ in input_slots] if os.name=="nt" else None
+    if windows_slot_mappings is not None:
+        from bees_arena_shared_actions import WindowsActionMappingPool
+        windows_mapping_pool = WindowsActionMappingPool(directory.parent)
+    else:
+        windows_mapping_pool = None
 
     def slot_mappings(slot):
         if windows_slot_mappings is None:
             return action_mappings
         mappings = windows_slot_mappings[slot]
         if mappings is None:
-            mappings = windows_slot_mappings[slot] = ActionMappings(directory.parent)
+            mappings = windows_slot_mappings[slot] = ActionMappings(
+                directory.parent, borrow_pool=windows_mapping_pool)
         return mappings
 
     def close_slot_mappings(slot):
@@ -2672,19 +2678,24 @@ def run_local_inference_owner(directory: Path) -> int:
             if (structured and graph_cache.enabled and all(
                     isinstance(steps,MappedLocalDecisions) for steps,_,_ in group)):
                 combined=_MappedInferenceCohort(group)
+                mapping_started=time.perf_counter()
                 protected=set()
                 spans=tuple(span for steps in combined.parts
                             for span in steps.observation_parts(mappings,protected))
                 ids=[agent for _,local_ids,_ in group for agent in local_ids]
-                add_stage(merge_cpu_seconds=time.thread_time()-stage_cpu)
+                add_stage(merge_cpu_seconds=time.thread_time()-stage_cpu,
+                          mapped_read_wall_seconds=time.perf_counter()-mapping_started)
                 plan_cpu=time.thread_time()
+                plan_wall=time.perf_counter()
                 host_plan=_prepare_structured_inference(policy,combined,graph_cache,
                     host_buffers=input_slots[input_slot],mapped_parts=spans)
                 # No exported mmap view is kept in the prepared result.
                 sparse_rows=sum(part.ndim==1 for part in spans)
                 source_bytes=sum(part.nbytes for part in spans)
                 del spans
-                add_stage(host_plan_cpu_seconds=time.thread_time()-plan_cpu)
+                add_stage(host_plan_cpu_seconds=time.thread_time()-plan_cpu,
+                          mapped_plan_wall_seconds=time.perf_counter()-plan_wall,
+                          mapped_plan_samples=1)
                 if host_plan is not None and host_plan[2] is not None:
                     add_stage(mapped_observation_rows=len(combined),
                               mapped_observation_bytes=len(combined)*BEES_OBSERVATION_SIZE*4,
