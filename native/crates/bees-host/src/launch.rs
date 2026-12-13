@@ -15921,6 +15921,8 @@ fn run_battle(
             if !single_level || !required.is_some_and(|objective|
                     objective.defending_side == mission.expect("evacuation mission").player_side &&
                     (objective.seconds - 300.49).abs() <= 0.01 &&
+                    objective.failure_damage == Some(3_000) &&
+                    !objective.end_when_defenders_eliminated &&
                     source.entities.iter().any(|entity| matches!(entity,
                         NativeAuthoredEntity::Ship(ship)
                             if ship.entity_id == objective.protected_ship_id &&
@@ -15931,7 +15933,7 @@ fn run_battle(
                 effective_escort.is_some()
             {
                 return Err(invalid(
-                    "Pluto evacuation requires the original 300.49-second HumanTarget survival World",
+                    "Pluto evacuation requires its source clock, damage limit and HumanTarget survival rules",
                 ).into());
             }
         }
