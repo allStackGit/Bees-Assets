@@ -41,6 +41,12 @@ SOURCE_CAMPAIGN_OPTIONS_SCHEMA_MIN = 72
 SOURCE_OWNED_CAMPAIGN_FIELDS = frozenset({
     "reinforcements", "scripted_queues", "extraction",
 })
+SOURCE_OWNED_CAMPAIGN_DIALOGUE_FIELDS = frozenset({
+    "player_side", "scout_id", "honeybee_id", "gunship_id",
+    "protected_ship_id", "bumblebee_id", "barges",
+    "withdrawal_before_report", "gunship_briefing_after_entry",
+    "gunship_contact_briefing",
+})
 CAMPAIGN_SAVE_FILE_LIMIT = 16 * 1024 * 1024
 CAMPAIGN_SAVE_MANIFEST_LIMIT = 8192
 CAMPAIGN_SAVE_RECORD_LIMIT = 32768
@@ -1834,19 +1840,15 @@ def native_game_run(
                     raise ValueError(
                         f"Native {mission_kind} dialogue contract must be an object"
                     )
-                # Mission actor identities and player ownership come from
-                # the live source scene. Reject a conflicting contract
-                # instead of silently binding dialogue/objectives to a
-                # different ship. Save-dependent flags remain refinable.
-                source_identities = {
-                    "player_side", "scout_id", "honeybee_id", "gunship_id",
-                    "protected_ship_id", "bumblebee_id", "barges",
-                }
+                # Actor identities, player ownership and fixed mission
+                # sequencing come from the source scene/method. Save-dependent
+                # flags remain refinable from the persistent campaign ledger.
                 for name, value in source_fields.items():
-                    if (name in source_identities and name in fields and
+                    if (name in SOURCE_OWNED_CAMPAIGN_DIALOGUE_FIELDS and
+                            name in fields and
                             fields[name] != value):
                         raise ValueError(
-                            f"Native {mission_kind} {name} disagrees with its source identity"
+                            f"Native {mission_kind} {name} disagrees with its source"
                         )
                     fields.setdefault(name, value)
         for field, value in derived_campaign.items():
