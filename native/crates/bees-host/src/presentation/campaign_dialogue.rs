@@ -818,11 +818,26 @@ impl CampaignPages {
 
     pub fn carrier_start(self) -> usize { line_count(self.cue) }
 
-    pub fn line(self, index: usize) -> Option<(&'static str, &'static str)> {
+    pub fn line(self, index: usize, commander_name: Option<&str>) ->
+        Option<(&'static str, std::borrow::Cow<'static, str>)>
+    {
         if self.carrier_tutorial && index >= self.carrier_start() {
-            return CARRIER_TUTORIAL_LINES.get(index - self.carrier_start()).copied();
+            return CARRIER_TUTORIAL_LINES.get(index - self.carrier_start())
+                .copied().map(|(speaker, line)| (speaker, line.into()));
         }
-        visible_line(self.cue, index)
+        let (speaker, line) = visible_line(self.cue, index)?;
+        // Unity interpolates ConfigData.UserProgressData.PlayerName into
+        // PlutoLines_Anomaly's first line. Keep the authored fallback for
+        // profiles created before native commander names were collected.
+        if self.cue == bees_gameplay::campaign_dialogue::CampaignCue::PlutoAnomalyBriefing &&
+            index == 0 && line == "Good morning, Commander! I brought your coffee."
+        {
+            if let Some(name) = commander_name.filter(|name| !name.is_empty()) {
+                return Some((speaker,
+                    format!("Good morning, Commander {name}! I brought your coffee.").into()));
+            }
+        }
+        Some((speaker, line.into()))
     }
 
     pub fn tooltip_end(self, index: usize) -> Option<usize> {

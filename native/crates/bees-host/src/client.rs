@@ -4,6 +4,7 @@
 
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
+use std::path::Path;
 use std::time::{Duration, Instant};
 use bees_sim::collision::Aabb;
 use bees_sim::simulation::WorldId;
@@ -178,6 +179,30 @@ impl AmbientDialogue {
     }
 }
 
+fn load_commander_name(profile_root: Option<&Path>) -> Option<String> {
+    let root = profile_root?;
+    let valid = |name: String| {
+        let count = name.chars().count();
+        ((1..=64).contains(&count) && name.trim() == name &&
+            name.chars().all(|character| !character.is_control() &&
+                character != '\u{2028}' && character != '\u{2029}'))
+            .then_some(name)
+    };
+    let name_file = root.join("commander-name.json");
+    if let Ok(bytes) = std::fs::read(name_file) {
+        if bytes.len() <= 1024 {
+            if let Ok(name) = serde_json::from_slice::<String>(&bytes) {
+                if let Some(name) = valid(name) { return Some(name); }
+            }
+        }
+    }
+    let progress_file = root.join("unity-library-progress.json");
+    let bytes = std::fs::read(progress_file).ok()?;
+    if bytes.len() > 128 * 1024 { return None; }
+    let progress = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
+    valid(progress.get("commander_name")?.as_str()?.to_owned())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NativeTargetMode { Support(NativeSupportMode), ManualFire }
 
@@ -262,6 +287,7 @@ pub struct NativeClient {
     hotseat: Option<NativeHotseat>,
     paused: bool,
     controls: NativeControls,
+    commander_name: Option<String>,
     controls_open: bool,
     /// Unity GameMenus.ChangeGameSpeed cycles 1x, 1.5x, 2x.
     /// This is only fixed-tick wall pacing, never a physics dt change.
@@ -498,6 +524,7 @@ impl NativeClient {
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let renderer = NativeSoftwareRenderer::new(1100, 760, bounds)?;
         let controls = NativeControls::load_for_profile(profile_root)?;
+        let commander_name = load_commander_name(profile_root);
         let mut window = Window::new("Bees native", 1100, 760,
             WindowOptions { resize: true, ..WindowOptions::default() })?;
         window.set_target_fps(controls.render_fps(60));
@@ -508,7 +535,7 @@ impl NativeClient {
             selected_world: 0, selection_owner: None,
             submitted_selection: Vec::new(), hotseat: None,
             paused: false, game_speed: None, source_game_speeds: Vec::new(), show_controls_help: false,
-            controls, controls_open: false,
+            controls, commander_name, controls_open: false,
             battle_menu_open: false, battle_menu_press: None,
             squad_practice: false,
             surrender_confirmation: None,
@@ -1617,7 +1644,8 @@ impl NativeClient {
                 self.dialogue_line = pages.skip(self.dialogue_line);
             } else if fleet_practice_input.is_none() && self.dialogue_line < count && advance {
                 let incomplete = tooltip_end.is_none() && !self.dialogue_reveal_forced &&
-                    pages.line(self.dialogue_line).is_some_and(|(_, message)| {
+                    pages.line(self.dialogue_line, self.commander_name.as_deref())
+                        .is_some_and(|(_, message)| {
                         let elapsed = self.dialogue_reveal.map_or(0.0,
                             |(_, _, start)| now.saturating_duration_since(start).as_secs_f32());
                         elapsed * 50.0 < message.chars().count() as f32
@@ -1686,7 +1714,8 @@ impl NativeClient {
                 self.audio.campaign_dialogue_presented();
                 self.dialogue_intercom_played = true;
             }
-            intro_ready.then(|| pages.line(self.dialogue_line)).flatten()
+            intro_ready.then(|| pages.line(self.dialogue_line,
+                self.commander_name.as_deref())).flatten()
                 .map(|(speaker, line)| (cue, speaker, line))
         });
         if let Some(action) = fleet_practice_input {
@@ -2937,9 +2966,9 @@ impl NativeClient {
                 cue, carrier_tutorial: self.dialogue_carrier_tutorial,
             };
             if let Some(end) = pages.tooltip_end(self.dialogue_line) {
-                self.renderer.draw_campaign_tooltip(line, self.dialogue_line, end);
+                self.renderer.draw_campaign_tooltip(&line, self.dialogue_line, end);
             } else {
-                self.renderer.draw_campaign_dialogue(speaker, line, elapsed);
+                self.renderer.draw_campaign_dialogue(speaker, &line, elapsed);
             }
         } else if let Some((speaker, line, elapsed)) = ambient {
             self.renderer.draw_campaign_dialogue(speaker, line, elapsed);
