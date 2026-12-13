@@ -1128,6 +1128,7 @@ def _dynamic_trajectories(
     from native_poca_trajectory import (
         NativeAgentExperience as AgentExperience,
         NativeAgentStatus as AgentStatus,
+        NativeGroupStatusView,
         NativePocaTrajectory as Trajectory,
     )
     from mlagents.trainers.torch_entities.action_log_probs import LogProbsTuple
@@ -1228,7 +1229,7 @@ def _dynamic_trajectories(
             cache_key = team, next_tick
             statuses = group_status_cache.get(cache_key)
             if statuses is None:
-                statuses = {}
+                status_entries = []
                 reused_actions = 0
                 for mate in members:
                     if not (starts[mate] <= tick < closing[mate] and
@@ -1241,20 +1242,20 @@ def _dynamic_trajectories(
                         mate_action = initial_action_tuple
                     else:
                         reused_actions += 1
-                    statuses[mate] = AgentStatus(
+                    status_entries.append((mate, AgentStatus(
                         [latest[mate]["observations"]], 0.0,
                         mate_action, closing[mate] <= next_tick,
-                    )
+                    )))
                 if measurements is not None and reused_actions:
                     measurements["dynamic_group_action_cache_reuses"] = (
                         measurements.get("dynamic_group_action_cache_reuses", 0)
                         + reused_actions
                     )
+                # This list becomes immutable once cached; trajectory views
+                # retain it directly so no second O(team_size) copy is made.
+                statuses = status_entries
                 group_status_cache[cache_key] = statuses
-            group_status = [
-                statuses[mate] for mate in members
-                if mate != agent and mate in statuses
-            ]
+            group_status = NativeGroupStatusView(statuses, agent)
             masks = _cached_action_masks(row, action_mask_cache)
             reward_ticks, reward_amounts = prefixes[team]
             reward_key = team, next_tick
@@ -1392,6 +1393,7 @@ def trajectories(rollouts, horizon, behavior_id, measurements=None):
     from native_poca_trajectory import (
         NativeAgentExperience as AgentExperience,
         NativeAgentStatus as AgentStatus,
+        NativeGroupStatusView,
         NativePocaTrajectory as Trajectory,
     )
     from mlagents.trainers.torch_entities.action_log_probs import LogProbsTuple
@@ -1461,18 +1463,18 @@ def trajectories(rollouts, horizon, behavior_id, measurements=None):
                     interval = (team, end)
                     statuses = group_status_cache.get(interval)
                     if statuses is None:
-                        statuses = {
-                            member: AgentStatus(
+                        statuses = tuple(
+                            (member, AgentStatus(
                                 [frame[member]["observations"]], 0.0,
                                 actions[member], closing[member] <= end,
-                            )
+                            ))
                             for member in members_by_team[team]
-                        }
+                        )
                         group_status_cache[interval] = statuses
-                    # Retain the authored teammate order and exclude self.
-                    # The status records are immutable, but each experience
-                    # still owns a distinct group list for ML-Agents.
-                    group_status = [statuses[mate] for mate in mates]
+                    # Keep teammate order and exclude self lazily. Same-tick
+                    # agents share these immutable rows instead of retaining
+                    # O(team_size) references per experience until PPO ingest.
+                    group_status = NativeGroupStatusView(statuses, agent)
                 mask = _cached_action_masks(row, action_mask_cache)
                 if interval_rewards is None:
                     times, amounts = reward_prefix[team]

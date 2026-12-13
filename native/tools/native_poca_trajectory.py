@@ -20,8 +20,28 @@ class NativeAgentExperience(NamedTuple):
     prev_action: Any
     interrupted: bool
     memory: Any
-    group_status: list
+    group_status: Any
     group_reward: float
+
+
+class NativeGroupStatusView:
+    """Read shared teammate statuses while omitting one agent by identity."""
+
+    __slots__ = ("_entries", "_excluded_agent_id", "_length")
+
+    def __init__(self, entries, excluded_agent_id):
+        self._entries = entries
+        self._excluded_agent_id = excluded_agent_id
+        # Both trajectory builders include the current live agent in the
+        # cached team rows, so its filtered view is exactly one shorter.
+        self._length = len(entries) - 1
+
+    def __len__(self):
+        return self._length
+
+    def __iter__(self):
+        return (status for agent_id, status in self._entries
+                if agent_id != self._excluded_agent_id)
 
 
 class NativePocaTrajectory(NamedTuple):
