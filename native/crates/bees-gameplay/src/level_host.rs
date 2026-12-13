@@ -1111,14 +1111,11 @@ impl NativeLevelBatchDriver {
         {
             dynamic.push(LocalCommandKind::FullRetreat);
         }
-        // HealRun::start selects *wounded* living members before
-        // reserving the real shared Beehive slots. Offering Heal for an
-        // entirely healthy squad would consume a HiveMind reservation and
-        // return immediately without an executable command.
-        let has_wounded_member = acting.members.iter().any(|&id| combat.ship(id)
-            .is_some_and(|ship| !ship.vitals.is_dead() &&
-                ship.vitals.health() < ship.vitals.max_health()));
-        if acting.side != bee_side || !has_wounded_member ||
+        // Match Unity's request-time ban contract: it offers Heal whenever
+        // a Bee squad has a Beehive with an open slot, even if no member is
+        // wounded at this instant. HealRun owns the later target check; do
+        // not change the server's available strategy set based on health.
+        if acting.side != bee_side ||
             acting.members.iter().all(|&id| combat.ship(id)
                 .is_some_and(|ship| ship.ship_type == BEEHIVE_TYPE)) ||
             !combat.has_available_beehive_healing_slot(bee_side)
