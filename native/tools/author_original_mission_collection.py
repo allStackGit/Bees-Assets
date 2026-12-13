@@ -635,6 +635,7 @@ def author_collection(source_manifest: Path, destination: Path,
             if original_challenge_options is not None:
                 challenge = publish_original_challenge(
                     stage, original_challenge_options, campaign_save_directory,
+                    stock_assets,
                 )
                 suite["native_game_libraries"][0]["sha256"] = (
                     challenge["native_library_sha256"]
@@ -881,7 +882,9 @@ def publish_original_campaign(collection: Path, options_file: Path, stock_assets
     return result
 
 
-def _original_challenge_defaults(save_directory: Path) -> tuple[str, int]:
+def _original_challenge_defaults(
+    save_directory: Path, stock_assets: dict | None = None,
+) -> tuple[str, int]:
     """Read the player roster and squad limit from the checked-in Unity export."""
     root = Path(__file__).resolve().parents[2]
     hulls = json.loads((root / "native/assets/unity-freeplay-hulls.json").read_text(encoding="utf-8"))
@@ -928,17 +931,23 @@ def _original_challenge_defaults(save_directory: Path) -> tuple[str, int]:
     fleet = ",".join(f"{ship_type}:{counts[ship_type]}" for ship_type in sorted(counts))
 
     configuration_path = save_directory / "configuration.json"
-    if not configuration_path.is_file():
-        raise ValueError("Unity SQL export is missing Configuration.MaxSquadSize")
-    configuration = json.loads(configuration_path.read_text(encoding="utf-8-sig"))
-    squad_limit = configuration.get("MaxSquadSize") if isinstance(configuration, dict) else None
+    configuration = (
+        json.loads(configuration_path.read_text(encoding="utf-8-sig"))
+        if configuration_path.is_file() else {}
+    )
+    squad_limit = configuration.get("MaxSquadSize")
+    if squad_limit is None and isinstance(stock_assets, dict):
+        settings = stock_assets.get("starting_settings")
+        if isinstance(settings, dict):
+            squad_limit = settings.get("MaxSquadSize")
     if type(squad_limit) is not int or not 1 <= squad_limit <= 1024:
         raise ValueError("Unity Configuration.MaxSquadSize is invalid")
     return fleet, squad_limit
 
 
 def publish_original_challenge(collection: Path, options_file: Path,
-                               save_directory: Path | None = None) -> dict:
+                               save_directory: Path | None = None,
+                               stock_assets: dict | None = None) -> dict:
     """Use the existing native Challenge author, fleet ledger and menu gate.
 
     No alternate battle or career implementation is introduced. The
@@ -982,7 +991,9 @@ def publish_original_challenge(collection: Path, options_file: Path,
     if "fleets" not in plan or "max_squad_size" not in plan:
         if save_directory is None:
             raise ValueError("Unity SQL export is required to derive Challenge defaults")
-        derived_fleet, derived_limit = _original_challenge_defaults(save_directory)
+        derived_fleet, derived_limit = _original_challenge_defaults(
+            save_directory, stock_assets,
+        )
     else:
         derived_fleet, derived_limit = "", plan["max_squad_size"]
     fleets = plan.get("fleets", [derived_fleet] * 10)
