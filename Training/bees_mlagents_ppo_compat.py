@@ -6700,12 +6700,15 @@ def _poca_residual_attention(module, inp, mask):
     heads = module.attention.n_heads
     head_size = module.attention.head_size
     norm = F.layer_norm(inp, (embedding,), eps=1e-5)
-    from bees_mlagents_structured_policy import learner_linear, learner_bmm
-    if width == 1 and not torch.is_grad_enabled():
-        # In the no-grad critic, singleton attention does not consume Q/K.
-        # There is no optimizer participation to preserve, so perform
-        # only the value projection rather than a three-times-wide GEMM.
+    from bees_mlagents_structured_policy import learner_linear, learner_bmm, _SingletonAttentionValue
+    if width == 1:
         output = learner_linear(norm,module.fc_v.weight,module.fc_v.bias)
+        if torch.is_grad_enabled():
+            # The singleton softmax is constant. Explicit zero gradients
+            # retain Adam momentum and step counters for Q/K.
+            output = _SingletonAttentionValue.apply(
+                output,module.fc_q.weight,module.fc_q.bias,
+                module.fc_k.weight,module.fc_k.bias)
     else:
         cache = getattr(_POCA_GROUP_BATCH_STATE, "encoded_cache", None)
         key = ("qkv-parameters", id(module))
@@ -6716,12 +6719,6 @@ def _poca_residual_attention(module, inp, mask):
             if cache is not None:
                 cache[key] = packed
         qkv = learner_linear(norm, *packed).reshape(batch, width, 3, heads, head_size)
-    if width == 1 and torch.is_grad_enabled():
-        # Softmax over one finite score is exactly one. Still project Q/K:
-        # the combined linear backward writes zero gradients to their
-        # parameter slices, preserving Adam momentum/participation.
-        output = qkv[:, :, 2].reshape(batch, width, embedding)
-    elif width != 1:
         q, k, v = qkv.permute(2, 0, 3, 1, 4).contiguous().unbind(0)
         # Retain the pinned vendor's numerical key transform. Its in-place
         # export workaround cannot operate on an unbound projection view.

@@ -2077,14 +2077,14 @@ def main():
     if learner_gpu_env:
         child_env.pop('CUDA_VISIBLE_DEVICES', None)
         child_env.update(learner_gpu_env)
-    # Keep PPO on its dedicated device. For adaptive two-device jobs,
-    # qualify inference-only borrowing against measured learner throughput.
-    # Never lend the dedicated inference device to PPO in this search.
+    # Start with dedicated devices. Adaptive two-device jobs may qualify
+    # borrowing in either direction against sustainable learner throughput.
     dual_enabled = bool(dual_learner_env and actor_pipeline)
     overflow_enabled = (dual_enabled and bool(job.get("auto_envs"))
                         and job.get("inference_device")=="separate"
                         and sys.platform.startswith("linux"))
     gpu_lock = root/"learner-gpu"
+    secondary_gpu_lock = root/"inference-gpu"
     secondary_share_path = root/"secondary-learner-share"
     for key in ("BEES_LEARNER_GPU_LOCK","BEES_SECONDARY_LEARNER_GPU_LOCK",
                 "BEES_SECONDARY_LEARNER_SHARE","BEES_PRIMARY_INFERENCE_GPU_LOCK"):
@@ -2092,8 +2092,11 @@ def main():
     if dual_enabled:
         secondary_share_path.write_text("0\n",encoding="ascii")
         if overflow_enabled:
+            child_env.update(dual_learner_env)
             child_env["BEES_LEARNER_GPU_LOCK"]=str(gpu_lock)
-            log("[Bees GPU allocation] dedicated PPO; qualify idle learner inference borrowing",flush=True)
+            child_env["BEES_SECONDARY_LEARNER_GPU_LOCK"]=str(secondary_gpu_lock)
+            child_env["BEES_SECONDARY_LEARNER_SHARE"]=str(secondary_share_path)
+            log("[Bees GPU allocation] dedicated start; qualify PPO or inference borrowing",flush=True)
         else:
             log("[Bees GPU allocation] dedicated inference and PPO devices; no borrowing",flush=True)
     capacity_lock = root/"capacity-trial.lock"
@@ -2243,7 +2246,7 @@ def main():
     # Trial IDs encode (secondary optimizer share, overflow collector count).
     # Keep the old count-based state machine and use a single atomic route
     # decision for the pair. IDs are internal, not environment counts.
-    gpu_shares=(0,)
+    gpu_shares=(0,25,50,75) if overflow_enabled else (0,)
     gpu_route_width=collectors+1
     def decode_gpu_route(index):
         share_index, overflow_count=divmod(index,gpu_route_width)
@@ -2442,6 +2445,8 @@ def main():
                 if borrow:
                     owner_env["BEES_INFERENCE_GPU_LOCK"]=str(gpu_lock)
                     owner_env["BEES_INFERENCE_GPU_MEMORY_FRACTION"]="0.10"
+                elif overflow_enabled:
+                    owner_env["BEES_PRIMARY_INFERENCE_GPU_LOCK"]=str(secondary_gpu_lock)
                 owner=_launch_logged(root/(metric_file.removesuffix(".json")+".log"),[sys.executable,"-B",
                     str(training_script.with_name("bees_wan_actor_worker.py")),
                     "--local-inference-owner",str(directory)],env=owner_env,
@@ -3167,13 +3172,14 @@ def main():
 
     def gpu_route_memory_safe(index, ratios):
         primary,secondary=ratios
-        if primary is None or secondary is None:
+        if not 0<=index<len(gpu_shares)*gpu_route_width:
             return False
         share,overflow_slots=decode_gpu_route(index)
-        # Independent safety guards: do not disable secondary training
-        # merely because the primary learner is using its own VRAM.
-        # Secondary admission itself reserves measured inference headroom.
-        return (not overflow_slots or primary<0.85) and (not share or secondary<0.95)
+        # Do not borrow in both directions. Compare independent changes
+        # and require telemetry on the device that will be borrowed.
+        return (not (share and overflow_slots)
+                and (not overflow_slots or primary is not None and primary<0.85)
+                and (not share or secondary is not None and secondary<0.95))
 
     def adapt_gpu_placement():
         # Coordinate with the population search: never attribute a simultaneous
@@ -3209,7 +3215,7 @@ def main():
                 return
             state.update(settled=False,sample=None,trial_started=now,probe_started=None,
                          deadline=now+30,population=population,best_count=state["count"],best_rate=None,best_cost=None,
-                         rates={},reason=None)
+                         rates={},reason=None,pending_routes=[],probe_delay=0)
         if state["population"] is None:
             state["population"]=population
         if now<state["deadline"]:
@@ -3342,23 +3348,26 @@ def main():
             reference=state["rates"][incumbent]["rate"]
             delay=trial_retry_delay(reference,rate,elapsed,
                 overhead=max(60,now-(state.get("probe_started") or now)-elapsed+30))
-            direction=state.get("probe_direction",1)
-            state["probe_direction"]=direction if best_count==state["count"] else -direction
+            state["probe_delay"]=max(state["probe_delay"],delay)
         else:
             best_count=incumbent
-            delay=1800
+            # At the dedicated baseline, measure both borrowing directions.
+            # Else compare the adjacent shares/counts within the same family.
+            share,slots=decode_gpu_route(best_count)
+            neighbors=((gpu_route_width,1) if best_count==0 else
+                       (best_count+gpu_route_width,best_count-gpu_route_width)
+                       if share else (best_count+1,best_count-1))
+            state["pending_routes"]=[n for n in neighbors if gpu_route_memory_safe(n,ratios)]
+            state["probe_delay"]=0
         best=state["rates"][best_count]
         state.update(best_count=best_count,best_rate=best["rate"],best_cost=best["cost"])
-        if not candidate:
-            direction=state.get("probe_direction",1)
-            following=next((n for n in (best_count+direction,best_count-direction)
-                if 0<=n<len(gpu_shares)*gpu_route_width
-                and gpu_route_memory_safe(n,ratios)),None)
-            if following is not None:
-                state["probe_direction"]=1 if following>best_count else -1
+        while state["pending_routes"]:
+            following=state["pending_routes"].pop(0)
+            if following not in state["rates"] and gpu_route_memory_safe(following,ratios):
                 state["probe_started"]=now
                 route(following,"measure one neighboring GPU placement")
                 return
+        delay=state["probe_delay"] or 1800
         if state["count"]!=best_count:
             route(best_count,"retain qualified GPU placement")
         state.update(settled=True,retry_at=now+delay+300,probe_started=None,
@@ -3458,7 +3467,7 @@ def main():
                 adaptive_state["measured_route"]=gpu_trial["count"]
             gpu_trial.update(settled=True,best_count=gpu_trial["count"],probe_started=None,
                 best_rate=None,best_cost=None,rates={},sample=None,
-                retry_at=max(gpu_trial["retry_at"],now+1800) if known else 0.0,
+                retry_at=now+60 if known else 0.0,
                 population=None,reason=None)
         # Safety remains independent of which optimization phase currently
         # owns the trial. A RAM contraction invalidates a GPU comparison.

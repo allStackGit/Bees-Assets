@@ -2172,6 +2172,20 @@ def _bucket_linear(values, weight, bias=None):
     return _linear_gemm_output(torch.nn.functional.linear(x,weight,bias),values,rows)
 
 
+class _SingletonAttentionValue(torch.autograd.Function):
+    """Keep Q/K optimizer participation without computing their zero GEMMs."""
+
+    @staticmethod
+    def forward(ctx, value, *unused):
+        ctx.save_for_backward(*unused)
+        return value
+
+    @staticmethod
+    def backward(ctx, grad):
+        return (grad, *(torch.zeros_like(param) if needed else None
+                        for param, needed in zip(ctx.saved_tensors, ctx.needs_input_grad[1:])))
+
+
 def learner_bmm(left, right):
     """Stabilize batch counts for remaining native attention matmuls."""
     batch = left.shape[0]
