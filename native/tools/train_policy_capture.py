@@ -1125,7 +1125,11 @@ def _dynamic_trajectories(
     agent requests a decision. Keep the unchanged, faster common aligned
     path for episodes with no late admissions.
     """
-    from mlagents.trainers.trajectory import AgentExperience, AgentStatus, Trajectory
+    from native_poca_trajectory import (
+        NativeAgentExperience as AgentExperience,
+        NativeAgentStatus as AgentStatus,
+        NativePocaTrajectory as Trajectory,
+    )
     from mlagents.trainers.torch_entities.action_log_probs import LogProbsTuple
     from mlagents_envs.base_env import ActionTuple
 
@@ -1385,7 +1389,11 @@ def _dynamic_trajectories(
 
 
 def trajectories(rollouts, horizon, behavior_id, measurements=None):
-    from mlagents.trainers.trajectory import AgentExperience, AgentStatus, Trajectory
+    from native_poca_trajectory import (
+        NativeAgentExperience as AgentExperience,
+        NativeAgentStatus as AgentStatus,
+        NativePocaTrajectory as Trajectory,
+    )
     from mlagents.trainers.torch_entities.action_log_probs import LogProbsTuple
     from mlagents_envs.base_env import ActionTuple
 
