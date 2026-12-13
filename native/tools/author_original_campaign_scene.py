@@ -631,69 +631,6 @@ def attach_source_campaign_context(scene: dict, mission: dict,
         scene["mission"] = native_mission
 
 
-def titania2_source_squad_centers(selected: list[dict], center: list[float],
-                                  bounds: dict) -> list[list[float]]:
-    """Port the source ring placement around Titania's protected HumanTarget."""
-    colliders = json.loads(
-        (ROOT / "native/assets/ship-colliders.json").read_text(encoding="utf-8"),
-    )
-    collider_by_type = {row["ship_type"]: row["shape"]
-                        for row in colliders.get("ships", [])}
-    minimum, maximum = bounds["min"], bounds["max"]
-    placements, occupied_radii = [], []
-    for squad in selected:
-        living = [ship for ship in squad["ships"] if ship["is_dead"] is False]
-        extents = [0.0, 0.0]
-        for ship in living:
-            shape = collider_by_type.get(ship["ship_type"])
-            if not isinstance(shape, dict):
-                raise ValueError("Titania II source fleet has no Unity ship collider")
-            if shape.get("kind") == "box":
-                half = shape.get("half_extents")
-            elif shape.get("kind") == "circle":
-                half = [shape.get("radius"), shape.get("radius")]
-            elif shape.get("kind") == "polygon":
-                vertices = shape.get("vertices")
-                if not isinstance(vertices, list) or not vertices:
-                    raise ValueError("Titania II source polygon collider is malformed")
-                half = [max(abs(point[axis]) for point in vertices) for axis in (0, 1)]
-            else:
-                raise ValueError("Titania II source ship collider is unsupported")
-            offset = shape.get("offset", [0.0, 0.0])
-            formation = ship["offset"]
-            for axis in (0, 1):
-                extents[axis] = max(
-                    extents[axis], abs(formation[axis] + offset[axis]) + half[axis],
-                )
-        formation_radius = max(extents) + 8.0
-        placement = None
-        for ring in range(1, 13):
-            for x in range(-ring, ring + 1):
-                for y in range(-ring, ring + 1):
-                    if max(abs(x), abs(y)) != ring:
-                        continue
-                    candidate = [center[0] + x * 24.0, center[1] + y * 24.0]
-                    if (any(candidate[axis] - formation_radius < minimum[axis] or
-                            candidate[axis] + formation_radius > maximum[axis]
-                            for axis in (0, 1)) or
-                            math.dist(candidate, center) < 22.0 + formation_radius or
-                            any(math.dist(candidate, other) <
-                                formation_radius + other_radius
-                                for other, other_radius in zip(placements, occupied_radii))):
-                        continue
-                    placement = candidate
-                    break
-                if placement is not None:
-                    break
-            if placement is not None:
-                break
-        if placement is None:
-            placement = [center[0], center[1] - (22.0 + formation_radius)]
-        placements.append(placement)
-        occupied_radii.append(formation_radius)
-    return placements
-
-
 def author_human_campaign_fleet(output: Path, save_directory: Path,
                                 source_run: Path, seed: int,
                                 mission: dict, source_context: dict,
@@ -735,16 +672,7 @@ def author_human_campaign_fleet(output: Path, save_directory: Path,
             raise ValueError("Native Uranus III source has no Hornet hull")
         enemy_counts_by_type[hornet] = 2
         enemy_positions_by_type[hornet] = uranus_three_hornet_fallback_positions()
-    titanian_centers = None
-    if mission["id"] == 8:
-        maps = json.loads(MAPS.read_text(encoding="utf-8"))
-        max_bounds = maps[mission["map_index"]]["bounds_max"]
-        titanian_centers = titania2_source_squad_centers(
-            selected,
-            source_context["starting_positions"][source_context["human_side"] - 1],
-            {"min": [-max_bounds[0], -max_bounds[1]], "max": max_bounds},
-        )
-    for saved_index, saved in enumerate(selected):
+    for saved in selected:
         members = [member for member in saved["ships"] if member["is_dead"] is False]
         if not members or any(member["ship_type"] in (8, 19)
                               for member in members):
@@ -757,12 +685,14 @@ def author_human_campaign_fleet(output: Path, save_directory: Path,
             if kind not in types.values():
                 raise ValueError("source campaign saved squad has an unknown native ship class")
             counts_by_type[kind] = counts_by_type.get(kind, 0) + 1
+            starting_position = (
+                [300.0, 300.0] if saved.get("saved_squad_id") ==
+                source_context.get("source_uranus_barge_saved_squad_id") else
+                source_context["starting_positions"][source_context["human_side"] - 1]
+            )
             positions_by_type.setdefault(kind, []).append([
-                ((titanian_centers[saved_index][axis] if titanian_centers is not None else
-                  [300.0, 300.0][axis] if saved.get("saved_squad_id") ==
-                  source_context.get("source_uranus_barge_saved_squad_id") else
-                  source_context["starting_positions"][source_context["human_side"] - 1][axis]))
-                + member["offset"][axis] for axis in (0, 1)
+                starting_position[axis] + member["offset"][axis]
+                for axis in (0, 1)
             ])
     if not selected:
         raise ValueError("source campaign mission requires at least one selected Human squad")
@@ -1716,18 +1646,6 @@ def author_titania_beenoculars(output: Path, save_directory: Path,
     scene_context, _, selected = campaign_inputs(
         save_directory, mission["map_index"], 8, selected_squad_ids,
     )
-    source = (ROOT / "Scripts/Levels/Titania2Beenoculars.cs").read_text(
-        encoding="utf-8",
-    )
-    center = re.search(
-        r"Titania2Center\s*=\s*new Vector2\(\s*(-?\d+(?:\.\d+)?)f?\s*,\s*"
-        r"(-?\d+(?:\.\d+)?)f?\s*\)", source,
-    )
-    if center is None:
-        raise ValueError("Unity Titania II source center is unavailable")
-    scene_context["starting_positions"][scene_context["human_side"] - 1] = [
-        float(center.group(1)), float(center.group(2)),
-    ]
     return author_human_campaign_fleet(
         output, save_directory, source_run, seed, mission, scene_context, selected,
     )
