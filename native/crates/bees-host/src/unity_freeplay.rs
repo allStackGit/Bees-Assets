@@ -4684,6 +4684,7 @@ struct FreeplaySources {
     donors: Vec<Value>,
     explicit_donor_sides: Vec<[i32; 2]>,
     collision_rows: Option<[u32; 32]>,
+    original_campaign_map_indices: HashMap<i64, i32>,
     campaign_donor_count: usize,
     stock_hull_count: usize,
 }
@@ -4724,13 +4725,17 @@ impl FreeplaySources {
             donors.push(donor);
         }
         let campaign_donor_count = campaign.donors.len();
+        let original_campaign_map_indices = campaign.original_campaign_map_indices;
         donors.extend(campaign.donors);
         let stock = originals.configuration.map(stock_hulls).transpose()?;
         let stock_hull_count = stock.as_ref().and_then(|stock| stock["ships"].as_array())
             .map_or(0, |ships| ships.iter().filter_map(|ship| ship["ship_type"].as_u64())
                 .collect::<HashSet<_>>().len());
         donors.extend(stock);
-        Ok(Self { donors, explicit_donor_sides, collision_rows, campaign_donor_count, stock_hull_count })
+        Ok(Self {
+            donors, explicit_donor_sides, collision_rows,
+            original_campaign_map_indices, campaign_donor_count, stock_hull_count,
+        })
     }
 }
 
@@ -4759,15 +4764,32 @@ pub(super) fn import(
         else { FreeplaySources::load(template, hull_sources, campaign_catalogs, originals)? };
     let source_prepare_wall_seconds = started.elapsed().as_secs_f64();
     let import_one = |record: Value| -> Result<(String, SavedFreeplayVariant, Value), Box<dyn Error>> {
-        let level: SourceLevel = serde_json::from_value(record)?;
+        let mut level: SourceLevel = serde_json::from_value(record)?;
         if counts.get(&level.id) != Some(&1) {
             return Err(invalid("duplicate Unity saved level ID").into());
+        }
+        let source_level_id = level.id;
+        let database_map_index = level.map_index;
+        if let Some(&canonical_map_index) =
+            sources.original_campaign_map_indices.get(&level.id)
+        {
+            level.map_index = canonical_map_index;
         }
         let name = level.name.clone();
         let (variant, report) = prepare_freeplay(
             level, template, keep_template_obstacles, external, player, &sources,
             originals.starting_settings, None,
         )?;
+        if let Some(&canonical_map_index) =
+            sources.original_campaign_map_indices.get(&source_level_id)
+        {
+            if database_map_index != canonical_map_index {
+                report["source_campaign_map_index_correction"] = json!({
+                    "database_map_index": database_map_index,
+                    "catalog_map_index": canonical_map_index,
+                });
+            }
+        }
         Ok((name, variant, report))
     };
     if let Some(id) = level_id {
