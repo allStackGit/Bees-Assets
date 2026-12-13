@@ -1497,6 +1497,12 @@ pub struct CombatWorld {
     special_contact_candidates: Vec<usize>,
     pending_game_point_orders: HashMap<i64, GamePointOrder>,
     latest_game_point_orders: HashMap<i64, GamePointOrder>,
+    // Movement maintenance can release many commands on the same tick.
+    // Keep these deterministic ready queues with the world instead of
+    // allocating fresh vectors whenever retries or route refreshes are due.
+    ready_failed_game_path_orders: Vec<(i64, GamePointOrder)>,
+    ready_asteroid_navigation_ships: Vec<i64>,
+    ready_unlocked_game_point_orders: Vec<(i64, GamePointOrder)>,
     ship_collision_profiles: HashMap<i64, ShipCollisionProfile>,
     /// Collision-asteroid proximity contacts in entry order for each ship.
     nearby_asteroids_by_ship: HashMap<i64, Vec<i64>>,
@@ -1741,6 +1747,9 @@ impl CombatWorld {
             special_contact_candidates: Vec::new(),
             pending_game_point_orders: HashMap::new(),
             latest_game_point_orders: HashMap::new(),
+            ready_failed_game_path_orders: Vec::new(),
+            ready_asteroid_navigation_ships: Vec::new(),
+            ready_unlocked_game_point_orders: Vec::new(),
             ship_collision_profiles: HashMap::new(),
             nearby_asteroids_by_ship: HashMap::new(),
             asteroid_ship_contacts_consumed: HashSet::new(),
@@ -4397,7 +4406,8 @@ impl CombatWorld {
     /// fixed-step steering. A scheduled failure retry is never allowed to
     /// restart a still-running or superseded request.
     fn advance_failed_game_paths(&mut self, dt: f32) -> Result<u64, CombatWorldError> {
-        let mut ready = Vec::new();
+        let mut ready = std::mem::take(&mut self.ready_failed_game_path_orders);
+        ready.clear();
         let mut superseded = 0;
         for (&ship_id, steering) in &mut self.game_ship_steering {
             if !steering.advance_failed_path_retry(dt) { continue; }
@@ -4409,32 +4419,36 @@ impl CombatWorld {
             }
         }
         ready.sort_unstable_by_key(|(ship_id, _)| *ship_id);
-        for (ship_id, mut order) in ready {
-            let Some(&index) = self.ship_by_id.get(&ship_id) else { continue };
-            if self.ships[index].vitals.is_dead() ||
-                !self.physics.ships()[index].active ||
-                self.navigation_requests.is_pathfinding(ship_id) {
-                continue;
-            }
-            let policy_owned = {
-                let motion = &self.physics.ships()[index].motion;
-                motion.is_policy_controlled && !motion.user_controlled
-            };
-            if policy_owned {
-                if let Some(steering) = self.game_ship_steering.get_mut(&ship_id) {
-                    steering.await_path(&mut self.physics.ships_mut()[index].motion);
+        let result = (|| {
+            for (ship_id, mut order) in ready.iter().copied() {
+                let Some(&index) = self.ship_by_id.get(&ship_id) else { continue };
+                if self.ships[index].vitals.is_dead() ||
+                    !self.physics.ships()[index].active ||
+                    self.navigation_requests.is_pathfinding(ship_id) {
+                    continue;
                 }
-                self.latest_game_point_orders.remove(&ship_id);
-                self.pending_game_point_orders.remove(&ship_id);
-                continue;
+                let policy_owned = {
+                    let motion = &self.physics.ships()[index].motion;
+                    motion.is_policy_controlled && !motion.user_controlled
+                };
+                if policy_owned {
+                    if let Some(steering) = self.game_ship_steering.get_mut(&ship_id) {
+                        steering.await_path(&mut self.physics.ships_mut()[index].motion);
+                    }
+                    self.latest_game_point_orders.remove(&ship_id);
+                    self.pending_game_point_orders.remove(&ship_id);
+                    continue;
+                }
+                // Retry from the current position, checking current obstacles.
+                // Unity's TryToFindPathAgain invokes MoveToPoint without the
+                // FoundNearbyAsteroid override.
+                order.newly_found_obstacle = false;
+                self.move_ship_to_point(ship_id, order)?;
             }
-            // Retry from the current position, checking current obstacles.
-            // Unity's TryToFindPathAgain invokes MoveToPoint without the
-            // FoundNearbyAsteroid override.
-            order.newly_found_obstacle = false;
-            self.move_ship_to_point(ship_id, order)?;
-        }
-        Ok(superseded)
+            Ok(superseded)
+        })();
+        self.ready_failed_game_path_orders = ready;
+        result
     }
 
     /// Unity's failed-path and nearby-asteroid retries run from Level
@@ -4522,7 +4536,8 @@ impl CombatWorld {
     ) -> Result<u64, CombatWorldError> {
         let nearby = &self.nearby_asteroids_by_ship;
         self.asteroid_navigation_refresh.retain(|ship_id, _| nearby.contains_key(ship_id));
-        let mut ready = Vec::new();
+        let mut ready = std::mem::take(&mut self.ready_asteroid_navigation_ships);
+        ready.clear();
         if self.rendered_game_clock {
             self.pending_asteroid_navigation_refresh
                 .retain(|ship_id| nearby.contains_key(ship_id));
@@ -4537,28 +4552,33 @@ impl CombatWorld {
         }
         ready.sort_unstable();
         let mut orders = 0;
-        for ship_id in ready {
-            let Some(&index) = self.ship_by_id.get(&ship_id) else { continue };
-            let body = &self.physics.ships()[index];
-            if !body.active || !body.motion.mobile ||
-                self.ships[index].ship_type == 17 ||
-                (body.motion.is_policy_controlled && !body.motion.user_controlled) ||
-                self.navigation_requests.is_pathfinding(ship_id) {
-                continue;
+        let result = (|| {
+            for ship_id in ready.iter().copied() {
+                let Some(&index) = self.ship_by_id.get(&ship_id) else { continue };
+                let body = &self.physics.ships()[index];
+                if !body.active || !body.motion.mobile ||
+                    self.ships[index].ship_type == 17 ||
+                    (body.motion.is_policy_controlled && !body.motion.user_controlled) ||
+                    self.navigation_requests.is_pathfinding(ship_id) {
+                    continue;
+                }
+                let Some(order) = self.asteroid_avoidance_order(ship_id, &body.motion, false)
+                    else { continue };
+                self.move_ship_to_point(ship_id, order)?;
+                orders += 1;
             }
-            let Some(order) = self.asteroid_avoidance_order(ship_id, &body.motion, false)
-                else { continue };
-            self.move_ship_to_point(ship_id, order)?;
-            orders += 1;
-        }
-        Ok(orders)
+            Ok(orders)
+        })();
+        self.ready_asteroid_navigation_ships = ready;
+        result
     }
 
     /// The equivalent of Unity's WaitingTargetCoordinates release after a
     /// movement lock. Resolve at most one (latest) command per unlocked ship.
     /// Sorting by immutable ship ID keeps re-issued orders deterministic.
     fn apply_unlocked_game_point_orders(&mut self) -> Result<(), CombatWorldError> {
-        let mut ready = Vec::new();
+        let mut ready = std::mem::take(&mut self.ready_unlocked_game_point_orders);
+        ready.clear();
         for (&ship_id, &order) in &self.pending_game_point_orders {
             let Some(&index) = self.ship_by_id.get(&ship_id) else { continue };
             let body = &self.physics.ships()[index];
@@ -4567,18 +4587,22 @@ impl CombatWorld {
             }
         }
         ready.sort_unstable_by_key(|(ship_id, _)| *ship_id);
-        for (ship_id, order) in ready {
-            let &index = self.ship_by_id.get(&ship_id)
-                .ok_or(CombatWorldError::UnknownShip)?;
-            let motion = &self.physics.ships()[index].motion;
-            if motion.is_policy_controlled && !motion.user_controlled {
-                self.pending_game_point_orders.remove(&ship_id);
-                self.latest_game_point_orders.remove(&ship_id);
-                continue;
+        let result = (|| {
+            for (ship_id, order) in ready.iter().copied() {
+                let &index = self.ship_by_id.get(&ship_id)
+                    .ok_or(CombatWorldError::UnknownShip)?;
+                let motion = &self.physics.ships()[index].motion;
+                if motion.is_policy_controlled && !motion.user_controlled {
+                    self.pending_game_point_orders.remove(&ship_id);
+                    self.latest_game_point_orders.remove(&ship_id);
+                    continue;
+                }
+                self.move_ship_to_point(ship_id, order)?;
             }
-            self.move_ship_to_point(ship_id, order)?;
-        }
-        Ok(())
+            Ok(())
+        })();
+        self.ready_unlocked_game_point_orders = ready;
+        result
     }
 
     pub fn move_ship_direct(
