@@ -1771,6 +1771,23 @@ def main():
     processing_started = time.perf_counter()
     processing_cpu_started = time.process_time()
     terminal_steps = 0
+    from bees_mlagents_ppo_compat import (
+        POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES,
+        _process_poca_trajectory_batch,
+    )
+    pending_trajectories = []
+    pending_experiences = 0
+
+    def flush_pending_trajectories():
+        nonlocal pending_trajectories
+        nonlocal pending_experiences, terminal_steps
+        if not pending_trajectories:
+            return
+        batch, pending_trajectories = pending_trajectories, []
+        pending_experiences = 0
+        _process_poca_trajectory_batch(trainer, batch)
+        terminal_steps += sum(int(trajectory.done_reached) for trajectory in batch)
+
     episode_keys = set()
     capture_stats = {}
     capture_read_wall_seconds = 0.0
@@ -1811,10 +1828,31 @@ def main():
                 (rollout,), settings.time_horizon, behavior.behavior_id,
                 capture_stats,
             ):
-                trainer._process_trajectory(trajectory)
-                terminal_steps += int(trajectory.done_reached)
+                trajectory_experiences = len(trajectory.steps)
+                if not trajectory_experiences:
+                    # Preserve stock handling for bookkeeping-only
+                    # trajectories and keep their ordering relative to batches.
+                    flush_pending_trajectories()
+                    trainer._process_trajectory(trajectory)
+                    terminal_steps += int(trajectory.done_reached)
+                    continue
+                if (
+                    pending_trajectories
+                    and pending_experiences + trajectory_experiences
+                    > POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES
+                ):
+                    flush_pending_trajectories()
+                pending_trajectories.append(trajectory)
+                pending_experiences += trajectory_experiences
+                if pending_experiences >= POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES:
+                    flush_pending_trajectories()
             trajectory_ingest_wall_seconds += time.perf_counter() - ingest_started
             trajectory_ingest_cpu_seconds += time.process_time() - ingest_cpu_started
+    ingest_started = time.perf_counter()
+    ingest_cpu_started = time.process_time()
+    flush_pending_trajectories()
+    trajectory_ingest_wall_seconds += time.perf_counter() - ingest_started
+    trajectory_ingest_cpu_seconds += time.process_time() - ingest_cpu_started
     opponent_steps = capture_stats.get("native_capture_opponent_steps", 0)
     mission_learner_decisions = capture_stats.get(
         "native_capture_mission_learner_decisions", 0,
