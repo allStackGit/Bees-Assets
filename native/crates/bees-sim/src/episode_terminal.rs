@@ -74,6 +74,15 @@ pub struct EpisodeTerminalMeasurements {
     pub draws: u64,
     pub demolition_successes: u64,
     pub demolition_failures: u64,
+    /// Authored physical survival objectives won by defending through the deadline.
+    #[serde(default)]
+    pub survival_successes: u64,
+    /// Survival objectives lost to target damage/destruction or defender elimination.
+    #[serde(default)]
+    pub survival_failures: u64,
+    /// Survival failures that crossed the objective's authored damage limit.
+    #[serde(default)]
+    pub survival_damage_limit_failures: u64,
     /// The target was unavailable without a physical destruction event.
     #[serde(default)]
     pub demolition_targets_unavailable: u64,
@@ -910,6 +919,12 @@ impl NativeEpisodeTerminal {
                 human_side_eliminated: human_dead,
             };
             self.completed = Some(outcome);
+            self.measurements.survival_successes +=
+                u64::from(winner == objective.defending_side);
+            self.measurements.survival_failures +=
+                u64::from(winner != objective.defending_side);
+            self.measurements.survival_damage_limit_failures +=
+                u64::from(target_damage_limit_reached);
             world.frozen_after_elimination = true;
             return Ok(Some(outcome));
         }
