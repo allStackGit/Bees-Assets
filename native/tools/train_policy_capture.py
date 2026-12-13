@@ -5,6 +5,7 @@ from array import array
 from bisect import bisect_left, bisect_right, insort
 from collections import defaultdict, deque
 import hashlib
+from itertools import chain, pairwise
 import json
 import os
 import re
@@ -1354,11 +1355,14 @@ def trajectories(rollouts, horizon, behavior_id, measurements=None):
         reward_prefix = {}
         for team, events in rewards.items():
             reward_prefix[team] = events.prefix()
-        frames = frames + [(terminal_tick, boundaries[terminal_tick])]
         experiences = {agent: [] for agent in learning_agents}
         previous = {}
         initial_action = np.zeros(6, dtype=np.int32)
-        for (tick, frame), (next_tick, following) in zip(frames, frames[1:]):
+        ordered_frames = chain(
+            frames,
+            ((terminal_tick, boundaries[terminal_tick]),),
+        )
+        for (tick, frame), (next_tick, following) in pairwise(ordered_frames):
             actions = {}
             for agent, row in frame.items():
                 _record_training_row(agent, row, learning_agents, measurements)
