@@ -1659,18 +1659,31 @@ class ElasticActorSession(worker.ActorSession):
                 or self._allocation is not None or self._group_capacity):
             return
         from bees_runtime_capacity import broker_supply_has_capacity
-        from bees_capacity_search import MIN_GAIN
+        from bees_capacity_search import MIN_GAIN, trial_retry_delay
         now = time.monotonic()
-        upper = min(self.upload_workers,self._effective_actor_cpus or 1)
+        upper = self._allocation_upload_limit
         active = self._active_upload_workers
         if upper<=1:
             return
         trial = self._fixed_upload_trial
-        if broker_supply_has_capacity(state) is not True:
+        revisions = state.get("registered_execution_revisions", {})
+        context = (state.get("control_epoch"),state.get("learning_team_epoch"),
+                   state.get("curriculum_stage"),state.get("topology_epoch"),
+                   tuple(sorted((key,value) for key,value in revisions.items()
+                                if key!=str(self.actor_id))))
+        fields = (("upload_rejected_pool_full_total",) if state.get("experience_pool_enabled")==1
+                  else ("broker_backpressure_total","upload_rejected_body_budget_total",
+                        "upload_decoder_waits_total"))
+        pressure = tuple(state.get(key) for key in fields)
+        previous = self._fixed_upload_sample
+        if (broker_supply_has_capacity(state) is not True
+                or any(type(value) is not int or value<0 for value in pressure)
+                or (previous is not None and pressure!=previous[4])
+                or (trial is not None and (context!=trial[2] or now-trial[3]>240))):
             if trial is not None:
                 self._active_upload_workers = trial[0]
             self._fixed_upload_trial = self._fixed_upload_sample = None
-            self._fixed_upload_retry = now+60
+            self._fixed_upload_retry = max(self._fixed_upload_retry,now+60)
             return
         if self._upload_inflight>active:
             self._fixed_upload_sample = None
@@ -1679,40 +1692,31 @@ class ElasticActorSession(worker.ActorSession):
             accepted = self._accepted_steps_total
         with self._upload_pending_lock:
             backlog = self._upload_pending>active
-        signature = (state.get("control_epoch"),state.get("learning_team_epoch"),
-                     state.get("topology_epoch"),active)
-        if trial is not None and signature[:3]!=trial[2]:
-            self._active_upload_workers=trial[0]
-            self._fixed_upload_trial=self._fixed_upload_sample=None
-            self._fixed_upload_retry=now+120
+        signature = (context,active)
+        if previous is None or previous[0]!=signature or now-previous[1]>90 or accepted<previous[2]:
+            self._fixed_upload_sample = (signature,now,accepted,backlog,pressure)
             return
-        previous = self._fixed_upload_sample
-        if previous is None or previous[0]!=signature or now-previous[1]>90:
-            self._fixed_upload_sample = (signature,now,accepted,backlog)
+        elapsed = now-previous[1]
+        if elapsed<30:
             return
-        if now-previous[1]<30:
-            return
-        rate = (accepted-previous[2])/max(1,now-previous[1])
-        self._fixed_upload_sample = (signature,now,accepted,backlog)
+        rate = (accepted-previous[2])/elapsed
+        self._fixed_upload_sample = (signature,now,accepted,backlog,pressure)
         if trial is not None:
-            previous_lanes,baseline,original_signature = trial
+            previous_lanes,baseline,_,started = trial
             self._fixed_upload_trial = None
-            if signature[:3]!=original_signature or rate<baseline*(1+MIN_GAIN):
+            if rate<baseline*(1+MIN_GAIN):
                 self._active_upload_workers = previous_lanes
-                self._fixed_upload_retry = now+120
-            else:
-                self._fixed_upload_retry = now+30
+            self._fixed_upload_retry = now+trial_retry_delay(
+                baseline,rate,elapsed,overhead=max(60,now-started-elapsed))
             self._fixed_upload_sample = None
-        elif now>=self._fixed_upload_retry and not backlog and not previous[3] and active>1:
-            # Unused lanes do not need to consume CPU budget or memory.
-            self._active_upload_workers = active-1
-            self._fixed_upload_sample = None
-            self._fixed_upload_retry = now+60
-        elif (now>=self._fixed_upload_retry and backlog and previous[3]
-                and active<upper and rate>0):
-            self._fixed_upload_trial = (active,rate,signature[:3])
-            self._active_upload_workers = active+1
-            self._fixed_upload_sample = None
+        elif now>=self._fixed_upload_retry and rate>0 and backlog==previous[3]:
+            candidate = active+1 if backlog else active-1
+            if 1<=candidate<=upper:
+                # Measure both directions. An empty queue alone is not
+                # evidence that reducing overlap improves useful throughput.
+                self._fixed_upload_trial = (active,rate,context,now)
+                self._active_upload_workers = candidate
+                self._fixed_upload_sample = None
 
     def _adapt_remote_capacity(self, state: Mapping[str, Any]) -> None:
         """Independent supply discovery, then exclusive coupled throughput tuning."""
