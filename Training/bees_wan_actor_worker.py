@@ -3037,13 +3037,15 @@ def run_local_inference_owner(directory: Path) -> int:
                        and bool(work) and preparation_available())
             capture_waiting=dispatch_once(prepare=not can_admit) if (work or preparing or ready) else False
             staged=bool(work or preparing or ready)
-            # At an idle dispatch boundary all host plans and GPU transfers
-            # have retired. Reap every lane, including idle preparation
-            # threads that would otherwise retain an unlinked tmpfs file.
-            if not staged and not active and time.monotonic() >= next_mapping_reap:
+            # Prepared host plans own their packed storage, not observation
+            # mmap views. Reap idle preparation lanes whenever no preparation
+            # is in flight, even while GPU work is active. Keep the stricter
+            # idle fence for action mappings and their DMA registrations.
+            if not preparing and time.monotonic() >= next_mapping_reap:
                 for mappings in observation_caches:
                     mappings.reap_retired()
-                action_mappings.reap_retired()
+                if not staged and not active:
+                    action_mappings.reap_retired()
                 next_mapping_reap = time.monotonic() + 1.0
             if not staged:
                 if grouped_keys:
