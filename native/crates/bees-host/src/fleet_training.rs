@@ -2271,6 +2271,7 @@ fn evaluate_training_checkpoint(
         .unwrap_or_else(|| std::ffi::OsString::from(
             if cfg!(windows) { "python" } else { "python3" }
         ));
+    preflight_training_python(&python)?;
     let mut command = Command::new(python);
     let mut output = None;
     for number in 1..u32::MAX {
@@ -2501,6 +2502,7 @@ fn resume_training_job(job: &Path) -> Result<(), Box<dyn Error>> {
         .unwrap_or_else(|| std::ffi::OsString::from(
             if cfg!(windows) { "python" } else { "python3" }
         ));
+    preflight_training_python(&python)?;
     let mut command = Command::new(python);
     if model.is_dir() {
         if !model.join("receipt.json").is_file() {
