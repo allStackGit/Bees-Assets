@@ -2006,7 +2006,8 @@ class ElasticWanBroker(base.WanActorBroker):
             self._discarded_stale_trajectories += discarded_count
             self._discarded_stale_trajectory_steps += discarded_steps
             self._ppo_delivered_steps_total += delivered_steps
-            self._ppo_delivered_steps_by_group.update(delivered_group_steps)
+            for group, steps in delivered_group_steps.items():
+                self._ppo_delivered_steps_by_group[group] += steps
             self._record_curriculum_steps_locked(curriculum_steps, curriculum_weighted_steps)
             return lags
 
