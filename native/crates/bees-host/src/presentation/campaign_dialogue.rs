@@ -1,7 +1,22 @@
 //! Authored dialogue from CutsceneManager.cs and CampaignDialogueOverrides.cs.
 
 use bees_gameplay::campaign_dialogue::{CampaignCue, UploadMilestone};
-use std::path::Path;
+use std::{fs::File, io::{self, ErrorKind, Read}, path::Path};
+
+fn read_commander_profile_file(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_file() || metadata.len() > limit {
+        return Err(io::Error::new(ErrorKind::InvalidData,
+            "commander profile input must be a bounded regular file"));
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    File::open(path)?.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(io::Error::new(ErrorKind::InvalidData,
+            "commander profile input exceeded its size limit"));
+    }
+    Ok(bytes)
+}
 
 pub(crate) fn load_commander_name(profile_root: Option<&Path>) -> Option<String> {
     let root = profile_root?;
@@ -13,16 +28,13 @@ pub(crate) fn load_commander_name(profile_root: Option<&Path>) -> Option<String>
             .then_some(name)
     };
     let name_file = root.join("commander-name.json");
-    if let Ok(bytes) = std::fs::read(name_file) {
-        if bytes.len() <= 1024 {
-            if let Ok(name) = serde_json::from_slice::<String>(&bytes) {
-                if let Some(name) = valid(name) { return Some(name); }
-            }
+    if let Ok(bytes) = read_commander_profile_file(&name_file, 1024) {
+        if let Ok(name) = serde_json::from_slice::<String>(&bytes) {
+            if let Some(name) = valid(name) { return Some(name); }
         }
     }
     let progress_file = root.join("unity-library-progress.json");
-    let bytes = std::fs::read(progress_file).ok()?;
-    if bytes.len() > 128 * 1024 { return None; }
+    let bytes = read_commander_profile_file(&progress_file, 128 * 1024).ok()?;
     let progress = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
     valid(progress.get("commander_name")?.as_str()?.to_owned())
 }
