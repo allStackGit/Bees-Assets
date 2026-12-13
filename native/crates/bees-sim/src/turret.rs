@@ -30,7 +30,8 @@ impl TurretState {
         self.rotation_degrees.is_finite() &&
         self.rotation_rate_degrees_per_second.is_finite() &&
         self.rotation_rate_degrees_per_second >= 0.0 &&
-        self.target_world.is_finite()
+        self.target_world.is_finite() &&
+        self.targeting_passes <= TARGETING_PASSES_PER_SHOT
     }
 
     pub fn new(rotation_degrees: f32, rotation_rate_degrees_per_second: f32) -> Self {
