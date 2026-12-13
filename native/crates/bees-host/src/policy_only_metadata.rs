@@ -2167,16 +2167,29 @@ impl NativeLevelActivationContext for NativePolicyOnlyMetadata {
     }
 
     fn source_hivemind_squad(
-        &self, owner: SquadLifetime,
+        &self, owner: SquadLifetime, world: &CombatWorld,
+        roster: &NativeSquadRoster,
     ) -> Option<bees_gameplay::level_host::NativeHiveMindSquadSource> {
-        self.hivemind_squads.get(&owner).copied().map(|mut source| {
-            if self.scripted_queues.iter().any(|queue|
-                queue.owner == owner && queue.claimed
-            ) {
-                source.hivemind_controlled = false;
-            }
-            source
-        })
+        let source = self.hivemind_squads.get(&owner).copied().or_else(|| {
+            // Unity gives each dropped Beacon a real child Squad whose
+            // MotherSquad is the Scout's Squad. That child has no independent
+            // server OpponentId; it inherits the source identity, while its
+            // own live hull decides whether HiveMind may issue commands.
+            let squad = roster.get(owner)?;
+            let mother = squad.mother_squad?;
+            let mut source = self.hivemind_squads.get(&mother).copied()?;
+            source.immobile = !squad.members.iter().any(|&ship_id|
+                world.ship_body(ship_id).is_some_and(|body| body.motion.mobile)
+            );
+            Some(source)
+        })?;
+        let mut source = source;
+        if self.scripted_queues.iter().any(|queue|
+            queue.owner == owner && queue.claimed
+        ) {
+            source.hivemind_controlled = false;
+        }
+        Some(source)
     }
 
     fn source_strategy_matchup(

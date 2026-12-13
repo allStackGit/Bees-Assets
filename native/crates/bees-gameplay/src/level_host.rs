@@ -149,10 +149,11 @@ pub trait NativeLevelActivationContext: NativeLevelCommandContext {
     fn source_hivemind_starting_position(&self, _side: i32) -> Option<Vec2> { None }
 
     /// Per-Squad source authority, not a second gameplay roster. Dynamic
-    /// native-created minions without such source inputs are ineligible
-    /// until the Level explicitly registers their command authority.
+    /// children may inherit their parent identity only where Unity does so;
+    /// their own live physical mobility still gates command eligibility.
     fn source_hivemind_squad(
-        &self, _owner: SquadLifetime,
+        &self, _owner: SquadLifetime, _world: &CombatWorld,
+        _roster: &NativeSquadRoster,
     ) -> Option<NativeHiveMindSquadSource> { None }
 
     /// Request-bound source matchup over the same canonical CombatWorld.

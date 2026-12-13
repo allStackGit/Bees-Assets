@@ -1915,10 +1915,12 @@ where
             for &owner in roster.source_order() {
                 let squad = roster.get(owner)
                     .ok_or(HostSourceCommandError::MissingSquadAuthorization(owner))?;
-                let Some(source) = state.metadata.source_hivemind_squad(owner) else {
+                let Some(source) = state.metadata.source_hivemind_squad(
+                    owner, &state.combat, roster,
+                ) else {
                     if squad.mother_squad.is_some() {
-                        // Dynamic Beacon children are not source-authored
-                        // movable command squads; do not infer their orders.
+                        // A child whose parent has no verified source
+                        // authority cannot inherit an invented identity.
                         counts.unauthored_minions += 1;
                         continue;
                     }
