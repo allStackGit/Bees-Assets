@@ -172,21 +172,10 @@ class NativePocaTrajectory(NamedTuple):
             discrete_log_probs_field.append(experience.action_probs.discrete)
 
             if experience.action_mask is not None:
-                # Capture action masks are boolean arrays. The original
-                # concatenate-then-subtract path allocated both an
-                # intermediate bool array and the final int64 array for
-                # every decision. Fill the exact same 0/1 int64 values in
-                # one allocation instead.
-                mask = np.empty(
-                    sum(branch.size for branch in experience.action_mask),
-                    dtype=np.int64,
-                )
-                offset = 0
-                for branch in experience.action_mask:
-                    end = offset + branch.size
-                    np.subtract(1, branch, out=mask[offset:end])
-                    offset = end
-                action_mask_field.append(mask, padding_value=1)
+                # The capture reader caches the flattened immutable int64
+                # mask by its source action state. AgentBuffer retains the
+                # array, so each decision row can share that cached storage.
+                action_mask_field.append(experience.action_mask, padding_value=1)
             else:
                 action_shape = experience.action.discrete.shape
                 action_mask_field.append(

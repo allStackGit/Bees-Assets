@@ -81,18 +81,23 @@ OPPONENT_IDENTITY = np.dtype([
 
 
 def _cached_action_masks(row, cache):
-    """Reuse action-mask arrays across the bounded ABI mask space."""
+    """Reuse flattened learner masks across the bounded ABI mask space."""
     key = bytes(row["fire_allowed"]), bytes(row["special_allowed"])
-    masks = cache.get(key)
-    if masks is None:
-        masks = tuple(
-            [np.array([False, not bit]) for bit in row["fire_allowed"]]
-            + [row["special_allowed"] == 0]
-        )
-        cache[key] = masks
-    # The trajectory writer only reads these shared arrays. Reuse the cached
-    # tuple too, rather than allocating one outer list per decision.
-    return masks
+    mask = cache.get(key)
+    if mask is None:
+        branches = [np.array([False, not bit]) for bit in row["fire_allowed"]]
+        branches.append(row["special_allowed"] == 0)
+        mask = np.empty(sum(branch.size for branch in branches), dtype=np.int64)
+        offset = 0
+        for branch in branches:
+            end = offset + branch.size
+            np.subtract(1, branch, out=mask[offset:end])
+            offset = end
+        # AgentBuffer retains its input array. Shared cache entries are safe
+        # because the trajectory and PPO paths only read action masks.
+        mask.flags.writeable = False
+        cache[key] = mask
+    return mask
 
 
 class GroupRewardSeries:
