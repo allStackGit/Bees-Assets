@@ -859,7 +859,7 @@ def publish_original_campaign(collection: Path, options_file: Path, stock_assets
         "kind": "native_original_campaign_source_collection_published",
         "collection_receipt_sha256": file_sha256(receipt_path),
         "source_options_sha256": original_options_sha,
-        "source_catalog_sha256": file_sha256(catalog_file),
+        "source_catalog_sha256": file_sha256(catalog_path),
         "campaign": "original-campaign/campaign.json",
         "campaign_sha256": file_sha256(catalog_path),
         "library": "original-campaign/library.json",

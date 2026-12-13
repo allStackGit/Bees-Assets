@@ -32,6 +32,8 @@ from author_original_unity_level import (
     source_campaign_level_contract,
 )
 from native_campaign_catalog import (
+    load_original_campaign_initial_shop_types,
+    load_original_campaign_shop_unlocks,
     load_titania_minesweeper_exit_contract,
     load_original_campaign_catalog,
     load_pluto_bluer_pastures_contract,
@@ -112,6 +114,17 @@ def source_carrier_deck_configuration(configuration: dict) -> dict:
         "offsets": [[-sx * x, 0.0], [0.0, 0.0],
                     [-sx * x, -sy * y], [0.0, -sy * y]],
     }
+
+
+@lru_cache(maxsize=1)
+def source_campaign_buildable_types() -> tuple[int, ...]:
+    """All source campaign shop classes, including future story unlocks."""
+    types = set(load_original_campaign_initial_shop_types())
+    types.update(
+        kind for awards in load_original_campaign_shop_unlocks().values()
+        for kind, _ in awards
+    )
+    return tuple(sorted(types))
 
 
 def source_carrier_archetype(hulls: dict, deck: dict, side: int) -> dict:
@@ -682,6 +695,12 @@ def author_human_campaign_fleet(output: Path, save_directory: Path,
                                 selected: list[dict]) -> dict:
     """Materialize exact source SavedSquads through the common hull author."""
     types = _source_ship_type_values()
+    configuration = json.loads(
+        (save_directory / "configuration.json").read_text(encoding="utf-8-sig"),
+    )
+    carrier_deck = source_carrier_deck_configuration(configuration)
+    source_context["carrier_deck_configuration"] = carrier_deck
+    buildable_types = source_campaign_buildable_types()
     counts_by_type: dict[int, int] = {}
     positions_by_type: dict[int, list[list[float]]] = {}
     source_enemy_groups = source_context.get("source_uranus_offensive_groups", [])
@@ -888,13 +907,14 @@ def author_human_campaign_fleet(output: Path, save_directory: Path,
         args.ship_identity_base = 1_000_000
         args.map_borders = borders
         args.archetype_scenes.append(hull_scene_path)
-        if 5 in counts_by_type:
-            carrier_scene_path = temporary_path / "campaign-carrier-family.scene.json"
-            carrier_scene_path.write_text(json.dumps(source_carrier_archetype(
-                hull_catalog, source_context["carrier_deck_configuration"],
-                human_side,
-            )), encoding="utf-8")
-            args.archetype_scenes.append(carrier_scene_path)
+        carrier_scene_path = temporary_path / "campaign-carrier-family.scene.json"
+        carrier_scene_path.write_text(json.dumps(source_carrier_archetype(
+            hull_catalog, carrier_deck, human_side,
+        )), encoding="utf-8")
+        args.archetype_scenes.append(carrier_scene_path)
+        args.fleet_templates.extend(
+            (human_side, kind) for kind in sorted(buildable_types)
+        )
         args.authored_ship_positions = {
             source_context["human_side"]: positions_by_type,
         }

@@ -2969,6 +2969,13 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
         raise ValueError("Neptune Seize the Means grants Factories only once")
     for ship_type in classes:
         prices = shop_catalog.get(ship_type)
+        price_sources = [(mission_id, items[ship_type])
+                         for mission_id, items in enumerate(per_mission_sources, 1)
+                         if ship_type in items]
+        class_sources = [(mission_id, items[ship_type])
+                         for mission_id, items in enumerate(
+                             per_mission_class_contracts, 1)
+                         if ship_type in items]
         present_prices = [items[ship_type] for items in per_mission_sources
                           if ship_type in items]
         specs = [items[ship_type] for items in per_mission_class_contracts
@@ -2980,7 +2987,9 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
             raise ValueError(
                 f"native FleetShip class {ship_type} must have identical "
                 "source-authored health, weapons, movement, vision and "
-                "special ability in every mission where the class is present"
+                "special ability in every mission where the class is present "
+                f"(price_sources={price_sources!r}, "
+                f"class_sources={class_sources!r})"
             )
         purchasable = ship_type in args.shop_types
         source_gates = (source_shop_unlock_gates.get(ship_type, [])
@@ -3130,7 +3139,10 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
             if entry["purchasable"] and entry["unlocked_if_any"]
         },
         "fleet_class_sha256": {
-            str(ship_type): next(iter(per_mission_class_contracts[0][ship_type]))
+            str(ship_type): next(iter(next(
+                items[ship_type] for items in per_mission_class_contracts
+                if ship_type in items
+            )))
             for ship_type in classes
         },
         "victory_grants": [
