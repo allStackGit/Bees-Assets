@@ -14013,8 +14013,11 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 diagnostics_enabled, tensor_cache, materialize_seconds,
                 workload_profile, diagnostic_profile_seconds, requested_secondary_share,
             )
-            if (cache_metrics.get("secondary_minibatches", 0)
-                    and not cache_metrics.get("secondary_forward_oom", 0)):
+            # Start the recovery interval at completed-update time, not
+            # at the failed minibatch (the remaining primary work may be long).
+            if cache_metrics.get("secondary_forward_oom", 0):
+                _poca_note_secondary_oom(self.optimizer)
+            elif cache_metrics.get("secondary_minibatches", 0):
                 self.optimizer._bees_dual_oom_streak = 0
                 self.optimizer._bees_dual_retry_at = 0.0
         gpu_phase_seconds = time.perf_counter() - gpu_started
@@ -15814,7 +15817,6 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 # The authoritative running max was advanced by exactly the
                 # full batch's mask, so the ordinary forward remains valid.
                 _POCA_UPDATE_CACHE_STATE.dual_forward_oom += 1
-                _poca_note_secondary_oom(self)
                 self._bees_dual_timing = None
                 _POCA_UPDATE_CACHE_STATE.secondary_gradients = None
                 _POCA_UPDATE_CACHE_STATE.admitted_dual_share = 0
