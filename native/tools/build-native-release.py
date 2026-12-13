@@ -217,7 +217,10 @@ def write_sql_campaign_manifest(destination: Path, sql_dump: Path, user_id: int)
         "missions": [
             {
                 "seed": 1985 + mission_id,
-                "max_rounds": (1 << 64) - 1,
+                # The native game runner accepts signed 64-bit round budgets.
+                # Keep this effectively unbounded for original Unity stages,
+                # while staying inside that execution contract.
+                "max_rounds": (1 << 63) - 1,
                 "source_campaign_mission_id": mission_id,
             }
             for mission_id in mission_ids

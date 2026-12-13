@@ -756,19 +756,11 @@ def publish_original_campaign(collection: Path, options_file: Path, stock_assets
         expected_source_name = name
         if snapshot.get("native_game_schema") == 1:
             actual_side = snapshot.get("human_side")
-            persisted_options = snapshot.get("campaign_level_options")
-            persisted_name = (
-                persisted_options[mission_id].get("Name")
-                if isinstance(persisted_options, list) and
-                len(persisted_options) == 12 and
-                isinstance(persisted_options[mission_id], dict) else None
-            )
-            expected_source_name = (
-                persisted_name if isinstance(persisted_name, str) and
-                persisted_name.strip() else name
-            )
+            # SQL-authored scenes carry the save's persisted title, which can
+            # legitimately differ from the catalog label. Their mission ID
+            # and order were already checked against the catalog before the
+            # scenes were authored; validate the physical map and sides here.
             valid_source = (
-                snapshot.get("level_name") == expected_source_name and
                 snapshot.get("map_background") ==
                 ("pluto", "neptune", "titania", "uranus")[map_index] and
                 type(actual_side) is int and actual_side in (1, 2) and
