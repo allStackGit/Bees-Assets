@@ -1868,6 +1868,11 @@ def run_local_inference_owner(directory: Path) -> int:
         torch.cuda.set_per_process_memory_fraction(fraction, 0)
     pending = queue.Queue(maxsize=64)
     pending_cohorts = collections.deque()
+    dispatch_wake = threading.Event()
+
+    def enqueue_pending(item):
+        pending.put(item)
+        dispatch_wake.set()
     from bees_arena_shared_actions import ActionMappings
     action_mappings = ActionMappings(directory.parent)
 
@@ -1875,7 +1880,7 @@ def run_local_inference_owner(directory: Path) -> int:
         # A reader publishes a complete frame atomically. Otherwise the
         # dispatcher can take the first role before its siblings from the
         # very same frame have even been enqueued.
-        pending.put((owner, ("infer-frame", tuple(cohorts)), None))
+        enqueue_pending((owner, ("infer-frame", tuple(cohorts)), None))
 
     def take_pending(timeout=0.0):
         if not pending_cohorts:
@@ -1948,7 +1953,7 @@ def run_local_inference_owner(directory: Path) -> int:
 
     def submit(owner, message):
         result = queue.Queue(maxsize=1)
-        pending.put((owner, message, result))
+        enqueue_pending((owner, message, result))
         return result.get()
 
     class IndexedReply:
@@ -2160,7 +2165,7 @@ def run_local_inference_owner(directory: Path) -> int:
             finally:
                 if broker is not None:
                     broker.close()
-            pending.put((None, (
+            enqueue_pending((None, (
                 "snapshot-ready", identity, status, payload, error,
                 time.perf_counter() - started,
             ), None))
@@ -2953,6 +2958,7 @@ def run_local_inference_owner(directory: Path) -> int:
             key,group,slot,prepared=ready[index]
             combined,ids,host_plan,assembly_started,prepared_at=prepared
             capture_due=graph_cache.capture_due(policies[key],host_plan)
+            forced_capture=False
             if capture_due and (active or preparing):
                 # A cold graph is optional. Do not repeatedly stop all
                 # streams for capture while other ready work can execute.
@@ -2965,10 +2971,12 @@ def run_local_inference_owner(directory: Path) -> int:
                         break
                     while retire_wave(wait=True):
                         pass
-                    next_forced_capture=time.monotonic()+1.0
+                    forced_capture=True
             del ready[index]
             graph_cache.capture_permitted=not active and not preparing
             launch_cohort(key,group,combined,ids,host_plan,assembly_started,prepared_at,slot,lane)
+            if forced_capture:
+                next_forced_capture=time.monotonic()+1.0
             while retire_wave():
                 pass
         used_slots={item[6] for item in active.values()}
@@ -2991,13 +2999,23 @@ def run_local_inference_owner(directory: Path) -> int:
             else:
                 future=prepare_executor.submit(prepare_cohort,key,group,slot)
                 preparing[future]=(key,group,slot)
+                future.add_done_callback(lambda _: dispatch_wake.set())
             used_slots.add(slot)
         return capture_waiting
 
     def wait_dispatch(capture_waiting):
         if preparing and not active and (not ready or capture_waiting):
-            from concurrent.futures import wait, FIRST_COMPLETED
-            wait(preparing,return_when=FIRST_COMPLETED)
+            if (not overflow and not capture_waiting and carried_item is None
+                    and preparation_available() and not work):
+                # Free preparation credit can serve a new IPC frame even
+                # if the oldest host plan is still assembling. Clear before
+                # checking both producers to avoid losing either wakeup.
+                dispatch_wake.clear()
+                if pending_empty() and not any(f.done() for f in preparing):
+                    dispatch_wake.wait()
+            else:
+                from concurrent.futures import wait, FIRST_COMPLETED
+                wait(preparing,return_when=FIRST_COMPLETED)
         elif not retire_wave() and (active or not ready):
             # A prepared plan is waiting for an execution credit. Count
             # actual blocked waits, not GPU execution or preparation time.
