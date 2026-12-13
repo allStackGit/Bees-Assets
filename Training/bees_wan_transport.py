@@ -12,6 +12,7 @@ import json
 import math
 import pickle
 import struct
+import time
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 
@@ -4827,47 +4828,86 @@ class UploadEncoding:
         self.codec_compress = {}
         self.codec_decode = {}
         self.codec_samples = 0
+        self.probe_codec = None
+        self.probe_owner = None
+        self.probe_until = 0.0
+        self.next_probe_sample = 32
+        self.machine_sample = None
+        self.machine_link = None
+        self.machine_lanes = 1.0
+        self.machine_sps = None
+        self.machine_sample_at = 0.0
         self.batch_steps = 512
         self.batch_rtt = 0.01
 
-    def choose_codec(self, codecs, size, limit, timeout):
+    def choose_codec(self, codecs, size, limit, timeout, *, backlogged=False,
+                     allow_probe=True, owner=None):
         options = [c for c in codecs if c!="raw" or (
             size<=limit and self.wire_seconds_per_byte is not None
             and self.successes>=self.raw_cooldown_until
             and size*self.wire_seconds_per_byte<timeout/3)]
         if not options:
             return "zlib"
-        # Probe compressed codecs first. Raw has a known wire ratio of
-        # one and cannot cost less than its estimated transmission alone.
-        # Do not spend whole WAN cohorts probing an already inferior choice.
+        now = time.monotonic()
+        # A saturated machine is a pipeline, not one sequential request.
+        # Estimate the larger of shared link demand and occupied lane time
+        # per raw byte. The aggregate rate is observed goodput, not a claim
+        # about physical link capacity. Use ordinary request cost at idle.
+        aggregate = (backlogged and self.machine_link is not None
+                     and now-self.machine_sample_at<60)
+        lanes = self.machine_lanes if aggregate else 1.0
         def score(c):
             if c in self.codec_decode and self.wire_seconds_per_byte is not None:
-                return (self.codec_compress[c]+self.codec_decode[c]+
-                        self.wire_seconds_per_byte*self.codec_ratio[c])
-            return self.codec_cost[c]
+                lane_cost = (self.codec_compress[c]+self.codec_decode[c]+
+                             self.wire_seconds_per_byte*self.codec_ratio[c])
+            else:
+                lane_cost = self.codec_cost[c]
+            if aggregate:
+                return max(lane_cost/lanes,self.machine_link*self.codec_ratio[c])
+            return lane_cost
         compressed = [c for c in options if c!="raw"]
-        unseen = [c for c in compressed if c not in self.codec_cost]
-        if unseen:
-            return unseen[0]
-        if ("raw" in options and compressed and
-                self.wire_seconds_per_byte > min(score(c) for c in compressed)*1.01):
+        measured = [c for c in compressed if c in self.codec_cost]
+        if not measured:
+            # All lanes establish the same baseline, rather than probing
+            # several unrelated codecs before any comparison exists.
+            return compressed[0] if compressed else "raw"
+        if ("raw" in options and
+                (self.machine_link if aggregate else self.wire_seconds_per_byte)
+                > min(score(c) for c in measured)*1.01):
             options.remove("raw")
-        unseen = [c for c in options if c not in self.codec_cost]
-        if unseen:
-            return unseen[0]
-        scores = {c:score(c) for c in options}
+        known = [c for c in options if c in self.codec_cost]
+        scores = {c:score(c) for c in known}
         best = min(scores.values())
-        # Use the current link estimate for every codec, rather than
-        # attributing a past broker queue delay to its compressor.
-        preferred = min((c for c in options if scores[c]<=best*1.1),
+        preferred = min((c for c in known if scores[c]<=best*1.01),
                         key=lambda c:self.codec_ratio[c])
-        if self.codec_samples%32==31 and len(options)>1:
-            alternatives = [c for c in options if c!=preferred]
-            return alternatives[(self.codec_samples//32)%len(alternatives)]
+        if not allow_probe or now<self.probe_until:
+            return preferred
+        unseen = [c for c in options if c not in self.codec_cost]
+        alternatives = [c for c in known if c!=preferred]
+        candidate = None
+        if unseen:
+            candidate = unseen[0]
+        elif alternatives and self.codec_samples>=self.next_probe_sample:
+            candidate = alternatives[(self.codec_samples//32)%len(alternatives)]
+        if candidate is not None:
+            # Reserve one exploratory request before releasing the tuning
+            # lock. A failed or retired lane cannot strand the reservation.
+            self.probe_codec = candidate
+            self.probe_owner = owner
+            self.probe_until = now+max(120.,4*timeout)
+            self.next_probe_sample = self.codec_samples+32
+            return candidate
         return preferred
 
-    def observe_codec(self, codec, size, wire, compress_seconds, request_seconds, headers):
-        if min(size,wire,request_seconds)<=0:
+    def observe_codec(self, codec, size, wire, compress_seconds, request_seconds, headers,
+                      *, steps=None, backlogged=False, owner=None):
+        if self.probe_codec is not None and self.probe_owner==owner:
+            # A different lane finishing an earlier incumbent request
+            # must not release the live exploration reservation.
+            self.probe_codec = None
+            self.probe_owner = None
+            self.probe_until = 0.0
+        if min(size,wire,request_seconds)<=0 or steps==0:
             return
         self.codec_samples += 1
         self.successes += 1
@@ -4900,6 +4940,34 @@ class UploadEncoding:
             link = request_seconds/wire
         previous = self.wire_seconds_per_byte
         self.wire_seconds_per_byte = link if previous is None else 0.8*previous+0.2*link
+        if backlogged and steps is not None and steps>0:
+            now = time.monotonic()
+            duration = request_seconds+compress_seconds
+            sample = self.machine_sample
+            if sample is None or now-sample[1]>30:
+                # Measure completed bytes/steps over successive monotonic
+                # windows. Do not count the first completion's earlier
+                # transfer time in two adjacent windows.
+                self.machine_sample = [now,now,0,0,0.,0]
+                return
+            sample[1] = now
+            sample[2] += wire
+            sample[3] += steps
+            sample[4] += duration
+            sample[5] += 1
+            elapsed = now-sample[0]
+            if elapsed>=10 and sample[5]>=4:
+                aggregate_link = elapsed/sample[2]
+                self.machine_link = (aggregate_link if self.machine_link is None
+                                     or now-self.machine_sample_at>=60
+                                     else .8*self.machine_link+.2*aggregate_link)
+                concurrency = min(32.,max(1.,sample[4]/elapsed))
+                self.machine_lanes = concurrency
+                self.machine_sps = sample[3]/elapsed
+                self.machine_sample_at = now
+                self.machine_sample = [now,now,0,0,0.,0]
+            else:
+                self.machine_sample = sample
 
     def observe_batch(self,steps,request_seconds,headers):
         # Estimate the bytes-in-flight needed to amortize the observed

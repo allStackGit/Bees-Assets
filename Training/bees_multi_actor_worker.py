@@ -83,6 +83,13 @@ def _sum_metrics(values: list[Mapping[str, Any]], actor_count: int) -> dict[str,
     if samples:
         result["measured_supply_profile"] = max(
             samples, key=lambda sample: sample.get("consumed_steps_per_second", 0))
+    transport_samples = [value.get("upload_capacity_sample") for value in values]
+    transport_samples = [sample for sample in transport_samples if isinstance(sample,dict)
+                         and 0<=time.monotonic()-sample.get("sampled_monotonic",0)<60]
+    if transport_samples:
+        # All siblings share this estimate; never sum their cached copies.
+        result["upload_capacity_sample"] = max(
+            transport_samples,key=lambda sample:sample["sampled_monotonic"])
     if all(type(value.get("adaptive_target")) is int for value in values):
         result["adaptive_target"] = sum(value["adaptive_target"] for value in values)
     if all(type(value.get("adaptive_memory_bytes")) is int for value in values):
@@ -423,6 +430,8 @@ def run_group(args: Any) -> int:
         state_root = Path(state_directory.name)
         policy_cache = state_root / "policies"
         policy_cache.mkdir(mode=0o700)
+        upload_tuning = state_root / "upload-tuning"
+        upload_tuning.mkdir(mode=0o700)
         # One visible accelerator has one model/inference owner, not one
         # CUDA context and policy copy per independent Unity actor.
         # The inference endpoint is machine-local regardless of where
@@ -478,6 +487,7 @@ def run_group(args: Any) -> int:
                 f"{args.actor_key}:actor:{index}".encode("utf-8")
             ).hexdigest()[:32])
             child_env = os.environ.copy()
+            child_env["BEES_REMOTE_UPLOAD_TUNING"] = str(upload_tuning)
             if not shared_gpu:
                 child_env["BEES_REMOTE_POLICY_CACHE"] = str(policy_cache)
             child_cpus = cpu_budget(index, count)

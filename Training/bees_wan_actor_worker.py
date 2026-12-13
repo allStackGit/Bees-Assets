@@ -3904,6 +3904,8 @@ class BrokerClient:
         self._network_codecs = ()
         cache = os.environ.get("BEES_REMOTE_POLICY_CACHE")
         self._policy_cache = Path(cache) if cache else None
+        tuning = os.environ.get("BEES_REMOTE_UPLOAD_TUNING")
+        self._upload_tuning = Path(tuning) if tuning else None
         self._local_segmented_group_actions = False
         self._adaptive_trajectory_upload = False
         self._upload_receipts_enabled = False
@@ -4458,6 +4460,15 @@ class BrokerClient:
     def encoding_snapshot(self):
         with self._encoding_lock:
             result = dict(self._encoding_totals)
+            encoding = self._network_encoding
+            if (encoding is not None and encoding.machine_link is not None
+                    and 0<=time.monotonic()-encoding.machine_sample_at<60):
+                result["upload_capacity_sample"] = {
+                    "sampled_monotonic":encoding.machine_sample_at,
+                    "accepted_steps_per_sec":encoding.machine_sps,
+                    "wire_mib_per_sec":1/encoding.machine_link/MIB_BYTES,
+                    "occupied_lanes":encoding.machine_lanes,
+                }
         storage = self._collector_shared_storage
         if storage is not None:
             with storage.lock:
@@ -4631,6 +4642,43 @@ class BrokerClient:
             raise BrokerStaleActor(str(detail))
         raise RuntimeError("Local trajectory upload rejected: "+str(detail))
 
+    def _network_tuning(self, encoding, operation):
+        """Exchange bounded statistics; never lock during compression or network I/O."""
+        directory = self._upload_tuning
+        if directory is None:
+            return operation(encoding, True)
+        executed = False
+        result = None
+        try:
+            # Reuse the existing cross-platform, OS-released file lock in
+            # a separate job-private directory, independent of policy I/O.
+            with _policy_cache_lock(directory, .05):
+                path = directory / "encoding.json"
+                try:
+                    if path.stat().st_size<=32768:
+                        record = json.loads(path.read_text(encoding="utf-8"))
+                        state = record.get("state")
+                        if (record.get("session")==self._encoding_session
+                                and isinstance(state,dict)
+                                and state.keys()==vars(encoding).keys()):
+                            vars(encoding).update(state)
+                except (OSError,ValueError,AttributeError):
+                    pass
+                before = json.dumps(vars(encoding),sort_keys=True)
+                result = operation(encoding, True)
+                executed = True
+                after = json.dumps(vars(encoding),sort_keys=True)
+                if before!=after:
+                    atomic_write_text(path,json.dumps({
+                        "session":self._encoding_session,"state":vars(encoding)
+                    }),encoding="utf-8")
+        except (OSError,BrokerUnavailable):
+            # An unavailable optional cache must not interrupt an upload.
+            # Do not start duplicate exploratory requests on lock contention.
+            if not executed:
+                return operation(encoding, False)
+        return result
+
     def trajectories(self, payload: Mapping[str, Any]) -> None:
         if not self._local_shared_trajectory_upload and not self._network_upload_credits:
             self._check_upload_demand(payload)
@@ -4724,9 +4772,13 @@ class BrokerClient:
             codec = None
             compress_seconds = 0.0
             if self._network_direct_receive and not self._local_shared_trajectory_upload:
+                local.tuning_probe_owner = f"{os.getpid()}:{threading.get_ident()}:{time.monotonic_ns()}"
                 with self._encoding_lock:
-                    codec = local.encoding.choose_codec(self._network_codecs,size,
-                        wan.MAX_COMPRESSED_PAYLOAD_BYTES,self.timeout)
+                    codec = self._network_tuning(local.encoding,lambda encoding,probe:
+                        encoding.choose_codec(self._network_codecs,size,
+                            wan.MAX_COMPRESSED_PAYLOAD_BYTES,self.timeout,
+                            backlogged=getattr(local,"transport_backlog",False),allow_probe=probe,
+                            owner=local.tuning_probe_owner))
                 compress_started = time.perf_counter()
                 body = compress_trajectory_parts(serialized,codec)
                 if len(body)>wan.MAX_COMPRESSED_PAYLOAD_BYTES:
@@ -4816,7 +4868,10 @@ class BrokerClient:
                         pass
             if raw:
                 with self._encoding_lock:
-                    local.encoding.raw_failed()
+                    if codec is not None:
+                        self._network_tuning(local.encoding,lambda encoding,_:encoding.raw_failed())
+                    else:
+                        local.encoding.raw_failed()
             raise
         except BaseException:
             local.encoded_cohort = None
@@ -4827,9 +4882,16 @@ class BrokerClient:
                     request_seconds = time.perf_counter()-started
                     steps = _trajectory_step_count(payload["trajectories"])
                     with self._encoding_lock:
-                        local.encoding.observe_codec(codec,size,len(body),compress_seconds,
-                                                     request_seconds,upload_headers)
-                        local.encoding.observe_batch(steps,request_seconds,upload_headers)
+                        def observe(encoding, _):
+                            encoding.observe_codec(codec,size,len(body),compress_seconds,
+                                request_seconds,upload_headers,steps=steps,
+                                backlogged=(getattr(local,"transport_backlog",False)
+                                    and not getattr(local,"needs_credit",False)
+                                    and upload_headers.get("X-Bees-Upload-Pressure")!="1"),
+                                owner=local.tuning_probe_owner)
+                            if steps:
+                                encoding.observe_batch(steps,request_seconds,upload_headers)
+                        self._network_tuning(local.encoding,observe)
                     local.needs_credit = upload_headers.get("X-Bees-Upload-Pressure")=="1"
                     self._admission_pressure = local.needs_credit
                 else:
@@ -7460,11 +7522,19 @@ class ActorSession:
                                    min(0.05,max(0.005,recent_upload_seconds*0.5)))
                 target_steps = 1024 if local_frames else 512
                 measured = getattr(self.client._upload_connections,"encoding",None)
-                network_batch = self.client._network_direct_receive and not local_frames and measured is not None
-                if network_batch:
+                network_batch = self.client._network_direct_receive and not local_frames
+                backlogged = (network_batch and not self.client._admission_pressure and
+                              self._upload_queue.qsize()>=max(1,self._active_upload_workers))
+                if network_batch and measured is not None:
                     with self.client._encoding_lock:
                         target_steps = measured.batch_steps
                         coalesce_window = min(0.05,max(0.005,measured.batch_rtt))
+                if backlogged:
+                    # Drain already queued compatible cohorts up to the
+                    # existing hard bound; never wait to manufacture a backlog.
+                    target_steps = MAX_COALESCED_UPLOAD_STEPS
+                    coalesce_window = 0.0
+                self.client._upload_connections.transport_backlog = backlogged
                 batch_limit = 64 if local_frames else MAX_COALESCED_UPLOAD_BATCHES
                 coalesce_deadline = time.monotonic() + coalesce_window
                 while len(batches) < batch_limit:
