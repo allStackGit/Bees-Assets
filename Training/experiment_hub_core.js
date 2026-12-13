@@ -688,6 +688,51 @@ function resolveBeesResources(parameters,resources,history=[],machineId=null) {
             measuredBeesInference(result,resources,history,machineId);
     return result;
 }
+// A fresh saved Design can outlive a training-payload release. Only rebind
+// when the active worker proves the same Unity executable and trainer identity,
+// and there is one unambiguous compatible replacement. Frozen jobs and
+// checkpoint continuations never use this path.
+function currentFreshBeesParameters(parameters,resources,configuration,machines,jobs,machineId=null) {
+    const candidates=machines.filter(machine=>machine.status==='connected'&&
+        !machine.software_update_blocked&&(!machineId||machine.id===machineId));
+    const usable=(machine,frozen)=>supportsJobRuntime(machine,{
+        project_id:'bees_native',frozen_parameters:frozen,resources,
+    })&&supportsEvaluation(machine.evaluation_suites,{
+        project_id:'bees_native',evaluation_monitor:configuration.evaluation_monitor,
+        evaluation_stop:configuration.evaluation_stop,
+    });
+    const resolve=parameters=>resolveBeesResources(parameters,resources,jobs,machineId);
+    const original=resolve(parameters);
+    if(candidates.some(machine=>usable(machine,original)))return original;
+    const replacements=new Map();
+    for(const machine of candidates) {
+        const entry=machine.design_catalog?.bees_native;
+        if(!entry||entry.worker_sha256!==parameters.worker_sha256||
+            entry.trainer_sha256!==parameters.trainer_sha256||
+            !SHA256.test(String(entry.worker_payload_sha256||''))||
+            !SHA256.test(String(entry.runtime_version||'')))continue;
+        const updated={...parameters};
+        const keys=['worker_payload_sha256','runtime_version','wan_release_sha256','wan_key_fingerprint'];
+        for(const key of keys) {
+            if(entry[key]===undefined)delete updated[key];
+            else updated[key]=entry[key];
+        }
+        const opponents=[...(parameters.evaluation_definition?.opponents||[]),
+            ...(parameters.historical_opponents||[])].filter(o=>typeof o!=='string');
+        if(opponents.some(o=>{
+            const source=jobs.find(job=>job.id===o.job_id&&job.project_id==='bees_native'&&
+                job.assigned_machine_id===machine.id);
+            return o.machine_id!==machine.id||!source||
+                (Array.isArray(entry.compatible_opponent_runtimes)
+                    ?!entry.compatible_opponent_runtimes.includes(source.frozen_parameters?.runtime_version)
+                    :source.frozen_parameters?.worker_payload_sha256!==updated.worker_payload_sha256);
+        }))continue;
+        const resolved=resolve(updated);
+        if(usable(machine,resolved))
+            replacements.set(JSON.stringify(keys.map(key=>updated[key]??null)),resolved);
+    }
+    return replacements.size===1?replacements.values().next().value:original;
+}
 function validateBeesNativeDefinition(projectId,parameters,resources=null) {
     if(projectId!=='bees_native')return;
     const keys=new Set(['max_steps','envs','seed','device','hyperparameters',
@@ -9872,8 +9917,18 @@ class ExperimentHub {
                 (resources.gpu_count===2&&frozen.inference_device!=='separate'))
                 frozen.inference_device='auto';
         }
-        if(project.id==='bees_native')Object.assign(frozen,resolveBeesResources(frozen,resources,
-            next.jobs,value.machine_id??null));
+        if(project.id==='bees_native') {
+            const fresh=!value.continuation_of_job_id&&!value.after_job_id&&
+                !value.configuration_id.startsWith('frozen-job:')&&
+                placementParameters===undefined&&!internalBeesGroup;
+            const resolved=fresh
+                ?currentFreshBeesParameters(frozen,resources,selected,this.snapshot().machines,
+                    next.jobs,value.machine_id??null)
+                :resolveBeesResources(frozen,resources,next.jobs,value.machine_id??null);
+            for(const key of ['wan_release_sha256','wan_key_fingerprint'])
+                if(!Object.hasOwn(resolved,key))delete frozen[key];
+            Object.assign(frozen,resolved);
+        }
         validateBeesNativeDefinition(project.id,frozen,resources);
         validateBeesFinalEvaluation(project.id,frozen,selected);
         if(project.id==='bees_native'&&frozen.wan_actors>0&&
