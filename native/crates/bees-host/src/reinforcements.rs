@@ -68,6 +68,8 @@ pub(crate) struct ReinforcementWaveIdentity {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     repeat_every_ticks: Option<u64>,
     entry: Option<Vec2>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_spawn: Option<Vec2>,
     squads: Vec<(SquadLifetime, i32, Vec<i64>)>,
     ships: Vec<(i64, u8, i32)>,
     policy_agents: usize,
@@ -79,6 +81,7 @@ pub(crate) struct ReinforcementWave {
     due: ReinforcementDue,
     repeat_every_ticks: Option<u64>,
     entry: Option<Vec2>,
+    source_spawn: Option<Vec2>,
     /// Derived from the authored mission on every construction and restore.
     repair_titania_entry: bool,
     squads: Vec<NativeAuthoredSquad>,
@@ -187,6 +190,7 @@ impl ReinforcementWave {
             due: self.due,
             repeat_every_ticks: self.repeat_every_ticks,
             entry: self.entry,
+            source_spawn: self.source_spawn,
             squads: self.squads.iter().map(|squad|
                 (squad.owner, squad.side, squad.members.clone())
             ).collect(),
@@ -930,7 +934,7 @@ impl<A> NativeAuthoredLevel<NativePolicyOnlyMetadata, A> {
             // physical point order; use Unity's epsilon-aware equality.
             let entry = plan.entry.filter(|point| !point.unity_equal(Vec2::ZERO));
             waves.push(ReinforcementWave {
-                due, repeat_every_ticks, entry,
+                due, repeat_every_ticks, entry, source_spawn: plan.spawn,
                 repair_titania_entry: matches!(self.campaign_dialogue,
                     Some(CampaignDialogueSpec::TitaniaBeenoculars { .. })) &&
                     self.metadata.player_formation_options().has_obstacles,
@@ -1233,80 +1237,73 @@ impl<A> NativeAuthoredLevel<NativePolicyOnlyMetadata, A> {
 enum TitaniaLaneKind {
     Requested,
     Alternate,
-    Inside,
-}
-
-fn titania_offscreen_spawn(entry: Vec2, bounds: bees_sim::collision::Aabb) -> Vec2 {
-    let left = (entry.x - bounds.min.x).abs();
-    let right = (bounds.max.x - entry.x).abs();
-    let bottom = (entry.y - bounds.min.y).abs();
-    let top = (bounds.max.y - entry.y).abs();
-    let nearest = left.min(right).min(bottom).min(top);
-    if nearest == left {
-        Vec2::new(bounds.min.x - 80.0, entry.y)
-    } else if nearest == right {
-        Vec2::new(bounds.max.x + 80.0, entry.y)
-    } else if nearest == bottom {
-        Vec2::new(entry.x, bounds.min.y - 80.0)
-    } else {
-        Vec2::new(entry.x, bounds.max.y + 80.0)
-    }
+    SourceFallback,
 }
 
 fn titania_reinforcement_lane(
-    navigation: &mut bees_sim::navigation_runtime::NavigationRuntime,
     world: &CombatWorld,
     options: bees_sim::squad_movement::SquadFormationOptions,
+    authored_spawn: Option<Vec2>,
     requested: Vec2,
-) -> (Vec2, Vec2, TitaniaLaneKind) {
-    use bees_sim::navigation_search::MINIMUM_CLEARANCE;
+) -> Result<(Vec2, Vec2, TitaniaLaneKind), bees_sim::combat_world::CombatWorldError> {
     let bounds = options.map_bounds;
-    let frame = navigation.map_frame();
-    let center = options.force_bounds(TITANIA_II_CENTER);
-    let mut usable = |entry| {
-        options.force_bounds(entry) == entry &&
-            navigation.clearance().can_occupy_cell(frame.world_to_level(entry), MINIMUM_CLEARANCE) &&
-            navigation.are_statically_connected(entry, center, MINIMUM_CLEARANCE)
+    // The authored entry is one of Unity's side/bottom lanes. Recover its
+    // original edge and preferred tangent so the fixed thirteen-step source
+    // scan keeps its direction and tie ordering.
+    let edge = authored_spawn.and_then(|spawn| {
+        if spawn.x < bounds.min.x { Some(0) }
+        else if spawn.x > bounds.max.x { Some(1) }
+        else if spawn.y < bounds.min.y { Some(2) }
+        else { None }
+    }).unwrap_or_else(|| {
+        let edge_distances = [
+            (requested.x - (bounds.min.x + 28.0)).abs(),
+            (requested.x - (bounds.max.x - 28.0)).abs(),
+            (requested.y - (bounds.min.y + 28.0)).abs(),
+        ];
+        edge_distances.iter().enumerate()
+            .min_by(|(_, left), (_, right)| left.total_cmp(right))
+            .map_or(2, |(index, _)| index)
+    });
+    let horizontal = edge != 2;
+    let positive = edge == 1;
+    let (tangent_min, tangent_max, preferred) = if horizontal {
+        (bounds.min.y + 24.0, bounds.max.y - 24.0, requested.y)
+    } else {
+        (bounds.min.x + 24.0, bounds.max.x - 24.0, requested.x)
     };
-    if usable(requested) {
-        return (titania_offscreen_spawn(requested, bounds), requested, TitaniaLaneKind::Requested);
-    }
-
-    let mut best: Option<(f32, Vec2)> = None;
-    let mut consider = |entry| {
-        if !usable(entry) || world.render_obstacles().any(|(obstacle, body)|
-            body.layer == 19 && obstacle.live() && body.primary_overlaps_circle(entry, 18.0)) {
-            return;
+    let preferred = preferred.clamp(tangent_min, tangent_max);
+    let mut preferred_lane = None;
+    for step in 0..=12 {
+        let signed_step = if step == 0 { 0 } else {
+            ((step + 1) / 2) as i32 * if step % 2 == 1 { 1 } else { -1 }
+        };
+        let tangent = (preferred + signed_step as f32 * 28.0)
+            .clamp(tangent_min, tangent_max);
+        let (spawn, entry) = if horizontal {
+            let x = if positive { bounds.max.x } else { bounds.min.x };
+            let direction = if positive { 1.0 } else { -1.0 };
+            (Vec2::new(x + direction * 80.0, tangent),
+             Vec2::new(x - direction * 28.0, tangent))
+        } else {
+            (Vec2::new(tangent, bounds.min.y - 80.0),
+             Vec2::new(tangent, bounds.min.y + 28.0))
+        };
+        if step == 0 { preferred_lane = Some((spawn, entry)); }
+        let blocked = world.render_obstacles().any(|(obstacle, body)|
+            body.layer == 19 && obstacle.live() &&
+                body.primary_overlaps_circle(entry, 18.0)) ||
+            world.physics().primary_obstacle_linecast(spawn, entry, 1u32 << 19)?;
+        if !blocked {
+            return Ok((spawn, entry, if step == 0 {
+                TitaniaLaneKind::Requested
+            } else {
+                TitaniaLaneKind::Alternate
+            }));
         }
-        let distance = (entry - requested).length_squared();
-        if best.is_none_or(|(previous, _)| distance < previous) {
-            best = Some((distance, entry));
-        }
-    };
-    let mut x = bounds.min.x + 28.0;
-    while x <= bounds.max.x - 28.0 {
-        consider(Vec2::new(x, bounds.min.y + 32.0));
-        consider(Vec2::new(x, bounds.max.y - 32.0));
-        x += 20.0;
     }
-    let mut y = bounds.min.y + 28.0;
-    while y <= bounds.max.y - 28.0 {
-        consider(Vec2::new(bounds.min.x + 32.0, y));
-        consider(Vec2::new(bounds.max.x - 32.0, y));
-        y += 20.0;
-    }
-    if let Some((_, entry)) = best {
-        return (titania_offscreen_spawn(entry, bounds), entry, TitaniaLaneKind::Alternate);
-    }
-
-    let fallback = options.force_bounds(TITANIA_II_CENTER + Vec2::new(0.0, -60.0));
-    let spawn = navigation.clearance().nearest_walkable_destination(
-        frame.world_to_level(fallback), MINIMUM_CLEARANCE,
-    ).map(|point| frame.level_to_world(point))
-        .filter(|&point| navigation.are_statically_connected(
-            options.force_bounds(point), center, MINIMUM_CLEARANCE))
-        .unwrap_or(TITANIA_II_CENTER);
-    (spawn, spawn, TitaniaLaneKind::Inside)
+    let (spawn, entry) = preferred_lane.expect("source lane scan includes preferred tangent");
+    Ok((spawn, entry, TitaniaLaneKind::SourceFallback))
 }
 
 impl NativePolicyOnlyMetadata {
@@ -1352,16 +1349,14 @@ impl NativePolicyOnlyMetadata {
             }
             if let Some(requested) = wave.entry.filter(|_| wave.repair_titania_entry) {
                 let (spawn, entry, kind) = titania_reinforcement_lane(
-                    &mut self.navigation, world, options, requested,
-                );
+                    world, options, wave.source_spawn, requested,
+                ).map_err(|error| invalid(format!("Titania II obstacle lane query: {error:?}")))?;
                 let formations: Vec<_> = wave.squads.iter().collect();
                 let ships_by_id: HashMap<_, _> = wave.ships.iter()
                     .map(|ship| (ship.entity_id, ship)).collect();
-                let positions = match kind {
-                    TitaniaLaneKind::Inside =>
-                        plan_reinforcement_wave(&formations, &ships_by_id, spawn, self),
-                    _ => plan_offscreen_reinforcement(&formations, &ships_by_id, spawn, self),
-                }.map_err(|error| invalid(error.into()))?;
+                let positions = plan_offscreen_reinforcement(
+                    &formations, &ships_by_id, spawn, self,
+                ).map_err(|error| invalid(error.into()))?;
                 for ship in &mut wave.ships {
                     ship.motion.position = *positions.get(&ship.entity_id)
                         .ok_or_else(|| invalid("Missing repaired reinforcement position".into()))?;
@@ -1369,7 +1364,8 @@ impl NativePolicyOnlyMetadata {
                 wave.entry = Some(entry);
                 self.reinforcement_routes.examined += 1;
                 self.reinforcement_routes.rerouted += u64::from(matches!(kind, TitaniaLaneKind::Alternate));
-                self.reinforcement_routes.inside_fallbacks += u64::from(matches!(kind, TitaniaLaneKind::Inside));
+                self.reinforcement_routes.source_lane_fallbacks +=
+                    u64::from(matches!(kind, TitaniaLaneKind::SourceFallback));
             }
             let mut attachments = Vec::new();
             for ship in wave.ships {
@@ -1439,6 +1435,7 @@ impl NativePolicyOnlyMetadata {
                     due: ReinforcementDue::Tick(next_tick),
                     repeat_every_ticks: Some(interval),
                     entry: None,
+                    source_spawn: None,
                     repair_titania_entry: false,
                     squads: Vec::new(), ships: Vec::new(),
                     policy_agents: 0, group_agents: Vec::new(),

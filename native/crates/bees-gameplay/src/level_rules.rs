@@ -227,6 +227,8 @@ pub struct NativeReinforcementRouteMeasurements {
     pub examined: u64,
     pub rerouted: u64,
     pub inside_fallbacks: u64,
+    #[serde(default)]
+    pub source_lane_fallbacks: u64,
 }
 
 impl NativeReinforcementRouteMeasurements {
@@ -234,6 +236,7 @@ impl NativeReinforcementRouteMeasurements {
         self.examined += other.examined;
         self.rerouted += other.rerouted;
         self.inside_fallbacks += other.inside_fallbacks;
+        self.source_lane_fallbacks += other.source_lane_fallbacks;
     }
 }
 
