@@ -12227,6 +12227,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
         "battles": library.games.iter().filter(|entry| entry.kind == "battle").count(),
     }));
     let mut selected = 0_usize;
+    let mut commander_name_prompted = false;
     let mut unity_import_folder = None;
     let mut menu_audio = bees_host::game_audio::NativeGameAudio::new();
     let audio_preferences = save_root.join("audio-settings.json");
@@ -12250,7 +12251,18 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
         let battles = save_root.join("battles");
         let (mut freeplay_totals, game_histories) = scan_library_match_history(&battles, &fish_tank_games)?;
         let imported = UnityLibraryProgress::load(save_root)?;
-        let commander_name = imported.commander_display_name(save_root);
+        let mut commander_name = imported.commander_display_name(save_root);
+        if imported.is_new_profile() && commander_name.is_none() &&
+            !commander_name_prompted
+        {
+            commander_name_prompted = true;
+            if let Some(name) = bees_host::presentation::enter_commander_name("")? {
+                match UnityLibraryProgress::save_commander_name(save_root, &name) {
+                    Ok(()) => commander_name = Some(name),
+                    Err(error) => eprintln!("Could not save commander name: {error}"),
+                }
+            }
+        }
         let mut freeplay_visible_ships = imported.freeplay_visible_ships.clone();
         let mut freeplay_unlocks = [Vec::new(), Vec::new()];
         if let Some(previous) = unity_freeplay::latest_faction_reset_score(save_root)? {

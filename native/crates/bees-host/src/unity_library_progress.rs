@@ -162,6 +162,13 @@ pub(super) fn decode_json<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> io::R
 }
 
 impl UnityLibraryProgress {
+    /// A missing progress record is the native equivalent of Unity creating
+    /// its first UserProgressData file. Use it to show the source first-run
+    /// commander-name prompt before any campaign dialogue is authored.
+    pub fn is_new_profile(&self) -> bool {
+        self.schema_version == 0
+    }
+
     fn read(save_root: &Path) -> io::Result<Self> {
         let profile: Self = read_json(&save_root.join(FILENAME), MAX_BASELINE_BYTES)?;
         if profile.schema_version != 1 ||
