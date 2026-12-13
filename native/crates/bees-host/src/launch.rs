@@ -12450,6 +12450,12 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                     results.side_two_wins, results.side_one_wins,
                     if score_complete { "" } else { " partial" },
                 ))
+            } else if item.kind == "campaign" {
+                let (score, score_complete) = progress.campaign_score_summary();
+                Ok::<String, Box<dyn Error>>(format!(
+                    "  [Career {complete}/{total} | Score {score}{}]",
+                    if score_complete { "" } else { " partial" },
+                ))
             } else {
                 Ok::<String, Box<dyn Error>>(format!("  [Career {complete}/{total}]"))
             }
