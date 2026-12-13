@@ -1133,6 +1133,7 @@ def _dynamic_trajectories(
     terminal_tick = max(boundaries)
     prefixes = {team: events.prefix() for team, events in rewards.items()}
     decision_observations = defaultdict(list)
+    decision_observation_base = {}
     decision_ticks = defaultdict(list)
     for tick, frame in frames:
         for agent, row in frame.items():
@@ -1189,6 +1190,7 @@ def _dynamic_trajectories(
             latest_actions.pop(agent, None)
             decision_ticks.pop(agent, None)
             decision_observations.pop(agent, None)
+            decision_observation_base.pop(agent, None)
             left += 1
         latest.update(frame)
         actions = {
@@ -1356,6 +1358,26 @@ def _dynamic_trajectories(
                 f"{key[0]}:{key[1]}:{key[2]}:{agent}", behavior_id,
             )
             experiences[agent] = []
+        # A later query only needs the latest decision observation before its
+        # requested tick. Once this agent has a new decision, older rows can
+        # no longer be that latest value. Drop those references while keeping
+        # the global indices aligned with decision_ticks and next_index.
+        pruned_observation_refs = 0
+        for agent in frame:
+            if agent not in learning_agents:
+                continue
+            latest_index = next_index[agent] - 1
+            base_index = decision_observation_base.get(agent, 0)
+            for index in range(base_index, latest_index):
+                decision_observations[agent][index] = None
+                pruned_observation_refs += 1
+            if latest_index > base_index:
+                decision_observation_base[agent] = latest_index
+        if measurements is not None and pruned_observation_refs:
+            measurements["dynamic_observation_history_refs_pruned"] = (
+                measurements.get("dynamic_observation_history_refs_pruned", 0)
+                + pruned_observation_refs
+            )
         # The caller has already counted opponent steps. Dynamic training
         # does not need to retain another copy of every historical decision
         # frame after its actions and terminal references are handed off.
