@@ -754,7 +754,7 @@ def load_pluto_pushback_wave() -> tuple[int, ...]:
 
 
 def load_pluto_bluer_pastures_contract() -> tuple[
-    float, tuple[float, float], int, int
+    float, tuple[float, float], int, int, int
 ]:
     """Read Pluto IV's evacuation clock and its authored HumanTarget."""
     root = Path(__file__).resolve().parents[2]
@@ -776,12 +776,17 @@ def load_pluto_bluer_pastures_contract() -> tuple[
         r"Mathf\.RoundToInt\s*\(\s*timeLeft\s*\)\s*%\s*(\d+)\s*==\s*0",
         method,
     )
-    if None in (duration, target, loss_limit, evacuation_interval):
+    damage_step = re.search(
+        r"\(\s*humanTarget\.MaxHealth\s*-\s*humanTarget\.Health\s*\)\s*/\s*(\d+)",
+        method,
+    )
+    if None in (duration, target, loss_limit, evacuation_interval, damage_step):
         raise ValueError("Pluto IV source evacuation contract is incomplete")
     return (
         float(duration.group(1)),
         (float(target.group(1)), float(target.group(2))),
         int(loss_limit.group(1)), int(evacuation_interval.group(1)),
+        int(loss_limit.group(1)) * int(damage_step.group(1)),
     )
 
 

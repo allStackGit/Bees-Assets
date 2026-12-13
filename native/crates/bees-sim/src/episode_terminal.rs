@@ -200,6 +200,8 @@ pub struct SurvivalObjective {
     pub defending_side: i32,
     pub protected_ship_id: i64,
     pub seconds: f32,
+    #[serde(default)]
+    pub failure_damage: Option<i32>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -494,6 +496,7 @@ impl NativeEpisodeTerminal {
             self.measurements.ticks_observed != 0 ||
             ![self.bee_side, self.human_side].contains(&objective.defending_side) ||
             objective.protected_ship_id <= 0 ||
+            objective.failure_damage.is_some_and(|damage| damage <= 0) ||
             !objective.seconds.is_finite() || objective.seconds <= 0.0 ||
             !fixed_dt_seconds.is_finite() || fixed_dt_seconds <= 0.0 ||
             !ticks.is_finite() || ticks < 1.0 || ticks >= u64::MAX as f32
@@ -879,6 +882,11 @@ impl NativeEpisodeTerminal {
             };
             let target_dead = world.ship(objective.protected_ship_id)
                 .is_none_or(|ship| ship.vitals.is_dead());
+            let target_damage_limit_reached = objective.failure_damage.is_some_and(|limit|
+                world.ship(objective.protected_ship_id).is_some_and(|ship|
+                    ship.vitals.max_health().saturating_sub(ship.vitals.health()) >= limit
+                )
+            );
             // The target is the mission's durable defense objective. A
             // scheduled reserve wave can still protect it even while every
             // *deployed* mobile defender has been killed. Treat reserve
@@ -886,7 +894,7 @@ impl NativeEpisodeTerminal {
             // already do, instead of ending a multi-wave defense early.
             let defenders_eliminated = defenders_dead &&
                 !world.has_reserved_future_ships_on_side(objective.defending_side);
-            let winner = if target_dead || defenders_eliminated {
+            let winner = if target_dead || target_damage_limit_reached || defenders_eliminated {
                 attacker_side
             } else if self.measurements.ticks_observed >= survival.deadline_tick {
                 objective.defending_side

@@ -2051,7 +2051,7 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                 }
             }
         elif story == "pluto_bluer_pastures":
-            source_duration, target_position, _, _ = \
+            source_duration, target_position, _, _, failure_damage = \
                 load_pluto_bluer_pastures_contract()
             objective = level.get("survival")
             target = next((ship for ship in scene["ships"]
@@ -2070,8 +2070,12 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                         ("demolition", "escort", "extraction"))):
                 raise ValueError(
                     f"Pluto evacuation requires the native {source_duration}-second "
-                    "physical HumanTarget survival mission"
+                    "physical HumanTarget survival mission with the source damage limit"
                 )
+            if ("failure_damage" in objective and
+                    objective["failure_damage"] != failure_damage):
+                raise ValueError("Pluto evacuation damage limit disagrees with its Unity source")
+            objective["failure_damage"] = failure_damage
             if level.get("campaign_dialogue") is not None:
                 raise ValueError("Pluto evacuation already has a conflicting story owner")
             level["campaign_dialogue"] = {

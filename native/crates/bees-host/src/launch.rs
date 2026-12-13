@@ -377,6 +377,8 @@ struct SurvivalConfig {
     defending_side: i32,
     protected_ship_id: i64,
     seconds: f32,
+    #[serde(default)]
+    failure_damage: Option<i32>,
 }
 
 /// End the mission on the canonical MapObject's physical destruction,
@@ -1334,6 +1336,7 @@ fn make_setup(
             defending_side: objective.defending_side,
             protected_ship_id: objective.protected_ship_id,
             seconds: objective.seconds,
+            failure_damage: objective.failure_damage,
         }),
         demolition: level.demolition.map(|objective| bees_sim::episode_terminal::DemolitionObjective {
             attacking_side: objective.attacking_side,
@@ -15759,7 +15762,7 @@ fn run_battle(
         let effective_survival = level.survival.map(|o|
             bees_sim::episode_terminal::SurvivalObjective {
                 defending_side: o.defending_side, protected_ship_id: o.protected_ship_id,
-                seconds: o.seconds,
+                seconds: o.seconds, failure_damage: o.failure_damage,
             }
         ).or_else(|| authored.and_then(|m| m.survival));
         let effective_demolition = level.demolition.map(|o|

@@ -1860,6 +1860,16 @@ def native_game_run(
                         f"Original campaign {field} disagrees with its Unity source"
                     )
                 contract[field] = value
+            elif field == "survival" and isinstance(value, dict):
+                survival = contract.setdefault(field, {})
+                if not isinstance(survival, dict):
+                    raise ValueError("Original campaign survival contract must be an object")
+                for name, source_value in value.items():
+                    if name in survival and survival[name] != source_value:
+                        raise ValueError(
+                            f"Original campaign survival {name} disagrees with its Unity source"
+                        )
+                    survival[name] = source_value
             else:
                 contract.setdefault(field, value)
     forbidden = {"scene", "world_id", "level_id", "seed", "episode_seeds",
@@ -3828,7 +3838,7 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
         if len(protected) != 1 or not is_int(protected[0], 1, (1 << 63) - 1):
             raise ValueError("Original Pluto IV needs one authored player HumanTarget")
         dialogue["protected_ship_id"] = protected[0]
-        source_duration, target_position, _, _ = \
+        source_duration, target_position, _, _, failure_damage = \
             load_pluto_bluer_pastures_contract()
         target = next(ship for ship in scene["ships"]
                       if ship.get("entity_id") == protected[0])
@@ -3855,6 +3865,7 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
                 raise ValueError(
                     "Original Pluto IV survival objective disagrees with its Unity duration or HumanTarget"
                 )
+        source_failure_damage = failure_damage
         officer_bits = {18: 1, 12: 2, 13: 4, 7: 8}
         dialogue["speaker_mask"] = 0
         for ship in scene.get("ships", []):
@@ -3974,12 +3985,16 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
     if mission_id == 8 and not (level_contract or {}).get("survival"):
         derived["survival"] = objective
     if mission_id == 3 and not (level_contract or {}).get("survival"):
-        source_duration, _, _, _ = load_pluto_bluer_pastures_contract()
+        source_duration, _, _, _, failure_damage = load_pluto_bluer_pastures_contract()
         derived["survival"] = {
             "defending_side": player_side,
             "protected_ship_id": dialogue["protected_ship_id"],
             "seconds": source_duration,
+            "failure_damage": failure_damage,
         }
+    if mission_id == 3 and (level_contract or {}).get("survival"):
+        derived["survival"] = dict((level_contract or {})["survival"])
+        derived["survival"]["failure_damage"] = source_failure_damage
     if mission_id == 5:
         # Neptune II creates the actual exit after its briefing. The Unity
         # Exit Zone prefab owns layer 20; the script owns its position and

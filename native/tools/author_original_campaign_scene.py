@@ -703,7 +703,7 @@ def author_human_campaign_fleet(output: Path, save_directory: Path,
         if objective_ship_type is None:
             raise ValueError("native ship catalog has no original HumanTarget class")
         if mission["id"] == 3:
-            _, target_position, _, _ = load_pluto_bluer_pastures_contract()
+            _, target_position, _, _, _ = load_pluto_bluer_pastures_contract()
         else:
             source = (ROOT / "Scripts/Levels/Titania2Beenoculars.cs").read_text(
                 encoding="utf-8",
@@ -815,7 +815,7 @@ def author_human_campaign_fleet(output: Path, save_directory: Path,
         ]
         if objective_ship_type is not None:
             if mission["id"] == 3:
-                evacuation_duration, _, _, _ = load_pluto_bluer_pastures_contract()
+                evacuation_duration, _, _, _, _ = load_pluto_bluer_pastures_contract()
             else:
                 victory_duration, defeat_duration = load_titania_beenoculars_waves()[2]
                 evacuation_duration = (victory_duration if
