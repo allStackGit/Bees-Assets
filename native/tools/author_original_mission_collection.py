@@ -878,22 +878,26 @@ def publish_original_challenge(collection: Path, options_file: Path) -> dict:
     """Use the existing native Challenge author, fleet ledger and menu gate.
 
     No alternate battle or career implementation is introduced. The
-    original captured campaign and all ten genuine Challenge levels are
-    prepared together before the outer collection becomes visible.
+    source-authored campaign and all ten genuine Challenge levels are
+    prepared together before the outer collection becomes visible. Challenge
+    maps and hulls default to checked-in Unity data; campaign scenes may
+    optionally override them with verified native sources.
     """
     collection = collection.resolve(strict=True)
     options_file = options_file.resolve(strict=True)
     options_sha = file_sha256(options_file)
     plan = json.loads(options_file.read_text(encoding="utf-8"))
     required = {
-        "schema_version", "map_missions", "fleets", "max_squad_size",
+        "schema_version", "fleets", "max_squad_size",
         "asteroid_minimum_rate", "asteroid_maximum_rate",
     }
     if (not isinstance(plan, dict) or
             not required.issubset(plan) or
-            set(plan) - required - {"seed", "minutes", "archetype_missions"} or
+            set(plan) - required - {"seed", "minutes", "map_missions",
+                                   "archetype_missions"} or
             plan["schema_version"] != 1 or
-            not isinstance(plan["map_missions"], dict) or
+            ("map_missions" in plan and
+             not isinstance(plan["map_missions"], dict)) or
             not isinstance(plan["fleets"], list) or
             len(plan["fleets"]) != 10 or
             any(not isinstance(fleet, str) or not fleet or
@@ -916,13 +920,16 @@ def publish_original_challenge(collection: Path, options_file: Path) -> dict:
             sorted(level["Id"] for level in levels) != list(range(10))):
         raise ValueError("original source Challenge catalog changed")
     required_maps = {level["MapIndex"] for level in levels}
-    if set(plan["map_missions"]) != {str(index) for index in required_maps}:
-        raise ValueError("original Challenge requires source captures for every selected planet")
+    map_missions = plan.get("map_missions", {})
+    if map_missions and set(map_missions) != {str(index) for index in required_maps}:
+        raise ValueError(
+            "original Challenge map overrides must select every source planet"
+        )
     receipt_path = collection / "collection-receipt.json"
     source_receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
     missions = source_receipt["missions"]
     paths = {}
-    for map_text, mission_index in plan["map_missions"].items():
+    for map_text, mission_index in map_missions.items():
         if (type(mission_index) is not int or
                 not 1 <= mission_index <= len(missions)):
             raise ValueError("original Challenge selected an unknown source mission")
@@ -934,9 +941,11 @@ def publish_original_challenge(collection: Path, options_file: Path) -> dict:
             raise ValueError("original Challenge source mission changed before authoring")
         scene = json.loads(scene_path.read_text(encoding="utf-8"))
         if scene.get("source_level_map_index") != int(map_text):
-            raise ValueError("original Challenge planet differs from the captured source map")
+            raise ValueError("original Challenge planet differs from the selected native source map")
         paths[int(map_text)] = (scene_path, run_path)
-    archetypes = plan.get("archetype_missions", list(range(1, len(missions) + 1)))
+    archetypes = plan.get(
+        "archetype_missions", list(range(1, len(missions) + 1)),
+    )
     if (not isinstance(archetypes, list) or
             len(archetypes) > len(missions) or
             len(set(archetypes)) != len(archetypes) or
