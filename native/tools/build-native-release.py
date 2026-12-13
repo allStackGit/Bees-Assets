@@ -33,6 +33,7 @@ ROOT = Path(__file__).resolve().parents[2]
 WORKSPACE = ROOT / "native"
 PACKAGER = WORKSPACE / "tools" / "package-native-game.py"
 ORIGINAL_AUTHOR = WORKSPACE / "tools" / "author_original_mission_collection.py"
+FRESH_CAMPAIGN_AUTHOR = WORKSPACE / "tools" / "author_original_campaign_from_sql.py"
 CARGO = WORKSPACE / "Cargo.toml"
 LOCK = WORKSPACE / "Cargo.lock"
 
@@ -166,16 +167,26 @@ def archive_release(directory: Path, archive: Path) -> None:
 
 def original_release_arguments(parser, args, extra: list[str]) -> list[str]:
     source_sql = args.original_source_sql_dump is not None
+    fresh_campaign = args.original_source_fresh_campaign
     if source_sql and args.original_source_manifest is not None:
         parser.error("choose --original-source-manifest or --original-source-sql-dump")
-    if source_sql != (args.original_source_user_id is not None):
+    if fresh_campaign and not source_sql:
+        parser.error("--original-source-fresh-campaign requires --original-source-sql-dump")
+    if fresh_campaign and args.original_source_user_id is not None:
+        parser.error("--original-source-fresh-campaign cannot be combined with --original-source-user-id")
+    if source_sql and not fresh_campaign and args.original_source_user_id is None:
+        parser.error("--original-source-sql-dump requires --original-source-user-id or --original-source-fresh-campaign")
+    if not source_sql and args.original_source_user_id is not None:
         parser.error("--original-source-sql-dump and --original-source-user-id must be used together")
     if args.original_source_manifest is None and not source_sql:
         if args.original_campaign_options is not None or args.original_challenge_options is not None:
             parser.error("original career options require a source manifest or SQL dump")
         return []
-    if source_sql and args.original_source_user_id <= 0:
+    if source_sql and not fresh_campaign and args.original_source_user_id <= 0:
         parser.error("--original-source-user-id must be positive")
+    if fresh_campaign and (args.original_campaign_options is not None or
+                           args.original_challenge_options is not None):
+        parser.error("fresh campaign authoring uses checked-in Campaign and Challenge defaults")
     if any(item.split("=", 1)[0] in ("--library", "--original-collection", "--campaign-library",
                                       "--challenge-library", "--challenge-unlock-after")
            for item in extra):
@@ -240,9 +251,11 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--original-source-manifest", type=Path,
                         help="author the original campaign from local Unity source data before packaging")
     parser.add_argument("--original-source-sql-dump", type=Path,
-                        help="author the full Campaign and Challenge directly from Unity source and one selected SQL save profile")
+                        help="author original careers from checked-in Unity sources and a SQL database dump")
     parser.add_argument("--original-source-user-id", type=int,
                         help="stored_user_data userId to use with --original-source-sql-dump")
+    parser.add_argument("--original-source-fresh-campaign", action="store_true",
+                        help="build a new-player Campaign, Challenge and FreePlay library from checked-in Unity sources and SQL source data, without a saved account")
     parser.add_argument("--original-campaign-options", type=Path,
                         help="optional campaign title and source-approved authoring options (SQL mode defaults to the original campaign title)")
     parser.add_argument("--original-challenge-options", type=Path,
@@ -296,7 +309,15 @@ def main(argv: list[str] | None = None) -> None:
     ) as staging_name:
         stage = Path(staging_name)
         collection = None
-        if original_sql is not None:
+        if original_sql is not None and args.original_source_fresh_campaign:
+            collection = stage / "original"
+            subprocess.run([
+                sys.executable, str(FRESH_CAMPAIGN_AUTHOR),
+                "--sql-dump", str(original_sql), "--fresh-campaign",
+                "--complete-game", "--title", "Original Bees Campaign",
+                "--output", str(collection),
+            ], cwd=ROOT, check=True)
+        elif original_sql is not None:
             original_manifest = stage / "original-source-manifest.json"
             write_sql_campaign_manifest(
                 original_manifest, original_sql, args.original_source_user_id,
