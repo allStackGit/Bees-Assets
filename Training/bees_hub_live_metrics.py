@@ -266,6 +266,47 @@ def native_heap_sample():
         return {}
 
 
+# Reclaim only substantial unused glibc pages at an already completed
+# optimizer boundary. malloc_trim never frees checked-out allocations.
+# A failed/ineffective trim is not retried on every update.
+_last_heap_trim_update = -60
+
+
+def trim_idle_native_heap(sample):
+    global _last_heap_trim_update
+    if not configured() or not sys_platform_linux():
+        return {}
+    updates = completed_ppo_work()["completed_ppo_updates"]
+    free = sample.get("host_heap_free_bytes", 0)
+    arena = sample.get("host_heap_arena_bytes", 0)
+    if (updates - _last_heap_trim_update < 60
+            or free < 512*1024**2 or free*5 < arena):
+        return {}
+    _last_heap_trim_update = updates
+    import ctypes
+    try:
+        import psutil
+        process = psutil.Process()
+        before = process.memory_info().rss
+        trim = ctypes.CDLL(None).malloc_trim
+        trim.argtypes = [ctypes.c_size_t]
+        trim.restype = ctypes.c_int
+        started = time.perf_counter()
+        trimmed = trim(0)
+        elapsed = time.perf_counter()-started
+        after = process.memory_info().rss
+        return {"host_heap_trim_seconds": elapsed,
+                "host_heap_trim_released_pages": int(bool(trimmed)),
+                "host_heap_trim_rss_reduction_bytes": max(0,before-after)}
+    except (ImportError, AttributeError, OSError):
+        return {}
+
+
+def sys_platform_linux():
+    import sys
+    return sys.platform.startswith("linux")
+
+
 # A single bounded allocation-site capture, at comparable completed-update
 # boundaries after startup. The trainer thread owns the tracker; Memray also
 # observes allocations on the optimizer and preparation threads.
@@ -370,6 +411,8 @@ def publish_ppo_update(seconds: float, materialize_seconds: float,
                     "primary_prefetch_device_wait_seconds", "host_heap_arena_bytes", "host_heap_free_bytes",
                     "host_heap_mmap_bytes", "host_heap_in_use_bytes",
                     "host_heap_arena_count", "host_python_allocated_blocks",
+                    "host_heap_trim_seconds", "host_heap_trim_released_pages",
+                    "host_heap_trim_rss_reduction_bytes",
                     "host_gpu_device_allocations", "host_gpu_device_frees",
                     "host_gpu_allocation_retries", "host_gpu_allocator_segments",
                     "host_gpu_inactive_split_bytes",

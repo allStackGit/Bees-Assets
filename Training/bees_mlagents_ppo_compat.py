@@ -13998,10 +13998,17 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                             cache_metrics[metric] = int(stats[key])
                 except (AttributeError,RuntimeError,NotImplementedError):
                     pass
-        if diagnostics_enabled:
-            from bees_hub_live_metrics import completed_ppo_work, native_heap_sample
-            if completed_ppo_work()["completed_ppo_updates"] % 10 == 0:
-                cache_metrics.update(native_heap_sample())
+        from bees_hub_live_metrics import (completed_ppo_work, configured,
+                                           native_heap_sample, trim_idle_native_heap)
+        if (diagnostics_enabled or (configured() and sys.platform.startswith("linux"))) and (
+                completed_ppo_work()["completed_ppo_updates"] % 10 == 0):
+            # Frozen numerical storage has been released above. Do not
+            # flush PyTorch GPU caches, change live buffers, or collect on
+            # every minibatch. Count actual allocator reclamation in SPS.
+            heap = native_heap_sample()
+            cache_metrics.update(heap)
+            cache_metrics.update(trim_idle_native_heap(heap))
+            if diagnostics_enabled:
                 cache_metrics["host_episode_reward_entries"] = sum(
                     len(rewards) for rewards in self.collected_rewards.values())
                 cache_metrics["host_timing_event_pairs"] = sum(

@@ -109,6 +109,14 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
                                             backlog=32)
             threading.Thread(target=self._accept_local_uploads,
                              name="bees-local-upload-listener",daemon=True).start()
+        if getattr(self,"retain_decoded_trajectories",False):
+            from bees_wan_transport import available_trajectory_codecs
+            codecs = available_trajectory_codecs()
+            print("[Bees WAN broker] codecs="+",".join(codecs)+
+                  " interpreter="+sys.executable,flush=True)
+            if not {"zstd1","lz4"}.issubset(codecs):
+                print("[Bees WAN broker] Optional native compression unavailable in the learner Python; "
+                      "remote codec negotiation is limited to the installed common codecs.",flush=True)
         super().start()
 
     def session_payload(self):
