@@ -1179,7 +1179,11 @@ impl NativePhysicalScene {
                         beacon: Arc::new(template),
                     })
                 },
-                None if !matches!(ship.ship_type, 0 | 10 | 17 | 19 | 22 | 18) => None,
+                // Unity creates the campaign HumanTarget as an ordinary,
+                // inert 10,000,000-health hull with no special ability or
+                // weapon. It is referenced by native survival objectives,
+                // not controlled as a combat ship.
+                None if !matches!(ship.ship_type, 0 | 10 | 17 | 19 | 22 | 18 | 23) => None,
                 _ => return Err(invalid("native special ship requires an exact matching ability and power")),
             };
             if ship.special_weapon.is_some() !=
