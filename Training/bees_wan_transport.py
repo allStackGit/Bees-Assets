@@ -4908,7 +4908,13 @@ class UploadEncoding:
             self.probe_owner = None
             self.probe_until = 0.0
         if min(size,wire,request_seconds)<=0 or steps==0:
+            self.machine_sample = None
             return
+        if not backlogged:
+            # A partial aggregate window cannot span uncounted idle or
+            # congested completions: elapsed time would include them but
+            # the byte/experience totals would not.
+            self.machine_sample = None
         self.codec_samples += 1
         self.successes += 1
         def update(target,key,value):
