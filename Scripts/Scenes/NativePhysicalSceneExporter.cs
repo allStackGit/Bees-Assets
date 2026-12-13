@@ -28,6 +28,8 @@ public static class NativeEditorExportPaths
         public string stage_name;
         public int asteroid_max_speed_exclusive;
         public int[] prefab_numbers;
+        public int[] shard_prefab_numbers;
+        public int[] piece_prefab_numbers;
     }
 
     public static string DirectoryPath
@@ -70,9 +72,13 @@ public static class NativeEditorExportPaths
         if (stage == null || stage.Prefabs == null ||
             stage.Prefabs.CollisionAsteroidPrefabs == null ||
             stage.Prefabs.CollisionAsteroidPrefabs.Count == 0 ||
+            stage.Prefabs.BreakawayAsteroids == null ||
+            stage.Prefabs.AsteroidPieces == null ||
+            stage.Prefabs.BreakawayAsteroids.Count == 0 ||
+            stage.Prefabs.AsteroidPieces.Count == 0 ||
             stage.AsteroidMaxSpeed < 0)
             throw new InvalidOperationException(
-                "Select an authored Stage with a valid collision-asteroid prefab palette.");
+                "Select an authored Stage with valid asteroid, shard, and debris prefab palettes.");
 
         var source = stage.Prefabs.CollisionAsteroidPrefabs;
         var numbers = new int[source.Count];
@@ -87,6 +93,12 @@ public static class NativeEditorExportPaths
                     "Missing or unrecognized full CollisionAsteroid prefab at index " + i);
             numbers[i] = number;
         }
+        int[] shardNumbers = ReadPrefabNumbers(
+            stage.Prefabs.BreakawayAsteroids, "Asteroid ", 28,
+            "breakaway asteroid", typeof(CollisionAsteroid));
+        int[] pieceNumbers = ReadPrefabNumbers(
+            stage.Prefabs.AsteroidPieces, "Piece ", 18,
+            "asteroid debris piece", typeof(AsteroidPiece));
         string stageName = stage.gameObject.name;
         if (string.IsNullOrWhiteSpace(stageName))
             throw new InvalidOperationException("Stage requires an authored name.");
@@ -101,6 +113,8 @@ public static class NativeEditorExportPaths
             stage_name = stageName,
             asteroid_max_speed_exclusive = stage.AsteroidMaxSpeed,
             prefab_numbers = numbers,
+            shard_prefab_numbers = shardNumbers,
+            piece_prefab_numbers = pieceNumbers,
         }, true) + "\n";
         string filename = "unity-stage-asteroids-" + safe;
         byte[] encoded = new UTF8Encoding(false).GetBytes(json);
@@ -120,6 +134,26 @@ public static class NativeEditorExportPaths
             replaceExisting: !contentAddressed && File.Exists(output));
         Debug.Log("Exported Stage-specific native collision asteroids: " + output);
         return Reference(output);
+    }
+
+    private static int[] ReadPrefabNumbers(
+        List<GameObject> prefabs, string namePrefix, int maximum, string label,
+        Type requiredComponent)
+    {
+        var numbers = new int[prefabs.Count];
+        for (int i = 0; i < prefabs.Count; i++)
+        {
+            GameObject prefab = prefabs[i];
+            if (prefab == null ||
+                prefab.GetComponent(requiredComponent) == null ||
+                !prefab.name.StartsWith(namePrefix, StringComparison.Ordinal) ||
+                !int.TryParse(prefab.name.Substring(namePrefix.Length), out int number) ||
+                number < 1 || number > maximum)
+                throw new InvalidOperationException(
+                    "Missing or unrecognized " + label + " prefab at index " + i);
+            numbers[i] = number;
+        }
+        return numbers;
     }
 
     public static string CaptureBundleSha256(
