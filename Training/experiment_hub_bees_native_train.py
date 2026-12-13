@@ -3028,7 +3028,7 @@ def main():
         # benchmark, particularly in the later multi-ship curriculum.
         candidate=bool(state["rates"]) and count not in state["rates"]
         updates=sample[1]-previous[1]
-        if elapsed<(45 if candidate else 180) or updates<(2 if candidate else 5):
+        if elapsed<(45 if candidate else 120) or updates<(2 if candidate else 5):
             return
         supply_elapsed=(stamp-previous_stamp)/1000
         rows=sample[4]-previous[4]
@@ -3260,7 +3260,7 @@ def main():
         candidate=(state["best_rate"] is not None and state["best_rate"]>0
                    and state["count"] not in state["rates"])
         updates=sample[1]-previous[1]
-        if elapsed<(45 if candidate else 180) or updates<(2 if candidate else 5):
+        if elapsed<(45 if candidate else 120) or updates<(2 if candidate else 5):
             return
         minibatches=sample[2]-previous[2]
         busy=sample[3]-previous[3]
@@ -3464,6 +3464,8 @@ def main():
             adapt_environments(safety_only=True)
             return
         if not acquire_capacity_trial():
+            # A remote search must not suppress local emergency contraction.
+            adapt_environments(safety_only=True)
             return
         if (gpu_trial["settled"] and gpu_trial["count"]==gpu_trial["best_count"]
                 and adaptive_state["measured_route"]!=gpu_trial["best_count"]):

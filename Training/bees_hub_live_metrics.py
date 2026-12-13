@@ -271,6 +271,8 @@ def native_heap_sample():
 # observes allocations on the optimizer and preparation threads.
 _native_heap_capture = None
 _native_heap_capture_attempted = False
+_native_heap_first = None
+_native_heap_latest = None
 
 
 def native_heap_profile_boundary():
@@ -282,7 +284,11 @@ def native_heap_profile_boundary():
         return
     updates = completed_ppo_work()["completed_ppo_updates"]
     if _native_heap_capture is None:
-        if _native_heap_capture_attempted or updates < 80:
+        if _native_heap_capture_attempted:
+            return
+        first, latest = _native_heap_first, _native_heap_latest
+        if (first is None or latest is None or latest[0]-first[0]<10
+                or latest[1]-first[1]<512*1024**2):
             return
         _native_heap_capture_attempted = True
         directory = None
@@ -342,6 +348,7 @@ def publish_ppo_update(seconds: float, materialize_seconds: float,
                        cpu_preparation_seconds=None, gpu_wait_seconds=None,
                        gpu_phase_seconds=None, cache_metrics=None) -> None:
     global _update_count, _update_seconds, _minibatches, _buffer_experiences, _completed_ppo
+    global _native_heap_first, _native_heap_latest
     if (not math.isfinite(seconds) or seconds <= 0 or
             not math.isfinite(materialize_seconds) or materialize_seconds < 0 or
             type(minibatches) is not int or minibatches < 1 or
@@ -398,6 +405,11 @@ def publish_ppo_update(seconds: float, materialize_seconds: float,
             _optimizer_work[key] += value
     _buffer_experiences += experiences
     _update_count += 1
+    heap_bytes = cache.get("host_heap_in_use_bytes")
+    if heap_bytes is not None and heap_bytes > 0:
+        _native_heap_latest = (_update_count, int(heap_bytes))
+        if _native_heap_first is None:
+            _native_heap_first = _native_heap_latest
     _update_seconds += seconds
     _minibatches += minibatches
     completed_ns = time.monotonic_ns()

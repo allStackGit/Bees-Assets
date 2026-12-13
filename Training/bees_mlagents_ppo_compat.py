@@ -3096,8 +3096,8 @@ def _evaluate_poca_trajectory_batch(
                  int(next_counts.sum(dtype=np.int64))) * group_bytes
     # The compact observed-return path already has every required input.
     # Do not sample host/cgroup capacity for a zero-work packing branch.
-    available = (None if skip_bootstrap and compact_source is not None
-                 else _poca_cpu_resources()[1])
+    cpus, available = ((1, None) if skip_bootstrap and compact_source is not None
+                       else _poca_cpu_resources())
     if (available is not None and estimated <=
             max(0, available - POCA_PACKED_GROUP_CACHE_MIN_RAM_RESERVE_BYTES) // 2):
         with learner_stage("trajectory.group_cpu_preparation"):
@@ -3108,7 +3108,7 @@ def _evaluate_poca_trajectory_batch(
             elif compact_source is not None:
                 next_prepared, next_packed = prepare_group_inputs(next_buffer, next_counts)
             elif (merged.num_experiences >= 512 and next_counts.sum() >= 32
-                    and _poca_cpu_resources()[0] >= 8):
+                    and cpus >= 8):
                 from bees_runtime_capacity import PocaExecutor
                 with PocaExecutor() as executor:
                     future = executor.submit(prepare_group_inputs, next_buffer, next_counts)
@@ -13245,10 +13245,14 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                         and original_poca_append_update_buffer is RLTrainer._append_to_update_buffer
                         and trainer.trainer_settings.network_settings.memory is None)
         if async_prepare:
+            from bees_runtime_capacity import poca_stage_workers
+            # A full preparation pool cannot accept another task even at
+            # host capacity. Avoid cgroup/psutil reads on blocked polls.
+            if len(pending) >= poca_stage_workers(os.cpu_count() or 1):
+                return queried
             cpus,available = resources if resources is not None else _poca_cpu_resources()
             # Preparation and optimizer input plans use distinct worker
             # pools. Do not serialize the next batch behind active PPO work.
-            from bees_runtime_capacity import poca_stage_workers
             lanes = poca_stage_workers(cpus)
             lookahead = len(getattr(trainer, "_bees_poca_value_input", None) or ())
             reserved = (max(lookahead,int(bool(staged) and lanes>1))
@@ -13484,7 +13488,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             trainer._bees_poca_update_deadline = None
         updated = future.result()
         trainer._bees_poca_update_future = None
-        if updated and _POCA_OPTIMIZATIONS.profile_once:
+        if updated and _POCA_OPTIMIZATIONS.diagnostics_enabled:
             from bees_hub_live_metrics import native_heap_profile_boundary
             native_heap_profile_boundary()
         boundary_changed = False
