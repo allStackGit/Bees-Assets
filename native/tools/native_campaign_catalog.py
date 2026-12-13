@@ -1,6 +1,7 @@
 """Read the authoritative original mission index from Unity's source catalog."""
 
 import json
+import math
 import re
 from pathlib import Path
 
@@ -894,6 +895,28 @@ def load_titania_beenoculars_waves() -> tuple[
     durations = (duration_values["victorySurvivalDuration"],
                  duration_values["defeatSurvivalDuration"])
     return tuple(ship_types[name] for name in opening_names), waves, durations
+
+
+def load_titania_beenoculars_target_position() -> tuple[float, float]:
+    """Read Titania II's HumanTarget position from its Unity mission source."""
+    root = Path(__file__).resolve().parents[2]
+    setup_path = root / "Scripts/Levels/Titania2Beenoculars.cs"
+    try:
+        setup = setup_path.read_text(encoding="utf-8")
+    except OSError as error:
+        raise ValueError("cannot read Titania Beenoculars target position") from error
+    center = re.search(
+        r"private\s+static\s+readonly\s+Vector2\s+Titania2Center\s*=\s*"
+        r"new\s+Vector2\s*\(\s*([-+]?\d+(?:\.\d+)?)f?\s*,\s*"
+        r"([-+]?\d+(?:\.\d+)?)f?\s*\)\s*;",
+        setup,
+    )
+    if center is None:
+        raise ValueError("Titania Beenoculars source target position is unsupported")
+    position = (float(center.group(1)), float(center.group(2)))
+    if any(not math.isfinite(value) for value in position):
+        raise ValueError("Titania Beenoculars source target position is nonfinite")
+    return position
 
 
 def load_uranus_new_threat_reinforcement_wave() -> tuple[

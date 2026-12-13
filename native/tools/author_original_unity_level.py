@@ -25,6 +25,7 @@ from native_training_artifacts import atomic_json, file_sha256, sync_directory
 from native_campaign_catalog import (
     load_original_campaign_catalog, load_original_campaign_levels,
     load_pluto_bluer_pastures_contract, load_titania_beenoculars_waves,
+    load_titania_beenoculars_target_position,
     load_titania_minesweeper_reinforcement_wave,
     load_titania_minesweeper_exit_contract,
     load_uranus_new_threat_reinforcement_wave,
@@ -3885,16 +3886,28 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
     elif mission_id == 8:
         objective = (level_contract or {}).get("survival")
         victory_duration, defeat_duration = load_titania_beenoculars_waves()[2]
+        targets = [ship for ship in scene.get("ships", [])
+            if ship.get("side") == player_side and ship.get("ship_type") == 23]
+        if len(targets) != 1 or not is_int(
+                targets[0].get("entity_id"), 1, (1 << 63) - 1):
+            raise ValueError(
+                "Original Titania II needs its uniquely captured player HumanTarget"
+            )
+        source_target_position = load_titania_beenoculars_target_position()
+        target_position = targets[0].get("position")
+        if isinstance(target_position, dict):
+            target_position = [target_position.get("x"), target_position.get("y")]
+        if (not isinstance(target_position, list) or len(target_position) != 2 or
+                any(type(value) not in (int, float) or not math.isfinite(value)
+                    for value in target_position) or
+                any(abs(value - expected) > 0.001
+                    for value, expected in zip(target_position, source_target_position))):
+            raise ValueError(
+                "Original Titania II HumanTarget position disagrees with its Unity mission source"
+            )
         if objective is None:
-            # The source scene supplies the runtime HumanTarget identity;
-            # its Unity mission method supplies both route clocks.
-            targets = [ship for ship in scene.get("ships", [])
-                if ship.get("side") == player_side and ship.get("ship_type") == 23]
-            if len(targets) != 1 or not is_int(
-                    targets[0].get("entity_id"), 1, (1 << 63) - 1):
-                raise ValueError(
-                    "Original Titania II needs its uniquely captured player HumanTarget"
-                )
+            # The Unity mission method supplies its target position and both
+            # route clocks; the captured physical scene supplies its identity.
             objective = {
                 "defending_side": player_side,
                 "protected_ship_id": targets[0]["entity_id"],
