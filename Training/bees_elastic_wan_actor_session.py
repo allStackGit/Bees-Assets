@@ -1667,18 +1667,17 @@ class ElasticActorSession(worker.ActorSession):
             return
         trial = self._fixed_upload_trial
         revisions = state.get("registered_execution_revisions", {})
-        context = (state.get("control_epoch"),state.get("learning_team_epoch"),
-                   state.get("curriculum_stage"),state.get("topology_epoch"),
-                   tuple(sorted((key,value) for key,value in revisions.items()
-                                if key!=str(self.actor_id))))
         fields = (("upload_rejected_pool_full_total",) if state.get("experience_pool_enabled")==1
                   else ("broker_backpressure_total","upload_rejected_body_budget_total",
                         "upload_decoder_waits_total"))
         pressure = tuple(state.get(key) for key in fields)
+        context = (state.get("control_epoch"),state.get("learning_team_epoch"),
+                   state.get("curriculum_stage"),state.get("topology_epoch"),pressure,
+                   tuple(sorted((key,value) for key,value in revisions.items()
+                                if key!=str(self.actor_id))))
         previous = self._fixed_upload_sample
         if (broker_supply_has_capacity(state) is not True
                 or any(type(value) is not int or value<0 for value in pressure)
-                or (previous is not None and pressure!=previous[4])
                 or (trial is not None and (context!=trial[2] or now-trial[3]>240))):
             if trial is not None:
                 self._active_upload_workers = trial[0]
@@ -1694,13 +1693,13 @@ class ElasticActorSession(worker.ActorSession):
             backlog = self._upload_pending>active
         signature = (context,active)
         if previous is None or previous[0]!=signature or now-previous[1]>90 or accepted<previous[2]:
-            self._fixed_upload_sample = (signature,now,accepted,backlog,pressure)
+            self._fixed_upload_sample = (signature,now,accepted,backlog)
             return
         elapsed = now-previous[1]
         if elapsed<30:
             return
         rate = (accepted-previous[2])/elapsed
-        self._fixed_upload_sample = (signature,now,accepted,backlog,pressure)
+        self._fixed_upload_sample = (signature,now,accepted,backlog)
         if trial is not None:
             previous_lanes,baseline,_,started = trial
             self._fixed_upload_trial = None
