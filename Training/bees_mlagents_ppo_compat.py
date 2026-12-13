@@ -3141,6 +3141,22 @@ def _poca_move_cache_tensors(value, device):
     return value
 
 
+def _poca_cpu_group_prepare_requested(cache) -> bool:
+    """Whether the configured CPU minibatch preparer will consume a group source."""
+
+    if cache is None:
+        return False
+    return bool(
+        cache.get("factorized_group_obs", False)
+        or (
+            _POCA_OPTIMIZATIONS.effective_sync_cleanup
+            and _POCA_OPTIMIZATIONS.stream_shards == 1
+            and not _POCA_OPTIMIZATIONS.critic_baseline_overlap
+            and not _POCA_OPTIMIZATIONS.minibatch_prefetch
+        )
+    )
+
+
 def _promote_poca_update_tensor_cache(cache):
     """Keep the complete PPO tensor cache on GPU when VRAM can safely hold it."""
 
@@ -3241,7 +3257,10 @@ def _promote_poca_update_tensor_cache(cache):
     if all(
         key in cache
         for key in ("current_obs", "groupmate_obs", "groupmate_counts")
-    ):
+    ) and _poca_cpu_group_prepare_requested(cache):
+        # The CPU group preparer needs these rows when enabled. Otherwise drop
+        # the full CPU focal-observation tensor after GPU promotion rather than
+        # retaining an unused second copy of the PPO observations.
         promoted["_cpu_group_source"] = {
             "current_obs": cache["current_obs"],
             "groupmate_obs": cache["groupmate_obs"],
@@ -4677,22 +4696,10 @@ class _PocaCpuMinibatchPreparer:
             1,
             self.cpu_budget - POCA_CPU_PREPARE_RESERVED_LOGICAL_CPUS,
         )
-        factorized = bool(
-            cache is not None
-            and cache.get("factorized_group_obs", False)
-        )
         self.enabled = bool(
             cache is not None
             and self.group_source is not None
-            and (
-                factorized
-                or (
-                    _POCA_OPTIMIZATIONS.effective_sync_cleanup
-                    and _POCA_OPTIMIZATIONS.stream_shards == 1
-                    and not _POCA_OPTIMIZATIONS.critic_baseline_overlap
-                    and not _POCA_OPTIMIZATIONS.minibatch_prefetch
-                )
-            )
+            and _poca_cpu_group_prepare_requested(cache)
             and self.device.type == "cuda"
             and torch.cuda.is_available()
         )
