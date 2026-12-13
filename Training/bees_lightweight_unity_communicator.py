@@ -1023,7 +1023,7 @@ def communicator(conn, steps, factory_bytes, worker_id, engine_config,
 
 
 def create_manager(factory, options, count, timer_interval, *, arena_count=0, observation_store=None,
-                   local_cpu_mapping=False):
+                   local_cpu_mapping=False, retire_shared_mapping=None):
     # This function runs only in the collector. Do not move these imports
     # to module scope: spawn imports this module in the communicator too.
     from typing import NamedTuple
@@ -1144,9 +1144,12 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0, ob
             self.mapped_specs.pop(worker_id,None)
             if self.observation_store is not None:
                 self.observation_store.retire(worker_id)
-            memory = self.action_memory.pop(worker_id, None)
+            memory = self.action_memory.get(worker_id)
             if memory is not None:
+                if retire_shared_mapping is not None:
+                    retire_shared_mapping(memory.path.name)
                 memory.close()
+                del self.action_memory[worker_id]
 
         def drop_worker(self, worker_id):
             # Called only after the process has stopped and inference has

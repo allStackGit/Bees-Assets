@@ -688,7 +688,7 @@ class MappedLocalDecisions:
 
 
 class WindowsActionMappingPool:
-    """Share a file mapping only while at least one inference slot borrows it."""
+    """Cache each live Windows player mapping until explicit retirement."""
 
     def __init__(self, directory):
         import threading
@@ -713,11 +713,26 @@ class WindowsActionMappingPool:
             current, count = self.active[name]
             if current is not memory:
                 raise RuntimeError("Shared inference mapping generation differs.")
-            if count == 1:
-                memory.close()
-                del self.active[name]
-            else:
-                self.active[name] = (memory, count - 1)
+            if count <= 0:
+                raise RuntimeError("Shared inference mapping released twice.")
+            self.active[name] = (memory, count - 1)
+
+    def retire(self, name):
+        if not isinstance(name,str) or NAME.fullmatch(name) is None:
+            raise ValueError("Invalid retired shared action mapping name.")
+        with self.lock:
+            entry = self.active.get(name)
+            if entry is None:
+                return
+            memory,count = entry
+            if count:
+                raise RuntimeError("Cannot retire a borrowed shared inference mapping.")
+            memory.close()
+            del self.active[name]
+
+    def close(self):
+        for name in tuple(self.active):
+            self.retire(name)
 
 
 class ActionMappings:
@@ -758,8 +773,8 @@ class ActionMappings:
                 self.reap_retired(protected)
                 memory = ActionMemory.open(self.directory, name)
             else:
-                # Every slot explicitly closes before its completion. A
-                # different slot may still own a disjoint arena's rows.
+                # Each slot releases its borrow before completion; the
+                # owner retains the mapping until the player retires.
                 memory = self.borrow_pool.borrow(name)
         self.mappings[name] = memory
         if len(self.mappings) > 256:

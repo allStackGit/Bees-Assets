@@ -78,6 +78,7 @@ class LocalInferencePool:
         self.primary = LocalInferenceClient(directory, async_receive=True)
         secondary = os.environ.get("BEES_LOCAL_INFERENCE_OVERFLOW")
         self.secondary = LocalInferenceClient(Path(secondary), async_receive=True) if secondary else None
+        self._mapping_directories = (directory,Path(secondary)) if secondary else (directory,)
         control = os.environ.get("BEES_LOCAL_INFERENCE_ROUTE")
         self.control = Path(control) if control else None
         self.index = int(os.environ.get("BEES_LOCAL_INFERENCE_COLLECTOR_INDEX", "0"))
@@ -334,6 +335,17 @@ class LocalInferencePool:
         if command == "infer":
             return self.request_many([message[1:]])[0]
         return self.primary.request(*message)
+
+    def retire_mapping(self,name):
+        # Only called after the retiring player's outstanding boundaries
+        # drain. Use a separate control connection so unrelated async
+        # waves on this collector's normal connection remain intact.
+        for directory in self._mapping_directories:
+            client=LocalInferenceClient(directory)
+            try:
+                client.request("retire-mapping",name)
+            finally:
+                client.close()
 
     def _poll_secondary_bind(self, *, wait=False):
         pending=self.secondary_bind
@@ -2370,16 +2382,16 @@ def run_local_inference_owner(directory: Path) -> int:
     # Borrowers keep a single submission under their learner-priority lease.
     execution_width = len(graph_cache.streams)*(1 if overflow else 2)
     input_slots = [{} for _ in range(execution_width+preparation_width)]
-    # Windows file mappings cannot survive player retirement. Borrow each
-    # generation once per cohort and reuse it for the action write; the
-    # existing input-slot credit owns it until completion. Linux keeps the
-    # independent preparation LRU and persistent HIP registration cache.
+    # Windows cannot unlink mapped files. Keep a single shared cache per
+    # live player, with slot-owned borrows and an explicit retirement fence.
+    # Linux keeps its preparation LRU and persistent HIP registrations.
     windows_slot_mappings = [None for _ in input_slots] if os.name=="nt" else None
     if windows_slot_mappings is not None:
         from bees_arena_shared_actions import WindowsActionMappingPool
         windows_mapping_pool = WindowsActionMappingPool(directory.parent)
     else:
         windows_mapping_pool = None
+    mapping_owners = {}
 
     def slot_mappings(slot):
         if windows_slot_mappings is None:
@@ -2496,9 +2508,8 @@ def run_local_inference_owner(directory: Path) -> int:
             for memory in changed_mappings:
                 memory.notify()
             changed_mappings.clear()
-            # Windows cannot unlink a retired arena while another process
-            # retains its mapping. All writes are finished here; close before
-            # the collector sees the completion that permits retirement.
+            # Release slot borrows before the collector sees completion.
+            # Windows retains the idle mapping until explicit retirement.
             close_slot_mappings(input_slot)
             respond_completed(replies)
             add_stage(reply_split_cpu_seconds=time.thread_time()-stage_cpu,
@@ -2507,8 +2518,8 @@ def run_local_inference_owner(directory: Path) -> int:
                       staged_shared_action_rows=staged_rows)
             account(1,len(group),count,0,started,time.perf_counter())
         except Exception as exc:
-            # Windows never has early futex notifications; ensure all
-            # borrowed file handles close before reporting the failed cohort.
+            # Windows never has early futex notifications; release the
+            # failed cohort's borrows before reporting its error.
             close_slot_mappings(input_slot)
             for _,_,result in group:
                 respond(result,error=exc)
@@ -3099,7 +3110,8 @@ def run_local_inference_owner(directory: Path) -> int:
                      or snapshot_mutates)
             # A snapshot-only connection owns no model references. Its
             # closure cannot invalidate any graph or in-flight action.
-            if command=="disconnect" and first[0] not in references:
+            if (command=="disconnect" and first[0] not in references
+                    and first[0] not in mapping_owners.values()):
                 mutates=False
             if command=="bind":
                 # A local bind is either a reference-only cache hit or
@@ -3234,7 +3246,20 @@ def run_local_inference_owner(directory: Path) -> int:
                     if command == "stats":
                         respond(result, statistics(time.monotonic()))
                         continue
+                    if command == "retire-mapping":
+                        if windows_mapping_pool is None:
+                            raise RuntimeError("Explicit mapping retirement is Windows-only.")
+                        _,name = message
+                        windows_mapping_pool.retire(name)
+                        mapping_owners.pop(name,None)
+                        respond(result)
+                        continue
                     if command == "disconnect":
+                        if windows_mapping_pool is not None:
+                            for name,source in tuple(mapping_owners.items()):
+                                if source is owner:
+                                    windows_mapping_pool.retire(name)
+                                    del mapping_owners[name]
                         if references.pop(owner, None) is not None:
                             collect_unused()
                         respond(result)
@@ -3419,6 +3444,16 @@ def run_local_inference_owner(directory: Path) -> int:
                             raise RuntimeError("Inference request does not own that exact policy version.")
                         if len(steps) != len(ids) or not len(steps):
                             raise RuntimeError("Invalid shared inference batch.")
+                        if windows_mapping_pool is not None:
+                            from bees_arena_shared_actions import MappedLocalDecisions, NAME
+                            names = {target[0] for target in getattr(steps,"_bees_shared_action_targets",())}
+                            names.update(target[0] for target in getattr(steps,"_bees_early_action_targets",()))
+                            if isinstance(steps,MappedLocalDecisions):
+                                names.update(source[0] for source in steps.sources)
+                            if any(not isinstance(name,str) or NAME.fullmatch(name) is None
+                                   or mapping_owners.get(name,owner) is not owner for name in names):
+                                raise RuntimeError("Invalid shared mapping owner.")
+                            mapping_owners.update((name,owner) for name in names)
                         grouped.setdefault(key, []).append((steps, ids, result))
                         grouped_keys.add(key)
                     else:
@@ -3475,6 +3510,7 @@ def run_local_inference_owner(directory: Path) -> int:
                 if windows_slot_mappings is not None:
                     for slot in range(len(windows_slot_mappings)):
                         close_slot_mappings(slot)
+                    windows_mapping_pool.close()
                 action_mappings.close()
             finally:
                 poll_timer.close()
@@ -6837,6 +6873,8 @@ class ActorSession:
                                           WORKER_TIMER_SAMPLE_STEPS,
                                           arena_count=self.arenas_per_process if tagged == "1" else 0,
                                           observation_store=observation_store,
+                                          retire_shared_mapping=(self._local_inference.retire_mapping
+                                              if os.name=="nt" and self._local_inference is not None else None),
                                           local_cpu_mapping=(tagged == "1" and self.torch_device == "cpu"
                                               and self._local_inference is None
                                               and os.environ.get("BEES_HUB_REMOTE_LEASE") == "1"))
