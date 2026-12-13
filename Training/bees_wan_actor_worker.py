@@ -4837,9 +4837,8 @@ class BrokerClient:
             if self._local_shared_trajectory_upload:
                 local_route = self._submit_local_frame(payload,body)
             else:
+                admission_wait = self._admission_pressure or getattr(local,"needs_credit",False)
                 if self._network_upload_credits:
-                    if self._admission_pressure or getattr(local,"needs_credit",False):
-                        sample_codec = None
                     self._check_upload_demand(payload)
                 started = time.perf_counter()
                 _,upload_headers,_ = self._request("POST","/trajectories",encoded_upload=body,raw_upload=raw,
@@ -4894,15 +4893,23 @@ class BrokerClient:
                     # include another codec's work. Neither is a comparable
                     # tuning sample. Still release the exploration on ack.
                     sample_steps = (_trajectory_step_count(payload["trajectories"])
-                        if sample_codec == codec and not getattr(local,"needs_credit",False)
-                        and upload_headers.get("X-Bees-Upload-Pressure")!="1" else 0)
+                                    if sample_codec == codec else 0)
+                    # Admission is timed separately from the body request.
+                    # An accepted body's codec timing is useful even when
+                    # the next request needs credit; capacity measurements
+                    # must instead represent uninterrupted useful supply.
+                    uncongested = (not admission_wait
+                                   and upload_headers.get("X-Bees-Upload-Pressure")!="1")
                     with self._encoding_lock:
                         def observe(encoding, _):
                             encoding.observe_codec(codec,size,len(body),compress_seconds,
                                 request_seconds,upload_headers,steps=sample_steps,
-                                backlogged=getattr(local,"transport_backlog",False),
+                                backlogged=(uncongested and
+                                            getattr(local,"transport_backlog",False)),
                                 owner=local.tuning_probe_owner)
-                            if sample_steps:
+                            if not uncongested:
+                                encoding.machine_sample = None
+                            elif sample_steps:
                                 encoding.observe_batch(sample_steps,request_seconds,upload_headers)
                         self._network_tuning(local.encoding,observe)
                     local.needs_credit = upload_headers.get("X-Bees-Upload-Pressure")=="1"
