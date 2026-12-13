@@ -3698,68 +3698,110 @@ document.addEventListener('DOMContentLoaded', () => {
     function comparisonRunIds(projectId) {
         return [...new Set((savedCompareRuns.get(projectId)||[]).filter(Boolean))].sort();
     }
+    const comparisonHistoryFields=['samples','evaluations','evaluation_regressions',
+        'evaluation_diagnostics','evaluation_open_diagnostics'];
+    async function comparisonResponse(query) {
+        const response=await fetch('/api/hub/progress?'+query,{cache:'no-store',
+            signal:AbortSignal.timeout(60000)});
+        const body=await response.json();
+        if(!response.ok)throw Error(body.error||'Progress series unavailable');
+        return body;
+    }
+    async function loadScopedComparison(requested,ids,prior,obsolete) {
+        const selected=new Set(ids);
+        const jobs=new Map(state.jobs.map(job=>[job.id,job]));
+        // Do not let a large historical job prevent a new run from loading.
+        // At most one response is in flight, and already loaded runs remain
+        // visible if a different run fails or the selection changes.
+        const ordered=[...ids].sort((a,b)=>
+            String(jobs.get(b)?.created_at||'').localeCompare(String(jobs.get(a)?.created_at||'')));
+        const result={...(prior||{}),project_id:requested,comparison_revisions:{}};
+        for(const field of comparisonHistoryFields)
+            result[field]=(prior?.[field]||[]).filter(row=>selected.has(row.job_id));
+        for(const id of ids) {
+            const token=prior?.comparison_revisions?.[id];
+            if(token)result.comparison_revisions[id]=token;
+        }
+        const failures=[];
+        let published=false;
+        for(const id of ordered.length?ordered:[null]) {
+            if(obsolete())return;
+            const query=new URLSearchParams({project_id:requested,scope:'selected'});
+            if(id!==null) {
+                query.append('job_id',id);
+                const token=result.comparison_revisions[id];
+                if(token)query.append('known',id+':'+token);
+            }
+            try {
+                const body=await comparisonResponse(query);
+                if(obsolete())return;
+                if(id!==null&&!body.comparison_unchanged?.includes(id)) {
+                    for(const field of comparisonHistoryFields)
+                        result[field]=[
+                            ...result[field].filter(row=>row.job_id!==id),
+                            ...(body[field]||[]).filter(row=>row.job_id===id),
+                        ];
+                }
+                if(id!==null) {
+                    delete result.comparison_revisions[id];
+                    const revision=body.comparison_revisions?.[id];
+                    if(revision)result.comparison_revisions[id]=revision;
+                }
+                for(const key of ['ephemeral','storage_warning','evaluation_storage_warning',
+                    'max_tracked_jobs','max_samples_per_job'])
+                    if(Object.hasOwn(body,key))result[key]=body[key];
+            }catch(error) {
+                if(obsolete())return;
+                const reason=['AbortError','TimeoutError'].includes(error.name)
+                    ?'request timed out':String(error.message||error);
+                failures.push((id===null?'History':jobs.get(id)?hubJobLabel(jobs.get(id)):id.slice(0,8))+': '+reason);
+                continue;
+            }
+            comparisonData={...result,comparison_revisions:{...result.comparison_revisions}};
+            comparisonProject=requested;
+            comparisonError=failures.length?failures.join('; '):null;
+            // Paint the first successful response immediately. The regular
+            // state poll can display subsequent results while the batch runs.
+            if(!published&&tab==='compare')refreshComparisonKeepingViewport();
+            published=true;
+        }
+        if(obsolete())return;
+        comparisonData={...result,comparison_revisions:{...result.comparison_revisions}};
+        comparisonProject=requested;
+        comparisonError=failures.length?failures.join('; '):null;
+    }
     async function loadComparison() {
         if(!state)return;
         const requested=project;
-        // Scope only native Bees; the legacy bridge and other project
-        // dashboards retain their existing full-history contract.
         const scoped=['bees_native','bees_rollout'].includes(requested);
         if(comparisonRequests.has(requested))return;
-        // Establish the default selection from the registry before requesting
-        // history. An empty explicit selection must not mean every job.
         if(scoped&&(selectionProject!==requested||!savedCompareRuns.has(requested)))
             refreshComparisonKeepingViewport();
         const ids=scoped?comparisonRunIds(requested):null;
         const selectionKey=JSON.stringify(ids);
         const prior=comparisonProject===requested?comparisonData:null;
-        const query=new URLSearchParams({project_id:requested});
-        if(scoped) {
-            query.set('scope','selected');
-            for(const id of ids) {
-                query.append('job_id',id);
-                const token=prior?.comparison_revisions?.[id];
-                if(token)query.append('known',id+':'+token);
-            }
-        }
         comparisonRequests.add(requested);
         const selectionChanged=()=>scoped&&
             JSON.stringify(comparisonRunIds(requested))!==selectionKey;
+        const obsolete=()=>requested!==project||selectionChanged();
         try {
-            const response=await fetch('/api/hub/progress?'+query,{cache:'no-store',
-                signal:AbortSignal.timeout(60000)});
-            const body=await response.json();
-            if(!response.ok)throw Error(body.error||'Progress series unavailable');
-            if(requested!==project||selectionChanged())return;
-            if(scoped) {
-                const selected=new Set(ids);
-                const unchanged=new Set(body.comparison_unchanged||[]);
-                // Retain only selected runs. An omitted changed run is empty,
-                // not permission to preserve obsolete points or diagnostics.
-                for(const field of ['samples','evaluations','evaluation_regressions',
-                    'evaluation_diagnostics','evaluation_open_diagnostics']) {
-                    body[field]=[
-                        ...(prior?.[field]||[]).filter(row=>
-                            selected.has(row.job_id)&&unchanged.has(row.job_id)),
-                        ...(body[field]||[]).filter(row=>selected.has(row.job_id)),
-                    ];
-                }
+            if(scoped)await loadScopedComparison(requested,ids,prior,obsolete);
+            else {
+                const body=await comparisonResponse(new URLSearchParams({project_id:requested}));
+                if(obsolete())return;
+                comparisonData=body;
+                comparisonProject=requested;
+                comparisonError=null;
             }
-            comparisonData=body;
-            comparisonProject=requested;
-            comparisonError=null;
-            if(tab==='compare')refreshComparisonKeepingViewport();
+            if(!obsolete()&&tab==='compare')refreshComparisonKeepingViewport();
         }catch(error){
-            if(requested!==project||selectionChanged())return;
-            // A transient progress-request failure must not erase already
-            // verified chart observations or the selected metrics.
+            if(obsolete())return;
             if(comparisonProject!==requested)comparisonData=null;
             comparisonProject=requested;
             comparisonError=String(error.message||error);
             if(tab==='compare')refreshComparisonKeepingViewport();
         }finally{
             comparisonRequests.delete(requested);
-            // A selection edit during a request needs its own history now,
-            // not an obsolete response or a wait for the next poll.
             if(requested===project&&tab==='compare'&&selectionChanged())
                 loadComparison();
         }
@@ -4085,7 +4127,7 @@ document.addEventListener('DOMContentLoaded', () => {
         $('hub-compare-export-json').disabled=!hasExportData&&!runs.some(run=>
             hubComparisonTerminal(run.job)||hubComparisonEvaluation(run.job));
         const note=comparisonError&&comparisonProject===project
-            ?'Unable to load comparison history: '+comparisonError
+            ?'Some comparison history is unavailable: '+comparisonError
             :comparisonProject!==project
                 ?'Loading bounded, in-memory progress history...'
                 :comparisonData?.storage_warning

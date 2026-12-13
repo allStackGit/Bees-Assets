@@ -72,6 +72,7 @@ const isShipRaw=key=>/^(bee|human)_ship_/.test(key)&&!key.endsWith('_type_episod
 const RAW_KEYS=new Set(['epoch','bee_ship_type_episodes','human_ship_type_episodes',...Object.values(counts),
     ...Object.values(ratios).flatMap(([n,d])=>[n,d])]);
 const GAMEPLAY_METRICS=Object.freeze([...Object.keys(ratios),...Object.keys(counts)]);
+const GAMEPLAY_METRIC_KEYS=new Set(GAMEPLAY_METRICS);
 // Single launch-level bitmask matching RlEpisodeLogCategory in Unity.
 // Bit 7 enables completed-episode records; lower bits select categories.
 // All presently supported gameplay metrics derive from outcome, combat
@@ -165,7 +166,7 @@ function withoutGameplay(metrics) {
     const result=withoutRaw(metrics);
     // Pre-correction rolling metrics remain in original archives but
     // are not comparable to disjoint interval observations.
-    for(const key of Object.keys(result))if(GAMEPLAY_METRICS.includes(key)||
+    for(const key of Object.keys(result))if(GAMEPLAY_METRIC_KEYS.has(key)||
         key.startsWith('group_')||/^(?:bee|human)_/.test(key)||
         ['training_episode_window','draw_count','timeout_count'].includes(key))delete result[key];
     return result;
