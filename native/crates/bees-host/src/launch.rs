@@ -14646,6 +14646,21 @@ fn run_campaign_game_menu(
             controls.mark_human_campaign_started();
         }
         if let Some(mission) = &entry.mission {
+            let original_challenge = matches!(catalog.campaign_id.as_deref(),
+                Some("original-human-challenge" | "original-bee-challenge"));
+            if !hosted && original_challenge && mission.id == "challenge-00" &&
+                !progress.completed(&mission.id) &&
+                !seen_intermission.contains(&mission.id)
+            {
+                if show_campaign_intermission(
+                    &[NativeCampaignIntermission::ChallengeStarted], &audio_preferences,
+                )? {
+                    seen_intermission.insert(mission.id.clone());
+                }
+                // Unity's LevelIntro presents the Challenge rules before
+                // Squad Maker and does not create a World on Continue.
+                continue;
+            }
             if show_lost_campaign_if_needed(
                 &progress, mission.player_side, &audio_preferences,
             )? {

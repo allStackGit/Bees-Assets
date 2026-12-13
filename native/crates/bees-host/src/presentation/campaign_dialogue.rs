@@ -852,15 +852,21 @@ impl CampaignPages {
         }
         let (speaker, line) = visible_line(self.cue, index)?;
         // Unity interpolates ConfigData.UserProgressData.PlayerName into
-        // PlutoLines_Anomaly's first line. Keep the authored fallback for
-        // profiles created before native commander names were collected.
-        if self.cue == bees_gameplay::campaign_dialogue::CampaignCue::PlutoAnomalyBriefing &&
-            index == 0 && line == "Good morning, Commander! I brought your coffee."
-        {
-            if let Some(name) = commander_name.filter(|name| !name.is_empty()) {
-                return Some((speaker,
-                    format!("Good morning, Commander {name}! I brought your coffee.").into()));
-            }
+        // PlutoLines_Anomaly and its later High Command order. Keep the
+        // authored fallback for profiles without a saved commander name.
+        if let Some(name) = commander_name.filter(|name| !name.is_empty()) {
+            use bees_gameplay::campaign_dialogue::CampaignCue as Cue;
+            let personalized = match (self.cue, index) {
+                (Cue::PlutoAnomalyBriefing, 0)
+                    if line == "Good morning, Commander! I brought your coffee." =>
+                    Some(format!("Good morning, Commander {name}! I brought your coffee.")),
+                (Cue::PlutoAnomalyGunshipContact, 4) |
+                (Cue::PlutoAnomalyGunshipArrived, 5)
+                    if line == "Commander, we have received reports of an alien vessel in Pluto airspace. We cannot allow it to infiltrate our territory. Shoot it down." =>
+                    Some(format!("Commander {name}, we have received reports of an alien vessel in Pluto airspace. We cannot allow it to infiltrate our territory. Shoot it down.")),
+                _ => None,
+            };
+            if let Some(line) = personalized { return Some((speaker, line.into())); }
         }
         Some((speaker, line.into()))
     }
@@ -1119,6 +1125,7 @@ impl NativeCampaignPreparation {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NativeCampaignIntermission {
+    ChallengeStarted,
     ChallengeCompleted,
     LostCampaign,
     PlutoToNeptune,
@@ -1129,6 +1136,13 @@ pub enum NativeCampaignIntermission {
 
 const CHALLENGE_COMPLETED: &[(&str, &str)] = &[
     ("Challenge", "Congratulations! You've finished the Challenge Mode!"),
+];
+
+const STARTED_CHALLENGE_MODE: &[(&str, &str)] = &[
+    ("A.M.I.", "Welcome to Challenge Mode, Commander!"),
+    ("A.M.I.", "This simulation works a little differently from Campaign Mode. First of all, you start out with a set amount of ships that decreases as you lose them. You won’t be able to construct additional ships for your fleet."),
+    ("A.M.I.", "Secondly, you only advance onto the next level when you beat the current level. If you fail, you lose your ships, but the Bees are as strong as before."),
+    ("A.M.I.", "The goal is to make it as far as possible before you run out of ships. As the name implies, Challenge Mode will challenge your strategic and leadership skills, so use this opportunity to sharpen your abilities. Good luck Commander!"),
 ];
 
 const LOST_CAMPAIGN: &[(&str, &str)] = &[
@@ -1235,6 +1249,7 @@ const TITANIA_TO_URANUS_END: &[(&str, &str)] = &[
 impl NativeCampaignIntermission {
     pub fn title(self) -> &'static str {
         match self {
+            Self::ChallengeStarted => "Challenge Mode",
             Self::ChallengeCompleted => "Challenge Mode Completed!",
             Self::LostCampaign => "Campaign Lost",
             Self::PlutoToNeptune => "Pluto to Neptune",
@@ -1246,6 +1261,7 @@ impl NativeCampaignIntermission {
 
     pub(crate) fn lines(self) -> impl Iterator<Item = (&'static str, &'static str)> {
         let (first, middle, last) = match self {
+            Self::ChallengeStarted => (STARTED_CHALLENGE_MODE, &[][..], &[][..]),
             Self::ChallengeCompleted => (CHALLENGE_COMPLETED, &[][..], &[][..]),
             Self::LostCampaign => (LOST_CAMPAIGN, &[][..], &[][..]),
             Self::PlutoToNeptune => (PLUTO_TO_NEPTUNE, &[][..], &[][..]),

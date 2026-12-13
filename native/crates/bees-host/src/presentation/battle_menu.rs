@@ -622,9 +622,17 @@ pub fn show_campaign_intermission(
 ) -> Result<bool, minifb::Error> {
     // A travel intermission owns presentation only: no physical World,
     // mission receipt, or fleet changes are created until battle launch.
+    let commander_name = super::campaign_dialogue::load_commander_name(audio_settings.parent());
     let lines = intermissions.iter().copied().flat_map(|intermission|
-        intermission.lines().map(move |(speaker, message)|
-            (intermission.title(), speaker, message))
+        intermission.lines().enumerate().map(move |(index, (speaker, message))| {
+            let message = if intermission ==
+                super::campaign_dialogue::NativeCampaignIntermission::ChallengeStarted && index == 3
+            {
+                commander_name.as_deref().map_or_else(|| message.to_owned(), |name|
+                    format!("The goal is to make it as far as possible before you run out of ships. As the name implies, Challenge Mode will challenge your strategic and leadership skills, so use this opportunity to sharpen your abilities. Good luck Commander {name}!"))
+            } else { message.to_owned() };
+            (intermission.title(), speaker, message)
+        })
     ).collect::<Vec<_>>();
     if lines.is_empty() { return Ok(true); }
     let mut window = Window::new("Bees | Campaign intermission",
@@ -676,7 +684,7 @@ pub fn show_campaign_intermission(
                 .is_some_and(|(_, y)| y >= 400.0));
         mouse_down = click;
         if next {
-            let message = lines[page].2;
+            let message = &lines[page].2;
             let incomplete = !show_complete_line &&
                 page_started.elapsed().as_secs_f32() * 50.0 <
                     message.chars().count() as f32;
@@ -697,7 +705,9 @@ pub fn show_campaign_intermission(
                 active_transmission = Some(title);
             }
         }
-        let (title, speaker, message) = lines[page];
+        let title = lines[page].0;
+        let speaker = lines[page].1;
+        let message = lines[page].2.as_str();
         let elapsed = if show_complete_line { 1_000_000.0 } else {
             page_started.elapsed().as_secs_f32()
         };
