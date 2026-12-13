@@ -2546,11 +2546,25 @@ def _build_poca_group_obs_cache(
             # retaining a tuple and six Python integers per candidate row.
             return bits[key_positions].tobytes()
 
+        def add_candidate(candidates, key, value):
+            existing = candidates.get(key)
+            if existing is None:
+                candidates[key] = value
+            elif isinstance(existing, int):
+                candidates[key] = [existing, value]
+            else:
+                existing.append(value)
+
+        def candidate_values(value):
+            if value is None:
+                return ()
+            return (value,) if isinstance(value, int) else value
+
         focal_candidates = {}
         for row_index, row in enumerate(focal):
             bits = row.view(np.uint32)
             key = candidate_key(bits)
-            focal_candidates.setdefault(key, []).append(row_index)
+            add_candidate(focal_candidates, key, row_index)
 
         unique_candidates = {}
         focal_to_unique = {}
@@ -2576,7 +2590,7 @@ def _build_poca_group_obs_cache(
             bits = row.view(np.uint32)
             key = candidate_key(bits)
 
-            for focal_index in focal_candidates.get(key, ()):
+            for focal_index in candidate_values(focal_candidates.get(key)):
                 candidate = focal[focal_index]
                 if np.array_equal(
                     bits,
@@ -2588,12 +2602,10 @@ def _build_poca_group_obs_cache(
                         unique_count += 1
                         unique_index = unique_count - 1
                         focal_to_unique[focal_index] = unique_index
-                        unique_candidates.setdefault(key, []).append(
-                            unique_index
-                        )
+                        add_candidate(unique_candidates, key, unique_index)
                     return unique_index
 
-            for unique_index in unique_candidates.get(key, ()):
+            for unique_index in candidate_values(unique_candidates.get(key)):
                 candidate = np.asarray(
                     source_row(unique_sources[unique_index]),
                     dtype=np.float32,
@@ -2609,7 +2621,7 @@ def _build_poca_group_obs_cache(
                 int(source[1]) * max_groupmates + int(source[2])
             )
             unique_count += 1
-            unique_candidates.setdefault(key, []).append(unique_index)
+            add_candidate(unique_candidates, key, unique_index)
             return unique_index
 
         for position in range(max_groupmates):
