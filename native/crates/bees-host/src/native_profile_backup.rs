@@ -1,5 +1,6 @@
 //! Bounded, create-only snapshots for moving a native player profile between
-//! machines through the existing HiveMind user-data store.
+//! machines through the existing HiveMind user-data store. Multiplayer
+//! credentials remain local while safe connection preferences are preserved.
 
 use std::collections::HashSet;
 use std::fs;
@@ -29,8 +30,9 @@ struct BackupFile {
     contents: String,
 }
 
-/// Encode a complete native save root as the JSON string accepted by
-/// HiveMind's StoreUserData endpoint. No source files are modified.
+/// Encode a native save root as the JSON string accepted by HiveMind's
+/// StoreUserData endpoint. Multiplayer credentials are stripped; no source
+/// files are modified.
 pub fn encode_profile(root: &Path) -> io::Result<String> {
     let metadata = fs::symlink_metadata(root)?;
     if !metadata.file_type().is_dir() {
@@ -67,9 +69,16 @@ pub fn encode_profile(root: &Path) -> io::Result<String> {
         #[cfg(not(windows))]
         let path = path.to_owned();
         validate_portable_path(&path)?;
+        let contents = if relative == Path::new("multiplayer.json") ||
+            relative == Path::new("multiplayer-host.json")
+        {
+            sanitize_multiplayer_settings(&relative, &bytes)?
+        } else {
+            bytes
+        };
         files.push(BackupFile {
             path,
-            contents: base64::engine::general_purpose::STANDARD.encode(bytes),
+            contents: base64::engine::general_purpose::STANDARD.encode(contents),
         });
     }
     let encoded = serde_json::to_string(&NativeProfileBackup { schema: 1, files })
@@ -205,8 +214,6 @@ pub fn restore_profile(contents: &str, destination: &Path) -> io::Result<usize> 
 /// even if they did not expose the original credentials.
 fn private_profile_paths(root: &Path) -> HashSet<PathBuf> {
     let mut excluded = HashSet::from([
-        PathBuf::from("multiplayer.json"),
-        PathBuf::from("multiplayer-host.json"),
         PathBuf::from("multiplayer-session.json"),
         PathBuf::from("multiplayer-spectator-session.json"),
         PathBuf::from("multiplayer-invites"),
@@ -239,6 +246,37 @@ fn private_profile_paths(root: &Path) -> HashSet<PathBuf> {
         }
     }
     excluded
+}
+
+/// Preserve server addresses and play roles so restored profiles keep their
+/// multiplayer setup, but require credentials and TLS secrets to be provided
+/// again on the destination machine.
+fn sanitize_multiplayer_settings(path: &Path, contents: &[u8]) -> io::Result<Vec<u8>> {
+    let mut value = serde_json::from_slice::<serde_json::Value>(contents)
+        .map_err(|error| invalid(format!("saved multiplayer settings are invalid: {error}")))?;
+    let object = value.as_object_mut()
+        .ok_or_else(|| invalid("saved multiplayer settings must be a JSON object"))?;
+    if path == Path::new("multiplayer.json") {
+        if object.get("address").and_then(serde_json::Value::as_str).is_none() ||
+            !matches!(object.get("side").and_then(serde_json::Value::as_i64), Some(1 | 2))
+        {
+            return Err(invalid("saved multiplayer join settings are incomplete"));
+        }
+        let spectator = object.get("spectator")
+            .and_then(serde_json::Value::as_bool).unwrap_or(false);
+        object.retain(|key, _| matches!(key.as_str(), "address" | "side" | "spectator"));
+        object.insert("token_file".into(), serde_json::Value::String(String::new()));
+        object.insert("spectator".into(), serde_json::Value::Bool(spectator));
+    } else {
+        if object.get("game_id").and_then(serde_json::Value::as_str).is_none() ||
+            object.get("listen").and_then(serde_json::Value::as_str).is_none()
+        {
+            return Err(invalid("saved multiplayer host settings are incomplete"));
+        }
+        object.retain(|key, _| matches!(key.as_str(), "game_id" | "listen"));
+        object.insert("tokens_file".into(), serde_json::Value::String(String::new()));
+    }
+    serde_json::to_vec_pretty(&value).map_err(io::Error::other)
 }
 
 fn collect_files(
