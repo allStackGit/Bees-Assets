@@ -6731,6 +6731,7 @@ class ActorSession:
         if actor_budget is not None:
             cpus=min(cpus,max(1,int(actor_budget)))
         self._effective_actor_cpus=cpus
+        self._active_upload_workers=min(self._active_upload_workers,cpus)
         # An actor with N Unity environments needs CPU for those workers as
         # well as its uploader and inference. Honor explicit caller sizing,
         # but never silently use a whole-host BLAS pool in a smaller lease.
