@@ -1243,7 +1243,7 @@ def _dynamic_trajectories(
                     else:
                         reused_actions += 1
                     status_entries.append((mate, AgentStatus(
-                        [latest[mate]["observations"]], 0.0,
+                        latest[mate]["observations"], 0.0,
                         mate_action, closing[mate] <= next_tick,
                     )))
                 if measurements is not None and reused_actions:
@@ -1276,7 +1276,7 @@ def _dynamic_trajectories(
                 )
             steps = experiences[agent]
             steps.append(AgentExperience(
-                [row["observations"]], 0.0, done, action,
+                row["observations"], 0.0, done, action,
                 LogProbsTuple(
                     row["continuous_log_probs"], row["discrete_log_probs"],
                 ), masks, previous.get(agent, initial_action), False, None,
@@ -1357,9 +1357,9 @@ def _dynamic_trajectories(
             for mate in future:
                 observation = observations_by_mate.get(mate)
                 if mate != agent and observation is not None:
-                    next_group.append([observation])
+                    next_group.append(observation)
             yield Trajectory(
-                steps, [next_obs], next_group,
+                steps, next_obs, next_group,
                 f"{key[0]}:{key[1]}:{key[2]}:{agent}", behavior_id,
             )
             experiences[agent] = []
@@ -1456,7 +1456,7 @@ def trajectories(rollouts, horizon, behavior_id, measurements=None):
                 )
                 if group_status_cache is None:
                     group_status = [
-                        AgentStatus([frame[mate]["observations"]], 0.0, actions[mate], closing[mate] <= end)
+                        AgentStatus(frame[mate]["observations"], 0.0, actions[mate], closing[mate] <= end)
                         for mate in mates
                     ]
                 else:
@@ -1465,7 +1465,7 @@ def trajectories(rollouts, horizon, behavior_id, measurements=None):
                     if statuses is None:
                         statuses = tuple(
                             (member, AgentStatus(
-                                [frame[member]["observations"]], 0.0,
+                                frame[member]["observations"], 0.0,
                                 actions[member], closing[member] <= end,
                             ))
                             for member in members_by_team[team]
@@ -1490,7 +1490,7 @@ def trajectories(rollouts, horizon, behavior_id, measurements=None):
                         interval_rewards[interval] = reward
                 steps = experiences[agent]
                 steps.append(AgentExperience(
-                    [row["observations"]], 0.0, done, actions[agent],
+                    row["observations"], 0.0, done, actions[agent],
                     LogProbsTuple(row["continuous_log_probs"], row["discrete_log_probs"]),
                     mask, previous.get(agent, initial_action),
                     False, None, group_status,
@@ -1500,8 +1500,8 @@ def trajectories(rollouts, horizon, behavior_id, measurements=None):
                 if done or len(steps) == horizon:
                     observation_frame = boundaries[end] if done else following
                     yield Trajectory(
-                        steps, [observation_frame[agent]["observations"]],
-                        [[observation_frame[mate]["observations"]] for mate in mates
+                        steps, observation_frame[agent]["observations"],
+                        [observation_frame[mate]["observations"] for mate in mates
                          if closing[mate] > end or end == terminal_tick],
                         f"{key[0]}:{key[1]}:{key[2]}:{agent}", behavior_id,
                     )

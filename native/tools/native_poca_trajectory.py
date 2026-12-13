@@ -4,14 +4,14 @@ from typing import Any, NamedTuple
 
 
 class NativeAgentStatus(NamedTuple):
-    obs: list
+    obs: Any
     reward: float
     action: Any
     done: bool
 
 
 class NativeAgentExperience(NamedTuple):
-    obs: list
+    obs: Any
     reward: float
     done: bool
     action: Any
@@ -46,7 +46,7 @@ class NativeGroupStatusView:
 
 class NativePocaTrajectory(NamedTuple):
     steps: list
-    next_obs: list
+    next_obs: Any
     next_group_obs: list
     agent_id: str
     behavior_id: str
@@ -73,22 +73,13 @@ class NativePocaTrajectory(NamedTuple):
         )
 
         buffer = AgentBuffer()
-        observation_fields = [
-            buffer[(ObservationKeyPrefix.OBSERVATION, index)]
-            for index in range(len(self.steps[0].obs))
-        ]
-        next_observation_fields = [
-            buffer[(ObservationKeyPrefix.NEXT_OBSERVATION, index)]
-            for index in range(len(self.steps[0].obs))
-        ]
-        group_observation_fields = [
-            buffer[(ObservationKeyPrefix.GROUP_OBSERVATION, index)]
-            for index in range(len(self.steps[0].obs))
-        ]
-        next_group_observation_fields = [
-            buffer[(ObservationKeyPrefix.NEXT_GROUP_OBSERVATION, index)]
-            for index in range(len(self.steps[0].obs))
-        ]
+        # The native capture ABI has one flattened vector observation. Keep
+        # that vector directly on each row instead of wrapping it in a
+        # one-element list for the lifetime of every trajectory.
+        observation_field = buffer[(ObservationKeyPrefix.OBSERVATION, 0)]
+        next_observation_field = buffer[(ObservationKeyPrefix.NEXT_OBSERVATION, 0)]
+        group_observation_field = buffer[(ObservationKeyPrefix.GROUP_OBSERVATION, 0)]
+        next_group_observation_field = buffer[(ObservationKeyPrefix.NEXT_GROUP_OBSERVATION, 0)]
         group_continuous_field = buffer[BufferKey.GROUP_CONTINUOUS_ACTION]
         group_discrete_field = buffer[BufferKey.GROUP_DISCRETE_ACTION]
         groupmate_rewards_field = buffer[BufferKey.GROUPMATE_REWARDS]
@@ -118,23 +109,20 @@ class NativePocaTrajectory(NamedTuple):
                 self.steps[step_index + 1].obs
                 if not is_last_step else self.next_obs
             )
-            observation_count = len(obs)
-            for index in range(observation_count):
-                observation_fields[index].append(obs[index])
-                next_observation_fields[index].append(next_obs[index])
+            observation_field.append(obs)
+            next_observation_field.append(next_obs)
 
             teammate_continuous = []
             teammate_discrete = []
             teammate_rewards = []
             group_dones = []
-            group_observations = [[] for _ in range(observation_count)]
+            group_observations = []
             for status in experience.group_status:
                 teammate_rewards.append(status.reward)
                 teammate_continuous.append(status.action.continuous)
                 teammate_discrete.append(status.action.discrete)
                 group_dones.append(status.done)
-                for index, teammate_observation in enumerate(status.obs):
-                    group_observations[index].append(teammate_observation)
+                group_observations.append(status.obs)
             group_continuous_field.append(teammate_continuous)
             group_discrete_field.append(teammate_discrete)
             groupmate_rewards_field.append(teammate_rewards)
@@ -142,7 +130,7 @@ class NativePocaTrajectory(NamedTuple):
 
             next_continuous = []
             next_discrete = []
-            next_group_observations = [[] for _ in range(observation_count)]
+            next_group_observations = []
             next_statuses = (
                 self.steps[step_index + 1].group_status
                 if not is_last_step else experience.group_status
@@ -151,20 +139,15 @@ class NativePocaTrajectory(NamedTuple):
                 next_continuous.append(status.action.continuous)
                 next_discrete.append(status.action.discrete)
                 if not is_last_step:
-                    for index, teammate_observation in enumerate(status.obs):
-                        next_group_observations[index].append(teammate_observation)
+                    next_group_observations.append(status.obs)
             if is_last_step:
                 for teammate in self.next_group_obs:
-                    for index, teammate_observation in enumerate(teammate):
-                        next_group_observations[index].append(teammate_observation)
+                    next_group_observations.append(teammate)
             group_next_continuous_field.append(next_continuous)
             group_next_discrete_field.append(next_discrete)
 
-            for index in range(observation_count):
-                group_observation_fields[index].append(group_observations[index])
-                next_group_observation_fields[index].append(
-                    next_group_observations[index]
-                )
+            group_observation_field.append(group_observations)
+            next_group_observation_field.append(next_group_observations)
 
             if experience.memory is not None:
                 if memory_field is None:
