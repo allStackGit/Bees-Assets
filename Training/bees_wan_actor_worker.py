@@ -3118,8 +3118,10 @@ def run_local_inference_owner(directory: Path) -> int:
             # Launch finished host plans first, then admit already waiting
             # requests before freezing more cohorts. This is not a timed
             # gather: an empty queue immediately starts preparation below.
+            queued_requests,queued_agents=work_population()
             can_admit=(not overflow and carried_item is None and not pending_empty()
-                       and bool(work) and preparation_available())
+                       and bool(work) and preparation_available()
+                       and queued_requests<64 and queued_agents<wave_target)
             capture_waiting=dispatch_once(prepare=not can_admit) if (work or preparing or ready) else False
             staged=bool(work or preparing or ready)
             # Prepared host plans own their packed storage, not observation
@@ -3556,8 +3558,11 @@ def run_local_inference_owner(directory: Path) -> int:
             # request keys until every associated device operation retires.
             grouped_keys.update(execution)
             queue_cohorts(execution)
-            if work and preparation_available():
-                dispatch_once()
+            # The next dispatcher pass admits already queued compatible
+            # requests before freezing host plans. Do not freeze this wave
+            # here and then immediately repeat the dispatch scan. The
+            # existing work bounds still force preparation at capacity;
+            # when the input queue is empty, preparation starts at once.
             now = time.monotonic()
             publish_statistics(now,memory_changed=shared_primary or overflow)
             if now - window_start >= 30:
