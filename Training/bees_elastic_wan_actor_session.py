@@ -1929,9 +1929,12 @@ class ElasticActorSession(worker.ActorSession):
         if (self._parallel_supply and not capacity["local_discovery"]
                 and not capacity["granted"] and stable and vram<0.90
                 and not (self._allocation and self._allocation["process_probe"])):
-            from bees_runtime_capacity import broker_supply_is_uncongested
-            if broker_supply_is_uncongested(state):
-                interrupted=capacity["local_pressure_retry"]=="pending"
+            from bees_runtime_capacity import broker_supply_has_capacity, broker_supply_is_uncongested
+            interrupted=capacity["local_pressure_retry"]=="pending"
+            pool_open=broker_supply_is_uncongested(state)
+            legacy_retry=(interrupted and state.get("experience_pool_enabled")!=1
+                          and broker_supply_has_capacity(state) is True)
+            if pool_open or legacy_retry:
                 if (not state.get("capacity_trial_active") and now>=capacity["retry_at"]
                         and (interrupted or now>=capacity["local_recheck_at"])):
                     # A new independent measurement never reuses samples
@@ -1944,7 +1947,7 @@ class ElasticActorSession(worker.ActorSession):
                     if not interrupted:
                         capacity.update(local_axis=None,local_choices={})
                     print("[Bees remote capacity] requalifying independent supply",flush=True)
-                else:
+                elif pool_open:
                     # Uncongested production is not a reason to take the
                     # exclusive learner-wide optimizer lease.
                     return
