@@ -2255,7 +2255,7 @@ def main():
     initial_gpu_route = 0
     gpu_trial={"count":initial_gpu_route,"best_count":initial_gpu_route,"best_rate":None,"best_cost":None,
                "sample":None,"deadline":0.0,"settled":True,"retry_at":0.0,"trial_started":None,
-               "rates":{},"reason":None,"population":None}
+               "rates":{},"reason":None,"population":None,"objective":"optimizer"}
     local_workers=[]
     adaptive_targets=[]
     local_arenas_per_process=1
@@ -3236,7 +3236,7 @@ def main():
                 and (not overflow_slots or primary is not None and primary<0.85)
                 and (not share or secondary is not None and secondary<0.95))
 
-    def adapt_gpu_placement():
+    def adapt_gpu_placement(topology=None):
         # Coordinate with the population search: never attribute a simultaneous
         # Unity resize to a change in GPU placement.
         if overflow_route is None:
@@ -3268,11 +3268,21 @@ def main():
         if state["settled"]:
             if now<state["retry_at"]:
                 return
-            state.update(settled=False,sample=None,trial_started=now,probe_started=None,
+            objective=("local_supply" if topology is not None and topology[3]
+                       and decode_gpu_route(state["count"])[0]==0 else "optimizer")
+            state.update(settled=False,sample=None,trial_started=now,probe_started=None,objective=objective,
                          deadline=now+30,population=population,best_count=state["count"],best_rate=None,best_cost=None,
                          rates={},reason=None,pending_routes=[],probe_delay=0)
         if state["population"] is None:
             state["population"]=population
+        if state["objective"]=="local_supply" and (topology is None or not topology[3]):
+            if topology is not None:
+                route(state["best_count"],"central supply pressure during inference placement")
+                state.update(settled=True,rates={},best_rate=None,best_cost=None,
+                             objective="optimizer",retry_at=now+30,probe_started=None)
+            else:
+                state["sample"]=None
+            return
         if now<state["deadline"]:
             return
         if state["trial_started"] is None:
@@ -3287,6 +3297,7 @@ def main():
                          probe_started=None,reason="insufficient completed optimizer evidence")
             adaptive_state["retry_at"]=max(adaptive_state["retry_at"],now+delay)
             return
+        supply_only=state["objective"]=="local_supply"
         ppo=progress._live_sample("ppo-live")
         if ppo is None or ppo["sampled_monotonic"]<=state["deadline"]:
             return
@@ -3320,13 +3331,19 @@ def main():
                     return
         except (OSError,ValueError,KeyError,TypeError):
             return
+        local=None
+        if supply_only:
+            local=density_sample(topology)
+            if local is None:
+                state["sample"]=None
+                return
         sample=(ppo["sampled_monotonic"],ppo["updates"],
                 ppo["total_minibatches"],ppo["total_seconds"],
                 ppo.get("total_secondary_minibatches",0),
                 ppo.get("total_secondary_attempts",0),
                 ppo.get("total_secondary_rows",0),
                 ppo["total_buffer_experiences"],accepted,stamp,
-                overflow_agents,overflow_refusals)
+                overflow_agents,overflow_refusals,local)
         if state["sample"] is None:
             state["sample"]=sample
             state["trial_started"]=now
@@ -3338,7 +3355,7 @@ def main():
         candidate=(state["best_rate"] is not None and state["best_rate"]>0
                    and state["count"] not in state["rates"])
         updates=sample[1]-previous[1]
-        if elapsed<(45 if candidate else 120) or updates<(2 if candidate else 5):
+        if not supply_only and (elapsed<(45 if candidate else 120) or updates<(2 if candidate else 5)):
             return
         minibatches=sample[2]-previous[2]
         busy=sample[3]-previous[3]
@@ -3347,18 +3364,34 @@ def main():
         supplied=sample[8]-previous[8]
         overflow_rows=sample[10]-previous[10]
         refusals=sample[11]-previous[11]
-        if (minibatches<=0 or busy<=0 or rows<=0 or supply_elapsed<=0
-                or min(supplied,overflow_rows,refusals)<0):
+        if min(overflow_rows,refusals)<0:
             state["sample"]=sample
             return
-        completed_rate=minibatches/elapsed
-        supply_rate=supplied/supply_elapsed
-        rate=min(completed_rate,supply_rate*minibatches/rows)
-        if candidate:
-            reference=state["best_rate"]
-            if not (supply_elapsed>=45 and rate<reference*(1-EARLY_LOSS)) and (elapsed<120 or updates<4):
+        if supply_only:
+            old=previous[12]
+            elapsed=(local[0]-old[0])/1000
+            deltas=[(a-c,b-d) for (a,b),(c,d) in zip(local[1],old[1])]
+            if elapsed<0 or any(min(pair)<0 for pair in deltas):
+                state["sample"]=sample
                 return
-        cost=busy/minibatches
+            if elapsed<120:
+                return
+            rate=min(sum(a for a,b in deltas),sum(b for a,b in deltas))/elapsed
+            supply_rate=rate
+            completed_rate=minibatches/max(sample[0]-previous[0],1e-9)
+            cost=busy/minibatches if minibatches>0 else 0.0
+        else:
+            if (minibatches<=0 or busy<=0 or rows<=0 or supply_elapsed<=0 or supplied<0):
+                state["sample"]=sample
+                return
+            completed_rate=minibatches/elapsed
+            supply_rate=supplied/supply_elapsed
+            rate=min(completed_rate,supply_rate*minibatches/rows)
+            if candidate:
+                reference=state["best_rate"]
+                if not (supply_elapsed>=45 and rate<reference*(1-EARLY_LOSS)) and (elapsed<120 or updates<4):
+                    return
+            cost=busy/minibatches
         state["sample"]=None
         dual_batches=sample[4]-previous[4]
         attempts=sample[5]-previous[5]
@@ -3366,7 +3399,7 @@ def main():
         executed=(not requested_share or dual_batches>0) and (not overflow_count or overflow_rows>0)
         log(f"[Bees GPU placement] secondary_ppo_percent={requested_share} "
               f"overflow_request_slots={overflow_count}/{collectors} completed_minibatches_per_second={completed_rate:.2f} "
-              f"sustainable_minibatches_per_second={rate:.2f} fresh_experience_sps={supply_rate:.2f} "
+              f"objective={state['objective']} objective_rate={rate:.2f} fresh_experience_sps={supply_rate:.2f} "
               f"ppo_seconds_per_minibatch={cost:.6f} leased_vram={ratio:.1%} "
               f"secondary_minibatches={dual_batches}/{minibatches} "
               f"overflow_agents={overflow_rows} overflow_refusals={refusals}",flush=True)
@@ -3376,7 +3409,8 @@ def main():
             "secondary_share":requested_share,"overflow_request_slots":overflow_count,"overflow_request_slots_total":collectors,
             "secondary_minibatches":dual_batches,"secondary_attempts":attempts,
             "secondary_rows":dual_rows,"overflow_agents":overflow_rows,
-            "overflow_refusals":refusals,"fresh_experience_sps":supply_rate}
+            "overflow_refusals":refusals,"fresh_experience_sps":supply_rate,
+            "objective":state["objective"]}
         eligible=[n for n,row in state["rates"].items()
                   if gpu_route_memory_safe(n,ratios)
                   and (not row["secondary_share"] or row["secondary_minibatches"]>0)
@@ -3406,18 +3440,23 @@ def main():
             state["probe_delay"]=max(state["probe_delay"],delay)
         else:
             best_count=incumbent
-            # At the dedicated baseline, measure both borrowing directions.
-            # Else compare the adjacent shares/counts within the same family.
-            share,slots=decode_gpu_route(best_count)
-            # With spare learner capacity, qualify borrowing inference
-            # first; if the reservoir is growing, qualify extra PPO first.
-            from bees_runtime_capacity import broker_supply_is_uncongested
-            initial_neighbors=(1,gpu_route_width) if broker_supply_is_uncongested(status) else (gpu_route_width,1)
-            neighbors=(initial_neighbors if best_count==0 else
-                       (best_count+gpu_route_width,best_count-gpu_route_width)
-                       if share else (best_count+1,best_count-1))
-            state["pending_routes"]=[n for n in neighbors if gpu_route_memory_safe(n,ratios)]
             state["probe_delay"]=0
+        # Follow improving neighbors. Only compare inference placements
+        # under the local-supply objective; measure PPO shares separately
+        # when the learner is supply-saturated.
+        share,slots=decode_gpu_route(best_count)
+        from bees_runtime_capacity import broker_supply_is_uncongested
+        initial_neighbors=((1,) if supply_only else
+                           (1,gpu_route_width) if broker_supply_is_uncongested(status)
+                           else (gpu_route_width,1))
+        neighbors=(initial_neighbors if best_count==0 else
+                   (best_count+gpu_route_width,best_count-gpu_route_width)
+                   if share else (best_count+1,best_count-1))
+        for n in neighbors:
+            if (n not in state["rates"] and n not in state["pending_routes"]
+                    and gpu_route_memory_safe(n,ratios)
+                    and (not supply_only or decode_gpu_route(n)[0]==0)):
+                state["pending_routes"].append(n)
         best=state["rates"][best_count]
         state.update(best_count=best_count,best_rate=best["rate"],best_cost=best["cost"])
         while state["pending_routes"]:
@@ -3426,7 +3465,7 @@ def main():
                 state["probe_started"]=now
                 route(following,"measure one neighboring GPU placement")
                 return
-        delay=state["probe_delay"] or 1800
+        delay=state["probe_delay"] or 300
         if state["count"]!=best_count:
             route(best_count,"retain qualified GPU placement")
         state.update(settled=True,retry_at=now+delay+300,probe_started=None,
@@ -3740,7 +3779,8 @@ def main():
             same_stage=adaptive_state["curriculum_stage"]==stage
             keep_supply=(same_stage and supply_open and adaptive_state["supply_qualified"]
                          and adaptive_state["settled"] and adaptive_state["planned_targets"] is None
-                         and adaptive_state["measured_route"]==gpu_trial["best_count"])
+                         and (adaptive_state["measured_route"]==gpu_trial["best_count"]
+                              or (gpu_trial["objective"]=="local_supply" and not gpu_trial["settled"])))
             if keep_supply:
                 # Remote-only changes invalidate coupled GPU evidence, not
                 # the local supply optimum at the same workload and route.
@@ -3756,15 +3796,18 @@ def main():
                     measured_route=gpu_trial["count"],reason=None,
                     bootstrap_sample=None,bootstrap_rates={},bootstrap_rate_windows={},bootstrap_finished=False)
                 adaptive_state.pop("bootstrap_backlog_at",None)
-            if (overflow_route is not None and not gpu_trial["settled"]
-                    and gpu_trial["best_count"]!=gpu_trial["count"]
-                    and gpu_route_memory_safe(gpu_trial["best_count"],gpu_route_memory())):
-                set_gpu_route(gpu_trial["best_count"],"restore GPU incumbent after context change")
-                adaptive_state["measured_route"]=gpu_trial["count"]
-            gpu_trial.update(settled=True,best_count=gpu_trial["count"],probe_started=None,
-                best_rate=None,best_cost=None,rates={},sample=None,
-                retry_at=now+60 if known else 0.0,
-                population=None,reason=None)
+            preserve_gpu=(keep_supply and gpu_trial["objective"]=="local_supply"
+                          and gpu_trial["population"]==adaptive_state["best_count"])
+            if not preserve_gpu:
+                if (overflow_route is not None and not gpu_trial["settled"]
+                        and gpu_trial["best_count"]!=gpu_trial["count"]
+                        and gpu_route_memory_safe(gpu_trial["best_count"],gpu_route_memory())):
+                    set_gpu_route(gpu_trial["best_count"],"restore GPU incumbent after context change")
+                    adaptive_state["measured_route"]=gpu_trial["count"]
+                gpu_trial.update(settled=True,best_count=gpu_trial["count"],probe_started=None,
+                    best_rate=None,best_cost=None,rates={},sample=None,
+                    retry_at=now+60 if known else 0.0,
+                    population=None,reason=None)
         # Safety remains independent of which optimization phase currently
         # owns the trial. A RAM contraction invalidates a GPU comparison.
         if adaptive_state["settled"] and adaptive_state["planned_targets"] is None:
@@ -3781,7 +3824,7 @@ def main():
         # Check learner VRAM even during the environment phase.
         if overflow_route is not None and gpu_trial["count"]:
             if not gpu_route_memory_safe(gpu_trial["count"],gpu_route_memory()):
-                adapt_gpu_placement()
+                adapt_gpu_placement(topology)
         # A qualified supply-only population is not an optimizer optimum.
         # Do not wait for its periodic retry when sustained congestion appears.
         if (adaptive_state["supply_qualified"] and pool_enabled and not supply_open
@@ -3855,7 +3898,7 @@ def main():
             return
         if (adaptive_state["settled"] and adaptive_state["planned_targets"] is None
                 and now>=adaptive_state["deadline"]):
-            adapt_gpu_placement()
+            adapt_gpu_placement(topology)
         if (adaptive_state["settled"] and adaptive_state["planned_targets"] is None
                 and (overflow_route is None or gpu_trial["settled"])
                 and adaptive_state["measured_route"]==gpu_trial["best_count"]
@@ -4126,7 +4169,8 @@ def main():
                  "settled":gpu_trial["settled"],"route":gpu_trial["count"],
                  "secondary_share":share,"overflow_request_slots":overflow_count,"overflow_request_slots_total":collectors,
                  "best":gpu_trial["best_count"],"population":gpu_trial["population"],
-                 "rates":gpu_trial["rates"],"reason":gpu_trial["reason"]}
+                 "rates":gpu_trial["rates"],"reason":gpu_trial["reason"],
+                 "objective":gpu_trial["objective"]}
             settled=bool(density_trial["phase"] is None and environment["settled"] and not environment["transitioning"] and
                 environment["target"]==environment["best"] and now>=adaptive_state["deadline"] and
                 (not gpu["enabled"] or (gpu["settled"] and gpu["route"]==gpu["best"] and
