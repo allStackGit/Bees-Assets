@@ -77,7 +77,14 @@ class NativePocaRound:
         if not self.should_still_train:
             return
         memory = self.trainer_settings.network_settings.memory
-        sequence_length = memory.sequence_length if memory is not None else 1
+        if memory is None:
+            fields = list(trajectory_buffer.keys())
+            if not trajectory_buffer.check_length(fields):
+                raise ValueError("native POCA trajectory fields have unequal lengths")
+            for key in fields:
+                self.update_buffer[key].extend(trajectory_buffer[key])
+            return
+        sequence_length = memory.sequence_length
         trajectory_buffer.resequence_and_append(
             self.update_buffer, training_length=sequence_length,
         )
