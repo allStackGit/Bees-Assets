@@ -2121,7 +2121,10 @@ def _complete_poca_trajectory(
         )
         trainer.collected_rewards[name][agent_id] += np.sum(evaluate_result)
 
-    tmp_advantages = []
+    # Accumulate the reward-signal mean in one float32 row instead of stacking
+    # one full trajectory-sized array per signal.
+    global_advantages = None
+    advantage_count = 0
     for name in trainer.optimizer.reward_signals:
         local_rewards = np.asarray(
             agent_buffer_trajectory[
@@ -2153,11 +2156,27 @@ def _complete_poca_trajectory(
         agent_buffer_trajectory[RewardSignalUtil.advantage_key(name)].set(
             local_advantage
         )
-        tmp_advantages.append(local_advantage)
+        if global_advantages is None:
+            global_advantages = np.array(
+                local_advantage,
+                dtype=np.float32,
+                copy=True,
+            )
+        else:
+            np.add(
+                global_advantages,
+                local_advantage,
+                out=global_advantages,
+                casting="unsafe",
+            )
+        advantage_count += 1
 
-    global_advantages = list(
-        np.mean(np.asarray(tmp_advantages, dtype=np.float32), axis=0)
+    np.divide(
+        global_advantages,
+        np.float32(advantage_count),
+        out=global_advantages,
     )
+    global_advantages = list(global_advantages)
     agent_buffer_trajectory[BufferKey.ADVANTAGES].set(global_advantages)
     trainer._append_to_update_buffer(agent_buffer_trajectory)
 
