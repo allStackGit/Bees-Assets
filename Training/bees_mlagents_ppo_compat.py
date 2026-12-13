@@ -2983,7 +2983,7 @@ def _build_poca_update_tensor_cache(optimizer, buffer):
 
     def release_source_field(key):
         nonlocal released_source_fields
-        if key != BufferKey.MASKS and key in buffer:
+        if key in buffer:
             del buffer[key]
             released_source_fields += 1
 
@@ -3149,7 +3149,6 @@ def _poca_release_cached_update_buffer_fields(buffer, cache) -> int:
     if cache is None:
         return 0
 
-    from mlagents.trainers.buffer import BufferKey
     from mlagents.trainers.trajectory import GroupObsUtil
 
     group_observations = cache.get("groupmate_obs")
@@ -3164,20 +3163,12 @@ def _poca_release_cached_update_buffer_fields(buffer, cache) -> int:
     else:
         return 0
 
-    # ML-Agents 1.1.0 derives num_experiences from the first field. Keep masks
-    # as a compact row-count anchor; ragged group fields stay live because the
-    # cache borrows them. Every other field has been materialized into tensors
-    # and the cached optimizer never reads its source after this boundary.
-    retained.add(BufferKey.MASKS)
-    experience_count = int(buffer.num_experiences)
-    retained_fields = [
-        (key, buffer[key])
+    # The cache owns the original row count. Only ragged group fields remain
+    # borrowed; a packed cache needs no source AgentBuffer fields at all.
+    experience_count = int(cache["size"])
+    if any(
+        key not in buffer or len(buffer[key]) != experience_count
         for key in retained
-        if key in buffer
-    ]
-    if (
-        not retained_fields
-        or any(len(field) != experience_count for _, field in retained_fields)
     ):
         return 0
 
