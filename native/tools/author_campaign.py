@@ -50,6 +50,7 @@ from native_campaign_catalog import (
     load_pluto_pushback_wave,
     load_pluto_bluer_pastures_contract,
     load_neptune_pressing_forward_wave,
+    load_neptune_production_wave_types,
     load_titania_beenoculars_waves,
 )
 
@@ -261,18 +262,10 @@ def titania_beenoculars_waves_match_source(scene: dict, level: dict) -> bool:
     # Unity AddTitania2BeeWave routes every selected squad separately.
     # Compare the ordered per-timer ship classes while preserving the
     # original independent physical squad identities.
-    # These six extra arrivals belong to the native campaign's per-hull
-    # staging cadence. The original timer waves and their ship classes come
-    # directly from the checked-in Titania II mission method below.
-    expected = {
-        15: [15], 20: [21], 25: [14], 30: [16],
-        75: [15, 21], 135: [14, 22],
-        225: [16, 15], 315: [21, 22],
-        390: [16, 15], 405: [14, 22],
-    }
     opening_source_types, source_timed_waves, source_survival_durations = \
         load_titania_beenoculars_waves()
-    expected.update(source_timed_waves)
+    expected = {second: list(types)
+                for second, types in source_timed_waves.items()}
     waves = level.get("reinforcements")
     if not isinstance(waves, list):
         return False
@@ -293,8 +286,10 @@ def titania_beenoculars_waves_match_source(scene: dict, level: dict) -> bool:
         delay = wave.get("after_seconds")
         if type(delay) not in (float, int) or not 0 < delay < float("inf"):
             return False
-        second = round(delay)
-        if second not in expected or abs(delay - second) > 0.0001:
+        second = 0 if abs(delay - 0.1) <= 0.0001 else round(delay)
+        if (second != 0 and second not in expected) or (
+                second == 0 and abs(delay - 0.1) > 0.0001) or (
+                second != 0 and abs(delay - second) > 0.0001):
             return False
         for point in ("spawn", "entry"):
             coords = wave.get(point)
@@ -322,38 +317,21 @@ def titania_beenoculars_waves_match_source(scene: dict, level: dict) -> bool:
         if types is None:
             return False
         by_second.setdefault(second, []).extend(types)
-    # The opening four real Bee squads enter before the survival clock
-    # starts, so they must not masquerade as delayed waves or disappear
-    # from the authored physical Level.
-    opening_ids = [squad["item_id"] for squad in scene.get("squads", [])
-                   if isinstance(squad, dict) and
-                   squad.get("side") == scene.get("bee_side") and
-                   ("squad_item_ids", squad.get("item_id")) not in reserved_squads and
-                   squad_members(squad)]
-    opening_types = source_wave_types(
-        {"squad_item_ids": opening_ids}, squads, ships, scene.get("bee_side"),
-        {squad.get("saved_squad_id"): squad
-         for squad in scene.get("saved_squad_roster", [])
-         if isinstance(squad, dict)},
-    )
-    return (opening_types is not None and
-            len(opening_types) == len(set(opening_types)) and
-            set(opening_types).issubset(set(opening_source_types)) and
+    # Unity schedules its four opening SavedSquads as immediate off-map
+    # reinforcement callbacks before starting the survival clock.
+    opening_types = by_second.pop(0, [])
+    return (opening_types == list(opening_source_types) and
             all(source_types_in_order(by_second.get(second, []), types)
-                for second, types in expected.items()))
+                for second, types in expected.items()) and
+            set(by_second) == set(expected))
 
 
 def neptune_production_waves_match_source(scene: dict, level: dict) -> bool:
-    """The original mining mission's real 120/240/360/480s waves, then 60s.
-
-    A timer with no remaining saved enemy squad still emits the source
-    announcement. Timed physical arrivals must be source squads deployed
-    through the one CombatWorld, never generated stand-ins.
-    """
+    """Validate source-timed arrivals against the actual saved HiveMind fleet."""
     waves = level.get("reinforcements")
     homes = scene.get("starting_positions")
     ai_side = scene.get("bee_side")
-    if (not isinstance(waves, list) or not waves or
+    if (not isinstance(waves, list) or len(waves) < 4 or
             not isinstance(homes, list) or len(homes) != 2 or
             ai_side not in (1, 2)):
         return False
@@ -361,71 +339,56 @@ def neptune_production_waves_match_source(scene: dict, level: dict) -> bool:
     if isinstance(home, dict):
         home = [home.get("x"), home.get("y")]
     if (not isinstance(home, list) or len(home) != 2 or
-            any(type(x) not in (int, float) for x in home)):
+            any(type(value) not in (int, float) for value in home)):
         return False
     spawn = [home[0] + 100, home[1]]
-    source_squads = {
-        squad["item_id"]: squad for squad in scene.get("squads", [])
-        if isinstance(squad, dict) and type(squad.get("item_id")) is int
-    }
-    source_ships = {
-        ship["entity_id"]: ship for ship in scene.get("ships", [])
-        if isinstance(ship, dict) and type(ship.get("entity_id")) is int
-    }
-    by_second = {}
-    for wave in waves:
-        if (not isinstance(wave, dict) or
-                set(wave) - {"after_seconds", "squad_item_ids", "saved_squad_ids", "spawn", "entry"} or
+    source_squads = {squad.get("item_id"): squad
+                     for squad in scene.get("squads", [])
+                     if isinstance(squad, dict)}
+    source_ships = {ship.get("entity_id"): ship
+                    for ship in scene.get("ships", [])
+                    if isinstance(ship, dict)}
+    source_roster = {row.get("saved_squad_id"): row
+                     for row in scene.get("saved_squad_roster", [])
+                     if isinstance(row, dict)}
+    allowed_types = set(load_neptune_production_wave_types())
+    opening = ([14, 14, 15, 15], [14, 21, 15, 15],
+               [14, 21, 21, 15, 15, 22, 22, 22],
+               [14, 21, 21, 15, 15, 22, 22, 22, 16, 16])
+    selected, times = set(), []
+    for index, wave in enumerate(waves):
+        if (not isinstance(wave, dict) or set(wave) - {
+                "after_seconds", "squad_item_ids", "saved_squad_ids",
+                "spawn", "entry", "repeat_after_seconds"} or
                 type(wave.get("after_seconds")) not in (int, float) or
-                not 0 < wave["after_seconds"] < float("inf") or
                 not same_point(wave.get("spawn"), spawn) or
                 not same_point(wave.get("entry"), home)):
             return False
-        second = round(wave["after_seconds"])
-        if abs(wave["after_seconds"] - second) > 0.0001:
+        when = wave["after_seconds"]
+        due = 120 * (index + 1) if index < 4 else 480 + 60 * (index - 3)
+        if abs(when - due) > 0.0001:
             return False
         types = source_wave_types(
-            wave, source_squads, source_ships, ai_side,
-            {squad.get("saved_squad_id"): squad
-             for squad in scene.get("saved_squad_roster", [])
-             if isinstance(squad, dict)},
+            wave, source_squads, source_ships, ai_side, source_roster,
         )
-        if types is None:
+        ids = selected_wave_ids(wave)
+        if (types is None or ids is None or
+                any(type(saved_id) is not int or saved_id <= 0 or saved_id in selected
+                    for saved_id in ids) or
+                any(ship_type not in allowed_types for ship_type in types)):
             return False
-        by_second.setdefault(second, []).extend(types)
-    times = sorted(by_second)
-    if len(times) < 4:
-        return False
-    initial = (
-        [14, 14, 15, 15],
-        [14, 21, 15, 15],
-        [14, 21, 21, 15, 15, 22, 22, 22],
-        [14, 21, 21, 15, 15, 22, 22, 22, 16, 16],
-    )
-    base_late = [14, 21, 21, 15, 15, 22, 22, 22, 16, 16]
-    late_extra = [21, 21, 15, 22, 22, 16, 16]
-    for index, when in enumerate(times):
-        due = 120 * (index + 1) if index < 4 else 480 + 60 * (index - 3)
-        if when != due:
+        selected.update(ids)
+        if index < 4 and not source_types_in_order(types, opening[index]):
             return False
-        actual = by_second[when]
-        # The original repeated timer still calls its dialogue when
-        # CurrentShips has no matching unused SavedSquad. These
-        # physical-empty arrivals need no escalating class template.
-        if not actual:
-            continue
-        if index == 3:
-            # At 480 seconds Unity prefixes all surviving veteran squads,
-            # then asks for its ordinary escalating formation.
-            if any(source_types_in_order(actual[start:], initial[3])
-                   for start in range(len(actual) + 1)):
-                continue
+        repeat = wave.get("repeat_after_seconds")
+        if repeat is not None:
+            if (index != len(waves) - 1 or types or
+                    type(repeat) not in (int, float) or repeat != 60):
+                return False
+        elif index == len(waves) - 1 and not types:
             return False
-        required = (initial[index] if index < 3 else
-                    base_late + late_extra * (index - 4))
-        if not source_types_in_order(actual, required):
-            return False
-    return True
+        times.append(when)
+    return len(set(times)) == len(times)
 
 
 def trained_opponent(run_path: Path, run: dict, scene_path: Path,
@@ -675,6 +638,9 @@ def input_mission(run_path: Path, player_side: int,
             campaign_profile and source_mission_id in {1, 2, 3, 4, 9, 10, 11} and
             scene.get("activate_hivemind") is False
         )
+        campaign_scripted_objectives = (
+            campaign_profile and source_mission_id == 8
+        )
         # A genuine schema-35 Unity physical snapshot already contains
         # the original Squad.IsHiveMindControlled, Squad.IsImmobile and
         # OpponentId values. The canonical Rust importer binds these exact
@@ -692,16 +658,8 @@ def input_mission(run_path: Path, player_side: int,
                 any(isinstance(ship.get("policy"), dict)
                     for ship in scene["ships"])):
             raise ValueError(
-                "campaign HiveMind mission requires a fresh real native source-command Game "
-                f"(native_schema={scene.get('native_game_schema')}, "
-                f"legacy_physical={legacy_physical}, "
-                f"profile={campaign_profile}, "
-                f"hivemind_config={isinstance(hivemind, dict)}, "
-                f"activation={scene.get('activate_hivemind')}, "
-                f"source_mission_id={source_mission_id}, "
-                f"profile_prelude={campaign_profile_prelude}, "
-                f"scene_squads={isinstance(scene.get('squads'), list)}, "
-                f"scene_ships={isinstance(scene.get('ships'), list)})"
+                "campaign HiveMind mission requires a fresh real native "
+                "source-command Game"
             )
         player_owned, remote_owned = 0, 0
         if campaign_profile:
@@ -715,16 +673,38 @@ def input_mission(run_path: Path, player_side: int,
                 side = squad.get("side")
                 if side == player_side and squad.get("user_controlled") is True:
                     player_owned += 1
+                elif (side == player_side and
+                      campaign_profile_prelude and
+                      squad.get("user_controlled") is False):
+                    # Unity prelude scripts may stage player-faction squads
+                    # under the level's scripted owner until its control gate
+                    # opens. They remain on the source faction and are not
+                    # transferred to the remote HiveMind profile.
+                    continue
+                elif (side == player_side and campaign_scripted_objectives and
+                      squad.get("user_controlled") is False and
+                      squad.get("can_accept_input") is False and
+                      squad.get("saved_squad_id") in (None, 0) and
+                      len(squad_members(squad)) == 1 and
+                      any(ship.get("entity_id") == squad_members(squad)[0] and
+                          ship.get("ship_type") == 23 and
+                          ship.get("persistent_fleet") is False and
+                          ship.get("user_controlled") is False
+                          for ship in scene.get("ships", []))):
+                    # Titania II's HumanTarget is an allied objective, not a
+                    # HiveMind squad or a career-owned player squad.
+                    continue
                 elif side == 3 - player_side and squad.get("user_controlled") is not True:
                     remote_owned += 1
                 else:
-                    raise ValueError("portable HiveMind campaign has invalid player-side squad ownership")
-            if player_owned == 0 or (remote_owned == 0 and not campaign_profile_prelude):
+                    raise ValueError(
+                        "portable HiveMind campaign has invalid source squad ownership "
+                        f"(mission_id={source_mission_id}, squad={squad.get('item_id')}, "
+                        f"side={side}, user_controlled={squad.get('user_controlled')})"
+                    )
+            if player_owned == 0:
                 raise ValueError(
-                    "portable HiveMind campaign needs player squads and, outside a "
-                    "source-authored prelude, opponent squads "
-                    f"(mission_id={source_mission_id}, player={player_owned}, "
-                    f"opponent={remote_owned}, sides={sorted({squad.get('side') for squad in scene['squads']})})"
+                    "portable HiveMind campaign needs source-owned player squads"
                 )
         else:
             opponent_ids = set()
@@ -1485,15 +1465,7 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                 raise ValueError(
                     "Pluto Reinforcements requires four original player "
                     "squads, inactive initial HiveMind, and the authentic "
-                    "Honeybee/Hornet wave after the Scout-selection tutorial "
-                    f"(mission_id={run.get('source_campaign_mission_id')}, "
-                    f"activation={scene.get('activate_hivemind')}, "
-                    f"profile_ready={source_campaign_hivemind_ready(run)}, "
-                    f"first_id={first_id}, composition={composition}, "
-                    f"combat_waves={len(combat)}, honeybees_and_hornets={honeybees_and_hornets}, "
-                    f"authored_entry={authored_entry}, source_spawn={source_spawn}, "
-                    f"wave_spawn={combat[0].get('spawn') if combat else None}, "
-                    f"wave_entry={combat[0].get('entry') if combat else None}, home={home})"
+                    "Honeybee/Hornet wave after the Scout-selection tutorial"
                 )
             level["campaign_dialogue"] = {
                 "pluto_reinforcements": {
@@ -1516,7 +1488,7 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                     not isinstance(objective, dict) or
                     objective.get("defending_side") != args.player_side or
                     type(duration) not in (int, float) or
-                    duration not in source_survival_durations or
+                    duration not in titania_survival_durations or
                     not isinstance(target, dict) or
                     target.get("ship_type") != 23 or
                     target.get("side") != args.player_side or
@@ -1530,7 +1502,7 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                 raise ValueError(
                     "Titania Beenoculars requires the real HumanTarget base, "
                     "a 330/480 second survival route and all original "
-                    "physical 15–405 second Bee counterattack waves"
+                    "physical 60–375 second Bee counterattack waves"
                 )
             level["campaign_dialogue"] = {
                 "titania_beenoculars": {
@@ -1574,20 +1546,54 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                 load_titania_minesweeper_reinforcement_wave()
             exit_center, exit_half_extents, activation_radius = \
                 load_titania_minesweeper_exit_contract()
-            wave = waves[0] if isinstance(waves, list) and len(waves) == 1 else None
-            valid_wave = (
-                isinstance(wave, dict) and
-                type(wave.get("after_seconds")) in (int, float) and
-                abs(wave["after_seconds"] - source_due) <= 0.0001 and
-                same_point(wave.get("spawn"), source_spawn) and
-                same_point(wave.get("entry"), source_entry) and
-                source_types_in_order(source_wave_types(
-                    wave, source_squads, source_ships, 3 - args.player_side,
-                    {squad.get("saved_squad_id"): squad
-                     for squad in scene.get("saved_squad_roster", [])
-                     if isinstance(squad, dict)},
-                ), source_types)
+            roster = {squad.get("saved_squad_id"): squad
+                      for squad in scene.get("saved_squad_roster", [])
+                      if isinstance(squad, dict)}
+            patrol_types = [15] * 4 + [21] * 7 + [15] * 4 + [16] * 2
+            patrol_positions = (
+                [([-150, -150], [-150, -150])] * 4 +
+                [([-150, 150], [-150, 150])] * 3 +
+                [([100, 110], [100, 110])] * 4 +
+                [([100, 110], [100, 110])] * 4 +
+                [([205, -35], [205, -35])] * 2
             )
+            valid_wave = isinstance(waves, list) and len(waves) == 18
+            selected_wave_ids_seen = set()
+            if valid_wave:
+                for index, wave in enumerate(waves):
+                    if not isinstance(wave, dict):
+                        valid_wave = False
+                        break
+                    ids = selected_wave_ids(wave)
+                    actual_types = source_wave_types(
+                        wave, source_squads, source_ships,
+                        3 - args.player_side, roster,
+                    )
+                    if (ids is None or actual_types is None or
+                            any(saved_id in selected_wave_ids_seen for saved_id in ids)):
+                        valid_wave = False
+                        break
+                    selected_wave_ids_seen.update(ids)
+                    if index < 17:
+                        spawn, entry = patrol_positions[index]
+                        valid_wave = (
+                            type(wave.get("after_seconds")) in (int, float) and
+                            abs(wave["after_seconds"] - 0.1) <= 0.0001 and
+                            same_point(wave.get("spawn"), spawn) and
+                            same_point(wave.get("entry"), entry) and
+                            len(ids) == 1 and actual_types == [patrol_types[index]]
+                        )
+                    else:
+                        valid_wave = (
+                            type(wave.get("after_seconds")) in (int, float) and
+                            abs(wave["after_seconds"] - source_due) <= 0.0001 and
+                            same_point(wave.get("spawn"), source_spawn) and
+                            same_point(wave.get("entry"), source_entry) and
+                            len(ids) == len(source_types) and
+                            actual_types == list(source_types)
+                        )
+                    if not valid_wave:
+                        break
             if (scene.get("native_game_schema") != 1 or
                     scene.get("human_side") != args.player_side or
                     not isinstance(zone, dict) or
@@ -1622,35 +1628,38 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                 if isinstance(ship, dict) and type(ship.get("entity_id")) is int
             }
             opponent = 3 - args.player_side
-            source_groups = []
-            for squad in scene.get("squads", []):
-                if not isinstance(squad, dict) or squad.get("side") != opponent:
-                    continue
-                members = squad_members(squad)
-                types = {physical.get(ship_id, {}).get("ship_type")
-                         for ship_id in members}
-                # CurrentShips.GetSquadByComposition(..., true, true)
-                # prefers the exact requested size, but may choose ANY
-                # nonempty smaller or larger homogeneous SavedSquad when
-                # veterans have changed since the preceding battle.
-                source_groups.append(next(iter(types))
-                                     if len(types) == 1 and 1 <= len(members) <= 10
-                                     else None)
+            roster = {row.get("saved_squad_id"): row
+                      for row in scene.get("saved_squad_roster", [])
+                      if isinstance(row, dict)}
+            source_wave = level.get("reinforcements") or []
+            wave = source_wave[0] if len(source_wave) == 1 else None
+            source_groups = source_wave_types(
+                wave, {squad.get("item_id"): squad
+                       for squad in scene.get("squads", [])
+                       if isinstance(squad, dict)},
+                physical, opponent, roster,
+            ) if isinstance(wave, dict) else None
             authentic_wave = load_pluto_pushback_wave()
+            source_prelude = (
+                run.get("source_campaign_mission_id") == 2 and
+                scene.get("activate_hivemind") is False and
+                run.get("campaign_hivemind_profile") is True
+            )
             if (scene.get("native_game_schema") != 1 or
                     scene.get("human_side") != args.player_side or
-                    scene.get("activate_hivemind") is not True or
+                    (scene.get("activate_hivemind") is not True and not source_prelude) or
                     not source_campaign_hivemind_ready(run) or
                     not source_groups or
                     not source_types_in_order(source_groups, authentic_wave) or
+                    not isinstance(wave, dict) or
+                    wave.get("on_campaign_cue") != "pluto_pushback_combat_ready" or
                     level.get("campaign_dialogue") is not None or
-                    level.get("reinforcements") not in (None, []) or
                     any(level.get(name) is not None for name in (
                         "survival", "demolition", "escort", "extraction", "groups"
                     ))):
                 raise ValueError(
-                    "Pluto Pushback requires the original deployed five-squad "
-                    "Bee wave, live HiveMind authority and ordinary elimination"
+                    "Pluto Pushback requires the original five-squad source "
+                    "reinforcement wave, profile-owned HiveMind and ordinary elimination"
                 )
             # Launcher resolves officers after persistent fleet restoration.
             level["campaign_dialogue"] = {
@@ -2144,6 +2153,108 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
         per_mission_sources.append(class_prices)
         per_mission_class_contracts.append(class_contracts)
 
+    if args.original_campaign:
+        # Pluto II's actual ending creates three fresh SavedSquads and
+        # assigns its seven source FleetShip awards to them. Derive the
+        # identity frontier and allocations from the next checked-in
+        # campaign save, then publish those exact receipts on Pluto II.
+        reinforcement_index = next((mission_id for mission_id, story in
+                                    mission_stories.items()
+                                    if story == "pluto_reinforcements"), None)
+        if (reinforcement_index is not None and
+                reinforcement_index < len(args.mission) and
+                not any(grant[0] == reinforcement_index
+                        for grant in args.victory_grant) and
+                not any(grant[0] == reinforcement_index
+                        for grant in args.victory_squad)):
+            before_scene, _, before_provenance = input_mission(
+                args.mission[reinforcement_index - 1].resolve(strict=True),
+                args.player_side, "pluto_reinforcements",
+            )
+            after_scene, _, after_provenance = input_mission(
+                args.mission[reinforcement_index].resolve(strict=True),
+                args.player_side, "pluto_pushback",
+            )
+            before = before_provenance["player_fleet_contract"]
+            after = after_provenance["player_fleet_contract"]
+            before_ships = {row[0]: row for row in before["ships"]}
+            after_ships = {row[0]: row for row in after["ships"]}
+            before_squads = dict(before["squads"])
+            after_squads = dict(after["squads"])
+            added_ship_ids = set(after_ships) - set(before_ships)
+            added_squad_ids = set(after_squads) - set(before_squads)
+            expected_awards = story_fleet_awards["pluto_reinforcements"]
+            actual_awards = {}
+            for fleet_id in added_ship_ids:
+                ship_type = after_ships[fleet_id][1]
+                actual_awards[ship_type] = actual_awards.get(ship_type, 0) + 1
+            if (before_ships.keys() - after_ships.keys() or
+                    any(after_ships[fleet_id] != row
+                        for fleet_id, row in before_ships.items()) or
+                    any(after_squads.get(saved_id) != members
+                        for saved_id, members in before_squads.items()) or
+                    actual_awards != expected_awards or
+                    len(added_squad_ids) != 3 or
+                    any(saved_id <= max(before_squads, default=0)
+                        for saved_id in added_squad_ids)):
+                raise ValueError(
+                    "Pluto Reinforcements next source save must contain exactly "
+                    "the FleetShips and SavedSquads from its Unity ending"
+                )
+            squads_by_new_ship = {}
+            for saved_id in added_squad_ids:
+                members = set(after_squads[saved_id])
+                if (not members or not members.issubset(added_ship_ids) or
+                        any(fleet_id in squads_by_new_ship for fleet_id in members)):
+                    raise ValueError(
+                        "Pluto Reinforcements source ending assigned a reward "
+                        "outside its three new SavedSquads"
+                    )
+                kinds = {after_ships[fleet_id][1] for fleet_id in members}
+                if len(kinds) != 1:
+                    raise ValueError(
+                        "Pluto Reinforcements source reward squad mixes ship classes"
+                    )
+                for fleet_id in members:
+                    squads_by_new_ship[fleet_id] = (saved_id, next(iter(kinds)))
+            if set(squads_by_new_ship) != added_ship_ids:
+                raise ValueError(
+                    "Pluto Reinforcements source reward FleetShips lack their ending squads"
+                )
+            squad_types = {}
+            for saved_id in added_squad_ids:
+                kind = next(kind for squad_id, kind in squads_by_new_ship.values()
+                            if squad_id == saved_id)
+                squad_types[kind] = squad_types.get(kind, 0) + len(after_squads[saved_id])
+            if squad_types != expected_awards:
+                raise ValueError(
+                    "Pluto Reinforcements source ending reward squad composition changed"
+                )
+            templates = {}
+            for squad in sorted(before_scene.get("squads", []),
+                                key=lambda row: row.get("saved_squad_id", 1 << 63)):
+                saved_id = squad.get("saved_squad_id")
+                if (squad.get("side") != args.player_side or
+                        type(saved_id) is not int or saved_id <= 0 or
+                        not squad.get("user_controlled")):
+                    continue
+                templates.setdefault(saved_id, saved_id)
+            if not templates:
+                raise ValueError(
+                    "Pluto Reinforcements source mission has no player squad template"
+                )
+            new_squads = []
+            new_grants = []
+            for saved_id in sorted(added_squad_ids):
+                members = after_squads[saved_id]
+                kind = next(squads_by_new_ship[fleet_id][1]
+                            for fleet_id in members)
+                new_squads.append((reinforcement_index, saved_id,
+                                   next(iter(templates))))
+                new_grants.append((reinforcement_index, kind, len(members), saved_id))
+            args.victory_squad.extend(new_squads)
+            args.victory_grant.extend(new_grants)
+
     for index, source in enumerate(args.mission, 1):
         source_path = source.resolve(strict=True)
         scene, run, provenance = input_mission(
@@ -2220,7 +2331,57 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
             current_squads = dict(current["squads"])
             added_ships = set(current_ships) - set(prior_ships)
             added_squads = set(current_squads) - set(prior_squads)
-            if (mission_stories.get(index) != "uranus_new_threat" or
+            source_award_transition = False
+            previous_story = mission_stories.get(index - 1)
+            if previous_story in ("pluto_anomaly", "pluto_reinforcements"):
+                expected = story_fleet_awards[previous_story]
+                actual_types = {}
+                for fleet_id in added_ships:
+                    ship_type = current_ships[fleet_id][1]
+                    actual_types[ship_type] = actual_types.get(ship_type, 0) + 1
+                expected_squads = {
+                    saved_id for mission_id, saved_id, _ in args.victory_squad
+                    if mission_id == index - 1
+                }
+                granted = {
+                    (kind, count, saved_id)
+                    for mission_id, kind, count, saved_id in args.victory_grant
+                    if mission_id == index - 1
+                }
+                owners = {}
+                source_squads_match = set(current_squads) == set(prior_squads) | expected_squads
+                for saved_id, members in prior_squads.items():
+                    current_members = set(current_squads.get(saved_id, ()))
+                    if (not set(members).issubset(current_members) or
+                            not current_members - set(members) <= added_ships):
+                        source_squads_match = False
+                for saved_id, members in current_squads.items():
+                    for fleet_id in members:
+                        if fleet_id in owners:
+                            source_squads_match = False
+                        owners[fleet_id] = saved_id
+                    if saved_id in expected_squads and not set(members).issubset(added_ships):
+                        source_squads_match = False
+                actual_grants = {}
+                for fleet_id in added_ships:
+                    owner = owners.get(fleet_id)
+                    if owner is None:
+                        source_squads_match = False
+                        continue
+                    key = (current_ships[fleet_id][1], owner)
+                    actual_grants[key] = actual_grants.get(key, 0) + 1
+                source_award_transition = (
+                    bool(expected_squads) and actual_types == expected and
+                    {(kind, count, saved_id) for (kind, saved_id), count
+                     in actual_grants.items()} == granted and
+                    source_squads_match and
+                    len(added_ships) == sum(expected.values()) and
+                    all(current_ships.get(ship_id) == ship
+                        for ship_id, ship in prior_ships.items())
+                )
+            if source_award_transition:
+                stable_roster = current
+            elif (mission_stories.get(index) != "uranus_new_threat" or
                     len(added_ships) != 3 or len(added_squads) != 1 or
                     not all(current_ships.get(ship_id) == ship
                             for ship_id, ship in prior_ships.items()) or
@@ -2231,9 +2392,11 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                     set(current_squads[next(iter(added_squads))]) != added_ships):
                 raise ValueError(
                     f"mission {index} changes the persistent player roster "
-                    "outside Uranus III's original three-Barge squad addition"
+                    "outside source-authored campaign ending rewards or "
+                    "Uranus III's original three-Barge squad addition"
                 )
-            stable_roster = current
+            else:
+                stable_roster = current
         # Both ordinary and conditional battles have the same persistent
         # campaign player fleet and source-priced hull class contract.
         # Any variant lacking a purchasable/earned hull is rejected before
@@ -2374,12 +2537,25 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                         f"differs from the original version-5 price {price}"
                     )
                 prices.append(price)
-            if not any(ship.get("side") == 3 - args.player_side
-                       and ship.get("persistent_fleet")
-                       for ship in scene.get("ships", [])):
+            bee_fleet_registry = any(
+                ship.get("side") == 3 - args.player_side and
+                ship.get("persistent_fleet") is True
+                for ship in scene.get("ships", [])
+                if isinstance(ship, dict)
+            ) or any(
+                row.get("side") == 3 - args.player_side and
+                any(isinstance(ship, dict) and
+                    type(ship.get("fleet_ship_id")) is int and
+                    ship.get("fleet_ship_id") > 0 and
+                    ship.get("is_dead") is False
+                    for ship in row.get("ships", []))
+                for row in scene.get("saved_squad_roster", [])
+                if isinstance(row, dict)
+            )
+            if not bee_fleet_registry:
                 raise ValueError(
-                    "Neptune defeat salvage requires the physical Bee "
-                    "FleetShip registry, not transient enemy proxies"
+                    "Neptune defeat salvage requires the source Bee "
+                    "FleetShip registry, including saved reinforcement squads"
                 )
             mission["defeat_salvage_prices"] = prices
         elif story == "titania_minesweeper":
@@ -2627,16 +2803,17 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                     "ship classes and the Unity victory grant"
                 )
         if mission_stories.get(index) == "pluto_bluer_pastures":
-            quotas = {
-                reward["ship_type"]: reward["count"]
-                for reward in story_evacuation_tiers["pluto_bluer_pastures"][0]["ships"]
-            }
-            counts = {kind: sum(count for _, actual, count, _ in grants
-                                if actual == kind) for kind in quotas}
-            if counts != quotas or any(kind not in quotas for _, kind, _, _ in grants):
+            # Unity chooses the FleetShip award tier from personnel evacuated
+            # during this mission. The native battle outcome resolves the same
+            # source thresholds; a fixed maximum grant here would award the
+            # wrong fleet on lower-scoring endings.
+            if (grants or squad_grants or
+                    mission.get("evacuation_rewards") is not True or
+                    mission.get("evacuation_reward_tiers") !=
+                        story_evacuation_tiers["pluto_bluer_pastures"]):
                 raise ValueError(
-                    "Pluto evacuation maximum FleetShip grants must match "
-                    "the Unity source reward tier"
+                    "Pluto evacuation must use the source-driven personnel "
+                    "reward tiers, without fixed victory grants"
                 )
         for new_id in awarded_this_mission:
             granted_squad_origin[new_id] = index

@@ -784,6 +784,31 @@ def load_pluto_bluer_pastures_contract() -> tuple[
     )
 
 
+def load_neptune_production_wave_types() -> tuple[int, ...]:
+    """Read every Bee class used by Neptune II's source timer waves."""
+    root = Path(__file__).resolve().parents[2]
+    setup_path = root / "Scripts/Levels/Level.Campaign.Neptune.cs"
+    type_path = root / "Scripts/ConfigData.Types.cs"
+    try:
+        setup = setup_path.read_text(encoding="utf-8")
+        type_source = type_path.read_text(encoding="utf-8")
+    except OSError as error:
+        raise ValueError("cannot read Neptune II reinforcement data") from error
+    start = setup.find("private void StartNeptune2Waves()")
+    end = setup.find("private void CancelNeptune2Waves", start)
+    if start < 0 or end < 0:
+        raise ValueError("Unity Neptune II source wave methods are unavailable")
+    method = setup[start:end]
+    names = set(re.findall(
+        r"GetSquadByComposition\(this,\s*ConfigData\.ShipTypes\.(\w+)",
+        method,
+    ))
+    ship_types = _unity_ship_type_ids(type_source)
+    if not names or any(name not in ship_types for name in names):
+        raise ValueError("Unity Neptune II source wave classes are incomplete")
+    return tuple(sorted(ship_types[name] for name in names))
+
+
 def load_neptune_pressing_forward_wave() -> tuple[int, ...]:
     """Read Neptune III's source-ordered deployed Bee squad classes."""
     root = Path(__file__).resolve().parents[2]

@@ -26,6 +26,7 @@ from native_campaign_catalog import (
     load_original_campaign_catalog, load_original_campaign_levels,
     load_pluto_bluer_pastures_contract, load_titania_beenoculars_waves,
     load_titania_minesweeper_reinforcement_wave,
+    load_titania_minesweeper_exit_contract,
     load_uranus_new_threat_reinforcement_wave,
     load_uranus_defensive_reinforcement_waves,
     load_mining_field_positions,
@@ -2246,12 +2247,19 @@ def _source_saved_squad_selection(
     excluded = excluded_saved_squad_ids or set()
     if isinstance(roster, list):
         for squad in roster:
-            order = squad.get("saved_squad_order")
+            # The normalized campaign SQL projection uses `order` and
+            # `is_loaded_into_level`; captured physical scenes use the
+            # source-column spellings below. Both are the same Unity values.
+            order = squad.get("saved_squad_order", squad.get("order"))
+            loaded = squad.get(
+                "is_loaded_into_level",
+                squad.get("saved_squad_is_loaded_into_level"),
+            )
             saved_id = squad.get("saved_squad_id")
             alive = [ship for ship in squad.get("ships", [])
                      if isinstance(ship, dict) and ship.get("is_dead") is False]
             types = {ship.get("ship_type") for ship in alive}
-            if (squad.get("is_loaded_into_level") is not False or
+            if (loaded is not False or
                     saved_id in excluded or
                     not is_int(saved_id, 1, (1 << 63) - 1) or
                     not is_int(order, 0, (1 << 31) - 1) or
@@ -3063,7 +3071,7 @@ def _source_titania_beenoculars_waves(scene: dict, player_side: int) -> list[dic
     return waves
 
 
-def _source_neptune_production_waves(scene: dict, player_side: int) -> list[dict]:
+def source_neptune_production_waves(scene: dict, player_side: int) -> list[dict]:
     """Translate Neptune II's timed physical SavedSquad arrivals."""
     source_file = (Path(__file__).resolve().parents[2] /
                    "Scripts/Levels/Level.Campaign.Neptune.cs")
@@ -3827,7 +3835,7 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
     elif mission_id == 5:
         # Neptune II opens a player-activated retreat zone after its real
         # briefing; automatic_withdrawal therefore remains the source default.
-        dialogue["reinforcements"] = _source_neptune_production_waves(
+        dialogue["reinforcements"] = source_neptune_production_waves(
             scene, player_side,
         )
         kind = "neptune_production"
@@ -3910,6 +3918,34 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
             "defending_side": player_side,
             "protected_ship_id": dialogue["protected_ship_id"],
             "seconds": source_duration,
+        }
+    if mission_id == 5 and not (level_contract or {}).get("extraction"):
+        # Neptune II creates the actual exit after its briefing. The Unity
+        # Exit Zone prefab owns layer 20; the script owns its position and
+        # scale and ends the campaign battle when the last mobile player
+        # ship enters. The native dialogue opens gameplay before players can
+        # act, so the authored physical trigger is ready at that boundary.
+        derived["extraction"] = {
+            "player_side": player_side,
+            "center": [-512.0, 0.0],
+            "half_extents": [25.0, 128.0],
+            "activation_radius": 80.0,
+            "layer": 20,
+            "retreat_on_exit": True,
+            "requires_player_activation": False,
+        }
+    if mission_id == 7 and not (level_contract or {}).get("extraction"):
+        # The source creates Titania's center exit after the proximity cue.
+        # Preserve its real prefab layer, footprint and activation radius.
+        center, half_extents, activation_radius = \
+            load_titania_minesweeper_exit_contract()
+        derived["extraction"] = {
+            "player_side": player_side,
+            "center": list(center),
+            "half_extents": list(half_extents),
+            "activation_radius": activation_radius,
+            "layer": 20,
+            "activation_from_center": True,
         }
     return derived
 
