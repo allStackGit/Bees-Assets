@@ -1232,17 +1232,39 @@ def collision_stage(matrix: dict, palette: dict, scene: dict) -> dict:
     }
 
 
-def source_campaign_stage_palette(scene: dict) -> dict:
-    """Read the original Space Stage asteroid pool from its checked-in import."""
+def source_campaign_stage_palette(scene: dict, captured: dict | None = None) -> dict:
+    """Use the captured Unity Stage palette, or its checked-in source import."""
+    stage_name = scene.get("stage_name")
+    if not isinstance(stage_name, str) or not stage_name:
+        raise ValueError("Original campaign Level has no source Stage identity")
+    if captured is not None:
+        if (not isinstance(captured, dict) or
+                captured.get("schema_version") != 1 or
+                captured.get("stage_name") != stage_name):
+            raise ValueError(
+                "Captured Unity Stage asteroid palette does not match the original campaign Level"
+            )
+        # Older physical captures have only the collision-asteroid list.
+        # Preserve Stage.Prefabs' exact ordered fragment lists whenever the
+        # capture includes them; never silently accept only half the pair.
+        shards = captured.get("shard_prefab_numbers")
+        pieces = captured.get("piece_prefab_numbers")
+        if (shards is None) != (pieces is None):
+            raise ValueError("Captured Unity Stage has an incomplete fragment palette")
+        if shards is not None:
+            if (not isinstance(shards, list) or not shards or
+                    any(not is_int(value, 1, 28) for value in shards) or
+                    not isinstance(pieces, list) or not pieces or
+                    any(not is_int(value, 1, 18) for value in pieces)):
+                raise ValueError("Captured Unity Stage fragment palette is invalid")
+        return captured
+
     environment_path = (Path(__file__).resolve().parents[1] / "assets" /
                         "unity-freeplay-environment.json")
     environment = read(environment_path)
     asteroids = environment.get("collision_asteroids")
     if not isinstance(asteroids, dict):
         raise ValueError("Native source Stage has no original collision-asteroid catalog")
-    stage_name = scene.get("stage_name")
-    if not isinstance(stage_name, str) or not stage_name:
-        raise ValueError("Original campaign Level has no source Stage identity")
     return {
         "schema_version": 1,
         "stage_name": stage_name,
@@ -1834,7 +1856,7 @@ def native_game_run(
         type(source_mission) is int and 0 <= source_mission < 12
     )
     if is_original_campaign_mission:
-        palette = source_campaign_stage_palette(scene)
+        palette = source_campaign_stage_palette(scene, palette)
     stage = collision_stage(matrix, palette, scene)
     if (not is_int(seed, 0, (1 << 64) - 1) or
             not is_int(max_rounds, 1, (1 << 63) - 1) or
