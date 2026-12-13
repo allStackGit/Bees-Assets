@@ -28,6 +28,7 @@ from package_policy_manifest import (
     export_model, verify_package as verify_policy_package,
     POLICY_WORKER_SOURCES, MLAGENTS_ACTOR_SOURCES,
 )
+from original_source_manifest import challenge_authoring_sha256
 
 ROOT = Path(__file__).resolve().parents[2]
 AUDIO_SOURCE = ROOT / "native/crates/bees-host/src/game_audio.rs"
@@ -1107,6 +1108,8 @@ def original_release_collection(root: Path) -> tuple[Path, dict]:
                 challenge.get("source_challenge_catalog_sha256") !=
                     file_sha256(challenge_source)):
             raise ValueError("original Challenge assets are stale against Unity source levels")
+        if challenge.get("source_authoring_sha256") != challenge_authoring_sha256(ROOT):
+            raise ValueError("original Challenge assets are stale against native authoring sources")
         entry = career("challenge", challenge.get("challenge_catalog"),
                        challenge.get("challenge_catalog_sha256"), "challenge-{:02d}", 0, 10)
         if entry.get("unlock_after") != gate:

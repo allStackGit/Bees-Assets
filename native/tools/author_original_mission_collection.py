@@ -26,6 +26,7 @@ from native_release_stock import (
 )
 from native_training_artifacts import atomic_json, file_sha256, sync_directory
 from native_campaign_catalog import load_original_campaign_catalog
+from original_source_manifest import challenge_authoring_sha256
 
 
 @dataclass(frozen=True)
@@ -1231,6 +1232,9 @@ def publish_original_challenge(collection: Path, options_file: Path | None,
         "kind": "native_original_challenge_collection_published",
         "source_options_sha256": options_sha,
         "source_challenge_catalog_sha256": file_sha256(levels_source),
+        "source_authoring_sha256": challenge_authoring_sha256(
+            Path(__file__).resolve().parents[2],
+        ),
         "challenge_catalog": "original-challenge/challenge.catalog.json",
         "challenge_catalog_sha256": file_sha256(catalog_path),
         "campaign_unlock": gate,
