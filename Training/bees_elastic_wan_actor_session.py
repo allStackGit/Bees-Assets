@@ -1786,6 +1786,19 @@ class ElasticActorSession(worker.ActorSession):
                 # candidate. Restore and retry a fresh baseline soon.
                 delay=60
             axis_trials[axis]=(now+delay,capacity.pop("next_direction",capacity["direction"]))
+            # A transport comparison belongs to the producer profile that
+            # supplied it. A successful change to that profile can saturate
+            # lanes which previously had enough capacity. Requalify once
+            # after a measured change, rather than waiting on its old retry.
+            rates = capacity["rates"]
+            if (advance and axis != "upload_lanes" and "upload_lanes" in axes
+                    and len(rates)>1 and value in rates and value!=next(iter(rates))
+                    and self._active_upload_workers<self._allocation_upload_limit):
+                with self._upload_pending_lock:
+                    queued = self._upload_pending>self._active_upload_workers
+                if queued:
+                    axis_trials["upload_lanes"]=(now+60,1)
+                    next_index=axes.index("upload_lanes")
             capacity.update(retry_at=max(now+60,min(axis_trials.get(a,(0.,1))[0] for a in axes)),
                             sample=None,peak_memory=0,global_axis_index=next_index,
                             global_best=None,best_rate=None,other_topology=None,completion_seen=None,rates={})

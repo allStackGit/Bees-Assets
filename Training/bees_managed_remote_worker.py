@@ -769,7 +769,7 @@ def _python_remote_dependencies_ok(python_path: Path) -> bool:
         [
             str(python_path),
             "-c",
-            "import pkg_resources, mlagents, torch, numpy, onnxruntime",
+            "import pkg_resources, mlagents, torch, numpy, onnxruntime, zstandard, lz4.frame",
         ],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -1343,7 +1343,7 @@ class RuntimeUpdater:
             shutil.rmtree(temporary, ignore_errors=True)
             raise RuntimeError(
                 "staged remote dependency validation failed; "
-                "pkg_resources/ML-Agents runtime is incomplete"
+                "ML-Agents or WAN compression runtime is incomplete"
             )
         if venv_root.exists():
             shutil.rmtree(venv_root)

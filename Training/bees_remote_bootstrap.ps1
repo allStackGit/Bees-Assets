@@ -734,7 +734,7 @@ function Test-RemotePythonDependencies {
         # Windows PowerShell 5.1 can promote native stderr to a terminating NativeCommandError
         # under ErrorActionPreference=Stop, so suppress the probe and decide from its exit code.
         $ErrorActionPreference='SilentlyContinue'
-        & $PythonExe -c "import pkg_resources, mlagents, torch, numpy" *> $null
+        & $PythonExe -c "import pkg_resources, mlagents, torch, numpy, zstandard, lz4.frame" *> $null
         return ($LASTEXITCODE -eq 0)
     } catch {
         return $false
