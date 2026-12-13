@@ -295,8 +295,8 @@ impl UnityLibraryProgress {
             Some(root) => Self::load(root)?,
             None => Self::default(),
         };
-        if generation.is_some_and(|generation| generation > 0) &&
-            identity != "original-human-challenge"
+        if group.file_name().is_some_and(|name| name == "campaigns") &&
+            generation.is_some_and(|generation| generation > 0)
         {
             // Unity ResetCampaign restores Scout/Gunship access and clears
             // the campaign contact flag. Shared Codex/FreePlay unlocks stay
