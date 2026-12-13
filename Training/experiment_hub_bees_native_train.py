@@ -2242,7 +2242,7 @@ def main():
     capacity_handle=None
     capacity_shared=False
     from bees_capacity_search import (best_population, qualified_population,
-        next_population_probe, population_step, trial_retry_delay, EARLY_LOSS, MIN_GAIN)
+        next_population_probe, next_supply_probe, population_step, trial_retry_delay, EARLY_LOSS, MIN_GAIN)
     # Trial IDs encode (secondary optimizer share, overflow collector count).
     # Keep the old count-based state machine and use a single atomic route
     # decision for the pair. IDs are internal, not environment counts.
@@ -2259,7 +2259,8 @@ def main():
     local_workers=[]
     adaptive_targets=[]
     local_arenas_per_process=1
-    density_trial={"attempted":False,"phase":None,"selected":None,"rates":{},"reason":None}
+    density_trial={"attempted":False,"phase":None,"selected":None,"rates":{},"reason":None,
+                   "retry_at":0.0,"context":None}
     adaptive_state={"baseline":None,"best_rate":None,"best_count":None,
                     "settled":False,"deadline":0.0,"last_resize":0.0,
                     "peak_ratio":0.0,"peak_vram":0.0,
@@ -2979,7 +2980,7 @@ def main():
                         set_count(best,"retain measured supply baseline before optimizer search")
                     if local_qualified:
                         state.update(settled=True,best_count=best,best_rate=None,
-                                     retry_at=now+1800,reason="measured local supply optimum")
+                                     retry_at=now+300,reason="measured local supply optimum")
                         # Placement still needs an end-to-end comparison at
                         # this population; do not carry a stale route score.
                         if previous_gpu_population!=best or not gpu_trial["rates"]:
@@ -3030,12 +3031,12 @@ def main():
             # another full trial escalating into the same contention.
             # The optimizer objective subsequently explores around the
             # retained population and can still grow if training improves.
-            ordered=sorted(rates)
             best=qualified_population(rates)
-            regressed=(len(ordered)>=2 and count!=best)
-            target=min(upper,count+population_step(count))
-            if (not regressed and target>count and target not in rates and
-                    peak_vram<0.90):
+            if peak_vram>=0.90:
+                upper=count
+            target=next_supply_probe(rates,count,collectors,upper,
+                                     step_floor=population_step(best))
+            if target is not None:
                 set_count(target,"bootstrap experience production")
             else:
                 state.update(bootstrap_finished=True,bootstrap_sample=None)
@@ -3555,7 +3556,10 @@ def main():
             trial.update(phase="restore",started=time.monotonic(),
                          ready_since=None,sample=None,reason=reason)
             return
-        trial.update(phase=None,selected=local_arenas_per_process,reason=reason,sample=None)
+        trial.update(phase=None,selected=local_arenas_per_process,reason=reason,sample=None,
+                     retry_at=time.monotonic()+60)
+        trial["measured"].add(trial["candidate_density"])
+        trial["measured"].add(trial["incumbent_density"])
         if trial["changed"]:
             # A restarted collector has new process-local counters. Reuse
             # neither old population windows nor GPU placement evidence.
@@ -3575,16 +3579,17 @@ def main():
         log("[Bees arena density] "+reason,flush=True)
 
     def adapt_density(topology):
-        """One paired, equal-arena layout comparison per job, before borrowing GPUs."""
+        """Climb measured equal-arena layouts while local production limits training."""
         trial=density_trial
         now=time.monotonic()
         if trial["phase"] is None:
-            if (trial["attempted"] or topology is None or not topology[3]
-                    or inference_directory is None or local_arenas_per_process<2
+            if (topology is None or not topology[3]
+                    or now<trial["retry_at"]
+                    or inference_directory is None
                     or os.environ.get("BEES_LOCAL_ARENAS_PER_PROCESS") is not None
                     or not adaptive_state["settled"] or adaptive_state["planned_targets"] is not None
-                    or now<adaptive_state["deadline"] or not gpu_trial["settled"]
-                    or gpu_trial["count"]!=0 or gpu_trial["rates"]
+                    or now<max(adaptive_state["deadline"],gpu_trial["deadline"])
+                    or not gpu_trial["settled"]
                     or adaptive_state["curriculum_stage"]!=topology[0]
                     or adaptive_state["external_topology"]!=topology[1]):
                 return False
@@ -3592,15 +3597,26 @@ def main():
             if type(incumbent) is not int or incumbent<collectors:
                 return False
             density=local_arenas_per_process
-            candidate=density//2
             arenas=incumbent*density
-            if arenas%candidate:
+            # A new workload/population/route needs new evidence. Do not
+            # repeat a previously rejected layout at the same operating point.
+            context=(topology[0],arenas,gpu_trial["count"])
+            if trial.get("layout_context")!=context:
+                trial.update(layout_context=context,measured=set())
+            if sum(int(path.read_text()) for path in adaptive_targets)!=incumbent:
                 return False
-            count=arenas//candidate
-            if (count>min(64*collectors,job["cpu_quota"])
-                    or sum(int(path.read_text()) for path in adaptive_targets)!=incumbent
-                    or not density_memory_safe(count-incumbent)):
+            options=[]
+            for candidate in (max(1,density//2),min(16,density*2)):
+                if (candidate==density or candidate in trial["measured"]
+                        or arenas%candidate):
+                    continue
+                count=arenas//candidate
+                if (collectors<=count<=min(64*collectors,job["cpu_quota"])
+                        and density_memory_safe(max(0,count-incumbent))):
+                    options.append((candidate,count))
+            if not options:
                 return False
+            candidate,count=options[0]
             if not acquire_capacity_trial():
                 return False
             trial.update(attempted=True,phase="baseline",context=topology[:2],
@@ -3664,7 +3680,7 @@ def main():
             return True
         trial["rates"][local_arenas_per_process]=rate
         if trial["phase"]=="baseline":
-            if not density_memory_safe(trial["candidate_count"]-trial["incumbent_count"]):
+            if not density_memory_safe(max(0,trial["candidate_count"]-trial["incumbent_count"])):
                 finish_density("insufficient memory for alternate arena density")
                 return True
             trial.update(phase="candidate",changed=True,sample=None,ready_since=None,
