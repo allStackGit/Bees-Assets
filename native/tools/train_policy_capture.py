@@ -1947,7 +1947,7 @@ def main():
                 (rollout,), settings.time_horizon, behavior.behavior_id,
                 capture_stats, action_mask_cache,
             ):
-                trajectory_experiences = len(trajectory.steps)
+                trajectory_experiences = trajectory.step_count
                 if not trajectory_experiences:
                     # Preserve stock handling for bookkeeping-only
                     # trajectories and keep their ordering relative to batches.

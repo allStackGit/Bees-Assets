@@ -44,23 +44,56 @@ class NativeGroupStatusView:
                 if agent_id != self._excluded_agent_id)
 
 
-class NativePocaTrajectory(NamedTuple):
-    steps: list
-    next_obs: Any
-    next_group_obs: list
-    agent_id: str
-    behavior_id: str
+class NativePocaTrajectory:
+    __slots__ = (
+        "steps", "next_obs", "next_group_obs", "agent_id", "behavior_id",
+        "_step_count", "_done_reached", "_all_group_dones_reached",
+        "_interrupted",
+    )
+
+    def __init__(self, steps, next_obs, next_group_obs, agent_id, behavior_id):
+        self.steps = steps
+        self.next_obs = next_obs
+        self.next_group_obs = next_group_obs
+        self.agent_id = agent_id
+        self.behavior_id = behavior_id
+        self._step_count = len(steps)
+        self._done_reached = None
+        self._all_group_dones_reached = None
+        self._interrupted = None
+
+    @property
+    def step_count(self) -> int:
+        return self._step_count
+
+    def release_step_storage(self) -> None:
+        """Drop per-step wrappers after their rows have entered an AgentBuffer."""
+        if not self.steps:
+            return
+        last_step = self.steps[-1]
+        self._done_reached = last_step.done
+        self._all_group_dones_reached = all(
+            status.done for status in last_step.group_status
+        )
+        self._interrupted = last_step.interrupted
+        self.steps.clear()
 
     @property
     def done_reached(self) -> bool:
+        if self._done_reached is not None:
+            return self._done_reached
         return self.steps[-1].done
 
     @property
     def all_group_dones_reached(self) -> bool:
+        if self._all_group_dones_reached is not None:
+            return self._all_group_dones_reached
         return all(status.done for status in self.steps[-1].group_status)
 
     @property
     def interrupted(self) -> bool:
+        if self._interrupted is not None:
+            return self._interrupted
         return self.steps[-1].interrupted
 
     def to_agentbuffer(self):

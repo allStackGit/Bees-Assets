@@ -2301,7 +2301,7 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers):
             # The completed AgentBuffer now owns the rollout fields needed
             # by PPO. Release step wrappers, teammate status objects and
             # bootstrap observation lists before completing the next row.
-            trajectory.steps.clear()
+            trajectory.release_step_storage()
             trajectory.next_obs.clear()
             trajectory.next_group_obs.clear()
             offset = end
@@ -2324,6 +2324,8 @@ def _process_poca_trajectory_batch(trainer, trajectories):
     prepare_started = time.perf_counter()
     with learner_stage("trajectory.to_agentbuffer"):
         buffers = [trajectory.to_agentbuffer() for trajectory in trajectories]
+        for trajectory in trajectories:
+            trajectory.release_step_storage()
     materialize_seconds = time.perf_counter() - prepare_started
     batch_started = time.perf_counter()
     _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers)
@@ -6829,7 +6831,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 if getattr(trainer.optimizer, "_bees_factorized_poca", False):
                     _compact_factorized_poca_buffer_group_observations(buffer)
                 staged.append((trajectory, buffer))
-                staged_experiences += len(trajectory.steps)
+                staged_experiences += trajectory.step_count
         trainer._bees_poca_staged_experiences = staged_experiences
         return queried
 
@@ -6861,7 +6863,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             trainer._bees_poca_staged_experiences = max(
                 0,
                 int(trainer._bees_poca_staged_experiences)
-                - len(trajectory.steps),
+                - trajectory.step_count,
             )
             return trajectory, buffer
 
@@ -6880,7 +6882,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
 
         while staged and not trainer._is_ready_update():
             trajectory, buffer = staged[0]
-            trajectory_experiences = len(trajectory.steps)
+            trajectory_experiences = trajectory.step_count
             boundary = next_bookkeeping_boundary()
 
             if (
@@ -6904,7 +6906,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 original_poca_process_trajectory(trainer, trajectory)
                 continue
 
-            if not trajectory.steps:
+            if not trajectory.step_count:
                 flush_pending()
                 original_poca_process_trajectory(trainer, trajectory)
                 continue
@@ -6916,6 +6918,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             ):
                 flush_pending()
 
+            trajectory.release_step_storage()
             pending.append((trajectory, buffer))
             pending_experiences += trajectory_experiences
 

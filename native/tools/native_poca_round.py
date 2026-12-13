@@ -65,7 +65,7 @@ class NativePocaRound:
         return self.is_training and self._step <= self.trainer_settings.max_steps
 
     def record_trajectory(self, trajectory):
-        steps = len(trajectory.steps)
+        steps = trajectory.step_count
         self._step += steps
         if self.policy is not None:
             self.policy.increment_step(steps)
