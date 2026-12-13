@@ -72,6 +72,12 @@ class NativePocaTrajectory(NamedTuple):
             ObservationKeyPrefix,
         )
 
+        if not self.steps:
+            raise ValueError("native POCA trajectory must contain at least one step")
+        has_memory = self.steps[0].memory is not None
+        if any((step.memory is not None) != has_memory for step in self.steps):
+            raise ValueError("native POCA trajectory steps must agree on memory state")
+
         buffer = AgentBuffer()
         # The native capture ABI has one flattened vector observation. Keep
         # that vector directly on each row instead of wrapping it in a
@@ -98,10 +104,7 @@ class NativePocaTrajectory(NamedTuple):
         action_mask_field = buffer[BufferKey.ACTION_MASK]
         previous_action_field = buffer[BufferKey.PREV_ACTION]
         environment_rewards_field = buffer[BufferKey.ENVIRONMENT_REWARDS]
-        memory_field = (
-            buffer[BufferKey.MEMORY]
-            if self.steps[0].memory is not None else None
-        )
+        memory_field = buffer[BufferKey.MEMORY] if has_memory else None
         obs = self.steps[0].obs
         for step_index, experience in enumerate(self.steps):
             is_last_step = step_index == len(self.steps) - 1
@@ -149,9 +152,7 @@ class NativePocaTrajectory(NamedTuple):
             group_observation_field.append(group_observations)
             next_group_observation_field.append(next_group_observations)
 
-            if experience.memory is not None:
-                if memory_field is None:
-                    memory_field = buffer[BufferKey.MEMORY]
+            if has_memory:
                 memory_field.append(experience.memory)
             masks_field.append(1.0)
             done_field.append(experience.done)
