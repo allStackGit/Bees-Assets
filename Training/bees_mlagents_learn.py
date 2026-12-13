@@ -1933,6 +1933,14 @@ def _install_native_checkpoint_storage():
     original_save = TorchModelSaver.save_checkpoint
     original_final = TorchModelSaver.copy_final_model
     numbered = re.compile(r"BeesRL1v1-([0-9]+)\.pt")
+    from hashlib import sha256
+
+    def file_digest(path):
+        with path.open("rb") as stream:
+            value = sha256()
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                value.update(block)
+            return value.hexdigest()
 
     def link_or_copy(source, destination):
         try:
@@ -1960,10 +1968,19 @@ def _install_native_checkpoint_storage():
                 raise RuntimeError("Bees checkpoint export is missing")
             canonical = scratch / "checkpoint.pt"
             link_or_copy(staged_optimizer, canonical)
-            # Save/export failures leave the preceding recovery state intact.
-            # Replacements also protect readers holding the previous inode.
+            # A numbered filename alone cannot prove a matching ONNX and
+            # optimizer after an interrupted same-step replacement.
+            proof = scratch / (name + ".pair.json")
+            proof.write_text(json.dumps({
+                "schema_version": 1, "step": int(step),
+                "checkpoint_sha256": file_digest(staged_optimizer),
+                "model_sha256": file_digest(staged_policy),
+            }, separators=(",", ":")) + "\n", encoding="utf-8")
+            # Publish the pair's evidence before committing checkpoint.pt.
+            # Recovery rejects partially replaced pairs by their digests.
             os.replace(staged_policy, policy)
             os.replace(staged_optimizer, optimizer)
+            os.replace(proof, root / proof.name)
             os.replace(canonical, root / "checkpoint.pt")
 
         # ML-Agents can save twice at one step (interval and final). Its
@@ -1982,6 +1999,9 @@ def _install_native_checkpoint_storage():
                 candidates.append((int(match.group(1)), p))
         for _, p in sorted(candidates, reverse=True)[2:]:
             p.unlink()
+        for proof in root.glob("BeesRL1v1-*.pair.json"):
+            if not proof.with_name(proof.name.removesuffix(".pair.json") + ".pt").is_file():
+                proof.unlink(missing_ok=True)
         return str(policy), [str(optimizer)]
 
     def final(self, source_nn_path):

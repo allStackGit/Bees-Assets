@@ -525,15 +525,32 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
             // A forced stop can interrupt publication of the newest numbered
             // pair before checkpoint.pt is replaced. The canonical optimizer
             // is the commit boundary, not the largest filename or final ONNX.
+            const checkpointSha=fileHash(checkpoint);
+            let currentModelSha=null;
+            if(fs.existsSync(model)){
+                regular(model);
+                currentModelSha=fileHash(model);
+            }
             const complete=candidates.filter(row=>{
                 try {
                     regular(row.file);
-                    regular(row.file.replace(/\.pt$/,'.onnx'));
-                    return true;
+                    const paired=regular(row.file.replace(/\.pt$/,'.onnx'));
+                    const proof=row.file.replace(/\.pt$/,'.pair.json');
+                    if(fs.existsSync(proof)){
+                        const pair=JSON.parse(fs.readFileSync(regular(proof,4096),'utf8'));
+                        // The native saver copies or links exactly the same
+                        // archive. A partial same-step save cannot pass this.
+                        return pair.schema_version===1&&pair.step===row.step&&
+                            pair.checkpoint_sha256===checkpointSha&&
+                            fileHash(row.file)===checkpointSha&&
+                            fileHash(paired)===pair.model_sha256;
+                    }
+                    // Older runtime exports have no pair proof. Preserve
+                    // their previous final-model verification requirement.
+                    return currentModelSha!==null&&fileHash(paired)===currentModelSha;
                 } catch(_) {return false;}
             });
-            if(!complete.length)throw Error('No complete numbered Bees checkpoint pair exists.');
-            const checkpointSha=fileHash(checkpoint);
+            if(!complete.length)throw Error('No verified numbered Bees checkpoint pair exists.');
             const parent=job.continuation_of_job_id?
                 checkpointForJob(job.continuation_of_job_id,lineage):null;
             // Validate the canonical optimizer and identify its matching
@@ -583,11 +600,6 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
             // leave it absent or still pointing at the continuation parent.
             // Rebuild it only from the numbered export matching the verified
             // canonical optimizer, before creating an immutable receipt.
-            let currentModelSha=null;
-            if(fs.existsSync(model)){
-                regular(model);
-                currentModelSha=fileHash(model);
-            }
             if(currentModelSha!==modelSha){
                 const staged=path.join(run,'.recovered-model-'+crypto.randomUUID()+'.tmp');
                 try {
