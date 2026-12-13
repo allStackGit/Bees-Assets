@@ -2625,13 +2625,23 @@ def main():
             log(f"[Bees Hub collector] {index+1}/{collectors} envs={envs} inference={'shared-gpu' if shared_gpu else actor_device} threads={threads}",flush=True)
 
     def set_gpu_route(index,reason):
+        previous=gpu_trial["count"]
+        if index==previous:
+            return
         share,overflow_count=decode_gpu_route(index)
-        for path,value in ((overflow_route,overflow_count),(secondary_share_path,share)):
+        old_share,old_overflow=decode_gpu_route(previous)
+        # Clear the old borrowing request before enabling the opposite
+        # direction. Do not rewrite unchanged controls or restart the round.
+        controls=((secondary_share_path,share,old_share),
+                  (overflow_route,overflow_count,old_overflow))
+        for path,value,old in sorted(controls,key=lambda item: bool(item[1])):
+            if value==old:
+                continue
             temp=path.with_suffix(".tmp")
             temp.write_text(str(value)+"\n",encoding="ascii")
             os.replace(temp,path)
         now=time.monotonic()
-        gpu_trial.update(count=index,sample=None,deadline=now+30,trial_started=now)
+        gpu_trial.update(count=index,sample=None,deadline=now+30)
         log(f"[Bees GPU placement] secondary_ppo_percent={share} overflow_request_slots={overflow_count}/{collectors}: {reason}",flush=True)
 
     def adapt_environments(safety_only=False, *, supply_open=None, status=None):
@@ -3291,12 +3301,9 @@ def main():
         now=time.monotonic()
         ratios=gpu_route_memory()
         ratio=max((value for value in ratios if value is not None),default=0.0)
-        def route(count,reason):
-            set_gpu_route(count,reason)
-
         if not gpu_route_memory_safe(state["count"],ratios):
             if state["count"]:
-                route(0,"borrowed GPU headroom unavailable")
+                set_gpu_route(0,"borrowed GPU headroom unavailable")
             state.update(best_count=0,best_rate=None,best_cost=None,
                          settled=True,retry_at=now+1800,rates={},reason="borrowed GPU headroom",
                          population=adaptive_state["best_count"])
@@ -3322,16 +3329,6 @@ def main():
                          rates={},reason=None,pending_routes=[],probe_delay=0)
         if state["population"] is None:
             state["population"]=population
-        if state["objective"]=="local_supply" and (topology is None or not topology[3]):
-            state["sample"]=None
-            if topology is not None and now-state.setdefault("pressure_since",now)>=25:
-                route(state["best_count"],"sustained central supply pressure during inference placement")
-                state.update(settled=True,rates={},best_rate=None,best_cost=None,
-                             objective="optimizer",retry_at=now+30,probe_started=None)
-            return
-        state.pop("pressure_since",None)
-        if now<state["deadline"]:
-            return
         if state["trial_started"] is None:
             state["trial_started"]=now
         probe_started=state.get("probe_started")
@@ -3339,10 +3336,20 @@ def main():
                 probe_started is not None and now-probe_started>240):
             delay=(trial_retry_delay(1.,0.,now-probe_started)
                    if probe_started is not None else 1800)
-            route(state["best_count"],"insufficient completed PPO evidence for GPU placement")
+            set_gpu_route(state["best_count"],"insufficient completed PPO evidence for GPU placement")
             state.update(settled=True,retry_at=now+delay,trial_started=None,
                          probe_started=None,reason="insufficient completed optimizer evidence")
             adaptive_state["retry_at"]=max(adaptive_state["retry_at"],now+delay)
+            return
+        if state["objective"]=="local_supply" and (topology is None or not topology[3]):
+            state["sample"]=None
+            if topology is not None and now-state.setdefault("pressure_since",now)>=25:
+                set_gpu_route(state["best_count"],"sustained central supply pressure during inference placement")
+                state.update(settled=True,rates={},best_rate=None,best_cost=None,
+                             objective="optimizer",retry_at=now+30,probe_started=None)
+            return
+        state.pop("pressure_since",None)
+        if now<state["deadline"]:
             return
         supply_only=state["objective"]=="local_supply"
         ppo=progress._live_sample("ppo-live")
@@ -3394,7 +3401,6 @@ def main():
                 overflow_agents,overflow_refusals,local)
         if state["sample"] is None:
             state["sample"]=sample
-            state["trial_started"]=now
             return
         previous=state["sample"]
         elapsed=sample[0]-previous[0]
@@ -3468,7 +3474,7 @@ def main():
             # exhaust fresh experience. Never retain it as the fallback
             # merely because the dedicated baseline was also inconclusive.
             if state["count"]!=0:
-                route(0,"establish executable dedicated baseline")
+                set_gpu_route(0,"establish executable dedicated baseline")
             if 0 in state["rates"]:
                 state.update(best_count=0,best_rate=None,best_cost=None,
                              settled=True,retry_at=now+1800,
@@ -3519,11 +3525,11 @@ def main():
             following=state["pending_routes"].pop(0)
             if following not in state["rates"] and gpu_route_memory_safe(following,ratios):
                 state["probe_started"]=now
-                route(following,"measure one neighboring GPU placement")
+                set_gpu_route(following,"measure one neighboring GPU placement")
                 return
         delay=state["probe_delay"] or 300
         if state["count"]!=best_count:
-            route(best_count,"retain qualified GPU placement")
+            set_gpu_route(best_count,"retain qualified GPU placement")
         state.update(settled=True,retry_at=now+delay+300,probe_started=None,
                      reason="measured neighboring GPU routes exhausted")
         # Keep the other coordinate at the incumbent while this trial repays
