@@ -148,6 +148,17 @@ fn total_observed_firepower(
     total
 }
 
+/// Unity RlCombatPerception.GetObservedCurrentSpeed hides the stored speed
+/// setting while a ship's physical velocity is below its stationary cutoff.
+/// Keep the gameplay speed untouched; this value is observation-only.
+fn observed_current_speed(body: &ShipBody) -> f32 {
+    if body.motion.body_velocity.length_squared() <= 0.0001 {
+        0.0
+    } else {
+        body.motion.current_speed
+    }
+}
+
 /// Additional authoritative data for the observing ship, which must come
 /// from the actual ship controller and episode configuration. The policy
 /// movement-enabled flag is independent of ship's base physical mobility.
@@ -242,7 +253,7 @@ pub fn observed_ship_from_world(
         health: ship.vitals.health(),
         max_health: ship.vitals.max_health(),
         speed: body.motion.base_speed,
-        current_speed: body.motion.current_speed,
+        current_speed: observed_current_speed(body),
         linear_velocity: body.motion.body_velocity,
         longest_side: longest_side(ship.ship_type, metadata)?,
         max_range: maximum_weapon_range(&observed_weapons),
@@ -302,7 +313,7 @@ pub fn self_source_from_world(
         health: ship.vitals.health(),
         max_health: ship.vitals.max_health(),
         speed: body.motion.base_speed,
-        current_speed: body.motion.current_speed,
+        current_speed: observed_current_speed(body),
         linear_velocity: body.motion.body_velocity,
         rotation_speed: body.motion.rotation_speed_degrees_per_second,
         longest_side: longest_side(ship.ship_type, metadata)?,
