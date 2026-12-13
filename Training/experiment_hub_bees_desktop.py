@@ -52,47 +52,118 @@ def require_closed_editor():
     print("Removed stale Unity lock file: " + str(lock), flush=True)
 
 
-def prepare_snapshot(root, work):
-    jobs = []
-    # Only consider local native Bees jobs, not other projects or nested
-    # copies of job.json in exported diagnostics.
-    for file in root.rglob("job.json"):
-        if not UUID.fullmatch(file.parent.name) or file.is_symlink():
+def latest_job(root):
+    candidates = []
+    # Native jobs are immediate children of the local Bees artifact directory.
+    # Rank progress timestamps before reading the large frozen job documents.
+    for file in (root / "artifacts/bees_native").glob("*/job.json"):
+        if not UUID.fullmatch(file.parent.name):
             continue
         try:
-            job = json.loads(file.read_text())
-            progress = file.parent / "progress.json"
+            progress = owned_regular(file.parent / "progress.json")
+            candidates.append((progress.stat().st_mtime_ns, file))
+        except (OSError, ValueError):
+            continue
+    for _, file in sorted(candidates, reverse=True):
+        try:
+            job = json.loads(owned_regular(file).read_text())
             if (job.get("job_id") == file.parent.name and job.get("game_binary")
-                    and job.get("training_script") and job.get("curriculum")
-                    and progress.is_file()):
-                jobs.append((progress.stat().st_mtime_ns, file, job))
+                    and job.get("training_script") and job.get("curriculum")):
+                return file.parent, job
         except (OSError, ValueError, AttributeError):
             continue
-    if not jobs:
-        raise RuntimeError("No local Bees curriculum training jobs found in " + str(root))
-    _, file, job = max(jobs, key=lambda item: item[0])
-    progress = json.loads((file.parent / "progress.json").read_text())
-    stage = int(progress["metrics"]["curriculum_stage"]["value"])
-    if not 1 <= stage <= len(job["curriculum"]["stages"]):
-        raise RuntimeError("Latest job has no valid current curriculum stage.")
-    scenario = job["curriculum"]["stages"][stage - 1]
-    snapshots = []
-    base = file.parent / "checkpoint-evaluations"
-    for pattern in ("completed/*/snapshot.json", "queued/*/snapshot.json",
-                    "pending/snapshot.json"):
-        for identity_file in base.glob(pattern):
-            try:
-                identity = json.loads(identity_file.read_text())
-                if (type(identity["step"]) is int and identity["step"] >= 0
-                        and re.fullmatch(r"[a-f0-9]{64}", identity["model_sha256"])
-                        and (identity_file.parent / "model.onnx").is_file()):
-                    snapshots.append((identity["step"], identity_file, identity))
-            except (OSError, ValueError, KeyError, TypeError):
-                continue
+    raise RuntimeError("No local Bees curriculum training jobs found in " + str(root))
+
+
+def owned_regular(file):
+    if (file.is_symlink() or not file.is_file() or file.resolve() != file or
+            file.stat().st_uid != os.getuid()):
+        raise ValueError("Unavailable local observation artifact: " + str(file))
+    return file
+
+
+def boundary_identity(job_root, job, stage):
+    # The immutable archive is the same one consumed by both opponent pools.
+    # Do not use their mutable pin/exclusion/limit controls for observation.
+    from bees_curriculum_opponents import read_json, SHA
+    if type(stage) is not int or not 1 <= stage <= len(job["curriculum"]["stages"]):
+        raise ValueError("Invalid completed curriculum stage.")
+    folder = job_root / "curriculum-opponents" / f"stage-{stage:03d}"
+    row = read_json(owned_regular(folder / "identity.json"), 4096)
+    if (set(row) != {"completed_stage", "step", "model_sha256"} or
+            row["completed_stage"] != stage or type(row["step"]) is not int or
+            row["step"] < job["curriculum"]["stages"][stage - 1]["start_step"] or
+            not isinstance(row["model_sha256"], str) or not SHA.fullmatch(row["model_sha256"])):
+        raise ValueError("Invalid curriculum checkpoint identity.")
+    model = owned_regular(folder / "model.onnx")
+    if model.stat().st_size < 1:
+        raise ValueError("Empty curriculum checkpoint model.")
+    return {**row, "job_id": job["job_id"]}, model
+
+
+def observation_checkpoints(root):
+    try:
+        job_root, job = latest_job(root)
+    except RuntimeError:
+        return []
+    rows = []
+    for stage in range(1, len(job["curriculum"]["stages"]) + 1):
+        try:
+            row, _ = boundary_identity(job_root, job, stage)
+        except (OSError, ValueError, KeyError, TypeError):
+            # A removed or incomplete entry is not a selectable checkpoint.
+            continue
+        rows.append(row)
+    return rows
+
+
+def historical_snapshot(root, checkpoint):
+    if (not isinstance(checkpoint, dict) or
+            set(checkpoint) != {"job_id", "completed_stage", "step", "model_sha256"} or
+            not isinstance(checkpoint["job_id"], str) or not UUID.fullmatch(checkpoint["job_id"])):
+        raise ValueError("Select a valid archived curriculum checkpoint.")
+    job_root = root / "artifacts/bees_native" / checkpoint["job_id"]
+    job = json.loads(owned_regular(job_root / "job.json").read_text())
+    if job.get("job_id") != checkpoint["job_id"] or not job.get("curriculum"):
+        raise ValueError("Historical observation job identity changed.")
+    row, model = boundary_identity(job_root, job, checkpoint["completed_stage"])
+    if row != checkpoint:
+        raise ValueError("Historical observation checkpoint identity changed. Refresh the list.")
+    return job, row, model
+
+
+def prepare_snapshot(root, work, checkpoint=None):
     destination = work / "model.onnx"
+    if checkpoint is not None:
+        job, identity, model = historical_snapshot(root, checkpoint)
+        stage, step = identity["completed_stage"], identity["step"]
+        snapshots = [(step, model.parent / "identity.json", identity)]
+    else:
+        job_root, job = latest_job(root)
+        progress = json.loads((job_root / "progress.json").read_text())
+        stage = int(progress["metrics"]["curriculum_stage"]["value"])
+        snapshots = []
+        base = job_root / "checkpoint-evaluations"
+        for pattern in ("completed/*/snapshot.json", "queued/*/snapshot.json",
+                        "pending/snapshot.json"):
+            for identity_file in base.glob(pattern):
+                try:
+                    identity = json.loads(identity_file.read_text())
+                    if (type(identity["step"]) is int and identity["step"] >= 0
+                            and re.fullmatch(r"[a-f0-9]{64}", identity["model_sha256"])
+                            and (identity_file.parent / "model.onnx").is_file()):
+                        snapshots.append((identity["step"], identity_file, identity))
+                except (OSError, ValueError, KeyError, TypeError):
+                    continue
+    if not 1 <= stage <= len(job["curriculum"]["stages"]):
+        raise RuntimeError("Selected job has no valid curriculum stage.")
+    scenario = job["curriculum"]["stages"][stage - 1]
     for step, identity_file, identity in sorted(snapshots, key=lambda item: item[0], reverse=True):
         try:
-            shutil.copyfile(identity_file.parent / "model.onnx", destination)
+            source = identity_file.parent / "model.onnx"
+            if checkpoint is not None:
+                owned_regular(source)
+            shutil.copyfile(source, destination)
             digest_state = hashlib.sha256()
             with destination.open("rb") as model:
                 for block in iter(lambda: model.read(1 << 20), b""):
@@ -124,7 +195,7 @@ def prepare_snapshot(root, work):
     runtime = Path(job["training_script"]).parent
     if not runtime.is_dir() or not (runtime / "bees_continual_evaluate.py").is_file():
         raise RuntimeError("The selected job's pinned Python runtime is unavailable on this host.")
-    print("Job:", job["job_id"], "\nTraining steps:", progress["steps_completed"],
+    print("Job:", job["job_id"],
           "\nModel checkpoint:", step, "\nCurriculum stage:", stage,
           "\nEnvironment:\n" + "\n".join(args), flush=True)
     return runtime, args
@@ -147,14 +218,17 @@ def port_available():
         listener.bind(("127.0.0.1", 5004))
 
 
-def observer(root):
+def observer(root, checkpoint=None):
     require_closed_editor()
     if not os.access(EDITOR, os.X_OK):
         raise RuntimeError("Unity Editor not found: " + str(EDITOR))
     port_available()
     with tempfile.TemporaryDirectory(prefix="bees-observe-") as directory:
         work = Path(directory)
-        runtime, args = prepare_snapshot(root, work)
+        if checkpoint is None:
+            runtime, args = prepare_snapshot(root, work)
+        else:
+            runtime, args = prepare_snapshot(root, work, checkpoint)
         docker = docker_command()
         name = "bees-observe-" + str(os.getpid())
         # Copy this driver into the private session before the Hub checkout
@@ -314,9 +388,10 @@ def rebuild(branch, node):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("operation", choices=("observe", "rebuild", "driver"))
+    parser.add_argument("operation", choices=("observe", "rebuild", "driver", "list-checkpoints"))
     parser.add_argument("--root", type=Path)
     parser.add_argument("--branch")
+    parser.add_argument("--checkpoint", type=json.loads)
     parser.add_argument("--node", default="node")
     args = parser.parse_args()
     if args.operation == "rebuild":
@@ -326,7 +401,9 @@ def main():
     elif args.root is None or not args.root.is_absolute():
         parser.error("observation requires an absolute root")
     elif args.operation == "observe":
-        observer(args.root)
+        observer(args.root, args.checkpoint)
+    elif args.operation == "list-checkpoints":
+        print(json.dumps({"checkpoints": observation_checkpoints(args.root)}))
     else:
         drive(args.root)
 

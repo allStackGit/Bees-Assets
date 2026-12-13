@@ -8,7 +8,8 @@ const os=require('node:os');
 const crypto=require('node:crypto');
 const http=require('node:http');
 const path=require('node:path');
-const {spawn,spawnSync}=require('node:child_process');
+const {spawn,spawnSync,execFile}=require('node:child_process');
+const {promisify}=require('node:util');
 const {ExperimentHub}=require('./experiment_hub_core');
 const {JobExporter}=require('./experiment_hub_job_export');
 const {curriculumOpponentControl}=require('./experiment_hub_curriculum_opponents');
@@ -433,14 +434,37 @@ function beesLocalDesktopEnvironment() {
     return {args,session,type:properties.Type,display:selected.WAYLAND_DISPLAY||selected.DISPLAY};
 }
 
+function beesDesktopRoot() {
+    return path.join(os.homedir(),'ai/experiments/experiment-hub-native-halifax');
+}
+
+async function beesObservationCheckpoints() {
+    if(!beesDesktopAvailable())return {checkpoints:[]};
+    const {stdout}=await promisify(execFile)('/usr/bin/python3',[
+        path.join(__dirname,'experiment_hub_bees_desktop.py'),'list-checkpoints',
+        '--root',beesDesktopRoot(),
+    ],{encoding:'utf8',timeout:5000,maxBuffer:65536});
+    return JSON.parse(stdout);
+}
+
+function validObserveCheckpoint(row) {
+    return row&&typeof row==='object'&&!Array.isArray(row)&&
+        Object.keys(row).sort().join(',')==='completed_stage,job_id,model_sha256,step'&&
+        typeof row.job_id==='string'&&/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(row.job_id)&&
+        Number.isSafeInteger(row.completed_stage)&&row.completed_stage>=1&&row.completed_stage<=64&&
+        Number.isSafeInteger(row.step)&&row.step>=0&&
+        typeof row.model_sha256==='string'&&/^[a-f0-9]{64}$/.test(row.model_sha256);
+}
+
 function launchBeesDesktop(operation,body,releases) {
-    if(!body||body.confirm_action!==true||Object.keys(body).length!==1||
-        !['observe','rebuild'].includes(operation))
-        throw Error('Confirm the requested local desktop operation.');
+    if(!body||body.confirm_action!==true||
+        !['observe','rebuild'].includes(operation)||
+        (Object.keys(body).length!==1&&
+            !(operation==='observe'&&Object.keys(body).length===2&&validObserveCheckpoint(body.checkpoint))))
+        throw Error('Confirm the requested local desktop operation with a valid checkpoint.');
     if(!beesDesktopAvailable())
         throw Error('Bees desktop operations require the configured Halifax Linux/Konsole installation.');
     const graphical=beesLocalDesktopEnvironment();
-    const home=os.homedir();
     const args=['/usr/bin/konsole','--nofork'];
     if(operation==='observe')args.push('--hold');
     args.push('-e');
@@ -455,9 +479,10 @@ function launchBeesDesktop(operation,body,releases) {
             'bees-rebuild');
     }
     args.push('/usr/bin/python3',path.join(__dirname,'experiment_hub_bees_desktop.py'),operation);
-    if(operation==='observe')args.push('--root',
-        path.join(home,'ai/experiments/experiment-hub-native-halifax'));
-    else {
+    if(operation==='observe') {
+        args.push('--root',beesDesktopRoot());
+        if(body.checkpoint)args.push('--checkpoint',JSON.stringify(body.checkpoint));
+    }else {
         const branch=releases?.sources?.worker?.branch;
         if(typeof branch!=='string'||!/^[A-Za-z0-9._/-]{1,128}$/.test(branch)||
             branch.includes('..')||branch.startsWith('-'))
@@ -555,6 +580,7 @@ function createAdminServer(hub,{frontend,dataRoot,releases=null,runtime=null,
                 return json(res,200,{
                     ...runtime,
                     bees_desktop_actions:beesDesktopAvailable(),
+                    bees_observe_checkpoints:true,
                     checkout_commit:checkout||null,
                     activated_source_commit:activated||null,
                     latest_source_commit:candidate||null,
@@ -590,6 +616,8 @@ function createAdminServer(hub,{frontend,dataRoot,releases=null,runtime=null,
                     errors:releases?.failures||{},
                     machine_update_policies:hub.state.machine_update_policies||{},
                 });
+            if(req.method==='GET'&&route==='/api/hub/desktop/observe-checkpoints')
+                return json(res,200,await beesObservationCheckpoints());
             if(req.method==='POST'&&['/api/hub/desktop/observe','/api/hub/desktop/rebuild'].includes(route))
                 return json(res,202,launchBeesDesktop(route.split('/').pop(),await readJson(req),releases));
             if(req.method==='GET'&&route==='/api/hub/local-services')

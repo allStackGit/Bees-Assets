@@ -2048,6 +2048,41 @@ function approvedTinyBrainsProfiles(machines) {
     const desktopMessage=document.createElement('small');
     desktopMessage.setAttribute('role','status');
     const desktopButtons=[];
+    const checkpointSelect=document.createElement('select');
+    checkpointSelect.setAttribute('aria-label','Observe checkpoint');
+    checkpointSelect.title='One saved opponent checkpoint per completed curriculum stage.';
+    checkpointSelect.append(new Option('Latest network',''));
+    checkpointSelect.hidden=true;
+    let checkpoints=new Map(),checkpointCheckedAt=0,checkpointLoading=false,desktopBusy=false;
+    // A continuation copies identical boundary records into its own archive.
+    // Keep the selected model stable while updating the owning job ID.
+    const checkpointKey=row=>[row.completed_stage,row.step,row.model_sha256].join(':');
+    async function refreshObserveCheckpoints() {
+        if(checkpointLoading||Date.now()-checkpointCheckedAt<30000)return;
+        checkpointLoading=true;
+        checkpointCheckedAt=Date.now();
+        try {
+            const response=await fetch('/api/hub/desktop/observe-checkpoints',{cache:'no-store'});
+            if(!response.ok)throw Error('HTTP '+response.status);
+            const data=await response.json();
+            if(!Array.isArray(data.checkpoints))throw Error('Invalid checkpoint list.');
+            const previous=checkpointSelect.value;
+            checkpoints=new Map(data.checkpoints.map(row=>[checkpointKey(row),row]));
+            const options=[new Option('Latest network','')];
+            for(const [key,row] of [...checkpoints].reverse())
+                options.push(new Option('Stage '+row.completed_stage+' completed · '+row.step.toLocaleString()+' steps',key));
+            if(previous&&!checkpoints.has(previous))
+                options.push(new Option('Selected checkpoint no longer available',previous));
+            checkpointSelect.replaceChildren(...options);
+            checkpointSelect.value=previous;
+            checkpointSelect.title='One saved opponent checkpoint per completed curriculum stage.';
+        }catch(error){
+            checkpointSelect.title='Checkpoint list unavailable: '+String(error.message||error);
+            if(!checkpoints.size&&!desktopBusy)desktopMessage.textContent=checkpointSelect.title;
+        }finally{
+            checkpointLoading=false;
+        }
+    }
     function desktopButton(label,operation,description,confirmation=null) {
         const button=document.createElement('button');
         button.type='button';
@@ -2055,12 +2090,21 @@ function approvedTinyBrainsProfiles(machines) {
         button.title=description;
         button.addEventListener('click',async()=>{
             if(confirmation&&!window.confirm(confirmation))return;
+            if(desktopBusy)return;
+            const selected=operation==='observe'&&checkpointSelect.value;
+            const checkpoint=selected?checkpoints.get(selected):null;
+            if(selected&&!checkpoint) {
+                desktopMessage.textContent='Selected checkpoint is unavailable. Choose another checkpoint.';
+                return;
+            }
+            desktopBusy=true;
+            checkpointSelect.disabled=true;
             desktopButtons.forEach(item=>item.disabled=true);
             desktopMessage.textContent='Opening local terminal…';
             try {
                 const response=await fetch('/api/hub/desktop/'+operation,{
                     method:'POST',headers:{'Content-Type':'application/json'},
-                    body:JSON.stringify({confirm_action:true}),
+                    body:JSON.stringify({confirm_action:true,...(checkpoint?{checkpoint}:{})}),
                 });
                 const data=await response.json();
                 if(!response.ok||data.requested!==true)
@@ -2069,6 +2113,8 @@ function approvedTinyBrainsProfiles(machines) {
             }catch(error){
                 desktopMessage.textContent=String(error.message||error);
             }finally{
+                desktopBusy=false;
+                checkpointSelect.disabled=false;
                 desktopButtons.forEach(item=>item.disabled=false);
             }
         });
@@ -2076,7 +2122,8 @@ function approvedTinyBrainsProfiles(machines) {
         desktopControls.append(button);
     }
     desktopButton('Observe','observe',
-        'Watch the latest verified Bees checkpoint play itself in Unity at the current curriculum stage. CPU inference; no training experience is submitted.');
+        'Watch the latest network or a selected curriculum boundary checkpoint play itself in Unity. CPU inference; no training experience is submitted.');
+    desktopControls.append(checkpointSelect);
     desktopButton('Pull and rebuild','rebuild',
         'Fetch the approved Bees source, build and install a Linux Unity worker release. The Hub adopts releases at its safe idle boundary.',
         'Pull and rebuild the Halifax Unity worker? Close the Bees Unity Editor first. Training will not be stopped; the new worker release will be selected for safe idle adoption.');
@@ -2092,6 +2139,8 @@ function approvedTinyBrainsProfiles(machines) {
                 typeof data.generation!=='string'||!data.generation)
                 throw Error('Invalid version response');
             desktopControls.hidden=data.bees_desktop_actions!==true;
+            checkpointSelect.hidden=data.bees_observe_checkpoints!==true;
+            if(!desktopControls.hidden&&!checkpointSelect.hidden)void refreshObserveCheckpoints();
             if(data.generation!==generation||
                 (data.source_commit||null)!==commit||
                 (data.frontend_revision||null)!==frontendRevision) {
