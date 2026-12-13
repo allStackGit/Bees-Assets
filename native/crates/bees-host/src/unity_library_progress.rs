@@ -344,7 +344,10 @@ impl UnityLibraryProgress {
             commander_name: input.player_name.as_deref().map(str::trim)
                 .filter(|name| valid_commander_name(name)).map(str::to_owned),
             campaign_tooltips: input.show_tooltips,
-            mouse_edge_scrolling: input.use_mouse_scrolling,
+            // Unity's UserProgressData loader defaults an absent
+            // UseMouseScrolling field to true. Preserve that behavior for
+            // older/sparse profiles instead of treating absence as Off.
+            mouse_edge_scrolling: Some(input.use_mouse_scrolling.unwrap_or(true)),
             has_met_scientists: input.has_met_alejandra_and_emilia,
             has_seen_carrier_intro: input.has_seen_carrier_intro,
             has_seen_build_interface: input.has_seen_build_interface,
