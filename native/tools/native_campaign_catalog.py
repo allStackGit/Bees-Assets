@@ -919,6 +919,53 @@ def load_titania_beenoculars_target_position() -> tuple[float, float]:
     return position
 
 
+def load_titania_beenoculars_enhancement_waves() -> tuple[dict, ...]:
+    """Read Titania II's additional source-authored reinforcement callbacks."""
+    root = Path(__file__).resolve().parents[2]
+    enhancement_path = root / "Scripts/Levels/Level.Titania2Enhancements.cs"
+    type_path = root / "Scripts/ConfigData.Types.cs"
+    try:
+        enhancement_source = enhancement_path.read_text(encoding="utf-8")
+        type_source = type_path.read_text(encoding="utf-8")
+    except OSError as error:
+        raise ValueError("cannot read Titania Beenoculars enhancement waves") from error
+    method = _csharp_method_body(enhancement_source, "StartTitania2Enhancements")
+    ship_types = _unity_ship_type_ids(type_source)
+    calls = list(re.finditer(
+        r"ScheduleTitania2ExtraWave\s*\(\s*"
+        r"(\d+(?:\.\d+)?)f\s*,\s*"
+        r"([-+]?\d+(?:\.\d+)?)f\s*,\s*"
+        r"([-+]?\d+(?:\.\d+)?)f\s*,\s*(.*?)\)\s*;",
+        method, re.S,
+    ))
+    expected_delays = (15, 20, 25, 30, 75, 135, 225, 315, 390, 405)
+    if tuple(float(call.group(1)) for call in calls) != tuple(expected_delays):
+        raise ValueError("Titania Beenoculars enhancement timers changed")
+    result = []
+    composition_pattern = re.compile(
+        r"\(\s*ConfigData\.ShipTypes\.(\w+)\s*,\s*(\d+)\s*\)"
+    )
+    for call in calls:
+        compositions = list(composition_pattern.finditer(call.group(4)))
+        residue = composition_pattern.sub("", call.group(4)).strip().strip(",").strip()
+        squads = tuple((match.group(1), int(match.group(2)))
+                       for match in compositions)
+        if (not squads or residue or any(name not in ship_types or count <= 0
+                                         for name, count in squads)):
+            raise ValueError("Titania Beenoculars enhancement composition changed")
+        values = tuple(float(call.group(index)) for index in range(1, 4))
+        if any(not math.isfinite(value) for value in values):
+            raise ValueError("Titania Beenoculars enhancement route is nonfinite")
+        result.append({
+            "after_seconds": values[0],
+            "normalized_x": values[1],
+            "normalized_y": values[2],
+            "squads": squads,
+            "ship_types": tuple(ship_types[name] for name, _ in squads),
+        })
+    return tuple(result)
+
+
 def load_uranus_new_threat_reinforcement_wave() -> tuple[
     float, tuple[int, ...], tuple[float, float]
 ]:

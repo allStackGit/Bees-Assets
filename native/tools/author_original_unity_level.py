@@ -26,6 +26,7 @@ from native_campaign_catalog import (
     load_original_campaign_catalog, load_original_campaign_levels,
     load_pluto_bluer_pastures_contract, load_titania_beenoculars_waves,
     load_titania_beenoculars_target_position,
+    load_titania_beenoculars_enhancement_waves,
     load_titania_minesweeper_reinforcement_wave,
     load_titania_minesweeper_exit_contract,
     load_uranus_new_threat_reinforcement_wave,
@@ -2975,7 +2976,7 @@ def _source_neptune_pressing_forward_wave(scene: dict, player_side: int) -> list
 
 
 def _source_titania_beenoculars_waves(scene: dict, player_side: int) -> list[dict]:
-    """Translate Titania II's four immediate squads and five timed waves."""
+    """Translate Titania II's opening and all source-timed Bee waves."""
     source_file = (Path(__file__).resolve().parents[2] /
                    "Scripts/Levels/Titania2Beenoculars.cs")
     source = source_file.read_text(encoding="utf-8")
@@ -3007,35 +3008,9 @@ def _source_titania_beenoculars_waves(scene: dict, player_side: int) -> list[dic
     cursor, marker = 0, "AddTitania2BeeWave(new List<SavedSquad>()"
     parsed_opening = []
     parsed_timed: dict[int, list[int]] = {}
-    while (position := method.find(marker, cursor)) >= 0:
-        opening = method.find("{", position + len(marker))
-        depth = 0
-        closing = None
-        for offset in range(opening, len(method)):
-            depth += (method[offset] == "{") - (method[offset] == "}")
-            if depth == 0:
-                closing = offset
-                break
-        if closing is None:
-            raise ValueError("Unity Titania II source squad list is malformed")
-        specs = [(name, int(count), fewer == "true", more == "true")
-            for name, count, fewer, more in re.findall(
-                r"GetSquadByComposition\(this,\s*ConfigData\.ShipTypes\.(\w+),"
-                r"\s*(\d+)(?:,\s*(true|false))?(?:,\s*(true|false))?\)",
-                method[opening + 1:closing],
-            )]
-        call_end = method.find(");", closing)
-        if not specs or call_end < 0:
-            raise ValueError("Unity Titania II source reinforcement call is incomplete")
-        route = _source_call_arguments(method[closing + 1:call_end])
-        if len(route) != 2:
-            raise ValueError("Unity Titania II source lane is incomplete")
-        try:
-            normalized = tuple(float(value.removesuffix("f")) for value in route)
-        except ValueError as error:
-            raise ValueError("Unity Titania II source lane is not numeric") from error
-        due = next((delay for timer_position, delay in reversed(timers)
-                    if timer_position < position), 0.1)
+
+    def append_wave(due: float, specs: list[tuple[str, int, bool, bool]],
+                    normalized: tuple[float, float]) -> None:
         horizontal_entry = abs(normalized[0]) >= abs(normalized[1])
         for squad_index, spec in enumerate(specs):
             lane_offset = (squad_index - (len(specs) - 1) * 0.5) * 0.16
@@ -3074,12 +3049,51 @@ def _source_titania_beenoculars_waves(scene: dict, player_side: int) -> list[dic
                 "spawn": spawn,
                 "entry": entry,
             })
+
+    while (position := method.find(marker, cursor)) >= 0:
+        opening = method.find("{", position + len(marker))
+        depth = 0
+        closing = None
+        for offset in range(opening, len(method)):
+            depth += (method[offset] == "{") - (method[offset] == "}")
+            if depth == 0:
+                closing = offset
+                break
+        if closing is None:
+            raise ValueError("Unity Titania II source squad list is malformed")
+        specs = [(name, int(count), fewer == "true", more == "true")
+            for name, count, fewer, more in re.findall(
+                r"GetSquadByComposition\(this,\s*ConfigData\.ShipTypes\.(\w+),"
+                r"\s*(\d+)(?:,\s*(true|false))?(?:,\s*(true|false))?\)",
+                method[opening + 1:closing],
+            )]
+        call_end = method.find(");", closing)
+        if not specs or call_end < 0:
+            raise ValueError("Unity Titania II source reinforcement call is incomplete")
+        route = _source_call_arguments(method[closing + 1:call_end])
+        if len(route) != 2:
+            raise ValueError("Unity Titania II source lane is incomplete")
+        try:
+            normalized = tuple(float(value.removesuffix("f")) for value in route)
+        except ValueError as error:
+            raise ValueError("Unity Titania II source lane is not numeric") from error
+        due = next((delay for timer_position, delay in reversed(timers)
+                    if timer_position < position), 0.1)
+        append_wave(due, specs, normalized)
         cursor = closing + 1
     if len(parsed_opening) != len(source_opening) or set(parsed_timed) != set(source_timed):
         raise ValueError("Unity Titania II source opening or timed waves changed")
     for due, expected in source_timed.items():
         if parsed_timed.get(due) != list(expected):
             raise ValueError("Unity Titania II source timed wave composition changed")
+
+    for extra in load_titania_beenoculars_enhancement_waves():
+        specs = [(name, count, True, True)
+                 for name, count in extra["squads"]]
+        append_wave(
+            extra["after_seconds"], specs,
+            (extra["normalized_x"], extra["normalized_y"]),
+        )
     if not waves:
         raise ValueError("Unity Titania II source has no physical reinforcement squads")
     return waves

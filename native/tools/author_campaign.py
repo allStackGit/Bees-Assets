@@ -52,6 +52,7 @@ from native_campaign_catalog import (
     load_neptune_pressing_forward_wave,
     load_neptune_production_wave_types,
     load_titania_beenoculars_waves,
+    load_titania_beenoculars_enhancement_waves,
 )
 
 
@@ -266,6 +267,10 @@ def titania_beenoculars_waves_match_source(scene: dict, level: dict) -> bool:
         load_titania_beenoculars_waves()
     expected = {second: list(types)
                 for second, types in source_timed_waves.items()}
+    expected.update({
+        int(wave["after_seconds"]): list(wave["ship_types"])
+        for wave in load_titania_beenoculars_enhancement_waves()
+    })
     waves = level.get("reinforcements")
     if not isinstance(waves, list):
         return False
