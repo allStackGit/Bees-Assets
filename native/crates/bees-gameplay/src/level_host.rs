@@ -729,7 +729,10 @@ pub struct NativeLevelBatchDriver {
     inference: NativeLevelInferenceBatch,
     decisions: Vec<Decision>,
     /// Reused per-world action rows only for opted-in parallel physics.
-    parallel_actions: Vec<Option<Vec<Decision>>>,
+    /// Keep storage independent from scheduling so a completed arena does
+    /// not drop its decision capacity before its next episode.
+    parallel_actions: Vec<Vec<Decision>>,
+    parallel_active: Vec<bool>,
     /// Sorted indices whose source Stage identities must be minted on the
     /// owning thread, reused across model rounds.
     parallel_serial_worlds: Vec<usize>,
@@ -796,6 +799,7 @@ impl NativeLevelBatchDriver {
         Ok(Self {
             worlds, inference, decisions: Vec::new(),
             parallel_actions: Vec::new(),
+            parallel_active: Vec::new(),
             parallel_serial_worlds: Vec::new(),
         })
     }
@@ -916,6 +920,7 @@ impl NativeLevelBatchDriver {
             inference: NativeLevelInferenceBatch::new(),
             decisions: Vec::new(),
             parallel_actions: Vec::new(),
+            parallel_active: Vec::new(),
             parallel_serial_worlds: Vec::new(),
         };
         for index in 0..simulation.world_count() {
@@ -1616,7 +1621,7 @@ impl NativeLevelBatchDriver {
         B: NativePolicyInference,
     {
         self.step_with_dispatch(simulation, backend, None,
-            |simulation, batch, backend, mut build, decisions, _parallel_actions, _serialized_worlds, selected| {
+            |simulation, batch, backend, mut build, decisions, _parallel_actions, _active, _serialized_worlds, selected| {
                 step_batched_levels_selected(simulation, batch, backend,
                     &mut build, decisions, selected)
             })
@@ -1641,9 +1646,10 @@ impl NativeLevelBatchDriver {
         B: NativePolicyInference,
     {
         self.step_with_dispatch(simulation, backend, None,
-            |simulation, batch, backend, mut build, decisions, parallel_actions, serialized_worlds, selected| {
+            |simulation, batch, backend, mut build, decisions, parallel_actions, active, serialized_worlds, selected| {
                 step_batched_levels_parallel_selected(simulation, batch, backend,
-                    &mut build, decisions, parallel_actions, serialized_worlds, workers, selected)
+                    &mut build, decisions, parallel_actions, active,
+                    serialized_worlds, workers, selected)
             })
     }
 
@@ -1660,7 +1666,7 @@ impl NativeLevelBatchDriver {
         B: NativePolicyInference,
     {
         self.step_with_dispatch(simulation, backend, Some(selected),
-            |simulation, batch, backend, mut build, decisions, _actions, _serialized, selected| {
+            |simulation, batch, backend, mut build, decisions, _actions, _active, _serialized, selected| {
                 step_batched_levels_selected(simulation, batch, backend, &mut build, decisions, selected)
             })
     }
@@ -1679,9 +1685,9 @@ impl NativeLevelBatchDriver {
         B: NativePolicyInference,
     {
         self.step_with_dispatch(simulation, backend, Some(selected),
-            |simulation, batch, backend, mut build, decisions, actions, serialized, selected| {
+            |simulation, batch, backend, mut build, decisions, actions, active, serialized, selected| {
                 step_batched_levels_parallel_selected(simulation, batch, backend, &mut build,
-                    decisions, actions, serialized, workers, selected)
+                    decisions, actions, active, serialized, workers, selected)
             })
     }
 
@@ -1706,7 +1712,8 @@ impl NativeLevelBatchDriver {
             &mut dyn FnMut(usize, &World<NativeLevelState<M, A>>,
                 &mut NativeLevelInferenceBatch)
                 -> Result<(), NativeLevelSourceError<M::Error>>,
-            &mut Vec<Decision>, &mut Vec<Option<Vec<Decision>>>, &mut Vec<usize>,
+            &mut Vec<Decision>, &mut Vec<Vec<Decision>>, &mut Vec<bool>,
+            &mut Vec<usize>,
             Option<&[bool]>,
         ) -> Result<NativeBatchedStepCounts,
             NativeBatchedStepError<NativeLevelSourceError<M::Error>, B::Error>>,
@@ -1774,6 +1781,7 @@ impl NativeLevelBatchDriver {
                 Ok(())
             },
             &mut self.decisions, &mut self.parallel_actions,
+            &mut self.parallel_active,
             &mut self.parallel_serial_worlds,
             selected,
         )

@@ -755,13 +755,14 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
     }
 
     /// Execute one already-validated model decision batch through the
-    /// authoritative game rules. `None` skips a world and `Some(empty)`
-    /// advances its physics without an AI action. All arenas keep unique
-    /// mutable ownership. Model inference and durable delivery stay with
-    /// the caller and are never executed on the CPU worker threads.
+    /// authoritative game rules. `active_worlds` controls scheduling;
+    /// an active arena with an empty decision row advances without an AI
+    /// action. All arenas keep unique mutable ownership. Model inference
+    /// and durable delivery stay with the caller and never run on workers.
     pub fn step_selected_worlds_parallel(
         &mut self,
-        actions: &[Option<Vec<Decision>>],
+        actions: &[Vec<Decision>],
+        active_worlds: &[bool],
         worker_count: NonZeroUsize,
     ) -> Result<ParallelSelectedStep<R::Error>, &'static str>
     where
@@ -769,7 +770,9 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
         R: Sync,
         R::Error: Send,
     {
-        self.step_selected_worlds_partitioned(actions, worker_count, &[])
+        self.step_selected_worlds_partitioned(
+            actions, active_worlds, worker_count, &[],
+        )
     }
 
     /// The source Stage allocator is globally ordered across independent
@@ -784,7 +787,8 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
     /// by their original indices; no partial batch is a valid trajectory.
     pub fn step_selected_worlds_partitioned(
         &mut self,
-        actions: &[Option<Vec<Decision>>],
+        actions: &[Vec<Decision>],
+        active_worlds: &[bool],
         worker_count: NonZeroUsize,
         serialized_indices: &[usize],
     ) -> Result<ParallelSelectedStep<R::Error>, &'static str>
@@ -793,7 +797,8 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
         R: Sync,
         R::Error: Send,
     {
-        if actions.len() != self.worlds.len() {
+        if actions.len() != self.worlds.len() ||
+            active_worlds.len() != self.worlds.len() {
             return Err("parallel action count must match registered worlds");
         }
         if serialized_indices.windows(2).any(|pair| pair[0] >= pair[1]) ||
@@ -809,10 +814,10 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
             direct_dispatch: false,
             serialized_arenas: 0,
         };
-        let scheduled = actions.iter().filter(|entry| entry.is_some()).count();
+        let scheduled = active_worlds.iter().filter(|&&active| active).count();
         if scheduled == 0 { return Ok(report); }
-        let parallel_count = actions.iter().enumerate().filter(|(index, action)|
-            action.is_some() && serialized_indices.binary_search(index).is_err()
+        let parallel_count = active_worlds.iter().enumerate().filter(|(index, active)|
+            **active && serialized_indices.binary_search(index).is_err()
         ).count();
         let workers = worker_count.get().min(parallel_count);
         // An arena allocation is stable across episode resets, whereas the
@@ -834,8 +839,9 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
             let started = Instant::now();
             let mut measurements = Measurements::default();
             let mut arenas = 0;
-            for (index, (world, action)) in self.worlds.iter_mut().zip(actions).enumerate() {
-                let Some(action) = action else { continue };
+            for (index, ((world, action), active)) in self.worlds.iter_mut()
+                .zip(actions).zip(active_worlds).enumerate() {
+                if !*active { continue; }
                 arenas += 1;
                 report.serialized_arenas += usize::from(
                     serialized_indices.binary_search(&index).is_ok());
@@ -862,11 +868,11 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
             let started = Instant::now();
             let mut measurements = Measurements::default();
             for &index in serialized_indices {
-                let Some(action) = &actions[index] else { continue };
+                if !active_worlds[index] { continue; }
                 report.serialized_arenas += 1;
                 let world = &mut self.worlds[index];
                 if let Err(error) = step_one(
-                    rules, dt, sample, world, action, &mut measurements,
+                    rules, dt, sample, world, &actions[index], &mut measurements,
                 ) {
                     report.failed_worlds.push((index, error));
                     break;
@@ -898,13 +904,13 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
         // training cannot drift into different collision implementations.
         let outcomes = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             pool.install(|| {
-                self.worlds.par_iter_mut().zip(actions.par_iter()).enumerate()
-                    .filter_map(|(index, (world, action))| {
-                        if serialized_indices.binary_search(&index).is_ok() {
+                self.worlds.par_iter_mut().zip(actions.par_iter())
+                    .zip(active_worlds.par_iter()).enumerate()
+                    .filter_map(|(index, ((world, action), active))| {
+                        if !*active || serialized_indices.binary_search(&index).is_ok() {
                             None
                         } else {
-                            action.as_ref().map(|action|
-                                (index, world, action.as_slice()))
+                            Some((index, world, action.as_slice()))
                         }
                     })
                     .fold(

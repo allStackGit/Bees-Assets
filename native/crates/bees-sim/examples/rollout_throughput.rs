@@ -217,8 +217,9 @@ fn measure_model_step_dispatch(
 ) -> (u64, u64, u64, u64, u64, u64) {
     use std::time::Instant;
     let mut sim = build_worlds(opt, assets, projectiles);
-    let actions = (0..opt.worlds).map(|_| Some(Vec::<Decision>::new()))
+    let actions = (0..opt.worlds).map(|_| Vec::<Decision>::new())
         .collect::<Vec<_>>();
+    let active_worlds = vec![true; opt.worlds];
     let serial_indices = (0..opt.serial_worlds).collect::<Vec<_>>();
     // No hidden warm-up worlds: both modes start with identical authored
     // hulls, RNG and physics state and complete exactly opt.steps ticks.
@@ -227,7 +228,8 @@ fn measure_model_step_dispatch(
     let mut source_serial_arenas = 0usize;
     for _ in 0..opt.steps {
         let report = sim.step_selected_worlds_partitioned(
-            &actions, NonZeroUsize::new(workers).unwrap(), &serial_indices,
+            &actions, &active_worlds,
+            NonZeroUsize::new(workers).unwrap(), &serial_indices,
         ).expect("matching arena action count");
         assert!(report.failed_worlds.is_empty(), "model-step physics failed");
         assert_eq!(report.worlds_stepped, opt.worlds);

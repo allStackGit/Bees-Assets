@@ -194,7 +194,8 @@ pub fn step_batched_levels_parallel<M, A, B, F, SourceError>(
     backend: &mut B,
     build_observations: &mut F,
     decisions: &mut Vec<Decision>,
-    per_world_actions: &mut Vec<Option<Vec<Decision>>>,
+    per_world_actions: &mut Vec<Vec<Decision>>,
+    active_worlds: &mut Vec<bool>,
     serialized_worlds: &mut Vec<usize>,
     workers: NonZeroUsize,
 ) -> Result<NativeBatchedStepCounts,
@@ -208,7 +209,8 @@ where
     ) -> Result<(), SourceError>,
 {
     step_batched_levels_parallel_selected(simulation, batch, backend,
-        build_observations, decisions, per_world_actions, serialized_worlds,
+        build_observations, decisions, per_world_actions, active_worlds,
+        serialized_worlds,
         workers, None)
 }
 
@@ -218,7 +220,8 @@ pub fn step_batched_levels_parallel_selected<M, A, B, F, SourceError>(
     backend: &mut B,
     build_observations: &mut F,
     decisions: &mut Vec<Decision>,
-    per_world_actions: &mut Vec<Option<Vec<Decision>>>,
+    per_world_actions: &mut Vec<Vec<Decision>>,
+    active_worlds: &mut Vec<bool>,
     serialized_worlds: &mut Vec<usize>,
     workers: NonZeroUsize,
     selected: Option<&[bool]>,
@@ -235,28 +238,29 @@ where
         simulation, batch, backend, build_observations, decisions,
         selected,
         |simulation, batch, _decisions, counts| {
-            per_world_actions.resize_with(simulation.world_count(), || None);
+            per_world_actions.resize_with(simulation.world_count(), Vec::new);
             per_world_actions.truncate(simulation.world_count());
+            active_worlds.resize(simulation.world_count(), false);
+            active_worlds.truncate(simulation.world_count());
+            active_worlds.fill(false);
             // Prepare ALL world actions and prove their current identity
             // before *any* physical world advances.
             for index in 0..simulation.world_count() {
                 if selected.is_some_and(|selected| !selected.get(index).copied().unwrap_or(false)) {
-                    per_world_actions[index] = None;
                     continue;
                 }
                 let world = simulation.world(index)
                     .ok_or(NativeBatchedStepError::MissingWorld { index })?;
                 if world.is_failed() || world.state.events.completed() ||
                     world.state.events.was_aborted() {
-                    per_world_actions[index] = None;
                     continue;
                 }
-                let output = per_world_actions[index]
-                    .get_or_insert_with(Vec::new);
+                let output = &mut per_world_actions[index];
                 batch.decisions_for_world(world, output)
                     .map_err(|error|
                         NativeBatchedStepError::Dispatch { index, error }
                     )?;
+                active_worlds[index] = true;
             }
             // A live Scout can spawn a Beacon and claim a globally
             // ordered Stage SquadLifetime this fixed tick. Only worlds
@@ -265,7 +269,7 @@ where
             // changing the allocator's deterministic request sequence.
             serialized_worlds.clear();
             for index in 0..simulation.world_count() {
-                if per_world_actions[index].is_none() { continue; }
+                if !active_worlds[index] { continue; }
                 let world = simulation.world(index)
                     .expect("validated current native world index");
                 // The fixed-step clock is authoritative for the next
@@ -282,7 +286,7 @@ where
             counts.serialized_for_stage_ids =
                 !serialized_worlds.is_empty() && workers.get() > 1;
             let report = simulation.step_selected_worlds_partitioned(
-                per_world_actions, workers, serialized_worlds,
+                per_world_actions, active_worlds, workers, serialized_worlds,
             ).map_err(NativeBatchedStepError::ParallelPlan)?;
             counts.worlds_stepped = report.worlds_stepped;
             counts.serialized_stage_arenas = report.serialized_arenas;
