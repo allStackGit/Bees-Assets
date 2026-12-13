@@ -1394,7 +1394,8 @@ def _dynamic_trajectories(
         frame.clear()
 
 
-def trajectories(rollouts, horizon, behavior_id, measurements=None):
+def trajectories(rollouts, horizon, behavior_id, measurements=None,
+                action_mask_cache=None):
     from native_poca_trajectory import (
         NativeAgentExperience as AgentExperience,
         NativeAgentStatus as AgentStatus,
@@ -1404,7 +1405,8 @@ def trajectories(rollouts, horizon, behavior_id, measurements=None):
     from mlagents.trainers.torch_entities.action_log_probs import LogProbsTuple
     from mlagents_envs.base_env import ActionTuple
 
-    action_mask_cache = {}
+    if action_mask_cache is None:
+        action_mask_cache = {}
     for rollout in rollouts:
         if len(rollout) == 8:
             yield from _dynamic_trajectories(
@@ -1887,6 +1889,7 @@ def main():
 
     episode_keys = set()
     capture_stats = {}
+    action_mask_cache = {}
     capture_read_wall_seconds = 0.0
     trajectory_ingest_wall_seconds = 0.0
     capture_read_cpu_seconds = 0.0
@@ -1924,7 +1927,7 @@ def main():
             trajectory = None
             for trajectory in trajectories(
                 (rollout,), settings.time_horizon, behavior.behavior_id,
-                capture_stats,
+                capture_stats, action_mask_cache,
             ):
                 trajectory_experiences = len(trajectory.steps)
                 if not trajectory_experiences:
