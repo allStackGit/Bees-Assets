@@ -2224,6 +2224,7 @@ def main():
     inference_directory=None
     overflow_route=None
     capacity_handle=None
+    capacity_shared=False
     from bees_capacity_search import (best_population, qualified_population,
         next_population_probe, population_step, trial_retry_delay, EARLY_LOSS, MIN_GAIN)
     # Trial IDs encode (secondary optimizer share, overflow collector count).
@@ -2262,19 +2263,25 @@ def main():
     stop_file=root/"stop.request"
 
     def release_capacity_trial():
-        nonlocal capacity_handle
+        nonlocal capacity_handle,capacity_shared
         if capacity_handle is not None:
             capacity_handle.close()
             capacity_handle=None
+        capacity_shared=False
 
-    def acquire_capacity_trial():
-        nonlocal capacity_handle
-        if not native_wan or capacity_handle is not None:
+    def acquire_capacity_trial(*, shared=False):
+        nonlocal capacity_handle,capacity_shared
+        if not native_wan:
             return True
+        if capacity_handle is not None:
+            if capacity_shared==shared:
+                return True
+            release_capacity_trial()
         import fcntl
         handle=capacity_lock.open("a+b")
         try:
-            fcntl.flock(handle,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            mode=fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+            fcntl.flock(handle,mode|fcntl.LOCK_NB)
         except BlockingIOError:
             handle.close()
             return False
@@ -2282,6 +2289,7 @@ def main():
             handle.close()
             raise
         capacity_handle=handle
+        capacity_shared=shared
         return True
 
     def close_local_inference():
@@ -2387,10 +2395,7 @@ def main():
             # Missing diagnostics must never prevent a checkpoint continuation.
             return None
 
-    warm_population_until = 0.0
-
     def launch_local_workers():
-        nonlocal warm_population_until
         if not actor_pipeline:
             return
         actor_script=training_script.with_name("bees_elastic_wan_actor_worker.py")
@@ -2486,9 +2491,7 @@ def main():
             retained = continuation_population(local_arenas_per_process)
             if retained is not None:
                 initial_processes = retained
-                adaptive_state["bootstrap_done"] = True
-                adaptive_state["bootstrap_finished"] = True
-                log(f"[Bees adaptive collectors] seed continuation at {retained} previously measured players; requalify on current topology.", flush=True)
+                log(f"[Bees adaptive collectors] seed continuation at {retained} previously measured players; requalify local supply on current topology.", flush=True)
         else:
             initial_processes,remainder=divmod(job["num_envs"],local_arenas_per_process)
             if remainder:
@@ -2557,12 +2560,6 @@ def main():
                                      env=actor_env,start_new_session=True)
             local_workers[-1]=(process,staged,reservation)
             log(f"[Bees Hub collector] {index+1}/{collectors} envs={envs} inference={'shared-gpu' if shared_gpu else actor_device} threads={threads}",flush=True)
-        if native_wan and job.get("auto_envs") and adaptive_state["bootstrap_done"]:
-            # Let new remote machines calibrate while the learner collects
-            # at its measured incumbent, rather than holding the exclusive
-            # topology lock through the entire local optimizer search.
-            warm_population_until = time.monotonic()+90
-            release_capacity_trial()
 
     def set_gpu_route(index,reason):
         share,overflow_count=decode_gpu_route(index)
@@ -3386,13 +3383,21 @@ def main():
         except (OSError,ValueError,KeyError,TypeError):
             return None
 
+    def all_local_pool_enabled():
+        try:
+            for index in range(collectors):
+                report=root/f"collector-{index}-throughput.json"
+                if (time.time()-report.stat().st_mtime>30 or
+                        json.loads(report.read_text()).get("broker_experience_pool_enabled")!=1):
+                    return False
+            return True
+        except (OSError,ValueError,TypeError):
+            return False
+
     def tune_capacity():
         if not adaptive_targets:
             return
         now=time.monotonic()
-        if now < warm_population_until:
-            adapt_environments(safety_only=True)
-            return
         topology=external_topology()
         if topology is None:
             # Do not compare rates from unknown remote topology. Safety
@@ -3406,6 +3411,16 @@ def main():
             release_capacity_trial()
             return
         stage,remote_topology=topology
+        # Local bootstrap measures only local staged rows, with the existing
+        # broker-pressure and memory gates. Remote supply probes can coexist
+        # with it; they must not reset its local population windows. The
+        # coupled optimizer/GPU trials still require an identical topology.
+        independent_supply=(native_wan and not adaptive_state["bootstrap_done"]
+                            and all_local_pool_enabled())
+        if (independent_supply
+                and adaptive_state["external_topology"] is not None
+                and adaptive_state["curriculum_stage"]==stage):
+            adaptive_state["external_topology"]=remote_topology
         if (adaptive_state["external_topology"]!=remote_topology
                 or adaptive_state["curriculum_stage"]!=stage):
             # Keep the incumbent allocation, but never compare measurements
@@ -3413,6 +3428,8 @@ def main():
             known=adaptive_state["external_topology"] is not None
             restore=(adaptive_state["best_count"] if adaptive_state["probe_started"] is not None
                      else adaptive_state["restore_count"])
+            if known and adaptive_state["curriculum_stage"]!=stage:
+                adaptive_state["bootstrap_done"]=False
             adaptive_state.update(external_topology=remote_topology,curriculum_stage=stage,
                 restore_count=restore,probe_started=None,
                 settled=False,
@@ -3463,7 +3480,11 @@ def main():
             # Try to recover the sensors without claiming the shared lock.
             adapt_environments(safety_only=True)
             return
-        if not acquire_capacity_trial():
+        # Only the experience-pool supply screen measures local rows
+        # independently. Legacy broker and coupled trials remain exclusive.
+        shared_supply=(independent_supply or
+                       (capacity_shared and adaptive_state["planned_targets"] is not None))
+        if not acquire_capacity_trial(shared=shared_supply):
             # A remote search must not suppress local emergency contraction.
             adapt_environments(safety_only=True)
             return
@@ -3479,6 +3500,11 @@ def main():
             gpu_active=False
         if not gpu_active and due_env:
             adapt_environments()
+        if capacity_shared:
+            if ((adaptive_state["bootstrap_done"] or adaptive_state["settled"])
+                    and adaptive_state["planned_targets"] is None):
+                release_capacity_trial()
+            return
         if adaptive_state["settled"] and adaptive_state["planned_targets"] is None:
             adapt_gpu_placement()
         if (adaptive_state["settled"] and adaptive_state["planned_targets"] is None
