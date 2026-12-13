@@ -3930,7 +3930,7 @@ class ExperimentHub {
             throw Error('Historical evaluation imports require a registered TinyBrains project.');
         return this.evaluationHistory.importHistorical(value,this.state.jobs.map(j=>j.id));
     }
-    progressComparison(projectId,jobIds=null,known=new Map()) {
+    progressComparison(projectId,jobIds=null,known=new Map(),checkpointsOnly=false) {
         this.project(projectId);
         let comparisonJobs=jobIds!==null&&['bees_native','bees_rollout'].includes(projectId)
             ?this.state.jobs:[...this.state.jobs,...this.historicalEvaluations()];
@@ -3939,6 +3939,9 @@ class ExperimentHub {
             const selected=new Set(jobIds);
             comparisonJobs=comparisonJobs.filter(job=>
                 job.project_id===projectId&&selected.has(job.id));
+            if(checkpointsOnly)return {
+                evaluations:this.evaluationHistory.snapshot(projectId,comparisonJobs,true).samples,
+            };
             // Tokens are valid only for this coordinator lifetime. A restart,
             // recovery or archive replacement cannot certify an old response.
             this.comparisonEpoch??=crypto.randomUUID();
