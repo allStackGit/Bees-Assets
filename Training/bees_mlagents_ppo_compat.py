@@ -7025,6 +7025,66 @@ def _poca_dual_plan_source(cache, indices, device, *, group_action_arrays=None):
             indices,group_action_arrays)
 
 
+def _poca_minibatch_team_groups(cache):
+    """Find exact complete-team observation multisets once per update.
+
+    Only the shared compact observation pool supplies authoritative
+    identities for both focal and group observations. No approximate
+    observation matching, episode inference or device read is involved.
+    """
+    import numpy as np
+    group = cache.get("groupmate_obs")
+    focal = cache.get("current_obs", ())
+    counts = cache.get("groupmate_counts")
+    if (not isinstance(group, _PocaPackedGroupObs) or len(focal)!=1
+            or counts is None or len(group.fields)!=1 or not group.fields[0]
+            or group.focal_ids is None):
+        return None
+    size = len(counts)
+    if (size<128 or not np.array_equal(group.focal_ids,np.arange(size))
+            or any(p is None or p.values is not focal[0] for p in group.fields[0])):
+        return None
+    maximum = int(counts.max())
+    if not 0<maximum<=len(group.fields[0]):
+        return None
+    # Each member is a pool row, and each focal row has its own identity.
+    # Teams therefore contain at most maximum+1 eligible focal samples.
+    # Repeated observations without the same entire team cannot join them.
+    keys = np.full((size,maximum+1),-1,dtype=np.int64)
+    keys[:,0] = group.focal_ids
+    for i,position in enumerate(group.fields[0][:maximum]):
+        rows = np.flatnonzero(counts>i)
+        ids = position.lookup[rows]
+        if (ids<0).any():
+            return None
+        keys[rows,i+1] = ids
+    keys.sort(axis=1)
+    packed = keys.view(np.dtype((np.void,keys.shape[1]*keys.itemsize))).reshape(-1)
+    _,inverse = np.unique(packed,return_inverse=True)
+    inverse = inverse.reshape(-1)
+    groups = int(inverse.max())+1
+    # Match the existing critic reuse admission: don't alter the batching
+    # strategy for workloads without substantial reusable team values.
+    if size-groups<max(32,(size+3)//4):
+        return None
+    return inverse,groups
+
+
+def _poca_shuffle_team_minibatches(order, used, team_groups):
+    """Shuffle independent teams, keeping their retained rows adjacent.
+
+    The preceding ordinary row shuffle still decides which tail rows are
+    omitted. Every retained row participates exactly once this epoch;
+    only minibatch membership/order changes. Reuse applies to the exact
+    critic computation, not to actor losses or individual weights.
+    """
+    import numpy as np
+    labels,groups = team_groups
+    rank = np.random.permutation(groups)
+    rows = order[:used]
+    order[:used] = rows[np.argsort(rank[labels[rows]],kind="stable")]
+
+
 def _poca_unique_team_rows(size, groups):
     """Find repeated complete teams using exact local observation identities.
 
@@ -14345,6 +14405,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             and torch.cuda.current_device() == 0
             and _poca_dual_options_compatible()
         )
+        team_groups = (_poca_minibatch_team_groups(tensor_cache)
+                       if packed_lookahead and self.policy.sequence_length==1
+                       and not dual_enabled else None)
         cpu_preparer = (
             _PocaCpuMinibatchPreparer(tensor_cache)
             if tensor_cache is not None and not dual_enabled and not packed_lookahead
@@ -14527,6 +14590,10 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                         dtype=np.int64,
                     )
                     np.random.shuffle(epoch_order)
+                    if team_groups is not None:
+                        _poca_shuffle_team_minibatches(epoch_order,
+                            (buffer_length//current_batch_size)*current_batch_size,
+                            team_groups)
 
                 epoch_num_batches = (
                     buffer_length // current_batch_size
