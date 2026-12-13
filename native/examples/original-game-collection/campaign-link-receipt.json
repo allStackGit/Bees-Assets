@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "kind": "native_original_campaign_source_collection_published",
-  "collection_receipt_sha256": "3e1a92cf7409d1401a8c6d42e3de43b49bc3964c9828ffd008962f46a244ad50",
+  "collection_receipt_sha256": "7e4cd3fab0654351e5d1b65aa089254e3d73002be7a4a50949204414772268ee",
   "source_options_sha256": "379b40a5e2a7a9c062f86b6cfb8ce628c97ead7f51e65129ba8200c3257b8ef3",
   "source_catalog_sha256": "d42dadfcb2bf73be819945bf3adaeb02cad3ac89ebf906cf625f639d9e4e2b30",
   "campaign": "original-campaign/campaign.json",

@@ -1353,6 +1353,12 @@ def original_campaign_source_artifacts() -> tuple[Path, ...]:
         root / "native" / "tools" / "import-unity-polygon-obstacle.mjs",
         root / "native" / "tools" / "import-unity-projectile-colliders.mjs",
         root / "native" / "tools" / "import-unity-freeplay-environment.mjs",
+        # Fingerprint the direct parsers used by those source importers too;
+        # changing their interpretation changes campaign terrain/layout data.
+        root / "native" / "tools" / "unity-asteroid-colliders.mjs",
+        root / "native" / "tools" / "unity-box-obstacle-colliders.mjs",
+        root / "native" / "tools" / "unity-freeplay-maps.mjs",
+        root / "native" / "tools" / "unity-freeplay-resource-layouts.mjs",
         root / "native" / "tools" / "native_campaign_catalog.py",
         Path(__file__).resolve(),
     ]

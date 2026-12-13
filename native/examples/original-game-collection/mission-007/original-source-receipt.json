@@ -52,7 +52,11 @@
     "native/assets/unity-freeplay-resource-layouts.json": "96d1e301722a3cf34cadb45145a9f4f78af24d124793e24d0f127e72eceeffd5",
     "native/assets/unity-freeplay-mining.json": "efe91839dfd4a031acafb0c441fd5a0382e8d7286b0ff43513522d90d0e0386f",
     "native/tools/native_campaign_catalog.py": "d1aa7bbc97c0d48b6fe238b3ea7d9096d5bbe97cce05c1d512ccd3a7607f20f8",
-    "native/tools/author_original_unity_level.py": "022a2899e7c3ebf98ef4a8f119297c7173e9b210fc7c28a576c67f9aa4bbd902"
+    "native/tools/author_original_unity_level.py": "022a2899e7c3ebf98ef4a8f119297c7173e9b210fc7c28a576c67f9aa4bbd902",
+    "native/tools/unity-asteroid-colliders.mjs": "fd76026e673d6fc1c7940d522b033c9cd4153045f90fb1d87994167f472edc18",
+    "native/tools/unity-box-obstacle-colliders.mjs": "cbd142ac404430fabfd3dd0d096c400f774ddf75acb9a3fe23c117a1ee036b44",
+    "native/tools/unity-freeplay-maps.mjs": "9fbcab30c37c46781225356ad90597b9f937ebe8aef9683dc2124ea666143e62",
+    "native/tools/unity-freeplay-resource-layouts.mjs": "3eccd6a84bd04d9bd813c0a05758f6e3a56de99ca3978cc3971e97c496fa298e"
   },
   "unity_physical_schema_version": 73,
   "original_stage": "Pressing Forward",
