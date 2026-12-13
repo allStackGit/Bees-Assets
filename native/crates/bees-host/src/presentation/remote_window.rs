@@ -3444,6 +3444,7 @@ fn attack_marker_age(ship: &Value, clock: VisualClock) -> Option<f32> {
 fn draw(pixels: &mut [u32], state: Option<&Value>, camera: Option<NativeCamera>,
     selected: &[i64], squad_list_offset: usize, notice: &str, side: i32, mode: Option<TargetMode>,
     patrol_start: Option<Vec2>, metrics: &WireCounts, dialogue_line: usize,
+    dialogue_intro_waiting: bool,
     held_fire_active: bool, shooting_menu: bool, shooting_focus: u8,
     visual: &RemoteVisual, fraction: f32,
     dialogue_elapsed_seconds: f32, show_campaign_tooltips: bool, carrier_tutorial: bool,
@@ -4267,8 +4268,10 @@ fn draw(pixels: &mut [u32], state: Option<&Value>, camera: Option<NativeCamera>,
         text::draw_at(pixels,WIDTH,30,30,"Waiting for authoritative battle state",2,TEXT);
     }
     if let Some(state)=state {
-        draw_campaign_dialogue(pixels,state,dialogue_line,dialogue_elapsed_seconds,carrier_tutorial);
-        if state["briefing_paused"]==true {
+        if !dialogue_intro_waiting {
+            draw_campaign_dialogue(pixels,state,dialogue_line,dialogue_elapsed_seconds,carrier_tutorial);
+        }
+        if state["briefing_paused"]==true && !dialogue_intro_waiting {
             let is_owner=state["briefing_requires_ack"]==true;
             let line_count = wire_briefing_line_count(state, carrier_tutorial).unwrap_or(0);
             let message=if is_owner && dialogue_line < line_count {
@@ -4697,6 +4700,7 @@ pub fn connect_remote_with_trust(
     let mut drag_start: Option<(Vec2, Vec2)> = None;
     let mut last_middle:Option<(f32,f32)>=None;
     let mut dialogue_key:Option<(u64,u64,u64)>=None;
+    let mut dialogue_not_before: Option<Instant> = None;
     let mut dialogue_line=0usize;
     let mut carrier_tutorial = false;
     let mut dialogue_intercom_played = false;
@@ -5269,6 +5273,7 @@ pub fn connect_remote_with_trust(
         // dialogue cursor BEFORE K's meaning is determined.
         let mut dialogue_skip_key=false;
         let mut level_intro_visible = false;
+        let mut dialogue_intro_waiting = false;
         let mut fleet_practice_input = None;
         let mut pushback_ready_input = None;
         let finale_focus = peer.state.as_ref().and_then(|state|
@@ -5278,25 +5283,31 @@ pub fn connect_remote_with_trust(
                 state["world_id"].as_u64().unwrap_or(0),
                 state["episode_revision"].as_u64().unwrap_or(0),sequence,
             ));
+            let authored_cue = serde_json::from_value::<CampaignCue>(
+                state["campaign_dialogue"]["cue"].clone(),
+            ).ok();
             if cue!=dialogue_key {
                 dialogue_key=cue;dialogue_line=0;dialogue_pause_started=None;
+                dialogue_not_before = authored_cue
+                    .map(super::campaign_dialogue::cutscene_dialogue_delay_seconds)
+                    .filter(|seconds| *seconds > 0.0)
+                    .map(|seconds| now + Duration::from_secs_f32(seconds));
                 carrier_tutorial = state["campaign_dialogue"]["carrier_tutorial"] == true &&
                     !controls.has_seen_carrier_intro();
                 dialogue_intercom_played = false;
                 pluto_finale_camera = Default::default();
             }
-            let authored_cue = serde_json::from_value::<CampaignCue>(
-                state["campaign_dialogue"]["cue"].clone(),
-            ).ok();
             let pages = authored_cue.map(|cue| super::campaign_dialogue::CampaignPages { cue, carrier_tutorial });
             let count = pages.map_or(0, |pages| pages.count());
+            let intro_ready = dialogue_not_before.is_none_or(|at| now >= at);
+            dialogue_intro_waiting = !intro_ready && dialogue_not_before.is_some();
             let mut select_carrier_squads = false;
             if let Some(pages) = pages.filter(|_| count > 0) {
                 let prior_line = dialogue_line;
                 let practice = wire_fleet_practice(state);
                 let practicing = practice == Some(PlutoFleetPractice::Active);
                 dialogue_line = super::campaign_dialogue::fleet_practice_cursor(practice, dialogue_line);
-                let dialogue_keys = !show_controls_help && window.is_active();
+                let dialogue_keys = intro_ready && !show_controls_help && window.is_active();
                 let advance = dialogue_keys && (window.is_key_pressed(Key::L, KeyRepeat::No) ||
                     (!lobby_waiting && window.is_key_pressed(Key::Enter, KeyRepeat::No)));
                 let close = dialogue_keys && dialogue_line < count &&
@@ -5321,6 +5332,14 @@ pub fn connect_remote_with_trust(
                         dialogue_reveal_scope = Some((key, dialogue_line));
                         dialogue_reveal_started = now;
                         dialogue_reveal_forced = false;
+                    }
+                }
+                if intro_ready {
+                    if let Some(not_before) = dialogue_not_before {
+                        if dialogue_reveal_started < not_before {
+                            dialogue_reveal_started = not_before;
+                            dialogue_reveal_forced = false;
+                        }
                     }
                 }
                 // Source campaign dialogue uses K to skip and L to advance.
@@ -5386,14 +5405,14 @@ pub fn connect_remote_with_trust(
                 // The remote viewer hears only the first visible line
                 // of a new host-owned dialogue section. No cue leaks to
                 // an opposing viewer or plays when the section is skipped.
-                if !dialogue_intercom_played && dialogue_line < count &&
+                if intro_ready && !dialogue_intercom_played && dialogue_line < count &&
                     pages.tooltip_end(dialogue_line).is_none()
                 {
                     audio.campaign_dialogue_presented();
                     dialogue_intercom_played = true;
                 }
             }
-            level_intro_visible = dialogue_line < count &&
+            level_intro_visible = !dialogue_intro_waiting && dialogue_line < count &&
                 pages.is_some_and(|pages| pages.cue.is_level_intro() &&
                     pages.tooltip_end(dialogue_line).is_none());
             if let Some(key) = dialogue_key.filter(|_| dialogue_line < count) {
@@ -6442,6 +6461,7 @@ pub fn connect_remote_with_trust(
         let hud_started=Instant::now();
         draw(&mut pixels,peer.state.as_ref(),camera,&selected,squad_list_offset,&peer.notice,
             expected_side,targeting.mode,patrol_start,&peer.metrics,dialogue_line,
+            dialogue_intro_waiting,
             held_fire_active,shooting_menu,shooting_focus,
             &peer.visual,visual_fraction,
             if dialogue_reveal_forced { 1_000_000.0 } else {

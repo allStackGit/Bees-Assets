@@ -342,6 +342,7 @@ pub struct NativeClient {
     spectator_follow: Option<i64>,
     spectator_press: Option<Vec2>,
     dialogue_sequence: Option<u32>,
+    dialogue_not_before: Option<Instant>,
     dialogue_carrier_tutorial: bool,
     dialogue_line: usize,
     dialogue_pause_started: Option<(u32, usize, Instant)>,
@@ -541,7 +542,7 @@ impl NativeClient {
             playback: false, fish_tank_series: None, fish_tank_history: None,
             fish_tank_offer: false, fish_tank_offer_press: None,
             spectator_follow: None, spectator_press: None,
-            dialogue_sequence: None,
+            dialogue_sequence: None, dialogue_not_before: None,
             dialogue_carrier_tutorial: false,
             dialogue_line: 0,
             dialogue_pause_started: None, dialogue_reveal: None,
@@ -1497,6 +1498,7 @@ impl NativeClient {
             self.show_controls_help = false;
             self.submitted_selection.clear();
             self.dialogue_sequence = None;
+            self.dialogue_not_before = None;
             self.dialogue_carrier_tutorial = false;
             self.dialogue_pause_started = None;
             self.held_fire_target = None;
@@ -1555,6 +1557,10 @@ impl NativeClient {
             let first_presentation = self.dialogue_sequence != Some(sequence);
             if first_presentation {
                 self.dialogue_sequence = Some(sequence);
+                let delay = crate::presentation::campaign_dialogue::
+                    cutscene_dialogue_delay_seconds(cue);
+                self.dialogue_not_before = (delay > 0.0)
+                    .then(|| now + Duration::from_secs_f32(delay));
                 self.dialogue_carrier_tutorial = !self.playback &&
                     !self.controls.has_seen_carrier_intro() &&
                     view.campaign_dialogue_side.is_some_and(|side| view.offers_carrier_tutorial(side));
@@ -1569,11 +1575,12 @@ impl NativeClient {
             };
             let pages = CampaignPages { cue, carrier_tutorial: self.dialogue_carrier_tutorial };
             let count = pages.count();
+            let intro_ready = self.dialogue_not_before.is_none_or(|at| now >= at);
             let prior_line = self.dialogue_line;
             let show_tooltips = self.controls.show_campaign_tooltips();
             let practice = view.pluto_fleet_practice;
             self.dialogue_line = fleet_practice_cursor(practice, self.dialogue_line);
-            let accepts_dialogue_keys = !self.show_controls_help && self.window.is_active();
+            let accepts_dialogue_keys = intro_ready && !self.show_controls_help && self.window.is_active();
             let advance = accepts_dialogue_keys && self.window.is_key_pressed(Key::L, KeyRepeat::No);
             let close = accepts_dialogue_keys && self.window.is_key_pressed(Key::K, KeyRepeat::No);
             if !self.playback && accepts_dialogue_keys && view.terminal_result.is_none() {
@@ -1595,6 +1602,14 @@ impl NativeClient {
             {
                 self.dialogue_reveal = Some((sequence, self.dialogue_line, now));
                 self.dialogue_reveal_forced = false;
+            }
+            if intro_ready {
+                if let Some(not_before) = self.dialogue_not_before {
+                    if self.dialogue_reveal.is_some_and(|(_, _, started)| started < not_before) {
+                        self.dialogue_reveal = Some((sequence, self.dialogue_line, not_before));
+                        self.dialogue_reveal_forced = false;
+                    }
+                }
             }
             let tooltip_end = pages.tooltip_end(self.dialogue_line);
             if fleet_practice_input.is_none() && close {
@@ -1664,13 +1679,13 @@ impl NativeClient {
             // first visible line of each newly presented section. A
             // skipped section makes no sound, and advancing within the
             // same section never repeats the cue.
-            if !self.dialogue_intercom_played && self.dialogue_line < count &&
+            if intro_ready && !self.dialogue_intercom_played && self.dialogue_line < count &&
                 pages.tooltip_end(self.dialogue_line).is_none()
             {
                 self.audio.campaign_dialogue_presented();
                 self.dialogue_intercom_played = true;
             }
-            pages.line(self.dialogue_line)
+            intro_ready.then(|| pages.line(self.dialogue_line)).flatten()
                 .map(|(speaker, line)| (cue, speaker, line))
         });
         if let Some(action) = fleet_practice_input {

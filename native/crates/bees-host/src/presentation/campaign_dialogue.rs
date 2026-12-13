@@ -2,6 +2,15 @@
 
 use bees_gameplay::campaign_dialogue::{CampaignCue, UploadMilestone};
 
+/// Source PlutoIntroTimeline emits ShowDialogue at five scaled seconds.
+/// Other campaign briefings have no Timeline gate and display immediately.
+pub(crate) fn cutscene_dialogue_delay_seconds(cue: CampaignCue) -> f32 {
+    match cue {
+        CampaignCue::PlutoAnomalyBriefing => 5.0,
+        _ => 0.0,
+    }
+}
+
 /// Source CutsceneManager.EasterEggLines, presented outside story Levels.
 #[cfg(feature = "client")]
 pub(crate) const AMBIENT_DIALOGUE: [(&str, &str); 6] = [
