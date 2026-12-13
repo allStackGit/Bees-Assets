@@ -1706,7 +1706,7 @@ impl NativeClient {
             self.dialogue_reveal_forced = false;
         }
         self.dialogue_visible = dialogue.is_some();
-        let ambient = if !self.playback && self.result_controls.is_none() &&
+        let ambient = if !self.playback && !self.squad_practice && self.result_controls.is_none() &&
             view.terminal_result.is_none() && view.campaign_dialogue.is_none() &&
             !self.show_controls_help && self.window.is_active()
         {
