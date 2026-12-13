@@ -1080,18 +1080,18 @@ def _validate_dynamic_episode(
 
 def _record_training_row(agent, row, learning_agents, measurements):
     """Count and validate one decision during trajectory row assembly."""
-    if measurements is None:
-        return
     if agent not in learning_agents:
-        measurements["native_capture_opponent_steps"] = (
-            measurements.get("native_capture_opponent_steps", 0) + 1
-        )
+        if measurements is not None:
+            measurements["native_capture_opponent_steps"] = (
+                measurements.get("native_capture_opponent_steps", 0) + 1
+            )
         return
     mission_present = row["observations"][NATIVE_MISSION_ACTIVE_INDEX]
     if mission_present == 1.0:
-        measurements["native_capture_mission_learner_decisions"] = (
-            measurements.get("native_capture_mission_learner_decisions", 0) + 1
-        )
+        if measurements is not None:
+            measurements["native_capture_mission_learner_decisions"] = (
+                measurements.get("native_capture_mission_learner_decisions", 0) + 1
+            )
     elif mission_present != 0.0:
         raise ValueError(
             "native mission observation flag is neither zero nor one"
