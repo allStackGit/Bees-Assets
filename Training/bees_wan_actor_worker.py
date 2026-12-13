@@ -4787,6 +4787,9 @@ class BrokerClient:
                 compress_started = time.perf_counter()
                 body = compress_trajectory_parts(serialized,codec)
                 if len(body)>wan.MAX_COMPRESSED_PAYLOAD_BYTES:
+                    # Even a same-codec scalar fallback includes discarded
+                    # compression work and cannot calibrate the codec.
+                    sample_codec = None
                     if size<=wan.MAX_COMPRESSED_PAYLOAD_BYTES:
                         codec,body = "raw",serialized
                     else:
@@ -4835,6 +4838,8 @@ class BrokerClient:
                 local_route = self._submit_local_frame(payload,body)
             else:
                 if self._network_upload_credits:
+                    if self._admission_pressure or getattr(local,"needs_credit",False):
+                        sample_codec = None
                     self._check_upload_demand(payload)
                 started = time.perf_counter()
                 _,upload_headers,_ = self._request("POST","/trajectories",encoded_upload=body,raw_upload=raw,
