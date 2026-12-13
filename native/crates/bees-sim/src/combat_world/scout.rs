@@ -120,7 +120,9 @@ impl CombatWorld {
         self.scout_beacon_specs.insert(scout_id, spec);
         runtime.special = Some(PolicyShipSpecial::Scout(PolicyScoutRuntime {
             dropped: 0, remaining_cooldown: 0.0,
-            cooldown_at_exact_boundary: false, enabled: true,
+            // Unity Setup initializes elapsed time to exactly the cooldown;
+            // DropBeacon still requires elapsed > cooldown.
+            cooldown_at_exact_boundary: true, enabled: true,
         }));
         Ok(())
     }
@@ -146,7 +148,9 @@ impl CombatWorld {
         self.scout_beacon_specs.insert(scout_id, spec);
         self.game_scout_runtime.insert(scout_id, PolicyScoutRuntime {
             dropped: 0, remaining_cooldown: 0.0,
-            cooldown_at_exact_boundary: false, enabled: true,
+            // Unity Setup initializes elapsed time to exactly the cooldown;
+            // DropBeacon still requires elapsed > cooldown.
+            cooldown_at_exact_boundary: true, enabled: true,
         });
         Ok(())
     }
