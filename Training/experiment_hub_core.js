@@ -3925,7 +3925,8 @@ class ExperimentHub {
     }
     progressComparison(projectId,jobIds=null,known=new Map()) {
         this.project(projectId);
-        let comparisonJobs=[...this.state.jobs,...this.historicalEvaluations()];
+        let comparisonJobs=jobIds!==null&&['bees_native','bees_rollout'].includes(projectId)
+            ?this.state.jobs:[...this.state.jobs,...this.historicalEvaluations()];
         let revisions=null,unchanged=null;
         if(jobIds!==null) {
             const selected=new Set(jobIds);

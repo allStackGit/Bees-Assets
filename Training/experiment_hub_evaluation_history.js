@@ -886,6 +886,7 @@ class EvaluationHistory {
     revision(job) {
         try {
             const stored=this.load(job.id,job.project_id);
+            if(this.issues.has(job.id))return null;
             return [stored.segment,stored.size];
         }catch {
             // Never certify an unreadable archive as unchanged.
