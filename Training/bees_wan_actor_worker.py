@@ -1695,8 +1695,16 @@ def _finish_structured_inference(policy, count, output, host, *, defer, independ
                     graph_cache.output_slots.put(slot)
                 raise
 
+            completed=False
+            def direct_ready():
+                nonlocal completed
+                if not completed:
+                    completed=event.query()
+                return completed
+
             def complete_direct():
-                _wait_inference_event(event)
+                if not completed:
+                    _wait_inference_event(event)
                 # Retain eager source storage until the event completes.
                 if output.shape[0] < count:
                     raise RuntimeError("Incomplete direct inference output.")
@@ -1709,7 +1717,7 @@ def _finish_structured_inference(policy, count, output, host, *, defer, independ
                     graph_cache.output_slots.put(slot)
                     slot = None
 
-            complete_direct.ready = event.query
+            complete_direct.ready = direct_ready
             complete_direct.release = release_direct
             return complete_direct
     if defer or host is not None:
@@ -1750,8 +1758,16 @@ def _finish_structured_inference(policy, count, output, host, *, defer, independ
                 graph_cache.output_slots.put(slot)
                 slot = None
 
+        completed=False
+        def output_ready():
+            nonlocal completed
+            if not completed:
+                completed=event.query()
+            return completed
+
         def complete():
-            _wait_inference_event(event)
+            if not completed:
+                _wait_inference_event(event)
             array = host.numpy()
             if not borrow_output:
                 if slot is not None:
@@ -1761,7 +1777,7 @@ def _finish_structured_inference(policy, count, output, host, *, defer, independ
                     array = array[:count].copy()
             return decode(array)
         if defer:
-            complete.ready = event.query
+            complete.ready = output_ready
             if borrow_output:
                 # The consumer copies straight from this pinned view into
                 # the final arena mapping before returning the pool slot.
@@ -2204,7 +2220,7 @@ def run_local_inference_owner(directory: Path) -> int:
         # Reference-only binds can finish while other collectors still
         # use the old model. Keep storage alive until all outstanding GPU
         # events retire; never recycle weights or captures in flight.
-        if active:
+        if active or work or preparing or ready:
             deferred_collection = True
             return
         deferred_collection = False
@@ -2433,7 +2449,7 @@ def run_local_inference_owner(directory: Path) -> int:
                 windows_slot_mappings[slot] = None
 
     streams_need_weight_fence = True
-    primary_lease = PrimaryInferenceLease()
+    primary_lease = PrimaryInferenceLease(cohorts_per_wave=execution_width)
 
     def close_primary_lease():
         primary_lease.close()
@@ -3042,6 +3058,15 @@ def run_local_inference_owner(directory: Path) -> int:
         command=message[0]
         if command in ("stats","prefetch"):
             return True
+        if command=="bind":
+            _,generation,_,_,_,broker_address,digest=message
+            if any(key[:3]==generation and (digest is None or key[3]==digest)
+                   for key in policies):
+                return True
+            session_id,behavior,version=generation
+            prefetched=prefetched_snapshots.get((tuple(broker_address),session_id,behavior))
+            # No actual load occurs until the exact snapshot is ready.
+            return not overflow and (prefetched is None or prefetched.get("_bees_wire_version")!=version)
         if command=="snapshot-ready":
             return not (message[2]=="ready" and message[4] is None
                         and any(binding[0]!="prefetch"
@@ -3170,22 +3195,6 @@ def run_local_inference_owner(directory: Path) -> int:
             # change model storage until all earlier actions are delivered.
             command=first[1][0]
             mutates=command!="infer" and not independent_control(first)
-            if command=="bind":
-                # A local bind is either a reference-only cache hit or
-                # an asynchronous snapshot request. Actual weight loading
-                # happens at bind-ready, which still owns the GPU fence.
-                _,generation,_,_,_,broker_address,digest=first[1]
-                cached=any(key[:3]==generation and (digest is None or key[3]==digest)
-                           for key in policies)
-                session_id,behavior,version=generation
-                prefetched=prefetched_snapshots.get((tuple(broker_address),session_id,behavior))
-                ready_to_load=(prefetched is not None
-                               and prefetched.get("_bees_wire_version")==version)
-                if cached or (not overflow and not ready_to_load):
-                    # Remote binds that only enqueue a CPU/network snapshot
-                    # are also reference-only. bind-ready still fences
-                    # before any actual weight or graph storage mutation.
-                    mutates=False
             if mutates:
                 fence_started=time.perf_counter()
                 while retire_wave(wait=True):
@@ -3363,6 +3372,7 @@ def run_local_inference_owner(directory: Path) -> int:
                                     key = (*generation, digest)
                                     policies[key] = policies[alias]
                                     metadata[key] = dict(metadata[alias])
+                                    identities_dirty=True
                                     references.setdefault(owner, {})[behavior] = key
                                     collect_unused()
                                     total_snapshot_reuses += 1
@@ -3420,6 +3430,7 @@ def run_local_inference_owner(directory: Path) -> int:
                                 if alias is not None:
                                     policies[key]=policies[alias]
                                     metadata[key]=dict(metadata[alias])
+                                    identities_dirty=True
                                     total_snapshot_reuses+=1
                         else:
                             _, key, spec, options, seed, payload = message
