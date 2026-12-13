@@ -2589,7 +2589,7 @@ def main():
         gpu_trial.update(count=index,sample=None,deadline=now+30,trial_started=now)
         log(f"[Bees GPU placement] secondary_ppo_percent={share} overflow_request_slots={overflow_count}/{collectors}: {reason}",flush=True)
 
-    def adapt_environments(safety_only=False):
+    def adapt_environments(safety_only=False, *, supply_open=None):
         # Probe stable populations against learner-consumed experience.
         # CPU utilization is diagnostic, not a reason by itself to stop
         # scaling. The actor runtime owns every individual resize.
@@ -2908,7 +2908,7 @@ def main():
                 backlog = (all(type(n) is int and n>=0 for n in pending)
                            and all(type(n) is int and n>0 for n in targets_steps)
                            and min(pending)>=4*max(targets_steps))
-                pressure = (backlog or ram_room <= 0 or any(
+                pressure = (backlog or supply_open is False or ram_room <= 0 or any(
                     sample.get("broker_experience_pool_memory_pressure")==1
                     or sample.get("broker_experience_pool_supply_paused")==1 for sample in samples))
             else:
@@ -3569,7 +3569,7 @@ def main():
             due_env=True
             gpu_active=False
         if not gpu_active and due_env:
-            adapt_environments()
+            adapt_environments(supply_open=supply_open if native_wan and pool_enabled else None)
         if capacity_shared:
             if ((adaptive_state["bootstrap_done"] or adaptive_state["settled"])
                     and adaptive_state["planned_targets"] is None):
