@@ -17,7 +17,10 @@ import subprocess
 import sys
 import tempfile
 
-from author_original_unity_level import author, capture_from_index
+from author_original_unity_level import (
+    _source_ship_stat_type_values, _source_ship_type_values, author,
+    capture_from_index,
+)
 from native_release_stock import (
     CARRIER_STOCK_KEYS, stock_collision_matrix, stock_configuration, stock_starting_settings,
 )
@@ -368,6 +371,10 @@ def author_collection(source_manifest: Path, destination: Path,
             optional_source = campaign_save_directory / filename
             if optional_source.exists():
                 campaign_save_sources.append(optional_source)
+        if original_challenge_options is not None:
+            challenge_fleet_source = campaign_save_directory / "challenge_fleet_data.json"
+            if challenge_fleet_source.exists():
+                campaign_save_sources.append(challenge_fleet_source)
         if campaign_save_sql_source is not None:
             campaign_save_sources.append(campaign_save_sql_source)
         export_manifest = campaign_save_directory / "bees-unity-export.json"
@@ -627,7 +634,7 @@ def author_collection(source_manifest: Path, destination: Path,
             suite["original_campaign"] = published
             if original_challenge_options is not None:
                 challenge = publish_original_challenge(
-                    stage, original_challenge_options,
+                    stage, original_challenge_options, campaign_save_directory,
                 )
                 suite["native_game_libraries"][0]["sha256"] = (
                     challenge["native_library_sha256"]
@@ -874,7 +881,64 @@ def publish_original_campaign(collection: Path, options_file: Path, stock_assets
     return result
 
 
-def publish_original_challenge(collection: Path, options_file: Path) -> dict:
+def _original_challenge_defaults(save_directory: Path) -> tuple[str, int]:
+    """Read the player roster and squad limit from the checked-in Unity export."""
+    root = Path(__file__).resolve().parents[2]
+    hulls = json.loads((root / "native/assets/unity-freeplay-hulls.json").read_text(encoding="utf-8"))
+    human_types = {
+        ship["ship_type"] for ship in hulls["ships"]
+        if ship.get("side") == 2 and type(ship.get("ship_type")) is int
+    }
+    enum_values = set(_source_ship_type_values().values())
+    if not human_types or not human_types.issubset(enum_values):
+        raise ValueError("checked-in Unity human hull catalog is invalid")
+
+    fleet_path = save_directory / "challenge_fleet_data.json"
+    counts: dict[int, int] = {}
+    if fleet_path.is_file():
+        rows = json.loads(fleet_path.read_text(encoding="utf-8"))
+        if not isinstance(rows, list) or len(rows) > 2048:
+            raise ValueError("Unity Challenge fleet export is invalid")
+        for row in rows:
+            if (not isinstance(row, dict) or type(row.get("t")) is not int or
+                    type(row.get("d")) is not int or row["d"] not in (0, 1) or
+                    row["t"] not in human_types):
+                raise ValueError("Unity Challenge fleet contains an invalid player ship")
+            if row["d"] == 0:
+                counts[row["t"]] = counts.get(row["t"], 0) + 1
+    else:
+        settings_path = save_directory / "starting-settings.json"
+        if not settings_path.is_file():
+            raise ValueError("Unity SQL export is missing the Challenge fleet and starting settings")
+        settings = json.loads(settings_path.read_text(encoding="utf-8-sig"))
+        starting = settings.get("HumanChallengeStartingShips") if isinstance(settings, dict) else None
+        if not isinstance(starting, list):
+            raise ValueError("Unity starting settings have no Challenge player fleet")
+        stat_types = _source_ship_stat_type_values()
+        for entry in starting:
+            if not isinstance(entry, dict):
+                raise ValueError("Unity Challenge starting fleet entry is invalid")
+            for name, count in entry.items():
+                ship_type = stat_types.get(name)
+                if ship_type not in human_types or type(count) is not int or count < 0:
+                    raise ValueError("Unity Challenge starting fleet contains an invalid hull")
+                counts[ship_type] = counts.get(ship_type, 0) + count
+    if not counts or sum(counts.values()) > 2048:
+        raise ValueError("Unity Challenge player fleet has no usable ships")
+    fleet = ",".join(f"{ship_type}:{counts[ship_type]}" for ship_type in sorted(counts))
+
+    configuration_path = save_directory / "configuration.json"
+    if not configuration_path.is_file():
+        raise ValueError("Unity SQL export is missing Configuration.MaxSquadSize")
+    configuration = json.loads(configuration_path.read_text(encoding="utf-8-sig"))
+    squad_limit = configuration.get("MaxSquadSize") if isinstance(configuration, dict) else None
+    if type(squad_limit) is not int or not 1 <= squad_limit <= 1024:
+        raise ValueError("Unity Configuration.MaxSquadSize is invalid")
+    return fleet, squad_limit
+
+
+def publish_original_challenge(collection: Path, options_file: Path,
+                               save_directory: Path | None = None) -> dict:
     """Use the existing native Challenge author, fleet ledger and menu gate.
 
     No alternate battle or career implementation is introduced. The
@@ -887,23 +951,22 @@ def publish_original_challenge(collection: Path, options_file: Path) -> dict:
     options_file = options_file.resolve(strict=True)
     options_sha = file_sha256(options_file)
     plan = json.loads(options_file.read_text(encoding="utf-8"))
-    required = {
-        "schema_version", "fleets", "max_squad_size",
-    }
+    required = {"schema_version"}
     if (not isinstance(plan, dict) or
             not required.issubset(plan) or
-            set(plan) - required - {"seed", "minutes", "map_missions",
+            set(plan) - required - {"fleets", "max_squad_size", "seed", "minutes", "map_missions",
                                    "archetype_missions", "asteroid_minimum_rate",
                                    "asteroid_maximum_rate"} or
             plan["schema_version"] != 1 or
             ("map_missions" in plan and
              not isinstance(plan["map_missions"], dict)) or
-            not isinstance(plan["fleets"], list) or
-            len(plan["fleets"]) != 10 or
-            any(not isinstance(fleet, str) or not fleet or
-                len(fleet) > 1024 for fleet in plan["fleets"]) or
-            type(plan.get("max_squad_size")) is not int or
-            not 1 <= plan["max_squad_size"] <= 1024 or
+            ("fleets" in plan and (not isinstance(plan["fleets"], list) or
+             len(plan["fleets"]) != 10 or
+             any(not isinstance(fleet, str) or not fleet or
+                 len(fleet) > 1024 for fleet in plan["fleets"]))) or
+            ("max_squad_size" in plan and
+             (type(plan["max_squad_size"]) is not int or
+              not 1 <= plan["max_squad_size"] <= 1024)) or
             (("asteroid_minimum_rate" in plan) !=
              ("asteroid_maximum_rate" in plan)) or
             any(name in plan and (type(plan[name]) is not int or
@@ -915,7 +978,15 @@ def publish_original_challenge(collection: Path, options_file: Path) -> dict:
             not 0 <= plan.get("seed", 12345) < (1 << 32) or
             type(plan.get("minutes", 15)) is not int or
             not 1 <= plan.get("minutes", 15) <= 1440):
-        raise ValueError("original Challenge needs its source fleet and squad-size configuration")
+        raise ValueError("original Challenge plan is invalid")
+    if "fleets" not in plan or "max_squad_size" not in plan:
+        if save_directory is None:
+            raise ValueError("Unity SQL export is required to derive Challenge defaults")
+        derived_fleet, derived_limit = _original_challenge_defaults(save_directory)
+    else:
+        derived_fleet, derived_limit = "", plan["max_squad_size"]
+    fleets = plan.get("fleets", [derived_fleet] * 10)
+    max_squad_size = plan.get("max_squad_size", derived_limit)
     levels_source = Path(__file__).resolve().parents[2] / (
         "Scripts/Data/challenge_levels.json"
     )
@@ -968,7 +1039,7 @@ def publish_original_challenge(collection: Path, options_file: Path) -> dict:
         sys.executable,
         str(Path(__file__).resolve().with_name("prepare-challenge.py")),
         str(collection / "original-challenge"),
-        "--max-squad-size", str(plan["max_squad_size"]),
+        "--max-squad-size", str(max_squad_size),
         "--seed", str(plan.get("seed", 12345)),
         "--minutes", str(plan.get("minutes", 15)),
         "--install-into-library", str(library_path),
@@ -983,7 +1054,7 @@ def publish_original_challenge(collection: Path, options_file: Path) -> dict:
         scene_path, run_path = paths[map_index]
         command.extend(("--map-scene", f"{map_index}={scene_path}"))
         command.extend(("--map-run", f"{map_index}={run_path}"))
-    for index, fleet in enumerate(plan["fleets"]):
+    for index, fleet in enumerate(fleets):
         command.extend(("--fleet", f"{index}={fleet}"))
     for index in archetypes:
         command.extend((
