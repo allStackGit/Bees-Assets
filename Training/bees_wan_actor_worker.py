@@ -4921,9 +4921,7 @@ class BrokerClient:
                                 backlogged=(uncongested and
                                             getattr(local,"transport_backlog",False)),
                                 owner=local.tuning_probe_owner)
-                            if not uncongested:
-                                encoding.machine_sample = None
-                            elif sample_steps:
+                            if uncongested and sample_steps:
                                 encoding.observe_batch(sample_steps,request_seconds,upload_headers)
                         self._network_tuning(local.encoding,observe)
                     local.needs_credit = upload_headers.get("X-Bees-Upload-Pressure")=="1"
