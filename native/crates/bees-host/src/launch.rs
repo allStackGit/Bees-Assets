@@ -179,6 +179,10 @@ struct GroupConfig {
 #[serde(deny_unknown_fields)]
 struct LevelConfig {
     scene: PathBuf,
+    #[serde(default)]
+    fish_tank_episode_scenes: Vec<PathBuf>,
+    #[serde(default)]
+    fish_tank_episode_collision_asteroid_timers: Vec<Option<bees_gameplay::level_rules::NativeCollisionAsteroidTimerSpec>>,
     world_id: u64,
     level_id: i64,
     seed: Option<u64>,
@@ -1303,6 +1307,15 @@ fn make_setup(
     sides: [i32; 2],
     remapped_squads: &HashMap<i64, i64>,
 ) -> io::Result<NativeExportedPolicyLevelSetup<MinionAllocator>> {
+    let collision_asteroid_timer = if config.fish_tank && episode_offset > 0 &&
+        !level.fish_tank_episode_collision_asteroid_timers.is_empty()
+    {
+        *level.fish_tank_episode_collision_asteroid_timers
+            .get(episode_offset as usize - 1)
+            .ok_or_else(|| invalid("Fish Tank episode asteroid settings are incomplete"))?
+    } else {
+        level.collision_asteroid_timer
+    };
     let groups = level.groups.as_ref().map(|group| -> io::Result<NativeAuthoredGroups> {
         let number = episode_number(group, episode_offset)?;
         let delivery = NativeGroupRewardDelivery::new(
@@ -1329,7 +1342,7 @@ fn make_setup(
                 std::num::NonZeroU32::new(period).map(|period| (slot, period)))
             .collect(),
         initial_full_asteroids: usize::from(level.initial_full_asteroids),
-        collision_asteroid_timer: level.collision_asteroid_timer,
+        collision_asteroid_timer,
         groups,
         ship_catalog: assets.shared_ship_catalog(),
         model_slots: level.model_slots.clone(),
@@ -5021,6 +5034,9 @@ fn native_start_asset_digests(
     let mut files = BTreeMap::new();
     for (index, level) in run.levels.iter().enumerate() {
         files.insert(format!("scene:{index}"), resolve(root, &level.scene));
+        for (episode, scene) in level.fish_tank_episode_scenes.iter().enumerate() {
+            files.insert(format!("fish_tank_scene:{index}:{episode}"), resolve(root, scene));
+        }
         for (slot, _) in freeplay_donor_assets(level) {
             let (role, path) = slot.asset();
             files.insert(role.to_owned(), root.join(path));
@@ -13080,11 +13096,18 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                         .ok_or_else(|| invalid("Fish Tank needs its original source files"))?;
                     let (stock, _, _) = stock_freeplay.as_ref()
                         .ok_or_else(|| invalid("Fish Tank needs original stock hulls"))?;
+                    let hivemind = fleet_builder::configured_hivemind_fleet(save_root)?
+                        .ok_or_else(|| invalid("Fish Tank needs a configured HiveMind profile"))?;
+                    let second_opponent = hivemind.second_opponent_id.ok_or_else(|| invalid(
+                        "Fish Tank needs a distinct second_opponent_id for the Human faction",
+                    ))?;
+                    let hivemind_opponents = [hivemind.opponent_id, second_opponent];
                     let mut seed = [0; 8];
                     getrandom::getrandom(&mut seed).map_err(|_| invalid("Fish Tank requires OS entropy"))?;
                     let draft = unity_freeplay::prepare_generated_fish_tank(
                         u64::from_le_bytes(seed), stock, &freeplay_visible_ships,
-                        original_queen.as_ref(), unity_freeplay::OriginalSourceFiles {
+                        original_queen.as_ref(), &hivemind.network, hivemind_opponents,
+                        unity_freeplay::OriginalSourceFiles {
                             configuration: Some(&paths.configuration),
                             collision_matrix: Some(&paths.collision_matrix), starting_settings: None,
                         },
@@ -15137,6 +15160,7 @@ fn run_battle(
     // physical collider catalogs remain Arc-shared. This avoids repeating
     // JSON decoding and native layout construction at every episode reset.
     let mut source_scene_templates = Vec::with_capacity(config.levels.len());
+    let mut fish_tank_episode_templates = Vec::with_capacity(config.levels.len());
     // Permanent campaign losses are a terminal source mission action,
     // not combat deaths. Snapshot the complete pre-battle career roster,
     // including purchased hulls held in reserve, before modifying the
@@ -15190,7 +15214,18 @@ fn run_battle(
                 source_documents.insert(source_path.clone(), (Arc::clone(&text), digest.clone()));
                 (text, digest)
             };
-        source_digests.push(source_digest);
+        if !level.fish_tank_episode_scenes.is_empty() &&
+            (!fish_tank || level.fish_tank_episode_scenes.len() + 1 != config.episodes_per_world as usize)
+        {
+            return Err(invalid("Fish Tank episode scene count does not match the run" ).into());
+        }
+        if !level.fish_tank_episode_collision_asteroid_timers.is_empty() &&
+            (!fish_tank || level.fish_tank_episode_scenes.len() !=
+                level.fish_tank_episode_collision_asteroid_timers.len())
+        {
+            return Err(invalid("Fish Tank episode asteroid settings do not match the scenes").into());
+        }
+        let mut episode_scene_digests = Vec::with_capacity(level.fish_tank_episode_scenes.len());
         // Layout is part of the physical source identity. Two arenas with
         // different layouts must never clone one another's colliders/squads.
         let key = (
@@ -15240,6 +15275,36 @@ fn run_battle(
             source_templates.insert(key, Arc::clone(&parsed));
             parsed
         };
+        let mut episode_templates = Vec::with_capacity(level.fish_tank_episode_scenes.len());
+        for scene_path in &level.fish_tank_episode_scenes {
+            let started = Instant::now();
+            let path = resolve(root, scene_path).canonicalize()?;
+            let text = fs::read_to_string(&path)?;
+            episode_scene_digests.push(format!("{:x}", Sha256::digest(text.as_bytes())));
+            let mut parsed = NativePhysicalScene::parse_scene_with_assets(&text, &assets)
+                .map_err(|error| contextual("Fish Tank episode scene", error))?;
+            if parsed.gameplay_sides() != template.gameplay_sides() {
+                return Err(invalid("Fish Tank episode changed its faction identities").into());
+            }
+            parsed.apply_campaign_setup_options(
+                level.activate_fog_of_war, level.activate_mining,
+                level.activate_collision_asteroids,
+            ).map_err(|error| contextual("Fish Tank episode options", error))?;
+            episode_templates.push(Arc::new(parsed));
+            source_template_parse_count += 1;
+            source_template_parse_wall += started.elapsed();
+        }
+        let source_digest = if episode_scene_digests.is_empty() {
+            source_digest
+        } else {
+            let mut digest = Sha256::new();
+            digest.update(b"native-fish-tank-episode-scenes-v1");
+            digest.update(source_digest.as_bytes());
+            for episode_digest in episode_scene_digests {
+                digest.update(episode_digest.as_bytes());
+            }
+            format!("{:x}", digest.finalize())
+        };
         let plans = [level.freeplay_deployment.as_ref(), level.freeplay_opponent_deployment.as_ref()];
         let commander = effective_freeplay_commander(level, template.as_ref(), plans[1]);
         let template = if plans.iter().any(|plan| plan.is_some()) {
@@ -15271,6 +15336,7 @@ fn run_battle(
         source_template_clone_count += 1;
         source_template_clone_wall += started.elapsed();
         source_scene_templates.push(Arc::clone(&template));
+        fish_tank_episode_templates.push(episode_templates);
         if let Some(mission) = mission {
             if !mission.retire_on_defeat_types.is_empty() {
                 for entity in &template.entities {
@@ -16299,9 +16365,11 @@ fn run_battle(
         }
         source_levels.push(source);
         source_sides.push(sides);
+        source_digests.push(source_digest);
     }
     let unique_source_documents = source_documents.len();
-    let unique_source_templates = source_templates.len();
+    let unique_source_templates = source_templates.len() +
+        fish_tank_episode_templates.iter().map(Vec::len).sum::<usize>();
     // A retained reference per source Level is enough for all episode
     // resets. Release temporary JSON documents and the lookup table before
     // training so large jobs do not keep redundant source bytes alive.
@@ -16379,7 +16447,7 @@ fn run_battle(
                 source.fixed_dt_seconds / source.time_scale,
             ).map_err(|_| invalid("source Stage time scale cannot be represented by the host clock"))
         ).collect::<io::Result<_>>()?;
-    let client_bounds: Vec<_> = source_levels.iter().map(|scene| scene.bounds).collect();
+    let mut client_bounds: Vec<_> = source_levels.iter().map(|scene| scene.bounds).collect();
     let remote_music_location = source_levels[0].music_location;
     let remote_map_background = source_levels[0].map_background;
     let remote_camera_zoom = source_levels[0].camera_zoom;
@@ -18496,7 +18564,17 @@ fn run_battle(
                     continue;
                 }
                 let started = Instant::now();
-                let mut scene = source_scene_templates[index].as_ref().clone();
+                let episode_template = if fish_tank && completed_episodes[index] > 0 {
+                    fish_tank_episode_templates[index]
+                        .get(completed_episodes[index] as usize - 1)
+                        .unwrap_or(&source_scene_templates[index])
+                } else {
+                    &source_scene_templates[index]
+                };
+                let mut scene = episode_template.as_ref().clone();
+                if fish_tank {
+                    client_bounds[index] = scene.bounds;
+                }
                 recycled_template_clone_count += 1;
                 recycled_template_clone_wall += started.elapsed();
                 // Replaying an authored template creates new real Stage
@@ -18517,6 +18595,16 @@ fn run_battle(
                 let seed = level.episode_seed(completed_episodes[index]);
                 let environment_seed = environment_randoms[index]
                     .next(i32::MAX as u32) as i32;
+                #[cfg(feature = "client")]
+                if fish_tank {
+                    if let Some(client) = client.as_mut() {
+                        client.set_source_zoom_limits(vec![scene.camera_zoom]);
+                        client.set_source_camera_motion(vec![scene.camera_motion]);
+                        client.set_music_locations(vec![scene.music_location]);
+                        client.set_map_backgrounds(vec![scene.map_background]);
+                        client.set_source_edge_scrolling(vec![scene.camera_edge_scrolling]);
+                    }
+                }
                 if let Some(group) = &level.groups {
                     bind_group_routes(
                         &mut scene, group, completed_episodes[index], false,

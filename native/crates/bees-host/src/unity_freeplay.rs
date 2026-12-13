@@ -3443,6 +3443,7 @@ fn prepare_squad_practice(
     };
     prepare_generated_freeplay_run(
         side as i32 + 1, seed, opposition, originals, Some(fleet), Some(setup), true,
+        None,
     ).map(Some)
 }
 
@@ -4413,15 +4414,62 @@ pub(super) fn prepare_generated_freeplay(
     originals: OriginalSourceFiles<'_>, starting_fleet: Option<StartingFleet>,
     setup: Option<FreeplaySetup>,
 ) -> Result<SavedFreeplayVariant, Box<dyn Error>> {
-    prepare_generated_freeplay_run(player_side, seed, opposition, originals, starting_fleet, setup, false)
+    prepare_generated_freeplay_run(player_side, seed, opposition, originals, starting_fleet, setup, false, None)
 }
+
+const FISH_TANK_EPISODES: usize = 64;
 
 pub(super) fn prepare_generated_fish_tank(
     seed: u64, stock: &super::OriginalGameSources,
     visible_ships: &[Option<Vec<u8>>; 2], queen: Option<&Value>,
+    hivemind_network: &Value, hivemind_opponents: [u64; 2],
     originals: OriginalSourceFiles<'_>,
 ) -> Result<SavedFreeplayVariant, Box<dyn Error>> {
+    const EPISODE_SEED_STEP: u64 = 0x9e37_79b9_7f4a_7c15;
+    let started = std::time::Instant::now();
+    let hivemind_initial_delay_seconds = fish_tank_initial_command_delay()?;
     let sources = FreeplaySources::load(None, &[], &[], originals)?;
+    let mut variant = prepare_generated_fish_tank_episode(
+        seed, stock, visible_ships, queen, hivemind_network, hivemind_opponents,
+        hivemind_initial_delay_seconds, originals, &sources,
+    )?;
+    let mut episode_scenes = Vec::with_capacity(FISH_TANK_EPISODES - 1);
+    let mut asteroid_timers = Vec::with_capacity(FISH_TANK_EPISODES - 1);
+    for episode in 1..FISH_TANK_EPISODES {
+        let episode_seed = seed.wrapping_add((episode as u64).wrapping_mul(EPISODE_SEED_STEP));
+        let round = prepare_generated_fish_tank_episode(
+            episode_seed, stock, visible_ships, queen, hivemind_network,
+            hivemind_opponents, hivemind_initial_delay_seconds, originals, &sources,
+        )?;
+        let source_scene_path = PathBuf::from(round.run["levels"][0]["scene"].as_str()
+            .ok_or_else(|| invalid("generated Fish Tank episode has no scene path"))?);
+        let scene = round.assets.iter().find(|(path, _)| path == &source_scene_path)
+            .ok_or_else(|| invalid("generated Fish Tank episode scene asset is missing"))?;
+        let scene_path = PathBuf::from(format!(
+            "fish-tank-episodes/episode-{episode:02}.scene.json",
+        ));
+        variant.assets.push((scene_path.clone(), scene.1.clone()));
+        episode_scenes.push(scene_path);
+        asteroid_timers.push(round.run["levels"][0]["collision_asteroid_timer"].clone());
+    }
+    variant.run["levels"][0]["fish_tank_episode_scenes"] = json!(episode_scenes);
+    variant.run["levels"][0]["fish_tank_episode_collision_asteroid_timers"] =
+        json!(asteroid_timers);
+    println!("{}", json!({
+        "kind": "native_fish_tank_episode_scenes_prepared",
+        "episodes": FISH_TANK_EPISODES,
+        "scene_prepare_wall_seconds": started.elapsed().as_secs_f64(),
+    }));
+    Ok(variant)
+}
+
+fn prepare_generated_fish_tank_episode(
+    seed: u64, stock: &super::OriginalGameSources,
+    visible_ships: &[Option<Vec<u8>>; 2], queen: Option<&Value>,
+    hivemind_network: &Value, hivemind_opponents: [u64; 2],
+    hivemind_initial_delay_seconds: i32,
+    originals: OriginalSourceFiles<'_>, sources: &FreeplaySources,
+) -> Result<SavedFreeplayVariant, Box<dyn Error>> {
     let catalog = bees_sim::ship_assets::ShipAssetCatalog::embedded()
         .map_err(|error| contextual("Fish Tank ship catalog", error))?;
     let count_range = fish_tank_squad_count_range()?;
@@ -4465,7 +4513,7 @@ pub(super) fn prepare_generated_fish_tank(
     let setup = fish_tank_environment_setup(seed);
     let mut variant = prepare_generated_freeplay_run(
         1, seed, FreeplayOpposition::Saved(SavedOpposition(std::mem::take(&mut rosters[1]))),
-        originals, Some(starting_fleet), Some(setup), false,
+        originals, Some(starting_fleet), Some(setup), false, Some(sources),
     )?;
     let scene_path = PathBuf::from(variant.run["levels"][0]["scene"].as_str()
         .ok_or_else(|| invalid("generated Fish Tank has no physical scene"))?);
@@ -4473,26 +4521,49 @@ pub(super) fn prepare_generated_fish_tank(
         .find(|(path, _)| path.as_path() == scene_path.as_path())
         .ok_or_else(|| invalid("generated Fish Tank scene asset is missing"))?;
     let mut scene: Value = serde_json::from_slice(&scene_asset.1)?;
-    let ships = scene["ships"].as_array_mut()
-        .ok_or_else(|| invalid("generated Fish Tank scene has no ships"))?;
-    for ship in ships {
-        ship["user_controlled"] = json!(false);
-        set_ability_controller(ship, false)?;
-    }
-    let squads = scene["squads"].as_array_mut()
-        .ok_or_else(|| invalid("generated Fish Tank scene has no squads"))?;
-    for squad in squads {
-        squad["user_controlled"] = json!(false);
-        squad["can_accept_input"] = json!(false);
-    }
+    let mobility = {
+        let ships = scene["ships"].as_array_mut()
+            .ok_or_else(|| invalid("generated Fish Tank scene has no ships"))?;
+        for ship in ships.iter_mut() {
+            ship["user_controlled"] = json!(false);
+            set_ability_controller(ship, false)?;
+        }
+        ships.iter().filter_map(|ship| Some((
+            ship["entity_id"].as_i64()?,
+            ship["base_speed"].as_f64().is_some_and(|speed| speed > 0.0),
+        ))).collect::<HashMap<_, _>>()
+    };
     if scene["targeting_context"].is_object() {
         scene["targeting_context"]["has_player"] = json!(false);
     }
+    for squad in scene["squads"].as_array_mut()
+        .ok_or_else(|| invalid("generated Fish Tank scene has no squads"))?
+    {
+        squad["user_controlled"] = json!(false);
+        squad["can_accept_input"] = json!(false);
+        let side = squad["side"].as_u64()
+            .and_then(|side| usize::try_from(side).ok())
+            .filter(|&side| (1..=2).contains(&side))
+            .map(|side| side - 1)
+            .ok_or_else(|| invalid("Fish Tank squad has an invalid faction"))?;
+        let members = squad["members"].as_array()
+            .ok_or_else(|| invalid("Fish Tank squad has no physical roster"))?;
+        let mobile = members.iter().filter_map(Value::as_i64)
+            .any(|id| mobility.get(&id).copied().unwrap_or(false));
+        squad["hivemind"] = json!({
+            "opponent_id": hivemind_opponents[side],
+            "hivemind_controlled": true,
+            "immobile": !mobile,
+        });
+    }
+    scene["activate_hivemind"] = json!(true);
+    scene["hivemind_initial_command_delay_seconds"] = json!(hivemind_initial_delay_seconds);
     scene["level_name"] = json!("Fish Tank");
     scene_asset.1 = serde_json::to_vec(&scene)?;
-    variant.run["episodes_per_world"] = json!(64);
+    variant.run["episodes_per_world"] = json!(FISH_TANK_EPISODES);
     variant.run["fish_tank"] = json!(true);
     variant.run["run_id"] = json!("native-fish-tank");
+    variant.run["hivemind"] = hivemind_network.clone();
     if let Some(level) = variant.run["levels"].as_array_mut()
         .and_then(|levels| levels.first_mut()).and_then(Value::as_object_mut)
     {
@@ -4525,28 +4596,38 @@ fn fish_tank_environment_setup(seed: u64) -> FreeplaySetup {
 }
 
 fn fish_tank_squad_count_range() -> io::Result<(usize, usize)> {
-    let scene = include_str!("../../../../Scenes/Hivemind Training.unity");
-    let value = |property: &str| -> io::Result<usize> {
-        let marker = format!("propertyPath: {property}\n      value: ");
-        let value = scene.split_once(&marker).and_then(|(_, tail)| tail.lines().next())
-            .ok_or_else(|| invalid("Hivemind Training scene is missing random squad settings"))?;
-        value.parse().map_err(|_| invalid("invalid Hivemind Training squad count"))
-    };
-    if value("UseFullyRandomSquads")? != 1 {
+    if fish_tank_scene_integer_property("UseFullyRandomSquads")? != 1 {
         return Err(invalid("Fish Tank source scene does not enable random squads"));
     }
-    let minimum = value("GeneratedSquadCountMinimum")?;
-    let maximum = value("GeneratedSquadCountOverride")?;
+    let minimum = usize::try_from(fish_tank_scene_integer_property("GeneratedSquadCountMinimum")?)
+        .map_err(|_| invalid("invalid Hivemind Training squad minimum"))?;
+    let maximum = usize::try_from(fish_tank_scene_integer_property("GeneratedSquadCountOverride")?)
+        .map_err(|_| invalid("invalid Hivemind Training squad maximum"))?;
     if minimum == 0 || maximum < minimum || maximum > 16 {
         return Err(invalid("invalid Fish Tank squad count range"));
     }
     Ok((minimum, maximum))
 }
 
+fn fish_tank_initial_command_delay() -> io::Result<i32> {
+    let delay = fish_tank_scene_integer_property("InitialCommandDelay")?;
+    if delay < 0 { return Err(invalid("invalid Fish Tank HiveMind delay")); }
+    Ok(delay)
+}
+
+fn fish_tank_scene_integer_property(property: &str) -> io::Result<i32> {
+    let scene = include_str!("../../../../Scenes/Hivemind Training.unity");
+    let marker = format!("propertyPath: {property}\n      value: ");
+    scene.split_once(&marker).and_then(|(_, tail)| tail.lines().next())
+        .ok_or_else(|| invalid("Hivemind Training scene is missing a required setting"))?
+        .parse().map_err(|_| invalid("invalid Hivemind Training setting"))
+}
+
 fn prepare_generated_freeplay_run(
     player_side: i32, seed: u64, opposition: FreeplayOpposition,
     originals: OriginalSourceFiles<'_>, starting_fleet: Option<StartingFleet>,
     setup: Option<FreeplaySetup>, practice: bool,
+    prepared_sources: Option<&FreeplaySources>,
 ) -> Result<SavedFreeplayVariant, Box<dyn Error>> {
     let side = 3 - player_side;
     let (name, run_id, prepared_kind) = match (practice, setup.is_some()) {
@@ -4577,9 +4658,13 @@ fn prepare_generated_freeplay_run(
     let copied_opposition = matches!(&opposition, FreeplayOpposition::Saved(_));
     let options = GeneratedFreeplay { seed, opposition, starting_fleet, setup };
     let started = std::time::Instant::now();
-    let sources = FreeplaySources::load(None, &[], &[], originals)?;
+    let loaded_sources = if prepared_sources.is_none() {
+        Some(FreeplaySources::load(None, &[], &[], originals)?)
+    } else { None };
+    let sources = prepared_sources.or(loaded_sources.as_ref())
+        .expect("generated FreePlay source catalog is initialized");
     let (mut variant, mut report) = prepare_freeplay(
-        level, None, false, None, None, &sources, originals.starting_settings, Some(options),
+        level, None, false, None, None, sources, originals.starting_settings, Some(options),
     )?;
     report["kind"] = json!(prepared_kind);
     report["seed"] = json!(seed);
