@@ -2624,15 +2624,16 @@ def main():
             if now-state["telemetry_lost_at"]>=120:
                 # Missing evidence cannot hold a distributed trial indefinitely.
                 # Do not issue further resize commands until telemetry returns.
-                state.update(baseline=None,settled=False,
-                             telemetry_retry_at=now+60,reason="resource/collector telemetry unavailable")
+                state.update(baseline=None,settled=False,supply_qualified=False,
+                             bootstrap_sample=None,telemetry_retry_at=now+60,
+                             reason="resource/collector telemetry unavailable")
                 release_capacity_trial()
             return
         if state["telemetry_lost_at"] is not None:
             restore=state["best_count"] if state["probe_started"] is not None else state["restore_count"]
             state.update(telemetry_lost_at=None,telemetry_retry_at=0.0,
                          restore_count=restore,probe_started=None,
-                         baseline=None,settled=False,best_rate=None,best_count=None,
+                         baseline=None,settled=False,supply_qualified=False,best_rate=None,best_count=None,
                          rates={},direction=1,trial_started=None,deadline=now+30,reason=None,
                          bootstrap_sample=None,bootstrap_rates={},bootstrap_rate_windows={},bootstrap_finished=False)
         count=sum(targets)
@@ -2814,8 +2815,9 @@ def main():
                 tmp.write_text(str(registered[index])+"\n",encoding="ascii")
                 os.replace(tmp,path)
             state.update(planned_targets=None,transition_started=None,
-                         baseline=None,settled=True,retry_at=now+1800,probe_started=None,restore_count=None,
-                         best_rate=None,best_count=None,rates={},reason="resize rejected")
+                         baseline=None,settled=True,supply_qualified=False,retry_at=now+1800,
+                         probe_started=None,restore_count=None,best_rate=None,best_count=None,
+                         rates={},reason="resize rejected")
             return
         if state["restore_count"] is not None:
             incumbent=state["restore_count"]
@@ -2891,6 +2893,11 @@ def main():
             release_capacity_trial()
             return
         if not state["bootstrap_done"]:
+            if state["trial_started"] is None:
+                state["trial_started"]=now
+            # A collector that never produces a complete window must not
+            # monopolize the shared trial lease indefinitely.
+            timed_out=now-state["trial_started"]>=900
             delivered=[sample.get("accepted_steps_total" if pool_enabled else
                                   "broker_ppo_delivered_steps_total") for sample in samples]
             if any(type(x) is not int or x<0 for x in delivered):
@@ -2924,13 +2931,13 @@ def main():
             else:
                 state.pop("bootstrap_backlog_at",None)
                 since=now
-            if (ppo is not None and ppo["updates"]>0 and
-                    (state["bootstrap_finished"] or (pressure and now-since>=25))):
+            if (timed_out or (pressure and now-since>=25) or
+                    (ppo is not None and ppo["updates"]>0 and state["bootstrap_finished"])):
                 rates = state["bootstrap_rates"]
                 # In an uncongested WAN pool, measured local supply is a
                 # useful objective in its own right. Do not require a global
                 # population comparison merely to qualify a local maximum.
-                local_qualified=(capacity_shared and pool_enabled and not pressure
+                local_qualified=(capacity_shared and pool_enabled and not pressure and not timed_out
                                  and state["bootstrap_finished"] and bool(rates))
                 state.update(bootstrap_done=True,bootstrap_sample=None,
                              bootstrap_finished=True,baseline=None,trial_started=None,deadline=now+30,
@@ -2964,6 +2971,8 @@ def main():
                 return
             if state["bootstrap_finished"] or pressure:
                 state["bootstrap_sample"]=None
+                if pressure and count not in state["bootstrap_rates"]:
+                    state["bootstrap_rate_windows"].pop(count,None)
                 return
             # Count only broker-acknowledged rows, and check each collector
             # independently so a restarted counter cannot hide in the sum.
