@@ -1283,6 +1283,8 @@ def source_campaign_stage_palette(scene: dict, captured: dict | None = None) -> 
         "stage_name": stage_name,
         "prefab_numbers": asteroids.get("prefab_numbers"),
         "asteroid_max_speed_exclusive": asteroids.get("max_speed_exclusive"),
+        "shard_prefab_numbers": asteroids.get("shard_prefab_numbers"),
+        "piece_prefab_numbers": asteroids.get("piece_prefab_numbers"),
     }
 
 
