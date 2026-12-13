@@ -86,6 +86,15 @@ class PocaLearnerOptimizationOptions:
 
 _POCA_OPTIMIZATIONS = PocaLearnerOptimizationOptions()
 _NATIVE_DISTRIBUTED_SHUFFLE_SEED = None
+_NATIVE_POCA_UPDATE_POLICY = None
+
+
+def native_poca_update_policy(round_context) -> bool:
+    """Run the installed Bees update kernel on a native round context."""
+    update = _NATIVE_POCA_UPDATE_POLICY
+    if update is None:
+        raise RuntimeError("Bees MA-POCA update kernel has not been installed")
+    return update(round_context)
 
 
 def configure_native_distributed_shuffle(seed: int) -> None:
@@ -2158,7 +2167,6 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers):
     """Finish a CPU-materialized trajectory batch once the learner model is available."""
 
     import numpy as np
-    from mlagents.trainers.trainer.rl_trainer import RLTrainer
     from mlagents.trainers.trajectory import ObsUtil
 
     batch_started = time.perf_counter()
@@ -2219,10 +2227,10 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers):
         for trajectory_index, (trajectory, buffer) in enumerate(
             zip(trajectories, buffers)
         ):
-            # Keep ML-Agents step/checkpoint/summary ordering per trajectory. Value
-            # inference is intentionally batched before this bookkeeping; no policy
-            # weights are changed by that inference.
-            RLTrainer._process_trajectory(trainer, trajectory)
+            # Keep native policy-step accounting in trajectory order. Value
+            # inference is intentionally batched before this bookkeeping; no
+            # policy weights are changed by that inference.
+            trainer.record_trajectory(trajectory)
             length = buffer.num_experiences
             end = offset + length
 
@@ -6034,6 +6042,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
     global _ORIGINAL_MASKED_MEAN
     global _ORIGINAL_BC_UPDATE_BATCH
     global _ORIGINAL_BC_LOSS
+    global _NATIVE_POCA_UPDATE_POLICY
 
     if _ORIGINAL_ACTION_MODEL_FORWARD is not None:
         return None
@@ -8696,6 +8705,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         compact_poca_trajectory_values
     )
     POCATrainer._update_policy = weighted_poca_update_policy
+    _NATIVE_POCA_UPDATE_POLICY = weighted_poca_update_policy
     POCATrainer.advance = batched_poca_advance
     POCATrainer.save_model = pipelined_poca_save_model
     POCATrainer._append_to_update_buffer = compact_poca_append_update_buffer
@@ -8739,6 +8749,7 @@ def restore_inactive_continuous_action_masking() -> None:
     global _ORIGINAL_MASKED_MEAN
     global _ORIGINAL_BC_UPDATE_BATCH
     global _ORIGINAL_BC_LOSS
+    global _NATIVE_POCA_UPDATE_POLICY
 
     if _ORIGINAL_ACTION_MODEL_FORWARD is None:
         return
@@ -8759,6 +8770,7 @@ def restore_inactive_continuous_action_masking() -> None:
         _ORIGINAL_POCA_TRAJECTORY_VALUES
     )
     POCATrainer._update_policy = _ORIGINAL_POCA_UPDATE_POLICY
+    _NATIVE_POCA_UPDATE_POLICY = None
     POCATrainer.advance = _ORIGINAL_POCA_ADVANCE
     POCATrainer.save_model = _ORIGINAL_POCA_SAVE_MODEL
     POCATrainer._append_to_update_buffer = _ORIGINAL_POCA_APPEND_UPDATE_BUFFER

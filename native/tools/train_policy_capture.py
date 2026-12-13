@@ -1678,9 +1678,10 @@ def main():
     import yaml
     from mlagents.plugins.trainer_type import register_trainer_plugins
     from mlagents.trainers.behavior_id_utils import BehaviorIdentifiers
-    from mlagents.trainers.poca.trainer import POCATrainer
     from mlagents.trainers.settings import TorchSettings, TrainerSettings
     from mlagents.torch_utils import set_torch_config
+    from bees_mlagents_ppo_compat import native_poca_update_policy
+    from native_poca_round import NativePocaRound
 
     try:
         device = torch.device(args.device)
@@ -1809,7 +1810,9 @@ def main():
         args.output.mkdir()
     if learner_workers > 1:
         torch.distributed.barrier()
-    trainer = POCATrainer(behavior.brain_name, 100, settings, True, False, 0, str(args.output))
+    trainer = NativePocaRound(
+        behavior.brain_name, settings, 0, native_poca_update_policy,
+    )
     policy = trainer.create_policy(behavior, mlagents_behavior_spec())
     for name, module in policy.get_modules().items():
         module.load_state_dict(checkpoint[name])
@@ -1910,7 +1913,7 @@ def main():
                     # Preserve stock handling for bookkeeping-only
                     # trajectories and keep their ordering relative to batches.
                     flush_pending_trajectories()
-                    trainer._process_trajectory(trajectory)
+                    trainer.record_trajectory(trajectory)
                     terminal_steps += int(trajectory.done_reached)
                     continue
                 if (
