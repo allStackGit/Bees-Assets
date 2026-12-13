@@ -32,9 +32,9 @@ def qualify_fused_adam(optimizer, *, min_speedup=0.08,
         return result
     groups = optimizer.param_groups
     # Execution backend is not checkpoint math. A checkpoint saved by fused
-    Adam on one GPU must not force an unqualified fused kernel on another
-    CUDA/HIP backend. Return step tensors to ordinary Adam's native CPU
-    location before comparing both alternatives on the current device.
+    # Adam on one GPU must not force an unqualified fused kernel on another
+    # CUDA/HIP backend. Return step tensors to ordinary Adam's native CPU
+    # location before comparing both alternatives on the current device.
     if any(group.get("fused") for group in groups):
         try:
             moved_steps = []
