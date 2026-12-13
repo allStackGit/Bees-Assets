@@ -313,6 +313,26 @@ impl NativeLevelInferenceBatch {
         Ok(())
     }
 
+    /// Reserve a world's row-index slice before its observations are encoded.
+    pub(crate) fn reserve_world_rows(
+        &mut self,
+        world: WorldId,
+        count: usize,
+    ) -> Result<(), NativeInferenceError> {
+        if !self.world_rows.contains_key(&world) {
+            self.world_rows.try_reserve(1).map_err(|_|
+                NativeInferenceError::Batch(PolicyBatchError::AllocationFailed)
+            )?;
+            self.world_rows.insert(world, Vec::new());
+        }
+        let rows = self.world_rows.get_mut(&world)
+            .expect("reserved world row entry is present");
+        rows.try_reserve(count.saturating_sub(rows.len())).map_err(|_|
+            NativeInferenceError::Batch(PolicyBatchError::AllocationFailed)
+        )?;
+        Ok(())
+    }
+
     pub fn measurements(&self) -> NativeInferenceMeasurements {
         self.measurements
     }

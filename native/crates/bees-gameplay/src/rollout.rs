@@ -397,6 +397,9 @@ where
             batch.reserve_agents(capacity).map_err(|error|
                 NativeBatchedStepError::Dispatch { index, error }
             )?;
+            batch.reserve_world_rows(world.id, expected).map_err(|error|
+                NativeBatchedStepError::Dispatch { index, error }
+            )?;
             build_observations(index, world, batch).map_err(|error|
                 NativeBatchedStepError::Source { index, error }
             )?;
