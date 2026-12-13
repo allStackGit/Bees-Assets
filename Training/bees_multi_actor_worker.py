@@ -248,7 +248,8 @@ def run_group(args: Any) -> int:
         return {"revision": revision, "group_size": count, "paused": paused,
                 "env_limit": partition_environments(args.env_capacity, count, args.env_capacity)[index],
                 "cpus": cpu_budget(index, count),
-                "process_probe": probe is not None and paused and index == 0,
+                "process_probe": ("supply" if probe["supply"] else True)
+                    if probe is not None and paused and index == 0 else False,
                 "profile": None if profiles is None else profiles[index]}
 
     def publish_layout(count, paused, profiles=None):
@@ -315,19 +316,28 @@ def run_group(args: Any) -> int:
                 and 0 <= time.monotonic()-granted_at <= 25)
 
     def probe_window(p, sample, count):
-        """Measure nonoverlapping completed optimizer work on the broker clock."""
-        if (not isinstance(sample, dict) or not sample.get("exclusive") or not sample.get("stable")
+        """Measure independent machine supply or coupled optimizer work on the broker clock."""
+        supply=p["supply"]
+        if supply and isinstance(sample,dict) and not sample.get("supply_open"):
+            return False
+        if (not isinstance(sample, dict) or not sample.get("supply_granted" if supply else "exclusive") or not sample.get("stable")
                 or len(sample.get("members", [])) != count
                 or sample.get("ram", 1) >= 0.85 or sample.get("vram", 1) >= 0.95
-                or any(type(sample.get(k)) is not int or sample[k] <= 0
-                       for k in ("clock", "completed", "updates", "minibatches", "experiences"))
-                or type(sample.get("accepted_global")) is not int or sample["accepted_global"] < 0):
+                or type(sample.get("clock")) is not int or sample["clock"]<=0
+                or any(type(sample.get(k)) is not int or sample[k]<0 for k in ("accepted","consumed"))
+                or (not supply and (any(type(sample.get(k)) is not int or sample[k]<=0
+                       for k in ("completed","updates","minibatches","experiences"))
+                    or type(sample.get("accepted_global")) is not int or sample["accepted_global"]<0))):
             p.pop("window", None)
             return None
-        context = [sample["session"], sample["control"], sample.get("stage"), sample["other"]]
+        context = [sample["session"], sample["control"], sample.get("stage")]
+        if not supply:
+            context.append(sample["other"])
         if p.get("context") is not None and p["context"] != context:
             return False
-        signature = [context, sample["topology"], sample["members"]]
+        signature = [context, sample["members"]]
+        if not supply:
+            signature.append(sample["topology"])
         old = p.get("window")
         if (old is None or old["signature"] != signature
                 or sample["clock"] < old["last_clock"]
@@ -340,28 +350,42 @@ def run_group(args: Any) -> int:
         if first is None:
             # Discard optimizer completions that predate the stable layout,
             # including an update already in flight when the profile settled.
-            if sample["completed"] > old["settled_clock"]:
+            if (sample["clock"]-old["settled_clock"]>=30*10**9 if supply
+                    else sample["completed"]>old["settled_clock"]):
                 old["sample"] = sample
             return None
-        elapsed = (sample["completed"]-first["completed"])/1e9
         baseline=p.get("baseline")
-        if elapsed < (45 if baseline else 120) or sample["updates"]-first["updates"] < 2:
-            return None
         supply_elapsed=(sample["clock"]-first["clock"])/1e9
-        rate=sustainable_minibatch_rate(sample["minibatches"]-first["minibatches"],elapsed,
-            sample["experiences"]-first["experiences"],sample["accepted_global"]-first["accepted_global"],
-            supply_elapsed)
-        if rate is None or (rate==0 and baseline is None) or sample["consumed"] < first["consumed"]:
-            p.pop("window", None)
-            return None
-        if baseline and elapsed<120 and rate>=(1-EARLY_LOSS)*baseline["optimizer"]:
-            return None
-        if sample["minibatches"] <= first["minibatches"]:
-            p.pop("window", None)
-            return None
+        if supply:
+            elapsed=supply_elapsed
+            if elapsed<120:
+                return None
+            accepted=sample["accepted"]-first["accepted"]
+            consumed=sample["consumed"]-first["consumed"]
+            if accepted<0 or consumed<0 or (not baseline and (accepted==0 or consumed==0)):
+                p.pop("window",None)
+                return None
+            rate=accepted/elapsed
+            # Do not qualify a candidate merely by accumulating undelivered
+            # work while downstream consumption has stopped.
+            if consumed==0:
+                rate=0.0
+        else:
+            elapsed=(sample["completed"]-first["completed"])/1e9
+            if elapsed<(45 if baseline else 120) or sample["updates"]-first["updates"]<2:
+                return None
+            rate=sustainable_minibatch_rate(sample["minibatches"]-first["minibatches"],elapsed,
+                sample["experiences"]-first["experiences"],sample["accepted_global"]-first["accepted_global"],
+                supply_elapsed)
+            if (rate is None or (rate==0 and baseline is None) or sample["consumed"]<first["consumed"]
+                    or sample["minibatches"]<=first["minibatches"]):
+                p.pop("window",None)
+                return None
+            if baseline and elapsed<120 and rate>=(1-EARLY_LOSS)*baseline["rate"]:
+                return None
         p["context"] = context
         p.pop("window", None)
-        return {"optimizer": rate,
+        return {"rate": rate,
                 "consumed": (sample["consumed"]-first["consumed"])/supply_elapsed,
                 "seconds": elapsed}
 
@@ -380,7 +404,7 @@ def run_group(args: Any) -> int:
         if baseline is not None:
             elapsed=max(0,time.monotonic()-probe.get("candidate_started",time.monotonic()))
             measured=candidate["seconds"] if candidate is not None else elapsed
-            delay=(trial_retry_delay(baseline["optimizer"],candidate["optimizer"],measured,
+            delay=(trial_retry_delay(baseline["rate"],candidate["rate"],measured,
                                      overhead=max(60,elapsed-measured))
                    if candidate is not None else 300)
             sign=1 if probe["candidate"]>probe["original"] else -1
@@ -602,12 +626,14 @@ def run_group(args: Any) -> int:
                 sample = current_measurement(values)
                 if transition is None and probe is None and ready and now >= probe_after and maximum_actors > 1:
                     baseline = live_profiles(values)
-                    if (baseline is not None and isinstance(sample, dict) and sample.get("idle")
-                            and all(v.get("adaptive_local_discovery") is False for v in values)
+                    if (baseline is not None and isinstance(sample, dict)
+                            and (sample.get("idle") or (sample.get("supply_open") and not sample.get("coupled_active")))
+                            and all(v.get("adaptive_local_discovery") is False and not v.get("adaptive_trial_active") for v in values)
                             and len(sample.get("members", [])) == count):
                         candidate = next(n for n in (count+probe_direction,count-probe_direction)
                                          if 1<=n<=maximum_actors)
                         probe = {"phase":"baseline", "original":count, "candidate":candidate,
+                                 "supply":bool(sample.get("supply_open")),
                                  "baseline_profiles":baseline, "candidate_profiles":candidate_profiles(baseline,candidate),
                                  "deadline":now+900}
                         publish_layout(count, True, baseline)
@@ -640,11 +666,12 @@ def run_group(args: Any) -> int:
                                 if rate is False:
                                     begin_restore("another machine or control epoch changed")
                                 elif isinstance(rate, dict):
-                                    base = probe["baseline"]["optimizer"]
+                                    base = probe["baseline"]["rate"]
                                     probe["candidate_rate"]=rate
-                                    improved = rate["optimizer"] >= base*(1+MIN_GAIN)
+                                    improved = rate["rate"] >= base*(1+MIN_GAIN)
+                                    unit="accepted machine steps/sec" if probe["supply"] else "sustainable minibatches/sec"
                                     print(f"[Bees WAN process search] {probe['original']}={base:.3f} "
-                                          f"{count}={rate['optimizer']:.3f} sustainable minibatches/sec; "
+                                          f"{count}={rate['rate']:.3f} {unit}; "
                                           f"machine consumption={rate['consumed']:.1f}/sec", flush=True)
                                     if improved:
                                         finish_probe(count)
