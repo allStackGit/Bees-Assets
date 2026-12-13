@@ -2645,8 +2645,22 @@ def run_local_inference_owner(directory: Path) -> int:
     def prepare_cohort(key,group,input_slot):
         try:
             return prepare_cohort_inputs(key,group,input_slot)
-        except BaseException:
-            close_slot_mappings(input_slot)
+        except BaseException as exc:
+            if windows_slot_mappings is not None:
+                # Unwound preparation frames can still export mmap views
+                # through their traceback. Drop locals, not the traceback
+                # locations, before releasing the last mapping borrower.
+                import traceback
+                pending, seen = [exc], set()
+                while pending:
+                    error = pending.pop()
+                    if id(error) in seen:
+                        continue
+                    seen.add(id(error))
+                    traceback.clear_frames(error.__traceback__)
+                    pending.extend(item for item in (error.__cause__,error.__context__)
+                                   if item is not None)
+                close_slot_mappings(input_slot)
             raise
 
     def prepare_cohort_inputs(key,group,input_slot):
