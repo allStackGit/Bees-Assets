@@ -2612,7 +2612,7 @@ def main():
         gpu_trial.update(count=index,sample=None,deadline=now+30,trial_started=now)
         log(f"[Bees GPU placement] secondary_ppo_percent={share} overflow_request_slots={overflow_count}/{collectors}: {reason}",flush=True)
 
-    def adapt_environments(safety_only=False, *, supply_open=None):
+    def adapt_environments(safety_only=False, *, supply_open=None, status=None):
         # Probe stable populations against learner-consumed experience.
         # CPU utilization is diagnostic, not a reason by itself to stop
         # scaling. The actor runtime owns every individual resize.
@@ -3070,7 +3070,6 @@ def main():
         # a small population must not win by consuming its predecessor's
         # backlog. Use the broker-wide counter once, including remote actors.
         try:
-            status=json.loads((root/"wan-status.json").read_text())
             accepted=(status["accepted_learning_and_other_steps_total"],
                       status.get("ppo_delivered_steps_total"))
             stamp=status["reported_at_unix_ms"]
@@ -3261,7 +3260,7 @@ def main():
                 and (not overflow_slots or primary is not None and primary<0.85)
                 and (not share or secondary is not None and secondary<0.95))
 
-    def adapt_gpu_placement(topology=None):
+    def adapt_gpu_placement(topology, status):
         # Coordinate with the population search: never attribute a simultaneous
         # Unity resize to a change in GPU placement.
         if overflow_route is None:
@@ -3336,7 +3335,6 @@ def main():
         # PPO can otherwise make an inferior inference placement look fast
         # by draining experience accumulated under the preceding route.
         try:
-            status=json.loads((root/"wan-status.json").read_text())
             accepted=(status["accepted_learning_and_other_steps_total"],
                       status.get("ppo_delivered_steps_total"))
             stamp=status["reported_at_unix_ms"]
@@ -3361,7 +3359,7 @@ def main():
             return
         local=None
         if supply_only:
-            local=density_sample(topology)
+            local=density_sample(topology,status)
             if local is None:
                 state["sample"]=None
                 return
@@ -3424,7 +3422,6 @@ def main():
         dual_batches=sample[4]-previous[4]
         attempts=sample[5]-previous[5]
         dual_rows=sample[6]-previous[6]
-        executed=(not requested_share or dual_batches>0) and (not overflow_count or overflow_rows>0)
         log(f"[Bees GPU placement] secondary_ppo_percent={requested_share} "
               f"overflow_request_slots={overflow_count}/{collectors} completed_minibatches_per_second={completed_rate:.2f} "
               f"objective={state['objective']} objective_rate={rate:.2f} fresh_experience_sps={supply_rate:.2f} "
@@ -3459,10 +3456,13 @@ def main():
         if incumbent not in eligible:
             incumbent=eligible[0]
         if candidate:
-            best_count=(state["count"] if state["count"] in eligible
-                        and rate>=state["rates"][incumbent]["rate"]*(1+MIN_GAIN)
-                        else incumbent)
             reference=state["rates"][incumbent]["rate"]
+            # Borrowing has extra synchronization, transfer and ownership
+            # costs. Prefer independent devices within the same one-percent
+            # qualification band, rather than retaining a marginal borrow.
+            threshold=1-MIN_GAIN if state["count"]==0 else 1+MIN_GAIN
+            best_count=(state["count"] if state["count"] in eligible
+                        and rate>=reference*threshold else incumbent)
             delay=trial_retry_delay(reference,rate,elapsed,
                 overhead=max(60,now-(state.get("probe_started") or now)-elapsed+30))
             state["probe_delay"]=max(state["probe_delay"],delay)
@@ -3480,6 +3480,12 @@ def main():
         neighbors=(initial_neighbors if best_count==0 else
                    (best_count+gpu_route_width,best_count-gpu_route_width)
                    if share else (best_count+1,best_count-1))
+        # Always compare with dedicated ownership when requalifying a
+        # borrowed incumbent. A worse intermediate share must not hide it.
+        if best_count and 0 not in state["rates"]:
+            if 0 in state["pending_routes"]:
+                state["pending_routes"].remove(0)
+            state["pending_routes"].insert(0,0)
         for n in neighbors:
             if (n not in state["rates"] and n not in state["pending_routes"]
                     and gpu_route_memory_safe(n,ratios)
@@ -3502,14 +3508,30 @@ def main():
         # its estimated opportunity cost.
         adaptive_state["retry_at"]=max(adaptive_state["retry_at"],now+delay)
 
-    def external_topology():
+    def capacity_snapshot():
+        # One bounded, fresh broker observation per scheduling pass.
+        # Atomic publication can otherwise mix a new stage/topology with
+        # counters from a different status record in the same comparison.
+        try:
+            path=root/"wan-status.json"
+            if path.is_symlink() or not path.is_file() or path.stat().st_size>WAN_STATUS_MAX_BYTES:
+                return None
+            snapshot=json.loads(path.read_text())
+            if (not isinstance(snapshot,dict) or snapshot.get("job_id")!=job["job_id"]
+                    or snapshot.get("schema_version")!=1
+                    or type(snapshot.get("reported_at_unix_ms")) is not int
+                    or not 0<=time.time()*1000-snapshot["reported_at_unix_ms"]<=30000):
+                return None
+            return snapshot
+        except (OSError,ValueError,TypeError):
+            return None
+
+    def external_topology(snapshot):
         # A local-only job still uses the broker and may change curriculum
         # stages. Do not compare optimizer samples across those boundaries.
+        if snapshot is None:
+            return None
         try:
-            snapshot=json.loads((root/"wan-status.json").read_text())
-            if (snapshot.get("job_id")!=job["job_id"] or
-                not 0<=time.time()*1000-snapshot["reported_at_unix_ms"]<=30000):
-                return None
             stage=snapshot.get("curriculum_stage")
             if job.get("curriculum") and (type(stage) is not int or stage<1):
                 return None
@@ -3562,11 +3584,10 @@ def main():
         except (OSError,ValueError,KeyError,TypeError,StopIteration,RuntimeError):
             return False
 
-    def density_sample(topology, *, require_open=True):
-        if topology is None or not topology[2] or (require_open and not topology[3]):
+    def density_sample(topology, status, *, require_open=True):
+        if topology is None or status is None or not topology[2] or (require_open and not topology[3]):
             return None
         try:
-            status=json.loads((root/"wan-status.json").read_text())
             stamp=status["reported_at_unix_ms"]
             if (status.get("job_id")!=job["job_id"] or
                     type(stamp) is not int or not 0<=time.time()*1000-stamp<=30000
@@ -3649,7 +3670,7 @@ def main():
         release_capacity_trial()
         log("[Bees arena density] "+reason,flush=True)
 
-    def adapt_density(topology):
+    def adapt_density(topology, status):
         """Climb measured equal-arena layouts while local production limits training."""
         trial=density_trial
         now=time.monotonic()
@@ -3699,7 +3720,7 @@ def main():
             release_capacity_trial()
             return True
         if trial["phase"]=="restore":
-            if density_sample(topology,require_open=False) is None:
+            if density_sample(topology,status,require_open=False) is None:
                 trial["ready_since"]=None
             elif trial["ready_since"] is None:
                 trial["ready_since"]=now
@@ -3724,7 +3745,7 @@ def main():
                 return True
         else:
             trial["pressure_since"]=None
-        sample=density_sample(topology)
+        sample=density_sample(topology,status)
         if sample is None:
             trial.update(sample=None,ready_since=None)
             return True
@@ -3775,8 +3796,9 @@ def main():
         if not adaptive_targets:
             return
         now=time.monotonic()
-        topology=external_topology()
-        if adapt_density(topology):
+        status=capacity_snapshot()
+        topology=external_topology(status)
+        if adapt_density(topology,status):
             return
         if topology is None:
             # Do not compare rates from unknown remote topology. Safety
@@ -3856,7 +3878,7 @@ def main():
         # Check learner VRAM even during the environment phase.
         if overflow_route is not None and gpu_trial["count"]:
             if not gpu_route_memory_safe(gpu_trial["count"],gpu_route_memory()):
-                adapt_gpu_placement(topology)
+                adapt_gpu_placement(topology,status)
         # A qualified supply-only population is not an optimizer optimum.
         # Do not wait for its periodic retry when sustained congestion appears.
         if (adaptive_state["supply_qualified"] and pool_enabled and not supply_open
@@ -3924,7 +3946,7 @@ def main():
             adapt_environments(safety_only=True)
             return
         if not gpu_active and due_env:
-            adapt_environments(supply_open=supply_open if pool_enabled else None)
+            adapt_environments(supply_open=supply_open if pool_enabled else None,status=status)
         if capacity_shared:
             if ((adaptive_state["bootstrap_done"] or adaptive_state["settled"])
                     and adaptive_state["planned_targets"] is None
@@ -3933,7 +3955,7 @@ def main():
             return
         if (adaptive_state["settled"] and adaptive_state["planned_targets"] is None
                 and now>=adaptive_state["deadline"]):
-            adapt_gpu_placement(topology)
+            adapt_gpu_placement(topology,status)
         if (adaptive_state["settled"] and adaptive_state["planned_targets"] is None
                 and (overflow_route is None or gpu_trial["settled"])
                 and adaptive_state["measured_route"]==gpu_trial["best_count"]

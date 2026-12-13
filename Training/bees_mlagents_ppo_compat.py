@@ -13272,7 +13272,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             # Preparation and optimizer input plans use distinct worker
             # pools. Do not serialize the next batch behind active PPO work.
             lanes = poca_stage_workers(cpus)
-            lookahead = len(getattr(trainer, "_bees_poca_value_input", None) or ())
+            lookahead = sum(not future.done() for _, future in
+                            (getattr(trainer, "_bees_poca_value_input", None) or ()))
             reserved = (max(lookahead,int(bool(staged) and lanes>1))
                         +_poca_next_cache_lanes(trainer))
             width = max(1,lanes-reserved)

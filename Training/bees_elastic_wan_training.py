@@ -1503,34 +1503,39 @@ class ElasticWanBroker(base.WanActorBroker):
     def wait_upload_admission(self, incoming_steps, wait_seconds, body_bytes=0):
         if self._pool_memory is None:
             return super().wait_upload_admission(incoming_steps, wait_seconds, body_bytes)
-        self._pool_memory.refresh()
         deadline = time.monotonic()+wait_seconds
-        with self._condition:
-            while True:
+        while True:
+            # Only a new HTTP body requires memory admission. Local frames
+            # and already-reserved bodies must not wait on an OS sample.
+            if body_bytes:
+                self._pool_memory.refresh()
+            with self._condition:
                 reason = self.upload_admission_failure(incoming_steps)
                 if reason is None:
                     reason = self._pool_body_reason_locked(body_bytes)
                 remaining = deadline-time.monotonic()
                 if reason is None or reason == "broker_closed" or remaining <= 0:
                     return reason
-                # Actual OS headroom can change without a broker notification.
+                # Refresh outside the lock on the next iteration, even if
+                # no producer or learner notified us of a headroom change.
                 self._condition.wait(min(0.25, remaining))
 
     def reserve_upload_body(self, length):
         if self._pool_memory is None:
             return super().reserve_upload_body(length)
-        self._pool_memory.refresh()
         deadline = time.monotonic()+2.0
-        with self._condition:
-            while not self._closed:
+        while True:
+            self._pool_memory.refresh()
+            with self._condition:
+                if self._closed:
+                    return False
                 if self._pool_body_reason_locked(length) is None:
                     self._upload_buffered_body_bytes += length
                     return True
                 remaining = deadline-time.monotonic()
                 if remaining <= 0:
-                    break
+                    return False
                 self._condition.wait(min(0.25, remaining))
-            return False
 
     def release_upload_body(self, length, *, retained_bytes=0):
         with self._condition:

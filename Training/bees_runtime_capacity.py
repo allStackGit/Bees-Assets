@@ -228,6 +228,10 @@ class ExperiencePoolMemory:
         available = None
         try:
             available = experience_memory_headroom(self.limit)
+        except (ImportError, OSError, ValueError):
+            # Missing resource evidence cannot grant new memory, but must
+            # not terminate an otherwise valid learner or upload session.
+            pass
         finally:
             with self._sample_lock:
                 # The OS read and receipt can overlap. Conservatively charge
