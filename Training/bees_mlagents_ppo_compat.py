@@ -368,7 +368,7 @@ def _build_bees_continuous_activity_mask(action_spec, masks, reference):
     return activity
 
 
-def _bees_movement_activity(policy, batch):
+def _bees_movement_activity(policy, batch, observations=None):
     """Return 1 where the ship can use the policy movement outputs."""
 
     import numpy as np
@@ -379,8 +379,11 @@ def _bees_movement_activity(policy, batch):
     if len(policy.behavior_spec.observation_specs) != 1:
         return None
 
-    observations = ObsUtil.from_buffer(batch, 1)
-    raw = np.asarray(observations[0].to_ndarray(), dtype=np.float32)
+    if observations is None:
+        observations = ObsUtil.from_buffer(batch, 1)[0].to_ndarray()
+    elif hasattr(observations, "detach"):
+        observations = observations.detach().cpu().numpy()
+    raw = np.asarray(observations, dtype=np.float32)
     if raw.ndim != 2 or raw.shape[1] != BEES_OBSERVATION_SIZE:
         return None
 
@@ -2916,7 +2919,7 @@ def _select_poca_ragged_group_obs(
 
 
 def _build_poca_update_tensor_cache(optimizer, buffer):
-    """Tensorize fixed PPO fields once while retaining group observations ragged."""
+    """Tensorize PPO fields once and release source rows as soon as they are copied."""
 
     import numpy as np
     from mlagents.torch_utils import torch
@@ -2944,6 +2947,19 @@ def _build_poca_update_tensor_cache(optimizer, buffer):
     groupmate_counts = _poca_groupmate_counts(policy, buffer, size)
     if groupmate_counts is None:
         return None
+    if not any(
+        key in buffer
+        for key in (BufferKey.CONTINUOUS_LOG_PROBS, BufferKey.DISCRETE_LOG_PROBS)
+    ):
+        return None
+
+    released_source_fields = 0
+
+    def release_source_field(key):
+        nonlocal released_source_fields
+        if key != BufferKey.MASKS and key in buffer:
+            del buffer[key]
+            released_source_fields += 1
 
     with learner_stage("ppo.cache.observations"):
         observation_specs = policy.behavior_spec.observation_specs
@@ -2966,8 +2982,38 @@ def _build_poca_update_tensor_cache(optimizer, buffer):
             current_obs=current_obs,
         )
 
+    movement_activity = _bees_movement_activity(
+        policy,
+        buffer,
+        current_obs[0],
+    )
+    movement_tensor = (
+        None
+        if movement_activity is None
+        else _poca_cpu_tensor(movement_activity, torch.float32)
+    )
+    slot_limits = _structured_training_slot_limits(
+        policy,
+        buffer,
+        include_group_observations=not factorized_group_obs,
+        current_observations_cpu=current_obs[0],
+    )
+
+    # The focal cache and (when packed) group cache now own the observations
+    # needed for every PPO epoch. Drop source row lists before tensorizing the
+    # remaining PPO fields to lower the cache construction peak.
+    for index in range(len(policy.behavior_spec.observation_specs)):
+        release_source_field(ObsUtil.get_name_at(index))
+        release_source_field(ObsUtil.get_name_at_next(index))
+    if not isinstance(groupmate_obs, _PocaRaggedGroupObs):
+        for index in range(len(policy.behavior_spec.observation_specs)):
+            release_source_field(GroupObsUtil.get_name_at(index))
+            release_source_field(GroupObsUtil.get_name_at_next(index))
+
     def field_tensor(key, dtype):
-        return _poca_cpu_tensor(buffer[key].get_batch(), dtype)
+        tensor = _poca_cpu_tensor(buffer[key].get_batch(), dtype)
+        release_source_field(key)
+        return tensor
 
     with learner_stage("ppo.cache.actions_and_masks"):
         continuous_actions = field_tensor(
@@ -2991,8 +3037,6 @@ def _build_poca_update_tensor_cache(optimizer, buffer):
             old_log_prob_parts.append(
                 field_tensor(BufferKey.DISCRETE_LOG_PROBS, torch.float32)
             )
-        if not old_log_prob_parts:
-            return None
         old_log_probs = (
             old_log_prob_parts[0]
             if len(old_log_prob_parts) == 1
@@ -3007,6 +3051,7 @@ def _build_poca_update_tensor_cache(optimizer, buffer):
                     BufferKey.GROUP_CONTINUOUS_ACTION
                 ].padded_to_batch()
             ]
+            release_source_field(BufferKey.GROUP_CONTINUOUS_ACTION)
         group_discrete = []
         if BufferKey.GROUP_DISCRETE_ACTION in buffer:
             group_discrete = [
@@ -3015,6 +3060,7 @@ def _build_poca_update_tensor_cache(optimizer, buffer):
                     BufferKey.GROUP_DISCRETE_ACTION
                 ].padded_to_batch(dtype=np.int64)
             ]
+            release_source_field(BufferKey.GROUP_DISCRETE_ACTION)
 
     with learner_stage("ppo.cache.returns_and_values"):
         returns = {}
@@ -3034,12 +3080,6 @@ def _build_poca_update_tensor_cache(optimizer, buffer):
                 torch.float32,
             )
 
-    movement_activity = _bees_movement_activity(policy, buffer)
-    movement_tensor = (
-        None
-        if movement_activity is None
-        else _poca_cpu_tensor(movement_activity, torch.float32)
-    )
     from bees_mlagents_structured_policy import FACTION_INDEX
     faction_values = (
         current_obs[0][:, FACTION_INDEX]
@@ -3071,11 +3111,8 @@ def _build_poca_update_tensor_cache(optimizer, buffer):
             dtype=np.int32,
         ),
         "faction_values": faction_values,
-        "slot_limits": _structured_training_slot_limits(
-            policy,
-            buffer,
-            include_group_observations=not factorized_group_obs,
-        ),
+        "slot_limits": slot_limits,
+        "source_fields_released_early": released_source_fields,
         "storage": "cpu",
     }
 
@@ -3121,7 +3158,7 @@ def _poca_release_cached_update_buffer_fields(buffer, cache) -> int:
     removable_keys = [key for key in buffer if key not in retained]
     for key in removable_keys:
         del buffer[key]
-    return len(removable_keys)
+    return int(cache.get("source_fields_released_early", 0)) + len(removable_keys)
 
 
 def _poca_tensor_cache_nbytes(value) -> int:
