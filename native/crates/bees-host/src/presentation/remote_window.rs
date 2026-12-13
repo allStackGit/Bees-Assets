@@ -5298,8 +5298,12 @@ pub fn connect_remote_with_trust(
             }
             let pages = authored_cue.map(|cue| super::campaign_dialogue::CampaignPages { cue, carrier_tutorial });
             let count = pages.map_or(0, |pages| pages.count());
-            let game_speed = state["game_speed"].as_f64()
-                .map_or(1.0, |speed| (speed as f32).max(0.0));
+            let game_speed = if state["commander_paused"] == true {
+                0.0
+            } else {
+                state["game_speed"].as_f64()
+                    .map_or(1.0, |speed| (speed as f32).max(0.0))
+            };
             dialogue_delay_remaining = (dialogue_delay_remaining - elapsed * game_speed)
                 .max(0.0);
             let intro_ready = dialogue_delay_remaining <= 0.0;
