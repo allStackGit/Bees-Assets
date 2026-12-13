@@ -1369,6 +1369,10 @@ def record_model(root: Path, job: dict):
     paired = latest.with_suffix(".onnx")
     if paired.is_symlink() or not paired.is_file() or sha256_file(paired) != model_sha:
         raise RuntimeError("Final Bees ONNX does not match the latest saved checkpoint.")
+    # The native saver writes one optimizer archive and links or copies
+    # that exact file to checkpoint.pt. Do not seal mismatched generations.
+    if not os.path.samefile(checkpoint, latest) and sha256_file(latest) != checkpoint_sha:
+        raise RuntimeError("Final Bees optimizer does not match the latest saved checkpoint.")
     if job["continuation_of_job_id"] is not None:
         parent_receipt = json.loads((root.parent / job["continuation_of_job_id"] /
                                     "model.json").read_text(encoding="utf-8"))
@@ -1389,9 +1393,18 @@ def record_model(root: Path, job: dict):
         "steps_completed": saved_step,
         "completed_at": datetime.now(timezone.utc).isoformat(),
     }
-    with (root / "model.json").open("x", encoding="utf-8") as handle:
-        json.dump(receipt, handle, sort_keys=True)
-        handle.write("\n")
+    # Publish a complete receipt or none at all. Recovery must never mistake
+    # an interrupted JSON write for an immutable sealed checkpoint.
+    temporary = root / (".model-" + uuid.uuid4().hex + ".tmp")
+    try:
+        with temporary.open("x", encoding="utf-8") as handle:
+            json.dump(receipt, handle, sort_keys=True)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.link(temporary, root / "model.json")
+    finally:
+        temporary.unlink(missing_ok=True)
     return receipt
 
 

@@ -515,27 +515,30 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
             if(fs.realpathSync(behavior)!==behavior)
                 throw Error('Redirected Bees checkpoint directory.');
             const checkpoint=regular(path.join(behavior,'checkpoint.pt'));
-            const model=regular(path.join(run,'BeesRL1v1.onnx'));
+            const model=path.join(run,'BeesRL1v1.onnx');
             const candidates=fs.readdirSync(behavior).map(name=>({
                 name,match:/^BeesRL1v1-([0-9]+)\.pt$/.exec(name),
             })).filter(row=>row.match).map(row=>({
                 file:path.join(behavior,row.name),step:Number(row.match[1]),
             })).filter(row=>Number.isSafeInteger(row.step)&&row.step>=0)
                 .sort((a,b)=>b.step-a.step);
-            const latest=candidates[0];
-            if(!latest)throw Error('No versioned Bees optimizer checkpoint exists.');
-            regular(latest.file);
-            const paired=regular(latest.file.replace(/\.pt$/,'.onnx'));
-            const modelSha=fileHash(model),checkpointSha=fileHash(checkpoint);
+            // A forced stop can interrupt publication of the newest numbered
+            // pair before checkpoint.pt is replaced. The canonical optimizer
+            // is the commit boundary, not the largest filename or final ONNX.
+            const complete=candidates.filter(row=>{
+                try {
+                    regular(row.file);
+                    regular(row.file.replace(/\.pt$/,'.onnx'));
+                    return true;
+                } catch(_) {return false;}
+            });
+            if(!complete.length)throw Error('No complete numbered Bees checkpoint pair exists.');
+            const checkpointSha=fileHash(checkpoint);
             const parent=job.continuation_of_job_id?
                 checkpointForJob(job.continuation_of_job_id,lineage):null;
-            if(fileHash(paired)!==modelSha||parent&&(
-                checkpointSha===job.expected_parent_checkpoint_sha256||
-                !Number.isSafeInteger(parent.steps_completed)||latest.step<=parent.steps_completed))
-                throw Error('Final Bees export does not match an advanced saved checkpoint.');
-            // Torch writes the same state dictionary twice, under different
-            // ZIP root names. Compare every member's bytes and validate CRC
-            // while streaming; never execute pickle from a recovery artifact.
+            // Validate the canonical optimizer and identify its matching
+            // numbered archive. Legacy Torch exports can have different ZIP
+            // root names. Stream members and validate CRC without unpickling.
             const check=spawnSync(python,['-B','-c',[
                 'import hashlib,sys,zipfile',
                 'def inventory(filename):',
@@ -554,11 +557,48 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                 '        if len(roots)!=1 or "data.pkl" not in result or not any(n.startswith("data/") for n in result): raise ValueError("incomplete torch state")',
                 '        result.pop(".data/serialization_id",None)',
                 '        return result',
-                'if inventory(sys.argv[1])!=inventory(sys.argv[2]): raise ValueError("canonical and versioned optimizer state differ")',
-            ].join('\n'),checkpoint,latest.file],{cwd:root,timeout:120000,encoding:'utf8',maxBuffer:16384});
+                'canonical=inventory(sys.argv[1])',
+                'for index,filename in enumerate(sys.argv[2:]):',
+                '    try:',
+                '        if inventory(filename)==canonical:',
+                '            print(index)',
+                '            break',
+                '    except (OSError,ValueError,zipfile.BadZipFile): pass',
+                'else: raise ValueError("no numbered optimizer matches canonical state")',
+            ].join('\n'),checkpoint,...complete.map(row=>row.file)],{cwd:root,timeout:120000,encoding:'utf8',maxBuffer:16384});
             if(check.error||check.status!==0)
                 throw Error('Saved Bees optimizer archive failed verification: '+String(check.error?.message||check.stderr||'unknown error').trim().slice(-150));
-            if(fileHash(checkpoint)!==checkpointSha||fileHash(model)!==modelSha)
+            const index=Number(String(check.stdout||'').trim());
+            if(!/^[0-9]+$/.test(String(check.stdout||'').trim())||!Number.isSafeInteger(index)||!complete[index])
+                throw Error('Invalid verified Bees checkpoint selection.');
+            const latest=complete[index];
+            const paired=regular(latest.file.replace(/\.pt$/,'.onnx'));
+            const modelSha=fileHash(paired);
+            if(parent&&(checkpointSha===job.expected_parent_checkpoint_sha256||
+                !Number.isSafeInteger(parent.steps_completed)||latest.step<=parent.steps_completed))
+                throw Error('Recovered Bees optimizer checkpoint did not advance beyond its parent.');
+            if(fileHash(checkpoint)!==checkpointSha)
+                throw Error('Bees checkpoint changed during recovery.');
+            // Orderly shutdown copies the final model; abrupt shutdown may
+            // leave it absent or still pointing at the continuation parent.
+            // Rebuild it only from the numbered export matching the verified
+            // canonical optimizer, before creating an immutable receipt.
+            let currentModelSha=null;
+            if(fs.existsSync(model)){
+                regular(model);
+                currentModelSha=fileHash(model);
+            }
+            if(currentModelSha!==modelSha){
+                const staged=path.join(run,'.recovered-model-'+crypto.randomUUID()+'.tmp');
+                try {
+                    try {fs.linkSync(paired,staged);}
+                    catch(error){if(error.code==='EEXIST')throw error;
+                        fs.copyFileSync(paired,staged,fs.constants.COPYFILE_EXCL);}
+                    if(fileHash(staged)!==modelSha)throw Error('Bees numbered export changed during recovery.');
+                    fs.renameSync(staged,model);
+                }finally{fs.rmSync(staged,{force:true});}
+            }
+            if(fileHash(model)!==modelSha||fileHash(checkpoint)!==checkpointSha)
                 throw Error('Bees checkpoint changed during recovery.');
             const receipt={schema_version:job.schema_version===1?1:2,job_id:context.job_id,
                 ...(job.schema_version===1?{}:{lineage_root_id:lineage,
