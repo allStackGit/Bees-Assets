@@ -893,26 +893,28 @@ class EvaluationHistory {
             return null;
         }
     }
-    snapshot(projectId,jobs) {
+    snapshot(projectId,jobs,checkpointsOnly=false) {
         const samples=[],regressions=[],diagnostics=[],openDiagnostics=[];
         for(const job of jobs) {
             if(job.project_id!==projectId)continue;
             try {
                 const stored=this.load(job.id,job.project_id);
                 const records=stored.records;
-                if(stored.diagnostics.length)diagnostics.push({
-                    job_id:job.id,events:stored.diagnostics.slice(-32),
-                });
-                // Derive unresolved diagnostics from the full append order,
-                // not the last 32 visible events or sampled chart points.
-                const ongoing=[...stored.activeIssues.values(),
-                    ...stored.activeFailures.values()]
-                    .sort((a,b)=>a.observed_at.localeCompare(b.observed_at));
-                if(ongoing.length)openDiagnostics.push({
-                    job_id:job.id,events:ongoing.slice(-32),
-                    total_open:ongoing.length,
-                });
-                regressions.push(...regressionSignals(job,records));
+                if(!checkpointsOnly) {
+                    if(stored.diagnostics.length)diagnostics.push({
+                        job_id:job.id,events:stored.diagnostics.slice(-32),
+                    });
+                    // Derive unresolved diagnostics from the full append order,
+                    // not the last 32 visible events or sampled chart points.
+                    const ongoing=[...stored.activeIssues.values(),
+                        ...stored.activeFailures.values()]
+                        .sort((a,b)=>a.observed_at.localeCompare(b.observed_at));
+                    if(ongoing.length)openDiagnostics.push({
+                        job_id:job.id,events:ongoing.slice(-32),
+                        total_open:ongoing.length,
+                    });
+                    regressions.push(...regressionSignals(job,records));
+                }
                 if(!records.length)continue;
                 // Bound only interactive chart payloads. Sampling the
                 // combined append order at a fixed stride can erase an
@@ -968,6 +970,15 @@ class EvaluationHistory {
                     }
                     indices.sort((a,b)=>a-b);
                     points=indices.map(index=>records[index]);
+                }
+                if(checkpointsOnly) {
+                    samples.push({job_id:job.id,points:points.map(row=>({
+                        dispatch_id:row.dispatch_id,
+                        checkpoint_sha256:row.checkpoint_sha256,
+                        steps_completed:row.steps_completed,
+                    }))});
+                    this.issues.delete(job.id);
+                    continue;
                 }
                 // Supersession is a comparison annotation, never a rewrite
                 // of the immutable receipt. Only a strictly later training
