@@ -643,6 +643,7 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
             for team in set(rollout[1].values()):
                 rewards.pop((key, team), None)
             yield rollout
+            del rollout
 
     for generation, rows in capture_frames(capture, journal_id):
         # Retain full observations only for the selected learner. Opposing
