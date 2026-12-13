@@ -1111,10 +1111,29 @@ def publish_original_challenge(collection: Path, options_file: Path,
         "--install-into-library", str(library_path),
         "--unlock-after", gate,
     ]
-    if save_directory is not None:
-        deck_configuration = save_directory / "configuration.json"
-        if deck_configuration.is_file():
-            command.extend(("--carrier-deck-configuration", str(deck_configuration)))
+    deck_configuration = (
+        save_directory / "configuration.json"
+        if save_directory is not None else None
+    )
+    remove_deck_configuration = False
+    if deck_configuration is None or not deck_configuration.is_file():
+        stock_configuration_data = (
+            stock_assets.get("configuration")
+            if isinstance(stock_assets, dict) else None
+        )
+        if isinstance(stock_configuration_data, dict) and all(
+                key in stock_configuration_data for key in CARRIER_STOCK_KEYS):
+            deck_configuration = collection / ".challenge-carrier-configuration.json"
+            atomic_json(deck_configuration, stock_configuration_data)
+            remove_deck_configuration = True
+        else:
+            deck_configuration = None
+    if deck_configuration is not None:
+        command.extend(("--carrier-deck-configuration", str(deck_configuration)))
+    elif any(re.search(r"(?:^|,)5:[1-9][0-9]*(?:,|$)", fleet) for fleet in fleets):
+        raise ValueError(
+            "Unity Challenge Carrier fleets require source Carrier deck configuration"
+        )
     if "minutes" in plan:
         command.extend(("--minutes", str(plan["minutes"])))
     if "asteroid_minimum_rate" in plan:
@@ -1133,7 +1152,11 @@ def publish_original_challenge(collection: Path, options_file: Path,
             "--archetype-scene",
             str(collection / missions[index - 1]["scene"]),
         ))
-    subprocess.run(command, check=True)
+    try:
+        subprocess.run(command, check=True)
+    finally:
+        if remove_deck_configuration:
+            deck_configuration.unlink(missing_ok=True)
     if file_sha256(options_file) != options_sha:
         raise ValueError("source Challenge fleet or map plan changed during publication")
     challenged = collection / "original-challenge"

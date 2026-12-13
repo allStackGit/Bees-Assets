@@ -199,10 +199,9 @@ def source_stage_asteroid_rates():
 def source_challenge_scene(level):
     """Build the physical map from checked-in Unity MapData and hull assets.
 
-    The only scene template retained is the authenticated Carrier deck
-    family. All ordinary ships come from the imported Unity FreePlay hull
-    catalog, and every map bound, home and border comes from the original
-    four-map source catalog.
+    The retained native scene supplies only the map envelope. Every combat
+    hull comes from the imported Unity catalog, and Carrier hangars are
+    generated from Unity's saved deck capacity and formation rules.
     """
     maps = json.loads(MAPS.read_text(encoding="utf-8"))
     map_index = level["MapIndex"]
