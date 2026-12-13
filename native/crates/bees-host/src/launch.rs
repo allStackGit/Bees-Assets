@@ -14652,11 +14652,14 @@ fn run_campaign_game_menu(
                 !progress.completed(&mission.id) &&
                 !seen_intermission.contains(&mission.id)
             {
-                if show_campaign_intermission(
+                if !show_campaign_intermission(
                     &[NativeCampaignIntermission::ChallengeStarted], &audio_preferences,
                 )? {
-                    seen_intermission.insert(mission.id.clone());
+                    // Unity LevelIntro.Back exits to the main menu. Do not
+                    // trap the player by reopening the briefing immediately.
+                    return Ok(None);
                 }
+                seen_intermission.insert(mission.id.clone());
                 // Unity's LevelIntro presents the Challenge rules before
                 // Squad Maker and does not create a World on Continue.
                 continue;
@@ -14685,11 +14688,14 @@ fn run_campaign_game_menu(
                     }
                 }
                 if !transmission.is_empty() {
-                    if show_campaign_intermission(
+                    if !show_campaign_intermission(
                         &transmission, &audio_preferences,
                     )? {
-                        seen_intermission.insert(mission.id.clone());
+                        // Escape is the native equivalent of the source
+                        // LevelIntro.Back button: return to the library.
+                        return Ok(None);
                     }
+                    seen_intermission.insert(mission.id.clone());
                     // Both original LevelIntro screens precede fleet
                     // preparation. Never create a World on closing either.
                     continue;
