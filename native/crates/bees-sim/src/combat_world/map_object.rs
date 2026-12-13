@@ -304,6 +304,8 @@ impl CombatWorld {
                     let previous_events = self.events.len();
                     self.resolve_destroyed_map_object_contact(shot)?;
                     map_object_impacts += u64::from(self.events.len() != previous_events);
+                } else {
+                    self.pending_obstacle_contacts.push(contact);
                 }
                 continue;
             };
