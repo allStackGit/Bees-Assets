@@ -1931,13 +1931,13 @@ def run_local_inference_owner(directory: Path) -> int:
                                     preparation_start_wait_wall_seconds=0.,
                                     direct_mapped_plan_batches=0,direct_mapped_plan_agents=0,
                                     direct_sparse_observation_rows=0,direct_mapped_source_bytes=0)
-    def add_stage(**values):
+    stage_maxima={}
+    def add_stage(*, maximum=None, **values):
         with stage_lock:
             stage_totals.update(values)
-    stage_maxima={}
-    def observe_maximum(name,elapsed):
-        with stage_lock:
-            stage_maxima[name]=max(stage_maxima.get(name,0.0),elapsed)
+            if maximum is not None:
+                name,elapsed=maximum
+                stage_maxima[name]=max(stage_maxima.get(name,0.0),elapsed)
     metrics_path = os.environ.get("BEES_LOCAL_INFERENCE_METRICS_PATH")
     metrics_job = os.environ.get("BEES_HUB_WAN_JOB_ID")
     last_metric_at = 0.0
@@ -2565,9 +2565,9 @@ def run_local_inference_owner(directory: Path) -> int:
                     continue
                 del active[ticket]
                 elapsed=time.perf_counter()-submitted
-                observe_maximum("device_completion_max_seconds",elapsed)
                 add_stage(device_completion_wall_seconds=elapsed,
                           device_completion_count=1,
+                          maximum=("device_completion_max_seconds",elapsed),
                           completion_queue_wait_wall_seconds=0.0,
                           completion_queue_wait_count=1)
                 deliver(group,count,output,started,submitted,input_slot)
@@ -2629,8 +2629,8 @@ def run_local_inference_owner(directory: Path) -> int:
                 add_stage(prepare_forward_cpu_seconds=time.thread_time()-stage_cpu)
                 submitted=time.perf_counter()
                 add_stage(device_launch_wall_seconds=submitted-lease_entered,
-                          device_launch_count=1)
-                observe_maximum("device_launch_max_seconds",submitted-lease_entered)
+                          device_launch_count=1,
+                          maximum=("device_launch_max_seconds",submitted-lease_entered))
                 if callable(output) and hasattr(output,"ready"):
                     graph_key=graph_cache.prepared_key(policy,host_plan)
                     if graph_key not in graph_cache.entries:
@@ -2711,8 +2711,8 @@ def run_local_inference_owner(directory: Path) -> int:
         if queued:
             add_stage(preparation_start_wait_wall_seconds=sum(
                 assembly_started-at for at in queued),
-                preparation_start_wait_count=len(queued))
-            observe_maximum("preparation_start_wait_max_seconds",assembly_started-min(queued))
+                preparation_start_wait_count=len(queued),
+                maximum=("preparation_start_wait_max_seconds",assembly_started-min(queued)))
         policy=policies[key]
         stage_cpu=time.thread_time()
         from bees_mlagents_structured_policy import CompactLocalDecisions, BEES_OBSERVATION_SIZE
