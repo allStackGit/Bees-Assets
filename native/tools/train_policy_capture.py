@@ -1973,7 +1973,8 @@ def main():
             "cpu_prepare_workers", "cpu_prepare_affinity_cpus",
             "cpu_prepare_torch_threads", "cpu_prepare_cpu_budget",
             "cpu_prepare_mode", "tensor_cache_storage",
-            "tensor_cache_bytes", "group_cache_storage",
+            "tensor_cache_bytes", "source_buffer_fields_released",
+            "group_cache_storage",
             "group_cache_bytes",
         )
         if name in graph_counts

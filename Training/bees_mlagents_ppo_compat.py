@@ -3051,6 +3051,50 @@ def _build_poca_update_tensor_cache(optimizer, buffer):
     }
 
 
+def _poca_release_cached_update_buffer_fields(buffer, cache) -> int:
+    """Release rows copied into the PPO cache before model updates."""
+
+    if cache is None:
+        return 0
+
+    from mlagents.trainers.buffer import BufferKey
+    from mlagents.trainers.trajectory import GroupObsUtil
+
+    group_observations = cache.get("groupmate_obs")
+    if isinstance(group_observations, _PocaRaggedGroupObs):
+        # The ragged cache borrows these AgentBufferFields directly.
+        retained = {
+            GroupObsUtil.get_name_at(index)
+            for index in range(len(cache.get("current_obs", ())))
+        }
+    elif isinstance(group_observations, _PocaPackedGroupObs):
+        retained = set()
+    else:
+        return 0
+
+    # ML-Agents 1.1.0 derives num_experiences from the first field. Keep masks
+    # as a compact row-count anchor; ragged group fields stay live because the
+    # cache borrows them. Every other field has been materialized into tensors
+    # and the cached optimizer never reads its source after this boundary.
+    retained.add(BufferKey.MASKS)
+    experience_count = int(buffer.num_experiences)
+    retained_fields = [
+        (key, buffer[key])
+        for key in retained
+        if key in buffer
+    ]
+    if (
+        not retained_fields
+        or any(len(field) != experience_count for _, field in retained_fields)
+    ):
+        return 0
+
+    removable_keys = [key for key in buffer if key not in retained]
+    for key in removable_keys:
+        del buffer[key]
+    return len(removable_keys)
+
+
 def _poca_tensor_cache_nbytes(value) -> int:
     """Count unique torch tensor storage represented by a nested cache structure."""
 
@@ -7084,6 +7128,11 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             tensor_cache, device_cache = _promote_poca_update_tensor_cache(
                 tensor_cache
             )
+        source_fields_released = _poca_release_cached_update_buffer_fields(
+            update_buffer,
+            tensor_cache,
+        )
+        device_cache["source_fields_released"] = source_fields_released
         if diagnostics_enabled:
             workload_profile.update(
                 {
@@ -7149,6 +7198,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 f"cuda_graphs={'on' if _POCA_OPTIMIZATIONS.cuda_graphs else 'off'} "
                 f"tensor_cache={'on' if tensor_cache is not None else 'off'} "
                 f"cache_storage={device_cache['storage']} "
+                f"source_buffer_fields_released={device_cache.get('source_fields_released', 0)} "
                 f"cache_mib={device_cache['bytes'] / (1024 * 1024):.1f} "
                 f"cache_free_mib={device_cache['free_before'] / (1024 * 1024):.1f} "
                 f"cache_driver_free_mib={device_cache.get('driver_free_before', 0) / (1024 * 1024):.1f} "
@@ -7686,6 +7736,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             ),
             "tensor_cache_storage": str(device_cache.get("storage", "off")),
             "tensor_cache_bytes": int(device_cache.get("bytes", 0)),
+            "source_buffer_fields_released": int(
+                device_cache.get("source_fields_released", 0)
+            ),
             "group_cache_storage": str(device_cache.get("group_storage", "off")),
             "group_cache_bytes": int(device_cache.get("group_bytes", 0)),
         })
