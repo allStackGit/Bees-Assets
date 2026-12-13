@@ -349,6 +349,28 @@ async function buildPreparedWorkers(arg,{version,settings,editor,python},normali
     console.log('Building Bees Unity ' + version + ' workers: ' +
         targets.map(target => target.platform).join(', '));
     console.log('Output: ' + root);
+    // Package and compile-check the runtime before spending time building
+    // either Unity player. The final source-provenance checks below still
+    // guard publication of the complete release.
+    // Freeze the actual Python learner/actor code from the same Assets
+    // snapshot as both Unity players. The WAN runtime is a content-addressed
+    // source release, never whatever an actor's checkout happens to contain.
+    const runtimeArchive=path.join(root,'bees-runtime.zip');
+    const runtimeTool=path.join(paths.assetsRoot,'Training','bees_release_runtime.py');
+    const packaged=runSync(python,['-B',runtimeTool,'package',
+        '--assets-root',paths.assetsRoot,'--output',runtimeArchive,
+        '--build-id',buildId,'--source-commit',commit],{
+        cwd:paths.assetsRoot,timeout:120000,maxBuffer:1024*1024,
+    });
+    const runtime=JSON.parse(String(packaged.stdout||''));
+    if(runtime.archive!==runtimeArchive||runtime.build_id!==buildId||
+        runtime.source_commit!==commit||
+        !/^[0-9a-f]{64}$/.test(String(runtime.archive_sha256||''))||
+        !/^[0-9a-f]{64}$/.test(String(runtime.runtime_version||''))||
+        runtime.archive_sha256!==(await sha256(runtimeArchive))||
+        runtime.archive_size_bytes!==fs.statSync(runtimeArchive).size)
+        throw Error('Compiled Bees runtime ZIP failed immutable source provenance verification.');
+
     const artifacts = [];
     const renderCheckpoints = [];
 
@@ -395,25 +417,6 @@ async function buildPreparedWorkers(arg,{version,settings,editor,python},normali
             player_tree_sha256: playerTree,
         });
     }
-
-    // Freeze the actual Python learner/actor code from the same Assets
-    // snapshot as both Unity players. The WAN runtime is a content-addressed
-    // source release, never whatever an actor's checkout happens to contain.
-    const runtimeArchive=path.join(root,'bees-runtime.zip');
-    const runtimeTool=path.join(paths.assetsRoot,'Training','bees_release_runtime.py');
-    const packaged=runSync(python,['-B',runtimeTool,'package',
-        '--assets-root',paths.assetsRoot,'--output',runtimeArchive,
-        '--build-id',buildId,'--source-commit',commit],{
-        cwd:paths.assetsRoot,timeout:120000,maxBuffer:1024*1024,
-    });
-    const runtime=JSON.parse(String(packaged.stdout||''));
-    if(runtime.archive!==runtimeArchive||runtime.build_id!==buildId||
-        runtime.source_commit!==commit||
-        !/^[0-9a-f]{64}$/.test(String(runtime.archive_sha256||''))||
-        !/^[0-9a-f]{64}$/.test(String(runtime.runtime_version||''))||
-        runtime.archive_sha256!==(await sha256(runtimeArchive))||
-        runtime.archive_size_bytes!==fs.statSync(runtimeArchive).size)
-        throw Error('Compiled Bees runtime ZIP failed immutable source provenance verification.');
 
     const finalSource=await sourceSnapshot(ignoredMeta);
     const changes=[];
