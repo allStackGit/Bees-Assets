@@ -94,6 +94,9 @@ function route(hub,method,pathname,query,value,bees) {
                 query.get('project_id'),query.get('machine_id'),query.get('suite_id'))}};
         if(pathname==='/api/hub/progress') {
             const projectId=query.get('project_id');
+            if(query.get('scope')==='checkpoints')
+                return {status:200,data:hub.progressComparison(
+                    projectId,query.getAll('job_id'),new Map(),true)};
             if(query.get('scope')!=='selected'&&!query.has('job_id'))
                 return {status:200,data:hub.progressComparison(projectId)};
             const known=new Map();
