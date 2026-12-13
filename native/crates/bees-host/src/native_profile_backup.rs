@@ -337,7 +337,12 @@ fn validate_portable_path(path: &str) -> io::Result<()> {
         let Component::Normal(name) = component else { unreachable!() };
         let name = name.to_str()
             .ok_or_else(|| invalid("native profile backup contains a non-UTF-8 path"))?;
-        if name.is_empty() || name.ends_with(' ') || name.ends_with('.') ||
+        // Linux filesystems commonly limit one component to 255 encoded
+        // bytes; Windows filesystems limit it to 255 UTF-16 code units.
+        // Check both independently so a backup accepted on one platform
+        // remains restorable on the other, including non-BMP filenames.
+        if name.is_empty() || name.len() > 255 || name.encode_utf16().count() > 255 ||
+            name.ends_with(' ') || name.ends_with('.') ||
             name.chars().any(|ch| ch < ' ' || matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\\')) {
             return Err(invalid("native profile backup path is not portable across Windows and Linux"));
         }
