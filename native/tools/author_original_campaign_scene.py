@@ -1192,6 +1192,45 @@ def source_save(save_directory: Path | None, sql_dump: Path | None,
     return directory
 
 
+def current_campaign_mission(save_directory: Path) -> int:
+    """Resolve Unity's current campaign mission from the imported profile."""
+    profiles = {}
+    for filename in ("configuration.json", "user_progress.json"):
+        path = save_directory / filename
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"Unity campaign profile is missing {filename}")
+        try:
+            value = json.loads(path.read_text(encoding="utf-8-sig"))
+        except json.JSONDecodeError as error:
+            raise ValueError(f"Unity campaign profile has malformed {filename}") from error
+        if not isinstance(value, dict):
+            raise ValueError(f"Unity campaign profile {filename} must be an object")
+        profiles[filename] = value
+    configuration = profiles["configuration.json"]
+    progress = profiles["user_progress.json"]
+    human_side = configuration.get("HumanSide")
+    bee_side = configuration.get("BeeSide")
+    if (type(human_side) is not int or human_side not in (1, 2) or
+            type(bee_side) is not int or bee_side not in (1, 2) or
+            human_side == bee_side):
+        raise ValueError("Unity campaign profile has invalid player or HumanSide")
+    user_side = configuration.get("UserSide")
+    if user_side == "HumanSide":
+        user_side = human_side
+    elif user_side == "BeeSide":
+        user_side = bee_side
+    elif type(user_side) is not int or user_side not in (human_side, bee_side):
+        raise ValueError("Unity campaign profile has invalid UserSide")
+    progress_key = ("CurrentHumanCampaignLevel" if user_side == human_side
+                    else "CurrentBeeCampaignLevel")
+    mission_id = progress.get(progress_key)
+    if type(mission_id) is not int or not 0 <= mission_id < 12:
+        raise ValueError(
+            f"Unity campaign profile has no playable current mission in {progress_key}"
+        )
+    return mission_id
+
+
 def campaign_inputs(save_directory: Path, map_index: int, mission_id: int = 0,
                     selected_squad_ids: list[int] | None = None):
     configuration_path = save_directory / "configuration.json"
@@ -1632,8 +1671,8 @@ def author_titania_minesweeper(output: Path, save_directory: Path,
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path, help="new native_game_schema scene JSON")
-    parser.add_argument("--mission-id", type=int, choices=(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11), default=0,
-                        help="original source campaign mission (0–3: Pluto I–IV; 4–6: Neptune I–III; 7–8: Titania I–II; 9–11: Uranus I–III)")
+    parser.add_argument("--mission-id", type=int, choices=(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11),
+                        help="original source campaign mission (defaults to the player's current campaign mission)")
     saves = parser.add_mutually_exclusive_group(required=True)
     saves.add_argument("--save-directory", type=Path)
     saves.add_argument("--sql-dump", type=Path)
@@ -1651,6 +1690,10 @@ def main():
     try:
         with tempfile.TemporaryDirectory(prefix="bees-campaign-save-") as temporary:
             saves = source_save(args.save_directory, args.sql_dump, args.user_id, temporary)
+            mission_id = (args.mission_id if args.mission_id is not None
+                          else current_campaign_mission(saves))
+            if mission_id not in (2, 3, 4, 5, 6, 7, 8, 9, 10, 11) and args.selected_squad_id is not None:
+                parser.error("--selected-squad-id applies only to missions with a persisted selection")
             scene_author = {
                 0: author_pluto_anomaly,
                 1: author_pluto_reinforcements,
@@ -1684,14 +1727,14 @@ def main():
                 11: lambda output, directory, run, seed: author_uranus_new_threat(
                     output, directory, run, seed, args.selected_squad_id,
                 ),
-            }[args.mission_id]
+            }[mission_id]
             scene = scene_author(
                 args.output, saves, args.source_run.resolve(strict=True), args.seed,
             )
         print(json.dumps({
             "output": str(args.output.resolve()),
-            "source_mission_id": args.mission_id,
-            "source_mission": load_original_campaign_catalog()[args.mission_id]["name"],
+            "source_mission_id": mission_id,
+            "source_mission": load_original_campaign_catalog()[mission_id]["name"],
             "ship_count": len(scene["ships"]),
             "saved_squad_count": len(scene["squads"]),
             "native_game_schema": 1,
