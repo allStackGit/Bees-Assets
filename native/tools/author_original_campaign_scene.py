@@ -38,6 +38,7 @@ from native_campaign_catalog import (
     load_titania_minesweeper_exit_contract,
     load_original_campaign_catalog,
     load_pluto_bluer_pastures_contract,
+    load_titania_beenoculars_target_health,
     load_titania_beenoculars_waves,
     load_mining_field_positions,
 )
@@ -1128,6 +1129,11 @@ def author_human_campaign_fleet(output: Path, save_directory: Path,
         objective_ship["persistent_fleet"] = False
         objective_ship.pop("fleet_ship_id", None)
         objective_ship["user_controlled"] = False
+        if mission["id"] == 8:
+            target_health = load_titania_beenoculars_target_health()
+            objective_ship["health"] = target_health
+            objective_ship["max_health"] = target_health
+            objective_ship["original_health"] = target_health
         output_squads.append(objective_squad)
     if source_enemy_groups:
         enemy_side = 3 - source_context["human_side"]

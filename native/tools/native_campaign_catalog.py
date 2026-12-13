@@ -924,6 +924,29 @@ def load_titania_beenoculars_target_position() -> tuple[float, float]:
     return position
 
 
+def load_titania_beenoculars_target_health() -> int:
+    """Read the mission-specific HumanTarget health from its Unity enhancement."""
+    root = Path(__file__).resolve().parents[2]
+    enhancement_path = root / "Scripts/Levels/Level.Titania2Enhancements.cs"
+    try:
+        source = enhancement_path.read_text(encoding="utf-8")
+    except OSError as error:
+        raise ValueError("cannot read Titania Beenoculars target health") from error
+    method = _csharp_method_body(source, "StartTitania2Enhancements")
+    values = {
+        field: int(value)
+        for field, value in re.findall(
+            r"titania\.(MaxHealth|Health|OriginalHealth)\s*=\s*(\d+)\s*;",
+            method,
+        )
+    }
+    if (set(values) != {"MaxHealth", "Health", "OriginalHealth"} or
+            len(values) != 3 or len(set(values.values())) != 1 or
+            next(iter(values.values())) <= 0):
+        raise ValueError("Titania Beenoculars source target health is incomplete")
+    return values["MaxHealth"]
+
+
 def load_titania_beenoculars_enhancement_waves() -> tuple[dict, ...]:
     """Read Titania II's additional source-authored reinforcement callbacks."""
     root = Path(__file__).resolve().parents[2]
