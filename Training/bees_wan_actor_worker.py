@@ -1050,6 +1050,7 @@ class _InferenceGraphCache:
         self.d2h_cpu_seconds = self.event_record_cpu_seconds = 0.0
         self.submission_samples = 0
         self.capture_seconds = 0.0
+        self.capture_max_seconds = 0.0
         self.capture_permitted = True
         self.capture_busy_skips = 0
         self.replay_gpu_seconds = 0.0
@@ -1367,7 +1368,9 @@ class _InferenceGraphCache:
             return forward(packed,masks),None
         graph.replay()
         self.captures += 1
-        self.capture_seconds += time.perf_counter()-capture_started
+        capture_elapsed=time.perf_counter()-capture_started
+        self.capture_seconds += capture_elapsed
+        self.capture_max_seconds=max(self.capture_max_seconds,capture_elapsed)
         # Shared-owner completions already lease independent pinned output
         # slots. Do not allocate an unused pinned output for each capture.
         host = (None if independent_output else
@@ -2338,6 +2341,7 @@ def run_local_inference_owner(directory: Path) -> int:
             "graph_admission_skips": graph_cache.admission_skips,
             "graph_capture_busy_skips": graph_cache.capture_busy_skips,
             "graph_capture_seconds": graph_cache.capture_seconds,
+            "graph_capture_max_seconds": graph_cache.capture_max_seconds,
             "graph_replay_gpu_seconds_sampled": graph_cache.replay_gpu_seconds,
             "graph_replay_samples": graph_cache.replay_samples,
             # Include the dispatcher-owned queues, not just requests
@@ -2831,6 +2835,7 @@ def run_local_inference_owner(directory: Path) -> int:
     work=collections.deque()
     preparing={}
     ready=collections.deque()
+    next_forced_capture=0.0
 
     def work_population():
         return (sum(len(group) for _,group in work),
@@ -2887,6 +2892,7 @@ def run_local_inference_owner(directory: Path) -> int:
                 len(preparing)+len(ready)<preparation_width+ready_credit)
 
     def dispatch_once(*, prepare=True):
+        nonlocal next_forced_capture
         while retire_wave():
             pass
         graph_cache.finish_timings()
@@ -2946,16 +2952,20 @@ def run_local_inference_owner(directory: Path) -> int:
                 break
             key,group,slot,prepared=ready[index]
             combined,ids,host_plan,assembly_started,prepared_at=prepared
-            if graph_cache.capture_due(policies[key],host_plan):
-                # Stop admitting new preparation briefly and let
-                # outstanding host plans and GPU events retire.
-                # Capture can then occur safely even under sustained
-                # demand, rather than falling back to eager forever.
-                if preparing:
-                    capture_waiting=True
-                    break
-                while retire_wave(wait=True):
-                    pass
+            capture_due=graph_cache.capture_due(policies[key],host_plan)
+            if capture_due and (active or preparing):
+                # A cold graph is optional. Do not repeatedly stop all
+                # streams for capture while other ready work can execute.
+                # Bound forced drain frequency; naturally idle captures
+                # still proceed without an artificial delay.
+                now=time.monotonic()
+                if now>=next_forced_capture:
+                    if preparing:
+                        capture_waiting=True
+                        break
+                    while retire_wave(wait=True):
+                        pass
+                    next_forced_capture=time.monotonic()+1.0
             del ready[index]
             graph_cache.capture_permitted=not active and not preparing
             launch_cohort(key,group,combined,ids,host_plan,assembly_started,prepared_at,slot,lane)
@@ -2969,9 +2979,10 @@ def run_local_inference_owner(directory: Path) -> int:
             if slot is None:
                 break
             key,group=work.popleft()
-            if not active and not preparing and not ready and not work:
-                # A single ready cohort on an idle device has
-                # nothing to overlap. Avoid executor round trips.
+            if overflow and not active and not preparing and not ready and not work:
+                # Keep the single-credit borrower inline. The primary
+                # must remain available for arrivals and completion dispatch
+                # while a host preparation lane builds the first plan.
                 try:
                     ready.append((key,group,slot,prepare_cohort(key,group,slot)))
                 except Exception as exc:
@@ -3138,7 +3149,10 @@ def run_local_inference_owner(directory: Path) -> int:
                 prefetched=prefetched_snapshots.get((tuple(broker_address),session_id,behavior))
                 ready_to_load=(prefetched is not None
                                and prefetched.get("_bees_wire_version")==version)
-                if cached or (not remote_group and not overflow and not ready_to_load):
+                if cached or (not overflow and not ready_to_load):
+                    # Remote binds that only enqueue a CPU/network snapshot
+                    # are also reference-only. bind-ready still fences
+                    # before any actual weight or graph storage mutation.
                     mutates=False
             if mutates:
                 fence_started=time.perf_counter()
@@ -3494,7 +3508,7 @@ def run_local_inference_owner(directory: Path) -> int:
             # request keys until every associated device operation retires.
             grouped_keys.update(execution)
             queue_cohorts(execution)
-            if can_admit:
+            if work and preparation_available():
                 dispatch_once()
             now = time.monotonic()
             publish_statistics(now,memory_changed=shared_primary or overflow)
