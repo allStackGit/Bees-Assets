@@ -3332,7 +3332,7 @@ def _source_uranus_defensive_waves(scene: dict, player_side: int) -> list[dict]:
         (timers[0], [(0, home, upper_spawn)]),
         (timers[1], [(1, home, upper_spawn)]),
         (timers[2], [(2, home, upper_spawn)]),
-        (timers[3], [(3, lower_entry, lower_spawn),
+        (timers[3], [(3, home, upper_spawn),
                      (4, lower_entry, lower_spawn)]),
         (timers[4], [(5, home, upper_spawn),
                      (6, lower_entry, lower_spawn)]),
@@ -3946,6 +3946,18 @@ def source_campaign_level_contract(scene: dict, level_contract: dict | None = No
             "activation_radius": activation_radius,
             "layer": 20,
             "activation_from_center": True,
+        }
+    if mission_id == 10 and not (level_contract or {}).get("extraction"):
+        # Uranus II creates this retreat Zone after the source briefing.
+        # Its prefab supplies layer 20; the checked-in mission method sets
+        # the exact footprint and sends any entering player ship to safety.
+        derived["extraction"] = {
+            "player_side": player_side,
+            "center": [-512.0, 0.0],
+            "half_extents": [25.0, 128.0],
+            "layer": 20,
+            "retreat_on_exit": True,
+            "requires_player_activation": False,
         }
     return derived
 

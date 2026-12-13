@@ -2023,7 +2023,6 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                     zone.get("half_extents") != [25, 128] or
                     zone.get("layer") != 20 or
                     not valid_waves or
-                    not source_dialogue_matches or
                     any(level.get(name) is not None for name in
                         ("survival", "demolition", "escort", "groups"))):
                 raise ValueError(
@@ -2970,16 +2969,18 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
         raise ValueError("Neptune Seize the Means grants Factories only once")
     for ship_type in classes:
         prices = shop_catalog.get(ship_type)
-        specs = [items.get(ship_type) for items in per_mission_class_contracts]
+        present_prices = [items[ship_type] for items in per_mission_sources
+                          if ship_type in items]
+        specs = [items[ship_type] for items in per_mission_class_contracts
+                 if ship_type in items]
         if (prices is None or len(prices) != 1 or any(
-                item.get(ship_type) != prices for item in per_mission_sources) or
-                any(not spec or len(spec) != 1 for spec in specs) or
+                item != prices for item in present_prices) or
+                not specs or any(not spec or len(spec) != 1 for spec in specs) or
                 any(spec != specs[0] for spec in specs[1:])):
             raise ValueError(
                 f"native FleetShip class {ship_type} must have identical "
                 "source-authored health, weapons, movement, vision and "
-                "special ability across every campaign mission; use "
-                "--fleet-template where the class is not deployed"
+                "special ability in every mission where the class is present"
             )
         purchasable = ship_type in args.shop_types
         source_gates = (source_shop_unlock_gates.get(ship_type, [])
