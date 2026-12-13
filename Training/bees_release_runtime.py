@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 from typing import Any, Mapping, Sequence
@@ -150,6 +151,7 @@ def package_runtime(
     output: Path,
     build_id: str,
     source_commit: str,
+    committed_source: bool = False,
 ) -> dict[str, Any]:
     if not SAFE_ID.fullmatch(build_id):
         raise ValueError(f"invalid build id: {build_id!r}")
@@ -160,18 +162,44 @@ def package_runtime(
     if not training_root.is_dir():
         raise ValueError(f"Training directory does not exist: {training_root}")
 
-    files = _runtime_source_files(training_root)
     payloads = {}
-    for path in files:
-        if path.is_symlink():
-            raise ValueError("Training runtime source cannot be redirected: " + path.name)
-        payload = path.read_bytes()
-        if path.suffix == ".py":
+    if committed_source:
+        # Read the Git objects themselves. Ignored files, checkout filters,
+        # concurrent edits and deleted checkout files cannot alter the release.
+        if not re.fullmatch(r"[0-9a-fA-F]{7,40}", source_commit):
+            raise ValueError("Committed runtime source requires a Git commit hash")
+        def git(*args: str) -> bytes:
             try:
-                compile(payload, str(path), "exec")
+                return subprocess.check_output(["git", "-C", str(training_root.parent), *args])
+            except subprocess.CalledProcessError as exc:
+                raise ValueError("Cannot read committed runtime source") from exc
+        commit = git("rev-parse", "--verify", source_commit + "^{commit}").decode("ascii").strip()
+        names = []
+        for entry in git("ls-tree", "-z", commit + ":Training").split(b"\0"):
+            if not entry:
+                continue
+            metadata, raw_name = entry.split(b"\t", 1)
+            name = raw_name.decode("utf-8")
+            if (name.endswith(".py") and not name.endswith("_tests.py")) or name in EXTRA_RUNTIME_FILES:
+                if metadata.split()[0] not in (b"100644", b"100755"):
+                    raise ValueError("Committed runtime file is not regular: " + name)
+                names.append(name)
+        missing = sorted(set(REQUIRED_RUNTIME_FILES) - set(names))
+        if missing:
+            raise ValueError("Committed runtime source is missing required files: " + ", ".join(missing))
+        for name in sorted(names):
+            payloads[name] = git("show", commit + ":Training/" + name)
+    else:
+        for path in _runtime_source_files(training_root):
+            if path.is_symlink():
+                raise ValueError("Training runtime source cannot be redirected: " + path.name)
+            payloads[path.name] = path.read_bytes()
+    for name, payload in payloads.items():
+        if name.endswith(".py"):
+            try:
+                compile(payload, name, "exec")
             except SyntaxError as exc:
                 raise ValueError("Invalid Python runtime source: " + str(exc)) from exc
-        payloads[path.name] = payload
     entries = [{"path": name, "size": len(payload), "sha256": _sha256_bytes(payload)}
                for name, payload in payloads.items()]
     runtime_version = _runtime_version(entries)
@@ -470,6 +498,7 @@ def _parser() -> argparse.ArgumentParser:
     package.add_argument("--output", required=True)
     package.add_argument("--build-id", required=True)
     package.add_argument("--source-commit", required=True)
+    package.add_argument("--committed-source", action="store_true")
 
     verify = sub.add_parser("verify")
     verify.add_argument("--archive", required=True)
@@ -495,6 +524,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 output=Path(args.output),
                 build_id=args.build_id,
                 source_commit=args.source_commit,
+                committed_source=args.committed_source,
             )
         elif args.command == "verify":
             result = verify_runtime(
