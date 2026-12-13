@@ -192,6 +192,10 @@ def original_release_arguments(parser, args, extra: list[str]) -> list[str]:
     if fresh_campaign and (args.original_campaign_options is not None or
                            args.original_challenge_options is not None):
         parser.error("fresh campaign authoring uses checked-in Campaign and Challenge defaults")
+    if not fresh_campaign and (
+            args.original_source_fresh_title is not None or
+            args.original_source_fresh_seed is not None):
+        parser.error("fresh title and seed options require fresh SQL-source campaign authoring")
     if any(item.split("=", 1)[0] in ("--library", "--original-collection", "--campaign-library",
                                       "--challenge-library", "--challenge-unlock-after")
            for item in extra):
@@ -261,6 +265,10 @@ def main(argv: list[str] | None = None) -> None:
                         help="stored_user_data userId to use with --original-source-sql-dump")
     parser.add_argument("--original-source-fresh-campaign", action="store_true",
                         help="explicitly select a new-player Campaign, Challenge and FreePlay library from checked-in Unity sources and SQL data")
+    parser.add_argument("--original-source-fresh-title",
+                        help="campaign title for a fresh SQL-source career (default: Original Bees Campaign)")
+    parser.add_argument("--original-source-fresh-seed", type=int,
+                        help="base deterministic mission seed for a fresh SQL-source career (default: 1985)")
     parser.add_argument("--original-campaign-options", type=Path,
                         help="optional campaign title and source-approved authoring options (SQL mode defaults to the original campaign title)")
     parser.add_argument("--original-challenge-options", type=Path,
@@ -287,6 +295,20 @@ def main(argv: list[str] | None = None) -> None:
                         if args.original_source_sql_dump is not None else None)
         if original_sql is not None and not original_sql.is_file():
             parser.error("--original-source-sql-dump must be a regular file")
+        fresh_campaign = original_sql is not None and (
+            args.original_source_fresh_campaign or
+            args.original_source_user_id is None)
+        if fresh_campaign:
+            fresh_seed = (1985 if args.original_source_fresh_seed is None
+                          else args.original_source_fresh_seed)
+            fresh_title = ("Original Bees Campaign"
+                           if args.original_source_fresh_title is None
+                           else args.original_source_fresh_title.strip())
+            fresh_slug = re.sub(r"[^a-z0-9]+", "-", fresh_title.lower()).strip("-")
+            if not 0 <= fresh_seed <= (1 << 64) - 12:
+                parser.error("--original-source-fresh-seed must leave room for all twelve mission seeds")
+            if not 1 <= len(fresh_title) <= 80 or not fresh_slug:
+                parser.error("--original-source-fresh-title must have 1..80 characters and an alphanumeric ID")
     except (ValueError, OSError) as error:
         parser.error(str(error))
     if not CARGO.is_file() or not LOCK.is_file() or not PACKAGER.is_file():
@@ -314,14 +336,13 @@ def main(argv: list[str] | None = None) -> None:
     ) as staging_name:
         stage = Path(staging_name)
         collection = None
-        if original_sql is not None and (
-                args.original_source_fresh_campaign or
-                args.original_source_user_id is None):
+        if original_sql is not None and fresh_campaign:
             collection = stage / "original"
             subprocess.run([
                 sys.executable, str(FRESH_CAMPAIGN_AUTHOR),
                 "--sql-dump", str(original_sql), "--fresh-campaign",
-                "--complete-game", "--title", "Original Bees Campaign",
+                "--complete-game", "--title", fresh_title,
+                "--seed", str(fresh_seed),
                 "--output", str(collection),
             ], cwd=ROOT, check=True)
         elif original_sql is not None:
