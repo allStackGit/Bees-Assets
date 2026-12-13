@@ -304,6 +304,36 @@ def read_user_rows(path: Path, requested_user: int, shared_user: int) -> dict[st
     return result
 
 
+def importable_user_ids(path: Path, shared_user: int) -> list[int]:
+    """Find accounts with a complete per-user save bundle, without exposing contents."""
+    metadata = path.stat()
+    if not path.is_file() or metadata.st_size > MAX_SQL_BYTES:
+        raise ValueError(f"SQL dump must be a regular file no larger than {MAX_SQL_BYTES} bytes")
+    source = path.read_text(encoding="utf-8-sig")
+    files_by_user: dict[int, set[str]] = {}
+    for columns, block in statements(source):
+        for values in parse_values(block):
+            if len(values) != len(columns):
+                raise ValueError("stored_user_data row has the wrong number of fields")
+            row = dict(zip(columns, values))
+            try:
+                user_id = int(row["userId"])
+            except (KeyError, ValueError) as error:
+                raise ValueError("stored_user_data row has an invalid userId") from error
+            filename = row.get("filename", "")
+            if user_id > 0 and filename in SQL_FILENAMES:
+                files_by_user.setdefault(user_id, set()).add(filename)
+
+    required = SQL_FILENAMES - GLOBAL_SETTINGS_FILES - SHARED_LEVEL_FILES
+    shared_files = files_by_user.get(shared_user, set())
+    shared_levels_available = SHARED_LEVEL_FILES.issubset(shared_files)
+    return sorted(
+        user_id for user_id, files in files_by_user.items()
+        if required.issubset(files) and
+        (shared_levels_available or SHARED_LEVEL_FILES.issubset(files))
+    )
+
+
 def write_bundle(output: Path, rows: dict[str, str]) -> None:
     if output.exists():
         raise ValueError(f"output directory must not already exist: {output}")
@@ -347,17 +377,30 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("sql_dump", type=Path, help="local MariaDB/MySQL SQL dump")
     parser.add_argument("output", type=Path, help="new output directory")
-    parser.add_argument("--user-id", type=int, required=True,
-                        help="stored_user_data userId whose profile and fleet to extract")
+    parser.add_argument("--user-id", type=int,
+                        help="stored_user_data userId whose profile and fleet to extract (auto-selected only when one complete account is present)")
     parser.add_argument("--shared-levels-user-id", type=int, default=2,
                         help="fallback owner for shared level-definition rows (default: 2)")
     args = parser.parse_args()
     try:
-        rows = read_user_rows(args.sql_dump, args.user_id, args.shared_levels_user_id)
+        user_id = args.user_id
+        if user_id is None:
+            candidates = importable_user_ids(args.sql_dump, args.shared_levels_user_id)
+            if len(candidates) != 1:
+                detail = ("no complete account" if not candidates else
+                          "multiple complete accounts: " +
+                          ", ".join(map(str, candidates)))
+                raise ValueError(
+                    f"SQL dump has {detail}; specify --user-id to select an account"
+                )
+            user_id = candidates[0]
+        if user_id <= 0:
+            raise ValueError("user-id must be positive")
+        rows = read_user_rows(args.sql_dump, user_id, args.shared_levels_user_id)
         write_bundle(args.output, rows)
     except (OSError, ValueError) as error:
         parser.error(str(error))
-    print(f"Extracted native-importable Unity save for user {args.user_id}: {args.output}")
+    print(f"Extracted native-importable Unity save for user {user_id}: {args.output}")
 
 
 if __name__ == "__main__":

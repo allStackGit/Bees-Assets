@@ -1177,18 +1177,17 @@ def source_save(save_directory: Path | None, sql_dump: Path | None,
         if not directory.is_dir():
             raise ValueError("campaign save source must be a directory")
         return directory
-    if sql_dump is None or user_id is None:
-        raise ValueError("provide a campaign save directory or SQL dump and user ID")
+    if sql_dump is None:
+        raise ValueError("provide a campaign save directory or SQL dump")
     sql_dump = sql_dump.resolve(strict=True)
     if not sql_dump.is_file():
         raise ValueError("campaign SQL dump must be a regular file")
     directory = Path(temporary) / "unity-save"
     extractor = TOOLS / "extract-unity-sql-save.py"
-    subprocess.run(
-        [sys.executable, str(extractor), str(sql_dump), str(directory),
-         "--user-id", str(user_id)],
-        check=True,
-    )
+    command = [sys.executable, str(extractor), str(sql_dump), str(directory)]
+    if user_id is not None:
+        command.extend(("--user-id", str(user_id)))
+    subprocess.run(command, check=True)
     return directory
 
 
@@ -1676,15 +1675,16 @@ def main():
     saves = parser.add_mutually_exclusive_group(required=True)
     saves.add_argument("--save-directory", type=Path)
     saves.add_argument("--sql-dump", type=Path)
-    parser.add_argument("--user-id", type=int)
+    parser.add_argument("--user-id", type=int,
+                        help="select one account when the SQL dump has multiple complete saves")
     parser.add_argument("--source-run", type=Path, default=SOURCE_RUN)
     parser.add_argument("--seed", type=int, default=12345)
     parser.add_argument("--selected-squad-id", type=int, action="append", default=None,
                         help="Human campaign squad ID selected in the source squad maker; repeatable for missions with a persisted selection")
     args = parser.parse_args()
-    if (args.sql_dump is not None and (args.user_id is None or args.user_id <= 0)) or (
+    if (args.sql_dump is not None and args.user_id is not None and args.user_id <= 0) or (
             args.save_directory is not None and args.user_id is not None):
-        parser.error("--sql-dump requires --user-id; --user-id cannot accompany --save-directory")
+        parser.error("--user-id must be positive and can only accompany --sql-dump")
     if args.mission_id not in (2, 3, 4, 5, 6, 7, 8, 9, 10, 11) and args.selected_squad_id is not None:
         parser.error("--selected-squad-id applies only to missions with a persisted selection")
     try:
