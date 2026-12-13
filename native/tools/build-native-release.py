@@ -239,13 +239,13 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--original-source-manifest", type=Path,
                         help="author the original campaign from local Unity source data before packaging")
     parser.add_argument("--original-source-sql-dump", type=Path,
-                        help="author all twelve missions directly from the Unity campaign source and one selected SQL save profile")
+                        help="author the full Campaign and Challenge directly from Unity source and one selected SQL save profile")
     parser.add_argument("--original-source-user-id", type=int,
                         help="stored_user_data userId to use with --original-source-sql-dump")
     parser.add_argument("--original-campaign-options", type=Path,
                         help="optional campaign title and source-approved authoring options (SQL mode defaults to the original campaign title)")
     parser.add_argument("--original-challenge-options", type=Path,
-                        help="also author and package the ten original Challenge levels")
+                        help="override the source-derived original Challenge plan (SQL mode includes it by default)")
     parser.add_argument("--include-training", action="store_true",
                         help="also compile and include the canonical native rollout and model ABI")
     parser.add_argument("--archive", action="store_true",
@@ -315,6 +315,14 @@ def main(argv: list[str] | None = None) -> None:
             if args.original_challenge_options is not None:
                 original_args.extend(("--original-challenge-options",
                                       str(args.original_challenge_options.resolve(strict=True))))
+            else:
+                challenge_options = stage / "original-challenge-options.json"
+                challenge_options.write_text(json.dumps({
+                    "schema_version": 1,
+                    "seed": 12345,
+                }, indent=2) + "\n", encoding="utf-8")
+                original_args.extend(("--original-challenge-options",
+                                      str(challenge_options.resolve(strict=True))))
         if original_manifest is not None:
             collection = stage / "original"
             subprocess.run([

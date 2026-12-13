@@ -994,8 +994,9 @@ def publish_original_challenge(collection: Path, options_file: Path,
              plan["asteroid_minimum_rate"] > plan["asteroid_maximum_rate"]) or
             type(plan.get("seed", 12345)) is not int or
             not 0 <= plan.get("seed", 12345) < (1 << 32) or
-            type(plan.get("minutes", 15)) is not int or
-            not 1 <= plan.get("minutes", 15) <= 1440):
+            ("minutes" in plan and
+             (type(plan["minutes"]) is not int or
+              not 1 <= plan["minutes"] <= 1440))):
         raise ValueError("original Challenge plan is invalid")
     derived_fleet = derived_limit = None
     if "fleets" not in plan or "max_squad_size" not in plan:
@@ -1062,10 +1063,11 @@ def publish_original_challenge(collection: Path, options_file: Path,
         str(collection / "original-challenge"),
         "--max-squad-size", str(max_squad_size),
         "--seed", str(plan.get("seed", 12345)),
-        "--minutes", str(plan.get("minutes", 15)),
         "--install-into-library", str(library_path),
         "--unlock-after", gate,
     ]
+    if "minutes" in plan:
+        command.extend(("--minutes", str(plan["minutes"])))
     if "asteroid_minimum_rate" in plan:
         command.extend((
             "--stage-asteroid-minimum-rate", str(plan["asteroid_minimum_rate"]),
