@@ -237,7 +237,8 @@ def package_native_training_runtime(
                 (source.suffix == ".js" or
                  (source.suffix == ".py" and
                   not source.name.endswith("_tests.py")) or
-                 source.name in ("rl_1v1_config.yaml", "continual_learning_config.json"))):
+                 source.name in ("rl_1v1_config.yaml", "continual_learning_config.json",
+                                 "bees_learner_requirements.txt", "requirements-continual.txt"))):
             shutil.copy2(source, training / source.name)
     if rollout_binary is not None:
         target_name = "policy_rollout.exe" if (
@@ -1333,6 +1334,8 @@ def verify_native_package(directory: Path) -> dict:
             "Training/bees_mlagents_ppo_compat.py",
             "Training/bees_mlagents_factorized_poca.py",
             "Training/bees_mlagents_structured_policy.py",
+            "Training/bees_learner_requirements.txt",
+            "Training/requirements-continual.txt",
             "Training/experiment_hub_native_round_dispatch.js",
             "Training/experiment_hub_resources.js",
             "Training/experiment_hub_native_portable_adapter.js",

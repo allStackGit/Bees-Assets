@@ -1030,6 +1030,31 @@ pub(super) fn training_available() -> bool {
     converter_script().is_ok()
 }
 
+fn preflight_training_python(python: &std::ffi::OsStr) -> Result<(), Box<dyn Error>> {
+    const CHECK: &str = concat!(
+        "import importlib.util, sys\n",
+        "required = ('numpy', 'torch', 'mlagents', 'mlagents_envs', 'onnxruntime', 'psutil')\n",
+        "missing = [name for name in required if importlib.util.find_spec(name) is None]\n",
+        "if missing:\n",
+        " print('Missing MA-POCA packages: ' + ', '.join(missing))\n",
+        " sys.exit(1)\n",
+    );
+    let result = Command::new(python).arg("-c").arg(CHECK).output().map_err(|error|
+        invalid(format!("could not start native training Python; set BEES_NATIVE_PYTHON to a configured interpreter: {error}"))
+    )?;
+    if !result.status.success() {
+        let message = String::from_utf8_lossy(&result.stdout).trim().to_owned();
+        let detail = if message.is_empty() {
+            String::from_utf8_lossy(&result.stderr).trim().to_owned()
+        } else { message };
+        return Err(invalid(format!(
+            "native fleet training needs its MA-POCA Python packages; install Training/bees_learner_requirements.txt or configure BEES_NATIVE_PYTHON{}",
+            if detail.is_empty() { String::new() } else { format!(" ({detail})") },
+        )).into());
+    }
+    Ok(())
+}
+
 fn new_training_job(save_root: &Path) -> io::Result<(PathBuf, String)> {
     let root = save_root.join("training").join("fleet-skirmish");
     fs::create_dir_all(&root)?;
@@ -1431,6 +1456,7 @@ pub(super) fn choose_and_train(
         .unwrap_or_else(|| std::ffi::OsString::from(
             if cfg!(windows) { "python" } else { "python3" }
         ));
+    preflight_training_python(&python)?;
     let saves = save_root.canonicalize()?;
     let (job, game_id) = new_training_job(&saves)?;
     let (source, title, source_snapshot_sha256) = match frozen {
