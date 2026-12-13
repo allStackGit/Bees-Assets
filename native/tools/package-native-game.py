@@ -1024,13 +1024,13 @@ def original_release_collection(root: Path) -> tuple[Path, dict]:
 
     missions = receipt.get("missions")
     if not isinstance(missions, list) or len(missions) != 12:
-        raise ValueError("original release requires all twelve captured campaign missions")
+        raise ValueError("original release requires all twelve source-authored campaign missions")
     for index, mission in enumerate(missions, start=1):
         if not isinstance(mission, dict) or mission.get("mission_index") != index:
-            raise ValueError("original campaign capture identity is missing or out of order")
+            raise ValueError("original campaign mission identity is missing or out of order")
         for role in ("run", "scene", "source_receipt"):
             if file_sha256(owned(mission.get(role))) != mission.get(f"{role}_sha256"):
-                raise ValueError(f"original mission {index} {role} differs from its capture receipt")
+                raise ValueError(f"original mission {index} {role} differs from its source receipt")
 
     def career(kind: str, name: str, expected_sha: str, prefix: str,
                start: int, count: int) -> dict:
