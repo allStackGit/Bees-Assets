@@ -150,7 +150,7 @@ def _campaign_default_fleet(
 
 def _campaign_first_run_saved_squads(
     progress: dict, fleet_rows: list[dict], player_side: int,
-) -> list[dict]:
+) -> tuple[list[dict], int]:
     """Recreate Unity's first-run campaign SavedSquads from source and FleetData.
 
     Unity creates this roster in SetupFirstTimePlayingHumanCampaign, after the
@@ -351,11 +351,18 @@ def _campaign_first_run_saved_squads(
                 "Ships": members,
             })
         call_id += 1
-    return output
+    # Unity allocates a SavedSquad ID before trying to consume its ships, and
+    # advances the faction's campaign name counter for every source builder
+    # call. Keep those durable frontiers in sync before subsequent mission
+    # completion synthesis creates additional squads.
+    progress["HumanCampaignSavedSquadNumber"] = human_number
+    progress["BeeCampaignSavedSquadNumber"] = bee_number
+    return output, call_id - 1
 
 
 def _campaign_simulate_pluto1_completion(
     squads: list[dict], fleet: list[dict], progress: dict, human_side: int,
+    first_run_squad_ids: tuple[int, int] | None = None,
 ) -> tuple[list[dict], list[dict]]:
     """Apply Pluto I's unconditional saved-fleet rewards to a first-run save.
 
@@ -407,17 +414,26 @@ def _campaign_simulate_pluto1_completion(
             })
             next_fleet_id += 1
 
-    saved_id_start = progress.get("SavedSquadId")
-    if not is_int(saved_id_start, -1, (1 << 31) - 1000):
+    saved_id_start, saved_id_end = first_run_squad_ids or (
+        progress.get("SavedSquadId"), progress.get("SavedSquadId"),
+    )
+    if (not is_int(saved_id_start, -1, (1 << 31) - 1000) or
+            not is_int(saved_id_end, saved_id_start, (1 << 31) - 1)):
         raise ValueError("Unity first-run SavedSquad identity frontier is invalid")
-    expected_ids = list(range(saved_id_start + 1, saved_id_start + 1 + len(squads)))
-    if sorted(row.get("Id") for row in squads) != expected_ids:
-        raise ValueError("Unity first-run setup did not create its complete ordered roster")
-    human_squads = [row for row in squads if row.get("Side") == human_side]
+    first_run_squads = [row for row in squads if is_int(
+        row.get("Id"), saved_id_start + 1, saved_id_end,
+    )]
+    first_run_ids = [row.get("Id") for row in first_run_squads]
+    if (any(not is_int(saved_id, saved_id_start + 1, saved_id_end)
+            for saved_id in first_run_ids) or
+            first_run_ids != sorted(set(first_run_ids))):
+        raise ValueError("Unity first-run setup created invalid SavedSquad identities")
+    human_squads = [row for row in first_run_squads if row.get("Side") == human_side]
     if (len(human_squads) != 2 or
             sorted(sorted(ship.get("ShipType") for ship in row.get("Ships", []))
                    for row in human_squads) != [["Gunship"], ["Scout"]]):
         raise ValueError("Unity first-run roster has an unsupported human opening fleet")
+    progress["SavedSquadId"] = saved_id_end
 
     # Pluto I removes its opening Scout with EndKill(), which returns that
     # physical ship without recording a FleetShip loss. The ending then adds
@@ -451,7 +467,7 @@ def _campaign_simulate_pluto1_completion(
     if not is_int(number, 0, (1 << 31) - 3):
         raise ValueError("Unity Pluto I saved-squad name counter is invalid")
     number += 2  # SetupFirstTimePlayingHumanCampaign builds Scout, then Gunship.
-    next_saved_id = expected_ids[-1] + 1 if expected_ids else saved_id_start + 1
+    next_saved_id = saved_id_end + 1
     for type_name, count in built:
         members = []
         reserved = set()
@@ -770,6 +786,16 @@ def campaign_database_roster(scene: dict, save_directory: Path) -> list[dict]:
     progress = (json.loads(payloads[progress_path].decode("utf-8-sig"))
                 if progress_path in payloads else None)
     has_saved_progress = progress is not None
+    # Unity overlays every object save on UserProgressData's current defaults
+    # before PlayCampaign checks HasStartedHumanCampaign. Older checked-in
+    # saves legitimately omit that field and therefore still enter the exact
+    # first-run setup path even when they contain unrelated old SavedSquads.
+    if progress is not None and not isinstance(progress, dict):
+        raise ValueError("Campaign progress data must be an object")
+    progress = {
+        **_campaign_default_progress(),
+        **(progress if isinstance(progress, dict) else {}),
+    }
     starting_settings = (json.loads(payloads[starting_settings_path].decode("utf-8-sig"))
                          if starting_settings_path in payloads else None)
     if starting_settings is not None and not isinstance(starting_settings, dict):
@@ -911,12 +937,11 @@ def campaign_database_roster(scene: dict, save_directory: Path) -> list[dict]:
                       if isinstance(targeting_context, dict) else None)
     mission_id = scene.get("source_level_options_id")
     first_run_campaign = (
-        not squads and type(mission_id) is int and 0 <= mission_id <= 11 and
-        (progress is None or (
-            isinstance(progress, dict) and
-            progress.get("HasStartedHumanCampaign") is False and
-            progress.get("CurrentHumanCampaignLevel") == 0)) and
-            (configured_human_side in (1, 2) or targeting_side in (1, 2)))
+        type(mission_id) is int and 0 <= mission_id <= 11 and
+        isinstance(progress, dict) and
+        progress.get("HasStartedHumanCampaign") is False and
+        progress.get("CurrentHumanCampaignLevel") == 0 and
+        (configured_human_side in (1, 2) or targeting_side in (1, 2)))
     if first_run_campaign:
         if not has_saved_progress:
             progress = _campaign_default_progress()
@@ -935,12 +960,19 @@ def campaign_database_roster(scene: dict, save_directory: Path) -> list[dict]:
                        else targeting_side)
         if player_side not in (1, 2):
             raise ValueError("First-run campaign bootstrap has no configured HumanSide")
-        squads = _campaign_first_run_saved_squads(
+        # SetupFirstTimePlayingHumanCampaign appends its source squads to the
+        # existing database array; preserve any unrelated legacy entries and
+        # let the normal SavedSquad ID checks reject inconsistent counters.
+        first_run_squad_id_start = progress.get("SavedSquadId")
+        generated_squads, first_run_squad_id_end = _campaign_first_run_saved_squads(
             progress, fleet, player_side,
         )
+        squads.extend(generated_squads)
+        progress["SavedSquadId"] = first_run_squad_id_end
         if mission_id >= 1:
             squads, fleet = _campaign_simulate_pluto1_completion(
                 squads, fleet, progress, player_side,
+                (first_run_squad_id_start, first_run_squad_id_end),
             )
         if mission_id >= 2:
             squads, fleet = _campaign_simulate_pluto2_completion(
