@@ -514,7 +514,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
             const behavior=path.join(run,'BeesRL1v1');
             if(fs.realpathSync(behavior)!==behavior)
                 throw Error('Redirected Bees checkpoint directory.');
-            const checkpoint=regular(path.join(behavior,'checkpoint.pt'));
+            const checkpoint=path.join(behavior,'checkpoint.pt');
             const model=path.join(run,'BeesRL1v1.onnx');
             const candidates=fs.readdirSync(behavior).map(name=>({
                 name,match:/^BeesRL1v1-([0-9]+)\.pt$/.exec(name),
@@ -522,101 +522,102 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                 file:path.join(behavior,row.name),step:Number(row.match[1]),
             })).filter(row=>Number.isSafeInteger(row.step)&&row.step>=0)
                 .sort((a,b)=>b.step-a.step);
-            // A forced stop can interrupt publication of the newest numbered
-            // pair before checkpoint.pt is replaced. The canonical optimizer
-            // is the commit boundary, not the largest filename or final ONNX.
-            const checkpointSha=fileHash(checkpoint);
-            let currentModelSha=null;
-            if(fs.existsSync(model)){
-                regular(model);
-                currentModelSha=fileHash(model);
-            }
-            const complete=candidates.filter(row=>{
-                try {
-                    regular(row.file);
-                    const paired=regular(row.file.replace(/\.pt$/,'.onnx'));
-                    const proof=row.file.replace(/\.pt$/,'.pair.json');
-                    if(fs.existsSync(proof)){
-                        const pair=JSON.parse(fs.readFileSync(regular(proof,4096),'utf8'));
-                        // The native saver copies or links exactly the same
-                        // archive. A partial same-step save cannot pass this.
-                        return pair.schema_version===1&&pair.step===row.step&&
-                            pair.checkpoint_sha256===checkpointSha&&
-                            fileHash(row.file)===checkpointSha&&
-                            fileHash(paired)===pair.model_sha256;
-                    }
-                    // Older runtime exports have no pair proof. Preserve
-                    // their previous final-model verification requirement.
-                    return currentModelSha!==null&&fileHash(paired)===currentModelSha;
-                } catch(_) {return false;}
-            });
-            if(!complete.length)throw Error('No verified numbered Bees checkpoint pair exists.');
             const parent=job.continuation_of_job_id?
                 checkpointForJob(job.continuation_of_job_id,lineage):null;
-            // Validate the canonical optimizer and identify its matching
-            // numbered archive. Legacy Torch exports can have different ZIP
-            // root names. Stream members and validate CRC without unpickling.
-            const check=spawnSync(python,['-B','-c',[
-                'import hashlib,sys,zipfile',
-                'def inventory(filename):',
-                '    with zipfile.ZipFile(filename) as z:',
-                '        result={}',
-                '        roots=set()',
-                '        for info in z.infolist():',
-                '            if info.is_dir(): continue',
-                '            root,sep,name=info.filename.partition("/")',
-                '            if not sep or not name or name in result: raise ValueError("invalid torch archive")',
-                '            roots.add(root)',
-                '            digest=hashlib.sha256()',
-                '            with z.open(info) as src:',
-                '                for block in iter(lambda:src.read(1048576),b""): digest.update(block)',
-                '            result[name]=(info.file_size,digest.hexdigest())',
-                '        if len(roots)!=1 or "data.pkl" not in result or not any(n.startswith("data/") for n in result): raise ValueError("incomplete torch state")',
-                '        result.pop(".data/serialization_id",None)',
-                '        return result',
-                'canonical=inventory(sys.argv[1])',
-                'for index,filename in enumerate(sys.argv[2:]):',
-                '    try:',
-                '        if inventory(filename)==canonical:',
-                '            print(index)',
-                '            break',
-                '    except (OSError,ValueError,zipfile.BadZipFile): pass',
-                'else: raise ValueError("no numbered optimizer matches canonical state")',
-            ].join('\n'),checkpoint,...complete.map(row=>row.file)],{cwd:root,timeout:120000,encoding:'utf8',maxBuffer:16384});
-            if(check.error||check.status!==0)
-                throw Error('Saved Bees optimizer archive failed verification: '+String(check.error?.message||check.stderr||'unknown error').trim().slice(-150));
-            const index=Number(String(check.stdout||'').trim());
-            if(!/^[0-9]+$/.test(String(check.stdout||'').trim())||!Number.isSafeInteger(index)||!complete[index])
-                throw Error('Invalid verified Bees checkpoint selection.');
-            const latest=complete[index];
-            const paired=regular(latest.file.replace(/\.pt$/,'.onnx'));
-            const modelSha=fileHash(paired);
-            if(parent&&(checkpointSha===job.expected_parent_checkpoint_sha256||
-                !Number.isSafeInteger(parent.steps_completed)||latest.step<=parent.steps_completed))
-                throw Error('Recovered Bees optimizer checkpoint did not advance beyond its parent.');
-            if(fileHash(checkpoint)!==checkpointSha)
-                throw Error('Bees checkpoint changed during recovery.');
-            // Orderly shutdown copies the final model; abrupt shutdown may
-            // leave it absent or still pointing at the continuation parent.
-            // Rebuild it only from the numbered export matching the verified
-            // canonical optimizer, before creating an immutable receipt.
-            if(currentModelSha!==modelSha){
-                const staged=path.join(run,'.recovered-model-'+crypto.randomUUID()+'.tmp');
+            if(parent&&!Number.isSafeInteger(parent.steps_completed))
+                throw Error('Invalid parent Bees checkpoint step.');
+            const advanced=row=>!parent||row.step>parent.steps_completed;
+            // The pair proof is the commit record. It is published only
+            // after both numbered files are complete, so a forced stop
+            // before updating checkpoint.pt does not lose that boundary.
+            let selected=null;
+            for(const row of candidates){
+                if(!advanced(row))continue;
+                const proof=row.file.replace(/\.pt$/,'.pair.json');
                 try {
-                    try {fs.linkSync(paired,staged);}
-                    catch(error){if(error.code==='EEXIST')throw error;
-                        fs.copyFileSync(paired,staged,fs.constants.COPYFILE_EXCL);}
-                    if(fileHash(staged)!==modelSha)throw Error('Bees numbered export changed during recovery.');
-                    fs.renameSync(staged,model);
-                }finally{fs.rmSync(staged,{force:true});}
+                    const pair=JSON.parse(fs.readFileSync(regular(proof,4096),'utf8'));
+                    if(pair.schema_version!==1||pair.step!==row.step||
+                        !SHA.test(String(pair.checkpoint_sha256||''))||
+                        !SHA.test(String(pair.model_sha256||''))||
+                        pair.checkpoint_sha256===job.expected_parent_checkpoint_sha256)continue;
+                    const paired=regular(row.file.replace(/\.pt$/,'.onnx'));
+                    if(fileHash(regular(row.file))!==pair.checkpoint_sha256||
+                        fileHash(paired)!==pair.model_sha256)continue;
+                    selected={...row,paired,checkpointSha:pair.checkpoint_sha256,modelSha:pair.model_sha256};
+                    break;
+                }catch(_) { /* Incomplete pair: examine the preceding boundary. */ }
             }
-            if(fileHash(model)!==modelSha||fileHash(checkpoint)!==checkpointSha)
-                throw Error('Bees checkpoint changed during recovery.');
+            if(!selected){
+                // Legacy checkpoints lack a commit record. Retain the
+                // original strict canonical archive/final ONNX verification.
+                regular(checkpoint);
+                const modelSha=fileHash(regular(model)),checkpointSha=fileHash(checkpoint);
+                if(checkpointSha===job.expected_parent_checkpoint_sha256)
+                    throw Error('Recovered Bees optimizer did not advance beyond its parent.');
+                const legacy=candidates.filter(row=>{
+                    if(!advanced(row)||fs.existsSync(row.file.replace(/\.pt$/,'.pair.json')))return false;
+                    try {
+                        regular(row.file);
+                        return fileHash(regular(row.file.replace(/\.pt$/,'.onnx')))===modelSha;
+                    }catch(_) {return false;}
+                });
+                if(!legacy.length)throw Error('No verified numbered Bees checkpoint pair exists.');
+                const check=spawnSync(python,['-B','-c',[
+                    'import hashlib,sys,zipfile',
+                    'def inventory(filename):',
+                    '    with zipfile.ZipFile(filename) as z:',
+                    '        result={}',
+                    '        roots=set()',
+                    '        for info in z.infolist():',
+                    '            if info.is_dir(): continue',
+                    '            root,sep,name=info.filename.partition("/")',
+                    '            if not sep or not name or name in result: raise ValueError("invalid torch archive")',
+                    '            roots.add(root)',
+                    '            digest=hashlib.sha256()',
+                    '            with z.open(info) as src:',
+                    '                for block in iter(lambda:src.read(1048576),b""): digest.update(block)',
+                    '            result[name]=(info.file_size,digest.hexdigest())',
+                    '        if len(roots)!=1 or "data.pkl" not in result or not any(n.startswith("data/") for n in result): raise ValueError("incomplete torch state")',
+                    '        result.pop(".data/serialization_id",None)',
+                    '        return result',
+                    'canonical=inventory(sys.argv[1])',
+                    'for index,filename in enumerate(sys.argv[2:]):',
+                    '    try:',
+                    '        if inventory(filename)==canonical:',
+                    '            print(index)',
+                    '            break',
+                    '    except (OSError,ValueError,zipfile.BadZipFile): pass',
+                    'else: raise ValueError("no numbered optimizer matches canonical state")',
+                ].join('\n'),checkpoint,...legacy.map(row=>row.file)],{cwd:root,timeout:120000,encoding:'utf8',maxBuffer:16384});
+                if(check.error||check.status!==0)
+                    throw Error('Saved Bees optimizer archive failed verification: '+String(check.error?.message||check.stderr||'unknown error').trim().slice(-150));
+                const index=Number(String(check.stdout||'').trim());
+                if(!/^[0-9]+$/.test(String(check.stdout||'').trim())||!Number.isSafeInteger(index)||!legacy[index])
+                    throw Error('Invalid verified Bees checkpoint selection.');
+                const row=legacy[index];
+                selected={...row,paired:row.file.replace(/\.pt$/,'.onnx'),checkpointSha,modelSha};
+            }
+            const {step,file,paired,checkpointSha,modelSha}=selected;
+            // Only the stopped job's recovery path may repair these aliases.
+            // A crash during repair is harmless: the immutable pair remains.
+            const publishAlias=(source,target,sha)=>{
+                if(fs.existsSync(target)&&fileHash(regular(target))===sha)return;
+                const staged=path.join(path.dirname(target),'.recovered-'+crypto.randomUUID()+'.tmp');
+                try{
+                    try{fs.linkSync(source,staged);}
+                    catch(error){if(error.code==='EEXIST')throw error;
+                        fs.copyFileSync(source,staged,fs.constants.COPYFILE_EXCL);}
+                    if(fileHash(staged)!==sha)throw Error('Bees saved pair changed during recovery.');
+                    fs.renameSync(staged,target);
+                }finally{fs.rmSync(staged,{force:true});}
+            };
+            publishAlias(file,checkpoint,checkpointSha);
+            publishAlias(paired,model,modelSha);
             const receipt={schema_version:job.schema_version===1?1:2,job_id:context.job_id,
                 ...(job.schema_version===1?{}:{lineage_root_id:lineage,
                     continuation_of_job_id:job.continuation_of_job_id||null}),
                 model,sha256:modelSha,checkpoint,checkpoint_sha256:checkpointSha,
-                steps_completed:latest.step,completed_at:new Date().toISOString()};
+                steps_completed:step,completed_at:new Date().toISOString()};
             const temp=path.join(root,'model-recovery-'+crypto.randomUUID()+'.tmp');
             try {
                 fs.writeFileSync(temp,JSON.stringify(receipt)+'\n',{flag:'wx',mode:0o600});
