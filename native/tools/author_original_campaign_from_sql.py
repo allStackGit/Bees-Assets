@@ -19,6 +19,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 SCENE_AUTHOR = ROOT / "native/tools/author_original_campaign_scene.py"
 CAMPAIGN_AUTHOR = ROOT / "native/tools/author_campaign.py"
+SAVE_EXTRACTOR = ROOT / "native/tools/extract-unity-sql-save.py"
 
 
 def author_campaign(sql_dump: Path, user_id: int, output: Path,
@@ -41,13 +42,18 @@ def author_campaign(sql_dump: Path, user_id: int, output: Path,
         runs = staging / "runs"
         scenes.mkdir()
         runs.mkdir()
+        save = staging / "unity-save"
+        subprocess.run([
+            sys.executable, str(SAVE_EXTRACTOR), str(sql_dump), str(save),
+            "--user-id", str(user_id),
+        ], cwd=ROOT, check=True)
         mission_runs = []
         for mission_id in range(12):
             scene = scenes / f"mission-{mission_id:02}.json"
             run = runs / f"mission-{mission_id:02}.json"
             subprocess.run([
                 sys.executable, str(SCENE_AUTHOR),
-                "--sql-dump", str(sql_dump), "--user-id", str(user_id),
+                "--save-directory", str(save),
                 "--mission-id", str(mission_id),
                 "--seed", str(seed + mission_id), str(scene),
                 "--run-output", str(run),
