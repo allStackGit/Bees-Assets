@@ -2909,7 +2909,8 @@ def main():
                            and all(type(n) is int and n>0 for n in targets_steps)
                            and min(pending)>=4*max(targets_steps))
                 pressure = (backlog or ram_room <= 0 or any(
-                    sample.get("broker_experience_pool_memory_pressure")==1 for sample in samples))
+                    sample.get("broker_experience_pool_memory_pressure")==1
+                    or sample.get("broker_experience_pool_supply_paused")==1 for sample in samples))
             else:
                 pending=[sample.get("broker_pending_remote_experiences") for sample in samples]
                 limits=[sample.get("broker_pending_remote_experience_limit") for sample in samples]
@@ -2937,7 +2938,12 @@ def main():
                              supply_qualified=local_qualified,
                              measured_route=gpu_trial["count"])
                 state.pop("bootstrap_backlog_at",None)
-                gpu_trial.update(best_count=gpu_trial["count"],settled=True,population=None)
+                # Preserve an unchanged, previously qualified GPU route.
+                # A new population or a pressure-limited screen invalidates it.
+                previous_gpu_population=gpu_trial["population"]
+                gpu_trial.update(best_count=gpu_trial["count"],settled=True)
+                if not local_qualified:
+                    gpu_trial["population"]=None
                 # Do not carry an inferior, oversized supply trial into
                 # optimizer search merely because a backlog ended the screen.
                 if rates:
@@ -2949,9 +2955,9 @@ def main():
                                      retry_at=now+1800,reason="measured local supply optimum")
                         # Placement still needs an end-to-end comparison at
                         # this population; do not carry a stale route score.
-                        if gpu_trial["population"]!=best or not gpu_trial["rates"]:
+                        if previous_gpu_population!=best or not gpu_trial["rates"]:
                             gpu_trial.update(retry_at=now,best_rate=None,best_cost=None,
-                                             rates={},sample=None)
+                                             rates={},sample=None,population=None)
                 log("[Bees adaptive collectors] supply screen complete; "+
                     ("retain independent supply optimum." if local_qualified else
                      "switch to optimizer throughput objective."),flush=True)
@@ -3525,7 +3531,7 @@ def main():
         if (supply_open and adaptive_state["settled"] and gpu_trial["settled"]
                 and adaptive_state["planned_targets"] is None
                 and now>=adaptive_state["retry_at"]
-                and now>=adaptive_state["deadline"]
+                and now>=max(adaptive_state["deadline"],gpu_trial["deadline"])
                 and adaptive_state["measured_route"]==gpu_trial["best_count"]):
             adaptive_state.update(bootstrap_done=False,supply_qualified=False,settled=False,
                 best_count=None,best_rate=None,rates={},baseline=None,trial_started=None,
@@ -3834,6 +3840,7 @@ def main():
                                adaptive_state["best_count"]*local_arenas_per_process),
                 "rates":adaptive_state["rates"],"reason":adaptive_state["reason"],
                 "bootstrap_supply_rates":adaptive_state["bootstrap_rates"],
+                "local_supply_qualified":adaptive_state["supply_qualified"],
                 "bootstrap_gpu_supply_rates":{},
                 "bootstrap_complete":adaptive_state["bootstrap_done"],
                 "measured_route":adaptive_state["measured_route"],
