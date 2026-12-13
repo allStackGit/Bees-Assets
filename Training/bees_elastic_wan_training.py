@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from typing import Any, Deque, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import bees_wan_actor_training as base
-from bees_runtime_capacity import MAX_NATIVE_REMOTE_ENVS
+from bees_runtime_capacity import MAX_NATIVE_REMOTE_ENVS, WAN_STATUS_MAX_BYTES
 from bees_process_safety import write_managed_health
 from bees_log_categories import log_category
 
@@ -1458,7 +1458,7 @@ class ElasticWanBroker(base.WanActorBroker):
         if self._pool_memory is None:
             return {}
         used, queued, frames = self._trajectory_batches.usage()
-        headroom = self._pool_memory.sample()
+        headroom = self._pool_memory.cached()
         capacity = used + max(0, headroom-self._pool_memory.reserve)
         pressure = headroom <= self._pool_memory.reserve
         supply = self._pool_supply_quarters_locked()
@@ -1484,7 +1484,7 @@ class ElasticWanBroker(base.WanActorBroker):
     def _pool_body_reason_locked(self, body_bytes):
         if not body_bytes:
             return None
-        headroom = self._pool_memory.sample()
+        headroom = self._pool_memory.cached()
         # Reserve outstanding HTTP bodies against the same live job
         # headroom. Retaining the reservation through decode is conservative
         # but prevents concurrent arrivals from all spending the same RAM.
@@ -1497,12 +1497,13 @@ class ElasticWanBroker(base.WanActorBroker):
             if self._pool_memory is not None:
                 result["upload_buffered_body_limit_bytes"] = max(
                     self._upload_buffered_body_bytes,
-                    self._pool_memory.sample()-self._pool_memory.reserve)
+                    self._pool_memory.cached()-self._pool_memory.reserve)
             return result
 
     def wait_upload_admission(self, incoming_steps, wait_seconds, body_bytes=0):
         if self._pool_memory is None:
             return super().wait_upload_admission(incoming_steps, wait_seconds, body_bytes)
+        self._pool_memory.refresh()
         deadline = time.monotonic()+wait_seconds
         with self._condition:
             while True:
@@ -1518,6 +1519,7 @@ class ElasticWanBroker(base.WanActorBroker):
     def reserve_upload_body(self, length):
         if self._pool_memory is None:
             return super().reserve_upload_body(length)
+        self._pool_memory.refresh()
         deadline = time.monotonic()+2.0
         with self._condition:
             while not self._closed:
@@ -2553,7 +2555,8 @@ class ElasticWanBroker(base.WanActorBroker):
                 consumed_stale_steps_total=self._consumed_stale_steps,
                 discarded_stale_steps_total=(self._discarded_stale_steps +
                                              self._discarded_stale_trajectory_steps),
-                ppo_delivered_steps_total=self._ppo_delivered_steps_total,
+                ppo_delivered_steps_total=(self._ppo_delivered_steps_total
+                    if self.threaded_mode and self.max_policy_lag > 0 else None),
                 pending_remote_experiences=self._pending_experiences,
                 pending_remote_experience_limit=self._pending_experience_limit if self._pool_memory is None else 0,
                 **self._pool_metrics_locked(),
@@ -2574,7 +2577,7 @@ class ElasticWanBroker(base.WanActorBroker):
                                for key in collector_discard_keys()})
         publish_policy_lag('policy-lag-broker-live', lag_counts)
         raw = json.dumps(value, separators=(",", ":"), allow_nan=False)
-        if len(raw) > 8192:
+        if len(raw.encode("utf-8"))+1 > WAN_STATUS_MAX_BYTES:
             raise RuntimeError("Bees WAN broker status record exceeded its bound.")
         pending = target.parent / ("wan-status." + secrets.token_hex(8) + ".tmp")
         try:
@@ -2586,6 +2589,8 @@ class ElasticWanBroker(base.WanActorBroker):
             pending.unlink(missing_ok=True)
 
     def report_capacity(self) -> None:
+        if self._pool_memory is not None:
+            self._pool_memory.refresh()
         with self._condition:
             active = self._active_snapshot_locked()
             self._expire_capacity_trial_locked()

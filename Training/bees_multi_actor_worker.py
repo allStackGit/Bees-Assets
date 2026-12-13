@@ -24,7 +24,8 @@ from bees_process_safety import (
 )
 import bees_elastic_wan_actor_session as session_module
 import bees_wan_actor_worker as worker
-from bees_capacity_search import MIN_GAIN, EARLY_LOSS, trial_retry_delay, sustainable_minibatch_rate
+from bees_capacity_search import (MIN_GAIN, EARLY_LOSS, trial_retry_delay,
+                                  sustainable_minibatch_rate, fresh_experience_delta)
 from bees_runtime_capacity import MAX_REMOTE_ACTOR_PROCESSES
 
 
@@ -373,9 +374,11 @@ def run_group(args: Any) -> int:
             elapsed=(sample["completed"]-first["completed"])/1e9
             if elapsed<(45 if baseline else 120) or sample["updates"]-first["updates"]<2:
                 return None
+            supplied=fresh_experience_delta(
+                (sample["accepted_global"],sample.get("delivered_global")),
+                (first["accepted_global"],first.get("delivered_global")))
             rate=sustainable_minibatch_rate(sample["minibatches"]-first["minibatches"],elapsed,
-                sample["experiences"]-first["experiences"],sample["accepted_global"]-first["accepted_global"],
-                supply_elapsed)
+                sample["experiences"]-first["experiences"],supplied,supply_elapsed)
             if (rate is None or (rate==0 and baseline is None) or sample["consumed"]<first["consumed"]
                     or sample["minibatches"]<=first["minibatches"]):
                 p.pop("window",None)

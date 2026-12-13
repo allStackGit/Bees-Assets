@@ -9,6 +9,8 @@ from pathlib import Path
 MAX_NATIVE_REMOTE_ENVS = 512
 # Protocol bound; live process expansion is limited by CPU, memory, and broker slots.
 MAX_REMOTE_ACTOR_PROCESSES = 64
+# One bounded observation includes all broker actors, their profiles and group counters.
+WAN_STATUS_MAX_BYTES = 1024 * 1024
 
 
 def cgroup_memory_sample(cg, *, maximum=None):
@@ -184,6 +186,10 @@ class ExperiencePoolMemory:
         self.available = int(available)
         self.reserve = experience_memory_reserve(limit, learner=True)
         self.sampled_at = time.monotonic()
+        import threading
+        self._sample_lock = threading.Lock()
+        self._sampling = False
+        self._retained_during_sample = 0
 
     @classmethod
     def create(cls):
@@ -201,16 +207,38 @@ class ExperiencePoolMemory:
         # create new apparent headroom before the cached OS measurement
         # catches up. A later sample replaces (rather than compounds) this
         # conservative debit, including any already-drained experience.
-        self.available = max(0, self.available-int(size))
+        with self._sample_lock:
+            self.available = max(0, self.available-int(size))
+            if self._sampling:
+                self._retained_during_sample += int(size)
+
+    def cached(self):
+        with self._sample_lock:
+            return self.available
+
+    def refresh(self):
+        """Read the OS outside admission locks; preserve debits racing the sample."""
+        import time
+        with self._sample_lock:
+            now = time.monotonic()
+            if self._sampling or now-self.sampled_at < 0.25:
+                return
+            self._sampling = True
+            self._retained_during_sample = 0
+        available = None
+        try:
+            available = experience_memory_headroom(self.limit)
+        finally:
+            with self._sample_lock:
+                # The OS read and receipt can overlap. Conservatively charge
+                # those receipts until the next complete observation.
+                self.available = max(0, (available or 0)-self._retained_during_sample)
+                self.sampled_at = time.monotonic()
+                self._sampling = False
 
     def sample(self):
-        import time
-        now = time.monotonic()
-        if now-self.sampled_at >= 0.25:
-            available = experience_memory_headroom(self.limit)
-            self.available = max(0, available) if available is not None else 0
-            self.sampled_at = now
-        return self.available
+        self.refresh()
+        return self.cached()
 
 
 def experience_pool_fd_limit():

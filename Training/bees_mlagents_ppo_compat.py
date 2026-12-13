@@ -13245,7 +13245,10 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             from bees_runtime_capacity import poca_stage_workers
             # A full preparation pool cannot accept another task even at
             # host capacity. Avoid cgroup/psutil reads on blocked polls.
-            if len(pending) >= poca_stage_workers(os.cpu_count() or 1):
+            # Completed followers can wait for FIFO retirement without
+            # occupying a CPU lane. Their rows still count against staging_limit.
+            active_preparation = sum(not future.done() for future, _ in pending)
+            if active_preparation >= poca_stage_workers(os.cpu_count() or 1):
                 return queried
             cpus,available = resources if resources is not None else _poca_cpu_resources()
             # Preparation and optimizer input plans use distinct worker
@@ -13261,7 +13264,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 # Each task is a bounded compact cohort. Leave room for
                 # its conversion workspace without reducing the storage pool.
                 width = min(width,max(1,(available-512*1024**2)//(256*1024**2)))
-            if len(pending) >= width:
+            if active_preparation >= width:
                 return queried
             from bees_runtime_capacity import PocaExecutor
             executor = getattr(trainer, "_bees_poca_stage_executor", None)
@@ -13273,7 +13276,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             while remaining > 0 and staged_experiences+preparing < staging_limit:
                 if update is not None and update.done():
                     return queried
-                if async_prepare and len(pending) >= width:
+                if async_prepare and active_preparation >= width:
                     return queried
                 if drain is None:
                     try:
@@ -13299,6 +13302,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     future = executor.submit(_prepare_poca_records, trajectories,
                                              policy, factorized, compact, mc_provider,release_wire)
                     pending.append((future, steps))
+                    active_preparation += 1
                     preparing += steps
                     trainer._bees_poca_preparing_experiences = preparing
                 else:
@@ -16027,6 +16031,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         indices = getattr(_POCA_UPDATE_CACHE_STATE, "indices", None)
         eligible = (
             share and cache is not None and indices is not None and len(indices)>=2
+            # An actual dual-forward OOM invalidates admission for this
+            # frozen update. Re-evaluate on the next update, not every batch.
+            and not getattr(_POCA_UPDATE_CACHE_STATE, "dual_forward_oom", 0)
             and getattr(_POCA_UPDATE_CACHE_STATE, "minibatch", None) is None
             and self.policy.sequence_length == 1
             and getattr(_POCA_UPDATE_CACHE_STATE, "actor_update", True)

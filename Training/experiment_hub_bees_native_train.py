@@ -26,7 +26,9 @@ import uuid
 import yaml
 from tensorboard.backend.event_processing.event_file_loader import EventFileLoader
 from bees_unity_port_reservation import reserve_base_port
-from bees_runtime_capacity import MAX_NATIVE_REMOTE_ENVS, cgroup_memory_sample, experience_memory_reserve
+from bees_runtime_capacity import (MAX_NATIVE_REMOTE_ENVS, WAN_STATUS_MAX_BYTES,
+                                   cgroup_memory_sample, experience_memory_reserve)
+from bees_capacity_search import fresh_experience_delta
 from bees_unity_worker_runtime import StagedUnityPlayer, clone_or_copy
 from bees_hub_episode_metrics import EpisodeMetrics
 
@@ -984,7 +986,7 @@ class EventProgress:
         status=self.root/"wan-status.json"
         registered_actor_ids=None
         if status.exists() or status.is_symlink():
-            if status.is_symlink() or not status.is_file() or status.stat().st_size>8192:
+            if status.is_symlink() or not status.is_file() or status.stat().st_size>WAN_STATUS_MAX_BYTES:
                 raise ValueError("Native WAN broker progress file is not a bounded regular file.")
             snapshot=json.loads(status.read_text(encoding="utf-8"))
             if not isinstance(snapshot,dict):
@@ -3069,10 +3071,12 @@ def main():
         # backlog. Use the broker-wide counter once, including remote actors.
         try:
             status=json.loads((root/"wan-status.json").read_text())
-            accepted=status["accepted_learning_and_other_steps_total"]
+            accepted=(status["accepted_learning_and_other_steps_total"],
+                      status.get("ppo_delivered_steps_total"))
             stamp=status["reported_at_unix_ms"]
             if (status.get("job_id")!=job["job_id"]
-                    or type(accepted) is not int or accepted<0
+                    or type(accepted[0]) is not int or accepted[0]<0
+                    or (accepted[1] is not None and (type(accepted[1]) is not int or accepted[1]<0))
                     or not 0<=time.time()*1000-stamp<=30000):
                 return
         except (OSError,ValueError,KeyError,TypeError):
@@ -3106,14 +3110,15 @@ def main():
             return
         supply_elapsed=(stamp-previous_stamp)/1000
         rows=sample[4]-previous[4]
-        if supply_elapsed<=0 or accepted<previous_accepted or rows<=0:
+        supplied=fresh_experience_delta(accepted,previous_accepted)
+        if supply_elapsed<=0 or supplied is None or rows<=0:
             state["baseline"]=None
             return
         completed_rate=(sample[2]-previous[2])/elapsed
-        supply_rate=(accepted-previous_accepted)/supply_elapsed
+        supply_rate=supplied/supply_elapsed
         from bees_capacity_search import sustainable_minibatch_rate
         rate=sustainable_minibatch_rate(sample[2]-previous[2],elapsed,rows,
-                                        accepted-previous_accepted,supply_elapsed)
+                                        supplied,supply_elapsed)
         if rate is None:
             state["baseline"]=None
             return
@@ -3160,7 +3165,11 @@ def main():
             duration=max(elapsed,now-(state["probe_started"] or now))
             delay=trial_retry_delay(reference,rate,elapsed,
                                     overhead=max(60,duration-elapsed+30))
-            state.update(settled=True,retry_at=now+delay+(300 if overflow_route is not None else 0),
+            # A measured winner already pays for its transition. Let it
+            # climb again after the normal settling interval, without
+            # charging the unrelated GPU-placement exploration surcharge.
+            extra=300 if overflow_route is not None and best_count!=count else 0
+            state.update(settled=True,retry_at=now+delay+extra,
                          probe_started=None,
                          next_direction=state["direction"] if best_count==count else -state["direction"],
                          reason="measured neighboring populations exhausted")
@@ -3312,10 +3321,12 @@ def main():
         # by draining experience accumulated under the preceding route.
         try:
             status=json.loads((root/"wan-status.json").read_text())
-            accepted=status["accepted_learning_and_other_steps_total"]
+            accepted=(status["accepted_learning_and_other_steps_total"],
+                      status.get("ppo_delivered_steps_total"))
             stamp=status["reported_at_unix_ms"]
             if (status.get("job_id")!=job["job_id"]
-                    or type(accepted) is not int or accepted<0
+                    or type(accepted[0]) is not int or accepted[0]<0
+                    or (accepted[1] is not None and (type(accepted[1]) is not int or accepted[1]<0))
                     or not 0<=time.time()*1000-stamp<=30000):
                 return
             overflow_agents=overflow_refusals=0
@@ -3362,7 +3373,7 @@ def main():
         busy=sample[3]-previous[3]
         rows=sample[7]-previous[7]
         supply_elapsed=(sample[9]-previous[9])/1000
-        supplied=sample[8]-previous[8]
+        supplied=fresh_experience_delta(sample[8],previous[8])
         overflow_rows=sample[10]-previous[10]
         refusals=sample[11]-previous[11]
         if min(overflow_rows,refusals)<0:
@@ -3382,7 +3393,7 @@ def main():
             completed_rate=minibatches/max(sample[0]-previous[0],1e-9)
             cost=busy/minibatches if minibatches>0 else 0.0
         else:
-            if (minibatches<=0 or busy<=0 or rows<=0 or supply_elapsed<=0 or supplied<0):
+            if (minibatches<=0 or busy<=0 or rows<=0 or supply_elapsed<=0 or supplied is None):
                 state["sample"]=sample
                 return
             completed_rate=minibatches/elapsed

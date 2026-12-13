@@ -34,9 +34,32 @@ def trial_retry_delay(reference, candidate, seconds, overhead=60):
     return max(MIN_RETRY_SECONDS, (max(0.,seconds)*loss+overhead)/EXPLORATION_FRACTION)
 
 
+def fresh_experience_delta(current, previous):
+    """Cap supply by both newly accepted rows and actual PPO ingress.
+
+    In legacy modes without delivery accounting, retain the accepted-row
+    estimate. A change in accounting mode or a reset invalidates the window.
+    """
+    if len(current) != 2 or len(previous) != 2:
+        return None
+    accepted, delivered = current
+    old_accepted, old_delivered = previous
+    if any(type(v) is not int or v < 0 for v in (accepted, old_accepted)):
+        return None
+    delta = accepted - old_accepted
+    if delta < 0:
+        return None
+    if delivered is None and old_delivered is None:
+        return delta
+    if any(type(v) is not int or v < 0 for v in (delivered, old_delivered)):
+        return None
+    return min(delta, delivered-old_delivered) if delivered >= old_delivered else None
+
+
 def sustainable_minibatch_rate(minibatches, elapsed, experiences, accepted, supply_elapsed):
     """Cap completed optimizer throughput by fresh learning experience supply."""
-    if elapsed <= 0 or supply_elapsed <= 0 or experiences <= 0 or minibatches < 0 or accepted < 0:
+    if (elapsed <= 0 or supply_elapsed <= 0 or experiences <= 0 or minibatches < 0
+            or accepted is None or accepted < 0):
         return None
     return min(minibatches / elapsed, (accepted / supply_elapsed) * minibatches / experiences)
 

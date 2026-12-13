@@ -13,6 +13,7 @@ from typing import Any, Mapping, Optional
 
 import bees_wan_actor_worker as worker
 from bees_runtime_capacity import MAX_REMOTE_ACTOR_PROCESSES
+from bees_capacity_search import fresh_experience_delta
 
 
 WORKER_ENVS_TARGET_ENV = "BEES_TRAINING_WORKER_ENVS_FILE"
@@ -1905,6 +1906,7 @@ class ElasticActorSession(worker.ActorSession):
                     "experiences": state.get("completed_ppo_experiences"),
                     "accepted_global": sum(state.get(key,0) for key in (
                         "accepted_team_0_steps_total","accepted_team_1_steps_total","accepted_other_steps_total")),
+                    "delivered_global": state.get("ppo_delivered_steps_total"),
                     "other": [[k, counts[k], revisions[k], profiles[k]] for k in others]
                              if known(others) else None,
                     "members": [[k, counts[k], revisions[k], profiles[k]] for k in members],
@@ -2068,7 +2070,7 @@ class ElasticActorSession(worker.ActorSession):
                 or any(type(value) is not int or value < 0 for value in accepted)):
             return
         current = (completed, updates, minibatches, int(state["topology_epoch"]),
-                   experiences, clock, sum(accepted))
+                   experiences, clock, (sum(accepted),state.get("ppo_delivered_steps_total")))
         baseline = capacity["sample"]
         seen = capacity["completion_seen"]
         if seen is None:
@@ -2088,7 +2090,8 @@ class ElasticActorSession(worker.ActorSession):
         if elapsed < (45 if candidate else 120) or current[1] - baseline[1] < 2:
             return
         rate = sustainable_minibatch_rate(current[2]-baseline[2],elapsed,
-                    current[4]-baseline[4],current[6]-baseline[6],(current[5]-baseline[5])/1e9)
+                    current[4]-baseline[4],fresh_experience_delta(current[6],baseline[6]),
+                    (current[5]-baseline[5])/1e9)
         if rate is None or (rate == 0 and not candidate):
             capacity["sample"] = current
             return
