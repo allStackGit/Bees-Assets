@@ -52,16 +52,12 @@ pub fn encode_profile(root: &Path) -> io::Result<String> {
 
     let mut portable_paths = HashMap::new();
     let mut files = Vec::with_capacity(paths.len());
+    let mut estimated_json_bytes = br#"{"schema":1,"files":[]}"#.len();
     for relative in paths {
-        let path = root.join(&relative);
-        let metadata = fs::symlink_metadata(&path)?;
+        let source_path = root.join(&relative);
+        let metadata = fs::symlink_metadata(&source_path)?;
         if !metadata.file_type().is_file() || metadata.len() > MAX_FILE_BYTES {
             return Err(invalid("native profile contains a non-regular or oversized file"));
-        }
-        let mut bytes = Vec::with_capacity(metadata.len() as usize);
-        fs::File::open(&path)?.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 != metadata.len() || bytes.len() as u64 > MAX_FILE_BYTES {
-            return Err(invalid("native profile changed while it was being read"));
         }
         let path = relative.to_str()
             .ok_or_else(|| invalid("native profile contains a non-UTF-8 path"))?;
@@ -71,6 +67,26 @@ pub fn encode_profile(root: &Path) -> io::Result<String> {
         let path = path.to_owned();
         validate_portable_path(&path)?;
         register_portable_path(&mut portable_paths, &path)?;
+
+        // Estimate the exact JSON envelope before reading or base64-encoding
+        // this file. Most files are unchanged; credential sanitization below
+        // is checked again against its actual serialized size.
+        let original_entry_bytes = serialized_backup_file_size(
+            &path, usize::try_from(metadata.len())
+                .map_err(|_| invalid("native profile file size overflow"))?,
+        )?;
+        let separator_bytes = if files.is_empty() { 0 } else { 1 };
+        if estimated_json_bytes.checked_add(separator_bytes)
+            .and_then(|size| size.checked_add(original_entry_bytes))
+            .is_none_or(|size| size > MAX_BACKUP_BYTES)
+        {
+            return Err(invalid("native profile backup exceeds HiveMind's 6 MiB limit"));
+        }
+        let mut bytes = Vec::with_capacity(metadata.len() as usize);
+        fs::File::open(&source_path)?.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 != metadata.len() || bytes.len() as u64 > MAX_FILE_BYTES {
+            return Err(invalid("native profile changed while it was being read"));
+        }
         let contents = if relative == Path::new("multiplayer.json") ||
             relative == Path::new("multiplayer-host.json")
         {
@@ -78,6 +94,14 @@ pub fn encode_profile(root: &Path) -> io::Result<String> {
         } else {
             bytes
         };
+        let entry_bytes = serialized_backup_file_size(&path, contents.len())?;
+        let next_json_bytes = estimated_json_bytes.checked_add(separator_bytes)
+            .and_then(|size| size.checked_add(entry_bytes))
+            .ok_or_else(|| invalid("native profile backup size overflow"))?;
+        if next_json_bytes > MAX_BACKUP_BYTES {
+            return Err(invalid("native profile backup exceeds HiveMind's 6 MiB limit"));
+        }
+        estimated_json_bytes = next_json_bytes;
         files.push(BackupFile {
             path,
             contents: base64::engine::general_purpose::STANDARD.encode(contents),
@@ -89,6 +113,23 @@ pub fn encode_profile(root: &Path) -> io::Result<String> {
         return Err(invalid("native profile backup exceeds HiveMind's 6 MiB limit"));
     }
     Ok(encoded)
+}
+
+/// Exact serialized size of one backup file object, including its JSON
+/// escaping and standard base64 expansion but excluding the array comma.
+fn serialized_backup_file_size(path: &str, content_len: usize) -> io::Result<usize> {
+    let encoded_path_len = serde_json::to_string(path)
+        .map_err(io::Error::other)?.len();
+    let base64_len = content_len.checked_add(2)
+        .and_then(|size| size.checked_div(3))
+        .and_then(|size| size.checked_mul(4))
+        .ok_or_else(|| invalid("native profile backup size overflow"))?;
+    b"{\"path\":".len()
+        .checked_add(encoded_path_len)
+        .and_then(|size| size.checked_add(b",\"contents\":".len()))
+        .and_then(|size| size.checked_add(base64_len))
+        .and_then(|size| size.checked_add(3)) // content quotes and object close
+        .ok_or_else(|| invalid("native profile backup size overflow"))
 }
 
 /// Validate the full backup before creating a destination, then unpack into
