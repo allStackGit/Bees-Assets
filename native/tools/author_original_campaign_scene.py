@@ -652,6 +652,7 @@ def author_human_campaign_fleet(output: Path, save_directory: Path,
                      for row in source_context.get("saved_squad_roster", [])}
     titania2_center = None
     titania2_occupied: list[tuple[list[float], float]] = []
+    titania2_walls: list[dict] = []
     if mission["id"] == 8:
         source = (ROOT / "Scripts/Levels/Titania2Beenoculars.cs").read_text(
             encoding="utf-8",
@@ -682,6 +683,11 @@ def author_human_campaign_fleet(output: Path, save_directory: Path,
         }
         if not titania2_ship_sizes:
             raise ValueError("Unity source ShipSizes table has no campaign hulls")
+        titania2_walls = json.loads(
+            (ROOT / "native/assets/unity-freeplay-resource-layouts.json").read_text(
+                encoding="utf-8",
+            ),
+        )["Bee-noculars"]["walls"]
         half_extent = min(titania_map["bounds_max"])
 
     def titania2_squad_center(saved: dict, members: list[dict]) -> list[float] | None:
@@ -713,6 +719,22 @@ def author_human_campaign_fleet(output: Path, save_directory: Path,
                     dx = candidate[0] - titania2_center[0]
                     dy = candidate[1] - titania2_center[1]
                     if math.hypot(dx, dy) < 22.0 + radius:
+                        continue
+                    blocked = False
+                    for wall in titania2_walls:
+                        wall_x, wall_y = wall["position"]
+                        corners = wall["shape"]["corners"]
+                        nearest_x = min(max(candidate[0], wall_x + min(
+                            point[0] for point in corners)), wall_x + max(
+                            point[0] for point in corners))
+                        nearest_y = min(max(candidate[1], wall_y + min(
+                            point[1] for point in corners)), wall_y + max(
+                            point[1] for point in corners))
+                        if math.hypot(candidate[0] - nearest_x,
+                                      candidate[1] - nearest_y) < radius:
+                            blocked = True
+                            break
+                    if blocked:
                         continue
                     if any(math.hypot(candidate[0] - occupied[0][0],
                                       candidate[1] - occupied[0][1]) <
@@ -846,6 +868,24 @@ def author_human_campaign_fleet(output: Path, save_directory: Path,
                     "linked_obstacle_id": obstacle_base + tank["wall"],
                 }
                 for index, tank in enumerate(resources["fire_tanks"])
+            ]
+        elif mission["id"] == 8:
+            walls = json.loads(
+                (ROOT / "native/assets/unity-freeplay-resource-layouts.json").read_text(
+                    encoding="utf-8",
+                ),
+            )["Bee-noculars"]["walls"]
+            obstacle_base = 10_000_000
+            map_scene.setdefault("layout", {})["add_static_boxes"] = [
+                {
+                    "entity_id": obstacle_base + index,
+                    "position": wall["position"],
+                    "rotation_degrees": wall["rotation_degrees"],
+                    "prefab_name": "_Obstacle Prefab",
+                    "local_corners": wall["shape"]["corners"],
+                    "authored_health": wall["health"],
+                }
+                for index, wall in enumerate(walls)
             ]
         mining_positions = []
         if mission["id"] in (4, 5, 10):
