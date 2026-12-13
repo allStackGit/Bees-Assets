@@ -1,0 +1,11 @@
+{
+  "library_schema": 1,
+  "games": [
+    {
+      "id": "original-human-challenge",
+      "title": "Challenge (10 original levels)",
+      "kind": "challenge",
+      "config": "challenge.catalog.json"
+    }
+  ]
+}

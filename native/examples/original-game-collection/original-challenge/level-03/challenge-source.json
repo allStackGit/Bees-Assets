@@ -1,0 +1,153 @@
+{
+  "schema_version": 1,
+  "source_level_id": 3,
+  "source_name": "80s Space Rock",
+  "source_map_index": 0,
+  "has_pre_level_intro": false,
+  "has_squad_action_box": true,
+  "source_asteroid_option": 1,
+  "source_asteroid_spawn_rates": {
+    "minimum": 5,
+    "maximum": 10
+  },
+  "original_squads": [
+    {
+      "source_id": -7427398614122561,
+      "source_name": "1 Honeybee",
+      "native_item_id": 1004096,
+      "original_fleet_ids": [
+        -7427398614124518
+      ]
+    },
+    {
+      "source_id": -7427398614122565,
+      "source_name": "1 Honeybee",
+      "native_item_id": 1004097,
+      "original_fleet_ids": [
+        -7427398614124522
+      ]
+    },
+    {
+      "source_id": -7427398614122569,
+      "source_name": "1 Honeybee",
+      "native_item_id": 1004098,
+      "original_fleet_ids": [
+        -7427398614124526
+      ]
+    },
+    {
+      "source_id": -7427398614122573,
+      "source_name": "1 Honeybee",
+      "native_item_id": 1004099,
+      "original_fleet_ids": [
+        -7427398614124530
+      ]
+    },
+    {
+      "source_id": -7427398614122577,
+      "source_name": "Two Honeybees",
+      "native_item_id": 1004100,
+      "original_fleet_ids": [
+        -7427398614124534,
+        -7427398614124535
+      ]
+    },
+    {
+      "source_id": -7427398614122583,
+      "source_name": "Two Honeybees",
+      "native_item_id": 1004101,
+      "original_fleet_ids": [
+        -7427398614124540,
+        -7427398614124541
+      ]
+    },
+    {
+      "source_id": -7427398614122589,
+      "source_name": "4 Yellow Jackets",
+      "native_item_id": 1004102,
+      "original_fleet_ids": [
+        -7427398614124546,
+        -7427398614124547,
+        -7427398614124548,
+        -7427398614124549
+      ]
+    },
+    {
+      "source_id": -7427398614122599,
+      "source_name": "4 Yellow Jackets",
+      "native_item_id": 1004103,
+      "original_fleet_ids": [
+        -7427398614124556,
+        -7427398614124557,
+        -7427398614124558,
+        -7427398614124559
+      ]
+    },
+    {
+      "source_id": -7427398614122609,
+      "source_name": "4 Yellow Jackets",
+      "native_item_id": 1004104,
+      "original_fleet_ids": [
+        -7427398614124566,
+        -7427398614124567,
+        -7427398614124568,
+        -7427398614124569
+      ]
+    },
+    {
+      "source_id": -7427398614122619,
+      "source_name": "4 Yellow Jackets",
+      "native_item_id": 1004105,
+      "original_fleet_ids": [
+        -7427398614124576,
+        -7427398614124577,
+        -7427398614124578,
+        -7427398614124579
+      ]
+    },
+    {
+      "source_id": -7427398614122629,
+      "source_name": "6 Yellow Jackets",
+      "native_item_id": 1004106,
+      "original_fleet_ids": [
+        -7427398614124586,
+        -7427398614124587,
+        -7427398614124588,
+        -7427398614124589,
+        -7427398614124590,
+        -7427398614124591
+      ]
+    },
+    {
+      "source_id": -7427398614122643,
+      "source_name": "6 Yellow Jackets",
+      "native_item_id": 1004107,
+      "original_fleet_ids": [
+        -7427398614124600,
+        -7427398614124601,
+        -7427398614124602,
+        -7427398614124603,
+        -7427398614124604,
+        -7427398614124605
+      ]
+    },
+    {
+      "source_id": -7427398614122657,
+      "source_name": "2 Leafcutters",
+      "native_item_id": 1004108,
+      "original_fleet_ids": [
+        -7427398614124614,
+        -7427398614124615
+      ]
+    },
+    {
+      "source_id": -7427398614122663,
+      "source_name": "2 Leafcutters",
+      "native_item_id": 1004109,
+      "original_fleet_ids": [
+        -7427398614124620,
+        -7427398614124621
+      ]
+    }
+  ]
+}

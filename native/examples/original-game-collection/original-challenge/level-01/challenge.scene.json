@@ -1,0 +1,2236 @@
+{
+  "native_game_schema": 1,
+  "level_name": "Challenge 2: No Obstacle to Success",
+  "stage_name": "Challenge 2: No Obstacle to Success",
+  "bounds": {
+    "min": [
+      -251,
+      -251
+    ],
+    "max": [
+      251,
+      251
+    ]
+  },
+  "fixed_dt_seconds": 0.02,
+  "bee_side": 1,
+  "human_side": 2,
+  "command_settings": {
+    "max_command_seconds": 120,
+    "ai_random_max_distance": 45,
+    "ai_patrol_max_size": 80,
+    "ai_squad_patrol_seconds": 40,
+    "ai_squad_following_seconds": 50,
+    "ai_squad_guard_seconds": 55
+  },
+  "shots_harmless": false,
+  "activate_collision_asteroids": false,
+  "activate_mining": false,
+  "activate_fog_of_war": false,
+  "activate_hivemind": false,
+  "starting_positions": [
+    [
+      0,
+      230
+    ],
+    [
+      0,
+      -230
+    ]
+  ],
+  "camera_zoom": [
+    25,
+    144
+  ],
+  "ships": [
+    {
+      "entity_id": 1000000,
+      "ship_type": 14,
+      "side": 1,
+      "position": [
+        -24.73572,
+        -1.7108359999999998
+      ],
+      "rotation_degrees": 0,
+      "base_speed": 22.5,
+      "height": 4,
+      "size_class": 1,
+      "health": 40,
+      "max_health": 40,
+      "original_health": 40,
+      "max_tsv": 4,
+      "formation_offset": [
+        33,
+        1.999999
+      ],
+      "path_clearance": 2,
+      "sight": {
+        "source_sight": 100,
+        "trigger_range": 100,
+        "effective_range": 100,
+        "fog_radius": 100,
+        "enabled": true
+      },
+      "max_weapon_range": 0,
+      "target_max_range": 0,
+      "is_bomber": false,
+      "ship_type_letter": 8,
+      "front_offset": 1.65,
+      "combat_window_seconds": 4,
+      "firepower": 0,
+      "turrets": [],
+      "user_controlled": false,
+      "fleet_ship_id": 1000000,
+      "persistent_fleet": true
+    },
+    {
+      "entity_id": 1000001,
+      "ship_type": 14,
+      "side": 1,
+      "position": [
+        -24.73572,
+        -1.7108359999999998
+      ],
+      "rotation_degrees": 0,
+      "base_speed": 22.5,
+      "height": 4,
+      "size_class": 1,
+      "health": 40,
+      "max_health": 40,
+      "original_health": 40,
+      "max_tsv": 4,
+      "formation_offset": [
+        33,
+        1.999999
+      ],
+      "path_clearance": 2,
+      "sight": {
+        "source_sight": 100,
+        "trigger_range": 100,
+        "effective_range": 100,
+        "fog_radius": 100,
+        "enabled": true
+      },
+      "max_weapon_range": 0,
+      "target_max_range": 0,
+      "is_bomber": false,
+      "ship_type_letter": 8,
+      "front_offset": 1.65,
+      "combat_window_seconds": 4,
+      "firepower": 0,
+      "turrets": [],
+      "user_controlled": false,
+      "fleet_ship_id": 1000001,
+      "persistent_fleet": true
+    },
+    {
+      "entity_id": 1000002,
+      "ship_type": 14,
+      "side": 1,
+      "position": [
+        -24.73572,
+        -1.7108359999999998
+      ],
+      "rotation_degrees": 0,
+      "base_speed": 22.5,
+      "height": 4,
+      "size_class": 1,
+      "health": 40,
+      "max_health": 40,
+      "original_health": 40,
+      "max_tsv": 4,
+      "formation_offset": [
+        33,
+        1.999999
+      ],
+      "path_clearance": 2,
+      "sight": {
+        "source_sight": 100,
+        "trigger_range": 100,
+        "effective_range": 100,
+        "fog_radius": 100,
+        "enabled": true
+      },
+      "max_weapon_range": 0,
+      "target_max_range": 0,
+      "is_bomber": false,
+      "ship_type_letter": 8,
+      "front_offset": 1.65,
+      "combat_window_seconds": 4,
+      "firepower": 0,
+      "turrets": [],
+      "user_controlled": false,
+      "fleet_ship_id": 1000002,
+      "persistent_fleet": true
+    },
+    {
+      "entity_id": 1000003,
+      "ship_type": 14,
+      "side": 1,
+      "position": [
+        -24.73572,
+        -1.7108359999999998
+      ],
+      "rotation_degrees": 0,
+      "base_speed": 22.5,
+      "height": 4,
+      "size_class": 1,
+      "health": 40,
+      "max_health": 40,
+      "original_health": 40,
+      "max_tsv": 4,
+      "formation_offset": [
+        33,
+        1.999999
+      ],
+      "path_clearance": 2,
+      "sight": {
+        "source_sight": 100,
+        "trigger_range": 100,
+        "effective_range": 100,
+        "fog_radius": 100,
+        "enabled": true
+      },
+      "max_weapon_range": 0,
+      "target_max_range": 0,
+      "is_bomber": false,
+      "ship_type_letter": 8,
+      "front_offset": 1.65,
+      "combat_window_seconds": 4,
+      "firepower": 0,
+      "turrets": [],
+      "user_controlled": false,
+      "fleet_ship_id": 1000003,
+      "persistent_fleet": true
+    },
+    {
+      "entity_id": 1000004,
+      "ship_type": 15,
+      "side": 1,
+      "position": [
+        -24.735710000000005,
+        -1.710840000000001
+      ],
+      "rotation_degrees": 0,
+      "base_speed": 18,
+      "height": 4,
+      "size_class": 1,
+      "health": 100,
+      "max_health": 100,
+      "original_health": 100,
+      "max_tsv": 5,
+      "formation_offset": [
+        40.87502,
+        17.74999
+      ],
+      "path_clearance": 2,
+      "sight": {
+        "source_sight": 0,
+        "trigger_range": 40,
+        "effective_range": 40,
+        "fog_radius": 40,
+        "enabled": true
+      },
+      "max_weapon_range": 40,
+      "target_max_range": 40,
+      "is_bomber": false,
+      "ship_type_letter": 1,
+      "front_offset": 1.65,
+      "combat_window_seconds": 4,
+      "firepower": 20,
+      "turrets": [
+        {
+          "slot": 0,
+          "weapon_type": 7,
+          "projectile_type": 1,
+          "weapon_sound_type": 0,
+          "mount_offset": [
+            0,
+            1
+          ],
+          "initial_rotation_degrees": 0,
+          "rotation_rate": 288,
+          "range": 40,
+          "power": 20,
+          "rate_of_fire": 2,
+          "projectile_value": 1,
+          "projectile_speed": 100,
+          "fire_pattern": {
+            "kind": "single"
+          },
+          "aim_at_front_of_ship": true,
+          "range_collider": {
+            "offset": [
+              0,
+              0.15
+            ],
+            "radius": 40,
+            "layer": 17,
+            "enabled": true
+          }
+        }
+      ],
+      "user_controlled": false,
+      "persistent_fleet": false
+    },
+    {
+      "entity_id": 1000005,
+      "ship_type": 15,
+      "side": 1,
+      "position": [
+        -40.485710000000005,
+        -1.710840000000001
+      ],
+      "rotation_degrees": 0,
+      "base_speed": 18,
+      "height": 4,
+      "size_class": 1,
+      "health": 100,
+      "max_health": 100,
+      "original_health": 100,
+      "max_tsv": 5,
+      "formation_offset": [
+        25.12502,
+        17.74999
+      ],
+      "path_clearance": 2,
+      "sight": {
+        "source_sight": 0,
+        "trigger_range": 40,
+        "effective_range": 40,
+        "fog_radius": 40,
+        "enabled": true
+      },
+      "max_weapon_range": 40,
+      "target_max_range": 40,
+      "is_bomber": false,
+      "ship_type_letter": 1,
+      "front_offset": 1.65,
+      "combat_window_seconds": 4,
+      "firepower": 20,
+      "turrets": [
+        {
+          "slot": 0,
+          "weapon_type": 7,
+          "projectile_type": 1,
+          "weapon_sound_type": 0,
+          "mount_offset": [
+            0,
+            1
+          ],
+          "initial_rotation_degrees": 0,
+          "rotation_rate": 288,
+          "range": 40,
+          "power": 20,
+          "rate_of_fire": 2,
+          "projectile_value": 1,
+          "projectile_speed": 100,
+          "fire_pattern": {
+            "kind": "single"
+          },
+          "aim_at_front_of_ship": true,
+          "range_collider": {
+            "offset": [
+              0,
+              0.15
+            ],
+            "radius": 40,
+            "layer": 17,
+            "enabled": true
+          }
+        }
+      ],
+      "user_controlled": false,
+      "persistent_fleet": false
+    },
+    {
+      "entity_id": 1000006,
+      "ship_type": 15,
+      "side": 1,
+      "position": [
+        -8.985710000000005,
+        -1.710840000000001
+      ],
+      "rotation_degrees": 0,
+      "base_speed": 18,
+      "height": 4,
+      "size_class": 1,
+      "health": 100,
+      "max_health": 100,
+      "original_health": 100,
+      "max_tsv": 5,
+      "formation_offset": [
+        56.62502,
+        17.74999
+      ],
+      "path_clearance": 2,
+      "sight": {
+        "source_sight": 0,
+        "trigger_range": 40,
+        "effective_range": 40,
+        "fog_radius": 40,
+        "enabled": true
+      },
+      "max_weapon_range": 40,
+      "target_max_range": 40,
+      "is_bomber": false,
+      "ship_type_letter": 1,
+      "front_offset": 1.65,
+      "combat_window_seconds": 4,
+      "firepower": 20,
+      "turrets": [
+        {
+          "slot": 0,
+          "weapon_type": 7,
+          "projectile_type": 1,
+          "weapon_sound_type": 0,
+          "mount_offset": [
+            0,
+            1
+          ],
+          "initial_rotation_degrees": 0,
+          "rotation_rate": 288,
+          "range": 40,
+          "power": 20,
+          "rate_of_fire": 2,
+          "projectile_value": 1,
+          "projectile_speed": 100,
+          "fire_pattern": {
+            "kind": "single"
+          },
+          "aim_at_front_of_ship": true,
+          "range_collider": {
+            "offset": [
+              0,
+              0.15
+            ],
+            "radius": 40,
+            "layer": 17,
+            "enabled": true
+          }
+        }
+      ],
+      "user_controlled": false,
+      "persistent_fleet": false
+    },
+    {
+      "entity_id": 1000007,
+      "ship_type": 15,
+      "side": 1,
+      "position": [
+        -56.235715000000006,
+        -1.710840000000001
+      ],
+      "rotation_degrees": 0,
+      "base_speed": 18,
+      "height": 4,
+      "size_class": 1,
+      "health": 100,
+      "max_health": 100,
+      "original_health": 100,
+      "max_tsv": 5,
+      "formation_offset": [
+        9.375015,
+        17.74999
+      ],
+      "path_clearance": 2,
+      "sight": {
+        "source_sight": 0,
+        "trigger_range": 40,
+        "effective_range": 40,
+        "fog_radius": 40,
+        "enabled": true
+      },
+      "max_weapon_range": 40,
+      "target_max_range": 40,
+      "is_bomber": false,
+      "ship_type_letter": 1,
+      "front_offset": 1.65,
+      "combat_window_seconds": 4,
+      "firepower": 20,
+      "turrets": [
+        {
+          "slot": 0,
+          "weapon_type": 7,
+          "projectile_type": 1,
+          "weapon_sound_type": 0,
+          "mount_offset": [
+            0,
+            1
+          ],
+          "initial_rotation_degrees": 0,
+          "rotation_rate": 288,
+          "range": 40,
+          "power": 20,
+          "rate_of_fire": 2,
+          "projectile_value": 1,
+          "projectile_speed": 100,
+          "fire_pattern": {
+            "kind": "single"
+          },
+          "aim_at_front_of_ship": true,
+          "range_collider": {
+            "offset": [
+              0,
+              0.15
+            ],
+            "radius": 40,
+            "layer": 17,
+            "enabled": true
+          }
+        }
+      ],
+      "user_controlled": false,
+      "persistent_fleet": false
+    },
+    {
+      "entity_id": 1000008,
+      "ship_type": 15,
+      "side": 1,
+      "position": [
+        -24.735710000000005,
+        -17.46083
+      ],
+      "rotation_degrees": 0,
+      "base_speed": 18,
+      "height": 4,
+      "size_class": 1,
+      "health": 100,
+      "max_health": 100,
+      "original_health": 100,
+      "max_tsv": 5,
+      "formation_offset": [
+        40.87502,
+        2
+      ],
+      "path_clearance": 2,
+      "sight": {
+        "source_sight": 0,
+        "trigger_range": 40,
+        "effective_range": 40,
+        "fog_radius": 40,
+        "enabled": true
+      },
+      "max_weapon_range": 40,
+      "target_max_range": 40,
+      "is_bomber": false,
+      "ship_type_letter": 1,
+      "front_offset": 1.65,
+      "combat_window_seconds": 4,
+      "firepower": 20,
+      "turrets": [
+        {
+          "slot": 0,
+          "weapon_type": 7,
+          "projectile_type": 1,
+          "weapon_sound_type": 0,
+          "mount_offset": [
+            0,
+            1
+          ],
+          "initial_rotation_degrees": 0,
+          "rotation_rate": 288,
+          "range": 40,
+          "power": 20,
+          "rate_of_fire": 2,
+          "projectile_value": 1,
+          "projectile_speed": 100,
+          "fire_pattern": {
+            "kind": "single"
+          },
+          "aim_at_front_of_ship": true,
+          "range_collider": {
+            "offset": [
+              0,
+              0.15
+            ],
+            "radius": 40,
+            "layer": 17,
+            "enabled": true
+          }
+        }
+      ],
+      "user_controlled": false,
+      "persistent_fleet": false
+    },
+    {
+      "entity_id": 1000009,
+      "ship_type": 15,
+      "side": 1,
+      "position": [
+        -40.48574000000001,
+        -17.46083
+      ],
+      "rotation_degrees": 0,
+      "base_speed": 18,
+      "height": 4,
+      "size_class": 1,
+      "health": 100,
+      "max_health": 100,
+      "original_health": 100,
+      "max_tsv": 5,
+      "formation_offset": [
+        25.12499,
+        2
+      ],
+      "path_clearance": 2,
+      "sight": {
+        "source_sight": 0,
+        "trigger_range": 40,
+        "effective_range": 40,
+        "fog_radius": 40,
+        "enabled": true
+      },
+      "max_weapon_range": 40,
+      "target_max_range": 40,
+      "is_bomber": false,
+      "ship_type_letter": 1,
+      "front_offset": 1.65,
+      "combat_window_seconds": 4,
+      "firepower": 20,
+      "turrets": [
+        {
+          "slot": 0,
+          "weapon_type": 7,
+          "projectile_type": 1,
+          "weapon_sound_type": 0,
+          "mount_offset": [
+            0,
+            1
+          ],
+          "initial_rotation_degrees": 0,
+          "rotation_rate": 288,
+          "range": 40,
+          "power": 20,
+          "rate_of_fire": 2,
+          "projectile_value": 1,
+          "projectile_speed": 100,
+          "fire_pattern": {
+            "kind": "single"
+          },
+          "aim_at_front_of_ship": true,
+          "range_collider": {
+            "offset": [
+              0,
+              0.15
+            ],
+            "radius": 40,
+            "layer": 17,
+            "enabled": true
+          }
+        }
+      ],
+      "user_controlled": false,
+      "persistent_fleet": false
+    },
+    {
+      "entity_id": 1000010,
+      "ship_type": 15,
+      "side": 1,
+      "position": [
+        -8.985710000000005,
+        -17.46083
+      ],
+      "rotation_degrees": 0,
+      "base_speed": 18,
+      "height": 4,
+      "size_class": 1,
+      "health": 100,
+      "max_health": 100,
+      "original_health": 100,
+      "max_tsv": 5,
+      "formation_offset": [
+        56.62502,
+        2
+      ],
+      "path_clearance": 2,
+      "sight": {
+        "source_sight": 0,
+        "trigger_range": 40,
+        "effective_range": 40,
+        "fog_radius": 40,
+        "enabled": true
+      },
+      "max_weapon_range": 40,
+      "target_max_range": 40,
+      "is_bomber": false,
+      "ship_type_letter": 1,
+      "front_offset": 1.65,
+      "combat_window_seconds": 4,
+      "firepower": 20,
+      "turrets": [
+        {
+          "slot": 0,
+          "weapon_type": 7,
+          "projectile_type": 1,
+          "weapon_sound_type": 0,
+          "mount_offset": [
+            0,
+            1
+          ],
+          "initial_rotation_degrees": 0,
+          "rotation_rate": 288,
+          "range": 40,
+          "power": 20,
+          "rate_of_fire": 2,
+          "projectile_value": 1,
+          "projectile_speed": 100,
+          "fire_pattern": {
+            "kind": "single"
+          },
+          "aim_at_front_of_ship": true,
+          "range_collider": {
+            "offset": [
+              0,
+              0.15
+            ],
+            "radius": 40,
+            "layer": 17,
+            "enabled": true
+          }
+        }
+      ],
+      "user_controlled": false,
+      "persistent_fleet": false
+    },
+    {
+      "entity_id": 1000011,
+      "ship_type": 15,
+      "side": 1,
+      "position": [
+        -56.235738000000005,
+        -17.46083
+      ],
+      "rotation_degrees": 0,
+      "base_speed": 18,
+      "height": 4,
+      "size_class": 1,
+      "health": 100,
+      "max_health": 100,
+      "original_health": 100,
+      "max_tsv": 5,
+      "formation_offset": [
+        9.374992,
+        2
+      ],
+      "path_clearance": 2,
+      "sight": {
+        "source_sight": 0,
+        "trigger_range": 40,
+        "effective_range": 40,
+        "fog_radius": 40,
+        "enabled": true
+      },
+      "max_weapon_range": 40,
+      "target_max_range": 40,
+      "is_bomber": false,
+      "ship_type_letter": 1,
+      "front_offset": 1.65,
+      "combat_window_seconds": 4,
+      "firepower": 20,
+      "turrets": [
+        {
+          "slot": 0,
+          "weapon_type": 7,
+          "projectile_type": 1,
+          "weapon_sound_type": 0,
+          "mount_offset": [
+            0,
+            1
+          ],
+          "initial_rotation_degrees": 0,
+          "rotation_rate": 288,
+          "range": 40,
+          "power": 20,
+          "rate_of_fire": 2,
+          "projectile_value": 1,
+          "projectile_speed": 100,
+          "fire_pattern": {
+            "kind": "single"
+          },
+          "aim_at_front_of_ship": true,
+          "range_collider": {
+            "offset": [
+              0,
+              0.15
+            ],
+            "radius": 40,
+            "layer": 17,
+            "enabled": true
+          }
+        }
+      ],
+      "user_controlled": false,
+      "persistent_fleet": false
+    },
+    {
+      "entity_id": 1000012,
+      "ship_type": 15,
+      "side": 1,
+      "position": [
+        -24.735710000000005,
+        -33.21082
+      ],
+      "rotation_degrees": 0,
+      "base_speed": 18,
+      "height": 4,
+      "size_class": 1,
+      "health": 100,
+      "max_health": 100,
+      "original_health": 100,
+      "max_tsv": 5,
+      "formation_offset": [
+        40.87502,
+        -13.74999
+      ],
+      "path_clearance": 2,
+      "sight": {
+        "source_sight": 0,
+        "trigger_range": 40,
+        "effective_range": 40,
+        "fog_radius": 40,
+        "enabled": true
+      },
+      "max_weapon_range": 40,
+      "target_max_range": 40,
+      "is_bomber": false,
+      "ship_type_letter": 1,
+      "front_offset": 1.65,
+      "combat_window_seconds": 4,
+      "firepower": 20,
+      "turrets": [
+        {
+          "slot": 0,
+          "weapon_type": 7,
+          "projectile_type": 1,
+          "weapon_sound_type": 0,
+          "mount_offset": [
+            0,
+            1
+          ],
+          "initial_rotation_degrees": 0,
+          "rotation_rate": 288,
+          "range": 40,
+          "power": 20,
+          "rate_of_fire": 2,
+          "projectile_value": 1,
+          "projectile_speed": 100,
+          "fire_pattern": {
+            "kind": "single"
+          },
+          "aim_at_front_of_ship": true,
+          "range_collider": {
+            "offset": [
+              0,
+              0.15
+            ],
+            "radius": 40,
+            "layer": 17,
+            "enabled": true
+          }
+        }
+      ],
+      "user_controlled": false,
+      "persistent_fleet": false
+    },
+    {
+      "entity_id": 1000013,
+      "ship_type": 15,
+      "side": 1,
+      "position": [
+        -40.48574000000001,
+        -33.21082
+      ],
+      "rotation_degrees": 0,
+      "base_speed": 18,
+      "height": 4,
+      "size_class": 1,
+      "health": 100,
+      "max_health": 100,
+      "original_health": 100,
+      "max_tsv": 5,
+      "formation_offset": [
+        25.12499,
+        -13.74999
+      ],
+      "path_clearance": 2,
+      "sight": {
+        "source_sight": 0,
+        "trigger_range": 40,
+        "effective_range": 40,
+        "fog_radius": 40,
+        "enabled": true
+      },
+      "max_weapon_range": 40,
+      "target_max_range": 40,
+      "is_bomber": false,
+      "ship_type_letter": 1,
+      "front_offset": 1.65,
+      "combat_window_seconds": 4,
+      "firepower": 20,
+      "turrets": [
+        {
+          "slot": 0,
+          "weapon_type": 7,
+          "projectile_type": 1,
+          "weapon_sound_type": 0,
+          "mount_offset": [
+            0,
+            1
+          ],
+          "initial_rotation_degrees": 0,
+          "rotation_rate": 288,
+          "range": 40,
+          "power": 20,
+          "rate_of_fire": 2,
+          "projectile_value": 1,
+          "projectile_speed": 100,
+          "fire_pattern": {
+            "kind": "single"
+          },
+          "aim_at_front_of_ship": true,
+          "range_collider": {
+            "offset": [
+              0,
+              0.15
+            ],
+            "radius": 40,
+            "layer": 17,
+            "enabled": true
+          }
+        }
+      ],
+      "user_controlled": false,
+      "persistent_fleet": false
+    },
+    {
+      "entity_id": 1000014,
+      "ship_type": 21,
+      "side": 1,
+      "position": [
+        -24.73572,
+        -1.7108349999999994
+      ],
+      "rotation_degrees": 0,
+      "base_speed": 15,
+      "height": 6,
+      "size_class": 1.5,
+      "health": 400,
+      "max_health": 400,
+      "original_health": 400,
+      "max_tsv": 16,
+      "formation_offset": [
+        33,
+        9.874995
+      ],
+      "path_clearance": 2,
+      "sight": {
+        "source_sight": 0,
+        "trigger_range": 40,
+        "effective_range": 40,
+        "fog_radius": 40,
+        "enabled": true
+      },
+      "max_weapon_range": 40,
+      "target_max_range": 40,
+      "is_bomber": false,
+      "ship_type_letter": 5,
+      "front_offset": 2,
+      "combat_window_seconds": 4.5,
+      "firepower": 64,
+      "turrets": [
+        {
+          "slot": 0,
+          "weapon_type": 7,
+          "projectile_type": 2,
+          "weapon_sound_type": 1,
+          "mount_offset": [
+            0,
+            1.2
+          ],
+          "initial_rotation_degrees": 0,
+          "rotation_rate": 240,
+          "range": 40,
+          "power": 80,
+          "rate_of_fire": 2.5,
+          "projectile_value": 1,
+          "projectile_speed": 100,
+          "fire_pattern": {
+            "kind": "single"
+          },
+          "aim_at_front_of_ship": true,
+          "range_collider": {
+            "offset": [
+              0,
+              0.15
+            ],
+            "radius": 40,
+            "layer": 17,
+            "enabled": true
+          }
+        }
+      ],
+      "user_controlled": false,
+      "persistent_fleet": false
+    },
+    {
+      "entity_id": 1000015,
+      "ship_type": 21,
+      "side": 1,
+      "position": [
+        -40.48572,
+        -1.7108349999999994
+      ],
+      "rotation_degrees": 0,
+      "base_speed": 15,
+      "height": 6,
+      "size_class": 1.5,
+      "health": 400,
+      "max_health": 400,
+      "original_health": 400,
+      "max_tsv": 16,
+      "formation_offset": [
+        17.25,
+        9.874995
+      ],
+      "path_clearance": 2,
+      "sight": {
+        "source_sight": 0,
+        "trigger_range": 40,
+        "effective_range": 40,
+        "fog_radius": 40,
+        "enabled": true
+      },
+      "max_weapon_range": 40,
+      "target_max_range": 40,
+      "is_bomber": false,
+      "ship_type_letter": 5,
+      "front_offset": 2,
+      "combat_window_seconds": 4.5,
+      "firepower": 64,
+      "turrets": [
+        {
+          "slot": 0,
+          "weapon_type": 7,
+          "projectile_type": 2,
+          "weapon_sound_type": 1,
+          "mount_offset": [
+            0,
+            1.2
+          ],
+          "initial_rotation_degrees": 0,
+          "rotation_rate": 240,
+          "range": 40,
+          "power": 80,
+          "rate_of_fire": 2.5,
+          "projectile_value": 1,
+          "projectile_speed": 100,
+          "fire_pattern": {
+            "kind": "single"
+          },
+          "aim_at_front_of_ship": true,
+          "range_collider": {
+            "offset": [
+              0,
+              0.15
+            ],
+            "radius": 40,
+            "layer": 17,
+            "enabled": true
+          }
+        }
+      ],
+      "user_controlled": false,
+      "persistent_fleet": false
+    },
+    {
+      "entity_id": 1000016,
+      "ship_type": 21,
+      "side": 1,
+      "position": [
+        -8.98572,
+        -1.7108349999999994
+      ],
+      "rotation_degrees": 0,
+      "base_speed": 15,
+      "height": 6,
+      "size_class": 1.5,
+      "health": 400,
+      "max_health": 400,
+      "original_health": 400,
+      "max_tsv": 16,
+      "formation_offset": [
+        48.75,
+        9.874995
+      ],
+      "path_clearance": 2,
+      "sight": {
+        "source_sight": 0,
+        "trigger_range": 40,
+        "effective_range": 40,
+        "fog_radius": 40,
+        "enabled": true
+      },
+      "max_weapon_range": 40,
+      "target_max_range": 40,
+      "is_bomber": false,
+      "ship_type_letter": 5,
+      "front_offset": 2,
+      "combat_window_seconds": 4.5,
+      "firepower": 64,
+      "turrets": [
+        {
+          "slot": 0,
+          "weapon_type": 7,
+          "projectile_type": 2,
+          "weapon_sound_type": 1,
+          "mount_offset": [
+            0,
+            1.2
+          ],
+          "initial_rotation_degrees": 0,
+          "rotation_rate": 240,
+          "range": 40,
+          "power": 80,
+          "rate_of_fire": 2.5,
+          "projectile_value": 1,
+          "projectile_speed": 100,
+          "fire_pattern": {
+            "kind": "single"
+          },
+          "aim_at_front_of_ship": true,
+          "range_collider": {
+            "offset": [
+              0,
+              0.15
+            ],
+            "radius": 40,
+            "layer": 17,
+            "enabled": true
+          }
+        }
+      ],
+      "user_controlled": false,
+      "persistent_fleet": false
+    },
+    {
+      "entity_id": 1000017,
+      "ship_type": 21,
+      "side": 1,
+      "position": [
+        -24.73572,
+        -17.460826
+      ],
+      "rotation_degrees": 0,
+      "base_speed": 15,
+      "height": 6,
+      "size_class": 1.5,
+      "health": 400,
+      "max_health": 400,
+      "original_health": 400,
+      "max_tsv": 16,
+      "formation_offset": [
+        33,
+        -5.874996
+      ],
+      "path_clearance": 2,
+      "sight": {
+        "source_sight": 0,
+        "trigger_range": 40,
+        "effective_range": 40,
+        "fog_radius": 40,
+        "enabled": true
+      },
+      "max_weapon_range": 40,
+      "target_max_range": 40,
+      "is_bomber": false,
+      "ship_type_letter": 5,
+      "front_offset": 2,
+      "combat_window_seconds": 4.5,
+      "firepower": 64,
+      "turrets": [
+        {
+          "slot": 0,
+          "weapon_type": 7,
+          "projectile_type": 2,
+          "weapon_sound_type": 1,
+          "mount_offset": [
+            0,
+            1.2
+          ],
+          "initial_rotation_degrees": 0,
+          "rotation_rate": 240,
+          "range": 40,
+          "power": 80,
+          "rate_of_fire": 2.5,
+          "projectile_value": 1,
+          "projectile_speed": 100,
+          "fire_pattern": {
+            "kind": "single"
+          },
+          "aim_at_front_of_ship": true,
+          "range_collider": {
+            "offset": [
+              0,
+              0.15
+            ],
+            "radius": 40,
+            "layer": 17,
+            "enabled": true
+          }
+        }
+      ],
+      "user_controlled": false,
+      "persistent_fleet": false
+    },
+    {
+      "entity_id": 1000018,
+      "ship_type": 21,
+      "side": 1,
+      "position": [
+        -40.48572,
+        -17.460826
+      ],
+      "rotation_degrees": 0,
+      "base_speed": 15,
+      "height": 6,
+      "size_class": 1.5,
+      "health": 400,
+      "max_health": 400,
+      "original_health": 400,
+      "max_tsv": 16,
+      "formation_offset": [
+        17.25,
+        -5.874996
+      ],
+      "path_clearance": 2,
+      "sight": {
+        "source_sight": 0,
+        "trigger_range": 40,
+        "effective_range": 40,
+        "fog_radius": 40,
+        "enabled": true
+      },
+      "max_weapon_range": 40,
+      "target_max_range": 40,
+      "is_bomber": false,
+      "ship_type_letter": 5,
+      "front_offset": 2,
+      "combat_window_seconds": 4.5,
+      "firepower": 64,
+      "turrets": [
+        {
+          "slot": 0,
+          "weapon_type": 7,
+          "projectile_type": 2,
+          "weapon_sound_type": 1,
+          "mount_offset": [
+            0,
+            1.2
+          ],
+          "initial_rotation_degrees": 0,
+          "rotation_rate": 240,
+          "range": 40,
+          "power": 80,
+          "rate_of_fire": 2.5,
+          "projectile_value": 1,
+          "projectile_speed": 100,
+          "fire_pattern": {
+            "kind": "single"
+          },
+          "aim_at_front_of_ship": true,
+          "range_collider": {
+            "offset": [
+              0,
+              0.15
+            ],
+            "radius": 40,
+            "layer": 17,
+            "enabled": true
+          }
+        }
+      ],
+      "user_controlled": false,
+      "persistent_fleet": false
+    },
+    {
+      "entity_id": 1000019,
+      "ship_type": 21,
+      "side": 1,
+      "position": [
+        -8.98572,
+        -17.460826
+      ],
+      "rotation_degrees": 0,
+      "base_speed": 15,
+      "height": 6,
+      "size_class": 1.5,
+      "health": 400,
+      "max_health": 400,
+      "original_health": 400,
+      "max_tsv": 16,
+      "formation_offset": [
+        48.75,
+        -5.874996
+      ],
+      "path_clearance": 2,
+      "sight": {
+        "source_sight": 0,
+        "trigger_range": 40,
+        "effective_range": 40,
+        "fog_radius": 40,
+        "enabled": true
+      },
+      "max_weapon_range": 40,
+      "target_max_range": 40,
+      "is_bomber": false,
+      "ship_type_letter": 5,
+      "front_offset": 2,
+      "combat_window_seconds": 4.5,
+      "firepower": 64,
+      "turrets": [
+        {
+          "slot": 0,
+          "weapon_type": 7,
+          "projectile_type": 2,
+          "weapon_sound_type": 1,
+          "mount_offset": [
+            0,
+            1.2
+          ],
+          "initial_rotation_degrees": 0,
+          "rotation_rate": 240,
+          "range": 40,
+          "power": 80,
+          "rate_of_fire": 2.5,
+          "projectile_value": 1,
+          "projectile_speed": 100,
+          "fire_pattern": {
+            "kind": "single"
+          },
+          "aim_at_front_of_ship": true,
+          "range_collider": {
+            "offset": [
+              0,
+              0.15
+            ],
+            "radius": 40,
+            "layer": 17,
+            "enabled": true
+          }
+        }
+      ],
+      "user_controlled": false,
+      "persistent_fleet": false
+    },
+    {
+      "entity_id": 1000020,
+      "ship_type": 22,
+      "side": 1,
+      "position": [
+        -24.73572,
+        -1.7108349999999994
+      ],
+      "rotation_degrees": 0,
+      "base_speed": 19.5,
+      "height": 4,
+      "size_class": 1,
+      "health": 200,
+      "max_health": 200,
+      "original_health": 200,
+      "max_tsv": 11,
+      "formation_offset": [
+        40.875,
+        9.874995
+      ],
+      "path_clearance": 2,
+      "sight": {
+        "source_sight": 40,
+        "trigger_range": 40,
+        "effective_range": 40,
+        "fog_radius": 40,
+        "enabled": true
+      },
+      "max_weapon_range": 0,
+      "target_max_range": 0,
+      "is_bomber": true,
+      "ship_type_letter": 11,
+      "front_offset": 1.45,
+      "combat_window_seconds": 2,
+      "special": {
+        "kind": "yellow_jacket",
+        "power": 200
+      },
+      "special_weapon": {
+        "weapon_id": 1008192,
+        "slot": 0,
+        "power": 200,
+        "mount_offset": [
+          0,
+          0
+        ],
+        "linecast_offset": [
+          0,
+          0
+        ],
+        "observation": {
+          "range": 0,
+          "rate_of_fire": 0,
+          "rotation_rate": 0,
+          "projectile_value": 1,
+          "has_target_ship": false
+        },
+        "proximity": {
+          "offset": [
+            0,
+            0
+          ],
+          "radius": 40,
+          "layer": 28,
+          "enabled": true
+        }
+      },
+      "firepower": 40,
+      "turrets": [],
+      "user_controlled": false,
+      "persistent_fleet": false
+    },
+    {
+      "entity_id": 1000021,
+      "ship_type": 22,
+      "side": 1,
+      "position": [
+        -40.48572,
+        -1.7108349999999994
+      ],
+      "rotation_degrees": 0,
+      "base_speed": 19.5,
+      "height": 4,
+      "size_class": 1,
+      "health": 200,
+      "max_health": 200,
+      "original_health": 200,
+      "max_tsv": 11,
+      "formation_offset": [
+        25.125,
+        9.874995
+      ],
+      "path_clearance": 2,
+      "sight": {
+        "source_sight": 40,
+        "trigger_range": 40,
+        "effective_range": 40,
+        "fog_radius": 40,
+        "enabled": true
+      },
+      "max_weapon_range": 0,
+      "target_max_range": 0,
+      "is_bomber": true,
+      "ship_type_letter": 11,
+      "front_offset": 1.45,
+      "combat_window_seconds": 2,
+      "special": {
+        "kind": "yellow_jacket",
+        "power": 200
+      },
+      "special_weapon": {
+        "weapon_id": 1008193,
+        "slot": 0,
+        "power": 200,
+        "mount_offset": [
+          0,
+          0
+        ],
+        "linecast_offset": [
+          0,
+          0
+        ],
+        "observation": {
+          "range": 0,
+          "rate_of_fire": 0,
+          "rotation_rate": 0,
+          "projectile_value": 1,
+          "has_target_ship": false
+        },
+        "proximity": {
+          "offset": [
+            0,
+            0
+          ],
+          "radius": 40,
+          "layer": 28,
+          "enabled": true
+        }
+      },
+      "firepower": 40,
+      "turrets": [],
+      "user_controlled": false,
+      "persistent_fleet": false
+    },
+    {
+      "entity_id": 1000022,
+      "ship_type": 22,
+      "side": 1,
+      "position": [
+        -24.73572,
+        -17.460826
+      ],
+      "rotation_degrees": 0,
+      "base_speed": 19.5,
+      "height": 4,
+      "size_class": 1,
+      "health": 200,
+      "max_health": 200,
+      "original_health": 200,
+      "max_tsv": 11,
+      "formation_offset": [
+        40.875,
+        -5.874996
+      ],
+      "path_clearance": 2,
+      "sight": {
+        "source_sight": 40,
+        "trigger_range": 40,
+        "effective_range": 40,
+        "fog_radius": 40,
+        "enabled": true
+      },
+      "max_weapon_range": 0,
+      "target_max_range": 0,
+      "is_bomber": true,
+      "ship_type_letter": 11,
+      "front_offset": 1.45,
+      "combat_window_seconds": 2,
+      "special": {
+        "kind": "yellow_jacket",
+        "power": 200
+      },
+      "special_weapon": {
+        "weapon_id": 1008194,
+        "slot": 0,
+        "power": 200,
+        "mount_offset": [
+          0,
+          0
+        ],
+        "linecast_offset": [
+          0,
+          0
+        ],
+        "observation": {
+          "range": 0,
+          "rate_of_fire": 0,
+          "rotation_rate": 0,
+          "projectile_value": 1,
+          "has_target_ship": false
+        },
+        "proximity": {
+          "offset": [
+            0,
+            0
+          ],
+          "radius": 40,
+          "layer": 28,
+          "enabled": true
+        }
+      },
+      "firepower": 40,
+      "turrets": [],
+      "user_controlled": false,
+      "persistent_fleet": false
+    },
+    {
+      "entity_id": 1000023,
+      "ship_type": 22,
+      "side": 1,
+      "position": [
+        -40.48572,
+        -17.460826
+      ],
+      "rotation_degrees": 0,
+      "base_speed": 19.5,
+      "height": 4,
+      "size_class": 1,
+      "health": 200,
+      "max_health": 200,
+      "original_health": 200,
+      "max_tsv": 11,
+      "formation_offset": [
+        25.125,
+        -5.874996
+      ],
+      "path_clearance": 2,
+      "sight": {
+        "source_sight": 40,
+        "trigger_range": 40,
+        "effective_range": 40,
+        "fog_radius": 40,
+        "enabled": true
+      },
+      "max_weapon_range": 0,
+      "target_max_range": 0,
+      "is_bomber": true,
+      "ship_type_letter": 11,
+      "front_offset": 1.45,
+      "combat_window_seconds": 2,
+      "special": {
+        "kind": "yellow_jacket",
+        "power": 200
+      },
+      "special_weapon": {
+        "weapon_id": 1008195,
+        "slot": 0,
+        "power": 200,
+        "mount_offset": [
+          0,
+          0
+        ],
+        "linecast_offset": [
+          0,
+          0
+        ],
+        "observation": {
+          "range": 0,
+          "rate_of_fire": 0,
+          "rotation_rate": 0,
+          "projectile_value": 1,
+          "has_target_ship": false
+        },
+        "proximity": {
+          "offset": [
+            0,
+            0
+          ],
+          "radius": 40,
+          "layer": 28,
+          "enabled": true
+        }
+      },
+      "firepower": 40,
+      "turrets": [],
+      "user_controlled": false,
+      "persistent_fleet": false
+    },
+    {
+      "entity_id": 1002048,
+      "ship_type": 0,
+      "side": 2,
+      "position": [
+        27.4,
+        -236.6
+      ],
+      "rotation_degrees": 0,
+      "base_speed": 3.5,
+      "height": 9,
+      "size_class": 4,
+      "health": 2800,
+      "max_health": 2800,
+      "original_health": 2800,
+      "max_tsv": 95,
+      "formation_offset": [
+        0.0,
+        0.0
+      ],
+      "path_clearance": 3,
+      "sight": {
+        "source_sight": 40,
+        "trigger_range": 40,
+        "effective_range": 40,
+        "fog_radius": 40,
+        "enabled": true
+      },
+      "max_weapon_range": 80,
+      "target_max_range": 80,
+      "is_bomber": false,
+      "ship_type_letter": 19,
+      "front_offset": 4.15,
+      "combat_window_seconds": 2,
+      "special": {
+        "kind": "barge",
+        "power": 300,
+        "can_override_bounds": false
+      },
+      "special_weapon": {
+        "weapon_id": 1010240,
+        "slot": 0,
+        "power": 300,
+        "mount_offset": [
+          0,
+          0
+        ],
+        "linecast_offset": [
+          0,
+          0
+        ],
+        "observation": {
+          "range": 80,
+          "rate_of_fire": 0,
+          "rotation_rate": 0,
+          "projectile_value": 0.5,
+          "has_target_ship": false
+        },
+        "charge_range": {
+          "offset": [
+            0,
+            0
+          ],
+          "radius": 80,
+          "layer": 16,
+          "enabled": true
+        }
+      },
+      "firepower": 100,
+      "turrets": [],
+      "persistent_fleet": true,
+      "user_controlled": true,
+      "fleet_ship_id": 1002048
+    },
+    {
+      "entity_id": 1002061,
+      "ship_type": 7,
+      "side": 2,
+      "position": [
+        27.4,
+        -212.6
+      ],
+      "rotation_degrees": 0,
+      "base_speed": 9,
+      "height": 10.5,
+      "size_class": 2,
+      "health": 550,
+      "max_health": 550,
+      "original_health": 550,
+      "max_tsv": 42,
+      "formation_offset": [
+        0.0,
+        0.0
+      ],
+      "path_clearance": 2,
+      "sight": {
+        "source_sight": 0,
+        "trigger_range": 80,
+        "effective_range": 80,
+        "fog_radius": 80,
+        "enabled": true
+      },
+      "max_weapon_range": 80,
+      "target_max_range": 80,
+      "is_bomber": false,
+      "ship_type_letter": 2,
+      "front_offset": 4.9,
+      "combat_window_seconds": 4,
+      "firepower": 500,
+      "turrets": [
+        {
+          "slot": 0,
+          "weapon_type": 2,
+          "projectile_type": 7,
+          "weapon_sound_type": 7,
+          "mount_offset": [
+            0,
+            2.35
+          ],
+          "initial_rotation_degrees": 0,
+          "rotation_rate": 150,
+          "range": 80,
+          "power": 125,
+          "rate_of_fire": 2,
+          "projectile_value": 1,
+          "projectile_speed": 100,
+          "fire_pattern": {
+            "kind": "single"
+          },
+          "aim_at_front_of_ship": true,
+          "range_collider": {
+            "offset": [
+              0,
+              0
+            ],
+            "radius": 80,
+            "layer": 16,
+            "enabled": true
+          }
+        }
+      ],
+      "persistent_fleet": true,
+      "user_controlled": true,
+      "fleet_ship_id": 1002061
+    },
+    {
+      "entity_id": 1002072,
+      "ship_type": 12,
+      "side": 2,
+      "position": [
+        27.4,
+        -188.6
+      ],
+      "rotation_degrees": 0,
+      "base_speed": 12,
+      "height": 6,
+      "size_class": 1.5,
+      "health": 375,
+      "max_health": 375,
+      "original_health": 375,
+      "max_tsv": 35,
+      "formation_offset": [
+        0.0,
+        0.0
+      ],
+      "path_clearance": 2,
+      "sight": {
+        "source_sight": 0,
+        "trigger_range": 40,
+        "effective_range": 40,
+        "fog_radius": 40,
+        "enabled": true
+      },
+      "max_weapon_range": 40,
+      "target_max_range": 40,
+      "is_bomber": false,
+      "ship_type_letter": 13,
+      "front_offset": 2.65,
+      "combat_window_seconds": 4,
+      "firepower": 320,
+      "turrets": [
+        {
+          "slot": 0,
+          "weapon_type": 5,
+          "projectile_type": 5,
+          "weapon_sound_type": 8,
+          "mount_offset": [
+            -2,
+            -0.885
+          ],
+          "initial_rotation_degrees": 0,
+          "rotation_rate": 180,
+          "range": 40,
+          "power": 80,
+          "rate_of_fire": 2,
+          "projectile_value": 2,
+          "projectile_speed": 60,
+          "fire_pattern": {
+            "kind": "single"
+          },
+          "aim_at_front_of_ship": true,
+          "range_collider": {
+            "offset": [
+              0,
+              0
+            ],
+            "radius": 33,
+            "layer": 16,
+            "enabled": true
+          }
+        },
+        {
+          "slot": 1,
+          "weapon_type": 5,
+          "projectile_type": 5,
+          "weapon_sound_type": 8,
+          "mount_offset": [
+            2,
+            -0.885
+          ],
+          "initial_rotation_degrees": 0,
+          "rotation_rate": 180,
+          "range": 40,
+          "power": 80,
+          "rate_of_fire": 2,
+          "projectile_value": 2,
+          "projectile_speed": 60,
+          "fire_pattern": {
+            "kind": "single"
+          },
+          "aim_at_front_of_ship": true,
+          "range_collider": {
+            "offset": [
+              0,
+              0
+            ],
+            "radius": 33,
+            "layer": 16,
+            "enabled": true
+          }
+        }
+      ],
+      "persistent_fleet": true,
+      "user_controlled": true,
+      "fleet_ship_id": 1002072
+    }
+  ],
+  "squads": [
+    {
+      "item_id": 1004096,
+      "side": 1,
+      "members": [
+        1000000
+      ],
+      "shooting_strategy_id": 1,
+      "user_controlled": false,
+      "can_accept_input": false,
+      "cease_fire": false
+    },
+    {
+      "item_id": 1004097,
+      "side": 1,
+      "members": [
+        1000001
+      ],
+      "shooting_strategy_id": 1,
+      "user_controlled": false,
+      "can_accept_input": false,
+      "cease_fire": false
+    },
+    {
+      "item_id": 1004098,
+      "side": 1,
+      "members": [
+        1000002
+      ],
+      "shooting_strategy_id": 1,
+      "user_controlled": false,
+      "can_accept_input": false,
+      "cease_fire": false
+    },
+    {
+      "item_id": 1004099,
+      "side": 1,
+      "members": [
+        1000003
+      ],
+      "shooting_strategy_id": 1,
+      "user_controlled": false,
+      "can_accept_input": false,
+      "cease_fire": false
+    },
+    {
+      "item_id": 1004100,
+      "side": 1,
+      "members": [
+        1000004,
+        1000005,
+        1000006,
+        1000007,
+        1000008,
+        1000009,
+        1000010,
+        1000011,
+        1000012,
+        1000013
+      ],
+      "shooting_strategy_id": 1,
+      "user_controlled": false,
+      "can_accept_input": false,
+      "cease_fire": false
+    },
+    {
+      "item_id": 1004101,
+      "side": 1,
+      "members": [
+        1000014,
+        1000015,
+        1000016,
+        1000017,
+        1000018,
+        1000019
+      ],
+      "shooting_strategy_id": 1,
+      "user_controlled": false,
+      "can_accept_input": false,
+      "cease_fire": false
+    },
+    {
+      "item_id": 1004102,
+      "side": 1,
+      "members": [
+        1000020,
+        1000021,
+        1000022,
+        1000023
+      ],
+      "shooting_strategy_id": 1,
+      "user_controlled": false,
+      "can_accept_input": false,
+      "cease_fire": false
+    },
+    {
+      "item_id": 1006144,
+      "side": 2,
+      "members": [
+        1002048
+      ],
+      "shooting_strategy_id": 1,
+      "user_controlled": true,
+      "can_accept_input": true,
+      "command_bans": [],
+      "hotkey_number": 1,
+      "original_squad_count": 3
+    },
+    {
+      "item_id": 1006145,
+      "side": 2,
+      "members": [
+        1002061
+      ],
+      "shooting_strategy_id": 1,
+      "user_controlled": true,
+      "can_accept_input": true,
+      "command_bans": [],
+      "hotkey_number": 2,
+      "original_squad_count": 3
+    },
+    {
+      "item_id": 1006146,
+      "side": 2,
+      "members": [
+        1002072
+      ],
+      "shooting_strategy_id": 1,
+      "user_controlled": true,
+      "can_accept_input": true,
+      "command_bans": [],
+      "hotkey_number": 3,
+      "original_squad_count": 3
+    }
+  ],
+  "layout": {
+    "add_static_boxes": [
+      {
+        "entity_id": 1010241,
+        "prefab_name": "_Obstacle",
+        "position": [
+          -179,
+          -45
+        ],
+        "rotation_degrees": 0.0,
+        "local_corners": [
+          [
+            -30.0,
+            -45.0
+          ],
+          [
+            30.0,
+            -45.0
+          ],
+          [
+            30.0,
+            45.0
+          ],
+          [
+            -30.0,
+            45.0
+          ]
+        ]
+      },
+      {
+        "entity_id": 1010242,
+        "prefab_name": "_Obstacle",
+        "position": [
+          155,
+          -40
+        ],
+        "rotation_degrees": 0.0,
+        "local_corners": [
+          [
+            -57.5,
+            -27.5
+          ],
+          [
+            57.5,
+            -27.5
+          ],
+          [
+            57.5,
+            27.5
+          ],
+          [
+            -57.5,
+            27.5
+          ]
+        ]
+      },
+      {
+        "entity_id": 1010243,
+        "prefab_name": "_Obstacle",
+        "position": [
+          30,
+          50
+        ],
+        "rotation_degrees": 0.0,
+        "local_corners": [
+          [
+            -30.0,
+            -50.0
+          ],
+          [
+            30.0,
+            -50.0
+          ],
+          [
+            30.0,
+            50.0
+          ],
+          [
+            -30.0,
+            50.0
+          ]
+        ]
+      },
+      {
+        "entity_id": 1010244,
+        "prefab_name": "_Obstacle",
+        "position": [
+          -50,
+          -50
+        ],
+        "rotation_degrees": 0.0,
+        "local_corners": [
+          [
+            -52.5,
+            -15.0
+          ],
+          [
+            52.5,
+            -15.0
+          ],
+          [
+            52.5,
+            15.0
+          ],
+          [
+            -52.5,
+            15.0
+          ]
+        ]
+      }
+    ],
+    "add_static_polygons": [],
+    "add_static_circles": [],
+    "add_map_borders": [
+      {
+        "prefab_name": "Top Border",
+        "position": [
+          0,
+          268
+        ],
+        "rotation_degrees": 0,
+        "local_corners": [
+          [
+            -280,
+            -12
+          ],
+          [
+            280,
+            -12
+          ],
+          [
+            280,
+            12
+          ],
+          [
+            -280,
+            12
+          ]
+        ],
+        "kills_ships_on_contact": false,
+        "entity_id": 1002073
+      },
+      {
+        "prefab_name": "Bottom Border Variant",
+        "position": [
+          0,
+          -268
+        ],
+        "rotation_degrees": 0,
+        "local_corners": [
+          [
+            -280,
+            -12
+          ],
+          [
+            280,
+            -12
+          ],
+          [
+            280,
+            12
+          ],
+          [
+            -280,
+            12
+          ]
+        ],
+        "kills_ships_on_contact": false,
+        "entity_id": 1002074
+      },
+      {
+        "prefab_name": "Right Border Variant",
+        "position": [
+          268,
+          0
+        ],
+        "rotation_degrees": 0,
+        "local_corners": [
+          [
+            -12,
+            -280
+          ],
+          [
+            12,
+            -280
+          ],
+          [
+            12,
+            280
+          ],
+          [
+            -12,
+            280
+          ]
+        ],
+        "kills_ships_on_contact": false,
+        "entity_id": 1002075
+      },
+      {
+        "prefab_name": "Left Border Variant",
+        "position": [
+          -268,
+          0
+        ],
+        "rotation_degrees": 0,
+        "local_corners": [
+          [
+            -12,
+            -280
+          ],
+          [
+            12,
+            -280
+          ],
+          [
+            12,
+            280
+          ],
+          [
+            -12,
+            280
+          ]
+        ],
+        "kills_ships_on_contact": false,
+        "entity_id": 1002076
+      }
+    ]
+  },
+  "mining_asteroids": [],
+  "map_objects": [],
+  "fleet_templates": [],
+  "map_background": "pluto",
+  "map_half_extents": [
+    256,
+    256
+  ],
+  "constrain_map_borders": false,
+  "lethal_map_borders": false,
+  "local_player_side": 2,
+  "music_location": "pluto"
+}

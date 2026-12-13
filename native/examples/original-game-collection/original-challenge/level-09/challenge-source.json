@@ -1,0 +1,75 @@
+{
+  "schema_version": 1,
+  "source_level_id": 9,
+  "source_name": "Boss Fight",
+  "source_map_index": 2,
+  "has_pre_level_intro": false,
+  "has_squad_action_box": true,
+  "source_asteroid_option": 0,
+  "source_asteroid_spawn_rates": null,
+  "original_squads": [
+    {
+      "source_id": -4228631526116106,
+      "source_name": "1 Honeybee",
+      "native_item_id": 1004096,
+      "original_fleet_ids": [
+        -4228631526118051
+      ]
+    },
+    {
+      "source_id": -4228631526116110,
+      "source_name": "1 Honeybee",
+      "native_item_id": 1004097,
+      "original_fleet_ids": [
+        -4228631526118055
+      ]
+    },
+    {
+      "source_id": -4228631526116114,
+      "source_name": "1 Honeybee",
+      "native_item_id": 1004098,
+      "original_fleet_ids": [
+        -4228631526118059
+      ]
+    },
+    {
+      "source_id": -4228631526116118,
+      "source_name": "1 Honeybee",
+      "native_item_id": 1004099,
+      "original_fleet_ids": [
+        -4228631526118063
+      ]
+    },
+    {
+      "source_id": -4228631526116122,
+      "source_name": "Two Honeybees",
+      "native_item_id": 1004100,
+      "original_fleet_ids": [
+        -4228631526118067,
+        -4228631526118068
+      ]
+    },
+    {
+      "source_id": -4228631526116128,
+      "source_name": "Two Honeybees",
+      "native_item_id": 1004101,
+      "original_fleet_ids": [
+        -4228631526118073,
+        -4228631526118074
+      ]
+    },
+    {
+      "source_id": -4228631526116134,
+      "source_name": "Boss Squad",
+      "native_item_id": 1004102,
+      "original_fleet_ids": [
+        -4228631526118079,
+        -4228631526118080,
+        -4228631526118081,
+        -4228631526118082,
+        -4228631526118083,
+        -4228631526118084
+      ]
+    }
+  ]
+}

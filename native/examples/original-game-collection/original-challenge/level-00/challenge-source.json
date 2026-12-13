@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "source_level_id": 0,
+  "source_name": "Discovery",
+  "source_map_index": 0,
+  "has_pre_level_intro": false,
+  "has_squad_action_box": true,
+  "source_asteroid_option": 0,
+  "source_asteroid_spawn_rates": null,
+  "original_squads": [
+    {
+      "source_id": -8160437862400023,
+      "source_name": "Squadron #5",
+      "native_item_id": 1004096,
+      "original_fleet_ids": [
+        -8160437862402000
+      ]
+    }
+  ]
+}

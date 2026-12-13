@@ -1,0 +1,102 @@
+{
+  "schema_version": 1,
+  "source_level_id": 5,
+  "source_name": "90s Space Rock",
+  "source_map_index": 1,
+  "has_pre_level_intro": false,
+  "has_squad_action_box": true,
+  "source_asteroid_option": 3,
+  "source_asteroid_spawn_rates": {
+    "minimum": 5,
+    "maximum": 10
+  },
+  "original_squads": [
+    {
+      "source_id": -7427398614123753,
+      "source_name": "1 Honeybee",
+      "native_item_id": 1004096,
+      "original_fleet_ids": [
+        -7427398614125708
+      ]
+    },
+    {
+      "source_id": -7427398614123757,
+      "source_name": "1 Honeybee",
+      "native_item_id": 1004097,
+      "original_fleet_ids": [
+        -7427398614125712
+      ]
+    },
+    {
+      "source_id": -7427398614123761,
+      "source_name": "1 Honeybee",
+      "native_item_id": 1004098,
+      "original_fleet_ids": [
+        -7427398614125716
+      ]
+    },
+    {
+      "source_id": -7427398614123765,
+      "source_name": "1 Honeybee",
+      "native_item_id": 1004099,
+      "original_fleet_ids": [
+        -7427398614125720
+      ]
+    },
+    {
+      "source_id": -7427398614123769,
+      "source_name": "4 Yellow Jackets",
+      "native_item_id": 1004100,
+      "original_fleet_ids": [
+        -7427398614125724,
+        -7427398614125725,
+        -7427398614125726,
+        -7427398614125727
+      ]
+    },
+    {
+      "source_id": -7427398614123779,
+      "source_name": "4 Yellow Jackets",
+      "native_item_id": 1004101,
+      "original_fleet_ids": [
+        -7427398614125734,
+        -7427398614125735,
+        -7427398614125736,
+        -7427398614125737
+      ]
+    },
+    {
+      "source_id": -7427398614123789,
+      "source_name": "2 Leafcutters",
+      "native_item_id": 1004102,
+      "original_fleet_ids": [
+        -7427398614125744,
+        -7427398614125745
+      ]
+    },
+    {
+      "source_id": -7427398614123795,
+      "source_name": "1 Bumblebee",
+      "native_item_id": 1004103,
+      "original_fleet_ids": [
+        -7427398614125750
+      ]
+    },
+    {
+      "source_id": -7427398614123799,
+      "source_name": "1 Bumblebee",
+      "native_item_id": 1004104,
+      "original_fleet_ids": [
+        -7427398614125754
+      ]
+    },
+    {
+      "source_id": -7427398614123803,
+      "source_name": "1 Bumblebee",
+      "native_item_id": 1004105,
+      "original_fleet_ids": [
+        -7427398614125758
+      ]
+    }
+  ]
+}

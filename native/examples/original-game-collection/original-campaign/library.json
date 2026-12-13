@@ -1,0 +1,16 @@
+{
+  "library_schema": 1,
+  "games": [
+    {
+      "id": "original-campaign",
+      "title": "Original Campaign",
+      "kind": "campaign",
+      "config": "campaign.json"
+    }
+  ],
+  "stock_freeplay": {
+    "configuration": "stock-freeplay/configuration.json",
+    "collision_matrix": "stock-freeplay/collision-matrix.json",
+    "starting_settings": "stock-freeplay/starting-settings.json"
+  }
+}

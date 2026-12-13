@@ -1,0 +1,130 @@
+{
+  "schema_version": 1,
+  "source_level_id": 4,
+  "source_name": "Parallel Play",
+  "source_map_index": 1,
+  "has_pre_level_intro": false,
+  "has_squad_action_box": true,
+  "source_asteroid_option": 0,
+  "source_asteroid_spawn_rates": null,
+  "original_squads": [
+    {
+      "source_id": -7127455278039319,
+      "source_name": "1 Honeybee",
+      "native_item_id": 1004096,
+      "original_fleet_ids": [
+        -7127455278041284
+      ]
+    },
+    {
+      "source_id": -7127455278039323,
+      "source_name": "1 Honeybee",
+      "native_item_id": 1004097,
+      "original_fleet_ids": [
+        -7127455278041288
+      ]
+    },
+    {
+      "source_id": -7127455278039327,
+      "source_name": "1 Honeybee",
+      "native_item_id": 1004098,
+      "original_fleet_ids": [
+        -7127455278041292
+      ]
+    },
+    {
+      "source_id": -7127455278039331,
+      "source_name": "1 Honeybee",
+      "native_item_id": 1004099,
+      "original_fleet_ids": [
+        -7127455278041296
+      ]
+    },
+    {
+      "source_id": -7127455278039335,
+      "source_name": "10 Hornets",
+      "native_item_id": 1004100,
+      "original_fleet_ids": [
+        -7127455278041300,
+        -7127455278041301,
+        -7127455278041302,
+        -7127455278041303,
+        -7127455278041304,
+        -7127455278041305,
+        -7127455278041306,
+        -7127455278041307,
+        -7127455278041308,
+        -7127455278041309
+      ]
+    },
+    {
+      "source_id": -7127455278039357,
+      "source_name": "6 Wasps",
+      "native_item_id": 1004101,
+      "original_fleet_ids": [
+        -7127455278041322,
+        -7127455278041323,
+        -7127455278041324,
+        -7127455278041325,
+        -7127455278041326,
+        -7127455278041327
+      ]
+    },
+    {
+      "source_id": -7127455278039371,
+      "source_name": "4 Yellow Jackets",
+      "native_item_id": 1004102,
+      "original_fleet_ids": [
+        -7127455278041336,
+        -7127455278041337,
+        -7127455278041338,
+        -7127455278041339
+      ]
+    },
+    {
+      "source_id": -7127455278039381,
+      "source_name": "1 Bumblebee",
+      "native_item_id": 1004103,
+      "original_fleet_ids": [
+        -7127455278041346
+      ]
+    },
+    {
+      "source_id": -7127455278039385,
+      "source_name": "6 Wasps",
+      "native_item_id": 1004104,
+      "original_fleet_ids": [
+        -7127455278041350,
+        -7127455278041351,
+        -7127455278041352,
+        -7127455278041353,
+        -7127455278041354,
+        -7127455278041355
+      ]
+    },
+    {
+      "source_id": -7127455278039399,
+      "source_name": "4 Yellow Jackets",
+      "native_item_id": 1004105,
+      "original_fleet_ids": [
+        -7127455278041364,
+        -7127455278041365,
+        -7127455278041366,
+        -7127455278041367
+      ]
+    },
+    {
+      "source_id": -7127455278039409,
+      "source_name": "6 Leafcutters",
+      "native_item_id": 1004106,
+      "original_fleet_ids": [
+        -7127455278041374,
+        -7127455278041375,
+        -7127455278041376,
+        -7127455278041377,
+        -7127455278041378,
+        -7127455278041379
+      ]
+    }
+  ]
+}

@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "source_level_id": 2,
+  "source_name": "1v1 Me",
+  "source_map_index": 0,
+  "has_pre_level_intro": false,
+  "has_squad_action_box": true,
+  "source_asteroid_option": 0,
+  "source_asteroid_spawn_rates": null,
+  "original_squads": [
+    {
+      "source_id": -574400336233183,
+      "source_name": "1 Bumblebee",
+      "native_item_id": 1004096,
+      "original_fleet_ids": [
+        -574400336235151
+      ]
+    }
+  ]
+}

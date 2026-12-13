@@ -1,0 +1,323 @@
+{
+  "run_id": "native-unity-20a89d51c3225ba0f953",
+  "stage_name": "Anomaly",
+  "native_stage": {
+    "collision_matrix_rows": [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      528384,
+      790528,
+      527360,
+      0,
+      0,
+      0,
+      0,
+      0,
+      526336,
+      269312,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "asteroid_prefab_numbers": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      23,
+      24,
+      25,
+      26,
+      27,
+      28
+    ]
+  },
+  "fragment_spawn": {
+    "map_bounds": {
+      "min": [
+        -251,
+        -251
+      ],
+      "max": [
+        251,
+        251
+      ]
+    },
+    "half_map_extents": [
+      256,
+      256
+    ],
+    "asteroid_max_speed_exclusive": 12,
+    "training_health_ratio": null
+  },
+  "connection_checkpoint": "connection-checkpoint.json",
+  "notifications": "events.jsonl",
+  "next_squad_item_id": 1006150,
+  "broadphase_cell_size": 20,
+  "decision_period": 1,
+  "max_rounds": 9223372036854775807,
+  "episodes_per_world": 1,
+  "rounds_per_window": 16,
+  "delivery_every": 16,
+  "timing_sample_period": 500,
+  "source_campaign_mission_id": 0,
+  "levels": [
+    {
+      "scene": "source-level.json",
+      "world_id": 1,
+      "level_id": 1,
+      "seed": 1985,
+      "campaign_dialogue": {
+        "pluto_anomaly": {
+          "player_side": 2,
+          "scout_id": 1002048,
+          "honeybee_id": 1000000,
+          "gunship_id": 1002049,
+          "withdrawal_before_report": true,
+          "gunship_briefing_after_entry": true,
+          "gunship_contact_briefing": true
+        }
+      },
+      "reinforcements": [
+        {
+          "on_campaign_cue": "pluto_scout_report_complete",
+          "squad_item_ids": [
+            1006145
+          ],
+          "spawn": [
+            0.0,
+            -330.0
+          ],
+          "entry": [
+            0.0,
+            0.0
+          ]
+        },
+        {
+          "on_campaign_cue": "pluto_gunship_briefing_complete",
+          "saved_squad_ids": [
+            4,
+            35,
+            36,
+            32,
+            5,
+            19,
+            48,
+            65,
+            66
+          ],
+          "spawn": [
+            0.0,
+            280.0
+          ],
+          "entry": [
+            0,
+            230
+          ]
+        }
+      ],
+      "scripted_queues": [
+        {
+          "squad_item_id": 1006144,
+          "repeat": false,
+          "activation": {
+            "kind": "on_campaign_cue",
+            "cue": "pluto_honeybee_spotted"
+          },
+          "orders": [
+            {
+              "kind": "move_to_point",
+              "destination": [
+                0,
+                0
+              ]
+            }
+          ]
+        },
+        {
+          "squad_item_id": 1006145,
+          "repeat": false,
+          "activation": {
+            "kind": "on_campaign_cue",
+            "cue": "pluto_gunship_arrived"
+          },
+          "orders": [
+            {
+              "kind": "aggressive",
+              "enemy_squad_item_id": 1004096
+            }
+          ]
+        }
+      ],
+      "activate_fog_of_war": true,
+      "activate_mining": false,
+      "activate_collision_asteroids": false,
+      "has_squad_action_box": false,
+      "supply_capacity": {
+        "player_side": 2,
+        "max_tsv": 25
+      },
+      "native_layout": {
+        "map_bounds": {
+          "min": {
+            "x": -251,
+            "y": -251
+          },
+          "max": {
+            "x": 251,
+            "y": 251
+          }
+        },
+        "add_map_borders": [
+          {
+            "entity_id": 1006146,
+            "prefab_name": "Top Border",
+            "position": [
+              0,
+              268
+            ],
+            "rotation_degrees": 0,
+            "local_corners": [
+              [
+                -280,
+                -12
+              ],
+              [
+                280,
+                -12
+              ],
+              [
+                280,
+                12
+              ],
+              [
+                -280,
+                12
+              ]
+            ],
+            "kills_ships_on_contact": false
+          },
+          {
+            "entity_id": 1006147,
+            "prefab_name": "Bottom Border Variant",
+            "position": [
+              0,
+              -268
+            ],
+            "rotation_degrees": 0,
+            "local_corners": [
+              [
+                -280,
+                -12
+              ],
+              [
+                280,
+                -12
+              ],
+              [
+                280,
+                12
+              ],
+              [
+                -280,
+                12
+              ]
+            ],
+            "kills_ships_on_contact": false
+          },
+          {
+            "entity_id": 1006148,
+            "prefab_name": "Right Border Variant",
+            "position": [
+              268,
+              0
+            ],
+            "rotation_degrees": 0,
+            "local_corners": [
+              [
+                -12,
+                -280
+              ],
+              [
+                12,
+                -280
+              ],
+              [
+                12,
+                280
+              ],
+              [
+                -12,
+                280
+              ]
+            ],
+            "kills_ships_on_contact": false
+          },
+          {
+            "entity_id": 1006149,
+            "prefab_name": "Left Border Variant",
+            "position": [
+              -268,
+              0
+            ],
+            "rotation_degrees": 0,
+            "local_corners": [
+              [
+                -12,
+                -280
+              ],
+              [
+                12,
+                -280
+              ],
+              [
+                12,
+                280
+              ],
+              [
+                -12,
+                280
+              ]
+            ],
+            "kills_ships_on_contact": false
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,777 @@
+{
+  "campaign_id": "original-campaign",
+  "battles": [
+    {
+      "title": "Anomaly",
+      "config": "mission-001.run.json",
+      "mission": {
+        "id": "mission-001",
+        "player_side": 2,
+        "record_fleet_stats": true,
+        "persist_fleet_losses": true,
+        "bank_player_minerals": false,
+        "has_pre_level_intro": false,
+        "level_details": "Map: Pluto\nObstacles: No\nAsteroids: No\nFog of War: Yes\nMining: No\n\nScout Report: ",
+        "codex_reveals": [
+          {
+            "ship_type": 7,
+            "on": "finished"
+          },
+          {
+            "ship_type": 12,
+            "on": "finished"
+          },
+          {
+            "ship_type": 15,
+            "on": "finished"
+          }
+        ],
+        "freeplay_reveals": [
+          {
+            "side": 2,
+            "ship_type": 12,
+            "on": "finished"
+          },
+          {
+            "side": 2,
+            "ship_type": 7,
+            "on": "finished"
+          },
+          {
+            "side": 1,
+            "ship_type": 21,
+            "on": "finished"
+          },
+          {
+            "side": 1,
+            "ship_type": 22,
+            "on": "finished"
+          }
+        ],
+        "advance_on": "finished",
+        "grant_on": "finished",
+        "victory_squads": [
+          {
+            "saved_squad_id": 136,
+            "template_saved_squad_id": 2
+          },
+          {
+            "saved_squad_id": 137,
+            "template_saved_squad_id": 1
+          }
+        ],
+        "victory_grants": [
+          {
+            "ship_type": 13,
+            "count": 1,
+            "saved_squad_id": 2
+          },
+          {
+            "ship_type": 13,
+            "count": 2,
+            "saved_squad_id": 136
+          },
+          {
+            "ship_type": 18,
+            "count": 1,
+            "saved_squad_id": 137
+          }
+        ]
+      }
+    },
+    {
+      "title": "Reinforcements",
+      "config": "mission-002.run.json",
+      "mission": {
+        "id": "mission-002",
+        "player_side": 2,
+        "record_fleet_stats": true,
+        "persist_fleet_losses": true,
+        "bank_player_minerals": false,
+        "has_pre_level_intro": true,
+        "level_details": "Map: Pluto\nObstacles: No\nAsteroids: No\nFog of War: Yes\nMining: No\n\nScout Report: ",
+        "codex_reveals": [
+          {
+            "ship_type": 21,
+            "on": "finished"
+          }
+        ],
+        "freeplay_reveals": [
+          {
+            "side": 1,
+            "ship_type": 16,
+            "on": "finished"
+          },
+          {
+            "side": 1,
+            "ship_type": 22,
+            "on": "finished"
+          }
+        ],
+        "preparation": "pluto_reinforcements",
+        "requires": [
+          "mission-001"
+        ],
+        "advance_on": "finished",
+        "grant_on": "finished",
+        "victory_squads": [
+          {
+            "saved_squad_id": 138,
+            "template_saved_squad_id": 1
+          },
+          {
+            "saved_squad_id": 139,
+            "template_saved_squad_id": 1
+          },
+          {
+            "saved_squad_id": 140,
+            "template_saved_squad_id": 1
+          }
+        ],
+        "victory_grants": [
+          {
+            "ship_type": 7,
+            "count": 3,
+            "saved_squad_id": 138
+          },
+          {
+            "ship_type": 12,
+            "count": 3,
+            "saved_squad_id": 139
+          },
+          {
+            "ship_type": 18,
+            "count": 1,
+            "saved_squad_id": 140
+          }
+        ]
+      }
+    },
+    {
+      "title": "Pushback",
+      "config": "mission-003.run.json",
+      "mission": {
+        "id": "mission-003",
+        "player_side": 2,
+        "record_fleet_stats": true,
+        "persist_fleet_losses": true,
+        "bank_player_minerals": false,
+        "has_pre_level_intro": true,
+        "level_details": "Map: Pluto\nObstacles: Yes\nAsteroids: No\nFog of War: No\nMining: No\n\nScout Report: We've spotted a large gathering of several Bees near Pluto. It's not nearly their full fleet so we have a chance to elimnate them if we act quickly.",
+        "codex_reveals": [
+          {
+            "ship_type": 16,
+            "on": "finished"
+          },
+          {
+            "ship_type": 22,
+            "on": "finished"
+          }
+        ],
+        "freeplay_reveals": [
+          {
+            "side": 1,
+            "ship_type": 4,
+            "on": "finished"
+          }
+        ],
+        "preparation": "pluto_pushback",
+        "requires": [
+          "mission-002"
+        ],
+        "advance_on": "finished",
+        "grant_on": "finished",
+        "victory_grants": [
+          {
+            "ship_type": 12,
+            "count": 2,
+            "saved_squad_id": 0
+          },
+          {
+            "ship_type": 7,
+            "count": 1,
+            "saved_squad_id": 0
+          }
+        ]
+      }
+    },
+    {
+      "title": "Bluer Pastures",
+      "config": "mission-004.run.json",
+      "mission": {
+        "id": "mission-004",
+        "player_side": 2,
+        "record_fleet_stats": true,
+        "persist_fleet_losses": true,
+        "bank_player_minerals": false,
+        "has_pre_level_intro": true,
+        "level_details": "Map: Pluto\nObstacles: Yes\nAsteroids: No\nFog of War: No\nMining: No\n\nScout Report: We expect large numbers of the Hornets, Honeybees, and Wasps we've seen already but we aren't certain on the exact fleet size. There are also several unidentified ships we haven't seen yet.",
+        "codex_reveals": [
+          {
+            "ship_type": 4,
+            "on": "finished"
+          },
+          {
+            "ship_type": 9,
+            "on": "victory"
+          }
+        ],
+        "freeplay_reveals": [
+          {
+            "side": 2,
+            "ship_type": 9,
+            "on": "victory"
+          }
+        ],
+        "mode_unlocks": [
+          "human_freeplay"
+        ],
+        "preparation": "pluto_bluer_pastures",
+        "evacuation_rewards": true,
+        "evacuation_reward_tiers": [
+          {
+            "minimum_evacuated": 60,
+            "maximum_evacuated": 60,
+            "ships": [
+              {
+                "ship_type": 18,
+                "count": 5
+              },
+              {
+                "ship_type": 13,
+                "count": 8
+              },
+              {
+                "ship_type": 12,
+                "count": 4
+              },
+              {
+                "ship_type": 7,
+                "count": 2
+              }
+            ]
+          },
+          {
+            "minimum_evacuated": 51,
+            "maximum_evacuated": 59,
+            "ships": [
+              {
+                "ship_type": 18,
+                "count": 5
+              },
+              {
+                "ship_type": 13,
+                "count": 6
+              },
+              {
+                "ship_type": 12,
+                "count": 2
+              },
+              {
+                "ship_type": 7,
+                "count": 2
+              }
+            ]
+          },
+          {
+            "minimum_evacuated": 36,
+            "maximum_evacuated": 50,
+            "ships": [
+              {
+                "ship_type": 18,
+                "count": 5
+              },
+              {
+                "ship_type": 13,
+                "count": 4
+              },
+              {
+                "ship_type": 12,
+                "count": 2
+              }
+            ]
+          },
+          {
+            "minimum_evacuated": 16,
+            "maximum_evacuated": 35,
+            "ships": [
+              {
+                "ship_type": 18,
+                "count": 5
+              },
+              {
+                "ship_type": 13,
+                "count": 4
+              }
+            ]
+          },
+          {
+            "minimum_evacuated": 0,
+            "maximum_evacuated": 15,
+            "ships": [
+              {
+                "ship_type": 18,
+                "count": 5
+              },
+              {
+                "ship_type": 13,
+                "count": 1
+              }
+            ]
+          }
+        ],
+        "requires": [
+          "mission-003"
+        ],
+        "advance_on": "finished",
+        "grant_on": "finished"
+      }
+    },
+    {
+      "title": "Seize the Means",
+      "config": "mission-005.run.json",
+      "mission": {
+        "id": "mission-005",
+        "player_side": 2,
+        "record_fleet_stats": true,
+        "persist_fleet_losses": true,
+        "bank_player_minerals": false,
+        "has_pre_level_intro": true,
+        "level_details": "Map: Neptune\nObstacles: No\nAsteroids: No\nFog of War: No\nMining: Yes\n\nScout Report: The Scouts have reported movement but that's all we know.",
+        "preparation": "neptune_seize_means",
+        "intermission": {
+          "kind": "pluto_to_neptune"
+        },
+        "defeat_salvage_prices": [
+          237,
+          48,
+          5
+        ],
+        "requires": [
+          "mission-004"
+        ],
+        "victory_grants": [
+          {
+            "ship_type": 9,
+            "count": 5,
+            "saved_squad_id": 0
+          }
+        ]
+      }
+    },
+    {
+      "title": "Of Production!",
+      "config": "mission-006.run.json",
+      "mission": {
+        "id": "mission-006",
+        "player_side": 2,
+        "record_fleet_stats": true,
+        "persist_fleet_losses": true,
+        "bank_player_minerals": true,
+        "has_pre_level_intro": true,
+        "level_details": "Map: Neptune\nObstacles: No\nAsteroids: No\nFog of War: No\nMining: Yes\n\nScout Report: We don't think there are any Bees in our immedate vicinity but there are Bees all around Neptune so we could be attacked at any time. There are lots of rich asteroids around so we'll want to bring in the Factories.",
+        "freeplay_reveals": [
+          {
+            "side": 1,
+            "ship_type": 3,
+            "on": "finished"
+          }
+        ],
+        "preparation": "neptune_of_production",
+        "requires": [
+          "mission-005"
+        ],
+        "advance_on": "finished",
+        "bank_on_finished": true
+      }
+    },
+    {
+      "title": "Pressing Forward",
+      "config": "mission-007.run.json",
+      "mission": {
+        "id": "mission-007",
+        "player_side": 2,
+        "record_fleet_stats": true,
+        "persist_fleet_losses": true,
+        "bank_player_minerals": false,
+        "has_pre_level_intro": true,
+        "level_details": "Map: Neptune\nObstacles: Yes\nAsteroids: No\nFog of War: No\nMining: No\n\nScout Report: We've found a weak spot with a smaller number of Bees. We need to punch a hole in the blockade that we can get through.",
+        "preparation": "neptune_pressing_forward",
+        "retire_on_defeat_types": [
+          9
+        ],
+        "advance_on": "finished",
+        "unlock_if_any": [
+          {
+            "mission": "mission-005",
+            "result": "defeat"
+          },
+          {
+            "mission": "mission-006",
+            "result": "finished"
+          }
+        ]
+      }
+    },
+    {
+      "title": "Minesweeper",
+      "config": "mission-008.run.json",
+      "mission": {
+        "id": "mission-008",
+        "player_side": 2,
+        "record_fleet_stats": true,
+        "persist_fleet_losses": true,
+        "bank_player_minerals": false,
+        "has_pre_level_intro": true,
+        "level_details": "Map: Titania\nObstacles: Yes\nAsteroids: No\nFog of War: Yes\nMining: No\n\nScout Report: We know there are bee patrols, but we can't say for certain what types of ships we're up against",
+        "codex_reveals": [
+          {
+            "ship_type": 5,
+            "on": "victory"
+          }
+        ],
+        "freeplay_reveals": [
+          {
+            "side": 2,
+            "ship_type": 5,
+            "on": "victory"
+          }
+        ],
+        "preparation": "titania_minesweeper",
+        "intermission": {
+          "kind": "neptune_to_titania"
+        },
+        "requires": [
+          "mission-007"
+        ],
+        "advance_on": "finished"
+      }
+    },
+    {
+      "title": "Bee-noculars",
+      "config": "mission-009.run.json",
+      "mission": {
+        "id": "mission-009",
+        "player_side": 2,
+        "record_fleet_stats": true,
+        "persist_fleet_losses": true,
+        "bank_player_minerals": false,
+        "has_pre_level_intro": true,
+        "level_details": "Map: Titania\nObstacles: Yes\nAsteroids: No\nFog of War: No\nMining: No\n\nScout Report: We know there's a scattering of Bees, including some ships we don't recognize, but otherwise we're flying dark.",
+        "codex_reveals": [
+          {
+            "ship_type": 3,
+            "on": "finished"
+          }
+        ],
+        "score_on_victory_only": true,
+        "preparation": "titania_beenoculars",
+        "requires": [
+          "mission-008"
+        ],
+        "advance_on": "finished",
+        "victory_squads": [
+          {
+            "saved_squad_id": 141,
+            "template_saved_squad_id": 1
+          }
+        ],
+        "victory_grants": [
+          {
+            "ship_type": 5,
+            "count": 1,
+            "saved_squad_id": 141
+          }
+        ],
+        "on_victory": {
+          "mission": "mission-008",
+          "config": "mission-009.victory.run.json"
+        }
+      }
+    },
+    {
+      "title": "On the Offensive",
+      "config": "mission-010.run.json",
+      "mission": {
+        "id": "mission-010",
+        "player_side": 2,
+        "record_fleet_stats": true,
+        "persist_fleet_losses": true,
+        "bank_player_minerals": false,
+        "has_pre_level_intro": true,
+        "level_details": "Map: Uranus\nObstacles: Yes\nAsteroids: No\nFog of War: Yes\nMining: No\n\nScout Report: We know there's a scattering of Bees, including some ships we don't recognize, but otherwise we're flying dark.",
+        "preparation": "uranus_on_the_offensive",
+        "intermission": {
+          "kind": "titania_to_uranus",
+          "prior_titania_mission": "mission-009"
+        },
+        "requires": [
+          "mission-009"
+        ]
+      }
+    },
+    {
+      "title": "On the Defensive",
+      "config": "mission-011.run.json",
+      "mission": {
+        "id": "mission-011",
+        "player_side": 2,
+        "record_fleet_stats": true,
+        "persist_fleet_losses": true,
+        "bank_player_minerals": true,
+        "has_pre_level_intro": true,
+        "level_details": "Map: Uranus\nObstacles: Yes\nAsteroids: No\nFog of War: No\nMining: Yes\n\nScout Report: There aren't any Bees around right now but we know there are many close by and they may close in on us.",
+        "codex_reveals": [
+          {
+            "ship_type": 0,
+            "on": "finished"
+          },
+          {
+            "ship_type": 2,
+            "on": "finished"
+          },
+          {
+            "ship_type": 5,
+            "on": "finished"
+          },
+          {
+            "ship_type": 9,
+            "on": "finished"
+          },
+          {
+            "ship_type": 10,
+            "on": "finished"
+          },
+          {
+            "ship_type": 11,
+            "on": "finished"
+          },
+          {
+            "ship_type": 20,
+            "on": "finished"
+          }
+        ],
+        "freeplay_reveals": [
+          {
+            "side": 2,
+            "ship_type": 0,
+            "on": "finished"
+          },
+          {
+            "side": 2,
+            "ship_type": 11,
+            "on": "finished"
+          },
+          {
+            "side": 2,
+            "ship_type": 10,
+            "on": "finished"
+          },
+          {
+            "side": 2,
+            "ship_type": 5,
+            "on": "finished"
+          },
+          {
+            "side": 2,
+            "ship_type": 9,
+            "on": "finished"
+          },
+          {
+            "side": 2,
+            "ship_type": 20,
+            "on": "finished"
+          },
+          {
+            "side": 1,
+            "ship_type": 2,
+            "on": "finished"
+          }
+        ],
+        "preparation": "uranus_on_the_defensive",
+        "met_scientists_after_any": [
+          "mission-007",
+          "mission-009"
+        ],
+        "requires": [
+          "mission-010"
+        ],
+        "advance_on": "finished",
+        "bank_on_finished": true
+      }
+    },
+    {
+      "title": "A New Threat",
+      "config": "mission-012.run.json",
+      "mission": {
+        "id": "mission-012",
+        "player_side": 2,
+        "record_fleet_stats": true,
+        "persist_fleet_losses": true,
+        "bank_player_minerals": false,
+        "has_pre_level_intro": true,
+        "level_details": "Map: Uranus\nObstacles: No\nAsteroids: No\nFog of War: No\nMining: No\n\nScout Report: We've spotted some Bees further out moving very slowly. That's all we know",
+        "mode_unlocks": [
+          "bee_freeplay",
+          "human_challenge",
+          "fish_tank"
+        ],
+        "preparation": "uranus_new_threat",
+        "advance_on": "finished",
+        "unlock_if_any": [
+          {
+            "mission": "mission-010",
+            "result": "defeat"
+          },
+          {
+            "mission": "mission-011",
+            "result": "finished"
+          }
+        ]
+      }
+    }
+  ],
+  "buildable_ships": [
+    {
+      "player_side": 2,
+      "ship_type": 0,
+      "price_tsv": 95,
+      "purchasable": true,
+      "unlocked_after": [],
+      "unlocked_if_any": [
+        {
+          "mission": "mission-012",
+          "result": "finished"
+        }
+      ]
+    },
+    {
+      "player_side": 2,
+      "ship_type": 5,
+      "price_tsv": 130,
+      "purchasable": true,
+      "unlocked_after": [],
+      "unlocked_if_any": [
+        {
+          "mission": "mission-009",
+          "result": "victory"
+        },
+        {
+          "mission": "mission-012",
+          "result": "finished"
+        }
+      ]
+    },
+    {
+      "player_side": 2,
+      "ship_type": 7,
+      "price_tsv": 42,
+      "purchasable": true,
+      "unlocked_after": [],
+      "unlocked_if_any": [
+        {
+          "mission": "mission-002",
+          "result": "finished"
+        }
+      ]
+    },
+    {
+      "player_side": 2,
+      "ship_type": 9,
+      "price_tsv": 200,
+      "purchasable": true,
+      "unlocked_after": [],
+      "unlocked_if_any": [
+        {
+          "mission": "mission-005",
+          "result": "victory"
+        }
+      ]
+    },
+    {
+      "player_side": 2,
+      "ship_type": 10,
+      "price_tsv": 320,
+      "purchasable": true,
+      "unlocked_after": [],
+      "unlocked_if_any": [
+        {
+          "mission": "mission-012",
+          "result": "finished"
+        }
+      ]
+    },
+    {
+      "player_side": 2,
+      "ship_type": 11,
+      "price_tsv": 332,
+      "purchasable": true,
+      "unlocked_after": [],
+      "unlocked_if_any": [
+        {
+          "mission": "mission-012",
+          "result": "finished"
+        }
+      ]
+    },
+    {
+      "player_side": 2,
+      "ship_type": 12,
+      "price_tsv": 35,
+      "purchasable": true,
+      "unlocked_after": [],
+      "unlocked_if_any": [
+        {
+          "mission": "mission-002",
+          "result": "finished"
+        }
+      ]
+    },
+    {
+      "player_side": 2,
+      "ship_type": 13,
+      "price_tsv": 18,
+      "purchasable": true,
+      "unlocked_after": [],
+      "unlocked_if_any": []
+    },
+    {
+      "player_side": 2,
+      "ship_type": 18,
+      "price_tsv": 7,
+      "purchasable": true,
+      "unlocked_after": [],
+      "unlocked_if_any": []
+    },
+    {
+      "player_side": 2,
+      "ship_type": 20,
+      "price_tsv": 150,
+      "purchasable": true,
+      "unlocked_after": [],
+      "unlocked_if_any": [
+        {
+          "mission": "mission-012",
+          "result": "finished"
+        }
+      ]
+    }
+  ],
+  "codex_initial": [
+    1,
+    8,
+    13,
+    18,
+    19
+  ],
+  "freeplay_initial": [
+    [
+      14
+    ],
+    [
+      13,
+      18
+    ]
+  ],
+  "max_squad_ships": 10
+}

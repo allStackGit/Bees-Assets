@@ -1,0 +1,11 @@
+{
+  "library_schema": 1,
+  "games": [
+    {
+      "id": "challenge-8-family-reunion",
+      "title": "Challenge 8: Family Reunion",
+      "kind": "battle",
+      "config": "challenge.run.json"
+    }
+  ]
+}

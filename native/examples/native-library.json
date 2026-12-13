@@ -48,6 +48,99 @@
       "title": "Fire Tank Defense",
       "kind": "battle",
       "config": "native-fire-tank-defense.run.json"
+    },
+    {
+      "id": "original-campaign",
+      "title": "Original Campaign",
+      "kind": "campaign",
+      "config": "original-game-collection/original-campaign/campaign.json"
+    },
+    {
+      "id": "original-encounter-001",
+      "title": "Anomaly",
+      "kind": "battle",
+      "config": "original-game-collection/mission-001/run.json"
+    },
+    {
+      "id": "original-encounter-002",
+      "title": "Reinforcements",
+      "kind": "battle",
+      "config": "original-game-collection/mission-002/run.json"
+    },
+    {
+      "id": "original-encounter-003",
+      "title": "Pushback",
+      "kind": "battle",
+      "config": "original-game-collection/mission-003/run.json"
+    },
+    {
+      "id": "original-encounter-004",
+      "title": "Bluer Pastures",
+      "kind": "battle",
+      "config": "original-game-collection/mission-004/run.json"
+    },
+    {
+      "id": "original-encounter-005",
+      "title": "Seize the Means",
+      "kind": "battle",
+      "config": "original-game-collection/mission-005/run.json"
+    },
+    {
+      "id": "original-encounter-006",
+      "title": "Of Production!",
+      "kind": "battle",
+      "config": "original-game-collection/mission-006/run.json"
+    },
+    {
+      "id": "original-encounter-007",
+      "title": "Pressing Forward",
+      "kind": "battle",
+      "config": "original-game-collection/mission-007/run.json"
+    },
+    {
+      "id": "original-encounter-008",
+      "title": "Minesweeper",
+      "kind": "battle",
+      "config": "original-game-collection/mission-008/run.json"
+    },
+    {
+      "id": "original-encounter-009",
+      "title": "Bee-noculars",
+      "kind": "battle",
+      "config": "original-game-collection/mission-009/run.json"
+    },
+    {
+      "id": "original-encounter-010",
+      "title": "On the Offensive",
+      "kind": "battle",
+      "config": "original-game-collection/mission-010/run.json"
+    },
+    {
+      "id": "original-encounter-011",
+      "title": "On the Defensive",
+      "kind": "battle",
+      "config": "original-game-collection/mission-011/run.json"
+    },
+    {
+      "id": "original-encounter-012",
+      "title": "A New Threat",
+      "kind": "battle",
+      "config": "original-game-collection/mission-012/run.json"
+    },
+    {
+      "id": "original-human-challenge",
+      "title": "Challenge (10 original levels)",
+      "kind": "challenge",
+      "config": "original-game-collection/original-challenge/challenge.catalog.json",
+      "unlock_after": {
+        "campaign_id": "original-campaign",
+        "mission_id": "mission-012"
+      }
     }
-  ]
+  ],
+  "stock_freeplay": {
+    "configuration": "original-game-collection/stock-freeplay/configuration.json",
+    "collision_matrix": "original-game-collection/stock-freeplay/collision-matrix.json",
+    "starting_settings": "original-game-collection/stock-freeplay/starting-settings.json"
+  }
 }

@@ -1,0 +1,195 @@
+{
+  "schema_version": 1,
+  "source_level_id": 7,
+  "source_name": "Family Reunion",
+  "source_map_index": 2,
+  "has_pre_level_intro": false,
+  "has_squad_action_box": true,
+  "source_asteroid_option": 0,
+  "source_asteroid_spawn_rates": null,
+  "original_squads": [
+    {
+      "source_id": -4228631526114878,
+      "source_name": "1 Honeybee",
+      "native_item_id": 1004096,
+      "original_fleet_ids": [
+        -4228631526116825
+      ]
+    },
+    {
+      "source_id": -4228631526114882,
+      "source_name": "1 Honeybee",
+      "native_item_id": 1004097,
+      "original_fleet_ids": [
+        -4228631526116829
+      ]
+    },
+    {
+      "source_id": -4228631526114886,
+      "source_name": "1 Honeybee",
+      "native_item_id": 1004098,
+      "original_fleet_ids": [
+        -4228631526116833
+      ]
+    },
+    {
+      "source_id": -4228631526114890,
+      "source_name": "1 Honeybee",
+      "native_item_id": 1004099,
+      "original_fleet_ids": [
+        -4228631526116837
+      ]
+    },
+    {
+      "source_id": -4228631526114894,
+      "source_name": "10 Hornets",
+      "native_item_id": 1004100,
+      "original_fleet_ids": [
+        -4228631526116841,
+        -4228631526116842,
+        -4228631526116843,
+        -4228631526116844,
+        -4228631526116845,
+        -4228631526116846,
+        -4228631526116847,
+        -4228631526116848,
+        -4228631526116849,
+        -4228631526116850
+      ]
+    },
+    {
+      "source_id": -4228631526114916,
+      "source_name": "6 Wasps",
+      "native_item_id": 1004101,
+      "original_fleet_ids": [
+        -4228631526116863,
+        -4228631526116864,
+        -4228631526116865,
+        -4228631526116866,
+        -4228631526116867,
+        -4228631526116868
+      ]
+    },
+    {
+      "source_id": -4228631526114930,
+      "source_name": "4 Yellow Jackets",
+      "native_item_id": 1004102,
+      "original_fleet_ids": [
+        -4228631526116877,
+        -4228631526116878,
+        -4228631526116879,
+        -4228631526116880
+      ]
+    },
+    {
+      "source_id": -4228631526114940,
+      "source_name": "6 Wasps",
+      "native_item_id": 1004103,
+      "original_fleet_ids": [
+        -4228631526116887,
+        -4228631526116888,
+        -4228631526116889,
+        -4228631526116890,
+        -4228631526116891,
+        -4228631526116892
+      ]
+    },
+    {
+      "source_id": -4228631526114954,
+      "source_name": "2 Leafcutters",
+      "native_item_id": 1004104,
+      "original_fleet_ids": [
+        -4228631526116901,
+        -4228631526116902
+      ]
+    },
+    {
+      "source_id": -4228631526114960,
+      "source_name": "2 Leafcutters",
+      "native_item_id": 1004105,
+      "original_fleet_ids": [
+        -4228631526116907,
+        -4228631526116908
+      ]
+    },
+    {
+      "source_id": -4228631526114966,
+      "source_name": "6 Leafcutters",
+      "native_item_id": 1004106,
+      "original_fleet_ids": [
+        -4228631526116913,
+        -4228631526116914,
+        -4228631526116915,
+        -4228631526116916,
+        -4228631526116917,
+        -4228631526116918
+      ]
+    },
+    {
+      "source_id": -4228631526114980,
+      "source_name": "1 Bumblebee",
+      "native_item_id": 1004107,
+      "original_fleet_ids": [
+        -4228631526116927
+      ]
+    },
+    {
+      "source_id": -4228631526114984,
+      "source_name": "1 Bumblebee",
+      "native_item_id": 1004108,
+      "original_fleet_ids": [
+        -4228631526116931
+      ]
+    },
+    {
+      "source_id": -4228631526114988,
+      "source_name": "1 Bumblebee",
+      "native_item_id": 1004109,
+      "original_fleet_ids": [
+        -4228631526116935
+      ]
+    },
+    {
+      "source_id": -4228631526114992,
+      "source_name": "6 Hornets",
+      "native_item_id": 1004110,
+      "original_fleet_ids": [
+        -4228631526116939,
+        -4228631526116940,
+        -4228631526116941,
+        -4228631526116942,
+        -4228631526116943,
+        -4228631526116944
+      ]
+    },
+    {
+      "source_id": -4228631526115006,
+      "source_name": "6 Hornets",
+      "native_item_id": 1004111,
+      "original_fleet_ids": [
+        -4228631526116953,
+        -4228631526116954,
+        -4228631526116955,
+        -4228631526116956,
+        -4228631526116957,
+        -4228631526116958
+      ]
+    },
+    {
+      "source_id": -4228631526115020,
+      "source_name": "1 Beehive",
+      "native_item_id": 1004112,
+      "original_fleet_ids": [
+        -4228631526116967
+      ]
+    },
+    {
+      "source_id": -4228631526115024,
+      "source_name": "1 Beehive",
+      "native_item_id": 1004113,
+      "original_fleet_ids": [
+        -4228631526116971
+      ]
+    }
+  ]
+}

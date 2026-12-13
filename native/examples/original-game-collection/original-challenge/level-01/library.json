@@ -1,0 +1,11 @@
+{
+  "library_schema": 1,
+  "games": [
+    {
+      "id": "challenge-2-no-obstacle-to-success",
+      "title": "Challenge 2: No Obstacle to Success",
+      "kind": "battle",
+      "config": "challenge.run.json"
+    }
+  ]
+}

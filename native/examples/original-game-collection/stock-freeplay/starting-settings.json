@@ -1,0 +1,71 @@
+{
+  "SupplyCapacity": [
+    10000,
+    10000
+  ],
+  "MaxSquadSize": 10,
+  "BeeStartingShips": [
+    {
+      "Beehive": 50
+    },
+    {
+      "Bumblebee": 50
+    },
+    {
+      "Carpenter Bee": 50
+    },
+    {
+      "Honeybee": 50
+    },
+    {
+      "Hornet": 50
+    },
+    {
+      "Leafcutter": 50
+    },
+    {
+      "Queen": 50
+    },
+    {
+      "Wasp": 50
+    },
+    {
+      "Yellow Jacket": 50
+    }
+  ],
+  "HumanStartingShips": [
+    {
+      "Barge": 50
+    },
+    {
+      "Carrier": 50
+    },
+    {
+      "Cruiser": 50
+    },
+    {
+      "Dreadnought": 50
+    },
+    {
+      "Factory": 50
+    },
+    {
+      "Fire Barge": 50
+    },
+    {
+      "Flagship": 50
+    },
+    {
+      "Frigate": 50
+    },
+    {
+      "Gunship": 50
+    },
+    {
+      "Scout": 50
+    },
+    {
+      "Warp Gate": 50
+    }
+  ]
+}

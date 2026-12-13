@@ -1,0 +1,11 @@
+{
+  "library_schema": 1,
+  "games": [
+    {
+      "id": "challenge-3-1v1-me",
+      "title": "Challenge 3: 1v1 Me",
+      "kind": "battle",
+      "config": "challenge.run.json"
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "library_schema": 1,
+  "games": [
+    {
+      "id": "challenge-9-bumble-bff",
+      "title": "Challenge 9: Bumble BFF",
+      "kind": "battle",
+      "config": "challenge.run.json"
+    }
+  ]
+}

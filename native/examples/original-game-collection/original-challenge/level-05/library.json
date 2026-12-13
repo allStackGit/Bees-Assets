@@ -1,0 +1,11 @@
+{
+  "library_schema": 1,
+  "games": [
+    {
+      "id": "challenge-6-90s-space-rock",
+      "title": "Challenge 6: 90s Space Rock",
+      "kind": "battle",
+      "config": "challenge.run.json"
+    }
+  ]
+}

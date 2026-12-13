@@ -1,0 +1,11 @@
+{
+  "library_schema": 1,
+  "games": [
+    {
+      "id": "challenge-4-80s-space-rock",
+      "title": "Challenge 4: 80s Space Rock",
+      "kind": "battle",
+      "config": "challenge.run.json"
+    }
+  ]
+}

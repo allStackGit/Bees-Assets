@@ -1,0 +1,361 @@
+{
+  "run_id": "native-unity-c717fee4e81a078d46b9",
+  "stage_name": "Seize the Means",
+  "native_stage": {
+    "collision_matrix_rows": [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      528384,
+      790528,
+      527360,
+      0,
+      0,
+      0,
+      0,
+      0,
+      526336,
+      269312,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "asteroid_prefab_numbers": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      23,
+      24,
+      25,
+      26,
+      27,
+      28
+    ]
+  },
+  "fragment_spawn": {
+    "map_bounds": {
+      "min": [
+        -507,
+        -507
+      ],
+      "max": [
+        507,
+        507
+      ]
+    },
+    "half_map_extents": [
+      512,
+      512
+    ],
+    "asteroid_max_speed_exclusive": 12,
+    "training_health_ratio": null
+  },
+  "connection_checkpoint": "connection-checkpoint.json",
+  "notifications": "events.jsonl",
+  "next_squad_item_id": 1014396,
+  "broadphase_cell_size": 20,
+  "decision_period": 1,
+  "max_rounds": 9223372036854775807,
+  "episodes_per_world": 1,
+  "rounds_per_window": 16,
+  "delivery_every": 16,
+  "timing_sample_period": 500,
+  "source_campaign_mission_id": 4,
+  "campaign_hivemind_profile": true,
+  "levels": [
+    {
+      "scene": "source-level.json",
+      "world_id": 1,
+      "level_id": 1,
+      "seed": 1989,
+      "campaign_dialogue": {
+        "neptune_seize_means": {
+          "player_side": 2
+        }
+      },
+      "reinforcements": [
+        {
+          "after_seconds": 0.1,
+          "saved_squad_ids": [
+            110,
+            131,
+            32
+          ],
+          "spawn": [
+            80.0,
+            300.0
+          ],
+          "entry": [
+            0.0,
+            0.0
+          ]
+        },
+        {
+          "after_seconds": 0.1,
+          "saved_squad_ids": [
+            58,
+            127,
+            38
+          ],
+          "spawn": [
+            -320.0,
+            -245.0
+          ],
+          "entry": [
+            0.0,
+            0.0
+          ]
+        },
+        {
+          "after_seconds": 0.1,
+          "saved_squad_ids": [
+            59,
+            128,
+            39
+          ],
+          "spawn": [
+            -270.0,
+            390.0
+          ],
+          "entry": [
+            0.0,
+            0.0
+          ]
+        },
+        {
+          "after_seconds": 0.1,
+          "saved_squad_ids": [
+            64,
+            129,
+            33
+          ],
+          "spawn": [
+            -20.0,
+            -175.0
+          ],
+          "entry": [
+            0.0,
+            0.0
+          ]
+        },
+        {
+          "after_seconds": 0.1,
+          "saved_squad_ids": [
+            130,
+            34
+          ],
+          "spawn": [
+            155.0,
+            -120.0
+          ],
+          "entry": [
+            0.0,
+            0.0
+          ]
+        }
+      ],
+      "activate_fog_of_war": false,
+      "activate_mining": true,
+      "activate_collision_asteroids": false,
+      "has_squad_action_box": true,
+      "supply_capacity": {
+        "player_side": 2,
+        "max_tsv": 500
+      },
+      "native_layout": {
+        "map_bounds": {
+          "min": {
+            "x": -507,
+            "y": -507
+          },
+          "max": {
+            "x": 507,
+            "y": 507
+          }
+        },
+        "add_map_borders": [
+          {
+            "entity_id": 1014392,
+            "prefab_name": "Right Border Variant",
+            "position": [
+              524,
+              0
+            ],
+            "rotation_degrees": 0,
+            "local_corners": [
+              [
+                -12,
+                -560
+              ],
+              [
+                12,
+                -560
+              ],
+              [
+                12,
+                560
+              ],
+              [
+                -12,
+                560
+              ]
+            ],
+            "kills_ships_on_contact": false
+          },
+          {
+            "entity_id": 1014393,
+            "prefab_name": "Left Border Variant",
+            "position": [
+              -524,
+              0
+            ],
+            "rotation_degrees": 0,
+            "local_corners": [
+              [
+                -12,
+                -560
+              ],
+              [
+                12,
+                -560
+              ],
+              [
+                12,
+                560
+              ],
+              [
+                -12,
+                560
+              ]
+            ],
+            "kills_ships_on_contact": false
+          },
+          {
+            "entity_id": 1014394,
+            "prefab_name": "Top Border",
+            "position": [
+              0,
+              524
+            ],
+            "rotation_degrees": 0,
+            "local_corners": [
+              [
+                -560,
+                -12
+              ],
+              [
+                560,
+                -12
+              ],
+              [
+                560,
+                12
+              ],
+              [
+                -560,
+                12
+              ]
+            ],
+            "kills_ships_on_contact": false
+          },
+          {
+            "entity_id": 1014395,
+            "prefab_name": "Bottom Border Variant",
+            "position": [
+              0,
+              -524
+            ],
+            "rotation_degrees": 0,
+            "local_corners": [
+              [
+                -560,
+                -12
+              ],
+              [
+                560,
+                -12
+              ],
+              [
+                560,
+                12
+              ],
+              [
+                -560,
+                12
+              ]
+            ],
+            "kills_ships_on_contact": false
+          }
+        ],
+        "remove_mining_asteroid_ids": [
+          1014387,
+          1014388,
+          1014389,
+          1014390,
+          1014391
+        ],
+        "mining_asteroid_spawn_count_range": [
+          5,
+          5
+        ],
+        "mining_asteroid_positions": [
+          [
+            80.0,
+            300.0
+          ],
+          [
+            -320.0,
+            -245.0
+          ],
+          [
+            -270.0,
+            390.0
+          ],
+          [
+            -20.0,
+            -175.0
+          ],
+          [
+            155.0,
+            -120.0
+          ]
+        ]
+      }
+    }
+  ]
+}

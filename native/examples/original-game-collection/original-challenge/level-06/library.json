@@ -1,0 +1,11 @@
+{
+  "library_schema": 1,
+  "games": [
+    {
+      "id": "challenge-7-swarma",
+      "title": "Challenge 7: Swarma",
+      "kind": "battle",
+      "config": "challenge.run.json"
+    }
+  ]
+}

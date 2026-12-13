@@ -1,0 +1,2288 @@
+{
+  "schema_version": 1,
+  "kind": "native_authored_campaign",
+  "campaign_id": "original-campaign",
+  "player_side": 2,
+  "missions": [
+    {
+      "mission_id": "mission-001",
+      "source_run": "/tmp/.bees-original-campaign-jhq7kyq2/.package.native-collection-59oczj9r/complete/mission-001/run.json",
+      "source_run_sha256": "d33154195ff26bd85cfa3300a1e89f40dfdf8522f9ac7297574095720a506a32",
+      "source_scene": "/tmp/.bees-original-campaign-jhq7kyq2/.package.native-collection-59oczj9r/complete/mission-001/source-level.json",
+      "source_scene_sha256": "7a65c2f9d89d626fc9a5cbd21598bf4a43116546faf6410ffb4cc3d0d82dccb3",
+      "player_fleet_contract": {
+        "ships": [
+          [
+            1522,
+            13,
+            18,
+            300
+          ],
+          [
+            1523,
+            18,
+            7,
+            50
+          ]
+        ],
+        "squads": [
+          [
+            1,
+            [
+              1523
+            ]
+          ],
+          [
+            2,
+            [
+              1522
+            ]
+          ]
+        ]
+      },
+      "hivemind_source_opponent": null,
+      "stage_assets": {}
+    },
+    {
+      "mission_id": "mission-002",
+      "source_run": "/tmp/.bees-original-campaign-jhq7kyq2/.package.native-collection-59oczj9r/complete/mission-002/run.json",
+      "source_run_sha256": "8ea5b2d25c66f7145fcb08979e8bcdf81d539dc6c8876bfeaa41c376a2beb0b9",
+      "source_scene": "/tmp/.bees-original-campaign-jhq7kyq2/.package.native-collection-59oczj9r/complete/mission-002/source-level.json",
+      "source_scene_sha256": "6a01d00c730fdc76d86b7d67333327c475b265062ebb92fcee866cfae2adeef0",
+      "player_fleet_contract": {
+        "ships": [
+          [
+            1522,
+            13,
+            18,
+            300
+          ],
+          [
+            1523,
+            18,
+            7,
+            50
+          ],
+          [
+            1980,
+            13,
+            18,
+            300
+          ],
+          [
+            1981,
+            13,
+            18,
+            300
+          ],
+          [
+            1982,
+            13,
+            18,
+            300
+          ],
+          [
+            1983,
+            18,
+            7,
+            50
+          ]
+        ],
+        "squads": [
+          [
+            1,
+            [
+              1523
+            ]
+          ],
+          [
+            2,
+            [
+              1522,
+              1980
+            ]
+          ],
+          [
+            136,
+            [
+              1981,
+              1982
+            ]
+          ],
+          [
+            137,
+            [
+              1983
+            ]
+          ]
+        ]
+      },
+      "hivemind_source_opponent": null,
+      "stage_assets": {}
+    },
+    {
+      "mission_id": "mission-003",
+      "source_run": "/tmp/.bees-original-campaign-jhq7kyq2/.package.native-collection-59oczj9r/complete/mission-003/run.json",
+      "source_run_sha256": "e09885ca469eb9eb9face79d83464bc466fcb5c3d0753e1f5b1d05fcff7590fd",
+      "source_scene": "/tmp/.bees-original-campaign-jhq7kyq2/.package.native-collection-59oczj9r/complete/mission-003/source-level.json",
+      "source_scene_sha256": "cb1fd2c84b89ffd24867ca54dcbf98c23386c85c0b54efd5c36c6af6adf2dba3",
+      "player_fleet_contract": {
+        "ships": [
+          [
+            1522,
+            13,
+            18,
+            300
+          ],
+          [
+            1523,
+            18,
+            7,
+            50
+          ],
+          [
+            1980,
+            13,
+            18,
+            300
+          ],
+          [
+            1981,
+            13,
+            18,
+            300
+          ],
+          [
+            1982,
+            13,
+            18,
+            300
+          ],
+          [
+            1983,
+            18,
+            7,
+            50
+          ],
+          [
+            1984,
+            18,
+            7,
+            50
+          ],
+          [
+            1985,
+            12,
+            35,
+            375
+          ],
+          [
+            1986,
+            12,
+            35,
+            375
+          ],
+          [
+            1987,
+            12,
+            35,
+            375
+          ],
+          [
+            1988,
+            7,
+            42,
+            550
+          ],
+          [
+            1989,
+            7,
+            42,
+            550
+          ],
+          [
+            1990,
+            7,
+            42,
+            550
+          ]
+        ],
+        "squads": [
+          [
+            1,
+            [
+              1523
+            ]
+          ],
+          [
+            2,
+            [
+              1522,
+              1980
+            ]
+          ],
+          [
+            136,
+            [
+              1981,
+              1982
+            ]
+          ],
+          [
+            137,
+            [
+              1983
+            ]
+          ],
+          [
+            138,
+            [
+              1988,
+              1989,
+              1990
+            ]
+          ],
+          [
+            139,
+            [
+              1985,
+              1986,
+              1987
+            ]
+          ],
+          [
+            140,
+            [
+              1984
+            ]
+          ]
+        ]
+      },
+      "hivemind_source_opponent": null,
+      "stage_assets": {}
+    },
+    {
+      "mission_id": "mission-004",
+      "source_run": "/tmp/.bees-original-campaign-jhq7kyq2/.package.native-collection-59oczj9r/complete/mission-004/run.json",
+      "source_run_sha256": "2f82a9b232521d47675a7d34ce2bde8fda88d019cfe156a520055210421e4f47",
+      "source_scene": "/tmp/.bees-original-campaign-jhq7kyq2/.package.native-collection-59oczj9r/complete/mission-004/source-level.json",
+      "source_scene_sha256": "c654a6fa55a9f704cd2f652cb965bf58a4ddb694bc6c7b09e4b23fcc14cd41fd",
+      "player_fleet_contract": {
+        "ships": [
+          [
+            1522,
+            13,
+            18,
+            300
+          ],
+          [
+            1523,
+            18,
+            7,
+            50
+          ],
+          [
+            1980,
+            13,
+            18,
+            300
+          ],
+          [
+            1981,
+            13,
+            18,
+            300
+          ],
+          [
+            1982,
+            13,
+            18,
+            300
+          ],
+          [
+            1983,
+            18,
+            7,
+            50
+          ],
+          [
+            1984,
+            18,
+            7,
+            50
+          ],
+          [
+            1985,
+            12,
+            35,
+            375
+          ],
+          [
+            1986,
+            12,
+            35,
+            375
+          ],
+          [
+            1987,
+            12,
+            35,
+            375
+          ],
+          [
+            1988,
+            7,
+            42,
+            550
+          ],
+          [
+            1989,
+            7,
+            42,
+            550
+          ],
+          [
+            1990,
+            7,
+            42,
+            550
+          ]
+        ],
+        "squads": [
+          [
+            1,
+            [
+              1523
+            ]
+          ],
+          [
+            2,
+            [
+              1522,
+              1980
+            ]
+          ],
+          [
+            136,
+            [
+              1981,
+              1982
+            ]
+          ],
+          [
+            137,
+            [
+              1983
+            ]
+          ],
+          [
+            138,
+            [
+              1988,
+              1989,
+              1990
+            ]
+          ],
+          [
+            139,
+            [
+              1985,
+              1986,
+              1987
+            ]
+          ],
+          [
+            140,
+            [
+              1984
+            ]
+          ]
+        ]
+      },
+      "hivemind_source_opponent": null,
+      "stage_assets": {}
+    },
+    {
+      "mission_id": "mission-005",
+      "source_run": "/tmp/.bees-original-campaign-jhq7kyq2/.package.native-collection-59oczj9r/complete/mission-005/run.json",
+      "source_run_sha256": "ec4764ba8e87c5ceabfa3a386f8173cc5d5980f130f7a4cf9a440614132b1298",
+      "source_scene": "/tmp/.bees-original-campaign-jhq7kyq2/.package.native-collection-59oczj9r/complete/mission-005/source-level.json",
+      "source_scene_sha256": "bd195550eb17e8fe70a2383a90e1e970e928b4bd25711527210ce4664103e6d8",
+      "player_fleet_contract": {
+        "ships": [
+          [
+            1522,
+            13,
+            18,
+            300
+          ],
+          [
+            1523,
+            18,
+            7,
+            50
+          ],
+          [
+            1980,
+            13,
+            18,
+            300
+          ],
+          [
+            1981,
+            13,
+            18,
+            300
+          ],
+          [
+            1982,
+            13,
+            18,
+            300
+          ],
+          [
+            1983,
+            18,
+            7,
+            50
+          ],
+          [
+            1984,
+            18,
+            7,
+            50
+          ],
+          [
+            1985,
+            12,
+            35,
+            375
+          ],
+          [
+            1986,
+            12,
+            35,
+            375
+          ],
+          [
+            1987,
+            12,
+            35,
+            375
+          ],
+          [
+            1988,
+            7,
+            42,
+            550
+          ],
+          [
+            1989,
+            7,
+            42,
+            550
+          ],
+          [
+            1990,
+            7,
+            42,
+            550
+          ]
+        ],
+        "squads": [
+          [
+            1,
+            [
+              1523
+            ]
+          ],
+          [
+            2,
+            [
+              1522,
+              1980
+            ]
+          ],
+          [
+            136,
+            [
+              1981,
+              1982
+            ]
+          ],
+          [
+            137,
+            [
+              1983
+            ]
+          ],
+          [
+            138,
+            [
+              1988,
+              1989,
+              1990
+            ]
+          ],
+          [
+            139,
+            [
+              1985,
+              1986,
+              1987
+            ]
+          ],
+          [
+            140,
+            [
+              1984
+            ]
+          ]
+        ]
+      },
+      "hivemind_source_opponent": null,
+      "stage_assets": {}
+    },
+    {
+      "mission_id": "mission-006",
+      "source_run": "/tmp/.bees-original-campaign-jhq7kyq2/.package.native-collection-59oczj9r/complete/mission-006/run.json",
+      "source_run_sha256": "43fe05fe911db8bc15ea04ad34f679811fdc748c1ada706dc84358f8bdd6adeb",
+      "source_scene": "/tmp/.bees-original-campaign-jhq7kyq2/.package.native-collection-59oczj9r/complete/mission-006/source-level.json",
+      "source_scene_sha256": "906761e0f302f697811849db4182e07c0c153f271a2241ee71957edab24f053c",
+      "player_fleet_contract": {
+        "ships": [
+          [
+            1522,
+            13,
+            18,
+            300
+          ],
+          [
+            1523,
+            18,
+            7,
+            50
+          ],
+          [
+            1980,
+            13,
+            18,
+            300
+          ],
+          [
+            1981,
+            13,
+            18,
+            300
+          ],
+          [
+            1982,
+            13,
+            18,
+            300
+          ],
+          [
+            1983,
+            18,
+            7,
+            50
+          ],
+          [
+            1984,
+            18,
+            7,
+            50
+          ],
+          [
+            1985,
+            12,
+            35,
+            375
+          ],
+          [
+            1986,
+            12,
+            35,
+            375
+          ],
+          [
+            1987,
+            12,
+            35,
+            375
+          ],
+          [
+            1988,
+            7,
+            42,
+            550
+          ],
+          [
+            1989,
+            7,
+            42,
+            550
+          ],
+          [
+            1990,
+            7,
+            42,
+            550
+          ]
+        ],
+        "squads": [
+          [
+            1,
+            [
+              1523
+            ]
+          ],
+          [
+            2,
+            [
+              1522,
+              1980
+            ]
+          ],
+          [
+            136,
+            [
+              1981,
+              1982
+            ]
+          ],
+          [
+            137,
+            [
+              1983
+            ]
+          ],
+          [
+            138,
+            [
+              1988,
+              1989,
+              1990
+            ]
+          ],
+          [
+            139,
+            [
+              1985,
+              1986,
+              1987
+            ]
+          ],
+          [
+            140,
+            [
+              1984
+            ]
+          ]
+        ]
+      },
+      "hivemind_source_opponent": null,
+      "stage_assets": {}
+    },
+    {
+      "mission_id": "mission-007",
+      "source_run": "/tmp/.bees-original-campaign-jhq7kyq2/.package.native-collection-59oczj9r/complete/mission-007/run.json",
+      "source_run_sha256": "26cc1525c6928e7b40c3151a5a69782ec0c6ea99d974a6033536b67a7d084700",
+      "source_scene": "/tmp/.bees-original-campaign-jhq7kyq2/.package.native-collection-59oczj9r/complete/mission-007/source-level.json",
+      "source_scene_sha256": "f4ef7a71f5a3f8fe912516c8a0b40987db898f1b37e51282ccb1145641bb0bc2",
+      "player_fleet_contract": {
+        "ships": [
+          [
+            1522,
+            13,
+            18,
+            300
+          ],
+          [
+            1523,
+            18,
+            7,
+            50
+          ],
+          [
+            1980,
+            13,
+            18,
+            300
+          ],
+          [
+            1981,
+            13,
+            18,
+            300
+          ],
+          [
+            1982,
+            13,
+            18,
+            300
+          ],
+          [
+            1983,
+            18,
+            7,
+            50
+          ],
+          [
+            1984,
+            18,
+            7,
+            50
+          ],
+          [
+            1985,
+            12,
+            35,
+            375
+          ],
+          [
+            1986,
+            12,
+            35,
+            375
+          ],
+          [
+            1987,
+            12,
+            35,
+            375
+          ],
+          [
+            1988,
+            7,
+            42,
+            550
+          ],
+          [
+            1989,
+            7,
+            42,
+            550
+          ],
+          [
+            1990,
+            7,
+            42,
+            550
+          ]
+        ],
+        "squads": [
+          [
+            1,
+            [
+              1523
+            ]
+          ],
+          [
+            2,
+            [
+              1522,
+              1980
+            ]
+          ],
+          [
+            136,
+            [
+              1981,
+              1982
+            ]
+          ],
+          [
+            137,
+            [
+              1983
+            ]
+          ],
+          [
+            138,
+            [
+              1988,
+              1989,
+              1990
+            ]
+          ],
+          [
+            139,
+            [
+              1985,
+              1986,
+              1987
+            ]
+          ],
+          [
+            140,
+            [
+              1984
+            ]
+          ]
+        ]
+      },
+      "hivemind_source_opponent": null,
+      "stage_assets": {}
+    },
+    {
+      "mission_id": "mission-008",
+      "source_run": "/tmp/.bees-original-campaign-jhq7kyq2/.package.native-collection-59oczj9r/complete/mission-008/run.json",
+      "source_run_sha256": "577c2ec42d9cf064f440379777a9d4565207c6e0434b8176aec7b853ed30eee8",
+      "source_scene": "/tmp/.bees-original-campaign-jhq7kyq2/.package.native-collection-59oczj9r/complete/mission-008/source-level.json",
+      "source_scene_sha256": "1fb689dc817d17071c85164655aa3f3d135ba3b100aeae881f025541b2f6152f",
+      "player_fleet_contract": {
+        "ships": [
+          [
+            1522,
+            13,
+            18,
+            300
+          ],
+          [
+            1523,
+            18,
+            7,
+            50
+          ],
+          [
+            1980,
+            13,
+            18,
+            300
+          ],
+          [
+            1981,
+            13,
+            18,
+            300
+          ],
+          [
+            1982,
+            13,
+            18,
+            300
+          ],
+          [
+            1983,
+            18,
+            7,
+            50
+          ],
+          [
+            1984,
+            18,
+            7,
+            50
+          ],
+          [
+            1985,
+            12,
+            35,
+            375
+          ],
+          [
+            1986,
+            12,
+            35,
+            375
+          ],
+          [
+            1987,
+            12,
+            35,
+            375
+          ],
+          [
+            1988,
+            7,
+            42,
+            550
+          ],
+          [
+            1989,
+            7,
+            42,
+            550
+          ],
+          [
+            1990,
+            7,
+            42,
+            550
+          ]
+        ],
+        "squads": [
+          [
+            1,
+            [
+              1523
+            ]
+          ],
+          [
+            2,
+            [
+              1522,
+              1980
+            ]
+          ],
+          [
+            136,
+            [
+              1981,
+              1982
+            ]
+          ],
+          [
+            137,
+            [
+              1983
+            ]
+          ],
+          [
+            138,
+            [
+              1988,
+              1989,
+              1990
+            ]
+          ],
+          [
+            139,
+            [
+              1985,
+              1986,
+              1987
+            ]
+          ],
+          [
+            140,
+            [
+              1984
+            ]
+          ]
+        ]
+      },
+      "hivemind_source_opponent": null,
+      "stage_assets": {}
+    },
+    {
+      "mission_id": "mission-009",
+      "source_run": "/tmp/.bees-original-campaign-jhq7kyq2/.package.native-collection-59oczj9r/complete/mission-009/run.json",
+      "source_run_sha256": "02aab249c18825954c97ead26e965dce3a1ccbe09af39993791b76eb131877f3",
+      "source_scene": "/tmp/.bees-original-campaign-jhq7kyq2/.package.native-collection-59oczj9r/complete/mission-009/source-level.json",
+      "source_scene_sha256": "80e9e2c89a1c9ce27f1372f5c4bd0e2225e466e603685904a3fab122a4d1ce82",
+      "player_fleet_contract": {
+        "ships": [
+          [
+            1522,
+            13,
+            18,
+            300
+          ],
+          [
+            1523,
+            18,
+            7,
+            50
+          ],
+          [
+            1980,
+            13,
+            18,
+            300
+          ],
+          [
+            1981,
+            13,
+            18,
+            300
+          ],
+          [
+            1982,
+            13,
+            18,
+            300
+          ],
+          [
+            1983,
+            18,
+            7,
+            50
+          ],
+          [
+            1984,
+            18,
+            7,
+            50
+          ],
+          [
+            1985,
+            12,
+            35,
+            375
+          ],
+          [
+            1986,
+            12,
+            35,
+            375
+          ],
+          [
+            1987,
+            12,
+            35,
+            375
+          ],
+          [
+            1988,
+            7,
+            42,
+            550
+          ],
+          [
+            1989,
+            7,
+            42,
+            550
+          ],
+          [
+            1990,
+            7,
+            42,
+            550
+          ]
+        ],
+        "squads": [
+          [
+            1,
+            [
+              1523
+            ]
+          ],
+          [
+            2,
+            [
+              1522,
+              1980
+            ]
+          ],
+          [
+            136,
+            [
+              1981,
+              1982
+            ]
+          ],
+          [
+            137,
+            [
+              1983
+            ]
+          ],
+          [
+            138,
+            [
+              1988,
+              1989,
+              1990
+            ]
+          ],
+          [
+            139,
+            [
+              1985,
+              1986,
+              1987
+            ]
+          ],
+          [
+            140,
+            [
+              1984
+            ]
+          ]
+        ]
+      },
+      "hivemind_source_opponent": null,
+      "stage_assets": {},
+      "victory_variant": {
+        "depends_on": "mission-008",
+        "source_run": "/tmp/.bees-original-campaign-jhq7kyq2/.package.native-collection-59oczj9r/complete/mission-009/run.json",
+        "source_run_sha256": "02aab249c18825954c97ead26e965dce3a1ccbe09af39993791b76eb131877f3",
+        "source_scene": "/tmp/.bees-original-campaign-jhq7kyq2/.package.native-collection-59oczj9r/complete/mission-009/source-level.json",
+        "source_scene_sha256": "80e9e2c89a1c9ce27f1372f5c4bd0e2225e466e603685904a3fab122a4d1ce82",
+        "player_fleet_contract": {
+          "ships": [
+            [
+              1522,
+              13,
+              18,
+              300
+            ],
+            [
+              1523,
+              18,
+              7,
+              50
+            ],
+            [
+              1980,
+              13,
+              18,
+              300
+            ],
+            [
+              1981,
+              13,
+              18,
+              300
+            ],
+            [
+              1982,
+              13,
+              18,
+              300
+            ],
+            [
+              1983,
+              18,
+              7,
+              50
+            ],
+            [
+              1984,
+              18,
+              7,
+              50
+            ],
+            [
+              1985,
+              12,
+              35,
+              375
+            ],
+            [
+              1986,
+              12,
+              35,
+              375
+            ],
+            [
+              1987,
+              12,
+              35,
+              375
+            ],
+            [
+              1988,
+              7,
+              42,
+              550
+            ],
+            [
+              1989,
+              7,
+              42,
+              550
+            ],
+            [
+              1990,
+              7,
+              42,
+              550
+            ]
+          ],
+          "squads": [
+            [
+              1,
+              [
+                1523
+              ]
+            ],
+            [
+              2,
+              [
+                1522,
+                1980
+              ]
+            ],
+            [
+              136,
+              [
+                1981,
+                1982
+              ]
+            ],
+            [
+              137,
+              [
+                1983
+              ]
+            ],
+            [
+              138,
+              [
+                1988,
+                1989,
+                1990
+              ]
+            ],
+            [
+              139,
+              [
+                1985,
+                1986,
+                1987
+              ]
+            ],
+            [
+              140,
+              [
+                1984
+              ]
+            ]
+          ]
+        },
+        "hivemind_source_opponent": null,
+        "stage_assets": {}
+      }
+    },
+    {
+      "mission_id": "mission-010",
+      "source_run": "/tmp/.bees-original-campaign-jhq7kyq2/.package.native-collection-59oczj9r/complete/mission-010/run.json",
+      "source_run_sha256": "0cd9e12dbd3364593914133ec84232d1c2fbad0ec8fc83119f5d77961aec703d",
+      "source_scene": "/tmp/.bees-original-campaign-jhq7kyq2/.package.native-collection-59oczj9r/complete/mission-010/source-level.json",
+      "source_scene_sha256": "cc2649ac089c1bc75f74bf0417731e3d3d141c447829ad1621af1f387cab270b",
+      "player_fleet_contract": {
+        "ships": [
+          [
+            1522,
+            13,
+            18,
+            300
+          ],
+          [
+            1523,
+            18,
+            7,
+            50
+          ],
+          [
+            1980,
+            13,
+            18,
+            300
+          ],
+          [
+            1981,
+            13,
+            18,
+            300
+          ],
+          [
+            1982,
+            13,
+            18,
+            300
+          ],
+          [
+            1983,
+            18,
+            7,
+            50
+          ],
+          [
+            1984,
+            18,
+            7,
+            50
+          ],
+          [
+            1985,
+            12,
+            35,
+            375
+          ],
+          [
+            1986,
+            12,
+            35,
+            375
+          ],
+          [
+            1987,
+            12,
+            35,
+            375
+          ],
+          [
+            1988,
+            7,
+            42,
+            550
+          ],
+          [
+            1989,
+            7,
+            42,
+            550
+          ],
+          [
+            1990,
+            7,
+            42,
+            550
+          ]
+        ],
+        "squads": [
+          [
+            1,
+            [
+              1523
+            ]
+          ],
+          [
+            2,
+            [
+              1522,
+              1980
+            ]
+          ],
+          [
+            136,
+            [
+              1981,
+              1982
+            ]
+          ],
+          [
+            137,
+            [
+              1983
+            ]
+          ],
+          [
+            138,
+            [
+              1988,
+              1989,
+              1990
+            ]
+          ],
+          [
+            139,
+            [
+              1985,
+              1986,
+              1987
+            ]
+          ],
+          [
+            140,
+            [
+              1984
+            ]
+          ]
+        ]
+      },
+      "hivemind_source_opponent": null,
+      "stage_assets": {}
+    },
+    {
+      "mission_id": "mission-011",
+      "source_run": "/tmp/.bees-original-campaign-jhq7kyq2/.package.native-collection-59oczj9r/complete/mission-011/run.json",
+      "source_run_sha256": "15e5fe4a01ea6cd7a9eb48cc9622c948c4c4eb28de18eb8fbad1b36d9d28c5b0",
+      "source_scene": "/tmp/.bees-original-campaign-jhq7kyq2/.package.native-collection-59oczj9r/complete/mission-011/source-level.json",
+      "source_scene_sha256": "091d462338a341e81c0699ac2be4acf8e36908d8b84992f60292bddf7ba3950b",
+      "player_fleet_contract": {
+        "ships": [
+          [
+            1522,
+            13,
+            18,
+            300
+          ],
+          [
+            1523,
+            18,
+            7,
+            50
+          ],
+          [
+            1980,
+            13,
+            18,
+            300
+          ],
+          [
+            1981,
+            13,
+            18,
+            300
+          ],
+          [
+            1982,
+            13,
+            18,
+            300
+          ],
+          [
+            1983,
+            18,
+            7,
+            50
+          ],
+          [
+            1984,
+            18,
+            7,
+            50
+          ],
+          [
+            1985,
+            12,
+            35,
+            375
+          ],
+          [
+            1986,
+            12,
+            35,
+            375
+          ],
+          [
+            1987,
+            12,
+            35,
+            375
+          ],
+          [
+            1988,
+            7,
+            42,
+            550
+          ],
+          [
+            1989,
+            7,
+            42,
+            550
+          ],
+          [
+            1990,
+            7,
+            42,
+            550
+          ]
+        ],
+        "squads": [
+          [
+            1,
+            [
+              1523
+            ]
+          ],
+          [
+            2,
+            [
+              1522,
+              1980
+            ]
+          ],
+          [
+            136,
+            [
+              1981,
+              1982
+            ]
+          ],
+          [
+            137,
+            [
+              1983
+            ]
+          ],
+          [
+            138,
+            [
+              1988,
+              1989,
+              1990
+            ]
+          ],
+          [
+            139,
+            [
+              1985,
+              1986,
+              1987
+            ]
+          ],
+          [
+            140,
+            [
+              1984
+            ]
+          ]
+        ]
+      },
+      "hivemind_source_opponent": null,
+      "stage_assets": {}
+    },
+    {
+      "mission_id": "mission-012",
+      "source_run": "/tmp/.bees-original-campaign-jhq7kyq2/.package.native-collection-59oczj9r/complete/mission-012/run.json",
+      "source_run_sha256": "a9ea92c94d8893f455538bb114521fb18e441ece4b7e3bdf408ecae09a789c13",
+      "source_scene": "/tmp/.bees-original-campaign-jhq7kyq2/.package.native-collection-59oczj9r/complete/mission-012/source-level.json",
+      "source_scene_sha256": "c56bdbda2c8b1241deedc0b741703f385bffe085e4e67e82c209dc4cda12992f",
+      "player_fleet_contract": {
+        "ships": [
+          [
+            1522,
+            13,
+            18,
+            300
+          ],
+          [
+            1523,
+            18,
+            7,
+            50
+          ],
+          [
+            1980,
+            13,
+            18,
+            300
+          ],
+          [
+            1981,
+            13,
+            18,
+            300
+          ],
+          [
+            1982,
+            13,
+            18,
+            300
+          ],
+          [
+            1983,
+            18,
+            7,
+            50
+          ],
+          [
+            1984,
+            18,
+            7,
+            50
+          ],
+          [
+            1985,
+            12,
+            35,
+            375
+          ],
+          [
+            1986,
+            12,
+            35,
+            375
+          ],
+          [
+            1987,
+            12,
+            35,
+            375
+          ],
+          [
+            1988,
+            7,
+            42,
+            550
+          ],
+          [
+            1989,
+            7,
+            42,
+            550
+          ],
+          [
+            1990,
+            7,
+            42,
+            550
+          ],
+          [
+            1994,
+            0,
+            95,
+            2800
+          ],
+          [
+            1995,
+            0,
+            95,
+            2800
+          ],
+          [
+            1996,
+            0,
+            95,
+            2800
+          ]
+        ],
+        "squads": [
+          [
+            1,
+            [
+              1523
+            ]
+          ],
+          [
+            2,
+            [
+              1522,
+              1980
+            ]
+          ],
+          [
+            136,
+            [
+              1981,
+              1982
+            ]
+          ],
+          [
+            137,
+            [
+              1983
+            ]
+          ],
+          [
+            138,
+            [
+              1988,
+              1989,
+              1990
+            ]
+          ],
+          [
+            139,
+            [
+              1985,
+              1986,
+              1987
+            ]
+          ],
+          [
+            140,
+            [
+              1984
+            ]
+          ],
+          [
+            141,
+            [
+              1994,
+              1995,
+              1996
+            ]
+          ]
+        ]
+      },
+      "hivemind_source_opponent": null,
+      "stage_assets": {}
+    }
+  ],
+  "postcampaign_games": [],
+  "codex_initial": [
+    1,
+    8,
+    13,
+    18,
+    19
+  ],
+  "codex_progression": [
+    {
+      "mission_index": 1,
+      "reveals": [
+        {
+          "ship_type": 7,
+          "on": "finished"
+        },
+        {
+          "ship_type": 12,
+          "on": "finished"
+        },
+        {
+          "ship_type": 15,
+          "on": "finished"
+        }
+      ]
+    },
+    {
+      "mission_index": 2,
+      "reveals": [
+        {
+          "ship_type": 21,
+          "on": "finished"
+        }
+      ]
+    },
+    {
+      "mission_index": 3,
+      "reveals": [
+        {
+          "ship_type": 16,
+          "on": "finished"
+        },
+        {
+          "ship_type": 22,
+          "on": "finished"
+        }
+      ]
+    },
+    {
+      "mission_index": 4,
+      "reveals": [
+        {
+          "ship_type": 4,
+          "on": "finished"
+        },
+        {
+          "ship_type": 9,
+          "on": "victory"
+        }
+      ]
+    },
+    {
+      "mission_index": 8,
+      "reveals": [
+        {
+          "ship_type": 5,
+          "on": "victory"
+        }
+      ]
+    },
+    {
+      "mission_index": 9,
+      "reveals": [
+        {
+          "ship_type": 3,
+          "on": "finished"
+        }
+      ]
+    },
+    {
+      "mission_index": 11,
+      "reveals": [
+        {
+          "ship_type": 0,
+          "on": "finished"
+        },
+        {
+          "ship_type": 2,
+          "on": "finished"
+        },
+        {
+          "ship_type": 5,
+          "on": "finished"
+        },
+        {
+          "ship_type": 9,
+          "on": "finished"
+        },
+        {
+          "ship_type": 10,
+          "on": "finished"
+        },
+        {
+          "ship_type": 11,
+          "on": "finished"
+        },
+        {
+          "ship_type": 20,
+          "on": "finished"
+        }
+      ]
+    }
+  ],
+  "freeplay_progression": [
+    {
+      "mission_index": 1,
+      "reveals": [
+        {
+          "side": 2,
+          "ship_type": 12,
+          "on": "finished"
+        },
+        {
+          "side": 2,
+          "ship_type": 7,
+          "on": "finished"
+        },
+        {
+          "side": 1,
+          "ship_type": 21,
+          "on": "finished"
+        },
+        {
+          "side": 1,
+          "ship_type": 22,
+          "on": "finished"
+        }
+      ]
+    },
+    {
+      "mission_index": 2,
+      "reveals": [
+        {
+          "side": 1,
+          "ship_type": 16,
+          "on": "finished"
+        },
+        {
+          "side": 1,
+          "ship_type": 22,
+          "on": "finished"
+        }
+      ]
+    },
+    {
+      "mission_index": 3,
+      "reveals": [
+        {
+          "side": 1,
+          "ship_type": 4,
+          "on": "finished"
+        }
+      ]
+    },
+    {
+      "mission_index": 4,
+      "reveals": [
+        {
+          "side": 2,
+          "ship_type": 9,
+          "on": "victory"
+        }
+      ]
+    },
+    {
+      "mission_index": 6,
+      "reveals": [
+        {
+          "side": 1,
+          "ship_type": 3,
+          "on": "finished"
+        }
+      ]
+    },
+    {
+      "mission_index": 8,
+      "reveals": [
+        {
+          "side": 2,
+          "ship_type": 5,
+          "on": "victory"
+        }
+      ]
+    },
+    {
+      "mission_index": 11,
+      "reveals": [
+        {
+          "side": 2,
+          "ship_type": 0,
+          "on": "finished"
+        },
+        {
+          "side": 2,
+          "ship_type": 11,
+          "on": "finished"
+        },
+        {
+          "side": 2,
+          "ship_type": 10,
+          "on": "finished"
+        },
+        {
+          "side": 2,
+          "ship_type": 5,
+          "on": "finished"
+        },
+        {
+          "side": 2,
+          "ship_type": 9,
+          "on": "finished"
+        },
+        {
+          "side": 2,
+          "ship_type": 20,
+          "on": "finished"
+        },
+        {
+          "side": 1,
+          "ship_type": 2,
+          "on": "finished"
+        }
+      ]
+    }
+  ],
+  "shop_types": [
+    0,
+    5,
+    7,
+    9,
+    10,
+    11,
+    12,
+    13,
+    18,
+    20
+  ],
+  "grant_only_types": [],
+  "mission_progression": [
+    {
+      "mission_id": "mission-001",
+      "requires": [],
+      "advance_on": "finished",
+      "grant_on": "finished",
+      "bank_on_finished": false,
+      "on_victory": null,
+      "on_defeat": null,
+      "unlock_if_any": []
+    },
+    {
+      "mission_id": "mission-002",
+      "requires": [
+        "mission-001"
+      ],
+      "advance_on": "finished",
+      "grant_on": "finished",
+      "bank_on_finished": false,
+      "on_victory": null,
+      "on_defeat": null,
+      "unlock_if_any": []
+    },
+    {
+      "mission_id": "mission-003",
+      "requires": [
+        "mission-002"
+      ],
+      "advance_on": "finished",
+      "grant_on": "finished",
+      "bank_on_finished": false,
+      "on_victory": null,
+      "on_defeat": null,
+      "unlock_if_any": []
+    },
+    {
+      "mission_id": "mission-004",
+      "requires": [
+        "mission-003"
+      ],
+      "advance_on": "finished",
+      "grant_on": "finished",
+      "bank_on_finished": false,
+      "on_victory": null,
+      "on_defeat": null,
+      "unlock_if_any": []
+    },
+    {
+      "mission_id": "mission-005",
+      "requires": [
+        "mission-004"
+      ],
+      "advance_on": "victory",
+      "grant_on": "victory",
+      "bank_on_finished": false,
+      "on_victory": null,
+      "on_defeat": null,
+      "unlock_if_any": []
+    },
+    {
+      "mission_id": "mission-006",
+      "requires": [
+        "mission-005"
+      ],
+      "advance_on": "finished",
+      "grant_on": "victory",
+      "bank_on_finished": true,
+      "on_victory": null,
+      "on_defeat": null,
+      "unlock_if_any": []
+    },
+    {
+      "mission_id": "mission-007",
+      "requires": [],
+      "advance_on": "finished",
+      "grant_on": "victory",
+      "bank_on_finished": false,
+      "on_victory": null,
+      "on_defeat": null,
+      "unlock_if_any": [
+        {
+          "mission": "mission-005",
+          "result": "defeat"
+        },
+        {
+          "mission": "mission-006",
+          "result": "finished"
+        }
+      ]
+    },
+    {
+      "mission_id": "mission-008",
+      "requires": [
+        "mission-007"
+      ],
+      "advance_on": "finished",
+      "grant_on": "victory",
+      "bank_on_finished": false,
+      "on_victory": null,
+      "on_defeat": null,
+      "unlock_if_any": []
+    },
+    {
+      "mission_id": "mission-009",
+      "requires": [
+        "mission-008"
+      ],
+      "advance_on": "finished",
+      "grant_on": "victory",
+      "bank_on_finished": false,
+      "on_victory": {
+        "mission": "mission-008",
+        "config": "mission-009.victory.run.json"
+      },
+      "on_defeat": null,
+      "unlock_if_any": []
+    },
+    {
+      "mission_id": "mission-010",
+      "requires": [
+        "mission-009"
+      ],
+      "advance_on": "victory",
+      "grant_on": "victory",
+      "bank_on_finished": false,
+      "on_victory": null,
+      "on_defeat": null,
+      "unlock_if_any": []
+    },
+    {
+      "mission_id": "mission-011",
+      "requires": [
+        "mission-010"
+      ],
+      "advance_on": "finished",
+      "grant_on": "victory",
+      "bank_on_finished": true,
+      "on_victory": null,
+      "on_defeat": null,
+      "unlock_if_any": []
+    },
+    {
+      "mission_id": "mission-012",
+      "requires": [],
+      "advance_on": "finished",
+      "grant_on": "victory",
+      "bank_on_finished": false,
+      "on_victory": null,
+      "on_defeat": null,
+      "unlock_if_any": [
+        {
+          "mission": "mission-010",
+          "result": "defeat"
+        },
+        {
+          "mission": "mission-011",
+          "result": "finished"
+        }
+      ]
+    }
+  ],
+  "shop_unlocked_after": {
+    "0": [],
+    "5": [],
+    "7": [],
+    "9": [],
+    "10": [],
+    "11": [],
+    "12": [],
+    "13": [],
+    "18": [],
+    "20": []
+  },
+  "shop_unlocked_if_any": {
+    "0": [
+      {
+        "mission": "mission-012",
+        "result": "finished"
+      }
+    ],
+    "5": [
+      {
+        "mission": "mission-009",
+        "result": "victory"
+      },
+      {
+        "mission": "mission-012",
+        "result": "finished"
+      }
+    ],
+    "7": [
+      {
+        "mission": "mission-002",
+        "result": "finished"
+      }
+    ],
+    "9": [
+      {
+        "mission": "mission-005",
+        "result": "victory"
+      }
+    ],
+    "10": [
+      {
+        "mission": "mission-012",
+        "result": "finished"
+      }
+    ],
+    "11": [
+      {
+        "mission": "mission-012",
+        "result": "finished"
+      }
+    ],
+    "12": [
+      {
+        "mission": "mission-002",
+        "result": "finished"
+      }
+    ],
+    "20": [
+      {
+        "mission": "mission-012",
+        "result": "finished"
+      }
+    ]
+  },
+  "fleet_class_sha256": {
+    "0": "d1ab642e4a4c6dcc51c8f2f48e00d2bd887eeced98d22bd70bcacb0282aef51d",
+    "5": "aad43e23ca8456da818f2eb0b7965d361c362c91131966c3e025d0569e73bdde",
+    "7": "b2516ae1327a7780d526d92536dafeba4773edf37f8691871e3369d99634323d",
+    "9": "85b4a14a157d49e9fd57d9092b048943d362a40e9dc7e1288cd9e654192960c5",
+    "10": "86b89eb24fa704c91fcc30f5b13d07b32f1e6972fd712544f8f87cb258717416",
+    "11": "1c13b364dbdccba035ae8faedbff38ee616c2ebaceb4b609bd1da1f762bc22ca",
+    "12": "0d39c477e6c96b96ea7bb61f41ee2896adb36a0b1d95cdbb83a00a7ee7c2a3ab",
+    "13": "b6a410a6304ce91162ba5963d3717036ea72efb0927878632e3fe940de711be2",
+    "18": "91a9d8cad10c4b563006128db4df32ab472b0d0eb63483d49bd7fe06d39ec4d4",
+    "20": "e0be9df9af8cdc8f9e64a5b0a9e8144bc82a77fc0958135bf97cc851960b4918"
+  },
+  "victory_grants": [
+    {
+      "mission_index": 3,
+      "ship_type": 12,
+      "count": 2,
+      "saved_squad_id": 0
+    },
+    {
+      "mission_index": 3,
+      "ship_type": 7,
+      "count": 1,
+      "saved_squad_id": 0
+    },
+    {
+      "mission_index": 5,
+      "ship_type": 9,
+      "count": 5,
+      "saved_squad_id": 0
+    },
+    {
+      "mission_index": 2,
+      "ship_type": 7,
+      "count": 3,
+      "saved_squad_id": 138
+    },
+    {
+      "mission_index": 2,
+      "ship_type": 12,
+      "count": 3,
+      "saved_squad_id": 139
+    },
+    {
+      "mission_index": 2,
+      "ship_type": 18,
+      "count": 1,
+      "saved_squad_id": 140
+    },
+    {
+      "mission_index": 1,
+      "ship_type": 13,
+      "count": 1,
+      "saved_squad_id": 2
+    },
+    {
+      "mission_index": 1,
+      "ship_type": 13,
+      "count": 2,
+      "saved_squad_id": 136
+    },
+    {
+      "mission_index": 1,
+      "ship_type": 18,
+      "count": 1,
+      "saved_squad_id": 137
+    },
+    {
+      "mission_index": 9,
+      "ship_type": 5,
+      "count": 1,
+      "saved_squad_id": 141
+    }
+  ],
+  "victory_squads": [
+    {
+      "mission_index": 2,
+      "saved_squad_id": 138,
+      "template_saved_squad_id": 1
+    },
+    {
+      "mission_index": 2,
+      "saved_squad_id": 139,
+      "template_saved_squad_id": 1
+    },
+    {
+      "mission_index": 2,
+      "saved_squad_id": 140,
+      "template_saved_squad_id": 1
+    },
+    {
+      "mission_index": 1,
+      "saved_squad_id": 136,
+      "template_saved_squad_id": 2
+    },
+    {
+      "mission_index": 1,
+      "saved_squad_id": 137,
+      "template_saved_squad_id": 1
+    },
+    {
+      "mission_index": 9,
+      "saved_squad_id": 141,
+      "template_saved_squad_id": 1
+    }
+  ],
+  "mission_count": 12,
+  "packaged_model_files": [],
+  "packaged_runtime_files": [],
+  "packaged_stage_files": [],
+  "catalog_sha256": "d42dadfcb2bf73be819945bf3adaeb02cad3ac89ebf906cf625f639d9e4e2b30",
+  "library_sha256": "dae4055dd33700681b73c90a0e0733956a04a78a20345480ccb3bb3153e5de0f"
+}

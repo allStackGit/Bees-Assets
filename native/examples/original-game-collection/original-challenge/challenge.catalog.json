@@ -1,0 +1,325 @@
+{
+  "campaign_id": "original-human-challenge",
+  "battles": [
+    {
+      "title": "1. Discovery",
+      "config": "level-00/challenge.run.json",
+      "mission": {
+        "id": "challenge-00",
+        "player_side": 2,
+        "has_pre_level_intro": false,
+        "level_details": "Map: Pluto\nObstacles: No\nAsteroids: No\nFog of War: Yes\nMining: No",
+        "enemy_ship_counts": [
+          {
+            "ship_type": 14,
+            "count": 1
+          }
+        ],
+        "record_fleet_stats": true,
+        "persist_fleet_losses": true,
+        "score_on_victory_only": false,
+        "requires": []
+      }
+    },
+    {
+      "title": "2. No Obstacle to Success",
+      "config": "level-01/challenge.run.json",
+      "mission": {
+        "id": "challenge-01",
+        "player_side": 2,
+        "has_pre_level_intro": false,
+        "level_details": "Map: Pluto\nObstacles: Yes\nAsteroids: No\nFog of War: No\nMining: No",
+        "enemy_ship_counts": [
+          {
+            "ship_type": 14,
+            "count": 4
+          },
+          {
+            "ship_type": 15,
+            "count": 10
+          },
+          {
+            "ship_type": 21,
+            "count": 6
+          },
+          {
+            "ship_type": 22,
+            "count": 4
+          }
+        ],
+        "record_fleet_stats": true,
+        "persist_fleet_losses": true,
+        "score_on_victory_only": false,
+        "requires": [
+          "challenge-00"
+        ]
+      }
+    },
+    {
+      "title": "3. 1v1 Me",
+      "config": "level-02/challenge.run.json",
+      "mission": {
+        "id": "challenge-02",
+        "player_side": 2,
+        "has_pre_level_intro": false,
+        "level_details": "Map: Pluto\nObstacles: No\nAsteroids: No\nFog of War: Yes\nMining: No",
+        "enemy_ship_counts": [
+          {
+            "ship_type": 3,
+            "count": 1
+          }
+        ],
+        "record_fleet_stats": true,
+        "persist_fleet_losses": true,
+        "score_on_victory_only": false,
+        "requires": [
+          "challenge-01"
+        ]
+      }
+    },
+    {
+      "title": "4. 80s Space Rock",
+      "config": "level-03/challenge.run.json",
+      "mission": {
+        "id": "challenge-03",
+        "player_side": 2,
+        "has_pre_level_intro": false,
+        "level_details": "Map: Pluto\nObstacles: No\nAsteroids: Yes\nFog of War: Yes\nMining: No",
+        "enemy_ship_counts": [
+          {
+            "ship_type": 14,
+            "count": 8
+          },
+          {
+            "ship_type": 16,
+            "count": 4
+          },
+          {
+            "ship_type": 22,
+            "count": 28
+          }
+        ],
+        "record_fleet_stats": true,
+        "persist_fleet_losses": true,
+        "score_on_victory_only": false,
+        "requires": [
+          "challenge-02"
+        ]
+      }
+    },
+    {
+      "title": "5. Parallel Play",
+      "config": "level-04/challenge.run.json",
+      "mission": {
+        "id": "challenge-04",
+        "player_side": 2,
+        "has_pre_level_intro": false,
+        "level_details": "Map: Neptune\nObstacles: Yes\nAsteroids: No\nFog of War: No\nMining: No",
+        "enemy_ship_counts": [
+          {
+            "ship_type": 3,
+            "count": 1
+          },
+          {
+            "ship_type": 14,
+            "count": 4
+          },
+          {
+            "ship_type": 15,
+            "count": 10
+          },
+          {
+            "ship_type": 16,
+            "count": 6
+          },
+          {
+            "ship_type": 21,
+            "count": 12
+          },
+          {
+            "ship_type": 22,
+            "count": 8
+          }
+        ],
+        "record_fleet_stats": true,
+        "persist_fleet_losses": true,
+        "score_on_victory_only": false,
+        "requires": [
+          "challenge-03"
+        ]
+      }
+    },
+    {
+      "title": "6. 90s Space Rock",
+      "config": "level-05/challenge.run.json",
+      "mission": {
+        "id": "challenge-05",
+        "player_side": 2,
+        "has_pre_level_intro": false,
+        "level_details": "Map: Neptune\nObstacles: No\nAsteroids: Tons\nFog of War: No\nMining: No",
+        "enemy_ship_counts": [
+          {
+            "ship_type": 3,
+            "count": 3
+          },
+          {
+            "ship_type": 14,
+            "count": 4
+          },
+          {
+            "ship_type": 16,
+            "count": 2
+          },
+          {
+            "ship_type": 22,
+            "count": 8
+          }
+        ],
+        "record_fleet_stats": true,
+        "persist_fleet_losses": true,
+        "score_on_victory_only": false,
+        "requires": [
+          "challenge-04"
+        ]
+      }
+    },
+    {
+      "title": "7. Swarma",
+      "config": "level-06/challenge.run.json",
+      "mission": {
+        "id": "challenge-06",
+        "player_side": 2,
+        "has_pre_level_intro": false,
+        "level_details": "Map: Titania\nObstacles: No\nAsteroids: No\nFog of War: No\nMining: No",
+        "enemy_ship_counts": [
+          {
+            "ship_type": 14,
+            "count": 8
+          },
+          {
+            "ship_type": 15,
+            "count": 44
+          },
+          {
+            "ship_type": 22,
+            "count": 38
+          }
+        ],
+        "record_fleet_stats": true,
+        "persist_fleet_losses": true,
+        "score_on_victory_only": false,
+        "requires": [
+          "challenge-05"
+        ]
+      }
+    },
+    {
+      "title": "8. Family Reunion",
+      "config": "level-07/challenge.run.json",
+      "mission": {
+        "id": "challenge-07",
+        "player_side": 2,
+        "has_pre_level_intro": false,
+        "level_details": "Map: Titania\nObstacles: Yes\nAsteroids: No\nFog of War: No\nMining: No",
+        "enemy_ship_counts": [
+          {
+            "ship_type": 2,
+            "count": 2
+          },
+          {
+            "ship_type": 3,
+            "count": 3
+          },
+          {
+            "ship_type": 14,
+            "count": 4
+          },
+          {
+            "ship_type": 15,
+            "count": 22
+          },
+          {
+            "ship_type": 16,
+            "count": 10
+          },
+          {
+            "ship_type": 21,
+            "count": 12
+          },
+          {
+            "ship_type": 22,
+            "count": 4
+          }
+        ],
+        "record_fleet_stats": true,
+        "persist_fleet_losses": true,
+        "score_on_victory_only": false,
+        "requires": [
+          "challenge-06"
+        ]
+      }
+    },
+    {
+      "title": "9. Bumble BFF",
+      "config": "level-08/challenge.run.json",
+      "mission": {
+        "id": "challenge-08",
+        "player_side": 2,
+        "has_pre_level_intro": false,
+        "level_details": "Map: Titania\nObstacles: No\nAsteroids: No\nFog of War: No\nMining: No",
+        "enemy_ship_counts": [
+          {
+            "ship_type": 3,
+            "count": 8
+          }
+        ],
+        "record_fleet_stats": true,
+        "persist_fleet_losses": true,
+        "score_on_victory_only": false,
+        "requires": [
+          "challenge-07"
+        ]
+      }
+    },
+    {
+      "title": "10. Boss Fight",
+      "config": "level-09/challenge.run.json",
+      "mission": {
+        "id": "challenge-09",
+        "player_side": 2,
+        "has_pre_level_intro": false,
+        "level_details": "Map: Titania\nObstacles: No\nAsteroids: No\nFog of War: Yes\nMining: No",
+        "enemy_ship_counts": [
+          {
+            "ship_type": 3,
+            "count": 2
+          },
+          {
+            "ship_type": 14,
+            "count": 8
+          },
+          {
+            "ship_type": 16,
+            "count": 3
+          },
+          {
+            "ship_type": 17,
+            "count": 1
+          }
+        ],
+        "record_fleet_stats": true,
+        "persist_fleet_losses": true,
+        "score_on_victory_only": false,
+        "requires": [
+          "challenge-08"
+        ],
+        "codex_reveals": [
+          {
+            "ship_type": 17
+          }
+        ]
+      }
+    }
+  ],
+  "max_squad_ships": 10
+}

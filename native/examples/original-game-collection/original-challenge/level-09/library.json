@@ -1,0 +1,11 @@
+{
+  "library_schema": 1,
+  "games": [
+    {
+      "id": "challenge-10-boss-fight",
+      "title": "Challenge 10: Boss Fight",
+      "kind": "battle",
+      "config": "challenge.run.json"
+    }
+  ]
+}

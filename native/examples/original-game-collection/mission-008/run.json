@@ -1,0 +1,4633 @@
+{
+  "run_id": "native-unity-173dfe313d3a6d453fce",
+  "stage_name": "Minesweeper",
+  "native_stage": {
+    "collision_matrix_rows": [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      528384,
+      790528,
+      527360,
+      0,
+      0,
+      0,
+      0,
+      0,
+      526336,
+      269312,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "asteroid_prefab_numbers": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      23,
+      24,
+      25,
+      26,
+      27,
+      28
+    ]
+  },
+  "fragment_spawn": {
+    "map_bounds": {
+      "min": [
+        -251,
+        -251
+      ],
+      "max": [
+        251,
+        251
+      ]
+    },
+    "half_map_extents": [
+      256,
+      256
+    ],
+    "asteroid_max_speed_exclusive": 12,
+    "training_health_ratio": null
+  },
+  "connection_checkpoint": "connection-checkpoint.json",
+  "notifications": "events.jsonl",
+  "next_squad_item_id": 10014571,
+  "broadphase_cell_size": 20,
+  "decision_period": 1,
+  "max_rounds": 9223372036854775807,
+  "episodes_per_world": 1,
+  "rounds_per_window": 16,
+  "delivery_every": 16,
+  "timing_sample_period": 500,
+  "source_campaign_mission_id": 7,
+  "campaign_hivemind_profile": true,
+  "levels": [
+    {
+      "scene": "source-level.json",
+      "world_id": 1,
+      "level_id": 1,
+      "seed": 1992,
+      "campaign_dialogue": {
+        "titania_minesweeper": {
+          "player_side": 2
+        }
+      },
+      "reinforcements": [
+        {
+          "after_seconds": 0.1,
+          "saved_squad_ids": [
+            38
+          ],
+          "spawn": [
+            -150.0,
+            -150.0
+          ],
+          "entry": [
+            -150.0,
+            -150.0
+          ]
+        },
+        {
+          "after_seconds": 0.1,
+          "saved_squad_ids": [
+            39
+          ],
+          "spawn": [
+            -150.0,
+            -150.0
+          ],
+          "entry": [
+            -150.0,
+            -150.0
+          ]
+        },
+        {
+          "after_seconds": 0.1,
+          "saved_squad_ids": [
+            40
+          ],
+          "spawn": [
+            -150.0,
+            -150.0
+          ],
+          "entry": [
+            -150.0,
+            -150.0
+          ]
+        },
+        {
+          "after_seconds": 0.1,
+          "saved_squad_ids": [
+            41
+          ],
+          "spawn": [
+            -150.0,
+            -150.0
+          ],
+          "entry": [
+            -150.0,
+            -150.0
+          ]
+        },
+        {
+          "after_seconds": 0.1,
+          "saved_squad_ids": [
+            83
+          ],
+          "spawn": [
+            -150.0,
+            150.0
+          ],
+          "entry": [
+            -150.0,
+            150.0
+          ]
+        },
+        {
+          "after_seconds": 0.1,
+          "saved_squad_ids": [
+            84
+          ],
+          "spawn": [
+            -150.0,
+            150.0
+          ],
+          "entry": [
+            -150.0,
+            150.0
+          ]
+        },
+        {
+          "after_seconds": 0.1,
+          "saved_squad_ids": [
+            85
+          ],
+          "spawn": [
+            -150.0,
+            150.0
+          ],
+          "entry": [
+            -150.0,
+            150.0
+          ]
+        },
+        {
+          "after_seconds": 0.1,
+          "saved_squad_ids": [
+            86
+          ],
+          "spawn": [
+            100.0,
+            110.0
+          ],
+          "entry": [
+            100.0,
+            110.0
+          ]
+        },
+        {
+          "after_seconds": 0.1,
+          "saved_squad_ids": [
+            87
+          ],
+          "spawn": [
+            100.0,
+            110.0
+          ],
+          "entry": [
+            100.0,
+            110.0
+          ]
+        },
+        {
+          "after_seconds": 0.1,
+          "saved_squad_ids": [
+            88
+          ],
+          "spawn": [
+            100.0,
+            110.0
+          ],
+          "entry": [
+            100.0,
+            110.0
+          ]
+        },
+        {
+          "after_seconds": 0.1,
+          "saved_squad_ids": [
+            89
+          ],
+          "spawn": [
+            100.0,
+            110.0
+          ],
+          "entry": [
+            100.0,
+            110.0
+          ]
+        },
+        {
+          "after_seconds": 0.1,
+          "saved_squad_ids": [
+            42
+          ],
+          "spawn": [
+            100.0,
+            110.0
+          ],
+          "entry": [
+            100.0,
+            110.0
+          ]
+        },
+        {
+          "after_seconds": 0.1,
+          "saved_squad_ids": [
+            43
+          ],
+          "spawn": [
+            100.0,
+            110.0
+          ],
+          "entry": [
+            100.0,
+            110.0
+          ]
+        },
+        {
+          "after_seconds": 0.1,
+          "saved_squad_ids": [
+            44
+          ],
+          "spawn": [
+            100.0,
+            110.0
+          ],
+          "entry": [
+            100.0,
+            110.0
+          ]
+        },
+        {
+          "after_seconds": 0.1,
+          "saved_squad_ids": [
+            45
+          ],
+          "spawn": [
+            100.0,
+            110.0
+          ],
+          "entry": [
+            100.0,
+            110.0
+          ]
+        },
+        {
+          "after_seconds": 0.1,
+          "saved_squad_ids": [
+            123
+          ],
+          "spawn": [
+            205.0,
+            -35.0
+          ],
+          "entry": [
+            205.0,
+            -35.0
+          ]
+        },
+        {
+          "after_seconds": 0.1,
+          "saved_squad_ids": [
+            124
+          ],
+          "spawn": [
+            205.0,
+            -35.0
+          ],
+          "entry": [
+            205.0,
+            -35.0
+          ]
+        },
+        {
+          "after_seconds": 90.0,
+          "saved_squad_ids": [
+            19,
+            73,
+            110
+          ],
+          "spawn": [
+            325.0,
+            -225.0
+          ],
+          "entry": [
+            200.0,
+            -225.0
+          ]
+        }
+      ],
+      "extraction": {
+        "player_side": 2,
+        "center": [
+          -32.0,
+          55.0
+        ],
+        "half_extents": [
+          20.0,
+          20.0
+        ],
+        "activation_radius": 50.0,
+        "layer": 20,
+        "activation_from_center": true
+      },
+      "activate_fog_of_war": true,
+      "activate_mining": false,
+      "activate_collision_asteroids": false,
+      "has_squad_action_box": true,
+      "supply_capacity": {
+        "player_side": 2,
+        "max_tsv": 300
+      },
+      "native_layout": {
+        "map_bounds": {
+          "min": {
+            "x": -251,
+            "y": -251
+          },
+          "max": {
+            "x": 251,
+            "y": 251
+          }
+        },
+        "remove_static_ids": [
+          10000000,
+          10000001,
+          10000002,
+          10000003,
+          10000004,
+          10000005,
+          10000006,
+          10000007,
+          10000008,
+          10000009,
+          10000010,
+          10000011,
+          10000012,
+          10000013,
+          10000014,
+          10000015,
+          10000016,
+          10000017,
+          10000018,
+          10000019,
+          10000020,
+          10000021,
+          10000022,
+          10000023,
+          10000024,
+          10000025,
+          10000026,
+          10000027,
+          10000028,
+          10000029,
+          10000030,
+          10000031,
+          10000032,
+          10000033,
+          10000034,
+          10000035,
+          10000036,
+          10000037,
+          10000038,
+          10000039,
+          10000040,
+          10000041,
+          10000042,
+          10000043,
+          10000044,
+          10000045,
+          10000046,
+          10000047,
+          10000048,
+          10000049,
+          10000050,
+          10000051,
+          10000052,
+          10000053,
+          10000054,
+          10000055,
+          10000056,
+          10000057,
+          10000058,
+          10000059,
+          10000060,
+          10000061,
+          10000062,
+          10000063,
+          10000064,
+          10000065,
+          10000066,
+          10000067,
+          10000068,
+          10000069,
+          10000070,
+          10000071,
+          10000072,
+          10000073,
+          10000074
+        ],
+        "add_static_boxes": [
+          {
+            "entity_id": 10014462,
+            "position": [
+              -59.9,
+              -218.10000000000002
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -6,
+                -11.0725995
+              ],
+              [
+                6,
+                -11.0725995
+              ],
+              [
+                6,
+                11.0725995
+              ],
+              [
+                -6,
+                11.0725995
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014463,
+            "position": [
+              -101.1,
+              -176.60860000000002
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -6,
+                -18.362555
+              ],
+              [
+                6,
+                -18.362555
+              ],
+              [
+                6,
+                18.362555
+              ],
+              [
+                -6,
+                18.362555
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014464,
+            "position": [
+              -112.6183,
+              -64.7
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -7.3818995,
+                -5.7427295
+              ],
+              [
+                7.3818995,
+                -5.7427295
+              ],
+              [
+                7.3818995,
+                5.7427295
+              ],
+              [
+                -7.3818995,
+                5.7427295
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014465,
+            "position": [
+              237.5,
+              73.12100000000001
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -6.25,
+                -136.31108
+              ],
+              [
+                6.25,
+                -136.31108
+              ],
+              [
+                6.25,
+                136.31108
+              ],
+              [
+                -6.25,
+                136.31108
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014466,
+            "position": [
+              159.5,
+              -36.099999999999994
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -6.25,
+                -25.9409865
+              ],
+              [
+                6.25,
+                -25.9409865
+              ],
+              [
+                6.25,
+                25.9409865
+              ],
+              [
+                -6.25,
+                25.9409865
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014467,
+            "position": [
+              154.2,
+              115.4079
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -6.25,
+                -61.599895
+              ],
+              [
+                6.25,
+                -61.599895
+              ],
+              [
+                6.25,
+                61.599895
+              ],
+              [
+                -6.25,
+                61.599895
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014468,
+            "position": [
+              129.4751,
+              162.7
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -71.08071,
+                -6.919991
+              ],
+              [
+                71.08071,
+                -6.919991
+              ],
+              [
+                71.08071,
+                6.919991
+              ],
+              [
+                -71.08071,
+                6.919991
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014469,
+            "position": [
+              194.2943,
+              176.0888
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -5.8026805,
+                -7.408707
+              ],
+              [
+                5.8026805,
+                -7.408707
+              ],
+              [
+                5.8026805,
+                7.408707
+              ],
+              [
+                -5.8026805,
+                7.408707
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014470,
+            "position": [
+              131.146,
+              41.900000000000006
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -38.623755,
+                -11.927988
+              ],
+              [
+                38.623755,
+                -11.927988
+              ],
+              [
+                38.623755,
+                11.927988
+              ],
+              [
+                -38.623755,
+                11.927988
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014471,
+            "position": [
+              100.6,
+              -13.403500000000001
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -8.615082,
+                -15.4162245
+              ],
+              [
+                8.615082,
+                -15.4162245
+              ],
+              [
+                8.615082,
+                15.4162245
+              ],
+              [
+                -8.615082,
+                15.4162245
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014472,
+            "position": [
+              147.0143,
+              -22.029700000000002
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -6.700811,
+                -5.8859145
+              ],
+              [
+                6.700811,
+                -5.8859145
+              ],
+              [
+                6.700811,
+                5.8859145
+              ],
+              [
+                -6.700811,
+                5.8859145
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014473,
+            "position": [
+              -155.7,
+              60.198800000000006
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -6.25,
+                -75.109055
+              ],
+              [
+                6.25,
+                -75.109055
+              ],
+              [
+                6.25,
+                75.109055
+              ],
+              [
+                -6.25,
+                75.109055
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014474,
+            "position": [
+              180.4931,
+              -68.39999999999999
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -68.9448,
+                -6.25
+              ],
+              [
+                68.9448,
+                -6.25
+              ],
+              [
+                68.9448,
+                6.25
+              ],
+              [
+                -68.9448,
+                6.25
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014475,
+            "position": [
+              -145.3615,
+              208.44279999999998
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -31.2901515,
+                -5.785175
+              ],
+              [
+                31.2901515,
+                -5.785175
+              ],
+              [
+                31.2901515,
+                5.785175
+              ],
+              [
+                -31.2901515,
+                5.785175
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014476,
+            "position": [
+              -119.0225,
+              169.529
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -19.532475,
+                -7.013457
+              ],
+              [
+                19.532475,
+                -7.013457
+              ],
+              [
+                19.532475,
+                7.013457
+              ],
+              [
+                -19.532475,
+                7.013457
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014477,
+            "position": [
+              -168.31,
+              168.2
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -7.9916725,
+                -6.1847065
+              ],
+              [
+                7.9916725,
+                -6.1847065
+              ],
+              [
+                7.9916725,
+                6.1847065
+              ],
+              [
+                -7.9916725,
+                6.1847065
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014478,
+            "position": [
+              -128.8996,
+              4.3
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -22.148037,
+                -6.7638025
+              ],
+              [
+                22.148037,
+                -6.7638025
+              ],
+              [
+                22.148037,
+                6.7638025
+              ],
+              [
+                -22.148037,
+                6.7638025
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014479,
+            "position": [
+              -206.3958,
+              21.2
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -15.4587195,
+                -22.44211
+              ],
+              [
+                15.4587195,
+                -22.44211
+              ],
+              [
+                15.4587195,
+                22.44211
+              ],
+              [
+                -15.4587195,
+                22.44211
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014480,
+            "position": [
+              -125,
+              118.9
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -25.2104435,
+                -6.25
+              ],
+              [
+                25.2104435,
+                -6.25
+              ],
+              [
+                25.2104435,
+                6.25
+              ],
+              [
+                -25.2104435,
+                6.25
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014481,
+            "position": [
+              -59.928,
+              156.2
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -57.107965,
+                -6.25
+              ],
+              [
+                57.107965,
+                -6.25
+              ],
+              [
+                57.107965,
+                6.25
+              ],
+              [
+                -57.107965,
+                6.25
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014482,
+            "position": [
+              -43.9847,
+              198.8842
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -24.093775,
+                -6.434375
+              ],
+              [
+                24.093775,
+                -6.434375
+              ],
+              [
+                24.093775,
+                6.434375
+              ],
+              [
+                -24.093775,
+                6.434375
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014483,
+            "position": [
+              -109.2058,
+              135.5249
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -7.89375,
+                -14.5182685
+              ],
+              [
+                7.89375,
+                -14.5182685
+              ],
+              [
+                7.89375,
+                14.5182685
+              ],
+              [
+                -7.89375,
+                14.5182685
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014484,
+            "position": [
+              53,
+              5.7078
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -6.25,
+                -70.04241
+              ],
+              [
+                6.25,
+                -70.04241
+              ],
+              [
+                6.25,
+                70.04241
+              ],
+              [
+                -6.25,
+                70.04241
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014485,
+            "position": [
+              53,
+              147.37939999999998
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -6.25,
+                -35.438545
+              ],
+              [
+                6.25,
+                -35.438545
+              ],
+              [
+                6.25,
+                35.438545
+              ],
+              [
+                -6.25,
+                35.438545
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014486,
+            "position": [
+              67.3,
+              231.6718
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -6.25,
+                -23.5563085
+              ],
+              [
+                6.25,
+                -23.5563085
+              ],
+              [
+                6.25,
+                23.5563085
+              ],
+              [
+                -6.25,
+                23.5563085
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014487,
+            "position": [
+              161.3459,
+              214.2
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -88.675505,
+                -6.25
+              ],
+              [
+                88.675505,
+                -6.25
+              ],
+              [
+                88.675505,
+                6.25
+              ],
+              [
+                -88.675505,
+                6.25
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014488,
+            "position": [
+              -80.326,
+              242.79999999999998
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -141.68042,
+                -6.43375
+              ],
+              [
+                141.68042,
+                -6.43375
+              ],
+              [
+                141.68042,
+                6.43375
+              ],
+              [
+                -141.68042,
+                6.43375
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014489,
+            "position": [
+              -101.7013,
+              -200.5
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -48.49588,
+                -6.25
+              ],
+              [
+                48.49588,
+                -6.25
+              ],
+              [
+                48.49588,
+                6.25
+              ],
+              [
+                -48.49588,
+                6.25
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014490,
+            "position": [
+              -206.9554,
+              -200.4
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -27.603798,
+                -6.25
+              ],
+              [
+                27.603798,
+                -6.25
+              ],
+              [
+                27.603798,
+                6.25
+              ],
+              [
+                -27.603798,
+                6.25
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014491,
+            "position": [
+              -170.2763,
+              -65.2449
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -22.451185,
+                -24.411743
+              ],
+              [
+                22.451185,
+                -24.411743
+              ],
+              [
+                22.451185,
+                24.411743
+              ],
+              [
+                -22.451185,
+                24.411743
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014492,
+            "position": [
+              -100.7,
+              -37.9
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -6.25,
+                -49.8033675
+              ],
+              [
+                6.25,
+                -49.8033675
+              ],
+              [
+                6.25,
+                49.8033675
+              ],
+              [
+                -6.25,
+                49.8033675
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014493,
+            "position": [
+              -60.9721,
+              -123.7
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -119.927935,
+                -6.25
+              ],
+              [
+                119.927935,
+                -6.25
+              ],
+              [
+                119.927935,
+                6.25
+              ],
+              [
+                -119.927935,
+                6.25
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014494,
+            "position": [
+              86.3,
+              -170
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -63.41868,
+                -6.25
+              ],
+              [
+                63.41868,
+                -6.25
+              ],
+              [
+                63.41868,
+                6.25
+              ],
+              [
+                -63.41868,
+                6.25
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014495,
+            "position": [
+              2.571,
+              167.8236
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -17.1927985,
+                -7.7127715
+              ],
+              [
+                17.1927985,
+                -7.7127715
+              ],
+              [
+                17.1927985,
+                7.7127715
+              ],
+              [
+                -17.1927985,
+                7.7127715
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014496,
+            "position": [
+              -9.1375,
+              229.7824
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -6.4381245,
+                -8.707512
+              ],
+              [
+                6.4381245,
+                -8.707512
+              ],
+              [
+                6.4381245,
+                8.707512
+              ],
+              [
+                -6.4381245,
+                8.707512
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014497,
+            "position": [
+              -181.6,
+              187.6598
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -6.478088,
+                -26.689802
+              ],
+              [
+                6.478088,
+                -26.689802
+              ],
+              [
+                6.478088,
+                26.689802
+              ],
+              [
+                -6.478088,
+                26.689802
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014498,
+            "position": [
+              -174.3438,
+              133.79999999999998
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -23.567484,
+                -5.737364
+              ],
+              [
+                23.567484,
+                -5.737364
+              ],
+              [
+                23.567484,
+                5.737364
+              ],
+              [
+                -23.567484,
+                5.737364
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014499,
+            "position": [
+              -167.9946,
+              93.9606
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -7.355625,
+                -5.828693
+              ],
+              [
+                7.355625,
+                -5.828693
+              ],
+              [
+                7.355625,
+                5.828693
+              ],
+              [
+                -7.355625,
+                5.828693
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014500,
+            "position": [
+              -216.1,
+              93.9606
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -7.355625,
+                -5.828693
+              ],
+              [
+                7.355625,
+                -5.828693
+              ],
+              [
+                7.355625,
+                5.828693
+              ],
+              [
+                -7.355625,
+                5.828693
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014501,
+            "position": [
+              -227.7,
+              27.599999999999998
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -6.25,
+                -222.206865
+              ],
+              [
+                6.25,
+                -222.206865
+              ],
+              [
+                6.25,
+                222.206865
+              ],
+              [
+                -6.25,
+                222.206865
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014502,
+            "position": [
+              27.6,
+              -96.3476
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -6.25,
+                -22.156498
+              ],
+              [
+                6.25,
+                -22.156498
+              ],
+              [
+                6.25,
+                22.156498
+              ],
+              [
+                -6.25,
+                22.156498
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014503,
+            "position": [
+              46.6081,
+              -68.7
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -24.6984425,
+                -6.25
+              ],
+              [
+                24.6984425,
+                -6.25
+              ],
+              [
+                24.6984425,
+                6.25
+              ],
+              [
+                -24.6984425,
+                6.25
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014504,
+            "position": [
+              216.6575,
+              -8.700000000000001
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -17.065897,
+                -6.25
+              ],
+              [
+                17.065897,
+                -6.25
+              ],
+              [
+                17.065897,
+                6.25
+              ],
+              [
+                -17.065897,
+                6.25
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014505,
+            "position": [
+              207.6,
+              25.217
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -7.9970795,
+                -28.738798
+              ],
+              [
+                7.9970795,
+                -28.738798
+              ],
+              [
+                7.9970795,
+                28.738798
+              ],
+              [
+                -7.9970795,
+                28.738798
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014506,
+            "position": [
+              105.6,
+              -109.8613
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -6.25,
+                -54.236845
+              ],
+              [
+                6.25,
+                -54.236845
+              ],
+              [
+                6.25,
+                54.236845
+              ],
+              [
+                -6.25,
+                54.236845
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014507,
+            "position": [
+              -164.4,
+              -200.5
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -15,
+                -6.264381
+              ],
+              [
+                15,
+                -6.264381
+              ],
+              [
+                15,
+                6.264381
+              ],
+              [
+                -15,
+                6.264381
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014508,
+            "position": [
+              -174,
+              -103.2379
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -6.066904,
+                -14.4640035
+              ],
+              [
+                6.066904,
+                -14.4640035
+              ],
+              [
+                6.066904,
+                14.4640035
+              ],
+              [
+                -6.066904,
+                14.4640035
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014509,
+            "position": [
+              -207.2931,
+              -49.9
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -14.842782,
+                -6.264381
+              ],
+              [
+                14.842782,
+                -6.264381
+              ],
+              [
+                14.842782,
+                6.264381
+              ],
+              [
+                -14.842782,
+                6.264381
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014510,
+            "position": [
+              -133.8456,
+              -64.7835
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -13.895625,
+                -5.7118625
+              ],
+              [
+                13.895625,
+                -5.7118625
+              ],
+              [
+                13.895625,
+                5.7118625
+              ],
+              [
+                -13.895625,
+                5.7118625
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014511,
+            "position": [
+              -155.5,
+              -27.7104
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -6.25,
+                -13.481694
+              ],
+              [
+                6.25,
+                -13.481694
+              ],
+              [
+                6.25,
+                13.481694
+              ],
+              [
+                -6.25,
+                13.481694
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014512,
+            "position": [
+              -175.9254,
+              5
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -14.8092765,
+                -6.264381
+              ],
+              [
+                14.8092765,
+                -6.264381
+              ],
+              [
+                14.8092765,
+                6.264381
+              ],
+              [
+                -14.8092765,
+                6.264381
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014513,
+            "position": [
+              -101.1,
+              -102.26429999999999
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -6.25,
+                -15.693536
+              ],
+              [
+                6.25,
+                -15.693536
+              ],
+              [
+                6.25,
+                15.693536
+              ],
+              [
+                -6.25,
+                15.693536
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014514,
+            "position": [
+              29.2289,
+              -146.8213
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -5.714375,
+                -17.2857285
+              ],
+              [
+                5.714375,
+                -17.2857285
+              ],
+              [
+                5.714375,
+                17.2857285
+              ],
+              [
+                -5.714375,
+                17.2857285
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014515,
+            "position": [
+              -100.4,
+              -144.275
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -6.25,
+                -14.5044
+              ],
+              [
+                6.25,
+                -14.5044
+              ],
+              [
+                6.25,
+                14.5044
+              ],
+              [
+                -6.25,
+                14.5044
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014516,
+            "position": [
+              52.8,
+              93.6694
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -6.25,
+                -18.270857
+              ],
+              [
+                6.25,
+                -18.270857
+              ],
+              [
+                6.25,
+                18.270857
+              ],
+              [
+                -6.25,
+                18.270857
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014517,
+            "position": [
+              124.6609,
+              -22.5
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -16.147125,
+                -6.25
+              ],
+              [
+                16.147125,
+                -6.25
+              ],
+              [
+                16.147125,
+                6.25
+              ],
+              [
+                -16.147125,
+                6.25
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014518,
+            "position": [
+              75.8268,
+              -22.8
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -16.9594325,
+                -6.25
+              ],
+              [
+                16.9594325,
+                -6.25
+              ],
+              [
+                16.9594325,
+                6.25
+              ],
+              [
+                -16.9594325,
+                6.25
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014519,
+            "position": [
+              160,
+              10.0437
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -6.25,
+                -20.135538
+              ],
+              [
+                6.25,
+                -20.135538
+              ],
+              [
+                6.25,
+                20.135538
+              ],
+              [
+                -6.25,
+                20.135538
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014520,
+            "position": [
+              100.6958,
+              16.2429
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -8.045625,
+                -15.879345
+              ],
+              [
+                8.045625,
+                -15.879345
+              ],
+              [
+                8.045625,
+                15.879345
+              ],
+              [
+                -8.045625,
+                15.879345
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014521,
+            "position": [
+              185.1064,
+              48
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -15.675023,
+                -6.25
+              ],
+              [
+                15.675023,
+                -6.25
+              ],
+              [
+                15.675023,
+                6.25
+              ],
+              [
+                -15.675023,
+                6.25
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014522,
+            "position": [
+              126.1,
+              188.74099999999999
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -6.25,
+                -19.128866
+              ],
+              [
+                6.25,
+                -19.128866
+              ],
+              [
+                6.25,
+                19.128866
+              ],
+              [
+                -6.25,
+                19.128866
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014523,
+            "position": [
+              194.3104,
+              196.5717
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -5.7393745,
+                -13.802437
+              ],
+              [
+                5.7393745,
+                -13.802437
+              ],
+              [
+                5.7393745,
+                13.802437
+              ],
+              [
+                -5.7393745,
+                13.802437
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014524,
+            "position": [
+              215.9574,
+              163.1206
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -16.407158,
+                -6.64803
+              ],
+              [
+                16.407158,
+                -6.64803
+              ],
+              [
+                16.407158,
+                6.64803
+              ],
+              [
+                -16.407158,
+                6.64803
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014525,
+            "position": [
+              33.3296,
+              167.5116
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -13.9783365,
+                -7.8887505
+              ],
+              [
+                13.9783365,
+                -7.8887505
+              ],
+              [
+                13.9783365,
+                7.8887505
+              ],
+              [
+                -13.9783365,
+                7.8887505
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014526,
+            "position": [
+              63.2446,
+              195.10999999999999
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -16.4543135,
+                -13.189845
+              ],
+              [
+                16.4543135,
+                -13.189845
+              ],
+              [
+                16.4543135,
+                13.189845
+              ],
+              [
+                -16.4543135,
+                13.189845
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014527,
+            "position": [
+              -11.5477,
+              187.13799999999998
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -9.1975,
+                -12.1728565
+              ],
+              [
+                9.1975,
+                -12.1728565
+              ],
+              [
+                9.1975,
+                12.1728565
+              ],
+              [
+                -9.1975,
+                12.1728565
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014528,
+            "position": [
+              -11.64,
+              209.13
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -9.1975,
+                -12.1728565
+              ],
+              [
+                9.1975,
+                -12.1728565
+              ],
+              [
+                9.1975,
+                12.1728565
+              ],
+              [
+                -9.1975,
+                12.1728565
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014529,
+            "position": [
+              -61.7,
+              220.5266
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -6.25,
+                -15.87329
+              ],
+              [
+                6.25,
+                -15.87329
+              ],
+              [
+                6.25,
+                15.87329
+              ],
+              [
+                -6.25,
+                15.87329
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014530,
+            "position": [
+              -61.5,
+              177.52519999999998
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -6.25,
+                -15.669406
+              ],
+              [
+                6.25,
+                -15.669406
+              ],
+              [
+                6.25,
+                15.669406
+              ],
+              [
+                -6.25,
+                15.669406
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014531,
+            "position": [
+              -204.9752,
+              148.05939999999998
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -16.6921465,
+                -20.21119
+              ],
+              [
+                16.6921465,
+                -20.21119
+              ],
+              [
+                16.6921465,
+                20.21119
+              ],
+              [
+                -16.6921465,
+                20.21119
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014532,
+            "position": [
+              86.0367,
+              -68.3
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -14.88498,
+                -6.25
+              ],
+              [
+                14.88498,
+                -6.25
+              ],
+              [
+                14.88498,
+                6.25
+              ],
+              [
+                -14.88498,
+                6.25
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014533,
+            "position": [
+              -191.8319,
+              94
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -17.7984925,
+                -6.25
+              ],
+              [
+                17.7984925,
+                -6.25
+              ],
+              [
+                17.7984925,
+                6.25
+              ],
+              [
+                -17.7984925,
+                6.25
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014534,
+            "position": [
+              -107.7523,
+              219.795
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -8.006745,
+                -16.59745
+              ],
+              [
+                8.006745,
+                -16.59745
+              ],
+              [
+                8.006745,
+                16.59745
+              ],
+              [
+                -8.006745,
+                16.59745
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014535,
+            "position": [
+              -107.6699,
+              189.39999999999998
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -8.089677,
+                -13.794423
+              ],
+              [
+                8.089677,
+                -13.794423
+              ],
+              [
+                8.089677,
+                13.794423
+              ],
+              [
+                -8.089677,
+                13.794423
+              ]
+            ]
+          },
+          {
+            "entity_id": 10014536,
+            "position": [
+              -149.3,
+              168.7702
+            ],
+            "rotation_degrees": 0,
+            "kills_ships_on_contact": false,
+            "authored_health": 1000,
+            "prefab_name": "_Obstacle Prefab",
+            "local_corners": [
+              [
+                -11.057513,
+                -6.0554175
+              ],
+              [
+                11.057513,
+                -6.0554175
+              ],
+              [
+                11.057513,
+                6.0554175
+              ],
+              [
+                -11.057513,
+                6.0554175
+              ]
+            ]
+          }
+        ],
+        "add_map_borders": [
+          {
+            "entity_id": 10014567,
+            "prefab_name": "Top Border",
+            "position": [
+              0,
+              268
+            ],
+            "rotation_degrees": 0,
+            "local_corners": [
+              [
+                -280,
+                -12
+              ],
+              [
+                280,
+                -12
+              ],
+              [
+                280,
+                12
+              ],
+              [
+                -280,
+                12
+              ]
+            ],
+            "kills_ships_on_contact": false
+          },
+          {
+            "entity_id": 10014568,
+            "prefab_name": "Bottom Border Variant",
+            "position": [
+              0,
+              -268
+            ],
+            "rotation_degrees": 0,
+            "local_corners": [
+              [
+                -280,
+                -12
+              ],
+              [
+                280,
+                -12
+              ],
+              [
+                280,
+                12
+              ],
+              [
+                -280,
+                12
+              ]
+            ],
+            "kills_ships_on_contact": false
+          },
+          {
+            "entity_id": 10014569,
+            "prefab_name": "Right Border Variant",
+            "position": [
+              268,
+              0
+            ],
+            "rotation_degrees": 0,
+            "local_corners": [
+              [
+                -12,
+                -280
+              ],
+              [
+                12,
+                -280
+              ],
+              [
+                12,
+                280
+              ],
+              [
+                -12,
+                280
+              ]
+            ],
+            "kills_ships_on_contact": false
+          },
+          {
+            "entity_id": 10014570,
+            "prefab_name": "Left Border Variant",
+            "position": [
+              -268,
+              0
+            ],
+            "rotation_degrees": 0,
+            "local_corners": [
+              [
+                -12,
+                -280
+              ],
+              [
+                12,
+                -280
+              ],
+              [
+                12,
+                280
+              ],
+              [
+                -12,
+                280
+              ]
+            ],
+            "kills_ships_on_contact": false
+          }
+        ],
+        "add_fire_tanks": [
+          {
+            "entity_id": 10014537,
+            "position": [
+              -95.1,
+              -144.60000000000002
+            ],
+            "rotation_degrees": -75.01952542149077,
+            "layer": 30,
+            "local_vertices": [
+              [
+                4.3,
+                -1.875
+              ],
+              [
+                6.036987,
+                -1.5761254
+              ],
+              [
+                6.7490964,
+                -0.11289864
+              ],
+              [
+                6.0971804,
+                1.3749499
+              ],
+              [
+                4.3972225,
+                1.8527776
+              ],
+              [
+                -5.31389,
+                1.8000001
+              ],
+              [
+                -6.3607836,
+                1.1359239
+              ],
+              [
+                -6.7747397,
+                -0.013514794
+              ],
+              [
+                -6.3080387,
+                -1.2888889
+              ],
+              [
+                -5.234759,
+                -1.7812824
+              ],
+              [
+                3.7,
+                -1.8000001
+              ],
+              [
+                3.7,
+                -1.875
+              ]
+            ],
+            "max_health": 250,
+            "explosion_power": 350,
+            "linked_obstacle_id": 10014515
+          },
+          {
+            "entity_id": 10014538,
+            "position": [
+              -162.6,
+              -196.10000000000002
+            ],
+            "rotation_degrees": 30.16032759706134,
+            "layer": 30,
+            "local_vertices": [
+              [
+                4.3,
+                -1.875
+              ],
+              [
+                6.036987,
+                -1.5761254
+              ],
+              [
+                6.7490964,
+                -0.11289864
+              ],
+              [
+                6.0971804,
+                1.3749499
+              ],
+              [
+                4.3972225,
+                1.8527776
+              ],
+              [
+                -5.31389,
+                1.8000001
+              ],
+              [
+                -6.3607836,
+                1.1359239
+              ],
+              [
+                -6.7747397,
+                -0.013514794
+              ],
+              [
+                -6.3080387,
+                -1.2888889
+              ],
+              [
+                -5.234759,
+                -1.7812824
+              ],
+              [
+                3.7,
+                -1.8000001
+              ],
+              [
+                3.7,
+                -1.875
+              ]
+            ],
+            "max_health": 250,
+            "explosion_power": 350,
+            "linked_obstacle_id": 10014507
+          },
+          {
+            "entity_id": 10014539,
+            "position": [
+              -208,
+              -44.8
+            ],
+            "rotation_degrees": -25.35242988895126,
+            "layer": 30,
+            "local_vertices": [
+              [
+                4.3,
+                -1.875
+              ],
+              [
+                6.036987,
+                -1.5761254
+              ],
+              [
+                6.7490964,
+                -0.11289864
+              ],
+              [
+                6.0971804,
+                1.3749499
+              ],
+              [
+                4.3972225,
+                1.8527776
+              ],
+              [
+                -5.31389,
+                1.8000001
+              ],
+              [
+                -6.3607836,
+                1.1359239
+              ],
+              [
+                -6.7747397,
+                -0.013514794
+              ],
+              [
+                -6.3080387,
+                -1.2888889
+              ],
+              [
+                -5.234759,
+                -1.7812824
+              ],
+              [
+                3.7,
+                -1.8000001
+              ],
+              [
+                3.7,
+                -1.875
+              ]
+            ],
+            "max_health": 250,
+            "explosion_power": 350,
+            "linked_obstacle_id": 10014509
+          },
+          {
+            "entity_id": 10014540,
+            "position": [
+              -169.7,
+              -103.6
+            ],
+            "rotation_degrees": 50.26736276592151,
+            "layer": 30,
+            "local_vertices": [
+              [
+                4.3,
+                -1.875
+              ],
+              [
+                6.036987,
+                -1.5761254
+              ],
+              [
+                6.7490964,
+                -0.11289864
+              ],
+              [
+                6.0971804,
+                1.3749499
+              ],
+              [
+                4.3972225,
+                1.8527776
+              ],
+              [
+                -5.31389,
+                1.8000001
+              ],
+              [
+                -6.3607836,
+                1.1359239
+              ],
+              [
+                -6.7747397,
+                -0.013514794
+              ],
+              [
+                -6.3080387,
+                -1.2888889
+              ],
+              [
+                -5.234759,
+                -1.7812824
+              ],
+              [
+                3.7,
+                -1.8000001
+              ],
+              [
+                3.7,
+                -1.875
+              ]
+            ],
+            "max_health": 250,
+            "explosion_power": 350,
+            "linked_obstacle_id": 10014508
+          },
+          {
+            "entity_id": 10014541,
+            "position": [
+              -133.8,
+              -59.099999999999994
+            ],
+            "rotation_degrees": -4.699919089647128,
+            "layer": 30,
+            "local_vertices": [
+              [
+                4.3,
+                -1.875
+              ],
+              [
+                6.036987,
+                -1.5761254
+              ],
+              [
+                6.7490964,
+                -0.11289864
+              ],
+              [
+                6.0971804,
+                1.3749499
+              ],
+              [
+                4.3972225,
+                1.8527776
+              ],
+              [
+                -5.31389,
+                1.8000001
+              ],
+              [
+                -6.3607836,
+                1.1359239
+              ],
+              [
+                -6.7747397,
+                -0.013514794
+              ],
+              [
+                -6.3080387,
+                -1.2888889
+              ],
+              [
+                -5.234759,
+                -1.7812824
+              ],
+              [
+                3.7,
+                -1.8000001
+              ],
+              [
+                3.7,
+                -1.875
+              ]
+            ],
+            "max_health": 250,
+            "explosion_power": 350,
+            "linked_obstacle_id": 10014510
+          },
+          {
+            "entity_id": 10014542,
+            "position": [
+              -158.2,
+              -32.4
+            ],
+            "rotation_degrees": 22.4303928590961,
+            "layer": 30,
+            "local_vertices": [
+              [
+                4.3,
+                -1.875
+              ],
+              [
+                6.036987,
+                -1.5761254
+              ],
+              [
+                6.7490964,
+                -0.11289864
+              ],
+              [
+                6.0971804,
+                1.3749499
+              ],
+              [
+                4.3972225,
+                1.8527776
+              ],
+              [
+                -5.31389,
+                1.8000001
+              ],
+              [
+                -6.3607836,
+                1.1359239
+              ],
+              [
+                -6.7747397,
+                -0.013514794
+              ],
+              [
+                -6.3080387,
+                -1.2888889
+              ],
+              [
+                -5.234759,
+                -1.7812824
+              ],
+              [
+                3.7,
+                -1.8000001
+              ],
+              [
+                3.7,
+                -1.875
+              ]
+            ],
+            "max_health": 250,
+            "explosion_power": 350,
+            "linked_obstacle_id": 10014511
+          },
+          {
+            "entity_id": 10014543,
+            "position": [
+              -107.1,
+              -100.8
+            ],
+            "rotation_degrees": -50.22718947102224,
+            "layer": 30,
+            "local_vertices": [
+              [
+                4.3,
+                -1.875
+              ],
+              [
+                6.036987,
+                -1.5761254
+              ],
+              [
+                6.7490964,
+                -0.11289864
+              ],
+              [
+                6.0971804,
+                1.3749499
+              ],
+              [
+                4.3972225,
+                1.8527776
+              ],
+              [
+                -5.31389,
+                1.8000001
+              ],
+              [
+                -6.3607836,
+                1.1359239
+              ],
+              [
+                -6.7747397,
+                -0.013514794
+              ],
+              [
+                -6.3080387,
+                -1.2888889
+              ],
+              [
+                -5.234759,
+                -1.7812824
+              ],
+              [
+                3.7,
+                -1.8000001
+              ],
+              [
+                3.7,
+                -1.875
+              ]
+            ],
+            "max_health": 250,
+            "explosion_power": 350,
+            "linked_obstacle_id": 10014513
+          },
+          {
+            "entity_id": 10014544,
+            "position": [
+              -176.6,
+              10.899999999999999
+            ],
+            "rotation_degrees": 0,
+            "layer": 30,
+            "local_vertices": [
+              [
+                4.3,
+                -1.875
+              ],
+              [
+                6.036987,
+                -1.5761254
+              ],
+              [
+                6.7490964,
+                -0.11289864
+              ],
+              [
+                6.0971804,
+                1.3749499
+              ],
+              [
+                4.3972225,
+                1.8527776
+              ],
+              [
+                -5.31389,
+                1.8000001
+              ],
+              [
+                -6.3607836,
+                1.1359239
+              ],
+              [
+                -6.7747397,
+                -0.013514794
+              ],
+              [
+                -6.3080387,
+                -1.2888889
+              ],
+              [
+                -5.234759,
+                -1.7812824
+              ],
+              [
+                3.7,
+                -1.8000001
+              ],
+              [
+                3.7,
+                -1.875
+              ]
+            ],
+            "max_health": 250,
+            "explosion_power": 350,
+            "linked_obstacle_id": 10014512
+          },
+          {
+            "entity_id": 10014545,
+            "position": [
+              26.8,
+              -147.05006
+            ],
+            "rotation_degrees": 0,
+            "layer": 30,
+            "local_vertices": [
+              [
+                4.3,
+                -1.875
+              ],
+              [
+                6.036987,
+                -1.5761254
+              ],
+              [
+                6.7490964,
+                -0.11289864
+              ],
+              [
+                6.0971804,
+                1.3749499
+              ],
+              [
+                4.3972225,
+                1.8527776
+              ],
+              [
+                -5.31389,
+                1.8000001
+              ],
+              [
+                -6.3607836,
+                1.1359239
+              ],
+              [
+                -6.7747397,
+                -0.013514794
+              ],
+              [
+                -6.3080387,
+                -1.2888889
+              ],
+              [
+                -5.234759,
+                -1.7812824
+              ],
+              [
+                3.7,
+                -1.8000001
+              ],
+              [
+                3.7,
+                -1.875
+              ]
+            ],
+            "max_health": 250,
+            "explosion_power": 350,
+            "linked_obstacle_id": 10014514
+          },
+          {
+            "entity_id": 10014546,
+            "position": [
+              49.3,
+              89.2
+            ],
+            "rotation_degrees": -135.7519926701794,
+            "layer": 30,
+            "local_vertices": [
+              [
+                4.3,
+                -1.875
+              ],
+              [
+                6.036987,
+                -1.5761254
+              ],
+              [
+                6.7490964,
+                -0.11289864
+              ],
+              [
+                6.0971804,
+                1.3749499
+              ],
+              [
+                4.3972225,
+                1.8527776
+              ],
+              [
+                -5.31389,
+                1.8000001
+              ],
+              [
+                -6.3607836,
+                1.1359239
+              ],
+              [
+                -6.7747397,
+                -0.013514794
+              ],
+              [
+                -6.3080387,
+                -1.2888889
+              ],
+              [
+                -5.234759,
+                -1.7812824
+              ],
+              [
+                3.7,
+                -1.8000001
+              ],
+              [
+                3.7,
+                -1.875
+              ]
+            ],
+            "max_health": 250,
+            "explosion_power": 350,
+            "linked_obstacle_id": 10014516
+          },
+          {
+            "entity_id": 10014547,
+            "position": [
+              124.1,
+              -27.5
+            ],
+            "rotation_degrees": 16.773911364339142,
+            "layer": 30,
+            "local_vertices": [
+              [
+                4.3,
+                -1.875
+              ],
+              [
+                6.036987,
+                -1.5761254
+              ],
+              [
+                6.7490964,
+                -0.11289864
+              ],
+              [
+                6.0971804,
+                1.3749499
+              ],
+              [
+                4.3972225,
+                1.8527776
+              ],
+              [
+                -5.31389,
+                1.8000001
+              ],
+              [
+                -6.3607836,
+                1.1359239
+              ],
+              [
+                -6.7747397,
+                -0.013514794
+              ],
+              [
+                -6.3080387,
+                -1.2888889
+              ],
+              [
+                -5.234759,
+                -1.7812824
+              ],
+              [
+                3.7,
+                -1.8000001
+              ],
+              [
+                3.7,
+                -1.875
+              ]
+            ],
+            "max_health": 250,
+            "explosion_power": 350,
+            "linked_obstacle_id": 10014517
+          },
+          {
+            "entity_id": 10014548,
+            "position": [
+              75.9,
+              -17.1
+            ],
+            "rotation_degrees": -26.284916692925663,
+            "layer": 30,
+            "local_vertices": [
+              [
+                4.3,
+                -1.875
+              ],
+              [
+                6.036987,
+                -1.5761254
+              ],
+              [
+                6.7490964,
+                -0.11289864
+              ],
+              [
+                6.0971804,
+                1.3749499
+              ],
+              [
+                4.3972225,
+                1.8527776
+              ],
+              [
+                -5.31389,
+                1.8000001
+              ],
+              [
+                -6.3607836,
+                1.1359239
+              ],
+              [
+                -6.7747397,
+                -0.013514794
+              ],
+              [
+                -6.3080387,
+                -1.2888889
+              ],
+              [
+                -5.234759,
+                -1.7812824
+              ],
+              [
+                3.7,
+                -1.8000001
+              ],
+              [
+                3.7,
+                -1.875
+              ]
+            ],
+            "max_health": 250,
+            "explosion_power": 350,
+            "linked_obstacle_id": 10014518
+          },
+          {
+            "entity_id": 10014549,
+            "position": [
+              154.5,
+              5.3
+            ],
+            "rotation_degrees": -68.43056326161029,
+            "layer": 30,
+            "local_vertices": [
+              [
+                4.3,
+                -1.875
+              ],
+              [
+                6.036987,
+                -1.5761254
+              ],
+              [
+                6.7490964,
+                -0.11289864
+              ],
+              [
+                6.0971804,
+                1.3749499
+              ],
+              [
+                4.3972225,
+                1.8527776
+              ],
+              [
+                -5.31389,
+                1.8000001
+              ],
+              [
+                -6.3607836,
+                1.1359239
+              ],
+              [
+                -6.7747397,
+                -0.013514794
+              ],
+              [
+                -6.3080387,
+                -1.2888889
+              ],
+              [
+                -5.234759,
+                -1.7812824
+              ],
+              [
+                3.7,
+                -1.8000001
+              ],
+              [
+                3.7,
+                -1.875
+              ]
+            ],
+            "max_health": 250,
+            "explosion_power": 350,
+            "linked_obstacle_id": 10014519
+          },
+          {
+            "entity_id": 10014550,
+            "position": [
+              106.5,
+              12.399999999999999
+            ],
+            "rotation_degrees": 44.39989226436079,
+            "layer": 30,
+            "local_vertices": [
+              [
+                4.3,
+                -1.875
+              ],
+              [
+                6.036987,
+                -1.5761254
+              ],
+              [
+                6.7490964,
+                -0.11289864
+              ],
+              [
+                6.0971804,
+                1.3749499
+              ],
+              [
+                4.3972225,
+                1.8527776
+              ],
+              [
+                -5.31389,
+                1.8000001
+              ],
+              [
+                -6.3607836,
+                1.1359239
+              ],
+              [
+                -6.7747397,
+                -0.013514794
+              ],
+              [
+                -6.3080387,
+                -1.2888889
+              ],
+              [
+                -5.234759,
+                -1.7812824
+              ],
+              [
+                3.7,
+                -1.8000001
+              ],
+              [
+                3.7,
+                -1.875
+              ]
+            ],
+            "max_health": 250,
+            "explosion_power": 350,
+            "linked_obstacle_id": 10014520
+          },
+          {
+            "entity_id": 10014551,
+            "position": [
+              190.4,
+              42.300000000000004
+            ],
+            "rotation_degrees": 6.729243532162152,
+            "layer": 30,
+            "local_vertices": [
+              [
+                4.3,
+                -1.875
+              ],
+              [
+                6.036987,
+                -1.5761254
+              ],
+              [
+                6.7490964,
+                -0.11289864
+              ],
+              [
+                6.0971804,
+                1.3749499
+              ],
+              [
+                4.3972225,
+                1.8527776
+              ],
+              [
+                -5.31389,
+                1.8000001
+              ],
+              [
+                -6.3607836,
+                1.1359239
+              ],
+              [
+                -6.7747397,
+                -0.013514794
+              ],
+              [
+                -6.3080387,
+                -1.2888889
+              ],
+              [
+                -5.234759,
+                -1.7812824
+              ],
+              [
+                3.7,
+                -1.8000001
+              ],
+              [
+                3.7,
+                -1.875
+              ]
+            ],
+            "max_health": 250,
+            "explosion_power": 350,
+            "linked_obstacle_id": 10014521
+          },
+          {
+            "entity_id": 10014552,
+            "position": [
+              129,
+              183.29999999999998
+            ],
+            "rotation_degrees": 25.468351003781514,
+            "layer": 30,
+            "local_vertices": [
+              [
+                4.3,
+                -1.875
+              ],
+              [
+                6.036987,
+                -1.5761254
+              ],
+              [
+                6.7490964,
+                -0.11289864
+              ],
+              [
+                6.0971804,
+                1.3749499
+              ],
+              [
+                4.3972225,
+                1.8527776
+              ],
+              [
+                -5.31389,
+                1.8000001
+              ],
+              [
+                -6.3607836,
+                1.1359239
+              ],
+              [
+                -6.7747397,
+                -0.013514794
+              ],
+              [
+                -6.3080387,
+                -1.2888889
+              ],
+              [
+                -5.234759,
+                -1.7812824
+              ],
+              [
+                3.7,
+                -1.8000001
+              ],
+              [
+                3.7,
+                -1.875
+              ]
+            ],
+            "max_health": 250,
+            "explosion_power": 350,
+            "linked_obstacle_id": 10014522
+          },
+          {
+            "entity_id": 10014553,
+            "position": [
+              199.9,
+              197.2
+            ],
+            "rotation_degrees": 63.69106318506472,
+            "layer": 30,
+            "local_vertices": [
+              [
+                4.3,
+                -1.875
+              ],
+              [
+                6.036987,
+                -1.5761254
+              ],
+              [
+                6.7490964,
+                -0.11289864
+              ],
+              [
+                6.0971804,
+                1.3749499
+              ],
+              [
+                4.3972225,
+                1.8527776
+              ],
+              [
+                -5.31389,
+                1.8000001
+              ],
+              [
+                -6.3607836,
+                1.1359239
+              ],
+              [
+                -6.7747397,
+                -0.013514794
+              ],
+              [
+                -6.3080387,
+                -1.2888889
+              ],
+              [
+                -5.234759,
+                -1.7812824
+              ],
+              [
+                3.7,
+                -1.8000001
+              ],
+              [
+                3.7,
+                -1.875
+              ]
+            ],
+            "max_health": 250,
+            "explosion_power": 350,
+            "linked_obstacle_id": 10014523
+          },
+          {
+            "entity_id": 10014554,
+            "position": [
+              216.3,
+              157.1
+            ],
+            "rotation_degrees": -21.081542537846328,
+            "layer": 30,
+            "local_vertices": [
+              [
+                4.3,
+                -1.875
+              ],
+              [
+                6.036987,
+                -1.5761254
+              ],
+              [
+                6.7490964,
+                -0.11289864
+              ],
+              [
+                6.0971804,
+                1.3749499
+              ],
+              [
+                4.3972225,
+                1.8527776
+              ],
+              [
+                -5.31389,
+                1.8000001
+              ],
+              [
+                -6.3607836,
+                1.1359239
+              ],
+              [
+                -6.7747397,
+                -0.013514794
+              ],
+              [
+                -6.3080387,
+                -1.2888889
+              ],
+              [
+                -5.234759,
+                -1.7812824
+              ],
+              [
+                3.7,
+                -1.8000001
+              ],
+              [
+                3.7,
+                -1.875
+              ]
+            ],
+            "max_health": 250,
+            "explosion_power": 350,
+            "linked_obstacle_id": 10014524
+          },
+          {
+            "entity_id": 10014555,
+            "position": [
+              28.2,
+              159.39999999999998
+            ],
+            "rotation_degrees": -4.86734070872847,
+            "layer": 30,
+            "local_vertices": [
+              [
+                4.3,
+                -1.875
+              ],
+              [
+                6.036987,
+                -1.5761254
+              ],
+              [
+                6.7490964,
+                -0.11289864
+              ],
+              [
+                6.0971804,
+                1.3749499
+              ],
+              [
+                4.3972225,
+                1.8527776
+              ],
+              [
+                -5.31389,
+                1.8000001
+              ],
+              [
+                -6.3607836,
+                1.1359239
+              ],
+              [
+                -6.7747397,
+                -0.013514794
+              ],
+              [
+                -6.3080387,
+                -1.2888889
+              ],
+              [
+                -5.234759,
+                -1.7812824
+              ],
+              [
+                3.7,
+                -1.8000001
+              ],
+              [
+                3.7,
+                -1.875
+              ]
+            ],
+            "max_health": 250,
+            "explosion_power": 350,
+            "linked_obstacle_id": 10014525
+          },
+          {
+            "entity_id": 10014556,
+            "position": [
+              76.4,
+              191
+            ],
+            "rotation_degrees": 13.818227060430392,
+            "layer": 30,
+            "local_vertices": [
+              [
+                4.3,
+                -1.875
+              ],
+              [
+                6.036987,
+                -1.5761254
+              ],
+              [
+                6.7490964,
+                -0.11289864
+              ],
+              [
+                6.0971804,
+                1.3749499
+              ],
+              [
+                4.3972225,
+                1.8527776
+              ],
+              [
+                -5.31389,
+                1.8000001
+              ],
+              [
+                -6.3607836,
+                1.1359239
+              ],
+              [
+                -6.7747397,
+                -0.013514794
+              ],
+              [
+                -6.3080387,
+                -1.2888889
+              ],
+              [
+                -5.234759,
+                -1.7812824
+              ],
+              [
+                3.7,
+                -1.8000001
+              ],
+              [
+                3.7,
+                -1.875
+              ]
+            ],
+            "max_health": 250,
+            "explosion_power": 350,
+            "linked_obstacle_id": 10014526
+          },
+          {
+            "entity_id": 10014557,
+            "position": [
+              -5.1,
+              184.89999999999998
+            ],
+            "rotation_degrees": -20.493210034384482,
+            "layer": 30,
+            "local_vertices": [
+              [
+                4.3,
+                -1.875
+              ],
+              [
+                6.036987,
+                -1.5761254
+              ],
+              [
+                6.7490964,
+                -0.11289864
+              ],
+              [
+                6.0971804,
+                1.3749499
+              ],
+              [
+                4.3972225,
+                1.8527776
+              ],
+              [
+                -5.31389,
+                1.8000001
+              ],
+              [
+                -6.3607836,
+                1.1359239
+              ],
+              [
+                -6.7747397,
+                -0.013514794
+              ],
+              [
+                -6.3080387,
+                -1.2888889
+              ],
+              [
+                -5.234759,
+                -1.7812824
+              ],
+              [
+                3.7,
+                -1.8000001
+              ],
+              [
+                3.7,
+                -1.875
+              ]
+            ],
+            "max_health": 250,
+            "explosion_power": 350,
+            "linked_obstacle_id": 10014527
+          },
+          {
+            "entity_id": 10014558,
+            "position": [
+              -3.66,
+              213.89999999999998
+            ],
+            "rotation_degrees": 23.29072457987621,
+            "layer": 30,
+            "local_vertices": [
+              [
+                4.3,
+                -1.875
+              ],
+              [
+                6.036987,
+                -1.5761254
+              ],
+              [
+                6.7490964,
+                -0.11289864
+              ],
+              [
+                6.0971804,
+                1.3749499
+              ],
+              [
+                4.3972225,
+                1.8527776
+              ],
+              [
+                -5.31389,
+                1.8000001
+              ],
+              [
+                -6.3607836,
+                1.1359239
+              ],
+              [
+                -6.7747397,
+                -0.013514794
+              ],
+              [
+                -6.3080387,
+                -1.2888889
+              ],
+              [
+                -5.234759,
+                -1.7812824
+              ],
+              [
+                3.7,
+                -1.8000001
+              ],
+              [
+                3.7,
+                -1.875
+              ]
+            ],
+            "max_health": 250,
+            "explosion_power": 350,
+            "linked_obstacle_id": 10014528
+          },
+          {
+            "entity_id": 10014559,
+            "position": [
+              -59.1,
+              225.1
+            ],
+            "rotation_degrees": 13.338003266129535,
+            "layer": 30,
+            "local_vertices": [
+              [
+                4.3,
+                -1.875
+              ],
+              [
+                6.036987,
+                -1.5761254
+              ],
+              [
+                6.7490964,
+                -0.11289864
+              ],
+              [
+                6.0971804,
+                1.3749499
+              ],
+              [
+                4.3972225,
+                1.8527776
+              ],
+              [
+                -5.31389,
+                1.8000001
+              ],
+              [
+                -6.3607836,
+                1.1359239
+              ],
+              [
+                -6.7747397,
+                -0.013514794
+              ],
+              [
+                -6.3080387,
+                -1.2888889
+              ],
+              [
+                -5.234759,
+                -1.7812824
+              ],
+              [
+                3.7,
+                -1.8000001
+              ],
+              [
+                3.7,
+                -1.875
+              ]
+            ],
+            "max_health": 250,
+            "explosion_power": 350,
+            "linked_obstacle_id": 10014529
+          },
+          {
+            "entity_id": 10014560,
+            "position": [
+              -57.3,
+              173.5
+            ],
+            "rotation_degrees": -43.93072958146378,
+            "layer": 30,
+            "local_vertices": [
+              [
+                4.3,
+                -1.875
+              ],
+              [
+                6.036987,
+                -1.5761254
+              ],
+              [
+                6.7490964,
+                -0.11289864
+              ],
+              [
+                6.0971804,
+                1.3749499
+              ],
+              [
+                4.3972225,
+                1.8527776
+              ],
+              [
+                -5.31389,
+                1.8000001
+              ],
+              [
+                -6.3607836,
+                1.1359239
+              ],
+              [
+                -6.7747397,
+                -0.013514794
+              ],
+              [
+                -6.3080387,
+                -1.2888889
+              ],
+              [
+                -5.234759,
+                -1.7812824
+              ],
+              [
+                3.7,
+                -1.8000001
+              ],
+              [
+                3.7,
+                -1.875
+              ]
+            ],
+            "max_health": 250,
+            "explosion_power": 350,
+            "linked_obstacle_id": 10014530
+          },
+          {
+            "entity_id": 10014561,
+            "position": [
+              -207.5,
+              167.1
+            ],
+            "rotation_degrees": 25.30957885155757,
+            "layer": 30,
+            "local_vertices": [
+              [
+                4.3,
+                -1.875
+              ],
+              [
+                6.036987,
+                -1.5761254
+              ],
+              [
+                6.7490964,
+                -0.11289864
+              ],
+              [
+                6.0971804,
+                1.3749499
+              ],
+              [
+                4.3972225,
+                1.8527776
+              ],
+              [
+                -5.31389,
+                1.8000001
+              ],
+              [
+                -6.3607836,
+                1.1359239
+              ],
+              [
+                -6.7747397,
+                -0.013514794
+              ],
+              [
+                -6.3080387,
+                -1.2888889
+              ],
+              [
+                -5.234759,
+                -1.7812824
+              ],
+              [
+                3.7,
+                -1.8000001
+              ],
+              [
+                3.7,
+                -1.875
+              ]
+            ],
+            "max_health": 250,
+            "explosion_power": 350,
+            "linked_obstacle_id": 10014531
+          },
+          {
+            "entity_id": 10014562,
+            "position": [
+              83.2,
+              -73.8
+            ],
+            "rotation_degrees": -12.846302412201148,
+            "layer": 30,
+            "local_vertices": [
+              [
+                4.3,
+                -1.875
+              ],
+              [
+                6.036987,
+                -1.5761254
+              ],
+              [
+                6.7490964,
+                -0.11289864
+              ],
+              [
+                6.0971804,
+                1.3749499
+              ],
+              [
+                4.3972225,
+                1.8527776
+              ],
+              [
+                -5.31389,
+                1.8000001
+              ],
+              [
+                -6.3607836,
+                1.1359239
+              ],
+              [
+                -6.7747397,
+                -0.013514794
+              ],
+              [
+                -6.3080387,
+                -1.2888889
+              ],
+              [
+                -5.234759,
+                -1.7812824
+              ],
+              [
+                3.7,
+                -1.8000001
+              ],
+              [
+                3.7,
+                -1.875
+              ]
+            ],
+            "max_health": 250,
+            "explosion_power": 350,
+            "linked_obstacle_id": 10014532
+          },
+          {
+            "entity_id": 10014563,
+            "position": [
+              -200,
+              99.7
+            ],
+            "rotation_degrees": -14.658762400242736,
+            "layer": 30,
+            "local_vertices": [
+              [
+                4.3,
+                -1.875
+              ],
+              [
+                6.036987,
+                -1.5761254
+              ],
+              [
+                6.7490964,
+                -0.11289864
+              ],
+              [
+                6.0971804,
+                1.3749499
+              ],
+              [
+                4.3972225,
+                1.8527776
+              ],
+              [
+                -5.31389,
+                1.8000001
+              ],
+              [
+                -6.3607836,
+                1.1359239
+              ],
+              [
+                -6.7747397,
+                -0.013514794
+              ],
+              [
+                -6.3080387,
+                -1.2888889
+              ],
+              [
+                -5.234759,
+                -1.7812824
+              ],
+              [
+                3.7,
+                -1.8000001
+              ],
+              [
+                3.7,
+                -1.875
+              ]
+            ],
+            "max_health": 250,
+            "explosion_power": 350,
+            "linked_obstacle_id": 10014533
+          },
+          {
+            "entity_id": 10014564,
+            "position": [
+              -103.2,
+              222.5
+            ],
+            "rotation_degrees": 2.4795090645253306,
+            "layer": 30,
+            "local_vertices": [
+              [
+                4.3,
+                -1.875
+              ],
+              [
+                6.036987,
+                -1.5761254
+              ],
+              [
+                6.7490964,
+                -0.11289864
+              ],
+              [
+                6.0971804,
+                1.3749499
+              ],
+              [
+                4.3972225,
+                1.8527776
+              ],
+              [
+                -5.31389,
+                1.8000001
+              ],
+              [
+                -6.3607836,
+                1.1359239
+              ],
+              [
+                -6.7747397,
+                -0.013514794
+              ],
+              [
+                -6.3080387,
+                -1.2888889
+              ],
+              [
+                -5.234759,
+                -1.7812824
+              ],
+              [
+                3.7,
+                -1.8000001
+              ],
+              [
+                3.7,
+                -1.875
+              ]
+            ],
+            "max_health": 250,
+            "explosion_power": 350,
+            "linked_obstacle_id": 10014534
+          },
+          {
+            "entity_id": 10014565,
+            "position": [
+              -103.2,
+              189.79999999999998
+            ],
+            "rotation_degrees": -19.37917303356973,
+            "layer": 30,
+            "local_vertices": [
+              [
+                4.3,
+                -1.875
+              ],
+              [
+                6.036987,
+                -1.5761254
+              ],
+              [
+                6.7490964,
+                -0.11289864
+              ],
+              [
+                6.0971804,
+                1.3749499
+              ],
+              [
+                4.3972225,
+                1.8527776
+              ],
+              [
+                -5.31389,
+                1.8000001
+              ],
+              [
+                -6.3607836,
+                1.1359239
+              ],
+              [
+                -6.7747397,
+                -0.013514794
+              ],
+              [
+                -6.3080387,
+                -1.2888889
+              ],
+              [
+                -5.234759,
+                -1.7812824
+              ],
+              [
+                3.7,
+                -1.8000001
+              ],
+              [
+                3.7,
+                -1.875
+              ]
+            ],
+            "max_health": 250,
+            "explosion_power": 350,
+            "linked_obstacle_id": 10014535
+          },
+          {
+            "entity_id": 10014566,
+            "position": [
+              -150.1,
+              174.29999999999998
+            ],
+            "rotation_degrees": -2.866906251578335,
+            "layer": 30,
+            "local_vertices": [
+              [
+                4.3,
+                -1.875
+              ],
+              [
+                6.036987,
+                -1.5761254
+              ],
+              [
+                6.7490964,
+                -0.11289864
+              ],
+              [
+                6.0971804,
+                1.3749499
+              ],
+              [
+                4.3972225,
+                1.8527776
+              ],
+              [
+                -5.31389,
+                1.8000001
+              ],
+              [
+                -6.3607836,
+                1.1359239
+              ],
+              [
+                -6.7747397,
+                -0.013514794
+              ],
+              [
+                -6.3080387,
+                -1.2888889
+              ],
+              [
+                -5.234759,
+                -1.7812824
+              ],
+              [
+                3.7,
+                -1.8000001
+              ],
+              [
+                3.7,
+                -1.875
+              ]
+            ],
+            "max_health": 250,
+            "explosion_power": 350,
+            "linked_obstacle_id": 10014536
+          }
+        ]
+      }
+    }
+  ]
+}

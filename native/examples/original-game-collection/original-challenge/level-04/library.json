@@ -1,0 +1,11 @@
+{
+  "library_schema": 1,
+  "games": [
+    {
+      "id": "challenge-5-parallel-play",
+      "title": "Challenge 5: Parallel Play",
+      "kind": "battle",
+      "config": "challenge.run.json"
+    }
+  ]
+}

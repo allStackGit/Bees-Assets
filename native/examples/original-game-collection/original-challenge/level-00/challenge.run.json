@@ -1,0 +1,99 @@
+{
+  "run_id": "challenge-1-discovery",
+  "stage_name": "Challenge 1: Discovery",
+  "native_stage": {
+    "collision_matrix_rows": [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      528384,
+      790528,
+      527360,
+      0,
+      0,
+      0,
+      0,
+      0,
+      526336,
+      269312,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "asteroid_prefab_numbers": [
+      1
+    ]
+  },
+  "fragment_spawn": {
+    "map_bounds": {
+      "min": [
+        -251,
+        -251
+      ],
+      "max": [
+        251,
+        251
+      ]
+    },
+    "half_map_extents": [
+      251.0,
+      251.0
+    ],
+    "asteroid_max_speed_exclusive": 4,
+    "training_health_ratio": null
+  },
+  "connection_checkpoint": "battle-connection.json",
+  "notifications": "battle-notifications.jsonl",
+  "next_squad_item_id": 1012288,
+  "broadphase_cell_size": 20,
+  "decision_period": 1,
+  "max_rounds": 18446744073709551615,
+  "episodes_per_world": 1,
+  "rounds_per_window": 16,
+  "delivery_every": 16,
+  "levels": [
+    {
+      "scene": "challenge.scene.json",
+      "world_id": 1,
+      "level_id": 1,
+      "seed": 12345,
+      "scripted_queues": [
+        {
+          "squad_item_id": 1004096,
+          "repeat": true,
+          "orders": [
+            {
+              "kind": "move_to_point",
+              "destination": [
+                0,
+                -230
+              ]
+            }
+          ]
+        }
+      ],
+      "supply_capacity": {
+        "player_side": 2,
+        "max_tsv": 25
+      },
+      "has_squad_action_box": true
+    }
+  ],
+  "host_recovery_checkpoint": "native-host-checkpoint.json"
+}
