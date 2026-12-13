@@ -820,12 +820,18 @@ def author(args) -> tuple[dict, dict, dict]:
     dt = scene["fixed_dt_seconds"]
     if not isinstance(dt, (float, int)) or not math.isfinite(dt) or dt <= 0:
         raise ValueError("invalid authored native fixed time step")
-    rounds = (math.ceil(((1 << 31) - 1) / dt) if args.no_game_timeout else
+    source_timeout_ticks = (((1 << 31) - 1) / dt
+                            if args.no_game_timeout else None)
+    if (source_timeout_ticks is not None and
+            (not math.isfinite(source_timeout_ticks) or
+             source_timeout_ticks >= 1 << 64)):
+        raise ValueError("Unity Stage timeout exceeds the native Level clock")
+    rounds = (math.ceil(source_timeout_ticks) if source_timeout_ticks is not None else
               round(args.minutes * 60 / dt))
     if args.no_game_timeout and (args.trainable or
             scene.get("policy_episode") is not None or
             any(ship.get("policy") is not None for ship in scene.get("ships", []))):
-        raise ValueError("unbounded source game timeout is only valid for non-policy gameplay")
+        raise ValueError("Unity's long default Stage timeout is only valid for non-policy gameplay")
     if args.objective_side is not None and args.objective_side not in (1, 2):
         raise ValueError("objective owner must be side 1 or 2")
     if not 1 <= rounds < 1 << 64:

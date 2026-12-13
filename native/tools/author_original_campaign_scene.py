@@ -1289,9 +1289,10 @@ def write_playable_run(output: Path, source_run: Path, scene_path: Path,
     if (type(fixed_dt) not in (int, float) or
             not math.isfinite(fixed_dt) or fixed_dt <= 0):
         raise ValueError("source campaign scene has an invalid fixed-step duration")
-    run["max_rounds"] = math.ceil(((1 << 31) - 1) / fixed_dt)
-    if run["max_rounds"] >= 1 << 64:
+    timeout_ticks = ((1 << 31) - 1) / fixed_dt
+    if not math.isfinite(timeout_ticks) or timeout_ticks >= 1 << 64:
         raise ValueError("source campaign Stage timeout exceeds the native Level clock")
+    run["max_rounds"] = math.ceil(timeout_ticks)
     run["episodes_per_world"] = 1
     run["levels"] = [{
         "scene": os.path.relpath(scene_path.resolve(), output.parent.resolve())
