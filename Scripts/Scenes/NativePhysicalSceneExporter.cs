@@ -46,7 +46,7 @@ public static class NativeEditorExportPaths
     {
         string targetDirectory = DirectoryPath;
         Directory.CreateDirectory(targetDirectory);
-        string output = Path.Combine(targetDirectory, "unity-physics2d-matrix.json");
+        string output = Path.Combine(targetDirectory, "unity-physics-matrix.json");
         var builder = new StringBuilder(550);
         builder.Append("{\n  \"schema_version\": 1,\n  \"rows\": [\n");
         for (int first = 0; first < 32; first++)

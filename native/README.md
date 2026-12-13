@@ -4487,7 +4487,7 @@ The portable `bees-sim` crate currently contains:
   rather than running silently with invented collisions or spawn weights.
 - The native collision-layer matrix can now be exported directly from the
   authoritative Unity Editor via **Bees → Native → Export Physics2D Collision
-  Matrix**. The generated `native/assets/unity-physics2d-matrix.json` contains
+  Matrix**. The generated `native/assets/unity-physics-matrix.json` contains
   the complete 32×32 permission matrix; `CollisionMatrix::from_unity_export`
   validates its version, dimensions and symmetry. The native game/worker
   must explicitly load this exported asset when constructing Level rules:
