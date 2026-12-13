@@ -1,6 +1,7 @@
 //! Bounded, create-only snapshots for moving a native player profile between
 //! machines through the existing HiveMind user-data store.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -35,8 +36,10 @@ pub fn encode_profile(root: &Path) -> io::Result<String> {
     if !metadata.file_type().is_dir() {
         return Err(invalid("native profile source must be a real directory"));
     }
+    let root = root.canonicalize()?;
+    let excluded = private_profile_paths(&root);
     let mut paths = Vec::new();
-    collect_files(root, root, &mut paths)?;
+    collect_files(&root, &root, &excluded, &mut paths)?;
     paths.sort();
     if paths.len() > MAX_FILES {
         return Err(invalid("native profile contains too many files"));
@@ -196,14 +199,61 @@ pub fn restore_profile(contents: &str, destination: &Path) -> io::Result<usize> 
     result.map(|()| total)
 }
 
-fn collect_files(root: &Path, directory: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
+/// Multiplayer invites and saved server settings contain or point at bearer
+/// tokens and private TLS keys. Keep them machine-local when a profile is
+/// backed up; restoring those paths onto another machine would be unusable
+/// even if they did not expose the original credentials.
+fn private_profile_paths(root: &Path) -> HashSet<PathBuf> {
+    let mut excluded = HashSet::from([
+        PathBuf::from("multiplayer.json"),
+        PathBuf::from("multiplayer-host.json"),
+        PathBuf::from("multiplayer-session.json"),
+        PathBuf::from("multiplayer-spectator-session.json"),
+        PathBuf::from("multiplayer-invites"),
+    ]);
+    for (filename, fields) in [
+        ("multiplayer.json", ["token_file", "", ""]),
+        ("multiplayer-host.json", ["tokens_file", "tls_private_key_der", ""]),
+    ] {
+        let path = root.join(filename);
+        let Ok(metadata) = fs::symlink_metadata(&path) else { continue };
+        if !metadata.file_type().is_file() || metadata.len() > 64 * 1024 { continue; }
+        let Ok(bytes) = fs::read(path) else { continue };
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else { continue };
+        for field in fields.into_iter().filter(|field| !field.is_empty()) {
+            let Some(configured) = value.get(field).and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let configured = Path::new(configured);
+            let relative = if configured.is_absolute() {
+                let Ok(relative) = configured.strip_prefix(root) else { continue };
+                relative
+            } else {
+                configured
+            };
+            if !relative.as_os_str().is_empty() &&
+                relative.components().all(|part| matches!(part, Component::Normal(_)))
+            {
+                excluded.insert(relative.to_path_buf());
+            }
+        }
+    }
+    excluded
+}
+
+fn collect_files(
+    root: &Path, directory: &Path, excluded: &HashSet<PathBuf>, files: &mut Vec<PathBuf>,
+) -> io::Result<()> {
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
+        let relative = entry.path().strip_prefix(root)
+            .map_err(io::Error::other)?.to_path_buf();
+        if excluded.contains(&relative) { continue; }
         let metadata = fs::symlink_metadata(entry.path())?;
         if metadata.file_type().is_dir() {
-            collect_files(root, &entry.path(), files)?;
+            collect_files(root, &entry.path(), excluded, files)?;
         } else if metadata.file_type().is_file() {
-            files.push(entry.path().strip_prefix(root).map_err(io::Error::other)?.to_path_buf());
+            files.push(relative);
         } else {
             return Err(invalid("native profile contains a symlink or special file"));
         }
