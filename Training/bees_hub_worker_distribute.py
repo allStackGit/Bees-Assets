@@ -182,6 +182,9 @@ def source_manifest(filename: Path) -> tuple[dict, str]:
         not 0 < runtime["archive_bytes"] <= 512 * 1024 ** 2
     ):
         raise ValueError("Frozen Bees runtime metadata does not match its build manifest.")
+    reused=record.get("reused_player_release_sha256")
+    if reused is not None and (not isinstance(reused,str) or not SHA.fullmatch(reused) or not runtime):
+        raise ValueError("Runtime-only release must pin a verified base player and runtime.")
     return record, hashlib.sha256(raw).hexdigest()
 
 
@@ -261,12 +264,11 @@ def distribute(manifest: Path, inventory: Path, selected: set[str],
         if match is None or match.get("archive") != archive_name:
             raise ValueError("Built Unity release lacks " + platform_name +
                              " for " + machine["machine_id"])
-        archive = absolute_local(str(source_dir / archive_name), "Unity build ZIP")
-        if archive.stat().st_size != match["archive_bytes"] or (
-            sha256_file(archive) != match["archive_sha256"]
-        ):
-            raise ValueError("Built Unity archive changed before distribution: " +
-                             archive_name)
+        archive = None if doc.get("reused_player_release_sha256") else absolute_local(
+            str(source_dir / archive_name), "Unity build ZIP")
+        if archive is not None and (archive.stat().st_size != match["archive_bytes"] or
+                sha256_file(archive) != match["archive_sha256"]):
+            raise ValueError("Built Unity archive changed before distribution: " + archive_name)
         staging = machine["install_root"] + "/incoming/" + digest
         prepared.append((machine, staging, archive, match))
         plan.append({
@@ -274,8 +276,9 @@ def distribute(manifest: Path, inventory: Path, selected: set[str],
             "platform": machine["platform"],
             "tailnet_ip": machine["tailnet_ip"],
             "release_sha256": digest,
-            "archive": archive_name,
-            "transfer_bytes": (archive.stat().st_size +
+            "archive": archive_name if archive is not None else None,
+            "reused_player_release_sha256": doc.get("reused_player_release_sha256"),
+            "transfer_bytes": ((archive.stat().st_size if archive is not None else 0) +
                                (runtime["archive_bytes"] if runtime else 0) +
                                manifest.stat().st_size +
                                sum(script.stat().st_size for script in scripts)),
@@ -292,8 +295,9 @@ def distribute(manifest: Path, inventory: Path, selected: set[str],
             machine["python_path"] + " -B " + staging +
             "/bees_hub_worker_install.py install --root " +
             machine["install_root"] + " --manifest " + staging +
-            "/worker-build-manifest.json --archive " + staging + "/" +
-            archive_name + (" --activate" if activate_now else "") +
+            "/worker-build-manifest.json" +
+            ("" if doc.get("reused_player_release_sha256") else " --archive " + staging + "/" + archive_name) +
+            (" --activate" if activate_now else "") +
             (" --cleanup-staging" if cleanup else "")
         )
         output = run(
@@ -327,7 +331,7 @@ def distribute(manifest: Path, inventory: Path, selected: set[str],
               " (" + str(index + 1) + "/" + str(len(prepared)) + ")",
               file=sys.stderr, flush=True)
         stage_remote(machine, staging)
-        scp(machine, [*scripts, manifest, archive] +
+        scp(machine, [*scripts, manifest] + ([archive] if archive is not None else []) +
             ([source_runtime] if runtime else []), staging + "/")
         remote = remote_install(machine, staging,
                                 activate_now=False, cleanup=not activate)
