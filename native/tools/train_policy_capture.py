@@ -1132,14 +1132,17 @@ def _dynamic_trajectories(
     key, teams, frames, closing, boundaries, rewards, learning_agents, starts = rollout
     terminal_tick = max(boundaries)
     prefixes = {team: events.prefix() for team, events in rewards.items()}
-    decision_rows = defaultdict(list)
+    decision_observations = defaultdict(list)
     decision_ticks = defaultdict(list)
     for tick, frame in frames:
         for agent, row in frame.items():
             _record_training_row(agent, row, learning_agents, measurements)
             if agent in learning_agents:
                 decision_ticks[agent].append(tick)
-                decision_rows[agent].append(row)
+                # Future teammate/bootstrap lookups need only the observation.
+                # Keeping full rows here retains sampled actions, log-probabilities
+                # and masks after their owning frame has been consumed.
+                decision_observations[agent].append(row["observations"])
 
     latest = {}
     next_index = defaultdict(int)
@@ -1185,7 +1188,7 @@ def _dynamic_trajectories(
             latest.pop(agent, None)
             latest_actions.pop(agent, None)
             decision_ticks.pop(agent, None)
-            decision_rows.pop(agent, None)
+            decision_observations.pop(agent, None)
             left += 1
         latest.update(frame)
         actions = {
@@ -1278,7 +1281,7 @@ def _dynamic_trajectories(
 
             next_obs = (
                 boundaries[next_tick][agent]["observations"]
-                if done else decision_rows[agent][slot + 1]["observations"]
+                if done else decision_observations[agent][slot + 1]
             )
             next_group = []
             # Most next actions are only one policy period away. Start from
@@ -1319,13 +1322,16 @@ def _dynamic_trajectories(
                 observations_by_mate = {}
                 for mate in future:
                     if done:
-                        observation = boundaries[next_tick].get(mate)
+                        row = boundaries[next_tick].get(mate)
+                        observation = row["observations"] if row is not None else None
                     else:
                         indices = decision_ticks[mate]
                         found = bisect_right(indices, next_tick) - 1
-                        observation = (decision_rows[mate][found]
+                        observation = (decision_observations[mate][found]
                                        if found >= 0 else
                                        boundaries.get(starts[mate], {}).get(mate))
+                        if isinstance(observation, dict):
+                            observation = observation["observations"]
                     if observation is not None:
                         observations_by_mate[mate] = observation
                 next_group_observation_cache[observation_key] = observations_by_mate
@@ -1344,7 +1350,7 @@ def _dynamic_trajectories(
             for mate in future:
                 observation = observations_by_mate.get(mate)
                 if mate != agent and observation is not None:
-                    next_group.append([observation["observations"]])
+                    next_group.append([observation])
             yield Trajectory(
                 steps, [next_obs], next_group,
                 f"{key[0]}:{key[1]}:{key[2]}:{agent}", behavior_id,
