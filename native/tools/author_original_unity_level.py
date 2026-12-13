@@ -1226,10 +1226,23 @@ def collision_stage(matrix: dict, palette: dict, scene: dict) -> dict:
             any(not is_int(value, 1, 28) for value in source_prefabs) or
             not is_int(palette.get("asteroid_max_speed_exclusive"), 0, 100000)):
         raise ValueError("Stage asteroid palette does not match the original physical Level")
-    return {
+    stage = {
         "collision_matrix_rows": rows,
         "asteroid_prefab_numbers": source_prefabs,
     }
+    shards = palette.get("shard_prefab_numbers")
+    pieces = palette.get("piece_prefab_numbers")
+    if (shards is None) != (pieces is None):
+        raise ValueError("Stage asteroid palette has an incomplete fragment prefab pair")
+    if shards is not None:
+        if (not isinstance(shards, list) or not shards or len(shards) > 1024 or
+                any(not is_int(value, 1, 28) for value in shards) or
+                not isinstance(pieces, list) or not pieces or len(pieces) > 1024 or
+                any(not is_int(value, 1, 18) for value in pieces)):
+            raise ValueError("Stage asteroid fragment prefab lists are invalid")
+        stage["shard_prefab_numbers"] = shards
+        stage["piece_prefab_numbers"] = pieces
+    return stage
 
 
 def source_campaign_stage_palette(scene: dict, captured: dict | None = None) -> dict:
