@@ -1025,12 +1025,38 @@ def original_release_collection(root: Path) -> tuple[Path, dict]:
     missions = receipt.get("missions")
     if not isinstance(missions, list) or len(missions) != 12:
         raise ValueError("original release requires all twelve source-authored campaign missions")
+    verified_source_digests = {}
     for index, mission in enumerate(missions, start=1):
         if not isinstance(mission, dict) or mission.get("mission_index") != index:
             raise ValueError("original campaign mission identity is missing or out of order")
         for role in ("run", "scene", "source_receipt"):
             if file_sha256(owned(mission.get(role))) != mission.get(f"{role}_sha256"):
                 raise ValueError(f"original mission {index} {role} differs from its source receipt")
+        source_receipt, _ = document(mission["source_receipt"])
+        source_digests = source_receipt.get("source_sha256")
+        if not isinstance(source_digests, dict) or not source_digests:
+            raise ValueError(f"original mission {index} has no source code/data provenance")
+        for name, expected in source_digests.items():
+            if (not isinstance(name, str) or not isinstance(expected, str) or
+                    re.fullmatch(r"[0-9a-f]{64}", expected) is None):
+                raise ValueError(f"original mission {index} has invalid source provenance")
+            if name.startswith(("unity-level/", "unity-save/", "external-source/")):
+                continue
+            relative = PurePosixPath(name)
+            if (relative.is_absolute() or "\\" in name or ":" in name or
+                    any(part in ("", ".", "..") for part in relative.parts)):
+                raise ValueError(f"original mission {index} source path is not portable")
+            path = ROOT.joinpath(*relative.parts)
+            if (path.is_symlink() or not path.is_file() or
+                    not path.resolve().is_relative_to(ROOT)):
+                raise ValueError(f"original mission {index} source file is unavailable: {name}")
+            if name not in verified_source_digests:
+                verified_source_digests[name] = file_sha256(path)
+            actual = verified_source_digests[name]
+            if actual != expected:
+                raise ValueError(
+                    f"original mission {index} is stale against source file {name}"
+                )
 
     def career(kind: str, name: str, expected_sha: str, prefix: str,
                start: int, count: int) -> dict:
