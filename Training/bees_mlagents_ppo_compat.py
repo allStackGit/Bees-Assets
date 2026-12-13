@@ -2304,8 +2304,8 @@ def _poca_cpu_tensor(values, dtype):
 
 # ML-Agents keeps each observation row as a separate NumPy array.
 # np.asarray(list_of_rows) recursively constructs a new dense array and can
-# stall for minutes under Windows when applied to the full update buffer.
-# Bound the temporary to 256 rows and keep the single final allocation.
+# stall for minutes under Windows. Copy each row directly into the final
+# contiguous float32 allocation, without an intermediate batch allocation.
 POCA_OBSERVATION_COPY_CHUNK_ROWS = 256
 
 
@@ -2324,32 +2324,20 @@ def _poca_bounded_observation_tensor(field, observation_shape):
         for start in range(0, rows, POCA_OBSERVATION_COPY_CHUNK_ROWS):
             stop = min(rows, start + POCA_OBSERVATION_COPY_CHUNK_ROWS)
             started = time.perf_counter()
-            expected_chunk_shape = (stop - start, *shape)
-            try:
-                chunk = np.asarray(field[start:stop], dtype=np.float32)
-            except (TypeError, ValueError):
-                chunk = None
-            if chunk is None or chunk.shape != expected_chunk_shape:
-                # Keep the useful row-indexed error when malformed rows make
-                # NumPy reject or reshape the bounded chunk.
-                for row_index in range(start, stop):
-                    row = field[row_index]
-                    values = (
-                        row if isinstance(row, np.ndarray)
-                        else np.asarray(row, dtype=np.float32)
-                    )
-                    if values.shape == shape:
-                        continue
+            for row_index in range(start, stop):
+                row = field[row_index]
+                # AgentBufferField entries are already ndarrays. In particular,
+                # avoid np.asarray() over the list of multiple array entries.
+                if isinstance(row, np.ndarray):
+                    values = row
+                else:
+                    values = np.asarray(row, dtype=np.float32)
+                if values.shape != shape:
                     raise ValueError(
                         f"invalid PPO observation shape at row {row_index}: "
                         f"expected {shape}, got {values.shape}"
                     )
-                # All rows are valid but a nonstandard array protocol did not
-                # yield the expected stack; preserve the exact row-copy path.
-                for row_index in range(start, stop):
-                    observations[row_index] = field[row_index]
-            else:
-                observations[start:stop] = chunk
+                observations[row_index] = values
             seconds = time.perf_counter() - started
             if seconds >= 1.0:
                 print(
