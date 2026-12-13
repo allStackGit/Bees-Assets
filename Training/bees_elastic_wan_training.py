@@ -612,6 +612,7 @@ class ElasticWanBroker(base.WanActorBroker):
         # Group identity travels with the admitted trajectory, not the reusable slot.
         self._consumed_steps_by_group: Dict[str, int] = collections.defaultdict(int)
         self._accepted_steps_by_group: Dict[str, int] = collections.defaultdict(int)
+        self._ppo_delivered_steps_by_group: Dict[str, int] = collections.defaultdict(int)
         self._accepted_steps_by_team: Dict[str, int] = collections.defaultdict(int)
         self._accepted_ghost_steps_total = 0
         self._ppo_delivered_steps_total = 0
@@ -1065,6 +1066,7 @@ class ElasticWanBroker(base.WanActorBroker):
                 },
                 "consumed_steps_by_group": dict(self._consumed_steps_by_group),
                 "accepted_steps_by_group": dict(self._accepted_steps_by_group),
+                "ppo_delivered_steps_by_group": dict(self._ppo_delivered_steps_by_group),
                 "policy_cycle": self._policy_cycle,
                 "learning_team": self._learning_team_id,
                 "learning_team_epoch": self._learning_team_epoch,
@@ -1901,6 +1903,7 @@ class ElasticWanBroker(base.WanActorBroker):
             lags = []
             actor_steps = collections.defaultdict(int)
             group_steps = collections.defaultdict(int)
+            delivered_group_steps = collections.Counter()
             consumed_stale_count = consumed_stale_steps = 0
             discarded_count = discarded_steps = 0
             delivered_steps = release_steps = 0
@@ -1960,6 +1963,8 @@ class ElasticWanBroker(base.WanActorBroker):
                     release_steps += steps
                     if delivered:
                         delivered_steps += steps
+                        if group is not None:
+                            delivered_group_steps[group] += steps
                         if self._curriculum:
                             from bees_wan_transport import curriculum_battle_weight
                             provenance = (curriculum_identity,curriculum_probability)
@@ -2001,6 +2006,7 @@ class ElasticWanBroker(base.WanActorBroker):
             self._discarded_stale_trajectories += discarded_count
             self._discarded_stale_trajectory_steps += discarded_steps
             self._ppo_delivered_steps_total += delivered_steps
+            self._ppo_delivered_steps_by_group.update(delivered_group_steps)
             self._record_curriculum_steps_locked(curriculum_steps, curriculum_weighted_steps)
             return lags
 
@@ -2028,8 +2034,10 @@ class ElasticWanBroker(base.WanActorBroker):
                 self._consumed_stale_steps += int(step_count)
 
     def record_ppo_trajectory_delivered(self, step_count: int, curriculum_battle_identity=None,
-                                        curriculum_battle_probability=None) -> None:
+                                        curriculum_battle_probability=None, *, supply_group=None) -> None:
         """Count remote experiences dequeued by the learning team's PPO trainer."""
+        if supply_group is not None and not isinstance(supply_group,str):
+            raise ValueError("Invalid trajectory supply group.")
         if step_count < 0:
             raise ValueError("PPO delivered trajectory step count may not be negative")
         with self._condition:
@@ -2044,6 +2052,8 @@ class ElasticWanBroker(base.WanActorBroker):
                 weighted[(stage, replay)] = weight * int(step_count)
             self._release_pending_experiences_locked(step_count)
             self._ppo_delivered_steps_total += int(step_count)
+            if supply_group is not None:
+                self._ppo_delivered_steps_by_group[supply_group] += int(step_count)
             self._record_curriculum_steps_locked(counts, weighted)
 
     def _record_curriculum_steps_locked(self, counts, weighted):
@@ -2528,6 +2538,11 @@ class ElasticWanBroker(base.WanActorBroker):
                                                for actor in active},
                 registered_execution_revisions={str(actor):self._registrations[actor]["execution_revision"]
                                                 for actor in active},
+                registered_supply_groups={str(actor):self._registrations[actor].get("supply_group")
+                                          for actor in active},
+                accepted_steps_by_group=dict(self._accepted_steps_by_group),
+                consumed_steps_by_group=dict(self._consumed_steps_by_group),
+                ppo_delivered_steps_by_group=dict(self._ppo_delivered_steps_by_group),
                 accepted_learning_and_other_steps_total=sum(self._accepted_steps_by_team.values()),
                 accepted_stale_steps_total=self._accepted_stale_steps,
                 consumed_stale_steps_total=self._consumed_stale_steps,
