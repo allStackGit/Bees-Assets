@@ -363,7 +363,15 @@ impl NativeLevelInferenceBatch {
     }
 
     pub fn footprint(&self) -> PolicyBatchFootprint {
-        self.batch.footprint()
+        let mut footprint = self.batch.footprint();
+        let f32_bytes = std::mem::size_of::<f32>();
+        footprint.behavior_statistics_payload_bytes = self.behavior_statistics
+            .len().saturating_mul(f32_bytes);
+        footprint.reserved_numeric_capacity_bytes =
+            footprint.reserved_numeric_capacity_bytes.saturating_add(
+                self.behavior_statistics.capacity().saturating_mul(f32_bytes),
+            );
+        footprint
     }
 
     pub fn observations(&self) -> &[f32] {

@@ -96,6 +96,7 @@ pub struct PolicyBatchFootprint {
     pub agents: usize,
     pub observation_payload_bytes: usize,
     pub action_output_payload_bytes: usize,
+    pub behavior_statistics_payload_bytes: usize,
     pub reserved_numeric_capacity_bytes: usize,
 }
 
@@ -174,6 +175,7 @@ impl PolicyBatch {
             agents: self.keys.len(),
             observation_payload_bytes,
             action_output_payload_bytes,
+            behavior_statistics_payload_bytes: 0,
             reserved_numeric_capacity_bytes,
         }
     }
