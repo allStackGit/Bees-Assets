@@ -3993,26 +3993,8 @@ impl NativePhysicalScene {
                 !occupied.iter().any(|&(earlier, prior_radius)|
                     (earlier - candidate).length_squared() < (prior_radius + radius).powi(2))
             };
-            let mut placement = None;
-            'ring: for ring in 1_i32..=12 {
-                for x in -ring..=ring {
-                    for y in -ring..=ring {
-                        if x.abs().max(y.abs()) != ring { continue; }
-                        let candidate = center + Vec2::new(
-                            x as f32 * 24.0, y as f32 * 24.0,
-                        );
-                        if clear(candidate) {
-                            placement = Some(candidate);
-                            break 'ring;
-                        }
-                    }
-                }
-            }
-            // Unity returns this lower lane unconditionally after its 24-unit
-            // ring search, even when it overlaps another squad, an obstacle
-            // or the map edge.
-            let destination = placement.unwrap_or_else(||
-                center + Vec2::new(0.0, -(22.0 + radius))
+            let destination = crate::campaign_staging::source_titania2_squad_center(
+                center, radius, clear,
             );
             let delta = destination - old_center;
             for index in group {

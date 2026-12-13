@@ -40,6 +40,25 @@ fn geometry(slots: &[Placement]) -> (Vec2, f32, f32) {
      right - left, top - bottom)
 }
 
+/// Unity FindTitania2HumanSquadPlacement: search the source 24-unit rings in
+/// x-major/y-minor order, then return the lower lane unconditionally.
+pub(crate) fn source_titania2_squad_center(
+    center: Vec2,
+    radius: f32,
+    mut is_clear: impl FnMut(Vec2) -> bool,
+) -> Vec2 {
+    for ring in 1i32..=12 {
+        for x in -ring..=ring {
+            for y in -ring..=ring {
+                if x.abs().max(y.abs()) != ring { continue; }
+                let candidate = center + Vec2::new(x as f32 * 24.0, y as f32 * 24.0);
+                if is_clear(candidate) { return candidate; }
+            }
+        }
+    }
+    center + Vec2::new(0.0, -(22.0 + radius))
+}
+
 fn place_at_center(radius: f32, occupied: &[(Vec2, f32)],
                    obstacles: &[ObstacleBody], min: Vec2, max: Vec2) -> Vec2 {
     let clear = |candidate: Vec2| {
@@ -54,24 +73,7 @@ fn place_at_center(radius: f32, occupied: &[(Vec2, f32)],
             body.navigation_closest_point(candidate).is_some_and(|point|
                 (candidate - point).length_squared() < radius * radius))
     };
-    // Titania2Beenoculars.FindTitania2HumanSquadPlacement: first search
-    // the original 24-unit rings in x-major/y-minor source order.
-    for ring in 1i32..=12 {
-        for x in -ring..=ring {
-            for y in -ring..=ring {
-                if x.abs().max(y.abs()) != ring { continue; }
-                let candidate = TITANIA_II_CENTER +
-                    Vec2::new(x as f32 * 24.0, y as f32 * 24.0);
-                if clear(candidate) { return candidate; }
-            }
-        }
-    }
-    // Unity FindTitania2HumanSquadPlacement logs a warning and returns this
-    // lower central lane after exhausting its 24-unit rings. Preserve that
-    // source fallback even when its circle overlaps an obstacle or the map
-    // edge; the source still deploys the squad there.
-    let lower = TITANIA_II_CENTER + Vec2::new(0.0, -(22.0 + radius));
-    lower
+    source_titania2_squad_center(TITANIA_II_CENTER, radius, clear)
 }
 
 /// Resolve immutable authored obstacle bodies using the same source prefabs
