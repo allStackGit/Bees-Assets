@@ -4149,10 +4149,35 @@ def author(output: Path, source_path: Path, matrix_path: Path,
     if contract_path: identities.append(contract_path)
     if hive_path: originals.append(hive_path)
     if hive_path: identities.append(hive_path)
-    originals_sha = {
-        str(identity): file_sha256(path)
-        for path, identity in zip(originals, identities)
-    }
+    # Keep host-specific absolute paths out of both the authored run identity
+    # and the checked-in receipt. The artifact order is source-defined above;
+    # repository files use their repository-relative names, while an exported
+    # Unity save uses its stable field name rather than its temporary folder.
+    repository_root = Path(__file__).resolve().parents[2]
+    originals_sha = {}
+    identity_paths = {}
+    for index, (path, identity) in enumerate(zip(originals, identities)):
+        resolved_identity = Path(identity).resolve()
+        if index == 0:
+            mission_label = (f"mission-{source_mission:02}" if
+                             type(source_mission) is int else
+                             f"{scene.get('stage_name', 'stage')}-"
+                             f"{scene.get('level_name', 'level')}")
+            label = f"unity-level/{mission_label}.json"
+        elif resolved_identity == matrix_path.resolve():
+            label = (matrix_path.resolve().relative_to(repository_root).as_posix()
+                     if matrix_path.resolve().is_relative_to(repository_root)
+                     else f"external-source/{index:03}-{path.name}")
+        elif campaign_save_directory is not None and path.parent == campaign_save_directory:
+            label = f"unity-save/{path.name}"
+        elif resolved_identity.is_relative_to(repository_root):
+            label = resolved_identity.relative_to(repository_root).as_posix()
+        else:
+            label = f"external-source/{index:03}-{path.name}"
+        if label in originals_sha:
+            raise ValueError(f"Native mission source identity is duplicated: {label}")
+        originals_sha[label] = file_sha256(path)
+        identity_paths[label] = path
     matrix = read(matrix_path)
     palette = read(palette_path) if palette_path else None
     mission = read(contract_path) if contract_path else {}
@@ -4178,8 +4203,8 @@ def author(output: Path, source_path: Path, matrix_path: Path,
         atomic_json(stage / "source-level.json",
                     runtime_scene if is_native_campaign_source else scene)
         atomic_json(stage / "run.json", run)
-        for path, identity in zip(originals, identities):
-            if file_sha256(path) != originals_sha[str(identity)]:
+        for label, path in identity_paths.items():
+            if file_sha256(path) != originals_sha[label]:
                 raise ValueError("Native source Level, Stage or mission contract changed during authoring")
         receipt = {
             "schema_version": 1,

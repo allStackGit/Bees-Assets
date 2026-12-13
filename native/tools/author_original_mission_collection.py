@@ -819,6 +819,31 @@ def publish_original_campaign(collection: Path, options_file: Path, stock_assets
     # publishes self-contained source assets and refuses unfinished
     # native FleetShip lineage. Do not replace it with another campaign.
     subprocess.run(command, check=True)
+    # Campaign source paths initially point into this collection's temporary
+    # authoring directory. Keep the shipped receipt portable by referring to
+    # the immutable source missions already published beside this campaign.
+    campaign_receipt_path = published / "campaign-receipt.json"
+    campaign_receipt = json.loads(campaign_receipt_path.read_text(encoding="utf-8"))
+    authored_missions = campaign_receipt.get("missions")
+    if not isinstance(authored_missions, list) or len(authored_missions) != 12:
+        raise ValueError("original campaign receipt has an invalid mission source list")
+
+    def rebase_sources(value, source_prefix):
+        if isinstance(value, dict):
+            if "source_run" in value:
+                value["source_run"] = f"{source_prefix}/run.json"
+            if "source_scene" in value:
+                value["source_scene"] = f"{source_prefix}/source-level.json"
+            for nested in value.values():
+                rebase_sources(nested, source_prefix)
+        elif isinstance(value, list):
+            for nested in value:
+                rebase_sources(nested, source_prefix)
+
+    for index, mission in enumerate(authored_missions, start=1):
+        source_prefix = f"../mission-{index:03d}"
+        rebase_sources(mission, source_prefix)
+    atomic_json(campaign_receipt_path, campaign_receipt)
     if file_sha256(options_file) != original_options_sha:
         raise ValueError("source campaign authoring options changed during publication")
     catalog_path = published / "campaign.json"
