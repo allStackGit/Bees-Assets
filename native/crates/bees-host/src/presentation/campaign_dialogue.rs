@@ -2,11 +2,14 @@
 
 use bees_gameplay::campaign_dialogue::{CampaignCue, UploadMilestone};
 
-/// Source PlutoIntroTimeline emits ShowDialogue at five scaled seconds.
-/// Other campaign briefings have no Timeline gate and display immediately.
+/// Source campaign timelines and Level timers delay their opening dialogue.
+/// These durations follow the scaled simulation clock, including pause/speed.
 pub(crate) fn cutscene_dialogue_delay_seconds(cue: CampaignCue) -> f32 {
     match cue {
         CampaignCue::PlutoAnomalyBriefing => 5.0,
+        // Level.Uranus1OnTheOffensive starts this briefing from a 1.5-second
+        // ScaledTimer after opening the mission's initial pause panel.
+        CampaignCue::UranusOffensiveBriefing => 1.5,
         _ => 0.0,
     }
 }
