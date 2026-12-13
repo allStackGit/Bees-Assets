@@ -1848,6 +1848,19 @@ def main():
         _append_console(root/"supervisor-live.log",
                         (sep.join(map(str,args))+end).encode("utf-8",errors="replace"))
 
+    if job["schema_version"] == 3:
+        from bees_wan_transport import available_trajectory_codecs
+        codecs = available_trajectory_codecs()
+        if not {"zstd1", "lz4"}.issubset(codecs):
+            message = (f"Managed WAN learner interpreter {sys.executable} lacks Zstandard or LZ4 "
+                       f"(available: {','.join(codecs)}). Provision zstandard==0.23.0 and "
+                       "lz4==4.3.3 in the actual approved learner runtime; for an existing "
+                       "ROCm image use Training/experiment_hub_bees_wan_codecs.Dockerfile.")
+            log("[Bees WAN preflight] " + message, flush=True)
+            raise RuntimeError(message)
+        log("[Bees WAN preflight] codecs="+",".join(codecs)+" interpreter="+sys.executable,
+            flush=True)
+
     kernel_environment = native_gpu_kernel_environment(job["device"],os.environ)
     # Docker's HOME and scratch tmpfs are not executable. Triton loads its
     # compiled HIP helpers from TRITON_CACHE_DIR, so keep that cache on the

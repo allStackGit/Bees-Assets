@@ -4594,17 +4594,35 @@ class BeesStructuredActionModel(_OriginalActionModel):
             # Factor the shared weapon features out of all seven head outputs,
             # including the new state-dependent precision and binary gate.
             global_width = FACTION_TRUNK_SIZE + 1
-            weapon_weight = torch.cat([layer.weight for layer in weapon_layers], dim=0)
-            global_weight = torch.cat(
-                [layer.weight for layer in global_layers] + [weapon_weight[:, :global_width]], dim=0
-            )
-            global_bias = torch.cat([layer.bias for layer in (*global_layers, *weapon_layers)])
+            signature = None
+            cached = None
+            if inputs.device.type == "cpu":
+                # Rollout weights are immutable between snapshot activations.
+                # Never reuse a projection after parameter replacement or an
+                # in-place update. Inference tensors lack version counters.
+                parameters = tuple(p for layer in (*global_layers, *weapon_layers)
+                                   for p in (layer.weight, layer.bias))
+                if not any(torch.is_inference(p) for p in parameters):
+                    signature = tuple((id(p), p.data_ptr(), p._version) for p in parameters)
+                    cached = getattr(self, "_bees_cpu_action_projection", None)
+            if cached is not None and cached[0] == signature:
+                global_weight, global_bias, local_weight = cached[1]
+            else:
+                weapon_weight = torch.cat([layer.weight for layer in weapon_layers], dim=0)
+                global_weight = torch.cat(
+                    [layer.weight for layer in global_layers] + [weapon_weight[:, :global_width]], dim=0
+                )
+                global_bias = torch.cat([layer.bias for layer in (*global_layers, *weapon_layers)])
+                local_weight = weapon_weight[:, global_width:]
+                if signature is not None:
+                    local_weight = local_weight.contiguous()
+                    self._bees_cpu_action_projection = (signature, (global_weight, global_bias, local_weight))
             movement_mean, communication_mean, special_logits, weapon_global = (
                 learner_linear(shared_input, global_weight, global_bias)
                 .split((2, 4, 5, 7), dim=1)
             )
             weapon_local = learner_linear(
-                weapon_embeddings, weapon_weight[:, global_width:]
+                weapon_embeddings, local_weight
             )
             location, concentration, change, fire = (
                 weapon_local + weapon_global.unsqueeze(1)

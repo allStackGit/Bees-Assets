@@ -10021,7 +10021,8 @@ document.addEventListener('DOMContentLoaded', () => {
                         if(envs===null)return;
                         const adaptive=confirm('Enable adaptive actor population? OK: adaptive, Cancel: fixed.');
                         const defaultProcesses=adaptive&&resources.gpu_count===0&&
-                            resources.cpus>=16&&resources.ram_mb>=16384&&Number(envs)>=4?2:1;
+                            resources.cpus>=16&&resources.ram_mb>=16384&&Number(envs)>=4
+                            ?Math.min(8,Math.floor(resources.cpus/4),Math.floor(Number(envs)/2)):1;
                         const processes=prompt('Initial actor processes (1–8, no more than initial Unity players):',String(defaultProcesses));
                         if(processes===null)return;
                         if(!confirm('Attach and start '+host.id+' for '+(j.run_name||j.configuration_name)+

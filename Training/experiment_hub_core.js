@@ -1657,7 +1657,8 @@ function beesActorOwnsCapacity(job) {
 // authoritative; the adaptive search still qualifies later changes.
 function beesParallelCpuStart(actor,budget) {
     return actor.auto_envs===true&&actor.device==='cpu'&&
-        budget.cpus>=16&&budget.ram_mb>=16384&&actor.envs>=4?2:1;
+        budget.cpus>=16&&budget.ram_mb>=16384&&actor.envs>=4
+        ?Math.min(8,Math.floor(budget.cpus/4),Math.floor(actor.envs/2)):1;
 }
 function beesActorSlots(job) {
     const initial=job.frozen_parameters.actor_processes??1;

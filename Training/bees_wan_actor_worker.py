@@ -7238,6 +7238,12 @@ class ActorSession:
                     if graph_cache is not None and any(
                         key[0] == id(template) for key in graph_cache.entries) else None)
                 template.load_weights(weights)
+                # Explicitly discard derived CPU weights even if a vendor
+                # loader copies through .data without bumping a version.
+                if self.torch_device == "cpu":
+                    action_model = getattr(template.actor, "action_model", None)
+                    if hasattr(action_model, "_bees_cpu_action_projection"):
+                        action_model._bees_cpu_action_projection = None
                 # A direct actor may batch current self-play roles only
                 # after both templates have loaded the exact same wire.
                 template._bees_direct_wire_identity = payload["_bees_wire_sha256"]
