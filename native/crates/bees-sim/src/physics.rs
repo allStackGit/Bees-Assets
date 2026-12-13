@@ -173,8 +173,21 @@ struct UnityCollisionMatrixAsset {
 }
 
 impl CollisionMatrix {
+    const UNITY_MATRIX_JSON: &'static str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../assets/unity-physics-matrix.json"
+    ));
+
     pub const fn from_rows(rows: [u32; 32]) -> Self {
         Self { rows }
+    }
+
+    /// The checked-in Physics2D matrix exported from this Unity project.
+    /// Native-authored Levels use the same global project setting as captured
+    /// scenes; callers may still provide an explicit per-run export when they
+    /// intentionally target a different project configuration.
+    pub fn embedded_unity_export() -> Result<Self, CollisionMatrixAssetError> {
+        Self::from_unity_export(Self::UNITY_MATRIX_JSON)
     }
 
     pub fn rows(&self) -> [u32; 32] { self.rows }

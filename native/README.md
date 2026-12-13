@@ -4651,9 +4651,12 @@ It incorporates authored XY transform scale (the Human Target prefab uses
 are retired, the native catalog remains authoritative and should be maintained
 through native asset tooling rather than depending on Unity at runtime.
 
-The physics layer accepts a required collision-layer matrix, but no verified
-export of the existing Unity Physics2D matrix is yet available. Do not replace
-this missing contract with an allow-all default in gameplay or training.
+`native/assets/unity-physics-matrix.json` is the checked-in export of the
+project's 32-layer Unity Physics2D matrix. Native `native_stage` run
+configurations may omit `collision_matrix_rows` and inherit this validated
+matrix; an explicit matrix remains available for runs authored against a
+different project configuration. Legacy Unity captures continue to provide
+their captured matrix explicitly.
 
 ## Local native verification
 

@@ -854,9 +854,10 @@ struct PriorOutcomeJournalConfig { run_id: String, path: PathBuf }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NativeStageConfig {
-    /// Symmetric 32-layer physics collision bits, not a guessed all-contact
-    /// matrix. Used by every gameplay and RL physics world.
-    collision_matrix_rows: [u32; 32],
+    /// Optional symmetric 32-layer physics collision bits. Omitted native
+    /// stages inherit the checked-in Unity project's exported matrix.
+    #[serde(default)]
+    collision_matrix_rows: Option<[u32; 32]>,
     /// Exact ordered prefab selection, including meaningful duplicates.
     asteroid_prefab_numbers: Vec<u8>,
     /// Exact Stage.Prefabs lists used when full collision asteroids break.
@@ -6160,7 +6161,7 @@ fn load_native_fleet_edit_source(run_path: &Path)
         run.collision_matrix.as_ref(),
         run.stage_palette.as_ref(),
     ) {
-        (Some(native), None, None) => NativeSceneAssets::from_native_stage_with_fragments(
+        (Some(native), None, None) => NativeSceneAssets::from_native_stage_with_project_matrix(
             native.collision_matrix_rows,
             &native.asteroid_prefab_numbers,
             &run.stage_name, fragments,
@@ -14775,7 +14776,7 @@ fn load_run_stage_assets_with(
         config.collision_matrix.as_ref(),
         config.stage_palette.as_ref(),
     ) {
-        (Some(native), None, None) => NativeSceneAssets::from_native_stage_with_fragments(
+        (Some(native), None, None) => NativeSceneAssets::from_native_stage_with_project_matrix(
             native.collision_matrix_rows,
             &native.asteroid_prefab_numbers,
             &config.stage_name, fragment_settings,

@@ -157,6 +157,25 @@ impl NativeSceneAssets {
         Self::from_asset_json(&matrix, &palette, expected_stage_name, authored_map_settings)
     }
 
+    /// Use the repository's exported Unity project matrix for a native Stage
+    /// that does not override the global Physics2D setting.
+    pub fn from_native_stage_with_project_matrix(
+        rows: Option<[u32; 32]>, prefab_numbers: &[u8], expected_stage_name: &str,
+        authored_map_settings: FragmentSpawnSettings,
+        shard_prefab_numbers: Option<&[u8]>,
+        piece_prefab_numbers: Option<&[u8]>,
+    ) -> Result<Self, NativeSceneAssetError> {
+        let rows = match rows {
+            Some(rows) => rows,
+            None => bees_sim::physics::CollisionMatrix::embedded_unity_export()
+                .map_err(NativeSceneAssetError::CollisionMatrix)?.rows(),
+        };
+        Self::from_native_stage_with_fragments(
+            rows, prefab_numbers, expected_stage_name, authored_map_settings,
+            shard_prefab_numbers, piece_prefab_numbers,
+        )
+    }
+
     pub fn from_asset_json(
         matrix_json: &str, stage_json: &str, expected_stage_name: &str,
         authored_map_settings: FragmentSpawnSettings,
