@@ -39,6 +39,24 @@ static PROJECTILE_CATALOG: OnceLock<Arc<ProjectileAssetCatalog>> = OnceLock::new
 static ASTEROID_CATALOG: OnceLock<Arc<CollisionAsteroidCatalog>> = OnceLock::new();
 static BOX_CATALOG: OnceLock<Arc<BoxObstacleCatalog>> = OnceLock::new();
 static POLYGON_CATALOG: OnceLock<Arc<PolygonObstacleCatalog>> = OnceLock::new();
+static PROJECT_ENVIRONMENT: OnceLock<Result<ProjectEnvironment, ()>> = OnceLock::new();
+
+const PROJECT_ENVIRONMENT_JSON: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../assets/unity-freeplay-environment.json"
+));
+
+#[derive(serde::Deserialize)]
+struct ProjectEnvironment {
+    collision_asteroids: ProjectAsteroidPalette,
+}
+
+#[derive(serde::Deserialize)]
+struct ProjectAsteroidPalette {
+    prefab_numbers: Vec<u8>,
+    shard_prefab_numbers: Vec<u8>,
+    piece_prefab_numbers: Vec<u8>,
+}
 
 /// Real setup work, distinct from in-game simulation steps per second.
 /// Cold parses include racing initializations; warm reuse is allocation-free.
@@ -157,10 +175,10 @@ impl NativeSceneAssets {
         Self::from_asset_json(&matrix, &palette, expected_stage_name, authored_map_settings)
     }
 
-    /// Use the repository's exported Unity project matrix for a native Stage
-    /// that does not override the global Physics2D setting.
-    pub fn from_native_stage_with_project_matrix(
-        rows: Option<[u32; 32]>, prefab_numbers: &[u8], expected_stage_name: &str,
+    /// Use the repository's exported Unity project matrix and Stage prefab
+    /// palette wherever a native Stage leaves those shared assets unspecified.
+    pub fn from_native_stage_with_project_assets(
+        rows: Option<[u32; 32]>, prefab_numbers: Option<&[u8]>, expected_stage_name: &str,
         authored_map_settings: FragmentSpawnSettings,
         shard_prefab_numbers: Option<&[u8]>,
         piece_prefab_numbers: Option<&[u8]>,
@@ -169,6 +187,40 @@ impl NativeSceneAssets {
             Some(rows) => rows,
             None => bees_sim::physics::CollisionMatrix::embedded_unity_export()
                 .map_err(NativeSceneAssetError::CollisionMatrix)?.rows(),
+        };
+        let needs_project_palette = prefab_numbers.is_none() ||
+            shard_prefab_numbers.is_none() || piece_prefab_numbers.is_none();
+        let project_palette = if needs_project_palette {
+            let source = PROJECT_ENVIRONMENT.get_or_init(||
+                serde_json::from_str(PROJECT_ENVIRONMENT_JSON).map_err(|_| ()))
+                .as_ref().map_err(|_| NativeSceneAssetError::StagePalette(
+                    FullAsteroidSpawnError::InvalidPrefabPalette,
+                ))?;
+            if source.collision_asteroids.prefab_numbers.is_empty() ||
+                source.collision_asteroids.shard_prefab_numbers.is_empty() ||
+                source.collision_asteroids.piece_prefab_numbers.is_empty() {
+                return Err(NativeSceneAssetError::StagePalette(
+                    FullAsteroidSpawnError::InvalidPrefabPalette,
+                ));
+            }
+            Some(&source.collision_asteroids)
+        } else { None };
+        let prefab_numbers = match (prefab_numbers, project_palette) {
+            (Some(value), _) => value,
+            (None, Some(palette)) => palette.prefab_numbers.as_slice(),
+            (None, None) => return Err(NativeSceneAssetError::StagePalette(
+                FullAsteroidSpawnError::InvalidPrefabPalette,
+            )),
+        };
+        let shard_prefab_numbers = match (shard_prefab_numbers, project_palette) {
+            (Some(value), _) => Some(value),
+            (None, Some(palette)) => Some(palette.shard_prefab_numbers.as_slice()),
+            (None, None) => None,
+        };
+        let piece_prefab_numbers = match (piece_prefab_numbers, project_palette) {
+            (Some(value), _) => Some(value),
+            (None, Some(palette)) => Some(palette.piece_prefab_numbers.as_slice()),
+            (None, None) => None,
         };
         Self::from_native_stage_with_fragments(
             rows, prefab_numbers, expected_stage_name, authored_map_settings,
