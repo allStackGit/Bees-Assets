@@ -1768,6 +1768,11 @@ def main():
     if any(name in checkpoint for name in optimizer_modules):
         for name, module in optimizer_modules.items():
             module.load_state_dict(checkpoint[name])
+    # load_state_dict copies checkpoint tensors into these already-created
+    # modules. The deserialized CPU checkpoint is no longer an input after
+    # this boundary; keeping it live duplicates model and Adam state through
+    # rollout ingestion and the full optimizer update on every rank.
+    del checkpoint
     processing_started = time.perf_counter()
     processing_cpu_started = time.process_time()
     terminal_steps = 0
