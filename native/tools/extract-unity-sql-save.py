@@ -39,6 +39,10 @@ SQL_FILENAMES = {Path(name).stem for name in EXPORT_FILES}
 SHARED_LEVEL_FILES = {"campaign_levels_data", "challenge_levels_data"}
 GLOBAL_SETTINGS_FILES = {"configuration", "ship-stats", "starting-settings"}
 OPTIONAL_GLOBAL_SETTINGS = {"configuration.json", "ship-stats.json", "starting-settings.json"}
+SOURCE_ONLY_FILES = {
+    "configuration.json", "ship-stats.json", "starting-settings.json",
+    "campaign_levels_data.json", "challenge_levels_data.json",
+}
 INSERT_HEADER = re.compile(
     r"INSERT\s+INTO\s+`stored_user_data`\s*\((.*?)\)\s*VALUES\s*",
     re.IGNORECASE | re.DOTALL,
@@ -373,6 +377,36 @@ def write_bundle(output: Path, rows: dict[str, str]) -> None:
             shutil.rmtree(staging)
 
 
+def write_source_bundle(output: Path, rows: dict[str, str]) -> None:
+    """Export shared Unity settings and level catalogs without player data."""
+    if output.exists():
+        raise ValueError(f"output directory must not already exist: {output}")
+    payloads = {}
+    for filename in SOURCE_ONLY_FILES:
+        contents = rows.get(Path(filename).stem)
+        if contents is None:
+            continue
+        try:
+            json.loads(contents)
+        except json.JSONDecodeError as error:
+            raise ValueError(f"{Path(filename).stem} is not valid JSON") from error
+        payload = (contents + "\n").encode("utf-8")
+        if len(payload) > EXPORT_FILES[filename]:
+            raise ValueError(f"{Path(filename).stem} exceeds the native source-data size limit")
+        payloads[filename] = payload
+    if not payloads:
+        raise ValueError("SQL dump contains no shared Unity settings or level catalogs")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f".{output.name}-", dir=output.parent))
+    try:
+        for filename, payload in payloads.items():
+            (staging / filename).write_bytes(payload)
+        os.replace(staging, output)
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("sql_dump", type=Path, help="local MariaDB/MySQL SQL dump")
@@ -381,10 +415,14 @@ def main() -> None:
                         help="stored_user_data userId whose profile and fleet to extract (auto-selected only when one complete account is present)")
     parser.add_argument("--shared-levels-user-id", type=int, default=2,
                         help="fallback owner for shared level-definition rows (default: 2)")
+    parser.add_argument("--source-only", action="store_true",
+                        help="export shared catalogs and global settings without requiring a player save")
     args = parser.parse_args()
     try:
+        if args.source_only and args.user_id is not None:
+            raise ValueError("--source-only does not accept --user-id")
         user_id = args.user_id
-        if user_id is None:
+        if user_id is None and not args.source_only:
             candidates = importable_user_ids(args.sql_dump, args.shared_levels_user_id)
             if len(candidates) != 1:
                 detail = ("no complete account" if not candidates else
@@ -394,13 +432,20 @@ def main() -> None:
                     f"SQL dump has {detail}; specify --user-id to select an account"
                 )
             user_id = candidates[0]
-        if user_id <= 0:
+        if user_id is not None and user_id <= 0:
             raise ValueError("user-id must be positive")
-        rows = read_user_rows(args.sql_dump, user_id, args.shared_levels_user_id)
-        write_bundle(args.output, rows)
+        rows = read_user_rows(args.sql_dump, 0 if args.source_only else user_id,
+                              args.shared_levels_user_id)
+        if args.source_only:
+            write_source_bundle(args.output, rows)
+        else:
+            write_bundle(args.output, rows)
     except (OSError, ValueError) as error:
         parser.error(str(error))
-    print(f"Extracted native-importable Unity save for user {user_id}: {args.output}")
+    if args.source_only:
+        print(f"Extracted shared Unity source data: {args.output}")
+    else:
+        print(f"Extracted native-importable Unity save for user {user_id}: {args.output}")
 
 
 if __name__ == "__main__":

@@ -4,6 +4,8 @@
 This composes the existing Unity-source/database scene author and native
 campaign packager. It does not require a Unity runtime capture or a separate
 scene bundle. The save may be read from SQL or an already extracted directory.
+When the save directory lacks shared settings or level catalogs, a SQL dump
+can supply those source records without replacing the user's saved fleet.
 """
 
 from __future__ import annotations
@@ -30,12 +32,12 @@ MAX_NATIVE_ROUNDS = (1 << 63) - 1
 def author_campaign(sql_dump: Path | None, save_directory: Path | None,
                     user_id: int | None, output: Path,
                     seed: int, title: str, complete_game: bool = False) -> None:
-    if (sql_dump is None) == (save_directory is None):
-        raise ValueError("provide exactly one SQL dump or extracted Unity save directory")
-    if sql_dump is not None and (user_id is None or user_id <= 0):
+    if sql_dump is None and save_directory is None:
+        raise ValueError("provide a SQL dump, an extracted Unity save directory, or both")
+    if sql_dump is not None and save_directory is None and (user_id is None or user_id <= 0):
         raise ValueError("SQL save user ID must be positive")
-    if sql_dump is None and user_id is not None:
-        raise ValueError("--user-id is only used with an SQL dump")
+    if save_directory is not None and user_id is not None:
+        raise ValueError("--user-id is only used when extracting a save from SQL")
     if type(seed) is not int or seed < 0 or seed > MAX_RUN_SEED - 11:
         raise ValueError("base seed must leave room for all twelve native u64 mission seeds")
     if sql_dump is not None:
@@ -57,18 +59,20 @@ def author_campaign(sql_dump: Path | None, save_directory: Path | None,
         staging = Path(temporary)
         if complete_game:
             # The source manifest is derived entirely from the checked-in
-            # twelve-mission catalog and this SQL save. The collection
-            # author consumes one extraction, authors the campaign,
+            # twelve-mission catalog and the supplied save/source records.
+            # The collection author consumes one staged save, authors the campaign,
             # installs Challenge, and includes the source FreePlay settings
             # in that same native game library.
             save = staging / "unity-save"
-            if sql_dump is not None:
+            if save_directory is not None:
+                shutil.copytree(save_directory, save, symlinks=True)
+                if sql_dump is not None:
+                    merge_source_sql(sql_dump, save, staging)
+            else:
                 subprocess.run([
                     sys.executable, str(SAVE_EXTRACTOR), str(sql_dump), str(save),
                     "--user-id", str(user_id),
                 ], cwd=ROOT, check=True)
-            else:
-                shutil.copytree(save_directory, save, symlinks=True)
             manifest = staging / "source-manifest.json"
             manifest.write_text(json.dumps({
                 "schema_version": 1,
@@ -99,8 +103,9 @@ def author_campaign(sql_dump: Path | None, save_directory: Path | None,
                 str(manifest), str(package),
                 "--original-campaign-options", str(options),
                 "--source-manifest-label",
-                (f"SQL save user {user_id}" if sql_dump is not None else
-                 "extracted Unity save directory") +
+                (f"SQL save user {user_id}" if save_directory is None else
+                 "extracted Unity save directory" +
+                 (" plus shared SQL source data" if sql_dump is not None else "")) +
                 "; checked-in Campaign, Challenge, and FreePlay sources",
             ], cwd=ROOT, check=True)
             os.replace(package, output)
@@ -111,13 +116,15 @@ def author_campaign(sql_dump: Path | None, save_directory: Path | None,
         scenes.mkdir()
         runs.mkdir()
         save = staging / "unity-save"
-        if sql_dump is not None:
+        if save_directory is not None:
+            shutil.copytree(save_directory, save, symlinks=True)
+            if sql_dump is not None:
+                merge_source_sql(sql_dump, save, staging)
+        else:
             subprocess.run([
                 sys.executable, str(SAVE_EXTRACTOR), str(sql_dump), str(save),
                 "--user-id", str(user_id),
             ], cwd=ROOT, check=True)
-        else:
-            shutil.copytree(save_directory, save, symlinks=True)
         mission_runs = []
         for mission_id in range(12):
             scene = scenes / f"mission-{mission_id:02}.json"
@@ -145,13 +152,25 @@ def author_campaign(sql_dump: Path | None, save_directory: Path | None,
         os.replace(package, output)
 
 
+def merge_source_sql(sql_dump: Path, save: Path, staging: Path) -> None:
+    """Fill absent source catalogs/settings from SQL without replacing a save."""
+    source = staging / "shared-source"
+    subprocess.run([
+        sys.executable, str(SAVE_EXTRACTOR), str(sql_dump), str(source),
+        "--source-only",
+    ], cwd=ROOT, check=True)
+    for candidate in source.glob("*.json"):
+        destination = save / candidate.name
+        if not destination.exists() and not destination.is_symlink():
+            shutil.copyfile(candidate, destination)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    source = parser.add_mutually_exclusive_group(required=True)
-    source.add_argument("--sql-dump", type=Path,
-                        help="Unity database dump containing the persisted campaign save")
-    source.add_argument("--save-directory", type=Path,
-                        help="already extracted Unity save files; scenes still come from checked-in source")
+    parser.add_argument("--sql-dump", type=Path,
+                        help="Unity database dump; alone it must contain a complete persisted save, or with --save-directory it supplies shared settings/catalogs")
+    parser.add_argument("--save-directory", type=Path,
+                        help="already extracted Unity save files; combine with --sql-dump to fill missing shared source data")
     parser.add_argument("--user-id", type=int,
                         help="account ID selecting one complete save from the SQL dump")
     parser.add_argument("--output", type=Path, required=True,
