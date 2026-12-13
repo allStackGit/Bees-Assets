@@ -79,6 +79,8 @@ impl CombatWorld {
         self.vision_unlearned_obstacles.clear();
         self.vision_obstacle_sightings.clear();
         self.vision_obstacle_offsets.clear();
+        self.vision_map_object_sightings.clear();
+        self.vision_map_object_offsets.clear();
         // Unity returns immediately during RL scene setup. The roster and
         // storage can legitimately be incomplete while ships are spawning,
         // so do not run visibility validation until setup has finished.
@@ -147,8 +149,8 @@ impl CombatWorld {
         counts.live_storage_identity_checks = live_storage_checks as u64;
         // An observer's ship and obstacle discovery sets are independent.
         // Process all obstacles while the ONE grid owns obstacle hulls,
-        // then all ship sightings while it owns ship hulls. Only genuine
-        // first-obstacle sightings are staged for source-order emission:
+        // then all ship sightings while it owns ship hulls. Genuine first
+        // sightings are staged for source-order emission:
         // memory is O(obstacles first discovered), not O(observers*candidates).
         // Per-observer end offsets preserve exact ship-before-obstacle and
         // observer-major notification order without another index or scan.
@@ -190,60 +192,69 @@ impl CombatWorld {
                         let candidate_len = if dense {
                             self.physics.active_obstacle_indices().len()
                         } else { self.vision_obstacle_candidates.len() };
+                        // Unity discovers enemy ships, then Obstacles, then
+                        // MapObjects. Stage the two physical collider families
+                        // separately so output order matches without scanning
+                        // the spatial candidates twice.
                         for position in 0..candidate_len {
-                            let target = if dense {
-                                self.physics.active_obstacle_indices()[position]
-                            } else { self.vision_obstacle_candidates[position] };
-                            let obstacle = &self.obstacles[target];
-                            if !obstacle.live() ||
-                                !self.physics.obstacles()[target].active {
-                                continue;
-                            }
-                            let kind = match obstacle.kind {
-                                ObstacleKind::MiningAsteroid => DiscoveryKind::MiningAsteroid,
-                                ObstacleKind::MapObject => DiscoveryKind::MapObject,
-                                _ => DiscoveryKind::Obstacle,
-                            };
-                            let target_id = obstacle.entity_id;
-                            if self.discovery.has(side, kind, target_id) {
-                                continue;
-                            }
-                            considered += 1;
-                            if self.physics.obstacles()[target].outside_vision_radius(
-                                origin, range, kind == DiscoveryKind::MapObject,
-                            ) {
-                                counts.obstacle_radius_rejections += 1;
-                                counts.aabb_rejections += 1;
-                                continue;
-                            }
-                            let proximity = if kind == DiscoveryKind::MapObject {
-                                self.physics.map_object_vision_proximity(
-                                    target, origin, range_squared,
-                                )
-                            } else {
-                                self.physics.obstacle_vision_proximity(
-                                    target, origin, range_squared,
-                                )
-                            };
-                            if counts.record_proximity(proximity) &&
-                                self.discovery.record(side, kind, target_id)
-                                    .expect("prevalidated side and entity ID")
-                            {
-                                first_seen += 1;
-                                self.vision_obstacle_sightings.push(VisionFirstSighting {
-                                    observer_id: observer.ship_id, side,
-                                    target_id, kind,
-                                });
-                                match kind {
-                                    DiscoveryKind::MiningAsteroid => {
-                                        counts.first_mining_discoveries += 1;
-                                    }
-                                    DiscoveryKind::MapObject => {
-                                        counts.first_map_object_discoveries += 1;
-                                    }
-                                    _ => { counts.first_obstacle_discoveries += 1; }
+                                let target = if dense {
+                                    self.physics.active_obstacle_indices()[position]
+                                } else { self.vision_obstacle_candidates[position] };
+                                let obstacle = &self.obstacles[target];
+                                if !obstacle.live() ||
+                                    !self.physics.obstacles()[target].active {
+                                    continue;
                                 }
-                            }
+                                let kind = match obstacle.kind {
+                                    ObstacleKind::MiningAsteroid => DiscoveryKind::MiningAsteroid,
+                                    ObstacleKind::MapObject => DiscoveryKind::MapObject,
+                                    _ => DiscoveryKind::Obstacle,
+                                };
+                                let target_id = obstacle.entity_id;
+                                if self.discovery.has(side, kind, target_id) {
+                                    continue;
+                                }
+                                considered += 1;
+                                if self.physics.obstacles()[target].outside_vision_radius(
+                                    origin, range, kind == DiscoveryKind::MapObject,
+                                ) {
+                                    counts.obstacle_radius_rejections += 1;
+                                    counts.aabb_rejections += 1;
+                                    continue;
+                                }
+                                let proximity = if kind == DiscoveryKind::MapObject {
+                                    self.physics.map_object_vision_proximity(
+                                        target, origin, range_squared,
+                                    )
+                                } else {
+                                    self.physics.obstacle_vision_proximity(
+                                        target, origin, range_squared,
+                                    )
+                                };
+                                if counts.record_proximity(proximity) &&
+                                    self.discovery.record(side, kind, target_id)
+                                        .expect("prevalidated side and entity ID")
+                                {
+                                    first_seen += 1;
+                                    let sightings = if kind == DiscoveryKind::MapObject {
+                                        &mut self.vision_map_object_sightings
+                                    } else {
+                                        &mut self.vision_obstacle_sightings
+                                    };
+                                    sightings.push(VisionFirstSighting {
+                                        observer_id: observer.ship_id, side,
+                                        target_id, kind,
+                                    });
+                                    match kind {
+                                        DiscoveryKind::MiningAsteroid => {
+                                            counts.first_mining_discoveries += 1;
+                                        }
+                                        DiscoveryKind::MapObject => {
+                                            counts.first_map_object_discoveries += 1;
+                                        }
+                                        _ => { counts.first_obstacle_discoveries += 1; }
+                                    }
+                                }
                         }
                         // A primary/clearance AABB outside the sight-square cannot
                         // contain a collider within the actual source sight-circle.
@@ -256,6 +267,7 @@ impl CombatWorld {
                 }
             }
             self.vision_obstacle_offsets.push(self.vision_obstacle_sightings.len());
+            self.vision_map_object_offsets.push(self.vision_map_object_sightings.len());
         }
 
         for (observer_index, observer) in observers.iter().enumerate() {
@@ -350,6 +362,12 @@ impl CombatWorld {
             let through = self.vision_obstacle_offsets[observer_index];
             first_sightings.extend_from_slice(
                 &self.vision_obstacle_sightings[from..through],
+            );
+            let map_from = if observer_index == 0 { 0 }
+                else { self.vision_map_object_offsets[observer_index - 1] };
+            let map_through = self.vision_map_object_offsets[observer_index];
+            first_sightings.extend_from_slice(
+                &self.vision_map_object_sightings[map_from..map_through],
             );
         }
         self.vision_measurements.merge(&counts);

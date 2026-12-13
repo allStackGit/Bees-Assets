@@ -1331,6 +1331,9 @@ pub struct CombatWorld {
     /// observer-major ship-before-obstacle event order after grid batching.
     vision_obstacle_sightings: Vec<VisionFirstSighting>,
     vision_obstacle_offsets: Vec<usize>,
+    /// MapObjects follow the ordinary obstacle query in Unity's vision pass.
+    vision_map_object_sightings: Vec<VisionFirstSighting>,
+    vision_map_object_offsets: Vec<usize>,
     /// Transient remaining-unlearned count per side during one refresh.
     vision_unlearned_obstacles: HashMap<i32, u64>,
     /// Source GameState.HiveMindLiveEnemyVisible: recalculated on every
@@ -1654,6 +1657,8 @@ impl CombatWorld {
             vision_obstacle_candidates: Vec::new(),
             vision_obstacle_sightings: Vec::new(),
             vision_obstacle_offsets: Vec::new(),
+            vision_map_object_sightings: Vec::new(),
+            vision_map_object_offsets: Vec::new(),
             vision_unlearned_obstacles: HashMap::new(),
             vision_live_enemy_sides: HashSet::new(),
             vision_measurements: VisionSweepCounts::default(),
