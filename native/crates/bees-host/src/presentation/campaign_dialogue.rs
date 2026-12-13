@@ -287,6 +287,8 @@ pub(crate) fn lines(cue: CampaignCue) -> &'static [(&'static str, &'static str)]
             ("Samuel", "If a Factory goes down, it’ll lose all the resources it collected. It won’t be worth it in the end."),
             ("Wesley", "Be careful with those Factories! They’re not built for combat or maneuverability."),
             ("Oviya", "In that case, you’ll have to plan your retreat carefully."),
+            ("", "To mine, first select your Factory ships, then right click on ore-rich asteroids. Once the Factory arrives, it will automatically begin collecting materials."),
+            ("", "You can retreat from the mission at any time. Send your ships to the green zone on the left side of the map to reach safety."),
         ],
         CampaignCue::NeptuneProductionWave { line, .. } => match line {
             8 => &[("Oviya", "It looks like there are bee scouting parties approaching. They’ll soon find out their fleet here was destroyed.")],
@@ -883,6 +885,10 @@ pub(crate) fn campaign_tooltip_end(cue: CampaignCue, index: usize) -> Option<usi
         // and skip their whole tail when the player's setting is off.
         CampaignCue::PlutoEvacuationBriefing { .. }
             if index >= line_count(cue).saturating_sub(3) => Some(line_count(cue)),
+        // Neptune II's source creates its mining and withdrawal tooltips
+        // before releasing player control and starting the 120-second wave clock.
+        CampaignCue::NeptuneProductionBriefing if index >= line_count(cue) - 2 =>
+            Some(index + 1),
         _ => None,
     }
 }
