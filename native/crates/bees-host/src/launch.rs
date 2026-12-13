@@ -13080,11 +13080,15 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                         .ok_or_else(|| invalid("Fish Tank needs its original source files"))?;
                     let (stock, _, _) = stock_freeplay.as_ref()
                         .ok_or_else(|| invalid("Fish Tank needs original stock hulls"))?;
-                    let Some(draft) = choose_generated_freeplay(
-                        save_root, paths, stock, original_queen.as_ref(), stock_starting.as_ref(),
-                        &freeplay_visible_ships, [true, true], false, true,
-                    )? else { return Ok(()); };
-                    let draft = unity_freeplay::prepare_generated_fish_tank(draft)?;
+                    let mut seed = [0; 8];
+                    getrandom::getrandom(&mut seed).map_err(|_| invalid("Fish Tank requires OS entropy"))?;
+                    let draft = unity_freeplay::prepare_generated_fish_tank(
+                        u64::from_le_bytes(seed), stock, &freeplay_visible_ships,
+                        original_queen.as_ref(), unity_freeplay::OriginalSourceFiles {
+                            configuration: Some(&paths.configuration),
+                            collision_matrix: Some(&paths.collision_matrix), starting_settings: None,
+                        },
+                    )?;
                     stage_saved_freeplay_deployment(save_root, FISH_TANK_GAME_ID, draft)?
                 };
                 run_session_with_freeplay_access(

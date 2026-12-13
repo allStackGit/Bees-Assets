@@ -4118,8 +4118,8 @@ fn generate_opposition(
     }
     let mut palette = available.iter().copied()
         .filter(|&kind| prototypes.contains_key(&kind) && classes.includes(side, kind)).collect::<Vec<_>>();
-    if palette.is_empty() || !(1..=12).contains(&count) {
-        return Err(invalid("random FreePlay requires an original faction roster and 1–12 squads"));
+    if palette.is_empty() || !(1..=16).contains(&count) {
+        return Err(invalid("random FreePlay requires an original faction roster and 1–16 squads"));
     }
     let mut random = RandomStream::new(seed ^ 0xcae9_71f2_3a65_b013);
     if matches!(classes, OpponentClasses::OneRandomClass) {
@@ -4417,8 +4417,55 @@ pub(super) fn prepare_generated_freeplay(
 }
 
 pub(super) fn prepare_generated_fish_tank(
-    mut variant: SavedFreeplayVariant,
+    seed: u64, stock: &super::OriginalGameSources,
+    visible_ships: &[Option<Vec<u8>>; 2], queen: Option<&Value>,
+    originals: OriginalSourceFiles<'_>,
 ) -> Result<SavedFreeplayVariant, Box<dyn Error>> {
+    let sources = FreeplaySources::load(None, &[], &[], originals)?;
+    let catalog = bees_sim::ship_assets::ShipAssetCatalog::embedded()
+        .map_err(|error| contextual("Fish Tank ship catalog", error))?;
+    let count_range = fish_tank_squad_count_range()?;
+    let mut random = RandomStream::new(seed ^ 0x6a09_e667_f3bc_c909);
+    let count = count_range.0 + random.unity_next((count_range.1 - count_range.0 + 1) as u32) as usize;
+    let mut rosters: [Vec<SourceSquad>; 2] = std::array::from_fn(|_| Vec::new());
+    for side_index in 0..2 {
+        let side = side_index as i32 + 1;
+        let mut available = stock.ships[side_index].iter().filter_map(|hull| {
+            u8::try_from(hull["ship_type"].as_u64()?).ok()
+        }).filter(|kind| !matches!(kind, 1 | 17 | 23) &&
+            (*kind != 5 || stock.stock_carrier_squads.is_some()) &&
+            visible_ships[side_index].as_ref().is_none_or(|types| types.contains(kind)))
+            .collect::<Vec<_>>();
+        if side_index == 0 && queen.is_some() && visible_ships[0].as_ref()
+            .is_none_or(|types| types.contains(&17))
+        {
+            available.push(17);
+        }
+        available.sort_unstable();
+        available.dedup();
+        rosters[side_index] = generate_opposition(
+            seed ^ (side_index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15),
+            count, OpponentClasses::Mixed, &available, side, false, &sources.donors, &catalog,
+        )?;
+    }
+    let bee_supply = rosters[0].iter().flat_map(|squad| &squad.ships).try_fold(0_u64, |total, ship| {
+        let kind = catalog.ships().iter().find(|entry| entry.name == ship.ship_type)
+            .map(|entry| entry.ship_type).ok_or_else(|| invalid("Fish Tank hull class is missing"))?;
+        let hull = if kind == 17 { queen } else { stock.ships[0].iter()
+            .find(|hull| hull["ship_type"].as_u64() == Some(u64::from(kind))) };
+        let supply = hull.and_then(original_hull_supply)
+            .ok_or_else(|| invalid("Fish Tank hull has no original supply value"))?;
+        total.checked_add(supply).ok_or_else(|| invalid("Fish Tank supply overflow"))
+    })?;
+    let starting_fleet = StartingFleet {
+        supply_capacity: i32::try_from(bee_supply).map_err(|_| invalid("Fish Tank supply exceeds the native limit"))?,
+        squads: std::mem::take(&mut rosters[0]), tracking_baseline: None,
+        fleet_inspection: None, created_squad_ids: Vec::new(),
+    };
+    let mut variant = prepare_generated_freeplay_run(
+        1, seed, FreeplayOpposition::Saved(SavedOpposition(std::mem::take(&mut rosters[1]))),
+        originals, Some(starting_fleet), None, false,
+    )?;
     let scene_path = PathBuf::from(variant.run["levels"][0]["scene"].as_str()
         .ok_or_else(|| invalid("generated Fish Tank has no physical scene"))?);
     let scene_asset = variant.assets.iter_mut()
@@ -4452,6 +4499,25 @@ pub(super) fn prepare_generated_fish_tank(
     }
     variant.detach_owned_fleet();
     Ok(variant)
+}
+
+fn fish_tank_squad_count_range() -> io::Result<(usize, usize)> {
+    let scene = include_str!("../../../../Scenes/Hivemind Training.unity");
+    let value = |property: &str| -> io::Result<usize> {
+        let marker = format!("propertyPath: {property}\n      value: ");
+        let value = scene.split_once(&marker).and_then(|(_, tail)| tail.lines().next())
+            .ok_or_else(|| invalid("Hivemind Training scene is missing random squad settings"))?;
+        value.parse().map_err(|_| invalid("invalid Hivemind Training squad count"))
+    };
+    if value("UseFullyRandomSquads")? != 1 {
+        return Err(invalid("Fish Tank source scene does not enable random squads"));
+    }
+    let minimum = value("GeneratedSquadCountMinimum")?;
+    let maximum = value("GeneratedSquadCountOverride")?;
+    if minimum == 0 || maximum < minimum || maximum > 16 {
+        return Err(invalid("invalid Fish Tank squad count range"));
+    }
+    Ok((minimum, maximum))
 }
 
 fn prepare_generated_freeplay_run(
