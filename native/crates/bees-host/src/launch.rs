@@ -4896,7 +4896,9 @@ fn run_session_with_freeplay_access(
                     (config_path.clone(), next)
                 }
                 SavedFreeplaySelection::Variant(variant) =>
-                    stage_saved_freeplay_deployment(save_root, variant)?,
+                    stage_saved_freeplay_deployment(save_root,
+                        library_game_id_for_output(prior_output).unwrap_or(SAVED_FREEPLAY_ROSTER_GAME_ID),
+                        variant)?,
             };
             battle_capture = capture.as_ref().map(|_| output.join("final.ppm"));
             config_path = source;
@@ -4961,7 +4963,9 @@ fn run_session_with_freeplay_access(
                     SavedFreeplaySelection::Variant(variant) => {
                         let save_root = native_library_save_root(Some(prior))
                             .ok_or_else(|| invalid("FreePlay rematch needs a game library"))?;
-                        stage_saved_freeplay_deployment(save_root, variant)?
+                        stage_saved_freeplay_deployment(save_root,
+                            library_game_id_for_output(prior).unwrap_or(SAVED_FREEPLAY_ROSTER_GAME_ID),
+                            variant)?
                     }
                 };
                 println!("{}", json!({
@@ -9647,6 +9651,7 @@ fn verify_saved_freeplay_level(
 #[cfg(feature = "client")]
 const SAVED_FREEPLAY_GAME_ID: &str = "saved-freeplay-level";
 const SAVED_FREEPLAY_ROSTER_GAME_ID: &str = "saved-freeplay-roster";
+const FISH_TANK_GAME_ID: &str = "native-fish-tank";
 
 #[cfg(feature = "client")]
 struct FreeplayRosterAccess<'a> {
@@ -10326,9 +10331,9 @@ fn write_freeplay_battle_source(folder: &Path, variant: &SavedFreeplayVariant)
 
 #[cfg(feature = "client")]
 fn stage_saved_freeplay_deployment(
-    save_root: &Path, variant: SavedFreeplayVariant,
+    save_root: &Path, game_id: &str, variant: SavedFreeplayVariant,
 ) -> Result<(PathBuf, PathBuf), Box<dyn Error>> {
-    let output = new_library_battle_output(save_root, SAVED_FREEPLAY_ROSTER_GAME_ID)?;
+    let output = new_library_battle_output(save_root, game_id)?;
     let folder = output.parent().expect("allocated saved FreePlay battle folder");
     let source = write_freeplay_battle_source(folder, &variant)?;
     let start = QuickBattleStart::capture(&source, false)?
@@ -10341,6 +10346,13 @@ fn stage_saved_freeplay_deployment(
         "opponent_deployment": variant.run["levels"][0][FreeplayFleetSlot::Opponent.field()],
     }));
     Ok((source, output))
+}
+
+#[cfg(feature = "client")]
+fn library_game_id_for_output(output: &Path) -> Option<&str> {
+    numbered_library_battle(Some(output))
+        .and_then(|(game, _)| game.file_name())
+        .and_then(std::ffi::OsStr::to_str)
 }
 
 #[cfg(feature = "client")]
@@ -11879,10 +11891,15 @@ fn choose_generated_freeplay(
     stock: &OriginalGameSources, queen: Option<&Value>,
     starting: Option<&unity_freeplay::StockStartingSettings>,
     visible_ships: &[Option<Vec<u8>>; 2], unlocked: [bool; 2], custom: bool,
+    prefer_saved_opposition: bool,
 ) -> Result<Option<SavedFreeplayVariant>, Box<dyn Error>> {
     use bees_host::presentation::{select_library, BattleMenuRow};
 
-    let factions = ["Command the Bees", "Command the Humans"];
+    let factions = if prefer_saved_opposition {
+        ["Watch the Bees", "Watch the Humans"]
+    } else {
+        ["Command the Bees", "Command the Humans"]
+    };
     let milestones = ["  [Finish Uranus III to unlock]", "  [Finish Pluto IV to unlock]"];
     let factions = std::array::from_fn::<_, 2, _>(|side| BattleMenuRow {
         title: factions[side],
@@ -11900,7 +11917,8 @@ fn choose_generated_freeplay(
     let mut owned = unity_freeplay::OwnedFreeplayFleet::open_or_seed(save_root, starting, &catalog)?
         .map(|fleet| fleet.with_battle_progress(save_root, &catalog)).transpose()?;
     let Some(opposition) = choose_freeplay_opposition(1 - side, custom, stock, queen,
-        visible_ships[1 - side].as_deref(), owned.as_ref().map(|(fleet, _, _)| fleet), &catalog)?
+        visible_ships[1 - side].as_deref(), owned.as_ref().map(|(fleet, _, _)| fleet),
+        &catalog, prefer_saved_opposition)?
         else { return Ok(None); };
     let requested_supply = setup.and_then(|settings| settings.supply);
     let configured_supply = requested_supply.or_else(|| starting.map(|settings| settings.supply_capacity(side)));
@@ -11948,7 +11966,7 @@ fn choose_generated_freeplay(
 fn choose_freeplay_opposition(
     side: usize, custom: bool, stock: &OriginalGameSources, queen: Option<&Value>,
     visible: Option<&[u8]>, owned: Option<&unity_freeplay::OwnedFreeplayFleet>,
-    catalog: &bees_sim::ship_assets::ShipAssetCatalog,
+    catalog: &bees_sim::ship_assets::ShipAssetCatalog, prefer_saved: bool,
 ) -> Result<Option<unity_freeplay::FreeplayOpposition>, Box<dyn Error>> {
     use bees_host::presentation::{select_library_list, BattleMenuRow};
     use unity_freeplay::{FreeplayOpposition, OpponentClasses};
@@ -11970,6 +11988,10 @@ fn choose_freeplay_opposition(
     classes.dedup();
 
     if let Some(fleet) = owned.filter(|fleet| fleet.has_saved_opposition(side, stock, queen, catalog)) {
+        if prefer_saved {
+            return Ok(fleet.choose_saved_opposition(side, stock, queen, catalog)?
+                .map(FreeplayOpposition::Saved));
+        }
         let rows = [
             BattleMenuRow { title: "Generate opposing squads", status: "", unlocked: !classes.is_empty() },
             BattleMenuRow { title: "Copy saved opposing squads", status: "", unlocked: true },
@@ -12193,6 +12215,9 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
         }
         games.push(config);
     }
+    if stock_paths.is_some() {
+        fish_tank_games.insert(FISH_TANK_GAME_ID);
+    }
     // All game sources have already been canonicalized and validated.
     // Cross-entry gates must resolve to a real campaign/mission in this
     // library; a misspelled gate must not make a mode permanently locked.
@@ -12290,6 +12315,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
         // playable without pretending they have that career.
         let mut original_freeplay_finales = Vec::<(String, String)>::new();
         let mut original_training_room_finales = Vec::new();
+        let mut original_fish_tank_finales = Vec::new();
         let status = library.games.iter().zip(&games).map(|(item, config)| {
             // Challenge has the SAME durable career/mission model as
             // Campaign, under a separate account root. Only ordinary
@@ -12332,6 +12358,11 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                         battle_catalog::CampaignModeUnlock::HumanFreeplay,
                     ) {
                         original_training_room_finales.push((item.id.clone(), mission.id.clone()));
+                    }
+                    if mission.grants_mode_unlock(
+                        battle_catalog::CampaignModeUnlock::FishTank,
+                    ) {
+                        original_fish_tank_finales.push((item.id.clone(), mission.id.clone()));
                     }
                 }
             }
@@ -12456,6 +12487,11 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
             completed_by_campaign.get(campaign).is_some_and(|completed| completed.contains(mission)));
         let bee_career_unlocked = imported.bee_freeplay_unlocked || completed_finale(&original_freeplay_finales);
         let freeplay_unlocked = bee_career_unlocked || original_freeplay_finales.is_empty();
+        let fish_tank_unlocked = original_fish_tank_finales.is_empty() ||
+            imported.fish_tank_unlocked || fish_tank_unlocked_for_career(
+                &save_root.join("campaigns"),
+                || Ok(completed_finale(&original_fish_tank_finales)),
+            )?;
         let standalone = original_freeplay_finales.is_empty() && original_training_room_finales.is_empty();
         let random_freeplay_factions = [
             standalone || bee_career_unlocked,
@@ -12671,6 +12707,28 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
             });
             index
         });
+        let empty_fish_tank_history = NativeArchivedMatchHistory::default();
+        let fish_tank_history = game_histories.get(std::ffi::OsStr::new(FISH_TANK_GAME_ID))
+            .unwrap_or(&empty_fish_tank_history);
+        let fish_tank_status = format!(
+            "  [Fish Tank | Bees {} / Humans {} / Draws {} | {} native battles]",
+            fish_tank_history.bee_wins.saturating_add(u64::from(imported.fish_tank_bee_wins)),
+            fish_tank_history.human_wins.saturating_add(u64::from(imported.fish_tank_human_wins)),
+            fish_tank_history.draws,
+            fish_tank_history.played,
+        );
+        let fish_tank_index = stock_paths.as_ref().filter(|_|
+            !library.games.iter().any(|game| game.id == FISH_TANK_GAME_ID)
+        ).map(|_| {
+            let index = rows.len();
+            rows.push(BattleMenuRow {
+                title: "Fish Tank",
+                status: if fish_tank_unlocked { fish_tank_status.as_str() }
+                    else { "  [Unlock through campaign progress]" },
+                unlocked: fish_tank_unlocked,
+            });
+            index
+        });
         let freeplay_fleet_index = stock_freeplay.as_ref().map(|_| {
             let index = rows.len();
             rows.push(BattleMenuRow {
@@ -12825,6 +12883,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
         let creating_fleet = index == fleet_builder_index;
         let random_freeplay = random_freeplay_index == Some(index);
         let custom_freeplay = custom_freeplay_index == Some(index);
+        let fish_tank = fish_tank_index == Some(index);
         let managing_freeplay_fleet = freeplay_fleet_index == Some(index);
         let reusing_fleet = index == saved_fleet_index;
         let reusing_level = index == saved_level_index;
@@ -12843,6 +12902,8 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
             (SAVED_FREEPLAY_ROSTER_GAME_ID, "random_freeplay", "Random FreePlay")
         } else if custom_freeplay {
             (SAVED_FREEPLAY_ROSTER_GAME_ID, "custom_freeplay", "Custom FreePlay")
+        } else if fish_tank {
+            (FISH_TANK_GAME_ID, "fish_tank", "Fish Tank")
         } else if managing_freeplay_fleet {
             (SAVED_FREEPLAY_ROSTER_GAME_ID, "manage_fleet", "Manage FreePlay Fleet")
         } else if reusing_fleet {
@@ -12982,7 +13043,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                         .ok_or_else(|| invalid("FreePlay needs original stock hulls"))?;
                     let Some(mut draft) = choose_generated_freeplay(
                         save_root, paths, stock, original_queen.as_ref(), stock_starting.as_ref(),
-                        &freeplay_visible_ships, random_freeplay_factions, custom_freeplay,
+                        &freeplay_visible_ships, random_freeplay_factions, custom_freeplay, false,
                     )? else { return Ok(()); };
                     if choose_freeplay_rosters(&mut draft, game_title, &saved_fleet_sources,
                         FreeplayRosterUse::Battle {
@@ -12997,12 +13058,39 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                     if commander.is_some() && commander != owner {
                         draft.detach_owned_fleet();
                     }
-                    stage_saved_freeplay_deployment(save_root, draft)?
+                    stage_saved_freeplay_deployment(save_root, SAVED_FREEPLAY_ROSTER_GAME_ID, draft)?
                 };
                 run_session_with_freeplay_access(
                     &source, true, true, Some(output), None, None, None,
                     original_queen.as_ref(), original_factory.as_ref(), &original_fighters,
                     saved_freeplay_archive, freeplay_access.as_ref(),
+                )
+            })()
+        } else if fish_tank {
+            (|| {
+                let _writer = battle_catalog::CampaignWriterLease::acquire(
+                    &save_root.join("battles").join(FISH_TANK_GAME_ID),
+                )?;
+                let (source, output) = if let Some(pending) = recover_generated_library_battle(
+                    save_root, FISH_TANK_GAME_ID, false,
+                )? {
+                    pending
+                } else {
+                    let paths = stock_paths.as_ref()
+                        .ok_or_else(|| invalid("Fish Tank needs its original source files"))?;
+                    let (stock, _, _) = stock_freeplay.as_ref()
+                        .ok_or_else(|| invalid("Fish Tank needs original stock hulls"))?;
+                    let Some(draft) = choose_generated_freeplay(
+                        save_root, paths, stock, original_queen.as_ref(), stock_starting.as_ref(),
+                        &freeplay_visible_ships, [true, true], false, true,
+                    )? else { return Ok(()); };
+                    let draft = unity_freeplay::prepare_generated_fish_tank(draft)?;
+                    stage_saved_freeplay_deployment(save_root, FISH_TANK_GAME_ID, draft)?
+                };
+                run_session_with_freeplay_access(
+                    &source, true, true, Some(output), None, None, None,
+                    original_queen.as_ref(), original_factory.as_ref(), &original_fighters,
+                    NativeRoundArchive::QuickBattle, freeplay_access.as_ref(),
                 )
             })()
         } else if reusing_fleet {
@@ -13124,7 +13212,9 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                             freeplay_access.as_ref(),
                         ),
                         SavedFreeplaySelection::Variant(variant) => {
-                            let (source, output) = stage_saved_freeplay_deployment(save_root, variant)?;
+                            let (source, output) = stage_saved_freeplay_deployment(
+                                save_root, SAVED_FREEPLAY_ROSTER_GAME_ID, variant,
+                            )?;
                             run_session_with_freeplay_access(
                                 &source, true, true, Some(output), None, None, None,
                                 original_queen.as_ref(), original_factory.as_ref(), &original_fighters,
@@ -13179,7 +13269,9 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                             save_root, SAVED_FREEPLAY_ROSTER_GAME_ID, &current,
                         )?),
                         SavedFreeplaySelection::Variant(variant) =>
-                            stage_saved_freeplay_deployment(save_root, variant)?,
+                            stage_saved_freeplay_deployment(
+                                save_root, SAVED_FREEPLAY_ROSTER_GAME_ID, variant,
+                            )?,
                     };
                     return run_session_with_freeplay_access(
                         &source, true, true, Some(output), None, None, None,

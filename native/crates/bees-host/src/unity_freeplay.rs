@@ -4416,6 +4416,44 @@ pub(super) fn prepare_generated_freeplay(
     prepare_generated_freeplay_run(player_side, seed, opposition, originals, starting_fleet, setup, false)
 }
 
+pub(super) fn prepare_generated_fish_tank(
+    mut variant: SavedFreeplayVariant,
+) -> Result<SavedFreeplayVariant, Box<dyn Error>> {
+    let scene_path = PathBuf::from(variant.run["levels"][0]["scene"].as_str()
+        .ok_or_else(|| invalid("generated Fish Tank has no physical scene"))?);
+    let scene_asset = variant.assets.iter_mut()
+        .find(|(path, _)| path.as_path() == scene_path.as_path())
+        .ok_or_else(|| invalid("generated Fish Tank scene asset is missing"))?;
+    let mut scene: Value = serde_json::from_slice(&scene_asset.1)?;
+    let ships = scene["ships"].as_array_mut()
+        .ok_or_else(|| invalid("generated Fish Tank scene has no ships"))?;
+    for ship in ships {
+        ship["user_controlled"] = json!(false);
+        set_ability_controller(ship, false)?;
+    }
+    let squads = scene["squads"].as_array_mut()
+        .ok_or_else(|| invalid("generated Fish Tank scene has no squads"))?;
+    for squad in squads {
+        squad["user_controlled"] = json!(false);
+        squad["can_accept_input"] = json!(false);
+    }
+    if scene["targeting_context"].is_object() {
+        scene["targeting_context"]["has_player"] = json!(false);
+    }
+    scene["level_name"] = json!("Fish Tank");
+    scene_asset.1 = serde_json::to_vec(&scene)?;
+    variant.run["episodes_per_world"] = json!(64);
+    variant.run["fish_tank"] = json!(true);
+    variant.run["run_id"] = json!("native-fish-tank");
+    if let Some(level) = variant.run["levels"].as_array_mut()
+        .and_then(|levels| levels.first_mut()).and_then(Value::as_object_mut)
+    {
+        level.remove("freeplay_commander_side");
+    }
+    variant.detach_owned_fleet();
+    Ok(variant)
+}
+
 fn prepare_generated_freeplay_run(
     player_side: i32, seed: u64, opposition: FreeplayOpposition,
     originals: OriginalSourceFiles<'_>, starting_fleet: Option<StartingFleet>,
