@@ -18,6 +18,7 @@ Use -- to pass advanced package-native-game.py options, such as
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 from pathlib import Path
@@ -164,20 +165,65 @@ def archive_release(directory: Path, archive: Path) -> None:
 
 
 def original_release_arguments(parser, args, extra: list[str]) -> list[str]:
-    if args.original_source_manifest is None:
+    source_sql = args.original_source_sql_dump is not None
+    if source_sql and args.original_source_manifest is not None:
+        parser.error("choose --original-source-manifest or --original-source-sql-dump")
+    if source_sql != (args.original_source_user_id is not None):
+        parser.error("--original-source-sql-dump and --original-source-user-id must be used together")
+    if args.original_source_manifest is None and not source_sql:
         if args.original_campaign_options is not None or args.original_challenge_options is not None:
-            parser.error("original career options require --original-source-manifest")
+            parser.error("original career options require a source manifest or SQL dump")
         return []
-    if args.original_campaign_options is None:
+    if not source_sql and args.original_campaign_options is None:
         parser.error("--original-source-manifest requires --original-campaign-options")
+    if source_sql and args.original_source_user_id <= 0:
+        parser.error("--original-source-user-id must be positive")
     if any(item.split("=", 1)[0] in ("--library", "--original-collection", "--campaign-library",
                                       "--challenge-library", "--challenge-unlock-after")
            for item in extra):
         parser.error("original source authoring already selects the release library and careers")
-    options = ["--original-campaign-options", str(args.original_campaign_options.resolve(strict=True))]
+    options = []
+    if args.original_campaign_options is not None:
+        options.extend(("--original-campaign-options",
+                        str(args.original_campaign_options.resolve(strict=True))))
     if args.original_challenge_options is not None:
-        options.extend(("--original-challenge-options", str(args.original_challenge_options.resolve(strict=True))))
+        options.extend(("--original-challenge-options",
+                        str(args.original_challenge_options.resolve(strict=True))))
     return options
+
+
+def source_mission_ids() -> list[int]:
+    """Read the ordered mission IDs from Unity's checked-in source catalog."""
+    import importlib.util
+
+    source = ROOT / "native/tools/native_campaign_catalog.py"
+    spec = importlib.util.spec_from_file_location("bees_native_campaign_catalog", source)
+    if spec is None or spec.loader is None:
+        raise ValueError("cannot load the checked-in Unity campaign catalog")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return [row["id"] for row in module.load_original_campaign_catalog()]
+
+
+def write_sql_campaign_manifest(destination: Path, sql_dump: Path, user_id: int) -> None:
+    """Build the authorer's full campaign manifest from source and a selected save."""
+    mission_ids = source_mission_ids()
+    if len(mission_ids) != 12:
+        raise ValueError("Unity source campaign catalog must contain all twelve missions")
+    manifest = {
+        "schema_version": 1,
+        "campaign_save_sql_dump": str(sql_dump),
+        "campaign_save_user_id": user_id,
+        "missions": [
+            {
+                "seed": 1985 + mission_id,
+                "max_rounds": (1 << 64) - 1,
+                "source_campaign_mission_id": mission_id,
+            }
+            for mission_id in mission_ids
+        ],
+    }
+    destination.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -191,9 +237,13 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--target-dir", type=Path,
                         help="persistent Cargo cache location, shared across client/server builds")
     parser.add_argument("--original-source-manifest", type=Path,
-                        help="author the original campaign from local Level and Stage captures before packaging")
+                        help="author the original campaign from local Unity source data before packaging")
+    parser.add_argument("--original-source-sql-dump", type=Path,
+                        help="author all twelve missions directly from the Unity campaign source and one selected SQL save profile")
+    parser.add_argument("--original-source-user-id", type=int,
+                        help="stored_user_data userId to use with --original-source-sql-dump")
     parser.add_argument("--original-campaign-options", type=Path,
-                        help="source campaign authoring options for the captured original missions")
+                        help="optional campaign title and source-approved authoring options (SQL mode defaults to the original campaign title)")
     parser.add_argument("--original-challenge-options", type=Path,
                         help="also author and package the ten original Challenge levels")
     parser.add_argument("--include-training", action="store_true",
@@ -214,6 +264,10 @@ def main(argv: list[str] | None = None) -> None:
         original_args = original_release_arguments(parser, args, extra)
         original_manifest = (args.original_source_manifest.resolve(strict=True)
                              if args.original_source_manifest is not None else None)
+        original_sql = (args.original_source_sql_dump.resolve(strict=True)
+                        if args.original_source_sql_dump is not None else None)
+        if original_sql is not None and not original_sql.is_file():
+            parser.error("--original-source-sql-dump must be a regular file")
     except (ValueError, OSError) as error:
         parser.error(str(error))
     if not CARGO.is_file() or not LOCK.is_file() or not PACKAGER.is_file():
@@ -241,6 +295,26 @@ def main(argv: list[str] | None = None) -> None:
     ) as staging_name:
         stage = Path(staging_name)
         collection = None
+        if original_sql is not None:
+            original_manifest = stage / "original-source-manifest.json"
+            write_sql_campaign_manifest(
+                original_manifest, original_sql, args.original_source_user_id,
+            )
+            campaign_options = args.original_campaign_options
+            if campaign_options is None:
+                campaign_options = stage / "original-campaign-options.json"
+                campaign_options.write_text(json.dumps({
+                    "schema_version": 1,
+                    "title": "Original Bees Campaign",
+                    "arguments": [],
+                }, indent=2) + "\n", encoding="utf-8")
+            original_args = [
+                "--original-campaign-options",
+                str(campaign_options.resolve(strict=True)),
+            ]
+            if args.original_challenge_options is not None:
+                original_args.extend(("--original-challenge-options",
+                                      str(args.original_challenge_options.resolve(strict=True))))
         if original_manifest is not None:
             collection = stage / "original"
             subprocess.run([
