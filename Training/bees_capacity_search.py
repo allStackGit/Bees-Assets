@@ -85,7 +85,7 @@ def next_population_probe(rates, current, minimum, upper, direction, step_floor=
     preferred = 1 if direction>=0 else -1
     for sign in ((preferred,) if len(rates)>1 else (preferred,-preferred)):
         candidate=max(minimum,min(upper,current+sign*max(1,step_floor)))
-        if (minimum<=candidate<=upper and candidate!=current
+        if (minimum<=candidate<=upper and (candidate-current)*sign>0
                 and candidate not in rates):
             return candidate,sign
     return None,preferred

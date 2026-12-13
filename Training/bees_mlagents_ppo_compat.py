@@ -9546,6 +9546,20 @@ def _poca_balanced_share(optimizer, limit):
     return balance.share(limit)
 
 
+def _poca_secondary_retry_ready(optimizer):
+    return time.monotonic() >= getattr(optimizer, "_bees_dual_retry_at", 0.0)
+
+
+def _poca_note_secondary_oom(optimizer):
+    """Both value and optimizer paths call this while owning the GPU lease."""
+    failures = getattr(optimizer, "_bees_dual_oom_streak", 0) + 1
+    delay = 30 * 2**min(failures-1, 3)
+    optimizer._bees_dual_oom_streak = failures
+    optimizer._bees_dual_retry_at = time.monotonic() + delay
+    print(f"[Bees PPO] dual forward OOM; retry borrowed GPU after {delay}s",
+          flush=True)
+
+
 def _poca_secondary_memory_admitted(optimizer, shape, input_bytes):
     """Admit borrowed work using the inference owner's measured memory demand.
 
@@ -9633,7 +9647,8 @@ def _poca_try_dual_values(optimizer, buffer, observations_cpu, group_actions, co
 
     share = secondary_learner_share()
     size = len(counts) if compact_source is not None else int(observations_cpu[0].shape[0])
-    if (not share or counts is None or size < 2 or default_device().type != "cuda"
+    if (not share or not _poca_secondary_retry_ready(optimizer)
+            or counts is None or size < 2 or default_device().type != "cuda"
             or not torch.cuda.is_available() or torch.cuda.device_count()!=2
             or torch.cuda.current_device()!=0 or optimizer.policy.use_recurrent
             or getattr(optimizer,"_bees_factorized_poca",False)
@@ -9693,7 +9708,7 @@ def _poca_try_dual_values(optimizer, buffer, observations_cpu, group_actions, co
             else:
                 _, _, values, baselines = evaluate()
         except torch.cuda.OutOfMemoryError:
-            pass
+            _poca_note_secondary_oom(optimizer)
         else:
             record_secondary_value_batch(rows)
             return values,baselines
@@ -13016,7 +13031,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                           and getattr(provider.evaluate,"__func__",None) is ExtrinsicRewardProvider.evaluate
                           for provider in trainer.optimizer.reward_signals.values())
         from bees_hub_live_metrics import secondary_learner_share
-        share = secondary_learner_share()
+        share = secondary_learner_share() if _poca_secondary_retry_ready(trainer.optimizer) else 0
         for trajectories,buffers,parts in candidates[:capacity]:
             limits = {key:max(part["limits"][key] for part in parts)
                       for key in parts[0]["limits"]}
@@ -13974,7 +13989,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         # Retry only after a bounded recovery interval, rather than on every
         # frozen buffer. The controller still sees the requested route and
         # the actual number of dual minibatches completed.
-        if time.monotonic() < getattr(self.optimizer, "_bees_dual_retry_at", 0.0):
+        if not _poca_secondary_retry_ready(self.optimizer):
             requested_secondary_share = 0
         from mlagents.torch_utils import default_device
         if default_device().type == "cuda" and _poca_dual_options_compatible():
@@ -13990,22 +14005,19 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         with learner_gpu_priority():
             lock_wait_seconds = time.perf_counter() - wait_started
             gpu_started = time.perf_counter()
+            # A value cohort may have failed while CPU preparation was running.
+            if not _poca_secondary_retry_ready(self.optimizer):
+                requested_secondary_share = 0
             completed_minibatches, cache_metrics = _execute_poca_update(
                 self, update_buffer, buffer_length, batch_size, update_started,
                 diagnostics_enabled, tensor_cache, materialize_seconds,
                 workload_profile, diagnostic_profile_seconds, requested_secondary_share,
             )
+            if (cache_metrics.get("secondary_minibatches", 0)
+                    and not cache_metrics.get("secondary_forward_oom", 0)):
+                self.optimizer._bees_dual_oom_streak = 0
+                self.optimizer._bees_dual_retry_at = 0.0
         gpu_phase_seconds = time.perf_counter() - gpu_started
-        if cache_metrics.get("secondary_forward_oom", 0):
-            failures = getattr(self.optimizer, "_bees_dual_oom_streak", 0) + 1
-            delay = 30 * 2**min(failures-1, 3)
-            self.optimizer._bees_dual_oom_streak = failures
-            self.optimizer._bees_dual_retry_at = time.monotonic() + delay
-            print(f"[Bees PPO] secondary forward OOM; retry borrowed GPU after {delay}s",
-                  flush=True)
-        elif cache_metrics.get("secondary_minibatches", 0):
-            self.optimizer._bees_dual_oom_streak = 0
-            self.optimizer._bees_dual_retry_at = 0.0
         cache_metrics["secondary_share"] = requested_route_share
         # Only scalar metrics survive a completed PPO update. Release the
         # consumed future and cache before sampling pinned-host residency.
@@ -15802,6 +15814,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 # The authoritative running max was advanced by exactly the
                 # full batch's mask, so the ordinary forward remains valid.
                 _POCA_UPDATE_CACHE_STATE.dual_forward_oom += 1
+                _poca_note_secondary_oom(self)
                 self._bees_dual_timing = None
                 _POCA_UPDATE_CACHE_STATE.secondary_gradients = None
                 _POCA_UPDATE_CACHE_STATE.admitted_dual_share = 0
@@ -16115,7 +16128,10 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                             continue
                         rows //= 2
                     if rows:
-                        _poca_try_resident_observation_shards(self, cache, share, input_bytes)
+                        # Re-establish reliable compute after an actual OOM
+                        # before spending memory on optional update residency.
+                        if not getattr(self, "_bees_dual_oom_streak", 0):
+                            _poca_try_resident_observation_shards(self, cache, share, input_bytes)
                         # The newly admitted cache may serve subsequent steps;
                         # this step already has an independently validated split.
                         _POCA_UPDATE_CACHE_STATE.indices = indices

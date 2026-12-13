@@ -3186,7 +3186,12 @@ def main():
                          reason="measured neighboring populations exhausted")
             # A failed population probe says nothing about an unmeasured
             # GPU placement. Do not postpone the first route comparison.
-            if gpu_trial["rates"] and best_count!=count:
+            if (gpu_trial["population"]!=best_count
+                    and best_count!=next(iter(rates)) and gpu_trial["settled"]):
+                # A new population changes inference demand. Its prior GPU
+                # optimum is stale even if the final neighbor was rejected.
+                gpu_trial["retry_at"]=now
+            elif gpu_trial["rates"] and best_count!=count:
                 gpu_trial["retry_at"]=max(gpu_trial["retry_at"],now+delay)
             log(f"[Bees adaptive collectors] paired trial {rate/reference:.1%} of incumbent; "
                 f"retain {best_count} players, next probe in {delay/60:.1f} minutes.",flush=True)
