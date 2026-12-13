@@ -7363,55 +7363,74 @@ impl CombatWorld {
         self.pending_obstacle_contacts.clear();
         self.processed_obstacles_this_tick.clear();
 
-        for index in 0..self.processing_contacts.len() {
-            let contact = self.processing_contacts[index];
-            let Some(&shot_index) = self.projectile_by_id.get(&contact.projectile_id) else {
+        // Unity's Projectile.FixedUpdate drains one projectile's ship queue,
+        // then its obstacle queue, then checks range before another
+        // projectile's callback runs. Merging the two sorted contact streams
+        // by shot identity preserves that ownership boundary: a direct hit
+        // can retire its shot before its obstacle contact, while explosions
+        // still drain every ship first and every obstacle second.
+        let (mut ship_cursor, mut obstacle_cursor) = (0, 0);
+        while ship_cursor < self.processing_contacts.len() ||
+            obstacle_cursor < self.processing_obstacle_contacts.len()
+        {
+            let ship_id = self.processing_contacts.get(ship_cursor)
+                .map(|contact| contact.projectile_id);
+            let obstacle_id = self.processing_obstacle_contacts.get(obstacle_cursor)
+                .map(|contact| contact.projectile_id);
+            let projectile_id = match (ship_id, obstacle_id) {
+                (Some(ship), Some(obstacle)) => ship.min(obstacle),
+                (Some(ship), None) => ship,
+                (None, Some(obstacle)) => obstacle,
+                (None, None) => break,
+            };
+            let Some(&shot_index) = self.projectile_by_id.get(&projectile_id) else {
+                while self.processing_contacts.get(ship_cursor)
+                    .is_some_and(|contact| contact.projectile_id == projectile_id) {
+                    ship_cursor += 1;
+                }
+                while self.processing_obstacle_contacts.get(obstacle_cursor)
+                    .is_some_and(|contact| contact.projectile_id == projectile_id) {
+                    obstacle_cursor += 1;
+                }
                 continue;
             };
-            if !self.projectiles[shot_index].is_explosion() &&
-                !self.processed_this_tick.insert(contact.projectile_id)
-            {
-                // Unity's ordinary Projectile.FixedUpdate consumes one ship
-                // queue item; defer any remaining colliders.
-                self.pending_contacts.push(contact);
-                continue;
+            let drains_contacts = self.projectiles[shot_index].is_explosion();
+            while self.processing_contacts.get(ship_cursor)
+                .is_some_and(|contact| contact.projectile_id == projectile_id) {
+                let contact = self.processing_contacts[ship_cursor];
+                ship_cursor += 1;
+                if !drains_contacts && !self.processed_this_tick.insert(projectile_id) {
+                    self.pending_contacts.push(contact);
+                    continue;
+                }
+                self.resolve_contact(contact)?;
             }
-            self.resolve_contact(contact)?;
+            while self.processing_obstacle_contacts.get(obstacle_cursor)
+                .is_some_and(|contact| contact.projectile_id == projectile_id) {
+                let contact = self.processing_obstacle_contacts[obstacle_cursor];
+                obstacle_cursor += 1;
+                if !drains_contacts &&
+                    !self.processed_obstacles_this_tick.insert(projectile_id) {
+                    self.pending_obstacle_contacts.push(contact);
+                    continue;
+                }
+                self.resolve_obstacle_contact(contact)?;
+            }
+
+            // Base Projectile.FixedUpdate checks strict distance > Range
+            // after its contact queues, not as a swept ray. Rocket
+            // explosions and StrikerBomb own separate lifetime callbacks.
+            if let Some(&shot_index) = self.projectile_by_id.get(&projectile_id) {
+                if !self.projectiles[shot_index].is_explosion() &&
+                    !matches!(&self.projectiles[shot_index].behavior,
+                        ImpactBehavior::StrikerBomb(_)) &&
+                    self.physics.projectiles()[shot_index].motion.has_exceeded_range() {
+                    self.end_projectile(shot_index);
+                }
+            }
         }
         self.processing_contacts.clear();
-
-        // A base Projectile.FixedUpdate handles its queued ship contact
-        // before its queued obstacle contact, then checks range.
-        // Dedicated RocketExplosion.FixedUpdate drains both kinds.
-        for index in 0..self.processing_obstacle_contacts.len() {
-            let contact = self.processing_obstacle_contacts[index];
-            let Some(&shot_index) = self.projectile_by_id.get(&contact.projectile_id) else {
-                continue;
-            };
-            if !self.projectiles[shot_index].is_explosion() &&
-                !self.processed_obstacles_this_tick.insert(contact.projectile_id)
-            {
-                self.pending_obstacle_contacts.push(contact);
-                continue;
-            }
-            self.resolve_obstacle_contact(contact)?;
-        }
         self.processing_obstacle_contacts.clear();
-
-        // Base Projectile.FixedUpdate checks strict distance > Range after
-        // contact processing, not on a newly fired shot or as a swept ray.
-        // Rocket explosions override FixedUpdate and never range-expire here.
-        let mut slot = 0;
-        while slot < self.physics.active_projectile_indices().len() {
-            let index = self.physics.active_projectile_indices()[slot];
-            if !self.projectiles[index].is_explosion() &&
-                !matches!(&self.projectiles[index].behavior, ImpactBehavior::StrikerBomb(_)) &&
-                self.physics.projectiles()[index].motion.has_exceeded_range() {
-                self.end_projectile(index);
-            } else {
-                slot += 1;
-            }
-        }
 
         self.apply_unlocked_game_point_orders()?;
         let superseded_game_path_retries = self.advance_failed_game_paths(dt)?;
