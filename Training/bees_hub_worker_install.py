@@ -87,6 +87,9 @@ def manifest_record(filename: Path) -> tuple[bytes, dict, dict, str]:
         not 0 < runtime["archive_bytes"] <= MAX_RUNTIME_BYTES
     ):
         raise ValueError("Offline Unity release contains an invalid immutable Bees training runtime.")
+    reused = doc.get("reused_player_release_sha256")
+    if reused is not None and (not isinstance(reused,str) or not SHA.fullmatch(reused) or not runtime):
+        raise ValueError("Runtime-only release requires an exact base player release and runtime.")
     platforms = []
     for item in doc["artifacts"]:
         if not isinstance(item, dict) or (
@@ -204,7 +207,7 @@ def extract_archive(archive: Path, directory: Path, entrypoint: str) -> None:
             raise ValueError("Unity worker archive does not contain the dedicated executable.")
 
 
-def install(root: Path, manifest: Path, archive: Path) -> dict:
+def install(root: Path, manifest: Path, archive: Path | None) -> dict:
     root = safe_root(root)
     raw, doc, record, release = manifest_record(manifest)
     runtime = doc.get("runtime")
@@ -220,10 +223,14 @@ def install(root: Path, manifest: Path, archive: Path) -> dict:
                                   expected_build_id=doc["build_id"])
         if verified["source_commit"] != doc.get("source_commit"):
             raise ValueError("Bees Python runtime belongs to a different Unity source commit.")
-    if not archive.is_absolute() or archive.is_symlink() or not archive.is_file():
+    reused = doc.get("reused_player_release_sha256")
+    if archive is None:
+        if reused is None:
+            raise ValueError("Unity archive required unless the manifest pins a reused player release.")
+    elif (not archive.is_absolute() or archive.is_symlink() or not archive.is_file()):
         raise ValueError("Unity worker ZIP must be an absolute regular local archive.")
-    if (archive.stat().st_size != record["archive_bytes"] or
-        sha256_file(archive) != record["archive_sha256"]):
+    elif (archive.stat().st_size != record["archive_bytes"] or
+          sha256_file(archive) != record["archive_sha256"]):
         raise ValueError("Unity worker ZIP does not match its exact offline build manifest.")
     releases = root / "releases"
     releases.mkdir(parents=True, exist_ok=True)
@@ -237,8 +244,17 @@ def install(root: Path, manifest: Path, archive: Path) -> dict:
     try:
         folder = platform()[1]
         player = stage / folder
-        player.mkdir()
-        extract_archive(archive, player, record["entrypoint"])
+        if archive is None:
+            # Never reuse a mutable checkout or link files into another
+            # immutable release. Verify the original and copy its exact tree.
+            base = installed(root, reused)
+            _, _, base_record, _ = manifest_record(Path(base["manifest_path"]))
+            if base_record != record:
+                raise ValueError("Runtime-only release does not preserve the base player artifact.")
+            shutil.copytree(Path(base["worker_executable"]).parent, player)
+        else:
+            player.mkdir()
+            extract_archive(archive, player, record["entrypoint"])
         if (unity_worker_tree_sha256(player / record["entrypoint"]) !=
                 record["player_tree_sha256"]):
             raise ValueError("Extracted Unity player contents differ from the offline build.")
@@ -308,7 +324,7 @@ def current(root: Path) -> dict:
     return result
 
 
-def prune_verified_transfer(root: Path, manifest: Path, archive: Path,
+def prune_verified_transfer(root: Path, manifest: Path, archive: Path | None,
                             release: str) -> bool:
     """Discard only this operator-owned incoming ZIP after verified install.
 
@@ -316,7 +332,7 @@ def prune_verified_transfer(root: Path, manifest: Path, archive: Path,
     for removal; an interrupted installation leaves incoming files intact.
     """
     expected = root / "incoming" / release
-    if (manifest.parent != expected or archive.parent != expected or
+    if (manifest.parent != expected or (archive is not None and archive.parent != expected) or
         expected.is_symlink() or not expected.is_dir() or
         expected.resolve() != expected or
         (root / "incoming").is_symlink()):
@@ -342,13 +358,13 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.command == "install":
-            if args.manifest is None or args.archive is None or args.release is not None:
-                raise ValueError("install requires --manifest and --archive, without --release.")
+            if args.manifest is None or args.release is not None:
+                raise ValueError("install requires --manifest, with --archive for ordinary player builds.")
             if args.cleanup_staging:
                 # Validate deletion scope before performing any state changes.
                 incoming = args.root / "incoming" / sha256_file(args.manifest)
                 if (args.manifest.parent != incoming or
-                    args.archive.parent != incoming or incoming.is_symlink() or
+                    (args.archive is not None and args.archive.parent != incoming) or incoming.is_symlink() or
                     not incoming.is_dir() or incoming.resolve() != incoming):
                     raise ValueError("Cleanup may remove only the verified incoming release directory.")
             result = install(args.root, args.manifest, args.archive)
