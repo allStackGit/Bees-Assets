@@ -4,7 +4,6 @@
 
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
-use std::path::Path;
 use std::time::{Duration, Instant};
 use bees_sim::collision::Aabb;
 use bees_sim::simulation::WorldId;
@@ -177,30 +176,6 @@ impl AmbientDialogue {
         };
         Some((speaker, message, elapsed))
     }
-}
-
-fn load_commander_name(profile_root: Option<&Path>) -> Option<String> {
-    let root = profile_root?;
-    let valid = |name: String| {
-        let count = name.chars().count();
-        ((1..=64).contains(&count) && name.trim() == name &&
-            name.chars().all(|character| !character.is_control() &&
-                character != '\u{2028}' && character != '\u{2029}'))
-            .then_some(name)
-    };
-    let name_file = root.join("commander-name.json");
-    if let Ok(bytes) = std::fs::read(name_file) {
-        if bytes.len() <= 1024 {
-            if let Ok(name) = serde_json::from_slice::<String>(&bytes) {
-                if let Some(name) = valid(name) { return Some(name); }
-            }
-        }
-    }
-    let progress_file = root.join("unity-library-progress.json");
-    let bytes = std::fs::read(progress_file).ok()?;
-    if bytes.len() > 128 * 1024 { return None; }
-    let progress = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
-    valid(progress.get("commander_name")?.as_str()?.to_owned())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -524,7 +499,8 @@ impl NativeClient {
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let renderer = NativeSoftwareRenderer::new(1100, 760, bounds)?;
         let controls = NativeControls::load_for_profile(profile_root)?;
-        let commander_name = load_commander_name(profile_root);
+        let commander_name = crate::presentation::campaign_dialogue::
+            load_commander_name(profile_root);
         let mut window = Window::new("Bees native", 1100, 760,
             WindowOptions { resize: true, ..WindowOptions::default() })?;
         window.set_target_fps(controls.render_fps(60));

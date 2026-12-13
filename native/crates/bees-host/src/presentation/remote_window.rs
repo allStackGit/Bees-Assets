@@ -3394,20 +3394,20 @@ fn wire_briefing_line_count(state: &Value, carrier_tutorial: bool) -> Option<usi
 /// mission progression state. Peers choose which line to read locally.
 fn draw_campaign_dialogue(
     pixels: &mut [u32], state: &Value, line_index: usize,
-    elapsed_seconds: f32, carrier_tutorial: bool,
+    elapsed_seconds: f32, carrier_tutorial: bool, commander_name: Option<&str>,
 ) {
     let Ok(cue)=serde_json::from_value::<CampaignCue>(
         state["campaign_dialogue"]["cue"].clone(),
     ) else {return;};
     let pages = super::campaign_dialogue::CampaignPages { cue, carrier_tutorial };
     let count = pages.count();
-    let Some((speaker,message)) = pages.line(line_index) else { return; };
+    let Some((speaker,message)) = pages.line(line_index, commander_name) else { return; };
     if let Some(end) = pages.tooltip_end(line_index) {
-        super::campaign_dialogue::draw_campaign_tooltip(pixels, WIDTH, FIELD, message, line_index, end);
+        super::campaign_dialogue::draw_campaign_tooltip(pixels, WIDTH, FIELD, &message, line_index, end);
         return;
     }
     let (visible, speaking_frame) =
-        super::campaign_dialogue::revealed_dialogue_text(message, elapsed_seconds);
+        super::campaign_dialogue::revealed_dialogue_text(&message, elapsed_seconds);
     for scanline in pixels.chunks_exact_mut(WIDTH).skip(HEIGHT-160).take(96) {
         scanline[..FIELD].fill(0x1c3045);
     }
@@ -3448,6 +3448,7 @@ fn draw(pixels: &mut [u32], state: Option<&Value>, camera: Option<NativeCamera>,
     held_fire_active: bool, shooting_menu: bool, shooting_focus: u8,
     visual: &RemoteVisual, fraction: f32,
     dialogue_elapsed_seconds: f32, show_campaign_tooltips: bool, carrier_tutorial: bool,
+    commander_name: Option<&str>,
     artwork: &RemoteArtwork, show_art: bool, show_weapon_ranges: bool,
     show_minimap: bool, spectator: bool,
     combat_hud_draws: &mut [u64; 14], obstacle_hull_draws: &mut u64,
@@ -4269,7 +4270,8 @@ fn draw(pixels: &mut [u32], state: Option<&Value>, camera: Option<NativeCamera>,
     }
     if let Some(state)=state {
         if !dialogue_intro_waiting {
-            draw_campaign_dialogue(pixels,state,dialogue_line,dialogue_elapsed_seconds,carrier_tutorial);
+            draw_campaign_dialogue(pixels,state,dialogue_line,dialogue_elapsed_seconds,
+                carrier_tutorial, commander_name);
         }
         if state["briefing_paused"]==true && !dialogue_intro_waiting {
             let is_owner=state["briefing_requires_ack"]==true;
@@ -4667,6 +4669,7 @@ pub fn connect_remote_with_trust(
     // Shared local and remote preferences, no alternate game inputs.
     let profile_root = audio_preferences.and_then(Path::parent);
     let mut controls = NativeControls::load_for_profile(profile_root)?;
+    let commander_name = super::campaign_dialogue::load_commander_name(profile_root);
     window.set_target_fps(controls.render_fps(30));
     let mut controls_open=false;
     let mut artwork=RemoteArtwork::new()?;
@@ -5351,7 +5354,7 @@ pub fn connect_remote_with_trust(
                     dialogue_line = pages.skip(dialogue_line);
                 } else if practice_target.is_none() && advance {
                     let incomplete = tooltip_end.is_none() && !dialogue_reveal_forced &&
-                        pages.line(dialogue_line)
+                        pages.line(dialogue_line, commander_name)
                             .is_some_and(|(_,message)|
                                 now.saturating_duration_since(dialogue_reveal_started)
                                     .as_secs_f32() * 50.0 <
@@ -6468,7 +6471,8 @@ pub fn connect_remote_with_trust(
             if dialogue_reveal_forced { 1_000_000.0 } else {
                 now.saturating_duration_since(dialogue_reveal_started).as_secs_f32()
             },
-            controls.show_campaign_tooltips(), carrier_tutorial, &artwork,show_art,range_overlay_active,
+            controls.show_campaign_tooltips(), carrier_tutorial,
+            commander_name.as_deref(), &artwork,show_art,range_overlay_active,
             minimap_visible, peer.spectator,
             &mut combat_hud_draws, &mut hulls, &mut map_object_health_bars,
             &mut map_ships, &mut map_terrain, &mut map_objectives,
