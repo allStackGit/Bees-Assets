@@ -6660,7 +6660,7 @@ class ActorSession:
         # well as its uploader and inference. Honor explicit caller sizing,
         # but never silently use a whole-host BLAS pool in a smaller lease.
         if self.torch_threads is None:
-            inference_threads = (max(1, cpus - self.env_count - self.upload_workers)
+            inference_threads = (max(1, cpus - self.env_count - self._active_upload_workers)
                                  if self.torch_device == "cpu" else 1)
         else:
             inference_threads = min(cpus, self.torch_threads)

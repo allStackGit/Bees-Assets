@@ -137,6 +137,7 @@ class ElasticActorSession(worker.ActorSession):
             "local_sample": None, "local_rates": {},
             "local_deadline": time.monotonic()+15,
             "local_pressure": None, "local_reason": "initial worker calibration",
+            "local_pressure_retry": "available",
             "local_selected_rate": None, "local_selected_count": None,
             "local_axis": None, "local_choices": {},
             "global_axis_index":0,"global_best":None,
@@ -150,10 +151,16 @@ class ElasticActorSession(worker.ActorSession):
         axes=[]
         if network and self._allocation_upload_limit>1:
             axes.append("upload_lanes")
+        # Direct CPU actors should establish a useful simulation population
+        # after transport calibration, before fine-tuning inference width.
+        cpu_network = network and self.torch_device=="cpu" and self._local_inference is None
+        if cpu_network:
+            axes.append("environments")
         if (self.torch_device=="cpu" and self.torch_threads is None
                 and self._local_inference is None and (self._effective_actor_cpus or 1)>1):
             axes.append("inference_threads")
-        axes.append("environments")
+        if not cpu_network:
+            axes.append("environments")
         if not network and self._allocation_upload_limit>1:
             axes.append("upload_lanes")
         if self._local_inference is None:
@@ -1565,6 +1572,11 @@ class ElasticActorSession(worker.ActorSession):
         if (not supply_has_capacity or
                 (previous_pressure is not None and
                  any(value>previous for value,previous in zip(pressure,previous_pressure)))):
+            # Pressure during startup is not evidence that the actor reached
+            # its own capacity. Allow one fresh local comparison when the
+            # broker has headroom again, without an indefinite probe loop.
+            if self._parallel_supply and capacity["local_pressure_retry"]=="available":
+                capacity["local_pressure_retry"]="pending"
             complete("central supply pressure; switch to coupled throughput tuning",next_axis=False)
             return
 
@@ -1910,6 +1922,18 @@ class ElasticActorSession(worker.ActorSession):
             return
         if paused:
             return
+        if (not capacity["local_discovery"] and capacity["local_pressure_retry"]=="pending"
+                and not capacity["granted"] and stable and now>=capacity["retry_at"]
+                and not state.get("capacity_trial_active")):
+            from bees_runtime_capacity import broker_supply_has_capacity
+            if broker_supply_has_capacity(state) is True and vram<0.90:
+                # Start a fresh measurement of the interrupted coordinate,
+                # not a continuation of samples taken under backpressure.
+                capacity.update(local_discovery=True, local_pressure_retry="used",
+                                supply_started=None, local_sample=None, local_rates={},
+                                local_pressure=None, local_deadline=now+15, peak_memory=0,
+                                local_reason="resume calibration after central pressure")
+                print("[Bees remote capacity] resuming interrupted supply discovery",flush=True)
         if capacity["local_discovery"]:
             if self._parallel_supply:
                 granted=self.client.capacity_trial(self.session_id, "supply-acquire")
