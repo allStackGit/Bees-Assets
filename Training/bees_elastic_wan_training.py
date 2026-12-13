@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 import secrets
 import queue
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Deque, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -334,13 +335,16 @@ def classify_capacity(
 class CapacityDiagnostics:
     def __init__(self, local_envs: int):
         self.local_envs = int(local_envs)
+        self._sample_lock = threading.RLock()
         self._trainer_samples: Deque[Tuple[float, int]] = collections.deque()
-        self._remote_samples: Deque[Tuple[float, int]] = collections.deque()
+        # Coalesce uploads by monotonic second: the reporting window has
+        # at most 61 buckets, regardless of actors or upload frequency.
+        self._remote_samples: Deque[Tuple[int, int]] = collections.deque()
         self._last_report = 0.0
         self._remote_actors = 0
         self._remote_envs = 0
         self._backpressure_total = 0
-        self._backpressure_samples: Deque[float] = collections.deque()
+        self._backpressure_samples: Deque[Tuple[int, int]] = collections.deque()
         self._backpressure_at_topology = 0
         self._pending: Optional[Dict[str, Any]] = None
 
@@ -350,63 +354,84 @@ class CapacityDiagnostics:
             samples.popleft()
 
     def trainer_rate(self, now: Optional[float] = None) -> Optional[float]:
-        current = time.monotonic() if now is None else now
-        self._prune(self._trainer_samples, current, TRAINING_RATE_WINDOW_SECONDS)
-        if len(self._trainer_samples) < 2:
-            return None
-        first_time, first_step = self._trainer_samples[0]
-        last_time, last_step = self._trainer_samples[-1]
-        elapsed = last_time - first_time
-        if elapsed <= 1.0 or last_step < first_step:
-            return None
-        return (last_step - first_step) / elapsed
+        with self._sample_lock:
+            current = time.monotonic() if now is None else now
+            self._prune(self._trainer_samples, current, TRAINING_RATE_WINDOW_SECONDS)
+            if len(self._trainer_samples) < 2:
+                return None
+            first_time, first_step = self._trainer_samples[0]
+            last_time, last_step = self._trainer_samples[-1]
+            if current - last_time >= TRAINING_RATE_WINDOW_SECONDS:
+                return 0.0
+            elapsed = max(current, last_time) - first_time
+            if elapsed <= 1.0 or last_step < first_step:
+                return None
+            return (last_step - first_step) / elapsed
+
+    @staticmethod
+    def _prune_counts(samples, now):
+        cutoff = int(now - REMOTE_RATE_WINDOW_SECONDS)
+        while samples and samples[0][0] < cutoff:
+            samples.popleft()
+
+    @staticmethod
+    def _add_count(samples, now, count):
+        second = int(now)
+        if samples and samples[-1][0] == second:
+            _, previous = samples[-1]
+            samples[-1] = (second, previous + count)
+        else:
+            samples.append((second, count))
+        CapacityDiagnostics._prune_counts(samples, now)
 
     def remote_rate(self, now: Optional[float] = None) -> float:
-        current = time.monotonic() if now is None else now
-        self._prune(self._remote_samples, current, REMOTE_RATE_WINDOW_SECONDS)
-        if not self._remote_samples:
-            return 0.0
-        oldest = self._remote_samples[0][0]
-        elapsed = max(1.0, current - oldest)
-        return sum(value for _, value in self._remote_samples) / elapsed
+        with self._sample_lock:
+            current = time.monotonic() if now is None else now
+            self._prune_counts(self._remote_samples, current)
+            if not self._remote_samples:
+                return 0.0
+            elapsed = max(1.0, current - self._remote_samples[0][0])
+            return sum(value for _, value in self._remote_samples) / elapsed
 
     def observe_trainer_step(self, step: int) -> None:
         if not isinstance(step, int) or isinstance(step, bool) or step < 0:
             return
-        now = time.monotonic()
-        if self._trainer_samples and step < self._trainer_samples[-1][1]:
-            self._trainer_samples.clear()
-        if not self._trainer_samples or step != self._trainer_samples[-1][1]:
-            self._trainer_samples.append((now, step))
-        self._prune(self._trainer_samples, now, TRAINING_RATE_WINDOW_SECONDS)
+        with self._sample_lock:
+            now = time.monotonic()
+            if self._trainer_samples and step < self._trainer_samples[-1][1]:
+                self._trainer_samples.clear()
+            if not self._trainer_samples or step != self._trainer_samples[-1][1]:
+                # Keep the latest step per second, while retaining the
+                # first observation of a freshly started/reset trainer.
+                if (len(self._trainer_samples) > 1
+                        and int(self._trainer_samples[-1][0]) == int(now)):
+                    self._trainer_samples[-1] = (now, step)
+                else:
+                    self._trainer_samples.append((now, step))
+            self._prune(self._trainer_samples, now, TRAINING_RATE_WINDOW_SECONDS)
 
     def observe_remote_batch(self, step_count: int) -> None:
         if step_count <= 0:
             return
-        now = time.monotonic()
-        self._remote_samples.append((now, int(step_count)))
-        self._prune(self._remote_samples, now, REMOTE_RATE_WINDOW_SECONDS)
+        with self._sample_lock:
+            self._add_count(self._remote_samples, time.monotonic(), int(step_count))
 
     def observe_backpressure(self, now: Optional[float] = None) -> None:
-        current = time.monotonic() if now is None else float(now)
-        self._backpressure_total += 1
-        self._backpressure_samples.append(current)
-        self._prune_backpressure(current)
-
-    def _prune_backpressure(self, now: float) -> None:
-        cutoff = now - REMOTE_RATE_WINDOW_SECONDS
-        while self._backpressure_samples and self._backpressure_samples[0] < cutoff:
-            self._backpressure_samples.popleft()
+        with self._sample_lock:
+            current = time.monotonic() if now is None else float(now)
+            self._backpressure_total += 1
+            self._add_count(self._backpressure_samples, current, 1)
 
     def backpressure_recent(
         self,
         now: Optional[float] = None,
     ) -> Tuple[int, float]:
-        current = time.monotonic() if now is None else float(now)
-        self._prune_backpressure(current)
-        count = len(self._backpressure_samples)
-        per_minute = count * 60.0 / max(1.0, REMOTE_RATE_WINDOW_SECONDS)
-        return count, per_minute
+        with self._sample_lock:
+            current = time.monotonic() if now is None else float(now)
+            self._prune_counts(self._backpressure_samples, current)
+            count = sum(value for _, value in self._backpressure_samples)
+            per_minute = count * 60.0 / max(1.0, REMOTE_RATE_WINDOW_SECONDS)
+            return count, per_minute
 
     def topology_changed(self, actor_count: int, remote_envs: int) -> None:
         now = time.monotonic()

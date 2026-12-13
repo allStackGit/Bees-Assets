@@ -3075,6 +3075,7 @@ def run_local_inference_owner(directory: Path) -> int:
                 and owner not in mapping_owners.values())
 
     next_mapping_reap = 0.0
+    next_action_mapping_reap = 0.0
     # The existing supervisor and broker use this job-scoped atomic status
     # record. Standalone/remote owners without it retain the stable cache.
     curriculum_status = os.environ.get("BEES_HUB_WAN_STATUS_PATH")
@@ -3128,9 +3129,13 @@ def run_local_inference_owner(directory: Path) -> int:
             if not preparing and time.monotonic() >= next_mapping_reap:
                 for mappings in observation_caches:
                     mappings.reap_retired()
-                if not staged and not active:
-                    action_mappings.reap_retired()
                 next_mapping_reap = time.monotonic() + 1.0
+            # Observation cleanup may run during GPU execution. Do not
+            # advance the action cleanup deadline until its own safe idle
+            # boundary is actually reached.
+            if not staged and not active and time.monotonic() >= next_action_mapping_reap:
+                action_mappings.reap_retired()
+                next_action_mapping_reap = time.monotonic() + 1.0
             if not staged:
                 if grouped_keys:
                     used = {key for mapping in references.values() for key in mapping.values()}
