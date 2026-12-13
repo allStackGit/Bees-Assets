@@ -90,9 +90,9 @@ def _cached_action_masks(row, cache):
             + [row["special_allowed"] == 0]
         )
         cache[key] = masks
-    # Each experience retains its own outer container; the PPO path only
-    # reads these shared arrays while converting them into its tensor batch.
-    return list(masks)
+    # The trajectory writer only reads these shared arrays. Reuse the cached
+    # tuple too, rather than allocating one outer list per decision.
+    return masks
 
 
 class GroupRewardSeries:
