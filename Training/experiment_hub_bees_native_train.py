@@ -1906,7 +1906,6 @@ def main():
         if sys.platform.startswith("linux") else None)
     learner_gpu_env = {}
     collector_gpu_env = {}
-    dual_learner_env = {}
     leased_pcis = []
     if job["device"]=="cuda":
         expected = job["expected_gpu_pci"]
@@ -1939,10 +1938,7 @@ def main():
             collector_gpu_env = {"HIP_VISIBLE_DEVICES": str(observed.index(ids[1]))}
             probe_gpu([ids[0]], learner_gpu_env)
             probe_gpu([ids[1]], collector_gpu_env)
-            dual_learner_env = {"HIP_VISIBLE_DEVICES": ",".join(str(observed.index(pci)) for pci in ids)}
-            if probe_gpu(ids, dual_learner_env) != ids:
-                raise RuntimeError("Two-device learner GPU order does not match its lease.")
-            log(f"[Bees GPU allocation] primary PPO={ids[0]}, primary inference={ids[1]}; both eligible for PPO",flush=True)
+            log(f"[Bees GPU allocation] dedicated PPO={ids[0]}, dedicated inference={ids[1]}",flush=True)
     resume=stage_parent_checkpoint(root,job)
     initial_step=0
     if resume:
@@ -2101,28 +2097,14 @@ def main():
     if learner_gpu_env:
         child_env.pop('CUDA_VISIBLE_DEVICES', None)
         child_env.update(learner_gpu_env)
-    # Start with dedicated devices. Adaptive two-device jobs may qualify
-    # borrowing in either direction against sustainable learner throughput.
-    dual_enabled = bool(dual_learner_env and actor_pipeline)
-    overflow_enabled = (dual_enabled and bool(job.get("auto_envs"))
-                        and job.get("inference_device")=="separate"
-                        and sys.platform.startswith("linux"))
-    gpu_lock = root/"learner-gpu"
-    secondary_gpu_lock = root/"inference-gpu"
-    secondary_share_path = root/"secondary-learner-share"
+    # Each GPU has one compute owner. Adaptive collector sizing must not
+    # change GPU ownership or compete with the learner's device.
+    dual_enabled = len(leased_pcis)==2 and actor_pipeline
     for key in ("BEES_LEARNER_GPU_LOCK","BEES_SECONDARY_LEARNER_GPU_LOCK",
-                "BEES_SECONDARY_LEARNER_SHARE","BEES_PRIMARY_INFERENCE_GPU_LOCK"):
+                "BEES_SECONDARY_LEARNER_SHARE","BEES_PRIMARY_INFERENCE_GPU_LOCK",
+                "BEES_LOCAL_INFERENCE_OVERFLOW","BEES_LOCAL_INFERENCE_ROUTE",
+                "BEES_LOCAL_INFERENCE_PRIORITY_LOCK"):
         child_env.pop(key,None)
-    if dual_enabled:
-        secondary_share_path.write_text("0\n",encoding="ascii")
-        if overflow_enabled:
-            child_env.update(dual_learner_env)
-            child_env["BEES_LEARNER_GPU_LOCK"]=str(gpu_lock)
-            child_env["BEES_SECONDARY_LEARNER_GPU_LOCK"]=str(secondary_gpu_lock)
-            child_env["BEES_SECONDARY_LEARNER_SHARE"]=str(secondary_share_path)
-            log("[Bees GPU allocation] dedicated start; qualify PPO or inference borrowing",flush=True)
-        else:
-            log("[Bees GPU allocation] dedicated inference and PPO devices; no borrowing",flush=True)
     capacity_lock = root/"capacity-trial.lock"
     if native_wan:
         child_env["BEES_CAPACITY_TRIAL_LOCK"]=str(capacity_lock)
@@ -2262,24 +2244,10 @@ def main():
     child=None
     inference_owners=[]
     inference_directory=None
-    overflow_route=None
     capacity_handle=None
     capacity_shared=False
     from bees_capacity_search import (best_population, qualified_population,
         next_population_probe, next_supply_probe, population_step, trial_retry_delay, EARLY_LOSS, MIN_GAIN)
-    # Trial IDs encode (secondary optimizer share, overflow collector count).
-    # Keep the old count-based state machine and use a single atomic route
-    # decision for the pair. IDs are internal, not environment counts.
-    gpu_shares=(0,25,50,75) if overflow_enabled else (0,)
-    gpu_route_width=collectors+1
-    def decode_gpu_route(index):
-        share_index, overflow_count=divmod(index,gpu_route_width)
-        return gpu_shares[share_index],overflow_count
-    # Measure the contention-free route before borrowing either device.
-    initial_gpu_route = 0
-    gpu_trial={"count":initial_gpu_route,"best_count":initial_gpu_route,"best_rate":None,"best_cost":None,
-               "sample":None,"deadline":0.0,"settled":True,"retry_at":0.0,"trial_started":None,
-               "rates":{},"reason":None,"population":None,"objective":"optimizer"}
     local_workers=[]
     adaptive_targets=[]
     local_arenas_per_process=1
@@ -2291,7 +2259,7 @@ def main():
                     "vram_warning":False,"retry_at":0.0,
                     "direction":1,"planned_targets":None,
                     "transition_started":None,"transition_seconds":0.0,
-                    "measured_route":initial_gpu_route,"trial_started":None,
+                    "trial_started":None,
                     "rates":{},"reason":None,"external_topology":None,
                     "curriculum_stage":None,
                     "next_direction":1,"probe_started":None,"restore_count":None,
@@ -2452,7 +2420,7 @@ def main():
         if not actor_script.is_file():
             raise ValueError("Frozen Bees runtime lacks the isolated actor.")
         cpu_budget=job["cpu_quota"]
-        nonlocal inference_directory, overflow_route, local_arenas_per_process
+        nonlocal inference_directory, local_arenas_per_process
         actor_device=job["device"] if job.get("inference_device") in ("learner","separate") else "cpu"
         shared_gpu = actor_device == "cuda" and (collectors > 1 or dual_enabled)
         threads=1 if actor_device=="cuda" else min(64,max(1,cpu_budget//(2*collectors)))
@@ -2461,9 +2429,8 @@ def main():
             # processes keep CPU-only templates and independent Unity managers.
             inference_directory=tempfile.TemporaryDirectory(prefix="bees-infer-",dir="/tmp")
             directory=Path(inference_directory.name)/"primary"
-            secondary=Path(inference_directory.name)/"overflow"
 
-            def launch_owner(directory, selector, metric_file, borrow=False):
+            def launch_owner(directory, selector, metric_file):
                 directory.mkdir(mode=0o700)
                 with (directory/"key").open("xb") as secret:
                     os.chmod(secret.name,0o600)
@@ -2476,11 +2443,6 @@ def main():
                 owner_env.update({"OMP_NUM_THREADS":"1","MKL_NUM_THREADS":"1",
                                   "OPENBLAS_NUM_THREADS":"1","BEES_HUB_EVAL_THREADS":"1",
                                   "BEES_LOCAL_INFERENCE_METRICS_PATH":str(root/metric_file)})
-                if borrow:
-                    owner_env["BEES_INFERENCE_GPU_LOCK"]=str(gpu_lock)
-                    owner_env["BEES_INFERENCE_GPU_MEMORY_FRACTION"]="0.10"
-                elif overflow_enabled:
-                    owner_env["BEES_PRIMARY_INFERENCE_GPU_LOCK"]=str(secondary_gpu_lock)
                 owner=_launch_logged(root/(metric_file.removesuffix(".json")+".log"),[sys.executable,"-B",
                     str(training_script.with_name("bees_wan_actor_worker.py")),
                     "--local-inference-owner",str(directory)],env=owner_env,
@@ -2496,17 +2458,11 @@ def main():
                 return True
             if not launch_owner(directory,collector_gpu_env,"inference-live.json"):
                 return
-            if overflow_enabled:
-                overflow_route=root/"inference-route"
-                overflow_route.write_text(str(decode_gpu_route(initial_gpu_route)[1])+"\n",encoding="ascii")
-                if not launch_owner(secondary,learner_gpu_env,"overflow-inference-live.json",borrow=True):
-                    return
             actor_device="cpu"
         elif shared_gpu:
             # Density trials replace only the collectors/players. Keep
-            # the inference owners and their exact selected GPU route.
+            # the dedicated inference owner.
             directory=Path(inference_directory.name)/"primary"
-            secondary=Path(inference_directory.name)/"overflow"
             actor_device="cpu"
         # Treat the configured starting environment count as independent
         # arenas. Adaptive trials resize communicator/player processes; each
@@ -2583,12 +2539,6 @@ def main():
                 actor_env.update(collector_gpu_env)
             if shared_gpu:
                 actor_env["BEES_LOCAL_INFERENCE_DIRECTORY"]=str(directory)
-                if overflow_enabled:
-                    actor_env.update({"BEES_LOCAL_INFERENCE_OVERFLOW":str(secondary),
-                        "BEES_LOCAL_INFERENCE_ROUTE":str(overflow_route),
-                        "BEES_LOCAL_INFERENCE_PRIORITY_LOCK":str(gpu_lock),
-                        "BEES_LOCAL_INFERENCE_COLLECTOR_INDEX":str(index),
-                        "BEES_LOCAL_INFERENCE_COLLECTOR_COUNT":str(collectors)})
             for key in (ROOT_ENV,JOB_ENV,CURRICULUM_OPPONENT_ENV,"BEES_HUB_CHECKPOINT_EVALUATION","BEES_LEARNER_GPU_LOCK",
                         "BEES_SECONDARY_LEARNER_GPU_LOCK","BEES_SECONDARY_LEARNER_SHARE",
                         "BEES_HUB_WAN_STATUS_PATH","BEES_HUB_WAN_JOB_ID"):
@@ -2623,26 +2573,6 @@ def main():
                                      env=actor_env,start_new_session=True)
             local_workers[-1]=(process,staged,reservation)
             log(f"[Bees Hub collector] {index+1}/{collectors} envs={envs} inference={'shared-gpu' if shared_gpu else actor_device} threads={threads}",flush=True)
-
-    def set_gpu_route(index,reason):
-        previous=gpu_trial["count"]
-        if index==previous:
-            return
-        share,overflow_count=decode_gpu_route(index)
-        old_share,old_overflow=decode_gpu_route(previous)
-        # Clear the old borrowing request before enabling the opposite
-        # direction. Do not rewrite unchanged controls or restart the round.
-        controls=((secondary_share_path,share,old_share),
-                  (overflow_route,overflow_count,old_overflow))
-        for path,value,old in sorted(controls,key=lambda item: bool(item[1])):
-            if value==old:
-                continue
-            temp=path.with_suffix(".tmp")
-            temp.write_text(str(value)+"\n",encoding="ascii")
-            os.replace(temp,path)
-        now=time.monotonic()
-        gpu_trial.update(count=index,sample=None,deadline=now+30)
-        log(f"[Bees GPU placement] secondary_ppo_percent={share} overflow_request_slots={overflow_count}/{collectors}: {reason}",flush=True)
 
     def adapt_environments(safety_only=False, *, supply_open=None, status=None):
         # Probe stable populations against learner-consumed experience.
@@ -2888,7 +2818,6 @@ def main():
             state.update(settled=True,retry_at=now+delay,probe_started=None,
                          planned_targets=None,transition_started=None,
                          next_direction=-state["direction"],reason="population trial timed out")
-            gpu_trial["retry_at"]=max(gpu_trial["retry_at"],now+delay)
             set_count(state["best_count"],"restore incumbent after inconclusive trial")
             return
         if state["planned_targets"] is not None:
@@ -2997,15 +2926,8 @@ def main():
                 state.update(bootstrap_done=True,bootstrap_sample=None,
                              bootstrap_finished=True,baseline=None,trial_started=None,deadline=now+30,
                              peak_ratio=0.0,peak_vram=0.0,
-                             supply_qualified=local_qualified,
-                             measured_route=gpu_trial["count"])
+                             supply_qualified=local_qualified)
                 state.pop("bootstrap_backlog_at",None)
-                # Preserve an unchanged, previously qualified GPU route.
-                # A new population or a pressure-limited screen invalidates it.
-                previous_gpu_population=gpu_trial["population"]
-                gpu_trial.update(best_count=gpu_trial["count"],settled=True)
-                if not local_qualified:
-                    gpu_trial["population"]=None
                 # Do not carry an inferior, oversized supply trial into
                 # optimizer search merely because a backlog ended the screen.
                 if rates:
@@ -3015,11 +2937,6 @@ def main():
                     if local_qualified:
                         state.update(settled=True,best_count=best,best_rate=None,
                                      retry_at=now+300,reason="measured local supply optimum")
-                        # Placement still needs an end-to-end comparison at
-                        # this population; do not carry a stale route score.
-                        if previous_gpu_population!=best or not gpu_trial["rates"]:
-                            gpu_trial.update(retry_at=now,best_rate=None,best_cost=None,
-                                             rates={},sample=None,population=None)
                 log("[Bees adaptive collectors] supply screen complete; "+
                     ("retain independent supply optimum." if local_qualified else
                      "switch to optimizer throughput objective."),flush=True)
@@ -3207,23 +3124,10 @@ def main():
             duration=max(elapsed,now-(state["probe_started"] or now))
             delay=trial_retry_delay(reference,rate,elapsed,
                                     overhead=max(60,duration-elapsed+30))
-            # A measured winner already pays for its transition. Let it
-            # climb again after the normal settling interval, without
-            # charging the unrelated GPU-placement exploration surcharge.
-            extra=300 if overflow_route is not None and best_count!=count else 0
-            state.update(settled=True,retry_at=now+delay+extra,
+            state.update(settled=True,retry_at=now+delay,
                          probe_started=None,
                          next_direction=state["direction"] if best_count==count else -state["direction"],
                          reason="measured neighboring populations exhausted")
-            # A failed population probe says nothing about an unmeasured
-            # GPU placement. Do not postpone the first route comparison.
-            if (gpu_trial["population"]!=best_count
-                    and best_count!=next(iter(rates)) and gpu_trial["settled"]):
-                # A new population changes inference demand. Its prior GPU
-                # optimum is stale even if the final neighbor was rejected.
-                gpu_trial["retry_at"]=now
-            elif gpu_trial["rates"] and best_count!=count:
-                gpu_trial["retry_at"]=max(gpu_trial["retry_at"],now+delay)
             log(f"[Bees adaptive collectors] paired trial {rate/reference:.1%} of incumbent; "
                 f"retain {best_count} players, next probe in {delay/60:.1f} minutes.",flush=True)
             set_count(best_count,"retain qualified incumbent")
@@ -3275,266 +3179,6 @@ def main():
         else:
             state["probe_started"]=now
             set_count(target,"measure one neighboring population")
-
-    def gpu_route_memory():
-        primary=leased_vram_ratio([leased_pcis[0]])
-        secondary=leased_vram_ratio([leased_pcis[1]])
-        return primary,secondary
-
-    def gpu_route_memory_safe(index, ratios):
-        primary,secondary=ratios
-        if not 0<=index<len(gpu_shares)*gpu_route_width:
-            return False
-        share,overflow_slots=decode_gpu_route(index)
-        # Do not borrow in both directions. Compare independent changes
-        # and require telemetry on the device that will be borrowed.
-        return (not (share and overflow_slots)
-                and (not overflow_slots or primary is not None and primary<0.85)
-                and (not share or secondary is not None and secondary<0.95))
-
-    def adapt_gpu_placement(topology, status):
-        # Coordinate with the population search: never attribute a simultaneous
-        # Unity resize to a change in GPU placement.
-        if overflow_route is None:
-            return
-        state=gpu_trial
-        now=time.monotonic()
-        ratios=gpu_route_memory()
-        ratio=max((value for value in ratios if value is not None),default=0.0)
-        if not gpu_route_memory_safe(state["count"],ratios):
-            if state["count"]:
-                set_gpu_route(0,"borrowed GPU headroom unavailable")
-            state.update(best_count=0,best_rate=None,best_cost=None,
-                         settled=True,retry_at=now+1800,rates={},reason="borrowed GPU headroom",
-                         population=adaptive_state["best_count"])
-            adaptive_state.update(bootstrap_sample=None)
-            return
-        if not adaptive_state["settled"] or adaptive_state["planned_targets"] is not None:
-            state["sample"]=None
-            return
-        population=adaptive_state["best_count"]
-        if population is None:
-            # No population baseline means GPU-route comparisons are not
-            # meaningful yet; leave dedicated inference in place.
-            state.update(settled=True,retry_at=now+1800,reason="no measured population")
-            return
-        if state["settled"]:
-            if now<state["retry_at"]:
-                return
-            state.pop("pressure_since",None)
-            objective=("local_supply" if topology is not None and topology[3]
-                       and decode_gpu_route(state["count"])[0]==0 else "optimizer")
-            state.update(settled=False,sample=None,trial_started=now,probe_started=None,objective=objective,
-                         deadline=now+30,population=population,best_count=state["count"],best_rate=None,best_cost=None,
-                         rates={},reason=None,pending_routes=[],probe_delay=0)
-        if state["population"] is None:
-            state["population"]=population
-        if state["trial_started"] is None:
-            state["trial_started"]=now
-        probe_started=state.get("probe_started")
-        if (now-state["trial_started"]>900 or
-                probe_started is not None and now-probe_started>240):
-            delay=(trial_retry_delay(1.,0.,now-probe_started)
-                   if probe_started is not None else 1800)
-            set_gpu_route(state["best_count"],"insufficient completed PPO evidence for GPU placement")
-            state.update(settled=True,retry_at=now+delay,trial_started=None,
-                         probe_started=None,reason="insufficient completed optimizer evidence")
-            adaptive_state["retry_at"]=max(adaptive_state["retry_at"],now+delay)
-            return
-        if state["objective"]=="local_supply" and (topology is None or not topology[3]):
-            state["sample"]=None
-            if topology is not None and now-state.setdefault("pressure_since",now)>=25:
-                set_gpu_route(state["best_count"],"sustained central supply pressure during inference placement")
-                state.update(settled=True,rates={},best_rate=None,best_cost=None,
-                             objective="optimizer",retry_at=now+30,probe_started=None)
-            return
-        state.pop("pressure_since",None)
-        if now<state["deadline"]:
-            return
-        supply_only=state["objective"]=="local_supply"
-        ppo=progress._live_sample("ppo-live")
-        if ppo is None or ppo["sampled_monotonic"]<=state["deadline"]:
-            return
-        requested_share,overflow_count=decode_gpu_route(state["count"])
-        # The learner snapshots placement at the update boundary. Do not
-        # measure a previous route that was still finishing an update.
-        if ppo.get("secondary_share",0)!=requested_share:
-            return
-        # Use the same sustainable-work objective as population search.
-        # PPO can otherwise make an inferior inference placement look fast
-        # by draining experience accumulated under the preceding route.
-        try:
-            accepted=(status["accepted_learning_and_other_steps_total"],
-                      status.get("ppo_delivered_steps_total"))
-            stamp=status["reported_at_unix_ms"]
-            if (status.get("job_id")!=job["job_id"]
-                    or type(accepted[0]) is not int or accepted[0]<0
-                    or (accepted[1] is not None and (type(accepted[1]) is not int or accepted[1]<0))
-                    or not 0<=time.time()*1000-stamp<=30000):
-                return
-            overflow_agents=overflow_refusals=0
-            if overflow_count:
-                overflow=progress._live_sample("overflow-inference-live")
-                if (overflow is None
-                        or overflow["sampled_monotonic"]<=state["deadline"]
-                        or not 0<=now-overflow["sampled_monotonic"]<=30):
-                    return
-                overflow_agents=overflow["agents"]
-                overflow_refusals=overflow["refusals"]
-                if any(type(v) is not int or v<0 for v in
-                       (overflow_agents,overflow_refusals)):
-                    return
-        except (OSError,ValueError,KeyError,TypeError):
-            return
-        local=None
-        if supply_only:
-            local=density_sample(topology,status)
-            if local is None:
-                state["sample"]=None
-                return
-        sample=(ppo["sampled_monotonic"],ppo["updates"],
-                ppo["total_minibatches"],ppo["total_seconds"],
-                ppo.get("total_secondary_minibatches",0),
-                ppo.get("total_secondary_attempts",0),
-                ppo.get("total_secondary_rows",0),
-                ppo["total_buffer_experiences"],accepted,stamp,
-                overflow_agents,overflow_refusals,local)
-        if state["sample"] is None:
-            state["sample"]=sample
-            return
-        previous=state["sample"]
-        elapsed=sample[0]-previous[0]
-        # Match the population search's minimum evidence window, excluding
-        # the first PPO completion after placement changed.
-        candidate=(state["best_rate"] is not None and state["best_rate"]>0
-                   and state["count"] not in state["rates"])
-        updates=sample[1]-previous[1]
-        if not supply_only and (elapsed<(45 if candidate else 120) or updates<(2 if candidate else 5)):
-            return
-        minibatches=sample[2]-previous[2]
-        busy=sample[3]-previous[3]
-        rows=sample[7]-previous[7]
-        supply_elapsed=(sample[9]-previous[9])/1000
-        supplied=fresh_experience_delta(sample[8],previous[8])
-        overflow_rows=sample[10]-previous[10]
-        refusals=sample[11]-previous[11]
-        if min(overflow_rows,refusals)<0:
-            state["sample"]=sample
-            return
-        if supply_only:
-            old=previous[12]
-            elapsed=(local[0]-old[0])/1000
-            deltas=[(a-c,b-d) for (a,b),(c,d) in zip(local[1],old[1])]
-            if elapsed<0 or any(min(pair)<0 for pair in deltas):
-                state["sample"]=sample
-                return
-            if elapsed<120:
-                return
-            rate=min(sum(a for a,b in deltas),sum(b for a,b in deltas))/elapsed
-            supply_rate=rate
-            completed_rate=minibatches/max(sample[0]-previous[0],1e-9)
-            cost=busy/minibatches if minibatches>0 else 0.0
-        else:
-            if (minibatches<=0 or busy<=0 or rows<=0 or supply_elapsed<=0 or supplied is None):
-                state["sample"]=sample
-                return
-            completed_rate=minibatches/elapsed
-            supply_rate=supplied/supply_elapsed
-            rate=min(completed_rate,supply_rate*minibatches/rows)
-            if candidate:
-                reference=state["best_rate"]
-                if not (supply_elapsed>=45 and rate<reference*(1-EARLY_LOSS)) and (elapsed<120 or updates<4):
-                    return
-            cost=busy/minibatches
-        state["sample"]=None
-        dual_batches=sample[4]-previous[4]
-        attempts=sample[5]-previous[5]
-        dual_rows=sample[6]-previous[6]
-        log(f"[Bees GPU placement] secondary_ppo_percent={requested_share} "
-              f"overflow_request_slots={overflow_count}/{collectors} completed_minibatches_per_second={completed_rate:.2f} "
-              f"objective={state['objective']} objective_rate={rate:.2f} fresh_experience_sps={supply_rate:.2f} "
-              f"ppo_seconds_per_minibatch={cost:.6f} leased_vram={ratio:.1%} "
-              f"secondary_minibatches={dual_batches}/{minibatches} "
-              f"overflow_agents={overflow_rows} overflow_refusals={refusals}",flush=True)
-        # A nonzero request that never executed any secondary work is not
-        # evidence of a working two-device arrangement.
-        state["rates"][state["count"]]={"rate":rate,"cost":cost,
-            "secondary_share":requested_share,"overflow_request_slots":overflow_count,"overflow_request_slots_total":collectors,
-            "secondary_minibatches":dual_batches,"secondary_attempts":attempts,
-            "secondary_rows":dual_rows,"overflow_agents":overflow_rows,
-            "overflow_refusals":refusals,"fresh_experience_sps":supply_rate,
-            "objective":state["objective"]}
-        eligible=[n for n,row in state["rates"].items()
-                  if gpu_route_memory_safe(n,ratios)
-                  and (not row["secondary_share"] or row["secondary_minibatches"]>0)
-                  and (not row["overflow_request_slots"] or row.get("overflow_agents",0)>0)
-                  and row["rate"]>0]
-        if not eligible:
-            # A requested route can perform no useful borrowed work or
-            # exhaust fresh experience. Never retain it as the fallback
-            # merely because the dedicated baseline was also inconclusive.
-            state.update(best_count=0,best_rate=None,best_cost=None)
-            if state["count"]!=0:
-                set_gpu_route(0,"establish executable dedicated baseline")
-            if 0 in state["rates"]:
-                state.update(settled=True,retry_at=now+1800,
-                             reason="no feasible measured GPU placement")
-            return
-        incumbent=state["best_count"]
-        if incumbent not in eligible:
-            incumbent=eligible[0]
-        if candidate:
-            reference=state["rates"][incumbent]["rate"]
-            # Borrowing has extra synchronization, transfer and ownership
-            # costs. Prefer independent devices within the same one-percent
-            # qualification band, rather than retaining a marginal borrow.
-            threshold=1-MIN_GAIN if state["count"]==0 else 1+MIN_GAIN
-            best_count=(state["count"] if state["count"] in eligible
-                        and rate>=reference*threshold else incumbent)
-            delay=trial_retry_delay(reference,rate,elapsed,
-                overhead=max(60,now-(state.get("probe_started") or now)-elapsed+30))
-            state["probe_delay"]=max(state["probe_delay"],delay)
-        else:
-            best_count=incumbent
-            state["probe_delay"]=0
-        # Follow improving neighbors. Only compare inference placements
-        # under the local-supply objective; measure PPO shares separately
-        # when the learner is supply-saturated.
-        share,slots=decode_gpu_route(best_count)
-        from bees_runtime_capacity import broker_supply_is_uncongested
-        initial_neighbors=((1,) if supply_only else
-                           (1,gpu_route_width) if broker_supply_is_uncongested(status)
-                           else (gpu_route_width,1))
-        neighbors=(initial_neighbors if best_count==0 else
-                   (best_count+gpu_route_width,best_count-gpu_route_width)
-                   if share else (best_count+1,best_count-1))
-        # Always compare with dedicated ownership when requalifying a
-        # borrowed incumbent. A worse intermediate share must not hide it.
-        if best_count and 0 not in state["rates"]:
-            if 0 in state["pending_routes"]:
-                state["pending_routes"].remove(0)
-            state["pending_routes"].insert(0,0)
-        for n in neighbors:
-            if (n not in state["rates"] and n not in state["pending_routes"]
-                    and gpu_route_memory_safe(n,ratios)
-                    and (not supply_only or decode_gpu_route(n)[0]==0)):
-                state["pending_routes"].append(n)
-        best=state["rates"][best_count]
-        state.update(best_count=best_count,best_rate=best["rate"],best_cost=best["cost"])
-        while state["pending_routes"]:
-            following=state["pending_routes"].pop(0)
-            if following not in state["rates"] and gpu_route_memory_safe(following,ratios):
-                state["probe_started"]=now
-                set_gpu_route(following,"measure one neighboring GPU placement")
-                return
-        delay=state["probe_delay"] or 300
-        if state["count"]!=best_count:
-            set_gpu_route(best_count,"retain qualified GPU placement")
-        state.update(settled=True,retry_at=now+delay+300,probe_started=None,
-                     reason="measured neighboring GPU routes exhausted")
-        # Keep the other coordinate at the incumbent while this trial repays
-        # its estimated opportunity cost.
-        adaptive_state["retry_at"]=max(adaptive_state["retry_at"],now+delay)
 
     def capacity_snapshot():
         # One bounded, fresh broker observation per scheduling pass.
@@ -3682,7 +3326,7 @@ def main():
             trial["measured"].add(trial["incumbent_density"])
         if trial["changed"]:
             # A restarted collector has new process-local counters. Reuse
-            # neither old population windows nor GPU placement evidence.
+            # no old population windows.
             now=time.monotonic()
             adaptive_state.update(bootstrap_done=False,supply_qualified=False,
                 settled=False,best_count=None,best_rate=None,rates={},baseline=None,
@@ -3692,9 +3336,6 @@ def main():
                 deadline=now+30,retry_at=now,reason=reason,
                 peak_ratio=0.0,peak_vram=0.0,last_resize=now)
             adaptive_state.pop("bootstrap_backlog_at",None)
-            gpu_trial.update(settled=True,best_count=gpu_trial["count"],
-                rates={},sample=None,population=None,best_rate=None,best_cost=None,
-                retry_at=now+30,reason="requalify after arena density trial")
         release_capacity_trial()
         log("[Bees arena density] "+reason,flush=True)
 
@@ -3708,8 +3349,7 @@ def main():
                     or inference_directory is None
                     or os.environ.get("BEES_LOCAL_ARENAS_PER_PROCESS") is not None
                     or not adaptive_state["settled"] or adaptive_state["planned_targets"] is not None
-                    or now<max(adaptive_state["deadline"],gpu_trial["deadline"])
-                    or not gpu_trial["settled"]
+                    or now<adaptive_state["deadline"]
                     or adaptive_state["curriculum_stage"]!=topology[0]
                     or adaptive_state["external_topology"]!=topology[1]):
                 return False
@@ -3718,9 +3358,9 @@ def main():
                 return False
             density=local_arenas_per_process
             arenas=incumbent*density
-            # A new workload/population/route needs new evidence. Do not
+            # A new workload/population needs new evidence. Do not
             # repeat a previously rejected layout at the same operating point.
-            context=(topology[0],arenas,gpu_trial["count"])
+            context=(topology[0],arenas)
             if trial.get("layout_context")!=context:
                 trial.update(layout_context=context,measured=set(),rates={})
             if sum(int(path.read_text()) for path in adaptive_targets)!=incumbent:
@@ -3829,165 +3469,70 @@ def main():
         if adapt_density(topology,status):
             return
         if topology is None:
-            # Do not compare rates from unknown remote topology. Safety
-            # pressure is handled independently of optimization evidence.
             adapt_environments(safety_only=True)
-            # Discard the interrupted measurement window, not qualified
-            # evidence. The next known topology is still compared against
-            # the last known identity before any trials resume.
             adaptive_state.update(baseline=None,bootstrap_sample=None)
             adaptive_state.pop("bootstrap_backlog_at",None)
-            gpu_trial.update(sample=None)
             release_capacity_trial()
             return
         stage,remote_topology,pool_enabled,supply_open=topology
-        # Local bootstrap measures only local accepted rows, with the existing
-        # broker-pressure and memory gates. Remote supply probes can coexist
-        # with it; they must not reset its local population windows. The
-        # coupled optimizer/GPU trials still require an identical topology.
-        independent_supply=(native_wan and not adaptive_state["bootstrap_done"]
-                            and pool_enabled)
-        if (independent_supply
-                and adaptive_state["external_topology"] is not None
-                and adaptive_state["curriculum_stage"]==stage):
-            adaptive_state["external_topology"]=remote_topology
-        if (adaptive_state["external_topology"]!=remote_topology
-                or adaptive_state["curriculum_stage"]!=stage):
-            # Keep the incumbent allocation, but never compare measurements
-            # across curriculum or remote topology changes.
-            known=adaptive_state["external_topology"] is not None
-            restore=(adaptive_state["best_count"] if adaptive_state["probe_started"] is not None
-                     else adaptive_state["restore_count"])
-            same_stage=adaptive_state["curriculum_stage"]==stage
-            keep_supply=(same_stage and supply_open and adaptive_state["supply_qualified"]
-                         and adaptive_state["settled"] and adaptive_state["planned_targets"] is None
-                         and (adaptive_state["measured_route"]==gpu_trial["best_count"]
-                              or (gpu_trial["objective"]=="local_supply" and not gpu_trial["settled"])))
+        state=adaptive_state
+        independent_supply=native_wan and not state["bootstrap_done"] and pool_enabled
+        if independent_supply and state["external_topology"] is not None and state["curriculum_stage"]==stage:
+            state["external_topology"]=remote_topology
+        if state["external_topology"]!=remote_topology or state["curriculum_stage"]!=stage:
+            known=state["external_topology"] is not None
+            same_stage=state["curriculum_stage"]==stage
+            restore=state["best_count"] if state["probe_started"] is not None else state["restore_count"]
+            keep_supply=(same_stage and supply_open and state["supply_qualified"]
+                         and state["settled"] and state["planned_targets"] is None)
             if keep_supply:
-                # Remote-only changes invalidate coupled GPU evidence, not
-                # the local supply optimum at the same workload and route.
-                adaptive_state.update(external_topology=remote_topology,baseline=None)
+                state.update(external_topology=remote_topology,baseline=None)
             else:
                 if (known and not same_stage) or supply_open:
-                    adaptive_state["bootstrap_done"]=False
-                adaptive_state.update(external_topology=remote_topology,curriculum_stage=stage,
-                    restore_count=restore,probe_started=None,
-                    settled=False,supply_qualified=False,
-                    best_rate=None,best_count=None,rates={},baseline=None,
-                    direction=1,trial_started=None,deadline=now+30,
-                    measured_route=gpu_trial["count"],reason=None,
-                    bootstrap_sample=None,bootstrap_rates={},bootstrap_rate_windows={},bootstrap_finished=False)
-                adaptive_state.pop("bootstrap_backlog_at",None)
-            preserve_gpu=(keep_supply and gpu_trial["objective"]=="local_supply"
-                          and gpu_trial["population"]==adaptive_state["best_count"])
-            if not preserve_gpu:
-                if (overflow_route is not None and not gpu_trial["settled"]
-                        and gpu_trial["best_count"]!=gpu_trial["count"]
-                        and gpu_route_memory_safe(gpu_trial["best_count"],gpu_route_memory())):
-                    set_gpu_route(gpu_trial["best_count"],"restore GPU incumbent after context change")
-                    adaptive_state["measured_route"]=gpu_trial["count"]
-                gpu_trial.update(settled=True,best_count=gpu_trial["count"],probe_started=None,
-                    best_rate=None,best_cost=None,rates={},sample=None,
-                    retry_at=now+60 if known else 0.0,
-                    population=None,reason=None)
-        # Safety remains independent of which optimization phase currently
-        # owns the trial. A RAM contraction invalidates a GPU comparison.
-        if adaptive_state["settled"] and adaptive_state["planned_targets"] is None:
+                    state["bootstrap_done"]=False
+                state.update(external_topology=remote_topology,curriculum_stage=stage,
+                    restore_count=restore,probe_started=None,settled=False,supply_qualified=False,
+                    best_rate=None,best_count=None,rates={},baseline=None,direction=1,
+                    trial_started=None,deadline=now+30,reason=None,bootstrap_sample=None,
+                    bootstrap_rates={},bootstrap_rate_windows={},bootstrap_finished=False)
+                state.pop("bootstrap_backlog_at",None)
+        # Safety contraction does not need a trial lease.
+        if state["settled"] and state["planned_targets"] is None:
             adapt_environments(safety_only=True)
-            if adaptive_state["planned_targets"] is not None or not adaptive_state["settled"]:
-                if (overflow_route is not None and not gpu_trial["settled"]
-                        and gpu_trial["best_count"]!=gpu_trial["count"]
-                        and gpu_route_memory_safe(gpu_trial["best_count"],gpu_route_memory())):
-                    set_gpu_route(gpu_trial["best_count"],"restore GPU incumbent after safety contraction")
-                gpu_trial.update(settled=True,best_count=gpu_trial["count"],
-                    best_rate=None,best_cost=None,rates={},sample=None,probe_started=None,
-                    retry_at=max(gpu_trial["retry_at"],now+1800),population=None,
-                    reason="population safety contraction")
-        # Check learner VRAM even during the environment phase.
-        if overflow_route is not None and gpu_trial["count"]:
-            if not gpu_route_memory_safe(gpu_trial["count"],gpu_route_memory()):
-                adapt_gpu_placement(topology,status)
-        # A qualified supply-only population is not an optimizer optimum.
-        # Do not wait for its periodic retry when sustained congestion appears.
-        if (adaptive_state["supply_qualified"] and pool_enabled and not supply_open
-                and gpu_trial["settled"] and adaptive_state["planned_targets"] is None):
-            since=adaptive_state.setdefault("qualified_pressure_at",now)
+        if state["supply_qualified"] and pool_enabled and not supply_open and state["planned_targets"] is None:
+            since=state.setdefault("qualified_pressure_at",now)
             if now-since>=25:
-                adaptive_state.update(supply_qualified=False,settled=False,bootstrap_done=True,
+                state.update(supply_qualified=False,settled=False,bootstrap_done=True,
                     baseline=None,best_rate=None,rates={},trial_started=None,probe_started=None,
-                    deadline=max(adaptive_state["deadline"],now+30),reason="central supply pressure")
-                if gpu_trial["objective"]=="local_supply":
-                    gpu_trial.update(objective="optimizer",rates={},sample=None,best_rate=None,
-                                     best_cost=None,population=None,retry_at=now)
-                adaptive_state.pop("qualified_pressure_at",None)
+                    deadline=max(state["deadline"],now+30),reason="central supply pressure")
+                state.pop("qualified_pressure_at",None)
         else:
-            adaptive_state.pop("qualified_pressure_at",None)
-        # A changed GPU route changes local service capacity. Requalify the
-        # population under the new route, using the appropriate trial lease.
-        if (gpu_trial["settled"] and gpu_trial["count"]==gpu_trial["best_count"]
-                and adaptive_state["measured_route"]!=gpu_trial["best_count"]):
-            if now<gpu_trial["deadline"]:
-                return
-            adaptive_state.update(settled=False,supply_qualified=False,best_rate=None,best_count=None,
-                probe_started=None,baseline=None,direction=1,trial_started=None,deadline=now+30,
-                rates={},reason=None,measured_route=gpu_trial["best_count"],
-                bootstrap_done=not supply_open,bootstrap_sample=None,bootstrap_rates={},
-                bootstrap_rate_windows={},bootstrap_finished=False)
-            adaptive_state.pop("bootstrap_backlog_at",None)
-        # Requalify local production periodically while the learner has
-        # headroom, without waiting for every remote actor to stop tuning.
-        # A coupled GPU trial retains exclusive ownership until it finishes.
-        if (supply_open and adaptive_state["settled"] and gpu_trial["settled"]
-                and adaptive_state["planned_targets"] is None
-                and now>=adaptive_state["retry_at"]
-                and now>=max(adaptive_state["deadline"],gpu_trial["deadline"])
-                and adaptive_state["measured_route"]==gpu_trial["best_count"]):
-            adaptive_state.update(bootstrap_done=False,supply_qualified=False,settled=False,
+            state.pop("qualified_pressure_at",None)
+        if (supply_open and state["settled"] and state["planned_targets"] is None
+                and now>=max(state["retry_at"],state["deadline"])):
+            state.update(bootstrap_done=False,supply_qualified=False,settled=False,
                 best_count=None,best_rate=None,rates={},baseline=None,trial_started=None,
                 bootstrap_sample=None,bootstrap_rates={},bootstrap_rate_windows={},
                 bootstrap_finished=False,deadline=now+15,reason="requalify local supply")
-            adaptive_state.pop("bootstrap_backlog_at",None)
-        # Keep the trial lock through rollback and the final settling period.
-        # The remote broker may not measure a competing topology in that time.
-        env_transition=adaptive_state["planned_targets"] is not None
-        gpu_active=overflow_route is not None and adaptive_state["settled"] and not gpu_trial["settled"]
-        due_env=env_transition or not adaptive_state["settled"] or now>=adaptive_state["retry_at"]
-        due_gpu=overflow_route is not None and (
-            not gpu_trial["settled"] or now>=gpu_trial["retry_at"])
-        if (not due_env and not due_gpu
-                and adaptive_state["measured_route"]==gpu_trial["best_count"]):
-            if now>=max(adaptive_state["deadline"],gpu_trial["deadline"]):
+            state.pop("bootstrap_backlog_at",None)
+        due=state["planned_targets"] is not None or not state["settled"] or now>=state["retry_at"]
+        if not due:
+            if now>=state["deadline"]:
                 release_capacity_trial()
             return
-        if now<adaptive_state["telemetry_retry_at"]:
-            # Try to recover the sensors without claiming the shared lock.
+        if now<state["telemetry_retry_at"]:
             adapt_environments(safety_only=True)
             return
-        # Only the experience-pool supply screen measures local rows
-        # independently. Legacy broker and coupled trials remain exclusive.
         shared_supply=(native_wan and pool_enabled and
-                       ((not adaptive_state["bootstrap_done"] and due_env and not gpu_active) or
-                        (capacity_shared and (adaptive_state["planned_targets"] is not None
-                                              or now<adaptive_state["deadline"]))))
+                       (not state["bootstrap_done"] or
+                        (capacity_shared and (state["planned_targets"] is not None
+                                              or now<state["deadline"]))))
         if not acquire_capacity_trial(shared=shared_supply):
-            # A remote search must not suppress local emergency contraction.
             adapt_environments(safety_only=True)
             return
-        if not gpu_active and due_env:
-            adapt_environments(supply_open=supply_open if pool_enabled else None,status=status)
-        if capacity_shared:
-            if ((adaptive_state["bootstrap_done"] or adaptive_state["settled"])
-                    and adaptive_state["planned_targets"] is None
-                    and now>=adaptive_state["deadline"]):
-                release_capacity_trial()
-            return
-        if (adaptive_state["settled"] and adaptive_state["planned_targets"] is None
-                and now>=adaptive_state["deadline"]):
-            adapt_gpu_placement(topology,status)
-        if (adaptive_state["settled"] and adaptive_state["planned_targets"] is None
-                and (overflow_route is None or gpu_trial["settled"])
-                and adaptive_state["measured_route"]==gpu_trial["best_count"]
-                and now>=max(adaptive_state["deadline"],gpu_trial["deadline"])):
+        adapt_environments(supply_open=supply_open if pool_enabled else None,status=status)
+        if (state["planned_targets"] is None and now>=state["deadline"] and
+                (state["settled"] or (capacity_shared and state["bootstrap_done"]))):
             release_capacity_trial()
 
     next_memory_sample=0.0
@@ -4245,24 +3790,19 @@ def main():
                 "local_supply_qualified":adaptive_state["supply_qualified"],
                 "bootstrap_gpu_supply_rates":{},
                 "bootstrap_complete":adaptive_state["bootstrap_done"],
-                "measured_route":adaptive_state["measured_route"],
+                "measured_route":0,
                 "transition_seconds":adaptive_state["transition_seconds"],
                 "estimated_player_bytes":adaptive_state.get("estimated_player_bytes"),
                 "memory":adaptive_state.get("memory")}
-            share,overflow_count=decode_gpu_route(gpu_trial["count"])
-            gpu={"enabled":overflow_route is not None,
-                 "settled":gpu_trial["settled"],"route":gpu_trial["count"],
-                 "secondary_share":share,"overflow_request_slots":overflow_count,"overflow_request_slots_total":collectors,
-                 "best":gpu_trial["best_count"],"population":gpu_trial["population"],
-                 "rates":gpu_trial["rates"],"reason":gpu_trial["reason"],
-                 "objective":gpu_trial["objective"]}
+            # Keep the existing status schema for Hub readers. There is no
+            # GPU placement search; both devices keep their assigned roles.
+            gpu={"enabled":False,"settled":True,"route":0,"secondary_share":0,
+                 "overflow_request_slots":0,"overflow_request_slots_total":collectors,
+                 "best":0,"population":environment["best"],"rates":{},
+                 "reason":"dedicated GPU ownership","objective":"dedicated"}
             settled=bool(density_trial["phase"] is None and environment["settled"] and not environment["transitioning"] and
-                environment["target"]==environment["best"] and now>=adaptive_state["deadline"] and
-                (not gpu["enabled"] or (gpu["settled"] and gpu["route"]==gpu["best"] and
-                    gpu["route"]==environment["measured_route"] and
-                    gpu["population"]==environment["best"] and now>=gpu_trial["deadline"])))
-            complete=bool(settled and environment["reason"]=="measured neighboring populations exhausted"
-                and (not gpu["enabled"] or gpu["reason"]=="measured neighboring GPU routes exhausted"))
+                environment["target"]==environment["best"] and now>=adaptive_state["deadline"])
+            complete=bool(settled and environment["reason"]=="measured neighboring populations exhausted")
             record={"schema_version":1,"job_id":job["job_id"],"sampled_monotonic":now,
                     "settled":settled,"search_complete":complete,
                     "environment":environment,"gpu":gpu,
