@@ -2270,7 +2270,7 @@ def main():
                     "curriculum_stage":None,
                     "next_direction":1,"probe_started":None,"restore_count":None,
                     "telemetry_lost_at":None,"telemetry_retry_at":0.0,
-                    "bootstrap_done":False,"bootstrap_sample":None,
+                    "bootstrap_done":False,"supply_qualified":False,"bootstrap_sample":None,
                     "bootstrap_rates":{},"bootstrap_finished":False,
                     "bootstrap_rate_windows":{}}
     stopped=False
@@ -2779,7 +2779,7 @@ def main():
             state.update(restore_count=None,probe_started=None,best_rate=None,best_count=None,settled=False,
                          direction=1,rates={},reason="RAM headroom",
                          bootstrap_sample=None,bootstrap_rates={},bootstrap_rate_windows={},bootstrap_finished=False,
-                         bootstrap_done=False)
+                         bootstrap_done=False,supply_qualified=False)
             return
         # Roll back a GPU-memory-heavy trial before waiting for its full
         # throughput window. Do not repeatedly shrink a known baseline:
@@ -2925,20 +2925,36 @@ def main():
                 since=now
             if (ppo is not None and ppo["updates"]>0 and
                     (state["bootstrap_finished"] or (pressure and now-since>=25))):
+                rates = state["bootstrap_rates"]
+                # In an uncongested WAN pool, measured local supply is a
+                # useful objective in its own right. Do not require a global
+                # population comparison merely to qualify a local maximum.
+                local_qualified=(capacity_shared and pool_enabled and not pressure
+                                 and state["bootstrap_finished"] and bool(rates))
                 state.update(bootstrap_done=True,bootstrap_sample=None,
                              bootstrap_finished=True,baseline=None,trial_started=None,deadline=now+30,
                              peak_ratio=0.0,peak_vram=0.0,
+                             supply_qualified=local_qualified,
                              measured_route=gpu_trial["count"])
                 state.pop("bootstrap_backlog_at",None)
                 gpu_trial.update(best_count=gpu_trial["count"],settled=True,population=None)
                 # Do not carry an inferior, oversized supply trial into
                 # optimizer search merely because a backlog ended the screen.
-                rates = state["bootstrap_rates"]
                 if rates:
                     best = qualified_population(rates)
                     if best<count:
                         set_count(best,"retain measured supply baseline before optimizer search")
-                log("[Bees adaptive collectors] supply screen complete; switch to optimizer throughput objective.",flush=True)
+                    if local_qualified:
+                        state.update(settled=True,best_count=best,best_rate=None,
+                                     retry_at=now+1800,reason="measured local supply optimum")
+                        # Placement still needs an end-to-end comparison at
+                        # this population; do not carry a stale route score.
+                        if gpu_trial["population"]!=best or not gpu_trial["rates"]:
+                            gpu_trial.update(retry_at=now,best_rate=None,best_cost=None,
+                                             rates={},sample=None)
+                log("[Bees adaptive collectors] supply screen complete; "+
+                    ("retain independent supply optimum." if local_qualified else
+                     "switch to optimizer throughput objective."),flush=True)
                 return
             if state["bootstrap_finished"] or pressure:
                 state["bootstrap_sample"]=None
@@ -2992,6 +3008,7 @@ def main():
                 if best!=count:
                     set_count(best,"retain provisional best experience supply")
             return
+        state["supply_qualified"]=False
         if state["trial_started"] is None:
             state["trial_started"]=now
         if now-state["trial_started"]>900:
@@ -3380,7 +3397,7 @@ def main():
         # A local-only job still uses the broker and may change curriculum
         # stages. Do not compare optimizer samples across those boundaries.
         if not native_wan and not job.get("curriculum"):
-            return None,(),False
+            return None,(),False,False
         try:
             snapshot=json.loads((root/"wan-status.json").read_text())
             if (snapshot.get("job_id")!=job["job_id"] or
@@ -3390,7 +3407,7 @@ def main():
             if job.get("curriculum") and (type(stage) is not int or stage<1):
                 return None
             if not native_wan:
-                return stage,(),False
+                return stage,(),False,False
             registered=snapshot["registered_env_counts"]
             local_ids=set()
             pool_enabled=snapshot.get("experience_pool_enabled")==1
@@ -3410,8 +3427,15 @@ def main():
                     or any(not profiles.get(key) or type(revisions.get(key)) is not int
                            for key in remote_ids)):
                 return None
+            pending=snapshot.get("pending_remote_experiences")
+            queued=snapshot.get("experience_pool_queued_steps")
+            target=snapshot.get("experience_pool_handoff_target_steps")
+            supply_open=(pool_enabled and type(target) is int and target>0
+                         and all(type(n) is int and 0<=n<4*target for n in (pending,queued))
+                         and snapshot.get("experience_pool_memory_pressure")==0
+                         and snapshot.get("experience_pool_supply_paused")==0)
             return stage,tuple(sorted((key,registered[key],tuple(profiles[key]),revisions[key])
-                                      for key in remote_ids)),pool_enabled
+                                      for key in remote_ids)),pool_enabled,supply_open
         except (OSError,ValueError,KeyError,TypeError):
             return None
 
@@ -3432,7 +3456,7 @@ def main():
             gpu_trial.update(sample=None)
             release_capacity_trial()
             return
-        stage,remote_topology,pool_enabled=topology
+        stage,remote_topology,pool_enabled,supply_open=topology
         # Local bootstrap measures only local staged rows, with the existing
         # broker-pressure and memory gates. Remote supply probes can coexist
         # with it; they must not reset its local population windows. The
@@ -3450,16 +3474,25 @@ def main():
             known=adaptive_state["external_topology"] is not None
             restore=(adaptive_state["best_count"] if adaptive_state["probe_started"] is not None
                      else adaptive_state["restore_count"])
-            if known and adaptive_state["curriculum_stage"]!=stage:
-                adaptive_state["bootstrap_done"]=False
-            adaptive_state.update(external_topology=remote_topology,curriculum_stage=stage,
-                restore_count=restore,probe_started=None,
-                settled=False,
-                best_rate=None,best_count=None,rates={},baseline=None,
-                direction=1,trial_started=None,deadline=now+30,
-                measured_route=gpu_trial["count"],reason=None,
-                bootstrap_sample=None,bootstrap_rates={},bootstrap_rate_windows={},bootstrap_finished=False)
-            adaptive_state.pop("bootstrap_backlog_at",None)
+            same_stage=adaptive_state["curriculum_stage"]==stage
+            keep_supply=(same_stage and supply_open and adaptive_state["supply_qualified"]
+                         and adaptive_state["settled"] and adaptive_state["planned_targets"] is None
+                         and adaptive_state["measured_route"]==gpu_trial["best_count"])
+            if keep_supply:
+                # Remote-only changes invalidate coupled GPU evidence, not
+                # the local supply optimum at the same workload and route.
+                adaptive_state.update(external_topology=remote_topology,baseline=None)
+            else:
+                if (known and not same_stage) or supply_open:
+                    adaptive_state["bootstrap_done"]=False
+                adaptive_state.update(external_topology=remote_topology,curriculum_stage=stage,
+                    restore_count=restore,probe_started=None,
+                    settled=False,supply_qualified=False,
+                    best_rate=None,best_count=None,rates={},baseline=None,
+                    direction=1,trial_started=None,deadline=now+30,
+                    measured_route=gpu_trial["count"],reason=None,
+                    bootstrap_sample=None,bootstrap_rates={},bootstrap_rate_windows={},bootstrap_finished=False)
+                adaptive_state.pop("bootstrap_backlog_at",None)
             if (overflow_route is not None and not gpu_trial["settled"]
                     and gpu_trial["best_count"]!=gpu_trial["count"]
                     and gpu_route_memory_safe(gpu_trial["best_count"],gpu_route_memory())):
@@ -3486,6 +3519,19 @@ def main():
         if overflow_route is not None and gpu_trial["count"]:
             if not gpu_route_memory_safe(gpu_trial["count"],gpu_route_memory()):
                 adapt_gpu_placement()
+        # Requalify local production periodically while the learner has
+        # headroom, without waiting for every remote actor to stop tuning.
+        # A coupled GPU trial retains exclusive ownership until it finishes.
+        if (supply_open and adaptive_state["settled"] and gpu_trial["settled"]
+                and adaptive_state["planned_targets"] is None
+                and now>=adaptive_state["retry_at"]
+                and now>=adaptive_state["deadline"]
+                and adaptive_state["measured_route"]==gpu_trial["best_count"]):
+            adaptive_state.update(bootstrap_done=False,supply_qualified=False,settled=False,
+                best_count=None,best_rate=None,rates={},baseline=None,trial_started=None,
+                bootstrap_sample=None,bootstrap_rates={},bootstrap_rate_windows={},
+                bootstrap_finished=False,deadline=now+15,reason="requalify local supply")
+            adaptive_state.pop("bootstrap_backlog_at",None)
         # Keep the trial lock through rollback and the final settling period.
         # The remote broker may not measure a competing topology in that time.
         env_transition=adaptive_state["planned_targets"] is not None
@@ -3515,7 +3561,7 @@ def main():
                 and adaptive_state["measured_route"]!=gpu_trial["best_count"]):
             # The previous environment optimum was measured with a different
             # GPU assignment. Re-open population search at the retained route.
-            adaptive_state.update(settled=False,best_rate=None,best_count=None,
+            adaptive_state.update(settled=False,supply_qualified=False,best_rate=None,best_count=None,
                                   probe_started=None,
                                   baseline=None,direction=1,trial_started=None,deadline=now+30,rates={},reason=None,
                                   measured_route=gpu_trial["best_count"])
