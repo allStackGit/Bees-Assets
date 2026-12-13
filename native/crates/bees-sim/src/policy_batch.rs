@@ -12,7 +12,8 @@ use std::collections::HashSet;
 
 use crate::perception::PerceptionError;
 use crate::ppo_activity::{
-    PolicyDimensionActivity, PolicyDimensionError, policy_dimension_activity,
+    PolicyDimensionActivity, PolicyDimensionError,
+    policy_dimension_activity_for_validated_action,
 };
 
 use crate::policy::{
@@ -291,10 +292,6 @@ impl PolicyBatch {
                 expected: self.len(), actual: groupmate_counts.len(),
             });
         }
-        if let Err(error) = self.validate_outputs() {
-            output.clear();
-            return Err(PocaActivityBatchError::InvalidActions(error));
-        }
         output.clear();
         output.try_reserve(self.len()).map_err(|_|
             PocaActivityBatchError::AllocationFailed,
@@ -310,8 +307,41 @@ impl PolicyBatch {
             action.discrete.copy_from_slice(
                 &self.discrete[first_disc..first_disc + DISCRETE_BRANCHES.len()],
             );
+            if let Err(cause) = action.validate() {
+                output.clear();
+                return Err(PocaActivityBatchError::InvalidActions(
+                    PolicyBatchError::InvalidAction {
+                        row, cause,
+                    },
+                ));
+            }
+            if !mask.valid() {
+                output.clear();
+                return Err(PocaActivityBatchError::InvalidActions(
+                    PolicyBatchError::InvalidActionMask { row },
+                ));
+            }
+            for slot in 0..WEAPON_SLOTS {
+                if action.discrete[slot] == 1 && !mask.fire[slot] {
+                    output.clear();
+                    return Err(PocaActivityBatchError::InvalidActions(
+                        PolicyBatchError::MaskedAction {
+                            row, branch: slot, choice: 1,
+                        },
+                    ));
+                }
+            }
+            let special = action.discrete[SPECIAL_BRANCH];
+            if !mask.special[usize::from(special)] {
+                output.clear();
+                return Err(PocaActivityBatchError::InvalidActions(
+                    PolicyBatchError::MaskedAction {
+                        row, branch: SPECIAL_BRANCH, choice: special,
+                    },
+                ));
+            }
             let start = row * OBSERVATION_FLOATS;
-            let result = policy_dimension_activity(
+            let result = policy_dimension_activity_for_validated_action(
                 &self.observations[start..start + OBSERVATION_FLOATS],
                 mask, &action, Some(groupmates),
             );

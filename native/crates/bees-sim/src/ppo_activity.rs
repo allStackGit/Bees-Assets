@@ -51,6 +51,31 @@ pub fn policy_dimension_activity(
     if observation.len() != OBSERVATION_FLOATS {
         return Err(PolicyDimensionError::WrongObservationLength);
     }
+    sampled_action.validate().map_err(PolicyDimensionError::InvalidAction)?;
+    if !action_mask.valid() || !action_mask.special[usize::from(
+        sampled_action.discrete[SPECIAL_BRANCH],
+    )] || (0..WEAPON_SLOTS).any(|slot|
+        sampled_action.discrete[slot] == 1 && !action_mask.fire[slot]
+    ) {
+        return Err(PolicyDimensionError::InvalidMask);
+    }
+    policy_dimension_activity_for_validated_action(
+        observation, action_mask, sampled_action, groupmate_count,
+    )
+}
+
+/// Build PPO activity after the caller has validated the sampled action
+/// against its ABI and live action mask. Kept crate-private so callers
+/// cannot bypass policy action validation at the public boundary.
+pub(crate) fn policy_dimension_activity_for_validated_action(
+    observation: &[f32],
+    action_mask: PolicyActionMask,
+    sampled_action: &Action,
+    groupmate_count: Option<u32>,
+) -> Result<PolicyDimensionActivity, PolicyDimensionError> {
+    if observation.len() != OBSERVATION_FLOATS {
+        return Err(PolicyDimensionError::WrongObservationLength);
+    }
     if ![
         observation[SELF_SHIP_TYPE_INDEX],
         observation[SELF_MOBILE_INDEX],
@@ -59,14 +84,6 @@ pub fn policy_dimension_activity(
         return Err(PolicyDimensionError::InvalidObservation);
     }
     if !action_mask.valid() {
-        return Err(PolicyDimensionError::InvalidMask);
-    }
-    sampled_action.validate().map_err(PolicyDimensionError::InvalidAction)?;
-    if !action_mask.special[usize::from(
-        sampled_action.discrete[SPECIAL_BRANCH],
-    )] || (0..WEAPON_SLOTS).any(|slot|
-        sampled_action.discrete[slot] == 1 && !action_mask.fire[slot]
-    ) {
         return Err(PolicyDimensionError::InvalidMask);
     }
     let mut weights = [1.0; PPO_ACTION_DIMENSIONS];
