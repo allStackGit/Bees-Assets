@@ -2555,11 +2555,6 @@ def _build_poca_group_obs_cache(
             else:
                 existing.append(value)
 
-        def candidate_values(value):
-            if value is None:
-                return ()
-            return (value,) if isinstance(value, int) else value
-
         focal_candidates = {}
         for row_index, row in enumerate(focal):
             bits = row.view(np.uint32)
@@ -2580,6 +2575,17 @@ def _build_poca_group_obs_cache(
                 dtype=np.float32,
             )
 
+        def intern_focal_index(focal_index, key):
+            nonlocal unique_count
+            unique_index = focal_to_unique.get(focal_index)
+            if unique_index is None:
+                unique_sources[unique_count] = -int(focal_index) - 1
+                unique_count += 1
+                unique_index = unique_count - 1
+                focal_to_unique[focal_index] = unique_index
+                add_candidate(unique_candidates, key, unique_index)
+            return unique_index
+
         def intern_group_row(row, source):
             nonlocal unique_count
             nonlocal input_rows
@@ -2590,31 +2596,40 @@ def _build_poca_group_obs_cache(
             bits = row.view(np.uint32)
             key = candidate_key(bits)
 
-            for focal_index in candidate_values(focal_candidates.get(key)):
+            focal_matches = focal_candidates.get(key)
+            if isinstance(focal_matches, int):
+                focal_index = focal_matches
                 candidate = focal[focal_index]
                 if np.array_equal(
                     bits,
                     candidate.view(np.uint32),
                 ):
-                    unique_index = focal_to_unique.get(focal_index)
-                    if unique_index is None:
-                        unique_sources[unique_count] = -int(focal_index) - 1
-                        unique_count += 1
-                        unique_index = unique_count - 1
-                        focal_to_unique[focal_index] = unique_index
-                        add_candidate(unique_candidates, key, unique_index)
-                    return unique_index
+                    return intern_focal_index(focal_index, key)
+            elif focal_matches is not None:
+                for focal_index in focal_matches:
+                    candidate = focal[focal_index]
+                    if np.array_equal(
+                        bits,
+                        candidate.view(np.uint32),
+                    ):
+                        return intern_focal_index(focal_index, key)
 
-            for unique_index in candidate_values(unique_candidates.get(key)):
+            unique_matches = unique_candidates.get(key)
+            if isinstance(unique_matches, int):
                 candidate = np.asarray(
-                    source_row(unique_sources[unique_index]),
+                    source_row(unique_sources[unique_matches]),
                     dtype=np.float32,
                 )
-                if np.array_equal(
-                    bits,
-                    candidate.view(np.uint32),
-                ):
-                    return unique_index
+                if np.array_equal(bits, candidate.view(np.uint32)):
+                    return unique_matches
+            elif unique_matches is not None:
+                for unique_index in unique_matches:
+                    candidate = np.asarray(
+                        source_row(unique_sources[unique_index]),
+                        dtype=np.float32,
+                    )
+                    if np.array_equal(bits, candidate.view(np.uint32)):
+                        return unique_index
 
             unique_index = unique_count
             unique_sources[unique_count] = (
