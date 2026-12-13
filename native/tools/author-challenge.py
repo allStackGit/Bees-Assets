@@ -224,39 +224,15 @@ def source_challenge_scene(level):
         raise ValueError(f"original {expected_name} map data is incomplete")
 
     scene = json.loads(SOURCE_CARRIER_SCENE.read_text(encoding="utf-8"))
-    all_ships = scene.get("ships")
-    if not isinstance(all_ships, list):
-        raise ValueError("native Carrier archetype scene has no physical ships")
-    carrier_ids = {ship.get("entity_id") for ship in all_ships
-                   if ship.get("side") == 2 and ship.get("ship_type") == 5}
-    if len(carrier_ids) != 1:
-        raise ValueError("native archetype scene must contain one Human Carrier")
-    carrier_id = next(iter(carrier_ids))
-    family = [ship for ship in all_ships if
-              ship.get("entity_id") == carrier_id or
-              (ship.get("side") == 2 and
-               (ship.get("special") or {}).get("carrier_id") == carrier_id)]
-    child_types = {ship.get("ship_type") for ship in family
-                   if ship.get("entity_id") != carrier_id}
-    if not child_types or any(kind not in (8, 19) for kind in child_types):
-        raise ValueError("native Carrier archetype has no valid physical hangar family")
-    family_ids = {ship["entity_id"] for ship in family}
-    groups = []
-    for source_squad in scene.get("squads", []):
-        members = [member for member in source_squad.get("members", [])
-                   if member in family_ids]
-        if members:
-            squad = copy.deepcopy(source_squad)
-            squad["members"] = members
-            groups.append(squad)
-    if not any(carrier_id in squad["members"] for squad in groups) or any(
-            child["entity_id"] not in {member for squad in groups for member in squad["members"]}
-            for child in family if child["entity_id"] != carrier_id):
-        raise ValueError("native Carrier and its hangar ships must share an authored squad")
-
-    scene["ships"] = family
-    scene["squads"] = groups
+    # The Queen example is only a convenient native scene envelope. Its
+    # demonstration ships carry unrelated stats and would silently override
+    # the checked-in Unity hull catalog as the Challenge battle's blueprints.
+    # Challenge rosters and the complete Carrier hangar are supplied as
+    # separate source archetypes below.
+    scene["ships"] = []
+    scene["squads"] = []
     scene["fleet_templates"] = []
+    scene["fleet_template_squads"] = []
     scene["mining_asteroids"] = []
     scene["map_objects"] = []
     scene["map_background"] = expected_name
@@ -308,6 +284,8 @@ def main():
     parser.add_argument("--original-levels", type=Path, default=LEVELS)
     parser.add_argument("--player-identity-map", type=Path,
                         help="shared physical class/ordinal identities for a multi-stage Challenge career")
+    parser.add_argument("--carrier-deck-configuration", type=Path,
+                        help="Unity Configuration JSON used to author complete Carrier hangars")
     parser.add_argument("--seed", type=int, default=12345)
     parser.add_argument("--minutes", type=int,
                         help="optional finite override; original Unity Challenge has no practical Stage timeout")
@@ -341,6 +319,25 @@ def main():
                 source_scene_path = args.source_scene.resolve()
                 hull_source_path = None
                 map_borders = []
+            carrier_source_path = None
+            if args.carrier_deck_configuration is not None:
+                configuration_path = args.carrier_deck_configuration.resolve(strict=True)
+                if not configuration_path.is_file() or configuration_path.is_symlink():
+                    raise ValueError("Unity Carrier deck configuration must be a regular file")
+                configuration = json.loads(configuration_path.read_text(encoding="utf-8-sig"))
+                source_module_path = ROOT / "native/tools/author_original_campaign_scene.py"
+                source_spec = importlib.util.spec_from_file_location(
+                    "bees_original_campaign_source", source_module_path,
+                )
+                if source_spec is None or source_spec.loader is None:
+                    raise ValueError("Unity Carrier source author is unavailable")
+                source_module = importlib.util.module_from_spec(source_spec)
+                source_spec.loader.exec_module(source_module)
+                hulls = json.loads(HULLS.read_text(encoding="utf-8"))
+                deck = source_module.source_carrier_deck_configuration(configuration)
+                family = source_module.source_carrier_archetype(hulls, deck, 2)
+                carrier_source_path = temporary_path / "challenge-carrier-family.scene.json"
+                carrier_source_path.write_text(json.dumps(family), encoding="utf-8")
             options = [
                 str(args.output_dir), "--bees", bees, "--humans", args.human_fleet,
                 "--control", "humans", "--host-side", "2",
@@ -350,7 +347,7 @@ def main():
                 "--source-run", str(args.source_run), "--seed", str(args.seed),
                 "--no-game-timeout" if args.minutes is None else "--minutes",
                 *([] if args.minutes is None else [str(args.minutes)]), "--spacing",
-                "50" if any(k in count for k in (2, 17)) else "24",
+                "24",
             ]
             if level["FogOfWar"]:
                 options.append("--fog")
@@ -361,6 +358,8 @@ def main():
             battle_args.map_borders = map_borders
             if hull_source_path is not None:
                 battle_args.archetype_scenes.append(hull_source_path)
+            if carrier_source_path is not None:
+                battle_args.archetype_scenes.append(carrier_source_path)
             if args.player_identity_map is not None:
                 identity = json.loads(args.player_identity_map.read_text(encoding="utf-8"))
                 if (not isinstance(identity, dict) or

@@ -141,7 +141,12 @@ def assemble(root, gate, base_library, max_squad_ships):
             raise ValueError(f"Challenge {index} has no player-owned physical fleet")
         if identity_by_type is not None:
             physical_by_type = {}
+            # Hangar Drones and Strikers are user-controlled physical ships,
+            # but Unity creates them from the Carrier instead of assigning
+            # persistent Challenge FleetShip identities.
             for ship in active:
+                if not ship.get("persistent_fleet"):
+                    continue
                 physical_by_type.setdefault(ship["ship_type"], []).append(ship["entity_id"])
             if any(physical_by_type.get(kind, []) != ids[:len(physical_by_type.get(kind, []))]
                    for kind, ids in identity_by_type.items()) or any(

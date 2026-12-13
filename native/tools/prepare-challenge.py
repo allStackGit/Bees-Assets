@@ -266,6 +266,8 @@ def main():
                         help="actual Unity Configuration.MaxSquadSize for the player")
     parser.add_argument("--archetype-scene", type=Path, action="append", default=[],
                         help="additional original physical ship archetype scene")
+    parser.add_argument("--carrier-deck-configuration", type=Path,
+                        help="Unity Configuration JSON used to author complete Carrier hangars")
     parser.add_argument("--stage-asteroid-minimum-rate", type=int,
                         help="override the imported Unity Stage minimum (seconds)")
     parser.add_argument("--stage-asteroid-maximum-rate", type=int,
@@ -369,6 +371,11 @@ def main():
                 ]
                 if args.minutes is not None:
                     command.extend(["--minutes", str(args.minutes)])
+                if args.carrier_deck_configuration is not None:
+                    command.extend([
+                        "--carrier-deck-configuration",
+                        str(args.carrier_deck_configuration.expanduser().resolve()),
+                    ])
                 if map_index in scenes:
                     command.extend(["--source-scene", str(scenes[map_index])])
                 for path in args.archetype_scene:

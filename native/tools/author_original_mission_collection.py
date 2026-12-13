@@ -953,6 +953,50 @@ def _original_challenge_defaults(
     return fleet, squad_limit
 
 
+def _default_challenge_loadouts(fleet: str, levels: list[dict]) -> list[str]:
+    """Choose source-owned ships within each original Challenge supply cap.
+
+    The SQL Challenge fleet is the player's inventory, not a preselected
+    battle squad. Unity lets the player compose a squad under each Level's
+    SupplyCapacity; the release author therefore selects a deterministic
+    initial loadout instead of deploying the entire inventory at once.
+    """
+    root = Path(__file__).resolve().parents[2]
+    hulls = json.loads((root / "native/assets/unity-freeplay-hulls.json").read_text(encoding="utf-8"))
+    costs = {
+        row["ship_type"]: row.get("max_tsv")
+        for row in hulls.get("ships", [])
+        if row.get("side") == 2 and type(row.get("ship_type")) is int
+    }
+    available = {}
+    for token in fleet.split(","):
+        kind_text, count_text = token.split(":", 1)
+        available[int(kind_text)] = int(count_text)
+    if not available:
+        raise ValueError("Unity Challenge player inventory has no source hulls")
+    loadouts = []
+    for level in levels:
+        capacity = level.get("SupplyCapacity")
+        if type(capacity) is not int or capacity < 1:
+            raise ValueError("Unity Challenge Level has an invalid supply capacity")
+        remaining = capacity
+        selected = {}
+        for kind, count in sorted(available.items()):
+            cost = costs.get(kind)
+            if type(cost) is not int or cost < 1:
+                raise ValueError(f"Unity Challenge hull {kind} has no positive source TSV cost")
+            amount = min(count, remaining // cost)
+            if amount:
+                selected[kind] = amount
+                remaining -= amount * cost
+        if not selected:
+            raise ValueError(
+                f"Unity Challenge inventory has no ship affordable at Level {level.get('Id')} capacity {capacity}"
+            )
+        loadouts.append(",".join(f"{kind}:{selected[kind]}" for kind in sorted(selected)))
+    return loadouts
+
+
 def publish_original_challenge(collection: Path, options_file: Path,
                                save_directory: Path | None = None,
                                stock_assets: dict | None = None) -> dict:
@@ -1006,8 +1050,6 @@ def publish_original_challenge(collection: Path, options_file: Path,
             need_fleet="fleets" not in plan,
             need_limit="max_squad_size" not in plan,
         )
-    fleets = plan.get("fleets", [derived_fleet] * 10)
-    max_squad_size = plan.get("max_squad_size", derived_limit)
     levels_source = Path(__file__).resolve().parents[2] / (
         "Scripts/Data/challenge_levels.json"
     )
@@ -1015,6 +1057,10 @@ def publish_original_challenge(collection: Path, options_file: Path,
     if (not isinstance(levels, list) or len(levels) != 10 or
             sorted(level["Id"] for level in levels) != list(range(10))):
         raise ValueError("original source Challenge catalog changed")
+    fleets = plan.get("fleets")
+    if fleets is None:
+        fleets = _default_challenge_loadouts(derived_fleet, levels)
+    max_squad_size = plan.get("max_squad_size", derived_limit)
     required_maps = {level["MapIndex"] for level in levels}
     map_missions = plan.get("map_missions", {})
     if map_missions and set(map_missions) != {str(index) for index in required_maps}:
@@ -1065,6 +1111,10 @@ def publish_original_challenge(collection: Path, options_file: Path,
         "--install-into-library", str(library_path),
         "--unlock-after", gate,
     ]
+    if save_directory is not None:
+        deck_configuration = save_directory / "configuration.json"
+        if deck_configuration.is_file():
+            command.extend(("--carrier-deck-configuration", str(deck_configuration)))
     if "minutes" in plan:
         command.extend(("--minutes", str(plan["minutes"])))
     if "asteroid_minimum_rate" in plan:
