@@ -376,6 +376,20 @@ struct SourceTargetingPulseScratch {
     home_members: Vec<bees_sim::squad_movement::SquadFormationMember>,
 }
 
+/// Unity's no-opponent GetStrategy request does not offer combat tactics.
+/// Keep this rule shared by the canonical targeting continuation and the
+/// lower-level request entry point so neither can leak impossible strategies.
+fn add_no_enemy_strategy_bans(has_enemy: bool, bans: Vec<String>) -> Vec<String> {
+    if has_enemy { return bans; }
+    use bees_hivemind::dispatch::LocalCommandKind as Kind;
+    bees_gameplay::squad_composition::banned_strategy_names(
+        &[Kind::Aggressive, Kind::Retreat, Kind::CircleSquad,
+            Kind::RightSwipe, Kind::LeftSwipe, Kind::InAndOut,
+            Kind::FullRetreat, Kind::Hold],
+        bans,
+    )
+}
+
 /// Hot policy changes are separate from PPO hyperparameter changes. A
 /// successful resident worker reload advances model generation and the
 /// SHA-256 identity used by the same replay/recovery and action journals.
@@ -2142,6 +2156,7 @@ where
     ) -> Result<GetStrategyRequest, DurableConnectionError> {
         let banned = self.driver.strategy_request_bans(&self.simulation, owner, banned)
             .map_err(DurableConnectionError::GameplayRequest)?;
+        let banned = add_no_enemy_strategy_bans(enemy.is_some(), banned);
         self.connection.request_strategy(
             owner, enemy, matchup, shooting, opponent, banned,
         )
@@ -2180,15 +2195,7 @@ where
                 &[bees_hivemind::dispatch::LocalCommandKind::Mining], bans,
             );
         }
-        if matchup.enemy.is_none() {
-            use bees_hivemind::dispatch::LocalCommandKind as Kind;
-            bans = bees_gameplay::squad_composition::banned_strategy_names(
-                &[Kind::Aggressive, Kind::Retreat, Kind::CircleSquad,
-                    Kind::RightSwipe, Kind::LeftSwipe, Kind::InAndOut,
-                    Kind::FullRetreat, Kind::Hold],
-                bans,
-            );
-        }
+        bans = add_no_enemy_strategy_bans(matchup.enemy.is_some(), bans);
         self.connection.request_strategy(
             owner, matchup.enemy, matchup.matchup,
             matchup.shooting_matchup, opponent, bans,
