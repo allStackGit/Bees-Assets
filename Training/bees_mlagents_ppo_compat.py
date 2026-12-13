@@ -2536,10 +2536,17 @@ def _build_poca_group_obs_cache(
             EPISODE_PROGRESS_INDEX,
             FACTION_INDEX,
         )
+        key_positions = np.asarray(key_indices, dtype=np.intp)
+
+        def candidate_key(bits):
+            # Compact six uint32 values into one immutable dict key instead of
+            # retaining a tuple and six Python integers per candidate row.
+            return bits[key_positions].tobytes()
+
         focal_candidates = {}
         for row_index, row in enumerate(focal):
             bits = row.view(np.uint32)
-            key = tuple(int(bits[index]) for index in key_indices)
+            key = candidate_key(bits)
             focal_candidates.setdefault(key, []).append(row_index)
 
         unique_sources = []
@@ -2564,7 +2571,7 @@ def _build_poca_group_obs_cache(
             if not row.flags.c_contiguous:
                 row = np.ascontiguousarray(row)
             bits = row.view(np.uint32)
-            key = tuple(int(bits[index]) for index in key_indices)
+            key = candidate_key(bits)
 
             for focal_index in focal_candidates.get(key, ()):
                 candidate = focal[focal_index]
