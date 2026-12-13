@@ -2517,8 +2517,6 @@ def main():
                     if arenas % density == 0 and arenas // density >= minimum_players)
         else:
             local_arenas_per_process=int(requested)
-            if not 1<=local_arenas_per_process<=16:
-                raise ValueError("Local Unity arena group must be between 1 and 16.")
         inherited=(continuation_population() if requested is None and job.get("auto_envs") and shared_gpu else None)
         if inherited is not None:
             local_arenas_per_process,population_override=inherited
@@ -3496,8 +3494,8 @@ def main():
         except (OSError,ValueError,KeyError,TypeError,StopIteration,RuntimeError):
             return False
 
-    def density_sample(topology):
-        if topology is None or not topology[2] or not topology[3]:
+    def density_sample(topology, *, require_open=True):
+        if topology is None or not topology[2] or (require_open and not topology[3]):
             return None
         try:
             status=json.loads((root/"wan-status.json").read_text())
@@ -3507,7 +3505,7 @@ def main():
                     or status.get("curriculum_stage")!=topology[0]):
                 return None
             from bees_runtime_capacity import broker_supply_is_uncongested
-            if not broker_supply_is_uncongested(status):
+            if require_open and not broker_supply_is_uncongested(status):
                 return None
             accepted=status["accepted_steps_by_group"]
             delivered=status["ppo_delivered_steps_by_group"]
@@ -3551,6 +3549,12 @@ def main():
         trial=density_trial
         if not keep and trial["phase"]=="candidate":
             restart_density(trial["incumbent_density"],trial["incumbent_count"])
+            # Keep the exclusive comparison lease through registration and
+            # settling of the restored layout. Other machines must not
+            # qualify coupled throughput during our rollback.
+            trial.update(phase="restore",started=time.monotonic(),
+                         ready_since=None,sample=None,reason=reason)
+            return
         trial.update(phase=None,selected=local_arenas_per_process,reason=reason,sample=None)
         if trial["changed"]:
             # A restarted collector has new process-local counters. Reuse
@@ -3606,6 +3610,20 @@ def main():
             log(f"[Bees arena density] qualify {incumbent}x{density} versus {count}x{candidate}",flush=True)
         if stopped or observe_stop_marker():
             release_capacity_trial()
+            return True
+        if trial["phase"]=="restore":
+            if density_sample(topology,require_open=False) is None:
+                trial["ready_since"]=None
+            elif trial["ready_since"] is None:
+                trial["ready_since"]=now
+            elif now-trial["ready_since"]>=30:
+                finish_density(trial["reason"],keep=True)
+                return True
+            # Missing registration telemetry must not monopolize the
+            # learner-wide lease. Normal population safety/reconciliation
+            # resumes if restoration cannot be observed within this bound.
+            if now-trial["started"]>300:
+                finish_density(trial["reason"]+"; restoration telemetry unavailable",keep=True)
             return True
         if ((topology is not None and topology[:2]!=trial["context"])
                 or now-trial["started"]>300 or not density_memory_safe()):
