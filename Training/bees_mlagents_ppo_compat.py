@@ -2165,6 +2165,7 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers):
     prepare_started = batch_started
     with learner_stage("trajectory.merge_and_normalize"):
         merged = _merge_agent_buffers(buffers)
+        merged_experiences = merged.num_experiences
         with learner_stage("trajectory.observations.copy"):
             # Both structured actor and stock POCA critic normalize the same
             # observations. Reuse one bounded CPU copy instead of repeatedly
@@ -2206,6 +2207,11 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers):
             current_observations_cpu,
         )
     evaluate_seconds = time.perf_counter() - evaluate_started
+    # The critic pass has returned detached NumPy value arrays. Bookkeeping
+    # below consumes the per-trajectory buffers, not this merged reference
+    # list or its dense focal-observation copy. Release both before those
+    # buffers are expanded into the next PPO update buffer.
+    del merged, current_observations_cpu
 
     complete_started = time.perf_counter()
     with learner_stage("trajectory.complete_bookkeeping"):
@@ -2259,7 +2265,7 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers):
     complete_seconds = time.perf_counter() - complete_started
     _record_poca_trajectory_batch_timing(
         trajectories=len(trajectories),
-        experiences=merged.num_experiences,
+        experiences=merged_experiences,
         prepare_seconds=prepare_seconds,
         evaluate_seconds=evaluate_seconds,
         complete_seconds=complete_seconds,
