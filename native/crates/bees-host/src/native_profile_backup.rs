@@ -59,7 +59,9 @@ pub fn encode_profile(root: &Path) -> io::Result<String> {
         if !metadata.file_type().is_file() || metadata.len() > MAX_FILE_BYTES {
             return Err(invalid("native profile contains a non-regular or oversized file"));
         }
-        let path = relative.to_str()
+        let archive_relative = canonical_profile_settings_path(&relative)
+            .unwrap_or_else(|| relative.clone());
+        let path = archive_relative.to_str()
             .ok_or_else(|| invalid("native profile contains a non-UTF-8 path"))?;
         #[cfg(windows)]
         let path = path.replace('\\', "/");
@@ -87,10 +89,9 @@ pub fn encode_profile(root: &Path) -> io::Result<String> {
         if bytes.len() as u64 != metadata.len() || bytes.len() as u64 > MAX_FILE_BYTES {
             return Err(invalid("native profile changed while it was being read"));
         }
-        let contents = if relative == Path::new("multiplayer.json") ||
-            relative == Path::new("multiplayer-host.json")
+        let contents = if is_profile_settings_path(&archive_relative)
         {
-            sanitize_multiplayer_settings(&relative, &bytes)?
+            sanitize_multiplayer_settings(&archive_relative, &bytes)?
         } else {
             bytes
         };
@@ -146,12 +147,15 @@ pub fn restore_profile(contents: &str, destination: &Path) -> io::Result<usize> 
 
     let mut decoded = Vec::with_capacity(backup.files.len());
     let mut seen = HashMap::new();
-    let mut total = 0usize;
     for file in backup.files {
-        let relative = Path::new(&file.path);
+        let source_relative = Path::new(&file.path);
         validate_portable_path(&file.path)
             .map_err(|_| invalid("native profile backup contains an unsafe path"))?;
-        register_portable_path(&mut seen, &file.path)?;
+        let relative = canonical_profile_settings_path(source_relative)
+            .unwrap_or_else(|| source_relative.to_path_buf());
+        let canonical = relative.to_str()
+            .ok_or_else(|| invalid("native profile backup contains a non-UTF-8 path"))?;
+        register_portable_path(&mut seen, canonical)?;
         let bytes = base64::engine::general_purpose::STANDARD.decode(file.contents)
             .map_err(|error| invalid(format!("invalid native profile file encoding: {error}")))?;
         if bytes.len() as u64 > MAX_FILE_BYTES {
@@ -161,17 +165,31 @@ pub fn restore_profile(contents: &str, destination: &Path) -> io::Result<usize> 
         // credentials, but an older or modified remote record could put them
         // back into these settings. Enforce the same machine-local boundary
         // before any restored bytes are staged on disk.
-        let bytes = if relative == Path::new("multiplayer.json") ||
-            relative == Path::new("multiplayer-host.json")
-        {
-            sanitize_multiplayer_settings(relative, &bytes)?
+        decoded.push((relative.to_path_buf(), bytes));
+    }
+
+    // Backups can come from the remote user-data store, so do not trust the
+    // exporter to have omitted bearer sessions, invites, or credential files
+    // named by older/modified multiplayer settings. Canonicalize and strip
+    // those files before creating any destination or staging directory.
+    let excluded = private_profile_paths_from_backup(&decoded)?;
+    let mut sanitized = Vec::with_capacity(decoded.len());
+    let mut total = 0usize;
+    for (relative, bytes) in decoded {
+        if is_excluded_profile_path(&relative, &excluded) { continue; }
+        let bytes = if is_profile_settings_path(&relative) {
+            sanitize_multiplayer_settings(&relative, &bytes)?
         } else {
             bytes
         };
         total = total.checked_add(bytes.len())
             .ok_or_else(|| invalid("native profile size overflow"))?;
-        decoded.push((relative.to_path_buf(), bytes));
+        sanitized.push((relative, bytes));
     }
+    if sanitized.is_empty() {
+        return Err(invalid("native profile backup contains no portable saved data"));
+    }
+    let decoded = sanitized;
 
     let parent = destination.parent().filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
@@ -274,7 +292,7 @@ fn private_profile_paths(root: &Path) -> HashSet<PathBuf> {
         ("multiplayer.json", ["token_file", "", ""]),
         ("multiplayer-host.json", ["tokens_file", "tls_private_key_der", ""]),
     ] {
-        let path = root.join(filename);
+        let Some(path) = root_entry_case_insensitive(root, filename) else { continue };
         let Ok(metadata) = fs::symlink_metadata(&path) else { continue };
         if !metadata.file_type().is_file() || metadata.len() > 64 * 1024 { continue; }
         let Ok(bytes) = fs::read(path) else { continue };
@@ -307,6 +325,69 @@ fn private_profile_paths(root: &Path) -> HashSet<PathBuf> {
         }
     }
     excluded
+}
+
+/// Root-level multiplayer settings are read case-insensitively by Windows.
+/// Give those well-known files one portable archive spelling on both systems.
+fn canonical_profile_settings_path(path: &Path) -> Option<PathBuf> {
+    if !path.parent().is_none_or(|parent| parent.as_os_str().is_empty()) {
+        return None;
+    }
+    let name = path.file_name()?.to_str()?;
+    ["multiplayer.json", "multiplayer-host.json"]
+        .into_iter().find(|known| name.eq_ignore_ascii_case(known))
+        .map(PathBuf::from)
+}
+
+fn is_profile_settings_path(path: &Path) -> bool {
+    canonical_profile_settings_path(path).is_some()
+}
+
+fn root_entry_case_insensitive(root: &Path, filename: &str) -> Option<PathBuf> {
+    fs::read_dir(root).ok()?.filter_map(Result::ok).map(|entry| entry.path())
+        .find(|path| path.file_name().and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case(filename)))
+}
+
+fn private_profile_paths_from_backup(
+    files: &[(PathBuf, Vec<u8>)],
+) -> io::Result<HashSet<PathBuf>> {
+    let mut excluded = HashSet::from([
+        PathBuf::from("multiplayer-session.json"),
+        PathBuf::from("multiplayer-spectator-session.json"),
+        PathBuf::from("multiplayer-invites"),
+    ]);
+    for (path, bytes) in files {
+        let Some(settings_path) = canonical_profile_settings_path(path) else { continue };
+        let value: serde_json::Value = serde_json::from_slice(bytes)
+            .map_err(|error| invalid(format!("saved multiplayer settings are invalid: {error}")))?;
+        let fields: &[&str] = if settings_path == Path::new("multiplayer.json") {
+            &["token_file"]
+        } else {
+            &["tokens_file", "tls_private_key_der"]
+        };
+        for field in fields {
+            let Some(configured) = value.get(*field).and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            if configured.contains(':') { continue; }
+            let portable = configured.replace('\\', "/");
+            if let Some(relative) = normalize_relative_path(Path::new(&portable)) {
+                excluded.insert(relative);
+            }
+        }
+    }
+    Ok(excluded)
+}
+
+fn is_excluded_profile_path(path: &Path, excluded: &HashSet<PathBuf>) -> bool {
+    let key = |path: &Path| path.to_string_lossy().replace('\\', "/").to_uppercase();
+    let candidate = key(path);
+    excluded.iter().any(|item| {
+        let excluded = key(item);
+        candidate == excluded || candidate.strip_prefix(&excluded)
+            .is_some_and(|suffix| suffix.starts_with('/'))
+    })
 }
 
 fn normalize_relative_path(path: &Path) -> Option<PathBuf> {
@@ -361,7 +442,7 @@ fn collect_files(
         let entry = entry?;
         let relative = entry.path().strip_prefix(root)
             .map_err(io::Error::other)?.to_path_buf();
-        if excluded.contains(&relative) { continue; }
+        if is_excluded_profile_path(&relative, excluded) { continue; }
         let metadata = fs::symlink_metadata(entry.path())?;
         if metadata.file_type().is_dir() {
             collect_files(root, &entry.path(), excluded, files)?;
