@@ -1,4 +1,4 @@
-"""Small list-backed buffers for the native Bees POCA learner."""
+"""Native trajectory fields and bounded update storage for Bees POCA."""
 
 from collections.abc import MutableMapping
 
@@ -111,6 +111,96 @@ class NativePocaField(list):
         for end in range(len(self) - batch_size + 1, len(self) + 1):
             result.extend(self[end - training_length:end])
         return result
+
+
+class NativePocaPreallocatedField:
+    """Fixed-capacity row-reference storage for one PPO update field."""
+
+    __slots__ = ("_rows", "_length", "padding_value")
+
+    def __init__(self, capacity, padding_value=0.0):
+        import numpy as np
+
+        self._rows = np.empty(capacity, dtype=object)
+        self._length = 0
+        self.padding_value = padding_value
+
+    def __len__(self):
+        return self._length
+
+    def __iter__(self):
+        return iter(self._rows[:self._length])
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return NativePocaField(self._rows[:self._length][index].tolist())
+        if index < 0:
+            index += self._length
+        if not 0 <= index < self._length:
+            raise IndexError("native POCA preallocated field index out of range")
+        return self._rows[index]
+
+    def __array__(self, dtype=None, copy=None):
+        import numpy as np
+
+        if copy is False:
+            raise ValueError("native POCA preallocated fields cannot expose a zero-copy array")
+        return np.asarray(self._rows[:self._length].tolist(), dtype=dtype)
+
+    @property
+    def contains_lists(self):
+        return bool(self) and isinstance(self[0], list)
+
+    def append(self, value, padding_value=0.0):
+        if self._length >= len(self._rows):
+            raise OverflowError("native POCA preallocated field capacity exceeded")
+        self._rows[self._length] = value
+        self._length += 1
+        self.padding_value = padding_value
+
+    def extend(self, values):
+        import numpy as np
+
+        count = len(values)
+        end = self._length + count
+        if end > len(self._rows):
+            raise OverflowError("native POCA preallocated field capacity exceeded")
+        if count:
+            if self._length == 0:
+                self.padding_value = getattr(
+                    values, "padding_value", self.padding_value,
+                )
+            self._rows[self._length:end] = np.fromiter(
+                iter(values), dtype=object, count=count,
+            )
+            self._length = end
+
+    def set(self, values):
+        self.clear()
+        self.extend(values)
+
+    def clear(self):
+        if self._length:
+            self._rows[:self._length] = None
+            self._length = 0
+
+    def reset_field(self):
+        self.clear()
+
+    def to_ndarray(self):
+        return self.__array__()
+
+    def padded_to_batch(self, pad_value=0, dtype=None):
+        return NativePocaField(self).padded_to_batch(
+            pad_value=pad_value, dtype=dtype,
+        )
+
+    def get_batch(self, batch_size=None, training_length=1, sequential=True):
+        return NativePocaField(self).get_batch(
+            batch_size=batch_size,
+            training_length=training_length,
+            sequential=sequential,
+        )
 
 
 class NativePocaFieldView:
@@ -357,9 +447,12 @@ class NativePocaSegmentedField:
 
 
 class NativePocaBuffer(MutableMapping):
-    """Typed-key mapping with only the buffer behavior used by native POCA."""
+    """Typed-key mapping with optional fixed-capacity update fields."""
 
-    def __init__(self):
+    def __init__(self, capacity=None):
+        if capacity is not None and (type(capacity) is not int or capacity <= 0):
+            raise ValueError("native POCA buffer capacity must be a positive integer")
+        self._capacity = capacity
         self._fields = {}
         self.last_brain_info = None
         self.last_take_action_outputs = None
@@ -367,7 +460,10 @@ class NativePocaBuffer(MutableMapping):
     def __getitem__(self, key):
         field = self._fields.get(key)
         if field is None:
-            field = NativePocaField()
+            field = (
+                NativePocaField() if self._capacity is None else
+                NativePocaPreallocatedField(self._capacity)
+            )
             self._fields[key] = field
         return field
 
@@ -467,6 +563,8 @@ class NativePocaBuffer(MutableMapping):
         keys = list(source_buffer) if key_list is None else key_list
         if not source_buffer.check_length(keys):
             raise ValueError("native PPO trajectory fields have unequal lengths")
+        if keys:
+            self._check_capacity(source_buffer.num_experiences)
         for key in keys:
             self._append_field_segment(key, source_buffer[key])
 
@@ -480,6 +578,15 @@ class NativePocaBuffer(MutableMapping):
         if not source_buffer.check_length(keys):
             raise ValueError("native PPO trajectory fields have unequal lengths")
         sequence = 1 if training_length is None else training_length
+        if keys:
+            field = source_buffer[keys[0]]
+            length = len(field)
+            leftover = length % sequence
+            available = length // sequence + int(leftover != 0)
+            count = available if batch_size is None else batch_size
+            if count > available:
+                field.get_batch(batch_size=count, training_length=sequence)
+            self._check_capacity(count * sequence)
         for key in keys:
             field = source_buffer[key]
             length = len(field)
@@ -514,12 +621,21 @@ class NativePocaBuffer(MutableMapping):
                     key, NativePocaFieldView(field, length - selected, length),
                 )
 
+    def _check_capacity(self, incoming_experiences):
+        if (self._capacity is not None and
+                incoming_experiences > self._capacity - self.num_experiences):
+            raise OverflowError("native POCA update buffer capacity exceeded")
+
     def _append_field_segment(self, key, source):
         if not len(source):
             return
         target = self[key]
         padding_value = getattr(target, "padding_value", 0.0)
-        if isinstance(target, NativePocaSegmentedField):
+        if isinstance(target, NativePocaPreallocatedField):
+            if not len(target):
+                target.padding_value = getattr(source, "padding_value", padding_value)
+            target.extend(source)
+        elif isinstance(target, NativePocaSegmentedField):
             target.add_segment(source)
         else:
             self._fields[key] = NativePocaSegmentedField(

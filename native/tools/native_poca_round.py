@@ -92,7 +92,7 @@ class NativePocaRound:
         self.is_training = True
         self.policy = None
         self.optimizer = None
-        self.update_buffer = NativePocaBuffer()
+        self.update_buffer = NativePocaBuffer(capacity=self.update_buffer_capacity)
         self.collected_rewards = {"environment": defaultdict(float)}
         self.collected_group_rewards = defaultdict(float)
         self.cumulative_returns_since_policy_update = []
