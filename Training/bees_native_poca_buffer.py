@@ -342,9 +342,11 @@ class NativePocaBuffer(MutableMapping):
         keys = list(self._fields) if key_list is None else key_list
         if not self.check_length(keys):
             raise ValueError("native PPO trajectory fields have unequal lengths")
-        if (isinstance(target_buffer, NativePocaBuffer)
-                and batch_size is None and training_length in (None, 1)):
-            target_buffer.append_buffer(self, keys)
+        if isinstance(target_buffer, NativePocaBuffer):
+            target_buffer.append_resequenced_buffer(
+                self, keys, batch_size=batch_size,
+                training_length=training_length,
+            )
             return
         for key in keys:
             target_buffer[key].extend(
@@ -360,19 +362,60 @@ class NativePocaBuffer(MutableMapping):
         if not source_buffer.check_length(keys):
             raise ValueError("native PPO trajectory fields have unequal lengths")
         for key in keys:
-            source = source_buffer[key]
-            if not len(source):
+            self._append_field_segment(key, source_buffer[key])
+
+    def append_resequenced_buffer(
+        self, source_buffer, key_list=None, batch_size=None, training_length=None,
+    ):
+        """Append ML-Agents' sequential batch window without copying row refs."""
+        import numpy as np
+
+        keys = list(source_buffer) if key_list is None else key_list
+        if not source_buffer.check_length(keys):
+            raise ValueError("native PPO trajectory fields have unequal lengths")
+        sequence = 1 if training_length is None else training_length
+        for key in keys:
+            field = source_buffer[key]
+            length = len(field)
+            leftover = length % sequence
+            available = length // sequence + int(leftover != 0)
+            count = available if batch_size is None else batch_size
+            if count > available:
+                # Preserve the installed ML-Agents buffer's validation error.
+                field.get_batch(batch_size=count, training_length=sequence)
+            selected = count * sequence
+            if selected <= 0:
                 continue
-            target = self[key]
-            if not len(target):
-                self._fields[key] = NativePocaSegmentedField(
-                    (source,),
-                    padding_value=getattr(target, "padding_value", 0.0),
+            if selected > length:
+                # AgentBufferField.get_batch returns every source row followed
+                # by padding for its partial first sequence.
+                self._append_field_segment(
+                    key, NativePocaFieldView(field, 0, length),
                 )
-            elif isinstance(target, NativePocaSegmentedField):
-                target.add_segment(source)
+                if field.contains_lists:
+                    padding = []
+                else:
+                    padding = (
+                        np.asarray(field[-1], dtype=np.float32)
+                        * field.padding_value
+                    )
+                pad_count = sequence - leftover
+                self._append_field_segment(
+                    key, NativePocaField([padding] * pad_count),
+                )
             else:
-                self._fields[key] = NativePocaSegmentedField(
-                    (target, source),
-                    padding_value=getattr(target, "padding_value", 0.0),
+                self._append_field_segment(
+                    key, NativePocaFieldView(field, length - selected, length),
                 )
+
+    def _append_field_segment(self, key, source):
+        if not len(source):
+            return
+        target = self[key]
+        padding_value = getattr(target, "padding_value", 0.0)
+        if isinstance(target, NativePocaSegmentedField):
+            target.add_segment(source)
+        else:
+            self._fields[key] = NativePocaSegmentedField(
+                (target, source), padding_value=padding_value,
+            )
