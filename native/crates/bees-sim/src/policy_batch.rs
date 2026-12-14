@@ -225,6 +225,12 @@ impl PolicyBatch {
         if self.seen.contains(&key) {
             return Err(PolicyBatchError::DuplicateAgent(key));
         }
+        let next_rows = row.checked_add(1)
+            .ok_or(PolicyBatchError::CapacityOverflow)?;
+        // Make every subsequent row append allocation-free. In particular,
+        // HashSet::insert must not fail after the observation and action
+        // buffers have already been extended.
+        self.reserve_agents(next_rows)?;
         let start = self.observations.len();
         let end = start.checked_add(OBSERVATION_FLOATS)
             .ok_or(PolicyBatchError::CapacityOverflow)?;
