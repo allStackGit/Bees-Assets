@@ -6696,25 +6696,17 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             getattr(_POCA_GROUP_BATCH_STATE, "freeze_max_agents", False)
         )
         if not freeze_max_agents:
-            if _POCA_OPTIMIZATIONS.effective_sync_cleanup:
-                # Keep the running POCA normalization maximum entirely on-device. Calling
-                # Tensor.item() here forces a host/device rendezvous twice per minibatch
-                # (value + baseline) and drains CUDA's launch queue.
-                with torch.no_grad():
-                    candidate = torch.max(num_agents).to(
-                        dtype=self._current_max_agents.dtype,
-                        device=self._current_max_agents.device,
-                    )
-                    self._current_max_agents.copy_(
-                        torch.maximum(self._current_max_agents, candidate)
-                    )
-            else:
-                max_agents = torch.max(num_agents).item()
-                if max_agents > self._current_max_agents:
-                    self._current_max_agents = torch.nn.Parameter(
-                        torch.as_tensor(max_agents),
-                        requires_grad=False,
-                    )
+            # Keep POCA's running maximum on-device in every mode. Tensor.item()
+            # forces a host/device rendezvous for both the value and baseline
+            # forwards on each PPO minibatch.
+            with torch.no_grad():
+                candidate = torch.max(num_agents).to(
+                    dtype=self._current_max_agents.dtype,
+                    device=self._current_max_agents.device,
+                )
+                self._current_max_agents.copy_(
+                    torch.maximum(self._current_max_agents, candidate)
+                )
 
         num_agents = num_agents * 2.0 / self._current_max_agents - 1
         encoding = self.linear_encoder(encoded_state)
