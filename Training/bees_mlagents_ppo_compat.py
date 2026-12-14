@@ -3365,10 +3365,14 @@ def _build_poca_update_tensor_cache(optimizer, buffer):
         return None
 
     released_source_fields = 0
+    reusable_source_fields = set()
 
-    def release_source_field(key):
+    def release_source_field(key, *, retain_for_reuse=False):
         nonlocal released_source_fields
         if key in buffer:
+            if retain_for_reuse:
+                reusable_source_fields.add(key)
+                return
             del buffer[key]
             released_source_fields += 1
 
@@ -3430,16 +3434,22 @@ def _build_poca_update_tensor_cache(optimizer, buffer):
         if array is None:
             tensor = _poca_cpu_tensor(field, dtype)
         else:
-            # The cache owns these fields from this point onward and deletes
-            # them immediately below. Let Torch retain the backing ndarray
-            # instead of making a same-dtype copy for contiguous scalars.
+            # Let Torch retain contiguous source storage instead of copying
+            # it. Native preallocated fields stay in the update buffer until
+            # its post-update reset so the next collection can reuse them.
             with learner_stage("ppo.tensor.torch_cpu_borrowed"):
                 tensor = torch.as_tensor(
                     array,
                     dtype=dtype,
                     device=torch.device("cpu"),
                 )
-        release_source_field(key)
+        borrows_source = bool(
+            array is not None
+            and tensor.device.type == "cpu"
+            and tensor.data_ptr() == array.__array_interface__["data"][0]
+            and getattr(buffer, "_capacity", None) is not None
+        )
+        release_source_field(key, retain_for_reuse=borrows_source)
         return tensor
 
     with learner_stage("ppo.cache.actions_and_masks"):
@@ -3540,12 +3550,13 @@ def _build_poca_update_tensor_cache(optimizer, buffer):
         "faction_values": faction_values,
         "slot_limits": slot_limits,
         "source_fields_released_early": released_source_fields,
+        "reusable_source_fields": tuple(reusable_source_fields),
         "storage": "cpu",
     }
 
 
 def _poca_release_cached_update_buffer_fields(buffer, cache) -> int:
-    """Release rows copied into the PPO cache before model updates."""
+    """Release copied rows while preserving borrowed native numeric storage."""
 
     if cache is None:
         return 0
@@ -3563,9 +3574,10 @@ def _poca_release_cached_update_buffer_fields(buffer, cache) -> int:
         retained = set()
     else:
         return 0
+    retained.update(cache.get("reusable_source_fields", ()))
 
-    # The cache owns the original row count. Only ragged group fields remain
-    # borrowed; a packed cache needs no source AgentBuffer fields at all.
+    # The cache owns the original row count. Keep only ragged group rows and
+    # contiguous numeric fields whose CPU tensors borrow their storage.
     experience_count = int(cache["size"])
     if any(
         key not in buffer or len(buffer[key]) != experience_count
