@@ -378,15 +378,21 @@ def _build_frozen_onnx_policy(
             self._engine = engine
             self._step = 0
 
+        def infer_actions(self, decision_requests: Any, *, allow_mask=None) -> Any:
+            # The dedicated frozen lane needs environment actions, not
+            # another ActionInfo or a list of synthetic agent identities.
+            if allow_mask is None:
+                action = self._engine.actions(decision_requests, self.behavior_spec, ActionTuple)
+            else:
+                action = self._engine.actions(decision_requests, self.behavior_spec, ActionTuple,
+                                              allow_mask=allow_mask)
+            self.check_nan_action(action)
+            return action
+
         def get_action(self, decision_requests: Any, worker_id: int = 0) -> Any:
             if len(decision_requests) == 0:
                 return ActionInfo.empty()
-            action = self._engine.actions(
-                decision_requests,
-                self.behavior_spec,
-                ActionTuple,
-            )
-            self.check_nan_action(action)
+            action = self.infer_actions(decision_requests)
             # AgentProcessor only needs the action output for ghost trajectories;
             # those trajectories are discarded by GhostTrainer and never reach PPO.
             outputs = {"action": action}

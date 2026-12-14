@@ -492,20 +492,24 @@ def behavior_team_id(behavior_name: str) -> int:
     return int(match.group(1))
 
 
-def build_allow_action_mask(decision_steps: Any, discrete_branches: Sequence[int]) -> np.ndarray:
+def build_allow_action_mask(decision_steps: Any, discrete_branches: Sequence[int], *,
+                            out: Optional[np.ndarray] = None) -> np.ndarray:
     """Convert ML-Agents block masks (True=blocked) to ONNX allow masks (1=allowed)."""
     agent_count = len(decision_steps)
     total = sum(int(value) for value in discrete_branches)
+    converted = np.empty((agent_count,total),dtype=np.float32) if out is None else out
+    if converted.shape != (agent_count,total) or converted.dtype != np.float32:
+        raise EvaluationError("Invalid ONNX action mask destination.")
     if total == 0:
-        return np.zeros((agent_count, 0), dtype=np.float32)
+        return converted
     masks = getattr(decision_steps, "action_mask", None)
     if masks is None:
-        return np.ones((agent_count, total), dtype=np.float32)
+        converted.fill(1)
+        return converted
     if len(masks) != len(discrete_branches):
         raise EvaluationError(
             f"Action mask has {len(masks)} branches; expected {len(discrete_branches)}."
         )
-    converted = np.empty((agent_count,total),dtype=np.float32)
     start = 0
     for index, (mask, branch_size) in enumerate(zip(masks, discrete_branches)):
         array = np.asarray(mask, dtype=np.bool_)
@@ -710,7 +714,8 @@ class OnnxPolicy:
         for agent_id in agent_ids:
             self.memories.pop(int(agent_id), None)
 
-    def actions(self, decision_steps: Any, behavior_spec: Any, ActionTuple: Any) -> Any:
+    def actions(self, decision_steps: Any, behavior_spec: Any, ActionTuple: Any, *,
+                allow_mask: Optional[np.ndarray] = None) -> Any:
         self.validate_behavior_spec(behavior_spec)
         agent_count = len(decision_steps)
         if agent_count == 0:
@@ -723,7 +728,12 @@ class OnnxPolicy:
             inputs[name] = np.asarray(observation, dtype=np.float32)
 
         branches = tuple(int(value) for value in behavior_spec.action_spec.discrete_branches)
-        inputs["action_masks"] = build_allow_action_mask(decision_steps, branches)
+        if allow_mask is None:
+            allow_mask = build_allow_action_mask(decision_steps, branches)
+        elif (self.memory_size or allow_mask.shape != (agent_count,sum(branches))
+              or allow_mask.dtype != np.float32):
+            raise EvaluationError("Invalid prepared feed-forward ONNX action mask.")
+        inputs["action_masks"] = allow_mask
         if self.has_recurrent_input:
             if self.memory_size > 0:
                 memories = [
@@ -735,7 +745,7 @@ class OnnxPolicy:
                 ]
                 inputs["recurrent_in"] = np.stack(memories, axis=0)
             else:
-                inputs["recurrent_in"] = np.zeros((agent_count, 1, 0), dtype=np.float32)
+                inputs["recurrent_in"] = np.empty((agent_count, 1, 0), dtype=np.float32)
 
         started = time.perf_counter()
         try:

@@ -67,6 +67,67 @@ LOCAL_INFERENCE_ENV = "BEES_LOCAL_INFERENCE_DIRECTORY"
 
 
 
+class _FrozenInferenceInputs:
+    """Owned dense ONNX inputs without collector trajectory metadata."""
+
+    def __init__(self, obs, allow_mask):
+        self.obs, self.allow_mask = obs, allow_mask
+
+    def __len__(self):
+        return len(self.allow_mask)
+
+
+def _prepare_frozen_inputs(decisions, behavior_spec, *, mappings=None, scratch=None):
+    from bees_arena_shared_actions import MappedLocalDecisions
+    from bees_continual_evaluate import build_allow_action_mask
+
+    if len(decisions)==1 and isinstance(decisions[0],_FrozenInferenceInputs):
+        return decisions[0]
+    count=sum(map(len,decisions))
+    shapes=tuple(tuple(spec.shape) for spec in behavior_spec.observation_specs)
+    branches=tuple(int(width) for width in behavior_spec.action_spec.discrete_branches)
+    tails=(*shapes,(sum(branches),))
+    buffers = None if scratch is None else scratch.get(tails)
+    if buffers is None or len(buffers[-1])<count:
+        capacity=count if scratch is None else max(128,count)
+        buffers=tuple(np.empty((capacity,*shape),dtype=np.float32) for shape in tails)
+        if scratch is not None:
+            scratch.clear()
+            scratch[tails]=buffers
+    obs=tuple(buffer[:count] for buffer in buffers[:-1])
+    allow=buffers[-1][:count]
+    start=0
+    for steps in decisions:
+        end=start+len(steps)
+        mask=allow[start:end]
+        if isinstance(steps,MappedLocalDecisions):
+            if mappings is None or len(obs)!=1:
+                raise ValueError("Invalid mapped frozen inference input.")
+            steps.copy_dense_into(mappings,obs[0][start:end])
+            if steps.inputs_only:
+                if steps.action_mask is None:
+                    mask.fill(1)
+                else:
+                    np.logical_not(np.frombuffer(steps.action_mask,dtype=np.bool_).reshape(mask.shape),
+                                   out=mask)
+            else:
+                build_allow_action_mask(steps,branches,out=mask)
+        else:
+            if len(steps.obs)!=len(obs):
+                raise ValueError("Invalid frozen observation count.")
+            for destination,source in zip(obs,steps.obs):
+                target=destination[start:end]
+                if source.shape!=target.shape:
+                    raise ValueError("Invalid frozen observation shape.")
+                target[:]=source
+            if isinstance(steps,_FrozenInferenceInputs):
+                mask[:]=steps.allow_mask
+            else:
+                build_allow_action_mask(steps,branches,out=mask)
+        start=end
+    return _FrozenInferenceInputs(obs,allow)
+
+
 class _FrozenInferenceLane:
     """Bounded collector-local CPU owner for immutable feed-forward ONNX roles.
 
@@ -99,7 +160,7 @@ class _FrozenInferenceLane:
         jobs = []
         for index, (key, steps, ids) in cohorts:
             policy = self.policies.get(key)
-            if policy is None or not len(steps) or len(steps) != len(ids):
+            if policy is None or not len(steps) or (len(ids) and len(steps)!=len(ids)):
                 raise RuntimeError("Invalid frozen inference request.")
             jobs.append((wave, index, policy, steps))
         self._jobs.put(tuple(jobs))
@@ -125,8 +186,9 @@ class _FrozenInferenceLane:
                 self._signal.send_bytes(b"r")
 
     def _run(self):
-        from bees_arena_shared_actions import ActionMappings, MappedLocalDecisions
+        from bees_arena_shared_actions import ActionMappings
         mappings = ActionMappings(self._directory)
+        scratch = {}
         next_reap = 0.0
         queued = collections.deque()
         closing = False
@@ -169,21 +231,11 @@ class _FrozenInferenceLane:
                 for group in groups.values():
                     policy = group[0][2]
                     try:
-                        action_spec = policy.behavior_spec.action_spec
                         decisions = [steps for _, _, _, steps in group]
-                        if all(isinstance(steps, MappedLocalDecisions) for steps in decisions):
-                            # Combine the descriptors before decoding: avoid
-                            # making and then concatenating per-request dense
-                            # copies of the wide ONNX observation vectors.
-                            combined = MappedLocalDecisions.merge(decisions, action_spec).resolve(
-                                mappings, structured=False)
-                        else:
-                            inputs = [(steps.resolve(mappings, structured=False)
-                                       if isinstance(steps, MappedLocalDecisions) else steps,
-                                       (), None) for steps in decisions]
-                            combined = _merge_local_decisions(inputs, action_spec)
+                        combined = _prepare_frozen_inputs(decisions,policy.behavior_spec,
+                                                          mappings=mappings,scratch=scratch)
                         started = time.perf_counter()
-                        info = policy.get_action(combined, 0)
+                        action = policy.infer_actions(combined,allow_mask=combined.allow_mask)
                         if self._profiler is not None:
                             elapsed = time.perf_counter() - started
                             self._profiler.observe("historical_policy_inference", elapsed)
@@ -200,8 +252,8 @@ class _FrozenInferenceLane:
                                 end = offset + len(steps)
                                 targets = getattr(steps,"_bees_shared_action_targets",())
                                 if targets:
-                                    continuous = info.env_action.continuous[offset:end]
-                                    discrete = info.env_action.discrete[offset:end]
+                                    continuous = action.continuous[offset:end]
+                                    discrete = action.discrete[offset:end]
                                     if not (np.isfinite(continuous).all()
                                             and np.isfinite(discrete).all()):
                                         raise RuntimeError("Nonfinite frozen arena actions.")
@@ -212,10 +264,8 @@ class _FrozenInferenceLane:
                                 if complete:
                                     value = ("shared-frozen-action-rows",11,11)
                                 else:
-                                    action = _slice_local_inference(info.action, offset, end)
-                                    env_action = (action if info.env_action is info.action else
-                                                  _slice_local_inference(info.env_action, offset, end))
-                                    value = {"action":action,"env_action":env_action}
+                                    rows = _slice_local_inference(action,offset,end)
+                                    value = {"action":rows,"env_action":rows}
                                 replies.append((wave,index,True,value))
                                 offset=end
                         finally:
@@ -618,21 +668,14 @@ class LocalInferencePool:
         # Windows player mapping retirement has its existing explicit owner.
         # Keep local CPU requests self-contained there.
         mapped = (MappedLocalDecisions.from_entries(entries,policy.behavior_spec.action_spec,
-                    inputs_only=not local_frozen and _structured_graph_eligible(policy))
+                    inputs_only=local_frozen or _structured_graph_eligible(policy))
                   if not local_frozen or os.name != "nt" else None)
         if mapped is not None:
             return mapped
         if local_frozen:
-            from mlagents_envs.base_env import DecisionSteps
-            steps = _merge_local_decisions([(steps, (), None) for _, steps in entries],
-                                          policy.behavior_spec.action_spec)
-            # The CPU lane may overlap processing of the previous transition.
-            # Non-mapped inputs must own their observation storage.
-            return DecisionSteps(obs=[np.array(obs, copy=True) for obs in steps.obs],
-                reward=steps.reward.copy(), agent_id=steps.agent_id.copy(),
-                action_mask=None if steps.action_mask is None else
-                    [mask.copy() for mask in steps.action_mask],
-                group_id=steps.group_id.copy(), group_reward=steps.group_reward.copy())
+            # The CPU lane may overlap collector processing. Copy borrowed
+            # inputs once into owned final ONNX storage before submission.
+            return _prepare_frozen_inputs([steps for _,steps in entries],policy.behavior_spec)
         # The collector already owns the original dense rows for PPO.
         # Build the wire directly from worker chunks, rather than first
         # concatenating a wide intermediate DecisionSteps matrix.

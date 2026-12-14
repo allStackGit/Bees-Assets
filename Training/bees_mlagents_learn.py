@@ -1160,10 +1160,6 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                         ids.extend(get_global_agent_id(worker.worker_id,int(agent))
                                    for agent in decisions.agent_id)
                     start = end
-                if local_frozen:
-                    # The frozen lane is feed-forward, validates only the
-                    # row count and never reads global agent identities.
-                    ids = steps.agent_id
                 targets = []
                 local_frozen = getattr(policy,"_bees_local_frozen",False)
                 manager = self.agent_managers.get(behavior_name)

@@ -814,6 +814,32 @@ class MappedLocalDecisions:
             raise ValueError("Incomplete mapped inference observation rows.")
         return tuple(parts)
 
+    @staticmethod
+    def _copy_observation_parts(parts, destination):
+        from bees_lightweight_unity_communicator import _PackedArenaObservations
+
+        cursor = 0
+        for part in parts:
+            if part.ndim == 2:
+                end = cursor + len(part)
+                destination[cursor:end] = part
+                cursor = end
+            else:
+                if not isinstance(part,IndexedObservationRow):
+                    pos, values = _PackedArenaObservations.compact_row(part)
+                    if not np.isfinite(values).all():
+                        raise ValueError("Nonfinite arena observation.")
+                    part = IndexedObservationRow(pos,values)
+                part.copy_into(destination[cursor])
+                cursor += 1
+        if cursor != len(destination):
+            raise ValueError("Incomplete dense inference observation batch.")
+
+    def copy_dense_into(self, mappings, destination):
+        if destination.shape != (len(self),OBSERVATION_WIDTH) or destination.dtype != np.float32:
+            raise ValueError("Invalid dense inference observation destination.")
+        self._copy_observation_parts(self.observation_parts(mappings,set()),destination)
+
     def resolve(self, mappings, *, structured, action_spec=None):
         from bees_mlagents_structured_policy import CompactInferenceObservations, CompactLocalDecisions
         from mlagents_envs.base_env import DecisionSteps
@@ -839,23 +865,8 @@ class MappedLocalDecisions:
             # Frozen ONNX requires the original dense ABI, but not a
             # temporary dense allocation for every compact observation.
             # Decode directly into the single final input batch.
-            from bees_lightweight_unity_communicator import _PackedArenaObservations
             dense = np.empty((len(self),OBSERVATION_WIDTH),dtype=np.float32)
-            cursor = 0
-            for part in parts:
-                if part.ndim == 2:
-                    end = cursor + len(part)
-                    dense[cursor:end] = part
-                    cursor = end
-                else:
-                    if isinstance(part,IndexedObservationRow):
-                        part.copy_into(dense[cursor])
-                    else:
-                        dense[cursor] = _PackedArenaObservations.from_rows(
-                            (("compact",part),)).unpack()[0][0]
-                    cursor += 1
-            if cursor != len(self):
-                raise ValueError("Incomplete dense inference observation batch.")
+            self._copy_observation_parts(parts,dense)
             return DecisionSteps(obs=[dense],reward=reward,agent_id=agent_id,
                 action_mask=mask,group_id=group_id,group_reward=group_reward)
         if any(part.ndim==1 for part in parts):
