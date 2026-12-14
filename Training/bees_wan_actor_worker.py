@@ -2751,7 +2751,8 @@ def run_local_inference_owner(directory: Path) -> int:
             # Validate the contiguous output once, before publishing any
             # early marker. Per-arena publication still checks boundary
             # ownership; it need not re-scan the same numerical rows.
-            validated = (isinstance(output,tuple) and output[0]=="action-rows"
+            validated = (on_cpu_lane and isinstance(output,tuple)
+                         and output[:3]==("action-rows",11,11)
                          and output[3].dtype==np.float32)
             if validated and not np.isfinite(output[3][:count,:33]).all():
                 raise RuntimeError("Nonfinite packed arena actions.")
@@ -3557,9 +3558,12 @@ def run_local_inference_owner(directory: Path) -> int:
                 identities_dirty = False
             items = [first]
             first_key = first[1][1] if first[1][0]=="infer" else None
-            first_identity = batch_identities.get(first_key, first_key)
             wave_agents = len(first[1][2]) if first_key is not None else 0
-            cohort_agents = {first_identity: wave_agents} if first_key is not None else {}
+            # Only the single-credit borrower needs a per-policy stop
+            # threshold. Dedicated owners admit a bounded population
+            # across all keys and split it into batches in queue_cohorts.
+            cohort_agents = ({batch_identities.get(first_key,first_key):wave_agents}
+                             if overflow and first_key is not None else {})
             largest_cohort = wave_agents
             # Gather across independently identified policies. Do not stop
             # merely because the first policy is sparse. An idle GPU drains
@@ -3587,12 +3591,13 @@ def run_local_inference_owner(directory: Path) -> int:
                     items.append(item)
                     rows = len(item[1][2])
                     wave_agents += rows
-                    identity = batch_identities.get(item[1][1],item[1][1])
-                    cohort_agents[identity] = cohort_agents.get(identity,0)+rows
-                    largest_cohort = max(largest_cohort,cohort_agents[identity])
-                    # A full cohort can launch promptly if no other
-                    # requests are ready. Never hold it to fill other roles.
-                    if largest_cohort>=target_agents and pending_empty():
+                    if overflow:
+                        identity = batch_identities.get(item[1][1],item[1][1])
+                        cohort_agents[identity] = cohort_agents.get(identity,0)+rows
+                        largest_cohort = max(largest_cohort,cohort_agents[identity])
+                    # No waiting for additional requests: the next
+                    # iteration either consumes a queued cohort or ends.
+                    if pending_empty():
                         break
                 except queue.Empty:
                     break
@@ -3607,7 +3612,25 @@ def run_local_inference_owner(directory: Path) -> int:
                     if command=="infer" and isinstance(result,AsyncReply):
                         queue_wait_seconds+=time.perf_counter()-result.queued_at
                         queue_wait_samples+=1
-                    if command == "snapshot-ready":
+                    if command == "infer":
+                        _, key, steps, ids = message
+                        if references.get(owner, {}).get(key[1]) != key or key not in policies:
+                            raise RuntimeError("Inference request does not own that exact policy version.")
+                        if len(steps) != len(ids) or not len(steps):
+                            raise RuntimeError("Invalid shared inference batch.")
+                        if windows_mapping_pool is not None:
+                            from bees_arena_shared_actions import MappedLocalDecisions, NAME
+                            names = {target[0] for target in getattr(steps,"_bees_shared_action_targets",())}
+                            names.update(target[0] for target in getattr(steps,"_bees_early_action_targets",()))
+                            if isinstance(steps,MappedLocalDecisions):
+                                names.update(source[0] for source in steps.sources)
+                            if any(not isinstance(name,str) or NAME.fullmatch(name) is None
+                                   or mapping_owners.get(name,owner) is not owner for name in names):
+                                raise RuntimeError("Invalid shared mapping owner.")
+                            mapping_owners.update((name,owner) for name in names)
+                        grouped.setdefault(key, []).append((steps, ids, result))
+                        grouped_keys.add(key)
+                    elif command == "snapshot-ready":
                         _, identity, status, payload, error, seconds = message
                         waiters = snapshot_waiters.pop(identity, ())
                         total_snapshot_fetch_seconds += seconds
@@ -3858,24 +3881,6 @@ def run_local_inference_owner(directory: Path) -> int:
                         references.get(owner, {}).pop(behavior, None)
                         collect_unused()
                         respond(result)
-                    elif command == "infer":
-                        _, key, steps, ids = message
-                        if references.get(owner, {}).get(key[1]) != key or key not in policies:
-                            raise RuntimeError("Inference request does not own that exact policy version.")
-                        if len(steps) != len(ids) or not len(steps):
-                            raise RuntimeError("Invalid shared inference batch.")
-                        if windows_mapping_pool is not None:
-                            from bees_arena_shared_actions import MappedLocalDecisions, NAME
-                            names = {target[0] for target in getattr(steps,"_bees_shared_action_targets",())}
-                            names.update(target[0] for target in getattr(steps,"_bees_early_action_targets",()))
-                            if isinstance(steps,MappedLocalDecisions):
-                                names.update(source[0] for source in steps.sources)
-                            if any(not isinstance(name,str) or NAME.fullmatch(name) is None
-                                   or mapping_owners.get(name,owner) is not owner for name in names):
-                                raise RuntimeError("Invalid shared mapping owner.")
-                            mapping_owners.update((name,owner) for name in names)
-                        grouped.setdefault(key, []).append((steps, ids, result))
-                        grouped_keys.add(key)
                     else:
                         raise RuntimeError("Unknown local inference operation.")
                 except Exception as exc:
