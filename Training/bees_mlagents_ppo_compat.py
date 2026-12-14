@@ -3229,6 +3229,9 @@ def _build_poca_update_tensor_cache(optimizer, buffer):
         # The fallback tensorizes only one minibatch at a time. Keep the
         # source rows intact instead of allocating a full update-sized focal
         # observation tensor that would consume the reserved RAM.
+        _POCA_UPDATE_CACHE_STATE.cache_fallback_reason = (
+            "focal_observations_exceed_ram_headroom"
+        )
         return None
     groupmate_counts = _poca_groupmate_counts(policy, buffer, size)
     if groupmate_counts is None:
@@ -7451,6 +7454,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         _POCA_TIMING_STATE.timing_samples = {} if diagnostics_enabled else None
         _POCA_TIMING_STATE.cuda_events = [] if diagnostics_enabled else None
         _POCA_TIMING_STATE.last_update_execution_metrics = None
+        _POCA_UPDATE_CACHE_STATE.cache_fallback_reason = None
         _POCA_TIMING_STATE.graph_warmups = 0
         _POCA_TIMING_STATE.graph_captures = 0
         _POCA_TIMING_STATE.graph_replays = 0
@@ -8103,6 +8107,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         }
         _POCA_TIMING_STATE.last_update_execution_metrics.update({
             "completed_minibatches": int(completed_minibatches),
+            "tensor_cache_fallback_reason": getattr(
+                _POCA_UPDATE_CACHE_STATE, "cache_fallback_reason", None,
+            ),
             # These are actual completed update observations, not guessed
             # GPU utilization or hypothetical speedup multipliers.
             "update_wall_seconds": float(update_seconds),

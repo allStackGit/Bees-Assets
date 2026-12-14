@@ -2160,6 +2160,7 @@ def main():
         for name in (
             "completed_minibatches", "update_wall_seconds",
             "minibatches_per_wall_second",
+            "tensor_cache_fallback_reason",
             "cpu_prepare_workers", "cpu_prepare_affinity_cpus",
             "cpu_prepare_torch_threads", "cpu_prepare_cpu_budget",
             "cpu_prepare_mode", "tensor_cache_storage",
