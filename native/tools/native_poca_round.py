@@ -31,6 +31,17 @@ class NativePocaOptimizerConfig:
     behavioral_cloning: None = None
 
 
+@dataclass(frozen=True, slots=True)
+class NativePocaSettings:
+    """Validated values the native capture learner needs from its YAML config."""
+
+    max_steps: int
+    time_horizon: int
+    hyperparameters: NativePocaHyperparameters
+    reward_signals: object
+    network_settings: object
+
+
 class NativePocaRound:
     """Own the batch, policy, and optimizer state used by a native training round."""
 
