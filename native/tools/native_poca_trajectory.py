@@ -94,7 +94,7 @@ class NativePocaTrajectory:
         return self._step_count
 
     def release_step_storage(self) -> None:
-        """Drop per-step wrappers after their rows have entered an AgentBuffer."""
+        """Drop per-step wrappers after their rows have entered the POCA buffer."""
         if not self.steps:
             return
         if self._done_reached is None:
@@ -124,20 +124,20 @@ class NativePocaTrajectory:
             return self._interrupted
         return self.steps[-1].interrupted
 
-    def to_agentbuffer(self):
-        """Write the pinned ML-Agents v26 POCA row contract into its buffer."""
+    def to_poca_buffer(self):
+        """Write the native learner's POCA row contract into its buffer."""
         import numpy as np
         from mlagents.trainers.buffer import (
-            AgentBuffer,
             BufferKey,
             ObservationKeyPrefix,
         )
+        from bees_native_poca_buffer import NativePocaBuffer
 
         if not self.steps:
             raise ValueError("native POCA trajectory must contain at least one step")
         has_memory = self.steps[0].memory is not None
 
-        buffer = AgentBuffer()
+        buffer = NativePocaBuffer()
         # The native capture ABI has one flattened vector observation. Keep
         # that vector directly on each row instead of wrapping it in a
         # one-element list for the lifetime of every trajectory.
@@ -256,7 +256,7 @@ class NativePocaTrajectory:
 
             if experience.action_mask is not None:
                 # The capture reader caches the flattened immutable int64
-                # mask by its source action state. AgentBuffer retains the
+                # mask by its source action state. The POCA field retains the
                 # array, so each decision row can share that cached storage.
                 action_mask_field.append(experience.action_mask, padding_value=1)
             else:

@@ -1897,9 +1897,9 @@ class _ConcatenatedAgentBufferField:
 def _merge_agent_buffers(buffers):
     """Expose one read-only batch view over per-trajectory buffer fields."""
 
-    from mlagents.trainers.buffer import AgentBuffer
+    from bees_native_poca_buffer import NativePocaBuffer
 
-    merged = AgentBuffer()
+    merged = NativePocaBuffer()
     keys = dict.fromkeys(key for buffer in buffers for key in buffer)
     for key in keys:
         fields = [buffer[key] for buffer in buffers if key in buffer]
@@ -1908,9 +1908,9 @@ def _merge_agent_buffers(buffers):
 
 
 def _build_poca_next_observation_buffer(trajectories, n_obs):
-    """Represent one bootstrap observation per trajectory as an AgentBuffer."""
+    """Represent bootstrap rows with the native learner's buffer."""
 
-    from mlagents.trainers.buffer import AgentBuffer
+    from bees_native_poca_buffer import NativePocaBuffer
     from mlagents.trainers.trajectory import GroupObsUtil, ObsUtil
 
     if n_obs != 1:
@@ -1918,7 +1918,7 @@ def _build_poca_next_observation_buffer(trajectories, n_obs):
             "native POCA trajectories require one flattened observation field"
         )
 
-    buffer = AgentBuffer()
+    buffer = NativePocaBuffer()
     for trajectory in trajectories:
         buffer[ObsUtil.get_name_at(0)].append(trajectory.next_obs)
         buffer[GroupObsUtil.get_name_at(0)].append(
@@ -2411,8 +2411,8 @@ def _process_poca_trajectory_batch(trainer, trajectories):
     """Process multiple short feed-forward trajectories with shared critic passes."""
 
     prepare_started = time.perf_counter()
-    with learner_stage("trajectory.to_agentbuffer"):
-        buffers = [trajectory.to_agentbuffer() for trajectory in trajectories]
+    with learner_stage("trajectory.to_poca_buffer"):
+        buffers = [trajectory.to_poca_buffer() for trajectory in trajectories]
         for trajectory in trajectories:
             trajectory.release_step_storage()
     materialize_seconds = time.perf_counter() - prepare_started
@@ -6929,9 +6929,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 queried = True
                 # Empty bookkeeping trajectories are handled by ML-Agents'
                 # original trajectory path during drain. They have no rows
-                # to materialize, and NativePocaTrajectory.to_agentbuffer()
+                # to materialize, and NativePocaTrajectory.to_poca_buffer()
                 # correctly rejects an empty experience sequence.
-                buffer = trajectory.to_agentbuffer() if trajectory.step_count else None
+                buffer = trajectory.to_poca_buffer() if trajectory.step_count else None
                 if buffer is not None and getattr(
                     trainer.optimizer, "_bees_factorized_poca", False
                 ):

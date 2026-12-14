@@ -19,7 +19,7 @@ class NativePocaRound:
         self, behavior_name, trainer_settings, seed, update_policy,
         optimizer_type,
     ):
-        from mlagents.trainers.buffer import AgentBuffer
+        from bees_native_poca_buffer import NativePocaBuffer
 
         self.brain_name = behavior_name
         self.trainer_settings = trainer_settings
@@ -28,7 +28,7 @@ class NativePocaRound:
         self.is_training = True
         self.policy = None
         self.optimizer = None
-        self.update_buffer = AgentBuffer()
+        self.update_buffer = NativePocaBuffer()
         self.collected_rewards = {"environment": defaultdict(float)}
         self.collected_group_rewards = defaultdict(float)
         self.cumulative_returns_since_policy_update = []
