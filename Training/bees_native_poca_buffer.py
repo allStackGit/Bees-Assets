@@ -739,10 +739,25 @@ class NativePocaBuffer(MutableMapping):
         return field
 
     def __setitem__(self, key, value):
-        if (self._capacity is not None and
-                len(value) > self._capacity):
+        if self._capacity is None:
+            self._fields[key] = value
+            return
+        if len(value) > self._capacity:
             raise OverflowError("native POCA update buffer capacity exceeded")
-        self._fields[key] = value
+        padding_value = getattr(value, "padding_value", 0.0)
+        if len(value) and _large_numeric_row(value[0]) is not None:
+            bounded = NativePocaSegmentedField(
+                padding_value=padding_value,
+                capacity=self._capacity,
+                compact_large_numeric_rows=True,
+            )
+            bounded.add_segment(value)
+        else:
+            bounded = NativePocaPreallocatedField(
+                self._capacity, padding_value=padding_value,
+            )
+            bounded.extend(value)
+        self._fields[key] = bounded
 
     def __delitem__(self, key):
         del self._fields[key]
