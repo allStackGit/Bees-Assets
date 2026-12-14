@@ -547,6 +547,34 @@ class NativePocaSegmentedField:
         for field in self._fields:
             yield from field
 
+    def copy_rows_to(self, destination):
+        """Copy rows into a dense array, bulk-copying already packed segments."""
+        import numpy as np
+
+        if (not isinstance(destination, np.ndarray) or destination.ndim == 0 or
+                destination.shape[0] != self._length):
+            raise ValueError("native POCA row destination has the wrong length")
+        row_index = 0
+        row_shape = destination.shape[1:]
+        for field in self._fields:
+            end = row_index + len(field)
+            if isinstance(field, np.ndarray) and field.shape == (
+                    len(field), *row_shape):
+                destination[row_index:end] = field
+                row_index = end
+                continue
+            for row in field:
+                values = row if isinstance(row, np.ndarray) else np.asarray(
+                    row, dtype=destination.dtype,
+                )
+                if values.shape != row_shape:
+                    raise ValueError(
+                        f"invalid native POCA row shape at {row_index}: "
+                        f"expected {row_shape}, got {values.shape}"
+                    )
+                destination[row_index] = values
+                row_index += 1
+
     def __getitem__(self, index):
         import bisect
 

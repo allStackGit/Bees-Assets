@@ -2661,30 +2661,42 @@ def _poca_bounded_observation_tensor(field, observation_shape):
         observations = np.empty((rows, *shape), dtype=np.float32)
 
     with learner_stage("ppo.observations.copy"):
-        for start in range(0, rows, POCA_OBSERVATION_COPY_CHUNK_ROWS):
-            stop = min(rows, start + POCA_OBSERVATION_COPY_CHUNK_ROWS)
+        copy_rows = getattr(field, "copy_rows_to", None)
+        if callable(copy_rows):
             started = time.perf_counter()
-            for row_index in range(start, stop):
-                row = field[row_index]
-                # AgentBufferField entries are already ndarrays. In particular,
-                # avoid np.asarray() over the list of multiple array entries.
-                if isinstance(row, np.ndarray):
-                    values = row
-                else:
-                    values = np.asarray(row, dtype=np.float32)
-                if values.shape != shape:
-                    raise ValueError(
-                        f"invalid PPO observation shape at row {row_index}: "
-                        f"expected {shape}, got {values.shape}"
-                    )
-                observations[row_index] = values
+            copy_rows(observations)
             seconds = time.perf_counter() - started
             if seconds >= 1.0:
                 print(
                     "[Bees PPO observation copy] "
-                    f"rows={start}:{stop}/{rows} seconds={seconds:.3f}",
+                    f"rows=0:{rows}/{rows} seconds={seconds:.3f}",
                     flush=True,
                 )
+        else:
+            for start in range(0, rows, POCA_OBSERVATION_COPY_CHUNK_ROWS):
+                stop = min(rows, start + POCA_OBSERVATION_COPY_CHUNK_ROWS)
+                started = time.perf_counter()
+                for row_index in range(start, stop):
+                    row = field[row_index]
+                    # AgentBufferField entries are already ndarrays. In particular,
+                    # avoid np.asarray() over the list of multiple array entries.
+                    if isinstance(row, np.ndarray):
+                        values = row
+                    else:
+                        values = np.asarray(row, dtype=np.float32)
+                    if values.shape != shape:
+                        raise ValueError(
+                            f"invalid PPO observation shape at row {row_index}: "
+                            f"expected {shape}, got {values.shape}"
+                        )
+                    observations[row_index] = values
+                seconds = time.perf_counter() - started
+                if seconds >= 1.0:
+                    print(
+                        "[Bees PPO observation copy] "
+                        f"rows={start}:{stop}/{rows} seconds={seconds:.3f}",
+                        flush=True,
+                    )
 
     # The contiguous NumPy allocation is retained by the CPU tensor. No
     # additional full-buffer conversion/copy is needed here.
