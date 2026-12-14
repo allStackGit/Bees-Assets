@@ -506,6 +506,10 @@ impl<E> Default for ParallelWindow<E> {
     }
 }
 
+type WindowWorkerOutcome<E> = std::thread::Result<(
+    ParallelWindow<E>, usize, Duration,
+)>;
+
 /// The completed physics phase after one model inference batch. Worker
 /// errors identify their actual world index; parallel execution does not
 /// pretend its successful worlds form a serial prefix.
@@ -558,6 +562,8 @@ pub struct Simulation<S, R: GameRules<S>> {
     /// persist across windows even when Rayon's physical thread changes.
     /// Model-batched inference retains its own separate action buffers.
     window_action_buffers: Vec<Vec<Decision>>,
+    /// Reuse the outer worker-result allocation across rollout windows.
+    window_worker_outcomes: Vec<WindowWorkerOutcome<R::Error>>,
     // Temporary merge rows are reused across model-batched fixed ticks.
     // Nothing from this aggregation belongs to a gameplay checkpoint.
     physics_worker_aggregates: Vec<(Measurements, usize, Duration)>,
@@ -582,6 +588,7 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
             measurements: Measurements::default(),
             physics_pool: None,
             window_action_buffers: Vec::new(),
+            window_worker_outcomes: Vec::new(),
             physics_worker_aggregates: Vec::new(),
             physics_worker_outcomes: Vec::new(),
         })
@@ -669,6 +676,7 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
         // pre-restore actions or be mistaken for persisted game ownership.
         self.physics_pool = None;
         self.window_action_buffers.clear();
+        self.window_worker_outcomes.clear();
         self.physics_worker_aggregates.clear();
         self.physics_worker_outcomes.clear();
         Ok(())
@@ -747,6 +755,7 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
         self.measurements = cumulative;
         self.physics_pool = None;
         self.window_action_buffers.clear();
+        self.window_worker_outcomes.clear();
         self.physics_worker_aggregates.clear();
         self.physics_worker_outcomes.clear();
     }
@@ -1195,7 +1204,9 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
         // Split field borrows before either Rayon closure: the physical
         // worlds and reusable action storage have disjoint owners.
         let action_buffers = &mut self.window_action_buffers[..workers];
-        let outcomes = if dynamic_claims {
+        let outcome_buffer = &mut self.window_worker_outcomes;
+        outcome_buffer.clear();
+        if dynamic_claims {
             let pending = Mutex::new(self.worlds.iter_mut());
             let work = |decisions: &mut Vec<Decision>| {
                 let worker_started = Instant::now();
@@ -1221,7 +1232,7 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
             pool.install(|| action_buffers.par_iter_mut().map(|decisions| {
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
                         work(decisions)))
-                }).collect::<Vec<_>>())
+                }).collect_into_vec(outcome_buffer))
         } else {
             // Disjoint, near-equal contiguous partitions use the existing
             // pool instead of starting up to (workers-1) OS threads on EVERY
@@ -1250,11 +1261,11 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
                         );
                         (report, assigned, worker_started.elapsed())
                     }))
-                }).collect::<Vec<_>>())
-        };
+                }).collect_into_vec(outcome_buffer))
+        }
 
         let mut panicked = false;
-        for outcome in outcomes {
+        for outcome in self.window_worker_outcomes.drain(..) {
             match outcome {
                 Ok((part, assigned, worker_elapsed)) => {
                     result.worker_loads.push(ParallelWorkerMeasurements::from_report(
