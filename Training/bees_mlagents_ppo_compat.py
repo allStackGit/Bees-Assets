@@ -2826,6 +2826,11 @@ def _build_poca_group_obs_cache(
             available_ram - POCA_CACHE_MIN_RAM_RESERVE_BYTES,
         )
         packed_limit = min(packed_limit, ram_headroom)
+    else:
+        # A fixed multi-gigabyte ceiling is not a useful safety bound when
+        # the host/container limit itself is unknown. Keep the source rows
+        # ragged and let the learner materialize only its active minibatch.
+        packed_limit = 0
 
     # The active Bees contract has one fixed vector observation.  In the stock
     # critic path, exploit exact repetition across focal/group rows before
@@ -3347,7 +3352,10 @@ def _build_poca_update_tensor_cache(optimizer, buffer):
         cache_fits = observation_bytes < ram_headroom
         group_cache_budget = max(0, ram_headroom - observation_bytes)
     else:
-        cache_fits = True
+        # The full-update focal tensor duplicates the source observations.
+        # If neither the host nor its container reports headroom, retain the
+        # bounded minibatch path instead of guessing that this copy fits.
+        cache_fits = False
     if (torch.distributed.is_available() and
             torch.distributed.is_initialized()):
         # Every distributed rank must choose the same optimizer path. One
@@ -3370,6 +3378,8 @@ def _build_poca_update_tensor_cache(optimizer, buffer):
         # source rows intact instead of allocating a full update-sized focal
         # observation tensor that would consume the reserved RAM.
         _POCA_UPDATE_CACHE_STATE.cache_fallback_reason = (
+            "memory_headroom_unavailable"
+            if available_ram is None else
             "focal_observations_exceed_ram_headroom"
         )
         return None
