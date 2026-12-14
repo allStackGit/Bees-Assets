@@ -9343,6 +9343,9 @@ def install_inactive_continuous_action_masking(
     def initialize_native_poca_optimizer(self, policy, optimizer_config):
         """Build only the learner state used by the native capture runtime."""
         from mlagents.torch_utils import default_device, torch
+        from mlagents.trainers.torch_entities.components.reward_providers import (
+            ExtrinsicRewardProvider, create_reward_provider,
+        )
 
         if optimizer_config.behavioral_cloning is not None:
             raise ValueError("native POCA does not support behavioral cloning")
@@ -9361,7 +9364,13 @@ def install_inactive_continuous_action_masking(
         self.value_memory_dict = {}
         self.baseline_memory_dict = {}
         self.reward_signals = {}
-        self.create_reward_signals(settings.reward_signals)
+        for signal, signal_settings in settings.reward_signals.items():
+            provider = create_reward_provider(
+                signal, policy.behavior_spec, signal_settings,
+            )
+            if isinstance(provider, ExtrinsicRewardProvider):
+                provider.add_groupmate_rewards = True
+            self.reward_signals[signal.value] = provider
         self.stream_names = list(self.reward_signals)
         self._critic = TorchPOCAOptimizer.POCAValueNetwork(
             self.stream_names,
@@ -9397,13 +9406,34 @@ def install_inactive_continuous_action_masking(
             "Losses/Policy Loss": "policy_loss",
         }
 
+    def native_optimizer_get_modules(self):
+        modules = {
+            "Optimizer:adam": self.optimizer,
+            "Optimizer:critic": self._critic,
+        }
+        for provider in self.reward_signals.values():
+            modules.update(provider.get_modules())
+        return modules
+
+    def native_optimizer_update_reward_signals(self, batch):
+        update_stats = {}
+        for provider in self.reward_signals.values():
+            update_stats.update(provider.update(batch))
+        return update_stats
+
+    def native_optimizer_critic(self):
+        return self._critic
+
     _NATIVE_POCA_OPTIMIZER_TYPE = type(
         "NativePocaOptimizer",
-        (TorchPOCAOptimizer,),
+        (),
         {
             "__module__": __name__,
             "__init__": initialize_native_poca_optimizer,
             "update": masked_poca_update,
+            "get_modules": native_optimizer_get_modules,
+            "update_reward_signals": native_optimizer_update_reward_signals,
+            "critic": property(native_optimizer_critic),
         },
     )
     if trainer_hooks:
