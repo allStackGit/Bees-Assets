@@ -207,9 +207,28 @@ class NativePocaPreallocatedField:
         return self.__array__()
 
     def padded_to_batch(self, pad_value=0, dtype=None):
-        return self._copy_field(self).padded_to_batch(
-            pad_value=pad_value, dtype=dtype,
-        )
+        import numpy as np
+
+        dtype = dtype or np.float32
+        if self and not isinstance(self[0], list):
+            return np.asanyarray(self, dtype=dtype)
+        shape = next((entry[0].shape for entry in self if entry), None)
+        if shape is None:
+            return []
+
+        max_sequences = max(map(len, self), default=0)
+        batches = []
+        for sequence in range(max_sequences):
+            batch = np.full(
+                (self._length, *shape),
+                pad_value,
+                dtype=dtype,
+            )
+            for row, entry in enumerate(self):
+                if sequence < len(entry):
+                    batch[row] = entry[sequence]
+            batches.append(batch)
+        return batches
 
     def get_batch(self, batch_size=None, training_length=1, sequential=True):
         return self._copy_field(self).get_batch(
