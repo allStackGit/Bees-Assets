@@ -1833,6 +1833,11 @@ def main():
     from bees_mlagents_ppo_compat import install_value_estimate_key_fix
     install_value_estimate_key_fix()
     set_torch_config(TorchSettings(device=str(device)))
+    # Importing ML-Agents initializes its own CPU thread default after the
+    # command-line pool was applied. Restore the caller's explicit lease
+    # budget after that initialization and before constructing the learner.
+    if args.torch_threads is not None:
+        torch.set_num_threads(args.torch_threads)
     # Every native CUDA/ROCm PPO minibatch previously forced multiple
     # GPU-to-CPU scalar synchronizations for diagnostic losses and
     # centralized-critic normalization. Delay detached statistics until
