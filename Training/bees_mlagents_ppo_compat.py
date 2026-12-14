@@ -7895,7 +7895,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
 
                 for offset_index, i in enumerate(offsets):
                     completed_minibatches += 1
-                    minibatch_started = time.perf_counter()
+                    minibatch_started = (
+                        time.perf_counter() if diagnostics_enabled else None
+                    )
                     if tensor_cache is None:
                         minibatch = update_buffer.make_indexed_mini_batch(
                             epoch_order[i : i + current_batch_size]
@@ -8022,7 +8024,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                                 flush=True,
                             )
 
-                    reward_started = time.perf_counter()
+                    reward_started = (
+                        time.perf_counter() if diagnostics_enabled else None
+                    )
                     if tensor_cache is None:
                         reward_stats = self.optimizer.update_reward_signals(
                             minibatch
@@ -8032,15 +8036,17 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                         # update() is a no-op. Non-extrinsic providers use the
                         # stock AgentBuffer path above.
                         reward_stats = {}
-                    _poca_record_timing(
-                        "reward_signals",
-                        time.perf_counter() - reward_started,
-                    )
+                    if reward_started is not None:
+                        _poca_record_timing(
+                            "reward_signals",
+                            time.perf_counter() - reward_started,
+                        )
                     update_stats.update(reward_stats)
-                    _poca_record_timing(
-                        "minibatch_total",
-                        time.perf_counter() - minibatch_started,
-                    )
+                    if minibatch_started is not None:
+                        _poca_record_timing(
+                            "minibatch_total",
+                            time.perf_counter() - minibatch_started,
+                        )
                     for stat_name, value in update_stats.items():
                         batch_update_stats[stat_name].append(value)
                     if operator_profiler is not None:
