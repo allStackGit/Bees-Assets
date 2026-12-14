@@ -1163,7 +1163,10 @@ def _dynamic_trajectories(
     prefixes = {team: events.prefix() for team, events in rewards.items()}
     decision_observations = defaultdict(list)
     decision_observation_base = {}
-    decision_ticks = defaultdict(list)
+    # One uint64 per decision is sufficient for the capture ABI. A Python
+    # list of boxed integers costs several times more and grows with each
+    # long-lived dynamic controller in a large Queen/reinforcement episode.
+    decision_ticks = defaultdict(lambda: array("Q"))
     for tick, frame in frames:
         for agent, row in frame.items():
             _record_training_row(agent, row, learning_agents, measurements)
