@@ -2863,21 +2863,24 @@ def run_local_inference_owner(directory: Path) -> int:
     target_agents = 32 if overflow else 128
     wave_target = target_agents if overflow else target_agents*len(graph_cache.streams)
     work=collections.deque()
+    work_requests=work_agents=0
     preparing={}
     ready=collections.deque()
     next_forced_capture=0.0
 
     def work_population():
-        return (sum(len(group) for _,group in work),
-                sum(len(steps) for _,group in work for steps,_,_ in group))
+        return work_requests,work_agents
 
     def queue_cohorts(execution):
         # Only not-yet-prepared work can grow. Never mutate an input
         # plan, a submitted graph, or the ordering of a policy's requests.
         # Independent keys retain their original round-robin ordering.
+        nonlocal work_requests,work_agents
         chunks=[]
         appended_requests=appended_agents=0
         for key,group in execution.items():
+            work_requests+=len(group)
+            work_agents+=sum(len(steps) for steps,_,_ in group)
             parts=[]
             current=[]
             rows=0
@@ -2922,7 +2925,7 @@ def run_local_inference_owner(directory: Path) -> int:
                 len(preparing)+len(ready)<preparation_width+ready_credit)
 
     def dispatch_once(*, prepare=True):
-        nonlocal next_forced_capture
+        nonlocal next_forced_capture,work_requests,work_agents
         while retire_wave():
             pass
         graph_cache.finish_timings()
@@ -3004,14 +3007,18 @@ def run_local_inference_owner(directory: Path) -> int:
                 next_forced_capture=time.monotonic()+1.0
             while retire_wave():
                 pass
+        if not prepare or not work or capture_waiting or not preparation_available():
+            return capture_waiting
         used_slots={item[6] for item in active.values()}
         used_slots.update(item[2] for item in preparing.values())
         used_slots.update(item[2] for item in ready)
-        while prepare and work and not capture_waiting and preparation_available():
+        while work and preparation_available():
             slot=next((i for i in range(len(input_slots)) if i not in used_slots),None)
             if slot is None:
                 break
             key,group=work.popleft()
+            work_requests-=len(group)
+            work_agents-=sum(len(steps) for steps,_,_ in group)
             if overflow and not active and not preparing and not ready and not work:
                 # Keep the single-credit borrower inline. The primary
                 # must remain available for arrivals and completion dispatch
@@ -3220,6 +3227,7 @@ def run_local_inference_owner(directory: Path) -> int:
             first_identity = batch_identities.get(first_key, first_key)
             wave_agents = len(first[1][2]) if first_key is not None else 0
             cohort_agents = {first_identity: wave_agents} if first_key is not None else {}
+            largest_cohort = wave_agents
             # Gather across independently identified policies. Do not stop
             # merely because the first policy is sparse. An idle GPU drains
             # the ready queue immediately; a busy GPU can gather during the
@@ -3237,7 +3245,7 @@ def run_local_inference_owner(directory: Path) -> int:
             # all credits are busy their completion wait already batches.
             while (first_key is not None and queued_requests+len(items)<64
                     and queued_agents+wave_agents<wave_target
-                    and (not overflow or max(cohort_agents.values())<target_agents)):
+                    and (not overflow or largest_cohort<target_agents)):
                 try:
                     item = take_pending()
                     if item[1][0]!="infer":
@@ -3248,9 +3256,10 @@ def run_local_inference_owner(directory: Path) -> int:
                     wave_agents += rows
                     identity = batch_identities.get(item[1][1],item[1][1])
                     cohort_agents[identity] = cohort_agents.get(identity,0)+rows
+                    largest_cohort = max(largest_cohort,cohort_agents[identity])
                     # A full cohort can launch promptly if no other
                     # requests are ready. Never hold it to fill other roles.
-                    if max(cohort_agents.values())>=target_agents and pending_empty():
+                    if largest_cohort>=target_agents and pending_empty():
                         break
                 except queue.Empty:
                     break
@@ -3606,6 +3615,7 @@ class _RolloutStageProfiler:
     STAGES = (
         "unity_get_steps", "unity_wait_first", "policy_inference",
         "policy_inference_prepare", "policy_forward", "policy_inference_async_latency",
+        "historical_policy_inference",
         "action_prepare_dispatch_worker", "upload_only_collector_wait",
         "sampled_upload_blocked_ready_worker_wait", "sampled_inference_pending_worker_wait",
         "trajectory_processing", "trajectory_collection",
@@ -7366,7 +7376,14 @@ class ActorSession:
             else:
                 if self._local_inference is not None:
                     self._local_inference.request("unregister", behavior)
-                policy = _build_frozen_onnx_policy(template, path, provider)
+                identity = (payload["model_sha256"], provider or "CPUExecutionProvider")
+                previous = self.manager.policies.get(behavior)
+                if getattr(previous, "_bees_frozen_identity", None) == identity:
+                    policy = previous
+                else:
+                    policy = _build_frozen_onnx_policy(template, path, provider)
+                    # _write_onnx already verified the immutable model digest.
+                    policy._bees_frozen_identity = identity
         else:
             raise RuntimeError(f"Unsupported WAN policy kind {kind!r}")
         self.manager.set_policy(behavior, policy)

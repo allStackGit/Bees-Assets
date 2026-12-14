@@ -344,7 +344,11 @@ def _build_frozen_onnx_policy(
 
     from bees_continual_evaluate import OnnxPolicy
 
-    engine = OnnxPolicy(model_path, provider=provider)
+    # Historical opponents execute small deterministic batches alongside
+    # independently scheduled Unity arenas. Let the collector own CPU
+    # parallelism instead of creating a default host-wide ORT pool per role.
+    engine = OnnxPolicy(model_path, provider=provider,
+                        cpu_threads=1 if provider in (None, "CPUExecutionProvider") else None)
     # ML-Agents 1.1.0 exports recurrent_in even for feed-forward policies; the
     # zero-width memory tensor is a placeholder, not recurrent state. Only a
     # positive exported memory size makes the frozen ONNX policy recurrent.

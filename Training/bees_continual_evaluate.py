@@ -562,7 +562,8 @@ def _create_result_channel() -> Any:
 class OnnxPolicy:
     """Small deterministic ONNX inference adapter for one immutable ML-Agents policy."""
 
-    def __init__(self, model_path: os.PathLike[str] | str, *, provider: Optional[str] = None) -> None:
+    def __init__(self, model_path: os.PathLike[str] | str, *, provider: Optional[str] = None,
+                 cpu_threads: Optional[int] = None) -> None:
         self.path = Path(model_path).expanduser().resolve()
         if not self.path.is_file():
             raise EvaluationError(f"ONNX policy does not exist: {self.path}")
@@ -578,14 +579,19 @@ class OnnxPolicy:
         try:
             # The Hub's concurrent CPU evaluator shares the learner's
             # supervised CPU lease. Leave standalone evaluation unchanged.
-            thread_limit = os.environ.get("BEES_HUB_EVAL_THREADS")
-            if thread_limit:
+            thread_limit = cpu_threads if cpu_threads is not None else os.environ.get("BEES_HUB_EVAL_THREADS")
+            if thread_limit is not None and thread_limit != "":
                 count = int(thread_limit)
                 if not 1 <= count <= 64:
-                    raise ValueError("Invalid Hub evaluator CPU thread limit.")
+                    raise ValueError("Invalid ONNX CPU thread limit.")
                 options = ort.SessionOptions()
                 options.intra_op_num_threads = count
                 options.inter_op_num_threads = 1
+                if cpu_threads is not None:
+                    # Historical actors share their collector's CPU lease.
+                    # Do not retain spinning ORT pools between small batches.
+                    options.add_session_config_entry("session.intra_op.allow_spinning", "0")
+                    options.add_session_config_entry("session.inter_op.allow_spinning", "0")
                 self.session = ort.InferenceSession(
                     str(self.path), sess_options=options, providers=providers
                 )
@@ -703,7 +709,8 @@ class OnnxPolicy:
         if agent_count == 0:
             return ActionTuple()
 
-        agent_ids = [int(value) for value in decision_steps.agent_id]
+        # Feed-forward policies have no per-agent recurrent state to look up.
+        agent_ids = [int(value) for value in decision_steps.agent_id] if self.memory_size > 0 else ()
         inputs: Dict[str, np.ndarray] = {}
         for name, observation in zip(self.obs_names, decision_steps.obs):
             inputs[name] = np.asarray(observation, dtype=np.float32)

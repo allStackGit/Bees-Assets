@@ -1276,11 +1276,18 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                 continue
             policy = self.policies[name]
             identity = getattr(policy, "_bees_direct_wire_identity", None)
+            frozen_identity = getattr(policy, "_bees_frozen_identity", None)
             key = None
-            if (cpu_actor_cache is None and os.environ.get("BEES_HUB_REMOTE_LEASE") == "1"
+            if (cpu_actor_cache is None and frozen_identity is not None
+                    and getattr(policy, "bees_batch_inference_safe", False)
+                    and not policy.use_recurrent):
+                from bees_wan_actor_training import _behavior_spec_signature
+                key = ("frozen", name.partition("?")[0], frozen_identity,
+                       _behavior_spec_signature(policy.behavior_spec))
+            elif (cpu_actor_cache is None and os.environ.get("BEES_HUB_REMOTE_LEASE") == "1"
                     and identity and _structured_graph_eligible(policy)
                     and next(policy.actor.parameters()).device.type == "cpu"):
-                key = (name.partition("?")[0], identity,
+                key = ("torch", name.partition("?")[0], identity,
                        _behavior_spec_signature(policy.behavior_spec))
             cohort = direct.get(key) if key is not None else None
             if cohort is not None and self.policies[cohort[0]].network_settings == policy.network_settings:
@@ -1301,6 +1308,7 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
             entries = [(worker, steps) for _, worker, steps in tagged_entries]
             policy = self.policies[behavior_name]
             if not isinstance(policy, TorchPolicy):
+                historical = getattr(policy, "_bees_frozen_identity", None) is not None
                 if getattr(policy, "bees_batch_inference_safe", False) and len(entries) > 1:
                     # Frozen feed-forward opponents explicitly authorize
                     # cross-worker batching; keep recurrent/unknown policies
@@ -1311,11 +1319,14 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                         profiler.observe_inference_batch(len(batched_steps))
                     info = policy.get_action(batched_steps, 0)
                     if profiler is not None:
-                        profiler.observe("policy_inference", time.perf_counter() - started)
+                        elapsed = time.perf_counter() - started
+                        profiler.observe("policy_inference", elapsed)
+                        if historical:
+                            profiler.observe("historical_policy_inference", elapsed)
                     start = 0
-                    for worker, decision_steps in entries:
+                    for role, worker, decision_steps in tagged_entries:
                         end = start + len(decision_steps)
-                        worker_actions[slot_key(worker)][behavior_name] = ActionInfo(
+                        worker_actions[slot_key(worker)][role] = ActionInfo(
                             action=slice_output(info.action, start, end),
                             env_action=slice_output(info.env_action, start, end),
                             outputs=split_outputs(info.outputs, start, end),
@@ -1323,12 +1334,18 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                         )
                         start = end
                 else:
-                    for worker, decision_steps in entries:
+                    for role, worker, decision_steps in tagged_entries:
                         dense_steps=concatenate_decision_steps(
                             [(worker,decision_steps)],policy.behavior_spec.action_spec)
-                        worker_actions[slot_key(worker)][behavior_name] = policy.get_action(
+                        started = time.perf_counter() if profiler is not None and historical else 0.0
+                        worker_actions[slot_key(worker)][role] = policy.get_action(
                             dense_steps, worker.worker_id
                         )
+                        if profiler is not None and historical:
+                            elapsed = time.perf_counter() - started
+                            profiler.observe("historical_policy_inference", elapsed)
+                            profiler.observe("policy_inference", elapsed)
+                            profiler.observe_inference_batch(len(dense_steps))
                 for worker,_ in entries:
                     complete_worker(worker)
                 send_ready()
