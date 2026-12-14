@@ -210,11 +210,6 @@ function renderPage(html,runtime={}) {
             '<h2>Machine inventory and resource admission</h2>'+beesPanel+panel)
         .replace('<div id="hub-evaluations-library"></div>',
             '<div id="hub-evaluations-library"></div>'+evaluationPanel)
-        .replace('<body>','<body>\n<div class="hub-standalone" role="status">'+
-            '<strong>EXPERIMENT HUB</strong> — '+
-            'Bees, TinyBrains and Courier training use Hub-managed resources. '+
-            'Only enrolled workers with locally installed trusted adapters may execute jobs.'+
-            '</div>')
         +'\n<script src="/experiment-hub-services.js?v='+
             runtime.frontend_revision+'"></script>'+
             '\n<script src="/experiment-hub-bees.js?v='+

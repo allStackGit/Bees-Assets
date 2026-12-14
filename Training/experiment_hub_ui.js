@@ -335,10 +335,40 @@ function hubComparisonCurriculumChanges(points,xKey) {
         const coordinate=hubComparisonAxisValue(point,xKey);
         if(coordinate===null)continue;
         if(previous!==null&&stage!==previous)
-            changes.push({stage,coordinate});
+            changes.push({stage,coordinate,steps:point.steps_completed});
         previous=stage;
     }
     return changes;
+}
+function hubCurriculumMarkerDescription(job,change) {
+    const {stage,steps}=change;
+    const plan=job.frozen_parameters?.curriculum;
+    const stages=Array.isArray(plan?.stages)?plan.stages:[];
+    const definition=stages[stage-1];
+    const lines=[hubJobLabel(job),'Stage '+stage+(definition?.name?' · '+definition.name:'')];
+    if(Number.isSafeInteger(steps))lines.push('First recorded sample: '+steps.toLocaleString()+' steps');
+    if(!definition) {
+        lines.push('Stage definition unavailable');
+        return lines.join('\n');
+    }
+    const preceding=stages.slice(0,stage-1);
+    if(preceding.every(s=>Number.isSafeInteger(s.steps))) {
+        const boundary=preceding.reduce((sum,s)=>sum+s.steps,0);
+        lines.push('Scheduled start: '+boundary.toLocaleString()+' steps');
+    }
+    if(Number.isSafeInteger(definition.steps))
+        lines.push('Stage length: '+definition.steps.toLocaleString()+' steps');
+    const overrides=Array.isArray(definition.environment_args)?definition.environment_args:[];
+    lines.push('Parameter overrides: '+(overrides.length?'':'none'));
+    for(const argument of overrides)lines.push(String(argument));
+    if(Object.hasOwn(definition,'self_play_latest_ratio'))
+        lines.push('Latest opponent probability: '+(100*definition.self_play_latest_ratio).toLocaleString()+'%');
+    if(Array.isArray(definition.replay_stages)) {
+        lines.push('Replay stages: '+(definition.replay_stages.join(', ')||'none'));
+        if(definition.replay_stages.length)
+            lines.push('Replay fraction: '+(100*(plan.replay_fraction??0.2)).toLocaleString()+'%');
+    }
+    return lines.join('\n');
 }
 function hubBeesCurriculumSummary(job,step) {
     const stages=job?.frozen_parameters?.curriculum?.stages;
@@ -2039,11 +2069,13 @@ function approvedTinyBrainsProfiles(machines) {
     reloadButton.type='button';
     reloadButton.textContent='Reload Hub';
     reloadButton.title='Reload the dashboard after saving any unfinished draft. Worker release activation is automatic and independent of this reload.';
-    reloadButton.style.marginLeft='0.5rem';
     reloadButton.addEventListener('click',()=>window.location.reload());
-    status.insertAdjacentElement('afterend',reloadButton);
+    const versionControls=document.createElement('div');
+    versionControls.className='hub-version-controls';
+    status.replaceWith(versionControls);
+    versionControls.append(status,reloadButton);
     const desktopControls=document.createElement('div');
-    desktopControls.className='hub-controls';
+    desktopControls.className='hub-desktop-controls';
     desktopControls.hidden=true;
     const desktopMessage=document.createElement('small');
     desktopMessage.setAttribute('role','status');
@@ -2128,7 +2160,7 @@ function approvedTinyBrainsProfiles(machines) {
         'Fetch the approved Bees source, build and install a Linux Unity worker release. The Hub adopts releases at its safe idle boundary.',
         'Pull and rebuild the Halifax Unity worker? Close the Bees Unity Editor first. Training will not be stopped; the new worker release will be selected for safe idle adoption.');
     desktopControls.append(desktopMessage);
-    reloadButton.insertAdjacentElement('afterend',desktopControls);
+    versionControls.after(desktopControls);
     async function checkVersion() {
         try {
             const response=await fetch('/api/hub/software/version',{cache:'no-store'});
@@ -2147,7 +2179,6 @@ function approvedTinyBrainsProfiles(machines) {
                 status.textContent='A newer Hub version is active ('+
                     (data.source_commit?.slice(0,12)||'new release')+
                     '). Save any unfinished draft, then reload to use it.';
-                reloadButton.textContent='Reload Hub when ready';
                 showUpdate('yellow','Reload Hub to use the active frontend');
                 return;
             }
@@ -2235,7 +2266,8 @@ document.addEventListener('DOMContentLoaded', () => {
         return !roleParents.has(id)&&!(standalone&&id==='bees');
     }
     function projectOptions() {
-        return (state?.projects||[]).filter(p=>isExperimentProject(p.id));
+        return (state?.projects||[]).filter(p=>isExperimentProject(p.id)&&
+            !(standalone&&p.name==='Native Smoke Test'));
     }
     function projectName(id) {
         const parent=primaryProject(id);
@@ -3334,11 +3366,13 @@ document.addEventListener('DOMContentLoaded', () => {
     const globalCurriculum=document.createElement('input');
     globalCurriculum.type='checkbox';
     globalCurriculum.id='hub-compare-all-curriculum';
+    globalCurriculumLabel.className='hub-plot-average-toggle';
     globalCurriculumLabel.title='Show recorded curriculum stage changes on all charts';
     globalCurriculumLabel.append(globalCurriculum,
         document.createTextNode(' Curriculum changes'));
     (globalChartRolling.closest('label')||globalChartRolling).after(globalCurriculumLabel);
     const comparisonRangeLabel=document.createElement('label');
+    comparisonRangeLabel.className='hub-chart-range';
     const comparisonRange=document.createElement('select');
     comparisonRange.id='hub-compare-range';
     comparisonRange.title='Focus on the newest measured run and preceding context without changing cumulative step coordinates.';
@@ -5330,19 +5364,42 @@ document.addEventListener('DOMContentLoaded', () => {
         node('text',{x:width/2,y:320,'text-anchor':'middle'},
             axisLabel);
         if(showCurriculum) {
+            const markers=[];
+            const addTitle=(element,description)=>{
+                const title=document.createElementNS(ns,'title');
+                title.textContent=description;
+                element.append(title);
+            };
             for(const run of series) {
-                for(const {stage,coordinate} of hubComparisonCurriculumChanges(run.valid,xKey)) {
+                for(const change of hubComparisonCurriculumChanges(run.valid,xKey)) {
+                    const {stage,coordinate}=change;
                     if(coordinate<xmin||coordinate>xmax)continue;
-                    const line=node('line',{x1:x(coordinate),x2:x(coordinate),
+                    const xp=x(coordinate);
+                    const line=node('line',{x1:xp,x2:xp,
                         y1:bounds.top,y2:bounds.bottom,stroke:run.color,
                         'stroke-width':1,'stroke-opacity':0.35,'stroke-dasharray':'4 5',
                         class:'plot-curriculum-change'});
-                    const title=document.createElementNS(ns,'title');
-                    const name=run.job.frozen_parameters?.curriculum?.stages?.[stage-1]?.name;
-                    title.textContent=hubJobLabel(run.job)+' · Stage '+stage+
-                        (name?' · '+name:'')+' (first recorded sample)';
-                    line.append(title);
+                    const description=hubCurriculumMarkerDescription(run.job,change);
+                    addTitle(line,description);
+                    markers.push({xp,stage,description});
                 }
+            }
+            // Dense or coincident transitions share a readable label, retaining
+            // each run's stage details rather than obscuring overlapping text.
+            const groups=[];
+            for(const marker of markers.sort((a,b)=>a.xp-b.xp)) {
+                const last=groups[groups.length-1];
+                if(last&&marker.xp-last[0].xp<42)last.push(marker);
+                else groups.push([marker]);
+            }
+            for(const group of groups) {
+                const numbers=[...new Set(group.map(marker=>marker.stage))];
+                const label=numbers.length<=2?numbers.join(','):numbers[0]+'+'+(numbers.length-1);
+                const position=group.reduce((sum,marker)=>sum+marker.xp,0)/group.length;
+                const description=group.map(marker=>marker.description).join('\n\n');
+                const element=node('text',{x:position,y:bounds.top-5,'text-anchor':'middle',
+                    class:'plot-curriculum-label','aria-label':description},label);
+                addTitle(element,description);
             }
         }
         const showPoints=series.reduce((n,run)=>n+run.valid.length,0)<=300;
@@ -6878,6 +6935,18 @@ document.addEventListener('DOMContentLoaded', () => {
             training_schema_sha256:chosen?.entry?.training_schema_sha256||null,
             source_sha256:chosen?.machine?.design_catalog?.tinybrains?.source_sha256||null});
     }
+    // Match the field's valid decimal precision without disabling native spinners.
+    function designNumberStep(field,value) {
+        if(field.type==='integer')return '1';
+        const precision=n=>{
+            const [mantissa,exponent='0']=String(n).toLowerCase().split('e');
+            return Math.max(0,(mantissa.split('.')[1]||'').length-Number(exponent));
+        };
+        const minimumDigits=field.max<=1?2:1;
+        const digits=Math.max(minimumDigits,precision(field.min),
+            precision(field.default),precision(value));
+        return String(10**-Math.min(100,digits));
+    }
     function renderDesignEditor(force=false) {
         let parameters;
         try {parameters=JSON.parse($('hub-config-json').value);}
@@ -6930,7 +6999,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     ?beesUnavailable+'. Existing drafts remain preserved; the build selector becomes enabled once a compatible release is active.'
                     :['courier','tinybrains'].includes(project)
                         ?'Editable project defaults require a connected worker with a trusted, compatible Design-capable adapter. Existing drafts remain preserved; Advanced JSON can be viewed without a worker.'
-                        :'This project has no installed Design schema. Registering a project does not install its training adapter.');
+                        :'This project has no installed Design schema.');
         // Dynamic worker metadata is not a reason to reconstruct a user's
         // Design form, which could destroy an unfinished field edit.
         if(!force&&(
@@ -7087,6 +7156,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const label=document.createElement('label');
             const input=document.createElement('input');
             input.dataset.designKey=field.key;
+            label.className='hub-design-value';
             if(field.type==='boolean') {
                 label.className='hub-design-checkbox';
                 input.type='checkbox';
@@ -7116,9 +7186,11 @@ document.addEventListener('DOMContentLoaded', () => {
             }else{
                 label.append(document.createTextNode(field.label));
                 input.type='number';
-                input.step=field.type==='integer'?'1':'any';
                 input.min=String(field.min);input.max=String(field.max);
                 input.value=String(designFieldValue(field));
+                const updateStep=()=>{input.step=designNumberStep(field,input.value);};
+                updateStep();
+                input.addEventListener('input',updateStep);
             }
             const hint=document.createElement('small');
             hint.textContent=field.key+' · default '+String(field.default)+
@@ -7138,6 +7210,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 ['--rl-human-ship-types','Human ship roster','Default: Gunship (fixed) or built-in sampled pool'],
             ]) {
                 const label=document.createElement('label');
+                label.className='hub-design-value';
                 label.textContent=title;
                 const input=document.createElement('input');
                 input.type='text';input.maxLength=192;input.placeholder=placeholder;
@@ -7157,6 +7230,13 @@ document.addEventListener('DOMContentLoaded', () => {
         if(project==='bees_native')renderBeesCurriculumEditor(parameters);
         for(const section of ['training','environment']) {
             const target=$('hub-design-'+section);
+            const toggles=[...target.querySelectorAll(':scope > .hub-design-checkbox')];
+            if(toggles.length) {
+                const group=document.createElement('div');
+                group.className='hub-design-checks';
+                group.append(...toggles);
+                target.append(group);
+            }
             if(!target.children.length) {
                 const note=document.createElement('p');
                 note.className='muted';
@@ -11338,8 +11418,7 @@ document.addEventListener('DOMContentLoaded', () => {
     exportAllMetricsToggle.id='hub-export-all-recorded-metrics';
     exportAllMetricsLabel.append(exportAllMetricsToggle,
         document.createTextNode(' Export every recorded metric, including those not retained in charts'));
-    $('hub-compare-export-full').insertAdjacentElement(
-        'beforebegin',exportAllMetricsLabel);
+    replayChoice.closest('label').before(exportAllMetricsLabel);
     const latestExportButton=document.createElement('button');
     latestExportButton.id='hub-compare-export-latest';
     latestExportButton.type='button';
@@ -11593,17 +11672,6 @@ document.addEventListener('DOMContentLoaded', () => {
             feedback('message','Saved '+result.name+' as an editable draft in Design. No job queued.');
             await reload();
         }catch(err){feedback('message',err.message);}
-    });
-    $('hub-project-form').addEventListener('submit',async e=>{
-        e.preventDefault();
-        try {
-            const saved=await action('hub/projects',{
-                id:$('hub-new-project-id').value.trim(),
-                name:$('hub-new-project-name').value,
-                description:$('hub-new-project-description').value,
-            });
-            project=saved.id;resetEditor();await reload();
-        }catch(err){feedback('hub-config-message',err.message);}
     });
     $('hub-enrollment-clear').addEventListener('click',()=>{
         $('hub-enrollment-token').value='';
