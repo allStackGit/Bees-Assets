@@ -2504,6 +2504,7 @@ def main():
         "schema_version": 1,
         "source": "bees-native-ma-poca-v1",
         "input_checkpoint_sha256": input_sha,
+        "learner_seed": learner_seed,
         "input_manifest_sha256": primary_manifest_sha,
         "learner_slot": args.learner_slot,
         "refreshed_opponent_slot": args.refresh_opponent_slot,
