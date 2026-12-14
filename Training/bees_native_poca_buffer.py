@@ -360,7 +360,10 @@ class NativePocaBuffer(MutableMapping):
                 continue
             target = self[key]
             if not len(target):
-                self._fields[key] = source
+                self._fields[key] = NativePocaSegmentedField(
+                    (source,),
+                    padding_value=getattr(target, "padding_value", 0.0),
+                )
             elif isinstance(target, NativePocaSegmentedField):
                 target.add_segment(source)
             else:
