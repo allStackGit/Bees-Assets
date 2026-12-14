@@ -133,6 +133,24 @@ class NativePocaRound:
             raise RuntimeError("native POCA round has no initialized learner")
         return {**self.policy.get_modules(), **self.optimizer.get_modules()}
 
+    def begin_next_round(self):
+        """Reset collection state while retaining the resident learner and storage."""
+        if self.policy is None or self.optimizer is None:
+            raise RuntimeError("native POCA round has no initialized learner")
+        if any(len(field) for field in self.update_buffer.values()):
+            raise RuntimeError(
+                "cannot begin a native POCA round with unconsumed experiences"
+            )
+        self.update_buffer.reset_agent()
+        self.collected_rewards = {
+            name: defaultdict(float) for name in self.collected_rewards
+        }
+        self.collected_group_rewards.clear()
+        self.cumulative_returns_since_policy_update.clear()
+        self.reward_buffer.clear()
+        self._step = self.policy.get_current_step()
+        self.is_training = True
+
     @property
     def reward_signals(self):
         """Reward-signal implementations used by trajectory bookkeeping."""
