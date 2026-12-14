@@ -28,7 +28,9 @@ and automatic-shot telemetry counts these projectiles. Windows fixtures
 exercised ordinary, Beam Cannon, and Laser Builder firing through the
 native host. Each landed a four-point hit after map entry. The Beam Cannon
 and Laser Builder fixtures also checked the rendered aim marker and shot
-count. MapObject targeting and a matched Unity comparison remain open.
+count. Native MapObjects support visibility-checked manual fire orders and
+scripted bombardment through the shared combat world. A matched Unity
+scenario for that behavior remains unqualified.
 
 ## 2026-11-10 Windows collection and learner dispatch
 
