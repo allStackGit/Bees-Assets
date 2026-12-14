@@ -2014,55 +2014,6 @@ def _merge_agent_buffers(buffers):
     return merged
 
 
-_NATIVE_POCA_KEY_ADAPTER = None
-
-
-def _adapt_native_poca_buffer_keys(buffer):
-    """Translate native field labels once before the ML-Agents update boundary."""
-
-    global _NATIVE_POCA_KEY_ADAPTER
-    if _NATIVE_POCA_KEY_ADAPTER is None:
-        from mlagents.trainers.buffer import BufferKey, ObservationKeyPrefix
-        from bees_native_poca_buffer import NativePocaFieldKey as NativeKey
-
-        native_keys = {
-            NativeKey.ACTION_MASK: BufferKey.ACTION_MASK,
-            NativeKey.CONTINUOUS_ACTION: BufferKey.CONTINUOUS_ACTION,
-            NativeKey.NEXT_CONT_ACTION: BufferKey.NEXT_CONT_ACTION,
-            NativeKey.CONTINUOUS_LOG_PROBS: BufferKey.CONTINUOUS_LOG_PROBS,
-            NativeKey.DISCRETE_ACTION: BufferKey.DISCRETE_ACTION,
-            NativeKey.NEXT_DISC_ACTION: BufferKey.NEXT_DISC_ACTION,
-            NativeKey.DISCRETE_LOG_PROBS: BufferKey.DISCRETE_LOG_PROBS,
-            NativeKey.DONE: BufferKey.DONE,
-            NativeKey.ENVIRONMENT_REWARDS: BufferKey.ENVIRONMENT_REWARDS,
-            NativeKey.MASKS: BufferKey.MASKS,
-            NativeKey.MEMORY: BufferKey.MEMORY,
-            NativeKey.PREV_ACTION: BufferKey.PREV_ACTION,
-            NativeKey.GROUP_DONES: BufferKey.GROUP_DONES,
-            NativeKey.GROUPMATE_REWARDS: BufferKey.GROUPMATE_REWARDS,
-            NativeKey.GROUP_REWARD: BufferKey.GROUP_REWARD,
-            NativeKey.GROUP_CONTINUOUS_ACTION: BufferKey.GROUP_CONTINUOUS_ACTION,
-            NativeKey.GROUP_DISCRETE_ACTION: BufferKey.GROUP_DISCRETE_ACTION,
-            NativeKey.GROUP_NEXT_CONT_ACTION: BufferKey.GROUP_NEXT_CONT_ACTION,
-            NativeKey.GROUP_NEXT_DISC_ACTION: BufferKey.GROUP_NEXT_DISC_ACTION,
-        }
-
-        def to_mlagents_key(key):
-            if isinstance(key, tuple) and len(key) == 2 and isinstance(key[0], str):
-                return ObservationKeyPrefix(key[0]), key[1]
-            if isinstance(key, str):
-                try:
-                    return native_keys[key]
-                except KeyError as error:
-                    raise ValueError(
-                        f"unknown native POCA buffer key: {key}"
-                    ) from error
-            return key
-
-        _NATIVE_POCA_KEY_ADAPTER = to_mlagents_key
-    buffer.remap_keys(_NATIVE_POCA_KEY_ADAPTER)
-
-
 def _build_poca_next_observation_buffer(trajectories, n_obs):
     """Represent bootstrap rows with the native learner's buffer."""
 
@@ -2615,8 +2566,6 @@ def _process_poca_trajectory_batch(trainer, trajectories):
     prepare_started = time.perf_counter()
     with learner_stage("trajectory.to_poca_buffer"):
         buffers = [trajectory.to_poca_buffer() for trajectory in trajectories]
-        for buffer in buffers:
-            _adapt_native_poca_buffer_keys(buffer)
         for trajectory in trajectories:
             trajectory.release_step_storage()
     materialize_seconds = time.perf_counter() - prepare_started
@@ -3605,6 +3554,9 @@ def _poca_release_cached_update_buffer_fields(buffer, cache) -> int:
     else:
         return 0
     retained.update(cache.get("reusable_source_fields", ()))
+    canonical_key = getattr(buffer, "canonical_key", None)
+    if callable(canonical_key):
+        retained = {canonical_key(key) for key in retained}
 
     # The cache owns the original row count. Keep only ragged group rows and
     # contiguous numeric fields whose CPU tensors borrow their storage.
@@ -7301,8 +7253,6 @@ def install_inactive_continuous_action_masking(
                 # to materialize, and NativePocaTrajectory.to_poca_buffer()
                 # correctly rejects an empty experience sequence.
                 buffer = trajectory.to_poca_buffer() if trajectory.step_count else None
-                if buffer is not None:
-                    _adapt_native_poca_buffer_keys(buffer)
                 if buffer is not None and getattr(
                     trainer.optimizer, "_bees_factorized_poca", False
                 ):

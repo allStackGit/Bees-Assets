@@ -36,6 +36,28 @@ class NativePocaObservationPrefix:
     NEXT_GROUP_OBSERVATION = "next_group_obs"
 
 
+_FRAMEWORK_TO_NATIVE_POCA_KEYS = {
+    "groupmate_reward": NativePocaFieldKey.GROUPMATE_REWARDS,
+    "group_discrete_aaction": NativePocaFieldKey.GROUP_DISCRETE_ACTION,
+    "next_disc_action": NativePocaFieldKey.NEXT_DISC_ACTION,
+    "group_next_cont_action": NativePocaFieldKey.GROUP_NEXT_CONT_ACTION,
+    "group_next_disc_action": NativePocaFieldKey.GROUP_NEXT_DISC_ACTION,
+}
+
+
+def canonical_native_poca_key(key):
+    """Normalize framework enum keys to the native buffer's stable labels."""
+    if isinstance(key, tuple) and len(key) == 2:
+        prefix = getattr(key[0], "value", key[0])
+        if isinstance(prefix, str):
+            return prefix, key[1]
+        return key
+    value = getattr(key, "value", key)
+    if isinstance(value, str):
+        return _FRAMEWORK_TO_NATIVE_POCA_KEYS.get(value, value)
+    return key
+
+
 def _padded_native_poca_rows(rows, pad_value, dtype):
     import numpy as np
 
@@ -983,7 +1005,9 @@ class NativePocaSegmentedField:
 
 
 class NativePocaBuffer(MutableMapping):
-    """Typed-key mapping with optional fixed-capacity update fields."""
+    """Native-key mapping with optional fixed-capacity update fields."""
+
+    canonical_key = staticmethod(canonical_native_poca_key)
 
     def __init__(self, capacity=None):
         if capacity is not None and (type(capacity) is not int or capacity <= 0):
@@ -994,6 +1018,7 @@ class NativePocaBuffer(MutableMapping):
         self.last_take_action_outputs = None
 
     def __getitem__(self, key):
+        key = canonical_native_poca_key(key)
         field = self._fields.get(key)
         if field is None:
             field = (
@@ -1004,6 +1029,7 @@ class NativePocaBuffer(MutableMapping):
         return field
 
     def __setitem__(self, key, value):
+        key = canonical_native_poca_key(key)
         if self._capacity is None:
             self._fields[key] = value
             return
@@ -1025,7 +1051,7 @@ class NativePocaBuffer(MutableMapping):
         self._fields[key] = bounded
 
     def __delitem__(self, key):
-        del self._fields[key]
+        del self._fields[canonical_native_poca_key(key)]
 
     def __iter__(self):
         return iter(self._fields)
@@ -1034,17 +1060,7 @@ class NativePocaBuffer(MutableMapping):
         return len(self._fields)
 
     def __contains__(self, key):
-        return key in self._fields
-
-    def remap_keys(self, mapper):
-        """Translate field labels at the boundary to an external optimizer."""
-        remapped = {}
-        for key, field in self._fields.items():
-            mapped_key = mapper(key)
-            if mapped_key in remapped:
-                raise ValueError("native POCA field key remapping collision")
-            remapped[mapped_key] = field
-        self._fields = remapped
+        return canonical_native_poca_key(key) in self._fields
 
     @property
     def num_experiences(self):
@@ -1053,8 +1069,10 @@ class NativePocaBuffer(MutableMapping):
     def check_length(self, keys):
         if len(keys) < 2:
             return True
-        lengths = [len(self._fields[key]) for key in keys if key in self._fields]
-        return len(lengths) == len(keys) and len(set(lengths)) == 1
+        normalized = [canonical_native_poca_key(key) for key in keys]
+        lengths = [len(self._fields[key]) for key in normalized
+                   if key in self._fields]
+        return len(lengths) == len(normalized) and len(set(lengths)) == 1
 
     def reset_agent(self):
         for field in self._fields.values():
