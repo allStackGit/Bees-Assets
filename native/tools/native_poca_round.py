@@ -1,6 +1,17 @@
 """Local owner for one offline Bees MA-POCA training round."""
 
 from collections import defaultdict, deque
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class NativePocaHyperparameters:
+    """Only the POCA update values consumed by the native round owner."""
+
+    batch_size: int
+    buffer_size: int
+    lambd: float
+    num_epoch: int
 
 
 class _RoundStatistics:

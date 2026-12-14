@@ -1888,7 +1888,7 @@ def main():
     from bees_mlagents_ppo_compat import (
         native_poca_optimizer_type, native_poca_update_policy,
     )
-    from native_poca_round import NativePocaRound
+    from native_poca_round import NativePocaHyperparameters, NativePocaRound
 
     try:
         device = torch.device(args.device)
@@ -1977,6 +1977,12 @@ def main():
             network.memory is not None or not network.normalize or
             (network.hidden_units, network.num_layers) != (128, 3) or settings.time_horizon <= 0):
         parser.error("expected a feed-forward structured v26 MA-POCA trainer configuration")
+    native_hyperparameters = NativePocaHyperparameters(
+        batch_size=settings.hyperparameters.batch_size,
+        buffer_size=settings.hyperparameters.buffer_size,
+        lambd=settings.hyperparameters.lambd,
+        num_epoch=settings.hyperparameters.num_epoch,
+    )
     primary_path = args.manifest.resolve(strict=True)
     direct_inputs = [(args.capture, args.journal, primary_path)] if args.capture else []
     inputs = [
@@ -2050,7 +2056,7 @@ def main():
     trainer = NativePocaRound(
         behavior.brain_name,
         max_steps=settings.max_steps,
-        hyperparameters=settings.hyperparameters,
+        hyperparameters=native_hyperparameters,
         sequence_length=None if memory is None else memory.sequence_length,
         checkpoint_interval=settings.checkpoint_interval,
         seed=learner_seed,
@@ -2202,7 +2208,7 @@ def main():
             "per-episode mission identities"
         )
     steps = trainer.update_buffer.num_experiences
-    if steps < settings.hyperparameters.batch_size:
+    if steps < native_hyperparameters.batch_size:
         parser.error("capture contains fewer observed intervals than one optimizer minibatch")
     global_input_sha = None
     if args.learner_nodes > 1:
