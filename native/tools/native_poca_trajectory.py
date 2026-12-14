@@ -3,6 +3,7 @@
 from typing import Any, NamedTuple
 
 _DEFAULT_ACTION_MASKS = {}
+_DEFAULT_ZERO_ACTIONS = {}
 
 
 def _default_action_mask(shape):
@@ -15,6 +16,18 @@ def _default_action_mask(shape):
         mask.setflags(write=False)
         _DEFAULT_ACTION_MASKS[key] = mask
     return mask
+
+
+def _default_zero_action(shape, dtype):
+    import numpy as np
+
+    key = (tuple(int(dimension) for dimension in shape), np.dtype(dtype).str)
+    action = _DEFAULT_ZERO_ACTIONS.get(key)
+    if action is None:
+        action = np.zeros(key[0], dtype=np.dtype(dtype))
+        action.setflags(write=False)
+        _DEFAULT_ZERO_ACTIONS[key] = action
+    return action
 
 
 class NativeAgentStatus(NamedTuple):
@@ -140,7 +153,6 @@ class NativePocaTrajectory:
 
     def to_poca_buffer(self):
         """Write the native learner's POCA row contract into its buffer."""
-        import numpy as np
         from bees_native_poca_buffer import (
             NativePocaBuffer,
             NativePocaFieldKey as FieldKey,
@@ -261,8 +273,14 @@ class NativePocaTrajectory:
                 next_continuous_action = next_action.continuous
                 next_discrete_action = next_action.discrete
             else:
-                next_continuous_action = np.zeros_like(experience.action.continuous)
-                next_discrete_action = np.zeros_like(experience.action.discrete)
+                next_continuous_action = _default_zero_action(
+                    experience.action.continuous.shape,
+                    experience.action.continuous.dtype,
+                )
+                next_discrete_action = _default_zero_action(
+                    experience.action.discrete.shape,
+                    experience.action.discrete.dtype,
+                )
             next_continuous_action_field.append(next_continuous_action)
             next_discrete_action_field.append(next_discrete_action)
             continuous_log_probs_field.append(experience.action_probs.continuous)
