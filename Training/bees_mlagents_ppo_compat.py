@@ -7810,6 +7810,15 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             np.arange(buffer_length, dtype=np.int64)
             if tensor_cache is None else None
         )
+        epoch_num_batches = buffer_length // batch_size
+        # This immutable offset schedule is identical for every epoch. A
+        # range supports the length and indexed lookups used by prefetch
+        # without allocating a Python integer list on each pass.
+        offsets = range(
+            native_rank * shard_batch_size,
+            epoch_num_batches * batch_size,
+            batch_size,
+        )
         try:
             for _epoch_index in range(num_epoch):
                 if native_workers > 1:
@@ -7849,17 +7858,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     epoch_order = np.arange(buffer_length, dtype=np.int64)
                     np.random.shuffle(epoch_order)
 
-                epoch_num_batches = buffer_length // batch_size
                 # Both learners use the same shuffled global row order and
                 # disjoint contiguous slices of each global PPO minibatch.
                 # No sample is trained twice within an epoch.
-                offsets = list(
-                    range(
-                        native_rank * shard_batch_size,
-                        epoch_num_batches * batch_size,
-                        batch_size,
-                    )
-                )
                 pending_cpu = {}
                 if (
                     tensor_cache is not None
