@@ -654,15 +654,6 @@ class OnnxPolicy:
                                    "deterministic_discrete_actions"]
         if self.memory_size > 0:
             self._requested_outputs.append("recurrent_out")
-        self._run_options = None
-        if cpu_threads is not None and self.memory_size == 0:
-            # Do not evaluate the unused stochastic action branches of
-            # historical models. The requested deterministic outputs are
-            # unchanged. Older supported ORT builds may lack this option.
-            run_options = ort.RunOptions()
-            if hasattr(run_options,"only_execute_path_to_fetches"):
-                run_options.only_execute_path_to_fetches = True
-                self._run_options = run_options
 
     def _signature(self, behavior_spec: Any) -> Tuple[Any, ...]:
         observation_shapes = tuple(tuple(spec.shape) for spec in behavior_spec.observation_specs)
@@ -748,10 +739,7 @@ class OnnxPolicy:
 
         started = time.perf_counter()
         try:
-            if self._run_options is None:
-                outputs = self.session.run(self._requested_outputs, inputs)
-            else:
-                outputs = self.session.run(self._requested_outputs, inputs,self._run_options)
+            outputs = self.session.run(self._requested_outputs, inputs)
         except Exception as exc:
             raise EvaluationError(f"ONNX inference failed for {self.path}: {exc}") from exc
         elapsed = time.perf_counter() - started
