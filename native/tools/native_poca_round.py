@@ -79,7 +79,7 @@ class NativePocaRound:
 
     def __init__(
         self, *, max_steps, hyperparameters,
-        sequence_length, seed, update_policy,
+        sequence_length, trajectory_chunk_size, seed, update_policy,
         optimizer_factory, policy_factory,
     ):
         from bees_native_poca_buffer import NativePocaBuffer
@@ -87,6 +87,7 @@ class NativePocaRound:
         self.max_steps = max_steps
         self.hyperparameters = hyperparameters
         self.sequence_length = sequence_length
+        self.trajectory_chunk_size = trajectory_chunk_size
         self.seed = seed
         self.is_training = True
         self.policy = None
@@ -146,11 +147,16 @@ class NativePocaRound:
         )
 
     def _check_update_buffer_capacity(self, incoming_experiences):
-        buffer_size = self.hyperparameters.buffer_size
+        # PPO collection stops after the threshold is crossed, so the last
+        # accepted trajectory may take the buffer up to one horizon beyond
+        # buffer_size. Recurrent rows can add at most one partial sequence.
+        buffer_size = self.hyperparameters.buffer_size + self.trajectory_chunk_size
+        if self.sequence_length is not None:
+            buffer_size += self.sequence_length - 1
         retained = self.update_buffer.num_experiences
         if incoming_experiences > buffer_size - retained:
             raise ValueError(
-                "native POCA capture exceeds configured buffer_size "
+                "native POCA capture exceeds configured buffer capacity "
                 f"({retained} retained + {incoming_experiences} incoming > "
                 f"{buffer_size}); increase buffer_size for the complete input"
             )

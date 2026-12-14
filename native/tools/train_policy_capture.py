@@ -2056,6 +2056,7 @@ def main():
         max_steps=native_settings.max_steps,
         hyperparameters=native_settings.hyperparameters,
         sequence_length=None if memory is None else memory.sequence_length,
+        trajectory_chunk_size=native_settings.time_horizon,
         seed=learner_seed,
         update_policy=native_poca_update_policy,
         optimizer_factory=optimizer_factory,
