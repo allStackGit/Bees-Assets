@@ -116,7 +116,7 @@ class NativePocaRound:
         self._step = policy.get_current_step()
 
     @property
-    def should_still_train(self):
+    def should_accept_trajectory(self):
         return self.is_training and self._step <= self.max_steps
 
     def record_trajectory(self, trajectory):
@@ -125,8 +125,8 @@ class NativePocaRound:
         if self.policy is not None:
             self.policy.increment_step(steps)
 
-    def _append_to_update_buffer(self, trajectory_buffer):
-        if not self.should_still_train:
+    def append_trajectory_buffer(self, trajectory_buffer):
+        if not self.should_accept_trajectory:
             return
         fields = trajectory_buffer.keys()
         if not trajectory_buffer.check_length(fields):
@@ -183,7 +183,7 @@ class NativePocaRound:
             capacity += self.sequence_length - 1
         return capacity
 
-    def _update_end_episode_stats(self, agent_id, optimizer):
+    def complete_episode(self, agent_id):
         for name, rewards in self.collected_rewards.items():
             value = rewards.get(agent_id, 0.0)
             if name == "environment":

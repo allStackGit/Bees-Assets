@@ -2396,10 +2396,18 @@ def _complete_poca_trajectory(
         out=global_advantages,
     )
     agent_buffer_trajectory[BufferKey.ADVANTAGES].set(global_advantages)
-    trainer._append_to_update_buffer(agent_buffer_trajectory)
+    append_native_buffer = getattr(trainer, "append_trajectory_buffer", None)
+    if append_native_buffer is None:
+        trainer._append_to_update_buffer(agent_buffer_trajectory)
+    else:
+        append_native_buffer(agent_buffer_trajectory)
 
     if trajectory.done_reached:
-        trainer._update_end_episode_stats(agent_id, trainer.optimizer)
+        complete_native_episode = getattr(trainer, "complete_episode", None)
+        if complete_native_episode is None:
+            trainer._update_end_episode_stats(agent_id, trainer.optimizer)
+        else:
+            complete_native_episode(agent_id)
         if not trajectory.all_group_dones_reached:
             trainer.collected_group_rewards.pop(agent_id)
 
