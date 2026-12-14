@@ -700,19 +700,29 @@ class MappedLocalDecisions:
     early-authorized waves). Unity cannot replace the observed rows until
     the corresponding policy has consumed them and published its actions.
     """
-    def __init__(self, sources, reward, agent_id, action_mask, group_id, group_reward):
+    def __init__(self, sources, reward, agent_id, action_mask, group_id, group_reward,
+                 count=None):
         self.sources = sources
         self.reward, self.agent_id, self.action_mask = reward, agent_id, action_mask
         self.group_id, self.group_reward = group_id, group_reward
+        self.count = len(agent_id) if count is None else count
+        if count is not None and (type(count) is not int or count<=0
+                or any(value is not None for value in (reward,agent_id,group_id,group_reward))
+                or action_mask is not None and not isinstance(action_mask,bytes)):
+            raise ValueError("Invalid mapped feed-forward policy inputs.")
+
+    @property
+    def inputs_only(self):
+        return self.agent_id is None
 
     def __len__(self):
-        return len(self.agent_id)
+        return self.count
 
     def __reduce_ex__(self,protocol):
         if protocol<5 or type(self) is not MappedLocalDecisions:
             return super().__reduce_ex__(protocol)
-        # Retain all vendor metadata and dynamically attached action
-        # ownership. Only the already mapped row descriptors change form.
+        # Preserve action ownership and compact observation references.
+        # Exact feed-forward inputs carry no vendor trajectory metadata.
         state=self.__dict__.copy()
         sources=state.pop("sources")
         packed=tuple((name,arena,refs if isinstance(refs,PackedObservationReferences)
@@ -720,15 +730,34 @@ class MappedLocalDecisions:
                      for name,arena,refs in sources)
         fields=tuple(state.pop(name) for name in
                      ("reward","agent_id","action_mask","group_id","group_reward"))
-        return type(self),(packed,*fields),state or None
+        count=state.pop("count")
+        return type(self),(packed,*fields,count if self.inputs_only else None),state or None
 
     @classmethod
-    def from_entries(cls, entries, action_spec):
+    def from_entries(cls, entries, action_spec, *, inputs_only=False):
         steps = tuple(steps for _,steps in entries)
         sources = tuple(getattr(row,"_bees_mapped_observations",None) for row in steps)
         if not sources or any(source is None or len(source[2]) != len(row)
                               for source,row in zip(sources,steps)):
             return None
+        if inputs_only:
+            count=sum(map(len,steps))
+            masks=None
+            if action_spec.discrete_size and any(row.action_mask is not None for row in steps):
+                widths=tuple(action_spec.discrete_branches)
+                flat=np.zeros((count,sum(widths)),dtype=np.bool_)
+                start=0
+                for row in steps:
+                    end=start+len(row)
+                    if row.action_mask is not None:
+                        if tuple(mask.shape for mask in row.action_mask)!=tuple(
+                                (len(row),width) for width in widths):
+                            raise ValueError("Invalid mapped action mask extent.")
+                        np.concatenate(row.action_mask,axis=1,out=flat[start:end])
+                    start=end
+                if flat.any():
+                    masks=flat.tobytes()
+            return cls(sources,None,None,masks,None,None,count)
         if len(steps)==1:
             # The exact same immutable decision metadata already belongs
             # to this outstanding boundary. No branch-mask concatenations
@@ -785,10 +814,26 @@ class MappedLocalDecisions:
             raise ValueError("Incomplete mapped inference observation rows.")
         return tuple(parts)
 
-    def resolve(self, mappings, *, structured):
+    def resolve(self, mappings, *, structured, action_spec=None):
         from bees_mlagents_structured_policy import CompactInferenceObservations, CompactLocalDecisions
         from mlagents_envs.base_env import DecisionSteps
 
+        # Only the exceptional vendor/eager materialization needs a
+        # DecisionSteps-shaped record. For exact feed-forward policies its
+        # metadata is unused; real training metadata stays in the collector.
+        reward,agent_id,mask,group_id,group_reward=(
+            self.reward,self.agent_id,self.action_mask,self.group_id,self.group_reward)
+        if self.inputs_only:
+            if not structured or action_spec is None:
+                raise ValueError("Feed-forward inputs require a structured policy.")
+            agent_id=np.arange(len(self),dtype=np.int32)
+            reward=np.zeros(len(self),dtype=np.float32)
+            group_id=np.zeros(len(self),dtype=np.int32)
+            group_reward=reward
+            if mask is not None:
+                widths=tuple(action_spec.discrete_branches)
+                mask=np.split(np.frombuffer(mask,dtype=np.bool_).reshape(len(self),sum(widths)),
+                              np.cumsum(widths)[:-1],axis=1)
         parts=self.observation_parts(mappings,set())
         if not structured:
             # Frozen ONNX requires the original dense ABI, but not a
@@ -811,8 +856,8 @@ class MappedLocalDecisions:
                     cursor += 1
             if cursor != len(self):
                 raise ValueError("Incomplete dense inference observation batch.")
-            return DecisionSteps(obs=[dense],reward=self.reward,agent_id=self.agent_id,
-                action_mask=self.action_mask,group_id=self.group_id,group_reward=self.group_reward)
+            return DecisionSteps(obs=[dense],reward=reward,agent_id=agent_id,
+                action_mask=mask,group_id=group_id,group_reward=group_reward)
         if any(part.ndim==1 for part in parts):
             # Only legacy or graph-disabled evaluation materializes the
             # vendor dense ABI. The normal mapped graph reads blocks in place.
@@ -828,10 +873,9 @@ class MappedLocalDecisions:
             if structured:
                 observations = CompactInferenceObservations.pack_numpy(dense)
             if observations is None:
-                return DecisionSteps(obs=[dense],reward=self.reward,agent_id=self.agent_id,
-                    action_mask=self.action_mask,group_id=self.group_id,group_reward=self.group_reward)
-        return CompactLocalDecisions(observations,self.reward,self.agent_id,self.action_mask,
-                                     self.group_id,self.group_reward)
+                return DecisionSteps(obs=[dense],reward=reward,agent_id=agent_id,
+                    action_mask=mask,group_id=group_id,group_reward=group_reward)
+        return CompactLocalDecisions(observations,reward,agent_id,mask,group_id,group_reward)
 
 
 class WindowsActionMappingPool:

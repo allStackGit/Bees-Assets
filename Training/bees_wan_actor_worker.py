@@ -617,7 +617,8 @@ class LocalInferencePool:
         local_frozen = getattr(policy, "_bees_local_frozen", False)
         # Windows player mapping retirement has its existing explicit owner.
         # Keep local CPU requests self-contained there.
-        mapped = (MappedLocalDecisions.from_entries(entries,policy.behavior_spec.action_spec)
+        mapped = (MappedLocalDecisions.from_entries(entries,policy.behavior_spec.action_spec,
+                    inputs_only=not local_frozen and _structured_graph_eligible(policy))
                   if not local_frozen or os.name != "nt" else None)
         if mapped is not None:
             return mapped
@@ -1744,7 +1745,10 @@ def _prepare_structured_inference(policy, decisions, graph_cache=None, *, allow_
     row=0
     for part in decisions.parts if cohort else (decisions,):
         stop=row+len(part)
-        if part.action_mask is not None:
+        if isinstance(part.action_mask,bytes):
+            mask=np.frombuffer(part.action_mask,dtype=np.bool_).reshape(len(part),width)
+            np.subtract(1,mask,out=allowed[row:stop],casting="unsafe")
+        elif part.action_mask is not None:
             offset=0
             for mask in part.action_mask:
                 end=offset+mask.shape[1]
@@ -3031,7 +3035,12 @@ def run_local_inference_owner(directory: Path) -> int:
             for steps,ids,result in group:
                 if isinstance(steps,MappedLocalDecisions):
                     mapped_rows += len(steps)
-                    steps = steps.resolve(mappings,structured=structured)
+                    if steps.inputs_only:
+                        # Only the vendor eager adapter requires a row-sized
+                        # identity sequence; no recurrent memory exists.
+                        ids=range(len(steps))
+                    steps = steps.resolve(mappings,structured=structured,
+                                          action_spec=policy.behavior_spec.action_spec)
                 resolved.append((steps,ids,result))
             # Keep the original group for action destinations and reply
             # ownership. Only host input assembly consumes these views.
@@ -3447,10 +3456,14 @@ def run_local_inference_owner(directory: Path) -> int:
                         _, key, steps, ids = message
                         if references.get(owner, {}).get(key[1]) != key or key not in policies:
                             raise RuntimeError("Inference request does not own that exact policy version.")
-                        if len(steps) != len(ids) or not len(steps):
+                        from bees_arena_shared_actions import MappedLocalDecisions
+                        inputs_only=isinstance(steps,MappedLocalDecisions) and steps.inputs_only
+                        if (not len(steps) or
+                                (inputs_only and (ids or not _structured_graph_eligible(policies[key]))) or
+                                (not inputs_only and len(steps)!=len(ids))):
                             raise RuntimeError("Invalid shared inference batch.")
                         if windows_mapping_pool is not None:
-                            from bees_arena_shared_actions import MappedLocalDecisions, NAME
+                            from bees_arena_shared_actions import NAME
                             names = {target[0] for target in getattr(steps,"_bees_shared_action_targets",())}
                             names.update(target[0] for target in getattr(steps,"_bees_early_action_targets",()))
                             if isinstance(steps,MappedLocalDecisions):

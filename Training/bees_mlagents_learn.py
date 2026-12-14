@@ -1077,7 +1077,7 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                 from bees_wan_actor_worker import _decode_structured_action_rows
             else:
                 policy.check_nan_action(run_out.get("action"))
-            if not frozen:
+            if not frozen and global_agent_ids:
                 policy.save_memories(global_agent_ids,None if mapped else run_out.get("memory_out"))
             with hierarchical_timer("BeesBatch.split"):
                 for worker,decisions,start,end in ranges:
@@ -1147,6 +1147,8 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                 steps = prepare(entries,policy) if prepare is not None else None
                 if steps is None:
                     steps = concatenate_decision_steps(entries,policy.behavior_spec.action_spec)
+                from bees_arena_shared_actions import MappedLocalDecisions
+                inputs_only=isinstance(steps,MappedLocalDecisions) and steps.inputs_only
                 ids = []
                 ranges = []
                 start = 0
@@ -1154,7 +1156,7 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                 for worker,decisions in entries:
                     end = start+len(decisions)
                     ranges.append((worker,decisions,start,end))
-                    if not local_frozen:
+                    if not local_frozen and not inputs_only:
                         ids.extend(get_global_agent_id(worker.worker_id,int(agent))
                                    for agent in decisions.agent_id)
                     start = end
