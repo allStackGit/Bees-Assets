@@ -80,14 +80,23 @@ def _agent_decision_periods(context, agents):
 class _CaptureRowView:
     """Keep one row of an immutable mmap-backed frame without copying it."""
 
-    __slots__ = ("_rows", "_index")
+    __slots__ = ("_frame", "_index")
 
-    def __init__(self, rows, index):
-        self._rows = rows
+    def __init__(self, frame, index):
+        self._frame = frame
         self._index = index
 
     def __getitem__(self, field):
-        return self._rows[field][self._index]
+        return self._frame.columns[field][self._index]
+
+
+class _CaptureFrameView:
+    """Cache column views once for all retained rows from one capture frame."""
+
+    __slots__ = ("columns",)
+
+    def __init__(self, rows):
+        self.columns = {name: rows[name] for name in rows.dtype.names}
 
 # Keep a bounded pointer window for each dynamic learner. The observation
 # arrays themselves are released as soon as they fall outside that window;
@@ -738,6 +747,7 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
         # borrow the read-only completed capture mapping, so retained learner
         # rows do not copy their 7,743-float observations.
         source_rows = rows
+        frame_view = _CaptureFrameView(rows)
         if generation is None:
             # With one matching manifest, every boundary belongs to the
             # optimizer's validated episode set. Check the same full rows in
@@ -746,7 +756,7 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
             if all_episodes_match:
                 _validate_finite_observations(source_rows)
             for index in range(len(source_rows)):
-                row = _CaptureRowView(source_rows, index)
+                row = _CaptureRowView(frame_view, index)
                 key = int(row["world"]), int(row["episode"])
                 if key not in all_terminals:
                     raise ValueError("policy boundary belongs to an unknown completed episode")
@@ -793,7 +803,7 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
             # carry sampled policy data for PPO.
             has_behavior = "continuous_log_probs" in rows.dtype.names
             for index in range(len(source_rows)):
-                row = _CaptureRowView(source_rows, index)
+                row = _CaptureRowView(frame_view, index)
                 key = int(row["world"]), int(row["episode"])
                 terminal = all_terminals.get(key)
                 if terminal is None:
