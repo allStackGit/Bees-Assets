@@ -559,7 +559,7 @@ class NativePocaFieldView:
 
 
 def _compact_large_numeric_segment(field):
-    """Pack one homogeneous large-vector trajectory into contiguous rows."""
+    """Use existing contiguous large rows or pack a homogeneous trajectory."""
     import numpy as np
 
     if isinstance(field, (np.ndarray, NativePocaSegmentedField)) or not len(field):
@@ -567,14 +567,17 @@ def _compact_large_numeric_segment(field):
     first = field[0]
     if _large_numeric_row(first) is None:
         return None
-    try:
-        rows = np.asarray(field)
-    except (TypeError, ValueError):
-        return None
+    numeric_view = getattr(field, "_numeric_array_view", None)
+    rows = numeric_view() if callable(numeric_view) else None
+    if rows is None:
+        try:
+            rows = np.asarray(field)
+        except (TypeError, ValueError):
+            return None
     if (rows.shape != (len(field), *first.shape) or
             rows.dtype.kind not in "biuf"):
         return None
-    return np.ascontiguousarray(rows)
+    return rows if rows.flags.c_contiguous else np.ascontiguousarray(rows)
 
 
 def _large_numeric_row(value):
