@@ -2272,6 +2272,12 @@ def _evaluate_poca_trajectory_batch(
     )
 
 
+def _add_optional_poca_stat(trainer, reporter_name, *values, **options):
+    reporter = getattr(trainer, reporter_name, None)
+    if reporter is not None:
+        reporter.add_stat(*values, **options)
+
+
 def _complete_poca_trajectory(
     trainer,
     trajectory,
@@ -2298,12 +2304,16 @@ def _complete_poca_trajectory(
         agent_buffer_trajectory[
             RewardSignalUtil.baseline_estimates_key(name)
         ].extend(baseline_estimates[name])
-        trainer._stats_reporter.add_stat(
+        _add_optional_poca_stat(
+            trainer,
+            "_stats_reporter",
             f"Policy/{trainer.optimizer.reward_signals[name].name.capitalize()} "
             "Baseline Estimate",
             np.mean(baseline_estimates[name]),
         )
-        trainer._stats_reporter.add_stat(
+        _add_optional_poca_stat(
+            trainer,
+            "_stats_reporter",
             f"Policy/{trainer.optimizer.reward_signals[name].name.capitalize()} "
             "Value Estimate",
             np.mean(value_estimates[name]),
@@ -2394,7 +2404,9 @@ def _complete_poca_trajectory(
             trainer.collected_group_rewards.pop(agent_id)
 
     if trajectory.all_group_dones_reached and trajectory.done_reached:
-        trainer.stats_reporter.add_stat(
+        _add_optional_poca_stat(
+            trainer,
+            "stats_reporter",
             "Environment/Group Cumulative Reward",
             trainer.collected_group_rewards.get(agent_id, 0),
             aggregation=StatsAggregationMethod.HISTOGRAM,

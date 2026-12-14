@@ -14,15 +14,6 @@ class NativePocaHyperparameters:
     num_epoch: int
 
 
-class _RoundStatistics:
-    """The round receipt owns durable metrics; per-trajectory stats are transient."""
-
-    __slots__ = ()
-
-    def add_stat(self, *_args, **_kwargs):
-        return None
-
-
 class NativePocaRound:
     """Own the batch, policy, and optimizer state used by a native training round."""
 
@@ -49,8 +40,6 @@ class NativePocaRound:
         self._update_policy_impl = update_policy
         self._optimizer_factory = optimizer_factory
         self._policy_factory = policy_factory
-        self._stats_reporter = _RoundStatistics()
-        self.stats_reporter = self._stats_reporter
 
     def create_policy(self, behavior_spec):
         return self._policy_factory(
