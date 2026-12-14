@@ -242,6 +242,10 @@ internal sealed class NodeProcess : IDisposable
                 variables["EXPERIMENT_HUB_SERVICE_EXECUTABLE"]=Environment.ProcessPath!;
                 variables["EXPERIMENT_HUB_EVALUATOR_CPUS"]=config.Cpus!.Value.ToString();
                 variables["EXPERIMENT_HUB_EVALUATOR_RAM_MB"]=config.RamMb!.Value.ToString();
+                variables["EXPERIMENT_HUB_JOB_OBJECT_NAME"]=EvaluatorJobName(config.Name);
+                variables["EXPERIMENT_HUB_JOB_MEMORY_LIMIT_BYTES"]=
+                    checked((long)config.RamMb.Value*1048576L).ToString(
+                        System.Globalization.CultureInfo.InvariantCulture);
                 variables["CUDA_VISIBLE_DEVICES"]="";
                 variables["HIP_VISIBLE_DEVICES"]="";
                 variables["ROCR_VISIBLE_DEVICES"]="";

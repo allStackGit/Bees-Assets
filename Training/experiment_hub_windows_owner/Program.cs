@@ -276,6 +276,7 @@ internal sealed class OwnedJob : IDisposable
         // Expose the verified Job Object identity and enforced aggregate RAM
         // budget so the learner can keep optional packed caches within headroom.
         env["EXPERIMENT_HUB_JOB_ID"]=spec.JobId;
+        env["EXPERIMENT_HUB_JOB_OBJECT_NAME"]=identity;
         env["EXPERIMENT_HUB_JOB_MEMORY_LIMIT_BYTES"]=
             checked((long)spec.RamMb*1048576L).ToString(
                 System.Globalization.CultureInfo.InvariantCulture);

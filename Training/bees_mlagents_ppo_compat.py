@@ -145,8 +145,14 @@ def _poca_available_ram_bytes():
             cgroup_headroom if available is None
             else min(available, cgroup_headroom)
         )
-    job_id = os.environ.get("EXPERIMENT_HUB_JOB_ID")
-    if job_id:
+    job_object_name = os.environ.get("EXPERIMENT_HUB_JOB_OBJECT_NAME")
+    if not job_object_name:
+        job_id = os.environ.get("EXPERIMENT_HUB_JOB_ID")
+        if job_id:
+            job_object_name = (
+                "Local\\experiment-hub-" + job_id.replace("-", "")
+            )
+    if job_object_name:
         try:
             import ctypes
             from ctypes import wintypes
@@ -168,8 +174,7 @@ def _poca_available_ram_bytes():
             kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
             kernel32.CloseHandle.restype = wintypes.BOOL
             handle = kernel32.OpenJobObjectW(
-                0x0004, False,
-                "Local\\experiment-hub-" + job_id.replace("-", ""),
+                0x0004, False, job_object_name,
             )
             if not handle:
                 return 0
