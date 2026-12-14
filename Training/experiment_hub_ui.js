@@ -6344,7 +6344,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     (monitoring&&Number.isSafeInteger(cadence)&&cadence>0
                         ?'Request an independent benchmark every '+cadence+
                             ' saved checkpoint(s), approximately '+(saving*cadence).toLocaleString()+
-                            ' environment steps. Busy evaluators skip snapshots without blocking PPO. '
+                            ' environment steps. Scheduled snapshots queue without blocking PPO. '
                         :'')+'Baseline and final evaluations are configured separately. Keep the evaluation seed fixed when comparing training runs.'
                 :'Select a compatible Bees Design with a checkpoint interval.';
             return;
@@ -9851,11 +9851,17 @@ document.addEventListener('DOMContentLoaded', () => {
                 const currentUpdate=j.live_execution?.progress?.steps_completed??
                     j.final_progress?.steps_completed;
                 const currentValid=Number.isSafeInteger(currentUpdate)&&currentUpdate>=0;
+                const beesEvaluation=j.project_id==='bees_native';
+                // Bees cadence counts saved checkpoints; progress and receipts
+                // count environment steps. Other adapters retain their units.
+                const checkpointInterval=beesEvaluation
+                    ?j.frozen_parameters?.checkpoint_interval??1048576:1;
+                const progressUnit=beesEvaluation?'environment step':'trainer update';
                 if(currentValid) {
                     const progressLine=document.createElement('p');
-                    progressLine.textContent='Last trainer-reported update: '+
+                    progressLine.textContent='Last trainer-reported '+progressUnit+': '+
                         currentUpdate.toLocaleString()+
-                        ' · evaluation requires a saved immutable checkpoint; a trainer update by itself is not a runnable checkpoint.';
+                        ' · evaluation requires a saved immutable checkpoint; progress by itself is not a runnable checkpoint.';
                     details.append(progressLine);
                 }
                 for(const rule of requiredSuites) {
@@ -9874,7 +9880,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     if(!receipt) {
                         line.textContent=rule.suite_id+
                             ': no accepted evaluation receipt for the configured suite'+
-                            (currentValid?' (trainer update '+currentUpdate.toLocaleString()+')':'')+
+                            (currentValid?' ('+progressUnit+' '+currentUpdate.toLocaleString()+')':'')+
                             '. '+
                             (monitoring&&j.evaluation_monitor.include_baseline===false
                                 ?'First available checkpoint establishes the schedule cursor.'
@@ -9883,7 +9889,8 @@ document.addEventListener('DOMContentLoaded', () => {
                         const update=receipt.steps_completed;
                         const cadence=rule.every_n_checkpoints||
                             j.evaluation_monitor?.every_n_checkpoints||1;
-                        const next=Number.isSafeInteger(update)?update+cadence:null;
+                        const spacing=checkpointInterval*cadence;
+                        const next=Number.isSafeInteger(update)?update+spacing:null;
                         const interval=rule.min_minutes_between_evaluations||
                             j.evaluation_monitor?.min_minutes_between_evaluations;
                         const receiptTime=Date.parse(receipt.evaluated_at||'');
@@ -9900,15 +9907,21 @@ document.addEventListener('DOMContentLoaded', () => {
                         const eligible=monitoring
                             ?(next===null
                                 ?' · next after '+cadence+' newer checkpoint update(s)'
-                                :currentValid&&currentUpdate>=next
-                                    ?' · update eligibility reached; awaiting a saved checkpoint/evaluator receipt'
-                                    :' · next checkpoint eligible at update ≥ '+
-                                        next.toLocaleString())+clockEligibility
+                                :beesEvaluation
+                                    ?' · periodic evaluation every '+cadence+' saved checkpoint(s), about '+
+                                        spacing.toLocaleString()+' environment steps'+
+                                        (currentValid&&currentUpdate>=next
+                                            ?' · nominal interval reached; check saved snapshots/evaluator'
+                                            :' · nominal next step ≈ '+next.toLocaleString())
+                                    :currentValid&&currentUpdate>=next
+                                        ?' · update eligibility reached; awaiting a saved checkpoint/evaluator receipt'
+                                        :' · next checkpoint eligible at update ≥ '+
+                                            next.toLocaleString())+clockEligibility
                             :'';
                         line.textContent=rule.suite_id+': last completed '+
                             receipt.successes+'/'+receipt.trials+
                             ' ('+(100*receipt.successes/receipt.trials).toFixed(1)+'%)'+
-                            (Number.isSafeInteger(update)?' · update '+update.toLocaleString():'')+
+                            (Number.isSafeInteger(update)?' · '+progressUnit+' '+update.toLocaleString():'')+
                             eligible+
                             ' · checkpoint '+(receipt.checkpoint_sha256||'unreported')+
                             ' · suite SHA-256 '+(receipt.suite_sha256||'unreported')+
@@ -9932,10 +9945,11 @@ document.addEventListener('DOMContentLoaded', () => {
                     if(monitoring&&j.status==='running'&&
                         !j.capacity_released_at&&currentValid&&!throttled&&
                         (receipt||j.evaluation_monitor.include_baseline!==false)&&
-                        updatesSince>=Math.max(20,3*spacing))
+                        updatesSince>=Math.max(20,3*spacing*checkpointInterval))
                         line.textContent+=' REVIEW: no newer accepted suite receipt across '+
                             updatesSince.toLocaleString()+
-                            ' trainer updates. Check saved checkpoint availability, evaluator scheduler and archived failures. This is missing evaluation evidence, not a model score.';
+                            (beesEvaluation?' environment steps':' trainer updates')+
+                            '. Check saved checkpoint availability, evaluator scheduler and archived failures. This is missing evaluation evidence, not a model score.';
                     if(mismatched.length)
                         line.textContent+=' WARNING: '+mismatched.length+
                             ' sampled archived receipt(s) use a different suite SHA-256 than the configured pin '+

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import random
 import sqlite3
 from collections import OrderedDict
@@ -347,8 +348,9 @@ def _build_frozen_onnx_policy(
     # Historical opponents execute small deterministic batches alongside
     # independently scheduled Unity arenas. Let the collector own CPU
     # parallelism instead of creating a default host-wide ORT pool per role.
-    engine = OnnxPolicy(model_path, provider=provider,
-                        cpu_threads=1 if provider in (None, "CPUExecutionProvider") else None)
+    cpu_threads = (int(os.environ.get("BEES_HUB_EVAL_THREADS") or 1)
+                   if provider in (None, "CPUExecutionProvider") else None)
+    engine = OnnxPolicy(model_path, provider=provider, cpu_threads=cpu_threads)
     # ML-Agents 1.1.0 exports recurrent_in even for feed-forward policies; the
     # zero-width memory tensor is a placeholder, not recurrent state. Only a
     # positive exported memory size makes the frozen ONNX policy recurrent.
