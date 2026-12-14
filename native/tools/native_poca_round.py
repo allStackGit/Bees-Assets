@@ -6,12 +6,29 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True)
 class NativePocaHyperparameters:
-    """Only the POCA update values consumed by the native round owner."""
+    """POCA update values owned by the native learner boundary."""
 
     batch_size: int
     buffer_size: int
+    learning_rate: float
+    learning_rate_schedule: object
+    beta: float
+    beta_schedule: object
+    epsilon: float
+    epsilon_schedule: object
     lambd: float
     num_epoch: int
+
+
+@dataclass(frozen=True, slots=True)
+class NativePocaOptimizerConfig:
+    """Minimal settings consumed by the POCA optimizer implementation."""
+
+    max_steps: int
+    hyperparameters: NativePocaHyperparameters
+    reward_signals: object
+    network_settings: object
+    behavioral_cloning: None = None
 
 
 class NativePocaRound:

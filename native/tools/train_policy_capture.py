@@ -1888,7 +1888,11 @@ def main():
     from bees_mlagents_ppo_compat import (
         native_poca_optimizer_type, native_poca_update_policy,
     )
-    from native_poca_round import NativePocaHyperparameters, NativePocaRound
+    from native_poca_round import (
+        NativePocaHyperparameters,
+        NativePocaOptimizerConfig,
+        NativePocaRound,
+    )
 
     try:
         device = torch.device(args.device)
@@ -1980,8 +1984,20 @@ def main():
     native_hyperparameters = NativePocaHyperparameters(
         batch_size=settings.hyperparameters.batch_size,
         buffer_size=settings.hyperparameters.buffer_size,
+        learning_rate=settings.hyperparameters.learning_rate,
+        learning_rate_schedule=settings.hyperparameters.learning_rate_schedule,
+        beta=settings.hyperparameters.beta,
+        beta_schedule=settings.hyperparameters.beta_schedule,
+        epsilon=settings.hyperparameters.epsilon,
+        epsilon_schedule=settings.hyperparameters.epsilon_schedule,
         lambd=settings.hyperparameters.lambd,
         num_epoch=settings.hyperparameters.num_epoch,
+    )
+    native_optimizer_config = NativePocaOptimizerConfig(
+        max_steps=settings.max_steps,
+        hyperparameters=native_hyperparameters,
+        reward_signals=settings.reward_signals,
+        network_settings=settings.network_settings,
     )
     primary_path = args.manifest.resolve(strict=True)
     direct_inputs = [(args.capture, args.journal, primary_path)] if args.capture else []
@@ -2050,7 +2066,7 @@ def main():
     optimizer_type = native_poca_optimizer_type()
 
     def optimizer_factory(policy):
-        return optimizer_type(policy, settings)
+        return optimizer_type(policy, native_optimizer_config)
 
     memory = settings.network_settings.memory
     trainer = NativePocaRound(
