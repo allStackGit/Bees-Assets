@@ -127,15 +127,33 @@ class NativePocaRound:
     def _append_to_update_buffer(self, trajectory_buffer):
         if not self.should_still_train:
             return
+        fields = trajectory_buffer.keys()
+        if not trajectory_buffer.check_length(fields):
+            raise ValueError("native POCA trajectory fields have unequal lengths")
         if self.sequence_length is None:
-            fields = trajectory_buffer.keys()
-            if not trajectory_buffer.check_length(fields):
-                raise ValueError("native POCA trajectory fields have unequal lengths")
+            self._check_update_buffer_capacity(trajectory_buffer.num_experiences)
             self.update_buffer.append_buffer(trajectory_buffer, fields)
             return
+        experiences = trajectory_buffer.num_experiences
+        padded_experiences = (
+            (experiences + self.sequence_length - 1)
+            // self.sequence_length
+            * self.sequence_length
+        )
+        self._check_update_buffer_capacity(padded_experiences)
         trajectory_buffer.resequence_and_append(
             self.update_buffer, training_length=self.sequence_length,
         )
+
+    def _check_update_buffer_capacity(self, incoming_experiences):
+        buffer_size = self.hyperparameters.buffer_size
+        retained = self.update_buffer.num_experiences
+        if incoming_experiences > buffer_size - retained:
+            raise ValueError(
+                "native POCA capture exceeds configured buffer_size "
+                f"({retained} retained + {incoming_experiences} incoming > "
+                f"{buffer_size}); increase buffer_size for the complete input"
+            )
 
     def _update_end_episode_stats(self, agent_id, optimizer):
         for name, rewards in self.collected_rewards.items():
