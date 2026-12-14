@@ -133,7 +133,7 @@ class NativePocaPreallocatedField:
 
     def __getitem__(self, index):
         if isinstance(index, slice):
-            return NativePocaField(self._rows[:self._length][index].tolist())
+            return self._copy_field(self._rows[:self._length][index].tolist())
         if index < 0:
             index += self._length
         if not 0 <= index < self._length:
@@ -191,16 +191,21 @@ class NativePocaPreallocatedField:
         return self.__array__()
 
     def padded_to_batch(self, pad_value=0, dtype=None):
-        return NativePocaField(self).padded_to_batch(
+        return self._copy_field(self).padded_to_batch(
             pad_value=pad_value, dtype=dtype,
         )
 
     def get_batch(self, batch_size=None, training_length=1, sequential=True):
-        return NativePocaField(self).get_batch(
+        return self._copy_field(self).get_batch(
             batch_size=batch_size,
             training_length=training_length,
             sequential=sequential,
         )
+
+    def _copy_field(self, values):
+        field = NativePocaField(values)
+        field.padding_value = self.padding_value
+        return field
 
 
 class NativePocaFieldView:
