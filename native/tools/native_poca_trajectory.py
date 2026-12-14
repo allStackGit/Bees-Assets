@@ -108,8 +108,6 @@ class NativePocaTrajectory:
         if not self.steps:
             raise ValueError("native POCA trajectory must contain at least one step")
         has_memory = self.steps[0].memory is not None
-        if any((step.memory is not None) != has_memory for step in self.steps):
-            raise ValueError("native POCA trajectory steps must agree on memory state")
 
         buffer = AgentBuffer()
         # The native capture ABI has one flattened vector observation. Keep
@@ -143,6 +141,10 @@ class NativePocaTrajectory:
         next_discrete = None
         next_group_observations = None
         for step_index, experience in enumerate(self.steps):
+            if (experience.memory is not None) != has_memory:
+                raise ValueError(
+                    "native POCA trajectory steps must agree on memory state"
+                )
             is_last_step = step_index == len(self.steps) - 1
             next_obs = (
                 self.steps[step_index + 1].obs
