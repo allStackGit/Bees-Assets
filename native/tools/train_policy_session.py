@@ -1204,6 +1204,12 @@ def measured_learner_pipeline(completed):
             "round": number,
             "optimizer_device": metrics["optimizer_device"],
             "optimizer_input_steps": metrics["optimizer_input_steps"],
+            **({
+                "optimizer_buffer_size": metrics["optimizer_buffer_size"],
+                "optimizer_buffer_capacity_steps":
+                    metrics["optimizer_buffer_capacity_steps"],
+                "optimizer_buffer_used_steps": metrics["optimizer_buffer_used_steps"],
+            } if "optimizer_buffer_capacity_steps" in metrics else {}),
             "learner_wall_seconds": total,
             "trajectory_processing_wall_seconds": preparation,
             "capture_read_and_validation_wall_seconds": read,
@@ -1262,6 +1268,19 @@ def measured_learner_pipeline(completed):
             total_steps / total_update if total_update > 0 else None,
         "optimizer_input_steps_per_learner_wall_second":
             total_steps / total_wall if total_wall > 0 else None,
+        "buffer_capacity_measured_rounds": sum(
+            "optimizer_buffer_capacity_steps" in row for row in measured
+        ),
+        "maximum_optimizer_buffer_capacity_steps": max(
+            (row["optimizer_buffer_capacity_steps"] for row in measured
+             if "optimizer_buffer_capacity_steps" in row),
+            default=None,
+        ),
+        "maximum_optimizer_buffer_used_steps": max(
+            (row["optimizer_buffer_used_steps"] for row in measured
+             if "optimizer_buffer_used_steps" in row),
+            default=None,
+        ),
         "rounds": measured,
     }
 
@@ -1833,6 +1852,13 @@ def progress_snapshot(completed, target, evaluations=None, baseline_holdout=None
              "stage_serialized_arenas":
                  record["rollout_metrics"].get("parallel_stage_id_serialized_arenas"),
              "optimizer_input_steps": record["learner_metrics"]["optimizer_input_steps"],
+             **({
+                 "optimizer_buffer_size": record["learner_metrics"]["optimizer_buffer_size"],
+                 "optimizer_buffer_capacity_steps":
+                     record["learner_metrics"]["optimizer_buffer_capacity_steps"],
+                 "optimizer_buffer_used_steps":
+                     record["learner_metrics"]["optimizer_buffer_used_steps"],
+             } if "optimizer_buffer_capacity_steps" in record["learner_metrics"] else {}),
              "refreshed_opponent_slot":
                  record["learner_metrics"].get("refreshed_opponent_slot"),
              "training_outcomes": record["learner_metrics"].get("training_outcomes", {}),
