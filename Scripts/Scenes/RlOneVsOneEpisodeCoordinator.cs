@@ -216,6 +216,10 @@ internal sealed class RlOneVsOneEpisodeCoordinator : MonoBehaviour
     // ships are side-specific; neutral environmental categories have the same denominator for both
     // sides. Collision asteroids are deliberately absent because they can spawn throughout battle.
     private readonly int[] _enemyShipDiscoveryValue = new int[2];
+    private readonly Dictionary<long, int>[] _undiscoveredEnemyShipValues =
+    {
+        new Dictionary<long, int>(), new Dictionary<long, int>()
+    };
     private readonly int[] _miningAsteroidDiscoveryValue = new int[2];
     private readonly int[] _staticObstacleDiscoveryValue = new int[2];
     private readonly int[] _mapObjectDiscoveryValue = new int[2];
@@ -229,7 +233,6 @@ internal sealed class RlOneVsOneEpisodeCoordinator : MonoBehaviour
     };
     private readonly bool[] _hasRecordedDeathAttribution = new bool[2];
     private readonly bool[] _lastDeathWasOpponentCaused = new bool[2];
-    private readonly HashSet<long>[] _rewardedShipDiscoveryIds = { new HashSet<long>(), new HashSet<long>() };
     private readonly HashSet<int>[] _rewardedMiningAsteroidDiscoveryIds = { new HashSet<int>(), new HashSet<int>() };
     private readonly HashSet<int>[] _rewardedObstacleDiscoveryIds = { new HashSet<int>(), new HashSet<int>() };
     private readonly HashSet<int>[] _rewardedMapObjectDiscoveryIds = { new HashSet<int>(), new HashSet<int>() };
@@ -1083,11 +1086,6 @@ internal sealed class RlOneVsOneEpisodeCoordinator : MonoBehaviour
 
     private void AwardShipDiscovery(int side, int sideIndex, Ship spotted)
     {
-        if (!_rewardedShipDiscoveryIds[sideIndex].Add(spotted.Id))
-        {
-            return;
-        }
-
         if (sideIndex == 0 && _beeFirstContactSeconds < 0f)
         {
             _beeFirstContactSeconds = ElapsedEpisodeSeconds;
@@ -1097,14 +1095,19 @@ internal sealed class RlOneVsOneEpisodeCoordinator : MonoBehaviour
             _humanFirstContactSeconds = ElapsedEpisodeSeconds;
         }
 
-        // First sighting of every enemy ship, including free tactical children/minions, uses the
-        // same TSV-scaled enemy-discovery shaping. Children remain excluded only from persistent
-        // fleet-value damage/loss shaping.
+        // Use fixed episode-start ship values, exactly once per ship. Later spawns
+        // cannot consume or increase the starting fleet's discovery budget.
+        var remaining = _undiscoveredEnemyShipValues[sideIndex];
+        if (!remaining.TryGetValue(spotted.Id, out int startingValue))
+        {
+            return;
+        }
+        remaining.Remove(spotted.Id);
         float reward = RlOneVsOneReward.CalculateStaticDiscoveryReward(
-            Mathf.Max(1, spotted.Tsv),
+            startingValue,
             _enemyShipDiscoveryValue[sideIndex],
             RlOneVsOneReward.EnemyShipDiscoveryBudget);
-        ApplyImmediateTsvReward(side, reward, "discovery");
+        EmitImmediateTsvReward(side, sideIndex, reward, "discovery");
     }
 
     private void AwardMiningAsteroidDiscovery(int side, int sideIndex, MiningAsteroid asteroid)
@@ -1510,14 +1513,14 @@ internal sealed class RlOneVsOneEpisodeCoordinator : MonoBehaviour
             _collisionAsteroidDiscoveryCount[sideIndex] = 0;
             _rawPositiveShapingReward[sideIndex] = 0d;
             _rawNegativeShapingReward[sideIndex] = 0d;
-            _rewardedShipDiscoveryIds[sideIndex].Clear();
+            _undiscoveredEnemyShipValues[sideIndex].Clear();
             _rewardedMiningAsteroidDiscoveryIds[sideIndex].Clear();
             _rewardedObstacleDiscoveryIds[sideIndex].Clear();
             _rewardedMapObjectDiscoveryIds[sideIndex].Clear();
         }
 
-        _enemyShipDiscoveryValue[0] = SumShipDiscoveryValue(level.State.GetShips(humanSide));
-        _enemyShipDiscoveryValue[1] = SumShipDiscoveryValue(level.State.GetShips(beeSide));
+        _enemyShipDiscoveryValue[0] = CaptureShipDiscoveryValues(level.State.GetShips(humanSide), _undiscoveredEnemyShipValues[0]);
+        _enemyShipDiscoveryValue[1] = CaptureShipDiscoveryValues(level.State.GetShips(beeSide), _undiscoveredEnemyShipValues[1]);
 
         int miningValue = 0;
         int staticObstacleValue = 0;
@@ -1598,15 +1601,20 @@ internal sealed class RlOneVsOneEpisodeCoordinator : MonoBehaviour
         }
     }
 
-    private static int SumShipDiscoveryValue(List<Ship> ships)
+    private static int CaptureShipDiscoveryValues(List<Ship> ships, Dictionary<long, int> values)
     {
         int total = 0;
         for (int shipIndex = 0; shipIndex < ships.Count; shipIndex++)
         {
             Ship ship = ships[shipIndex];
-            if (ship != null && !ship.IsDead && HasPersistentFleetValue(ship))
+            if (ship != null && !ship.IsDead && ship.Tsv > 0)
             {
-                total += Mathf.Max(1, ship.Tsv);
+                int value = ship.Tsv;
+                if (!values.ContainsKey(ship.Id))
+                {
+                    values.Add(ship.Id, value);
+                    total += value;
+                }
             }
         }
         return total;
@@ -1652,6 +1660,11 @@ internal sealed class RlOneVsOneEpisodeCoordinator : MonoBehaviour
             emittedReward = -(float)Math.Max(0d, boundedIncrement);
         }
 
+        EmitImmediateTsvReward(side, sideIndex, emittedReward, source);
+    }
+
+    private void EmitImmediateTsvReward(int side, int sideIndex, float emittedReward, string source)
+    {
         if (sideIndex == 0)
         {
             _beeTsvRewardThisEpisode += emittedReward;

@@ -14,8 +14,8 @@ internal static class RlOneVsOneReward
     internal const float MaximumEpisodeTimePenalty = 0.01f;
 
     // Tactical shaping is bounded independently for each sign, with one shared episode-wide
-    // budget per sign. Damage, hazards, discovery, and near/missed shots all participate.
-    // Terminal and economic rewards remain separate from this shaping budget.
+    // budget per sign. Damage, hazards, environmental discovery, and near/missed shots participate.
+    // Enemy ship discovery, terminal and economic rewards remain separate from this shaping budget.
     internal const float MaximumPositiveShapingReward = 0.2f;
     internal const float MaximumNegativeShapingReward = MaximumPositiveShapingReward;
     // Ordinary misses incur negative shaping; near misses earn positive shaping instead.
@@ -24,10 +24,10 @@ internal static class RlOneVsOneReward
     internal const float RawNearMissReward = 0.03f;
     internal const float NearMissDistance = 2f;
 
-    // Discovery is intentionally a small fraction of combat outcome shaping. Static categories are
-    // normalized against the value present when the episode begins. Collision asteroids can spawn
-    // indefinitely, so they use a convergent sequence instead of an episode-start denominator.
-    internal const float EnemyShipDiscoveryBudget = 0.006f;
+    // Enemy fleet discovery has its own linear episode budget, weighted by starting ship TSV.
+    // Environmental discovery remains bounded tactical shaping. Collision asteroids use a
+    // convergent sequence because they can spawn indefinitely.
+    internal const float EnemyShipDiscoveryBudget = 0.1f;
     internal const float MiningAsteroidDiscoveryBudget = 0.0015f;
     internal const float StaticObstacleDiscoveryBudget = 0.0015f;
     internal const float MapObjectDiscoveryBudget = 0.001f;

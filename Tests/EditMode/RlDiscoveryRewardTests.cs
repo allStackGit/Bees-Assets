@@ -24,7 +24,7 @@ namespace Bees.Tests.EditMode
             Assert.That(RuntimeAssembly.GetStaticField(_rewardType, "TsvRewardScale"), Is.EqualTo(0.1f));
             Assert.That(RuntimeAssembly.GetStaticField(_rewardType, "MaximumEpisodeTimePenalty"), Is.EqualTo(0.01f));
             Assert.That(RuntimeAssembly.GetStaticField(_rewardType, "MaximumPositiveShapingReward"), Is.EqualTo(0.2f));
-            Assert.That(RuntimeAssembly.GetStaticField(_rewardType, "EnemyShipDiscoveryBudget"), Is.EqualTo(0.006f));
+            Assert.That(RuntimeAssembly.GetStaticField(_rewardType, "EnemyShipDiscoveryBudget"), Is.EqualTo(0.1f));
             Assert.That(RuntimeAssembly.GetStaticField(_rewardType, "MiningAsteroidDiscoveryBudget"), Is.EqualTo(0.0015f));
             Assert.That(RuntimeAssembly.GetStaticField(_rewardType, "StaticObstacleDiscoveryBudget"), Is.EqualTo(0.0015f));
             Assert.That(RuntimeAssembly.GetStaticField(_rewardType, "MapObjectDiscoveryBudget"), Is.EqualTo(0.001f));
@@ -48,7 +48,7 @@ namespace Bees.Tests.EditMode
             Assert.That(maximumPositiveShaping, Is.GreaterThan(0f));
             Assert.That(maximumPositiveShaping, Is.LessThan(winReward));
             Assert.That(totalDiscoveryBudget, Is.GreaterThan(0f));
-            Assert.That(totalDiscoveryBudget, Is.LessThan(maximumPositiveShaping));
+            Assert.That(totalDiscoveryBudget + maximumPositiveShaping, Is.LessThan(winReward));
         }
 
         [Test]
