@@ -205,8 +205,12 @@ class NativePocaSegmentedField:
     def __array__(self, dtype=None, copy=None):
         import numpy as np
 
-        result = np.asarray(list(self), dtype=dtype)
-        return result.copy() if copy else result
+        if copy is False:
+            raise ValueError("native POCA segmented fields cannot expose a zero-copy array")
+        # Building an ndarray from these Python-backed segments already makes
+        # the requested copy; copying that result again needlessly doubles the
+        # peak numeric allocation on NumPy versions that pass copy=True here.
+        return np.asarray(list(self), dtype=dtype)
 
     @property
     def contains_lists(self):
