@@ -6893,6 +6893,21 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         # ML-Agents' stock trajectory handler also runs at bookkeeping boundaries.
         if getattr(self.optimizer, "_bees_factorized_poca", False):
             _compact_factorized_poca_buffer_group_observations(trajectory_buffer)
+        native_optimizer = _NATIVE_POCA_OPTIMIZER_TYPE
+        if native_optimizer is not None and isinstance(self.optimizer, native_optimizer):
+            from bees_native_poca_buffer import NativePocaBuffer, NativePocaField
+
+            if not isinstance(self.update_buffer, NativePocaBuffer):
+                native_buffer = NativePocaBuffer()
+                for key in self.update_buffer:
+                    native_buffer[key] = NativePocaField(self.update_buffer[key])
+                native_buffer.last_brain_info = getattr(
+                    self.update_buffer, "last_brain_info", None
+                )
+                native_buffer.last_take_action_outputs = getattr(
+                    self.update_buffer, "last_take_action_outputs", None
+                )
+                self.update_buffer = native_buffer
         return original_poca_append_update_buffer(self, trajectory_buffer)
 
     def _stage_poca_trajectories(trainer):
