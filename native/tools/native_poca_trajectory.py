@@ -127,11 +127,11 @@ class NativePocaTrajectory:
     def to_poca_buffer(self):
         """Write the native learner's POCA row contract into its buffer."""
         import numpy as np
-        from mlagents.trainers.buffer import (
-            BufferKey,
-            ObservationKeyPrefix,
+        from bees_native_poca_buffer import (
+            NativePocaBuffer,
+            NativePocaFieldKey as FieldKey,
+            NativePocaObservationPrefix as ObservationPrefix,
         )
-        from bees_native_poca_buffer import NativePocaBuffer
 
         if not self.steps:
             raise ValueError("native POCA trajectory must contain at least one step")
@@ -141,29 +141,29 @@ class NativePocaTrajectory:
         # The native capture ABI has one flattened vector observation. Keep
         # that vector directly on each row instead of wrapping it in a
         # one-element list for the lifetime of every trajectory.
-        observation_field = buffer[(ObservationKeyPrefix.OBSERVATION, 0)]
-        next_observation_field = buffer[(ObservationKeyPrefix.NEXT_OBSERVATION, 0)]
-        group_observation_field = buffer[(ObservationKeyPrefix.GROUP_OBSERVATION, 0)]
-        next_group_observation_field = buffer[(ObservationKeyPrefix.NEXT_GROUP_OBSERVATION, 0)]
-        group_continuous_field = buffer[BufferKey.GROUP_CONTINUOUS_ACTION]
-        group_discrete_field = buffer[BufferKey.GROUP_DISCRETE_ACTION]
-        groupmate_rewards_field = buffer[BufferKey.GROUPMATE_REWARDS]
-        group_reward_field = buffer[BufferKey.GROUP_REWARD]
-        group_next_continuous_field = buffer[BufferKey.GROUP_NEXT_CONT_ACTION]
-        group_next_discrete_field = buffer[BufferKey.GROUP_NEXT_DISC_ACTION]
-        masks_field = buffer[BufferKey.MASKS]
-        done_field = buffer[BufferKey.DONE]
-        group_dones_field = buffer[BufferKey.GROUP_DONES]
-        continuous_action_field = buffer[BufferKey.CONTINUOUS_ACTION]
-        discrete_action_field = buffer[BufferKey.DISCRETE_ACTION]
-        next_continuous_action_field = buffer[BufferKey.NEXT_CONT_ACTION]
-        next_discrete_action_field = buffer[BufferKey.NEXT_DISC_ACTION]
-        continuous_log_probs_field = buffer[BufferKey.CONTINUOUS_LOG_PROBS]
-        discrete_log_probs_field = buffer[BufferKey.DISCRETE_LOG_PROBS]
-        action_mask_field = buffer[BufferKey.ACTION_MASK]
-        previous_action_field = buffer[BufferKey.PREV_ACTION]
-        environment_rewards_field = buffer[BufferKey.ENVIRONMENT_REWARDS]
-        memory_field = buffer[BufferKey.MEMORY] if has_memory else None
+        observation_field = buffer[(ObservationPrefix.OBSERVATION, 0)]
+        next_observation_field = buffer[(ObservationPrefix.NEXT_OBSERVATION, 0)]
+        group_observation_field = buffer[(ObservationPrefix.GROUP_OBSERVATION, 0)]
+        next_group_observation_field = buffer[(ObservationPrefix.NEXT_GROUP_OBSERVATION, 0)]
+        group_continuous_field = buffer[FieldKey.GROUP_CONTINUOUS_ACTION]
+        group_discrete_field = buffer[FieldKey.GROUP_DISCRETE_ACTION]
+        groupmate_rewards_field = buffer[FieldKey.GROUPMATE_REWARDS]
+        group_reward_field = buffer[FieldKey.GROUP_REWARD]
+        group_next_continuous_field = buffer[FieldKey.GROUP_NEXT_CONT_ACTION]
+        group_next_discrete_field = buffer[FieldKey.GROUP_NEXT_DISC_ACTION]
+        masks_field = buffer[FieldKey.MASKS]
+        done_field = buffer[FieldKey.DONE]
+        group_dones_field = buffer[FieldKey.GROUP_DONES]
+        continuous_action_field = buffer[FieldKey.CONTINUOUS_ACTION]
+        discrete_action_field = buffer[FieldKey.DISCRETE_ACTION]
+        next_continuous_action_field = buffer[FieldKey.NEXT_CONT_ACTION]
+        next_discrete_action_field = buffer[FieldKey.NEXT_DISC_ACTION]
+        continuous_log_probs_field = buffer[FieldKey.CONTINUOUS_LOG_PROBS]
+        discrete_log_probs_field = buffer[FieldKey.DISCRETE_LOG_PROBS]
+        action_mask_field = buffer[FieldKey.ACTION_MASK]
+        previous_action_field = buffer[FieldKey.PREV_ACTION]
+        environment_rewards_field = buffer[FieldKey.ENVIRONMENT_REWARDS]
+        memory_field = buffer[FieldKey.MEMORY] if has_memory else None
         obs = self.steps[0].obs
         next_continuous = None
         next_discrete = None

@@ -3,6 +3,39 @@
 from collections.abc import MutableMapping
 
 
+class NativePocaFieldKey:
+    """Framework-independent labels for the native trajectory fields."""
+
+    ACTION_MASK = "action_mask"
+    CONTINUOUS_ACTION = "continuous_action"
+    NEXT_CONT_ACTION = "next_continuous_action"
+    CONTINUOUS_LOG_PROBS = "continuous_log_probs"
+    DISCRETE_ACTION = "discrete_action"
+    NEXT_DISC_ACTION = "next_discrete_action"
+    DISCRETE_LOG_PROBS = "discrete_log_probs"
+    DONE = "done"
+    ENVIRONMENT_REWARDS = "environment_rewards"
+    MASKS = "masks"
+    MEMORY = "memory"
+    PREV_ACTION = "prev_action"
+    GROUP_DONES = "group_dones"
+    GROUPMATE_REWARDS = "groupmate_rewards"
+    GROUP_REWARD = "group_reward"
+    GROUP_CONTINUOUS_ACTION = "group_continuous_action"
+    GROUP_DISCRETE_ACTION = "group_discrete_action"
+    GROUP_NEXT_CONT_ACTION = "group_next_continuous_action"
+    GROUP_NEXT_DISC_ACTION = "group_next_discrete_action"
+
+
+class NativePocaObservationPrefix:
+    """Framework-independent observation field prefixes."""
+
+    OBSERVATION = "obs"
+    NEXT_OBSERVATION = "next_obs"
+    GROUP_OBSERVATION = "group_obs"
+    NEXT_GROUP_OBSERVATION = "next_group_obs"
+
+
 class NativePocaField(list):
     """The row and padding operations consumed by the native PPO path."""
 
@@ -352,6 +385,16 @@ class NativePocaBuffer(MutableMapping):
 
     def __contains__(self, key):
         return key in self._fields
+
+    def remap_keys(self, mapper):
+        """Translate field labels at the boundary to an external optimizer."""
+        remapped = {}
+        for key, field in self._fields.items():
+            mapped_key = mapper(key)
+            if mapped_key in remapped:
+                raise ValueError("native POCA field key remapping collision")
+            remapped[mapped_key] = field
+        self._fields = remapped
 
     @property
     def num_experiences(self):
