@@ -139,6 +139,8 @@ class NativePocaTrajectory:
         environment_rewards_field = buffer[BufferKey.ENVIRONMENT_REWARDS]
         memory_field = buffer[BufferKey.MEMORY] if has_memory else None
         obs = self.steps[0].obs
+        next_continuous = None
+        next_discrete = None
         for step_index, experience in enumerate(self.steps):
             is_last_step = step_index == len(self.steps) - 1
             next_obs = (
@@ -148,15 +150,22 @@ class NativePocaTrajectory:
             observation_field.append(obs)
             next_observation_field.append(next_obs)
 
-            teammate_continuous = []
-            teammate_discrete = []
+            # The previous row already materialized these same next-step
+            # actions. Reuse those completed lists for this row's teammate
+            # action fields instead of allocating and filling them twice.
+            teammate_continuous = next_continuous
+            teammate_discrete = next_discrete
+            if teammate_continuous is None:
+                teammate_continuous = []
+                teammate_discrete = []
             teammate_rewards = []
             group_dones = []
             group_observations = []
             for status in experience.group_status:
                 teammate_rewards.append(status.reward)
-                teammate_continuous.append(status.action.continuous)
-                teammate_discrete.append(status.action.discrete)
+                if step_index == 0:
+                    teammate_continuous.append(status.action.continuous)
+                    teammate_discrete.append(status.action.discrete)
                 group_dones.append(status.done)
                 group_observations.append(status.obs)
             group_continuous_field.append(teammate_continuous)
@@ -171,10 +180,13 @@ class NativePocaTrajectory:
                 self.steps[step_index + 1].group_status
                 if not is_last_step else experience.group_status
             )
-            for status in next_statuses:
-                next_continuous.append(status.action.continuous)
-                next_discrete.append(status.action.discrete)
-                if not is_last_step:
+            if is_last_step:
+                next_continuous = teammate_continuous
+                next_discrete = teammate_discrete
+            else:
+                for status in next_statuses:
+                    next_continuous.append(status.action.continuous)
+                    next_discrete.append(status.action.discrete)
                     next_group_observations.append(status.obs)
             if is_last_step:
                 for teammate in self.next_group_obs:
