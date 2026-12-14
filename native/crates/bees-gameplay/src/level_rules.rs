@@ -1749,7 +1749,9 @@ impl<M, A> NativeLevelState<M, A> {
         &mut self, terminal: bool, completed_tick: u64,
         random: &mut RandomStream,
     ) -> Result<bool, String>
-    where M: NativeLevelCommandContext
+    where
+        M: NativeLevelCommandContext + NativeLevelRewardMetadata,
+        A: FnMut(SquadLifetime, i64) -> Result<SquadLifetime, SquadRosterError>,
     {
         let mut environment_changed = false;
         let resume_rendered_coroutine = self.scheduled_frame_has_physics_steps &&
@@ -1814,7 +1816,7 @@ impl<M, A> NativeLevelState<M, A> {
                 self.events.publish_timed_command_events_for_rendered_frame(
                     completed_tick, &self.combat,
                     &self.combat.events()[previous_event_count..],
-                    |mother, beacon| allocate_late_minion(mother, beacon),
+                    |mother, beacon| (*allocate_late_minion)(mother, beacon),
                 ).map_err(|error| format!("native no-step timed command publication: {error:?}"))?;
                 for finished in &self.events.latest_finished_commands()[previous_finished_count..] {
                     if !self.events.commands().has_active(finished.owner) {
@@ -2267,7 +2269,7 @@ where
                     state.decisions.period_for_agent(ship_id)
                 };
                 state.events.set_policy_controller_decision_period(
-                    completed_tick, ship_id, binding_revision, period,
+                    completed_tick, ship_id, binding_revision, period.get(),
                 );
             }
             state.decisions.set_agent_periods(

@@ -11,6 +11,7 @@ use bees_sim::episode_terminal::{
     EpisodeTerminalError, EpisodeTerminalMeasurements, EpisodeTerminalResult,
     EpisodeTerminalRewards, NativeEpisodeTerminal, SurvivalObjective, SurvivalStatus,
     DemolitionObjective, DemolitionStatus, EscortObjective, EscortStatus,
+    TargetShipObjective,
 };
 use bees_sim::rl_economy::{
     EconomicLedgerError, EconomicLedgerMeasurements, EpisodeEconomicLedger,
@@ -361,6 +362,10 @@ impl NativeEpisodeRewardCoordinator {
 
     pub fn demolition_status(&self) -> Option<DemolitionStatus> {
         self.terminal.demolition_status()
+    }
+
+    pub fn target_ship_objective(&self) -> Option<TargetShipObjective> {
+        self.terminal.target_ship_objective()
     }
 
     pub fn escort_status(&self) -> Option<EscortStatus> {

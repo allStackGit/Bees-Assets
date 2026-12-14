@@ -142,7 +142,7 @@ pub fn native_squad_order_from_catalog<'a>(
             offset_from_center: offset,
             clearance,
             mobile: body.motion.mobile,
-            can_override_bounds: body.can_override_bounds,
+            can_override_bounds: world.ship_can_override_bounds(ship_id),
         });
     }
     let order = NativeSquadOrder {

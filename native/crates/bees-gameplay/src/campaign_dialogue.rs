@@ -868,11 +868,11 @@ impl CampaignDialogue {
                 CampaignCue::BeenocularsUpload(milestone)) =>
                 *next_milestone > 0 &&
                 UploadMilestone::ORDERED.get(*next_milestone - 1) == Some(&milestone) &&
-                usize::from(sequence) == *next_milestone,
+                sequence as usize == *next_milestone,
             (DialogueMode::Beenoculars { next_milestone, .. },
                 CampaignCue::BeenocularsVictory | CampaignCue::BeenocularsDefeat) =>
                 *next_milestone <= UploadMilestone::ORDERED.len() &&
-                usize::from(sequence) == *next_milestone + 1,
+                sequence as usize == *next_milestone + 1,
             (DialogueMode::PlutoPushback { speaker_mask: authored, combat_released: false },
                 CampaignCue::PlutoPushbackBriefing { speaker_mask }) =>
                 sequence == 0 && *authored == speaker_mask && speaker_mask <= 0b1111,
@@ -995,11 +995,11 @@ impl CampaignDialogue {
             (DialogueMode::UranusOffensive { discovered, hit_reported,
                 destroyed_reported, has_factory: original, has_factory_reserve, .. },
                 CampaignCue::UranusOffensiveEnding { has_factory, .. }) =>
-                match has_factory_reserve {
+                (match has_factory_reserve {
                     Some(true) => has_factory,
                     Some(false) => true,
                     None => *original == has_factory,
-                } && sequence ==
+                }) && sequence ==
                     1 + u32::from(*discovered) + u32::from(*hit_reported) +
                         u32::from(*destroyed_reported),
             (DialogueMode::UranusDefensive {
@@ -1056,13 +1056,13 @@ impl CampaignDialogue {
             (DialogueMode::UranusNewThreat {
                 loss_reported, charge_observed, charge_reported,
                 reinforcement_reported, has_cruiser: authored,
-                has_cruiser_reserve,
+                has_cruiser_reserve, ..
             }, CampaignCue::UranusNewThreatEnding { has_cruiser, .. }) =>
-                match has_cruiser_reserve {
+                (match has_cruiser_reserve {
                     Some(true) => has_cruiser,
                     Some(false) => true,
                     None => *authored == has_cruiser,
-                } &&
+                }) &&
                 (!*charge_reported || *charge_observed) &&
                 sequence == 1 + u32::from(*loss_reported) +
                     u32::from(*charge_reported) + u32::from(*reinforcement_reported),
@@ -1129,7 +1129,8 @@ impl CampaignDialogue {
     /// line. The campaign owner sends this versioned one-shot transition;
     /// the normal reinforcement event then admits the physical source hulls.
     pub fn set_pluto_pushback_combat_ready(&mut self, sequence: u32) -> bool {
-        if self.sequence != sequence || self.cue != CampaignCue::PlutoPushbackBriefing {
+        if self.sequence != sequence ||
+            !matches!(self.cue, CampaignCue::PlutoPushbackBriefing { .. }) {
             return false;
         }
         let DialogueMode::PlutoPushback { combat_released, .. } = &mut self.mode

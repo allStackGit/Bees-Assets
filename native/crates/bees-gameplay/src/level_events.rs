@@ -17,6 +17,7 @@ use bees_sim::navigation_runtime::NavigationRuntime;
 use bees_sim::simulation::RandomStream;
 use bees_sim::rl_shaping::{DamageRewardMetadata, RewardEmission};
 use bees_sim::rl_discovery::DiscoveryKind;
+use bees_sim::timer::ScaledTimer;
 
 use crate::command_credit::{
     CommandCreditError, NativeCommandCreditLedger, NativeCommandCreditCheckpoint,
@@ -348,7 +349,7 @@ impl NativeLevelDeliveryCheckpoint {
         if self.pending_notifications.iter().any(|entry| matches!(
             &entry.kind,
             NativeLevelNotificationKind::PolicyControllerAdmitted {
-                ship_id, binding_revision, side, group_agent,
+                ship_id, binding_revision, side, group_agent, ..
             } if *ship_id <= 0 || *binding_revision == 0 ||
                 *side <= 0 || *group_agent == 0
         )) {
@@ -2660,7 +2661,18 @@ impl NativeLevelEventProcessor {
         )?;
         self.next_tick = self.next_tick.checked_add(1)
             .expect("monotonic native Level tick exhausted");
-        self.retire_finished_fire_barge_attribution(world);
+        if !self.fire_barge_killers.is_empty() {
+            self.active_fire_barge_explosions.clear();
+            self.active_fire_barge_explosions.extend(
+                world.render_projectiles()
+                    .filter(|(shot, _)| shot.owner.shooter_is_fire_barge)
+                    .map(|(shot, _)| shot.owner.shooter_id),
+            );
+            let active_explosions = &self.active_fire_barge_explosions;
+            self.fire_barge_killers.retain(|ship_id, _|
+                active_explosions.contains(ship_id)
+            );
+        }
         self.player_attack_markers.retain(|&(_, ship_id), tick| {
             completed_tick.saturating_sub(*tick) as f32 * dt_seconds < PLAYER_ATTACK_MARKER_SECONDS &&
                 world.ship_body(ship_id).is_some_and(|body| body.active)

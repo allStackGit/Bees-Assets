@@ -4081,6 +4081,10 @@ fn next_sign(random: &mut RandomStream) -> f32 {
     if random.unity_next(2) > 0 { 1.0 } else { -1.0 }
 }
 
+fn next_unit(random: &mut RandomStream) -> f32 {
+    random.unity_float(1.0)
+}
+
 /// Rebase one command's surviving member offsets from the same source
 /// sprite-extent geometry used by the Level, preserving original member
 /// iteration order, mobility and authored Pathfinder clearance. This

@@ -1377,7 +1377,7 @@ impl NativePlayerSquadPlan {
             }
             members.push(SquadFormationMember {
                 ship_id, offset_from_center: offset, clearance, mobile: body.motion.mobile,
-                can_override_bounds: body.can_override_bounds,
+                can_override_bounds: state.combat.ship_can_override_bounds(ship_id),
             });
         }
         Ok(Self { tick: world.tick(), owner, members, options })

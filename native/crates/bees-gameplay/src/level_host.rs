@@ -758,7 +758,14 @@ impl NativeLevelBatchDriver {
     pub fn prepare_recovery<M, A>(
         checkpoint: NativeLevelDriverRecoveryCheckpoint,
         simulation: &Simulation<NativeLevelState<M, A>, NativeLevelRules>,
-    ) -> Result<Self, NativeLevelDriverError> {
+    ) -> Result<Self, NativeLevelDriverError>
+    where
+        M: crate::level_rules::NativeLevelRewardMetadata +
+            crate::level_rules::NativeLevelCommandContext,
+        A: FnMut(
+            bees_hivemind::session::SquadLifetime, i64,
+        ) -> Result<bees_hivemind::session::SquadLifetime, crate::squads::SquadRosterError>,
+    {
         Self::prepare_recovery_for_layout(
             checkpoint,
             (0..simulation.world_count()).map(|index| {

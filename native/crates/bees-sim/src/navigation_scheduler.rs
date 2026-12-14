@@ -389,7 +389,7 @@ fn solve_job(
     let to = job.frame.world_to_level(job.request.destination);
     let deadline = Instant::now().checked_add(UNITY_SEARCH_TIME_LIMIT);
     let mut result = search.find_level_path_until(
-        &job.clearance,
+        job.clearance.as_ref(),
         from,
         to,
         job.request.ship_clearance,

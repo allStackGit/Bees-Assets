@@ -2789,7 +2789,7 @@ impl KinematicPhysics {
     pub fn replace_ended_obstacle(
         &mut self,
         index: usize,
-        obstacle: ObstacleBody,
+        mut obstacle: ObstacleBody,
     ) -> Result<(), PhysicsError> {
         let slot = self.obstacles.get(index)
             .ok_or(PhysicsError::MissingObstacleSlot)?;

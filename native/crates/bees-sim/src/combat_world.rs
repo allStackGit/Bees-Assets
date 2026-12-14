@@ -3741,12 +3741,15 @@ impl CombatWorld {
     pub fn spawn_next_full_collision_asteroid(
         &mut self, random: &mut RandomStream,
     ) -> Result<(i64, FullAsteroidMotion), CombatWorldError> {
-        let stage = self.full_asteroid_stage.as_ref()
-            .ok_or(CombatWorldError::InvalidFragmentationConfiguration)?;
+        if self.full_asteroid_stage.is_none() {
+            return Err(CombatWorldError::InvalidFragmentationConfiguration);
+        }
         // Preflight ID exhaustion before RNG, pool ownership or collider
         // mutation. A failure during setup is returned, not recorded as
         // a fabricated successful asteroid in episode measurements.
         let id = self.reserve_entity_ids(1)?;
+        let stage = self.full_asteroid_stage.as_ref()
+            .expect("full asteroid stage was checked before reserving");
         let reused = self.pooled_full_asteroid_profiles.last().copied();
         let profile = if let Some(profile) = reused {
             profile
@@ -4057,6 +4060,10 @@ impl CombatWorld {
         if enabled { self.ship_bounds_overrides.insert(ship_id); }
         else { self.ship_bounds_overrides.remove(&ship_id); }
         Ok(())
+    }
+
+    pub fn ship_can_override_bounds(&self, ship_id: i64) -> bool {
+        self.ship_bounds_overrides.contains(&ship_id)
     }
 
     /// Source Scout exit: leave south from the current X coordinate, with

@@ -2,6 +2,7 @@
 //! The simulation, command lifecycle and protocol remain in their pure crates.
 
 #![forbid(unsafe_code)]
+#![recursion_limit = "256"]
 
 pub mod checkpoint_file;
 pub mod status;

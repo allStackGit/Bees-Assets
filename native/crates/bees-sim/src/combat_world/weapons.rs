@@ -396,7 +396,7 @@ pub struct NativeWeaponCharge {
 /// are spawned in deterministic ship-ID and exact weapon-slot order.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub(super) struct PendingTurretShot {
-    ship_id: i64,
+    pub(super) ship_id: i64,
     slot: u8,
     shooter_side: i32,
     shooter_is_fire_barge: bool,
@@ -1050,7 +1050,8 @@ impl CombatWorld {
         // The exact live mounted index is maintained at registration and
         // death; it is not a second weapon state. Keep source ship-ID order
         // while avoiding all empty policy weapon holders on every tick.
-        for &ship_id in &self.armed_weapon_ships {
+        let armed_weapon_ships: Vec<_> = self.armed_weapon_ships.iter().copied().collect();
+        for ship_id in armed_weapon_ships {
             let runtime = weapons.get_mut(&ship_id)
                 .expect("armed weapon index has an installed owner");
             let policy_controlled = self.policy_ship_runtime.contains_key(&ship_id);

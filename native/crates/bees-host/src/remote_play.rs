@@ -889,6 +889,8 @@ impl NativeRemotePlay {
         listener.set_nonblocking(true)?;
         let mut configured_sides = side_tokens.keys().copied().collect::<Vec<_>>();
         configured_sides.sort_unstable();
+        let mut spectator_sides = spectator_tokens.keys().copied().collect::<Vec<_>>();
+        spectator_sides.sort_unstable();
         println!("{}", json!({
             "kind": "native_remote_listening",
             "address": listener.local_addr()?.to_string(),
@@ -904,11 +906,7 @@ impl NativeRemotePlay {
                     else { "shared_player_authority" },
             "transport": if tls.is_some() { "tls_1_2_or_later" } else { "private_network_tcp" },
             "configured_sides": configured_sides,
-            "spectator_sides": {
-                let mut sides = spectator_tokens.keys().copied().collect::<Vec<_>>();
-                sides.sort_unstable();
-                sides
-            },
+            "spectator_sides": spectator_sides,
         }));
         Ok(Some(Self {
             listener, tls, host_session_id, recovered_session: false,
@@ -1207,13 +1205,11 @@ impl NativeRemotePlay {
                 "cannot change remote authority after authentication"));
         }
         self.spectator_only_host = true;
+        let mut spectator_sides = self.spectator_tokens.keys().copied().collect::<Vec<_>>();
+        spectator_sides.sort_unstable();
         println!("{}", json!({
             "kind": "native_remote_spectator_only",
-            "spectator_sides": {
-                let mut sides = self.spectator_tokens.keys().copied().collect::<Vec<_>>();
-                sides.sort_unstable();
-                sides
-            },
+            "spectator_sides": spectator_sides,
         }));
         Ok(())
     }

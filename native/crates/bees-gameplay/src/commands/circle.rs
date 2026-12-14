@@ -15,7 +15,7 @@ use bees_sim::timer::ScaledTimer;
 use bees_hivemind::session::SquadLifetime;
 use crate::squads::NativeSquadRoster;
 use super::targeting::NativeAttackTarget;
-use super::{CommandFinishCause, GameCommandError, NativeSquadOrder};
+use super::{CommandFinishCause, GameCommandError, NativeCircleInitialState, NativeSquadOrder};
 
 const CIRCLE_POLL_SECONDS: f32 = 0.25;
 const CIRCLE_ADVANCE_RADIANS: f32 = 0.06 * PI;
