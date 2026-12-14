@@ -308,6 +308,7 @@ _ORIGINAL_POCA_UPDATE_POLICY = None
 _ORIGINAL_POCA_ADVANCE = None
 _ORIGINAL_POCA_SAVE_MODEL = None
 _ORIGINAL_POCA_APPEND_UPDATE_BUFFER = None
+_ORIGINAL_POCA_UPDATE_END_EPISODE_STATS = None
 _ORIGINAL_MULTI_AGENT_FORWARD = None
 _ORIGINAL_TRUST_REGION_POLICY_LOSS = None
 _ORIGINAL_MASKED_MEAN = None
@@ -6524,6 +6525,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
     global _ORIGINAL_POCA_ADVANCE
     global _ORIGINAL_POCA_SAVE_MODEL
     global _ORIGINAL_POCA_APPEND_UPDATE_BUFFER
+    global _ORIGINAL_POCA_UPDATE_END_EPISODE_STATS
     global _ORIGINAL_MULTI_AGENT_FORWARD
     global _ORIGINAL_TRUST_REGION_POLICY_LOSS
     global _ORIGINAL_MASKED_MEAN
@@ -6546,6 +6548,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
     original_poca_advance = POCATrainer.advance
     original_poca_save_model = POCATrainer.save_model
     original_poca_append_update_buffer = POCATrainer._append_to_update_buffer
+    original_poca_update_end_episode_stats = POCATrainer._update_end_episode_stats
     original_poca_process_trajectory = POCATrainer._process_trajectory
     original_multi_agent_forward = MultiAgentNetworkBody.forward
     original_policy_loss = ModelUtils.trust_region_policy_loss
@@ -7206,6 +7209,11 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 )
                 self.update_buffer = native_buffer
         return original_poca_append_update_buffer(self, trajectory_buffer)
+
+    def release_completed_poca_rewards(self, agent_id, optimizer):
+        original_poca_update_end_episode_stats(self, agent_id, optimizer)
+        for rewards in self.collected_rewards.values():
+            rewards.pop(agent_id, None)
 
     def _stage_poca_trajectories(trainer):
         from mlagents.trainers.agent_processor import AgentManagerQueue
@@ -9288,6 +9296,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
     POCATrainer.advance = batched_poca_advance
     POCATrainer.save_model = pipelined_poca_save_model
     POCATrainer._append_to_update_buffer = compact_poca_append_update_buffer
+    POCATrainer._update_end_episode_stats = release_completed_poca_rewards
     MultiAgentNetworkBody.forward = optimized_multi_agent_forward
     ModelUtils.trust_region_policy_loss = staticmethod(masked_policy_loss)
     ModelUtils.masked_mean = staticmethod(weighted_masked_mean)
@@ -9303,6 +9312,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
     _ORIGINAL_POCA_ADVANCE = original_poca_advance
     _ORIGINAL_POCA_SAVE_MODEL = original_poca_save_model
     _ORIGINAL_POCA_APPEND_UPDATE_BUFFER = original_poca_append_update_buffer
+    _ORIGINAL_POCA_UPDATE_END_EPISODE_STATS = original_poca_update_end_episode_stats
     _ORIGINAL_MULTI_AGENT_FORWARD = original_multi_agent_forward
     _ORIGINAL_TRUST_REGION_POLICY_LOSS = original_policy_loss
     _ORIGINAL_MASKED_MEAN = original_masked_mean
@@ -9323,6 +9333,7 @@ def restore_inactive_continuous_action_masking() -> None:
     global _ORIGINAL_POCA_ADVANCE
     global _ORIGINAL_POCA_SAVE_MODEL
     global _ORIGINAL_POCA_APPEND_UPDATE_BUFFER
+    global _ORIGINAL_POCA_UPDATE_END_EPISODE_STATS
     global _ORIGINAL_MULTI_AGENT_FORWARD
     global _ORIGINAL_TRUST_REGION_POLICY_LOSS
     global _ORIGINAL_MASKED_MEAN
@@ -9355,6 +9366,7 @@ def restore_inactive_continuous_action_masking() -> None:
     POCATrainer.advance = _ORIGINAL_POCA_ADVANCE
     POCATrainer.save_model = _ORIGINAL_POCA_SAVE_MODEL
     POCATrainer._append_to_update_buffer = _ORIGINAL_POCA_APPEND_UPDATE_BUFFER
+    POCATrainer._update_end_episode_stats = _ORIGINAL_POCA_UPDATE_END_EPISODE_STATS
     MultiAgentNetworkBody.forward = _ORIGINAL_MULTI_AGENT_FORWARD
     ModelUtils.trust_region_policy_loss = staticmethod(
         _ORIGINAL_TRUST_REGION_POLICY_LOSS
@@ -9383,6 +9395,7 @@ def restore_inactive_continuous_action_masking() -> None:
     _ORIGINAL_POCA_ADVANCE = None
     _ORIGINAL_POCA_SAVE_MODEL = None
     _ORIGINAL_POCA_APPEND_UPDATE_BUFFER = None
+    _ORIGINAL_POCA_UPDATE_END_EPISODE_STATS = None
     _ORIGINAL_MULTI_AGENT_FORWARD = None
     _ORIGINAL_TRUST_REGION_POLICY_LOSS = None
     _ORIGINAL_MASKED_MEAN = None
