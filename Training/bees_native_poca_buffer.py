@@ -562,7 +562,11 @@ def _compact_large_numeric_segment(field):
     """Use existing contiguous large rows or pack a homogeneous trajectory."""
     import numpy as np
 
-    if isinstance(field, (np.ndarray, NativePocaSegmentedField)) or not len(field):
+    if isinstance(field, (
+        np.ndarray,
+        NativePocaSegmentedField,
+        NativePocaPreallocatedField,
+    )) or not len(field):
         return None
     first = field[0]
     if _large_numeric_row(first) is None:
