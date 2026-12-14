@@ -287,7 +287,7 @@ class ActionMemory:
         self.mapping[offset+READY_OFFSET:offset+READY_OFFSET+count*8] = bytes(count*8)
         self._commit_header(boundary,count,1)
 
-    def publish(self, arena, first, count, epoch, sequence, *, packed):
+    def publish(self, arena, first, count, epoch, sequence, *, packed, validated=False):
         offset = _offset(arena)
         e, s, rows, armed = struct.unpack_from("<QQII", self.mapping, offset)
         if (not armed or (e, s) != (epoch, sequence)
@@ -295,7 +295,7 @@ class ActionMemory:
             raise RuntimeError("Early action publication lost boundary ownership.")
         # The simulator must never advance on invalid numerical actions.
         first_column = 0 if packed else WIDTH
-        if not np.isfinite(self._rows(arena, first, count)[:, first_column:3*WIDTH]).all():
+        if not validated and not np.isfinite(self._rows(arena, first, count)[:, first_column:3*WIDTH]).all():
             raise RuntimeError("Nonfinite shared arena actions.")
         address = ctypes.addressof(ctypes.c_char.from_buffer(
             self.mapping, offset+READY_OFFSET+first*8))
@@ -948,7 +948,7 @@ class ActionMappings:
             cursor = end
         return complete and cursor == len(rows)
 
-    def publish_early(self, steps, *, packed, changed=None):
+    def publish_early(self, steps, *, packed, changed=None, validated=False):
         targets = getattr(steps, "_bees_early_action_targets", ())
         own_notifications = changed is None
         if own_notifications:
@@ -956,7 +956,8 @@ class ActionMappings:
         try:
             for name, arena, first, start, end, epoch, sequence in targets:
                 memory = self.get(name)
-                memory.publish(arena, first, end-start, epoch, sequence, packed=packed)
+                memory.publish(arena,first,end-start,epoch,sequence,packed=packed,
+                               validated=validated)
                 changed.add(memory)
         finally:
             if own_notifications:
