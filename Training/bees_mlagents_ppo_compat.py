@@ -9339,10 +9339,72 @@ def install_inactive_continuous_action_masking(
     if trainer_hooks:
         POCATrainer._update_policy = weighted_poca_update_policy
     _NATIVE_POCA_UPDATE_POLICY = weighted_poca_update_policy
+
+    def initialize_native_poca_optimizer(self, policy, optimizer_config):
+        """Build only the learner state used by the native capture runtime."""
+        from mlagents.torch_utils import default_device, torch
+
+        if optimizer_config.behavioral_cloning is not None:
+            raise ValueError("native POCA does not support behavioral cloning")
+        settings = optimizer_config
+        hyperparameters = settings.hyperparameters
+        self.policy = policy
+        self.hyperparameters = hyperparameters
+        self.update_dict = {}
+        self.value_heads = {}
+        self.memory_in = None
+        self.memory_out = None
+        self.m_size = 0
+        self.global_step = torch.tensor(0)
+        self.bc_module = None
+        self.critic_memory_dict = {}
+        self.value_memory_dict = {}
+        self.baseline_memory_dict = {}
+        self.reward_signals = {}
+        self.create_reward_signals(settings.reward_signals)
+        self.stream_names = list(self.reward_signals)
+        self._critic = TorchPOCAOptimizer.POCAValueNetwork(
+            self.stream_names,
+            policy.behavior_spec.observation_specs,
+            network_settings=settings.network_settings,
+            action_spec=policy.behavior_spec.action_spec,
+        )
+        self._critic.to(default_device())
+        parameters = list(policy.actor.parameters()) + list(self.critic.parameters())
+        self.optimizer = torch.optim.Adam(
+            parameters, lr=hyperparameters.learning_rate,
+        )
+        self.decay_learning_rate = ModelUtils.DecayedValue(
+            hyperparameters.learning_rate_schedule,
+            hyperparameters.learning_rate,
+            1e-10,
+            settings.max_steps,
+        )
+        self.decay_epsilon = ModelUtils.DecayedValue(
+            hyperparameters.epsilon_schedule,
+            hyperparameters.epsilon,
+            0.1,
+            settings.max_steps,
+        )
+        self.decay_beta = ModelUtils.DecayedValue(
+            hyperparameters.beta_schedule,
+            hyperparameters.beta,
+            1e-5,
+            settings.max_steps,
+        )
+        self.stats_name_to_update_name = {
+            "Losses/Value Loss": "value_loss",
+            "Losses/Policy Loss": "policy_loss",
+        }
+
     _NATIVE_POCA_OPTIMIZER_TYPE = type(
         "NativePocaOptimizer",
         (TorchPOCAOptimizer,),
-        {"__module__": __name__, "update": masked_poca_update},
+        {
+            "__module__": __name__,
+            "__init__": initialize_native_poca_optimizer,
+            "update": masked_poca_update,
+        },
     )
     if trainer_hooks:
         POCATrainer.advance = batched_poca_advance
