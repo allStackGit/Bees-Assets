@@ -605,6 +605,10 @@ def verify_round(directory, manifest_sha, checkpoint_sha, learner_slot,
     if (metrics.get("next_checkpoint_sha256") != record["next_checkpoint_sha256"] or
             metrics.get("next_manifest_sha256") != record["next_manifest_sha256"] or
             metrics.get("input_checkpoint_sha256") != checkpoint_sha or
+            ("learner_seed" in metrics and (
+                type(metrics.get("learner_seed")) is not int or
+                metrics.get("learner_seed") != int(checkpoint_sha[:16], 16)
+            )) or
             metrics.get("input_manifest_sha256") != manifest_sha or
             type(metrics.get("optimizer_input_steps")) is not int or
             metrics["optimizer_input_steps"] <= 0):

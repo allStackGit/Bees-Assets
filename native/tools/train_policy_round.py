@@ -1423,6 +1423,10 @@ def optimize(args, output, python, manifest, checkpoint, trainer_config, result,
     if (not isinstance(metrics, dict) or metrics.get("schema_version") != 1 or
             metrics.get("source") != "bees-native-ma-poca-v1" or
             metrics.get("input_checkpoint_sha256") != input_checkpoint_sha or
+            ("learner_seed" in metrics and (
+                type(metrics.get("learner_seed")) is not int or
+                metrics.get("learner_seed") != int(input_checkpoint_sha[:16], 16)
+            )) or
             metrics.get("input_manifest_sha256") != input_manifest_sha or
             metrics.get("next_checkpoint_sha256") != checkpoint_sha or
             metrics.get("next_manifest_sha256") != manifest_sha or
