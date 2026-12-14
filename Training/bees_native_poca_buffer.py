@@ -864,8 +864,7 @@ class NativePocaBuffer(MutableMapping):
         padding_value = getattr(target, "padding_value", 0.0)
         if isinstance(target, NativePocaPreallocatedField):
             first_row = source[0]
-            if (self._capacity is not None and not len(target) and
-                    _large_numeric_row(first_row) is not None):
+            if (not len(target) and _large_numeric_row(first_row) is not None):
                 target = NativePocaSegmentedField(
                     padding_value=getattr(source, "padding_value", padding_value),
                     capacity=self._capacity,
@@ -882,4 +881,6 @@ class NativePocaBuffer(MutableMapping):
         else:
             self._fields[key] = NativePocaSegmentedField(
                 (target, source), padding_value=padding_value,
+                capacity=self._capacity,
+                compact_large_numeric_rows=True,
             )
