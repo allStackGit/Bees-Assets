@@ -1203,6 +1203,7 @@ def _poca_inverse_group_size_weight_array(
     batch,
     batch_size,
     groupmate_counts=None,
+    loss_masks=None,
 ):
     """Return exact 1/N active-group weights as a NumPy vector."""
 
@@ -1218,7 +1219,10 @@ def _poca_inverse_group_size_weight_array(
         return None
 
     weights = 1.0 / np.maximum(counts.astype(np.float32) + 1.0, 1.0)
-    loss_masks = np.asarray(batch[BufferKey.MASKS], dtype=np.float32)
+    loss_masks = np.asarray(
+        batch[BufferKey.MASKS] if loss_masks is None else loss_masks,
+        dtype=np.float32,
+    )
     if loss_masks.shape[0] == batch_size:
         weights *= (loss_masks > 0.0).astype(np.float32)
     return weights
@@ -1241,14 +1245,22 @@ def _poca_inverse_group_size_weights(
     return None if weights is None else reference.new_tensor(weights)
 
 
-def _normalize_poca_advantages(policy, batch):
+def _normalize_poca_advantages(
+    policy,
+    batch,
+    *,
+    cached_advantages=None,
+    groupmate_counts=None,
+    loss_masks=None,
+):
     """Standardize advantages with the same 1/N team-timestep weighting as the loss."""
 
     import numpy as np
     from mlagents.trainers.buffer import BufferKey
 
     advantages = np.asarray(
-        batch[BufferKey.ADVANTAGES],
+        batch[BufferKey.ADVANTAGES]
+        if cached_advantages is None else cached_advantages,
         dtype=np.float32,
     )
     if advantages.size == 0:
@@ -1258,6 +1270,8 @@ def _normalize_poca_advantages(policy, batch):
         policy,
         batch,
         int(advantages.shape[0]),
+        groupmate_counts=groupmate_counts,
+        loss_masks=loss_masks,
     )
     if weights is None:
         weights = np.ones(advantages.shape[0], dtype=np.float32)
@@ -1272,7 +1286,10 @@ def _normalize_poca_advantages(policy, batch):
         centered /= math.sqrt(max(0.0, variance)) + 1e-10
         normalized = centered
 
-    batch[BufferKey.ADVANTAGES].set(normalized)
+    if cached_advantages is None:
+        batch[BufferKey.ADVANTAGES].set(normalized)
+    else:
+        advantages[...] = normalized
     return normalized
 
 
@@ -7543,20 +7560,33 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         _POCA_TIMING_STATE.dedup_input_rows = 0
         _POCA_TIMING_STATE.dedup_unique_rows = 0
 
-        normalization_started = time.perf_counter()
-        with learner_stage("ppo.advantage_normalization"):
-            _normalize_poca_advantages(self.policy, update_buffer)
-        _poca_record_timing(
-            "advantage_normalization",
-            time.perf_counter() - normalization_started,
-        )
-
         materialize_started = time.perf_counter()
         with learner_stage("ppo.materialize"):
             tensor_cache = _build_poca_update_tensor_cache(
                 self.optimizer,
                 update_buffer,
             )
+        normalization_started = time.perf_counter()
+        with learner_stage("ppo.advantage_normalization"):
+            if tensor_cache is None:
+                # Preserve the low-memory minibatch path, which reads from
+                # the source buffer after tensor-cache construction declines.
+                _normalize_poca_advantages(self.policy, update_buffer)
+            else:
+                # The source rows are released after caching. Normalize the
+                # CPU tensor in place instead of materializing and rewriting
+                # a second update-sized NumPy field before the cache copy.
+                _normalize_poca_advantages(
+                    self.policy,
+                    update_buffer,
+                    cached_advantages=tensor_cache["advantages"].numpy(),
+                    groupmate_counts=tensor_cache["groupmate_counts"],
+                    loss_masks=tensor_cache["loss_masks"].numpy(),
+                )
+        _poca_record_timing(
+            "advantage_normalization",
+            time.perf_counter() - normalization_started,
+        )
         if factorized_poca and tensor_cache is None:
             raise RuntimeError(
                 "Bees factorized POCA requires the cached feed-forward "
