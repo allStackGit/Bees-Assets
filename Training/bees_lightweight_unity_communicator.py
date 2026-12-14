@@ -1334,6 +1334,7 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0, ob
             self.previous_all_action_info = {}
             self.direct_behaviors = set()
             self.early_pending = False
+            self._action_layout = None
 
         @property
         def waiting(self):
@@ -1357,6 +1358,7 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0, ob
                     or (previous is not None and boundary.sequence <= previous.sequence)):
                 raise UnityCommunicationException("Unexpected arena observation boundary.")
             self.boundary = boundary
+            self._action_layout = None
             self.direct_behaviors.clear()
             self.waiting = False
             payload = response.payload
@@ -1365,29 +1367,42 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0, ob
                 self.previous_all_action_info, payload.environment_stats, boundary)
             return self.previous_step
 
+        def action_layout(self):
+            # The accepted boundary owns immutable decision rows until its
+            # actions are committed. All shared-action paths use this layout.
+            if self._action_layout is None:
+                from bees_arena_shared_actions import CAPACITY
+                expected = self.previous_step.current_all_step_result
+                ranges = {}
+                count = 0
+                for name in sorted(expected):
+                    rows = expected[name][0]
+                    if len(rows):
+                        ranges[name] = (count, rows)
+                        count += len(rows)
+                if count > CAPACITY:
+                    raise UnityCommunicationException("Arena exceeds the shared action capacity.")
+                self._action_layout = ranges, count
+            return self._action_layout
+
         def action_destination(self, name, decisions):
             memory = self.worker.action_memory
             if memory is None:
                 return None
             memory.acknowledged()
-            from bees_arena_shared_actions import CAPACITY
-            expected = self.previous_step.current_all_step_result
-            if sum(len(pair[0]) for pair in expected.values()) > CAPACITY:
-                raise UnityCommunicationException("Arena exceeds the shared action capacity.")
-            first = 0
-            for behavior in sorted(expected):
-                rows = expected[behavior][0]
-                if behavior == name:
-                    if rows is not decisions:
-                        raise UnityCommunicationException("Shared action decision identity changed.")
-                    return memory.path.name, self.arena, first
-                first += len(rows)
-            raise UnityCommunicationException("Shared action behavior is absent.")
+            ranges, _ = self.action_layout()
+            target = ranges.get(name)
+            if target is None:
+                raise UnityCommunicationException("Shared action behavior is absent.")
+            first, rows = target
+            if rows is not decisions:
+                raise UnityCommunicationException("Shared action decision identity changed.")
+            return memory.path.name, self.arena, first
 
         def arm_actions(self):
             if self.waiting or self.boundary is None or self.early_pending:
                 raise UnityCommunicationException("Cannot authorize an unparked arena.")
-            count = sum(len(pair[0]) for pair in self.previous_step.current_all_step_result.values())
+            _, count = self.action_layout()
             self.worker.action_memory.arm(self.boundary, count)
             return self.worker.generation, self.boundary, count
 
@@ -1400,21 +1415,18 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0, ob
                            for name, info in payload.items() if len(info.agent_ids)}
                 return self.worker.generation, self.boundary, actions
             memory.acknowledged()
-            expected = self.previous_step.current_all_step_result
-            names = {name for name, pair in expected.items() if len(pair[0])}
-            if names != {name for name, info in payload.items() if len(info.agent_ids)}:
+            ranges, count = self.action_layout()
+            if ranges.keys() != {name for name, info in payload.items() if len(info.agent_ids)}:
                 raise UnityCommunicationException("Incomplete shared arena action behaviors.")
-            first = 0
-            for name in sorted(names):
+            for name, (first, rows) in ranges.items():
                 info = payload[name]
-                if tuple(info.agent_ids) != tuple(expected[name][0].agent_id):
+                if tuple(info.agent_ids) != tuple(rows.agent_id):
                     raise UnityCommunicationException("Shared arena action identities changed.")
                 if name not in self.direct_behaviors:
                     memory.write(self.arena, first, info.env_action.continuous,
                                  info.env_action.discrete)
-                first += len(info.agent_ids)
-            memory.commit(self.boundary, first)
-            return self.worker.generation, self.boundary, first
+            memory.commit(self.boundary, count)
+            return self.worker.generation, self.boundary, count
 
         def send(self, cmd, payload=None):
             if cmd != EnvironmentCommand.STEP:
@@ -1453,6 +1465,7 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0, ob
             for slot in slots:
                 slot.epoch = epoch
                 slot.boundary = None
+                slot._action_layout = None
                 slot.waiting = True
                 slot.previous_step = EnvironmentStep.empty(self.worker_id)
                 slot.previous_all_action_info = {}

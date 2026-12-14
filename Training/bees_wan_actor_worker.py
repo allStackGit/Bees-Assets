@@ -104,11 +104,11 @@ class _FrozenInferenceLane:
             jobs.append((wave, index, policy, steps))
         self._jobs.put(tuple(jobs))
 
-    def has_ready_reply(self):
+    def has_ready_reply(self, *, buffered_only=False):
         with self._reply_lock:
             return bool(self._replies)
 
-    def receive(self):
+    def receive(self, *, ready=False):
         with self._reply_lock:
             value = self._replies.popleft()
             if not self._replies:
@@ -682,7 +682,7 @@ class LocalInferencePool:
         wakes = [wake_reader] if wake_reader is not None else []
         # The receiver publishes its in-process queue before signaling the
         # pipe. No kernel readiness check is necessary to see a buffered reply.
-        if any(client.has_ready_reply() for client in clients):
+        if any(client.has_ready_reply(buffered_only=not buffered) for client in clients):
             return False
         if buffered:
             return not any(conn.poll(0) for conn in wakes)
@@ -731,7 +731,7 @@ class LocalInferencePool:
                 break
             for conn in ready:
                 client = active[conn]
-                wave_id,index,ok,output = client.receive()
+                wave_id,index,ok,output = client.receive(ready=True)
                 wave = self._async_waves.get(wave_id)
                 if (wave is None or type(index) is not int
                         or wave["owners"].get(index) is not client):
@@ -796,7 +796,7 @@ class LocalInferencePool:
                     raise TimeoutError("Local GPU inference stream stalled.")
                 for conn in ready:
                     client,indices,pending = outstanding[conn]
-                    index,ok,value = client.receive()
+                    index,ok,value = client.receive(ready=True)
                     if type(index) is not int or index not in pending:
                         raise RuntimeError("Invalid shared inference result index.")
                     pending.remove(index)
@@ -1009,17 +1009,16 @@ class LocalInferenceClient:
             if error is not None:
                 return
 
-    def has_ready_reply(self):
+    def has_ready_reply(self, *, buffered_only=False):
         if self._receiver is None:
-            return bool(self._received) or self.reply_ready.poll(0)
+            return bool(self._received) or (not buffered_only and self.reply_ready.poll(0))
         with self._reply_lock:
             return bool(self._received)
 
-    def receive(self):
-        # The rollout thread is the sole consumer, so a buffered frame
-        # remains available until it takes it. Preserve the timed wait for
-        # synchronous clients and for receivers that have no buffered data.
-        if not self.has_ready_reply() and not self.reply_ready.poll(120):
+    def receive(self, *, ready=False):
+        # The sole rollout consumer can trust readiness it just obtained.
+        # Do not poll the same socket twice before reading a ready frame.
+        if not ready and not self.has_ready_reply(buffered_only=True) and not self.reply_ready.poll(120):
             raise TimeoutError("Local GPU inference owner did not respond.")
         if self._receiver is None:
             if not self._received:

@@ -898,53 +898,51 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
         if not idle_workers:
             return
 
-        with hierarchical_timer("BeesBatch.collect"):
-            worker_actions: Dict[int, Dict[str, ActionInfo]] = {
-                slot_key(worker): {} for worker in idle_workers
-            }
-            behavior_entries = {}
-            for worker in idle_workers:
-                for behavior_name, step_tuple in worker.previous_step.current_all_step_result.items():
-                    if behavior_name not in self.policies:
-                        continue
-                    decision_steps = step_tuple[0]
-                    if len(decision_steps) == 0:
-                        worker_actions[slot_key(worker)][behavior_name] = ActionInfo.empty()
-                        continue
-                    behavior_entries.setdefault(behavior_name, []).append(
-                        (worker, decision_steps)
-                    )
+        # Build the ready cohorts and their completion counts together.
+        # Early submission parks unsupported arenas before allocating their
+        # action dictionaries or adding them to any behavior cohort.
+        shared_bindings = {}
+        def shared_binding(name):
+            if name not in shared_bindings:
+                policy = self.policies[name]
+                binding = getattr(policy,"_bees_shared_inference",None)
+                shared_bindings[name] = (binding if cpu_actor_cache is None
+                    and binding is not None and not policy.use_recurrent
+                    and callable(getattr(binding[0],"request_many",None))
+                    and (isinstance(policy,TorchPolicy)
+                         or getattr(policy,"bees_batch_inference_safe",False)) else None)
+            return shared_bindings[name]
 
-        remaining = {slot_key(worker):0 for worker in idle_workers}
-        for entries in behavior_entries.values():
-            for worker,_ in entries:
-                remaining[slot_key(worker)] += 1
-        if submit_before_processing:
-            # The previous transition must be processed before accepting
-            # new actions. Both immutable GPU requests and the frozen CPU
-            # lane can begin computation here; only fully mapped GPU arenas
-            # may receive early authorization. Park other unsupported slots.
-            excluded = {key for key,count in remaining.items() if not count}
-            for name,entries in behavior_entries.items():
-                policy=self.policies[name]
-                binding=getattr(policy,"_bees_shared_inference",None)
-                if (binding is None or policy.use_recurrent
-                        or not callable(getattr(binding[0],"request_many",None))
-                        or not isinstance(policy,TorchPolicy)
-                        and not getattr(policy,"bees_batch_inference_safe",False)):
-                    excluded.update(slot_key(worker) for worker,_ in entries)
-            if excluded:
-                idle_workers = [worker for worker in idle_workers
-                                if slot_key(worker) not in excluded]
-                if not idle_workers:
-                    return
-                remaining = {key:count for key,count in remaining.items() if key not in excluded}
-                worker_actions = {key:info for key,info in worker_actions.items() if key not in excluded}
-                behavior_entries = {name:eligible for name,entries in behavior_entries.items()
-                                    if (eligible := [(worker,steps) for worker,steps in entries
-                                                     if slot_key(worker) not in excluded])}
-            if not behavior_entries:
-                return
+        with hierarchical_timer("BeesBatch.collect"):
+            worker_actions: Dict[int, Dict[str, ActionInfo]] = {}
+            behavior_entries = {}
+            remaining = {}
+            selected = []
+            for worker in idle_workers:
+                entries = []
+                actions = {}
+                for name,pair in worker.previous_step.current_all_step_result.items():
+                    if name not in self.policies:
+                        continue
+                    steps = pair[0]
+                    if len(steps):
+                        if submit_before_processing and shared_binding(name) is None:
+                            break
+                        entries.append((name,steps))
+                    else:
+                        actions[name] = ActionInfo.empty()
+                else:
+                    if submit_before_processing and not entries:
+                        continue
+                    key = slot_key(worker)
+                    selected.append(worker)
+                    worker_actions[key] = actions
+                    remaining[key] = len(entries)
+                    for name,steps in entries:
+                        behavior_entries.setdefault(name,[]).append((worker,steps))
+            idle_workers = selected
+        if not idle_workers:
+            return
         sent = set()
         streaming = False
         action_started = time.perf_counter() if profiler is not None else 0.0
@@ -994,9 +992,17 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                             # obligation; never dispatch a second STEP.
                             slot.early_pending = False
                             continue
-                        packets, members = by_player.setdefault(slot.worker, ([], []))
-                        packets.append(slot.action_packet(info))
-                        members.append(slot)
+                        packet = slot.action_packet(info)
+                        if getattr(slot.worker,"mapped_control",False):
+                            # Commit already released Unity's mapped boundary.
+                            slot.waiting = True
+                            if slot_key(slot) in action_workers:
+                                profiler.observe("action_prepare_dispatch_worker",
+                                                 time.perf_counter()-action_started)
+                        else:
+                            packets, members = by_player.setdefault(slot.worker, ([], []))
+                            packets.append(packet)
+                            members.append(slot)
                     for player, (packets, members) in by_player.items():
                         try:
                             player.send_arena_actions(packets)
@@ -1128,18 +1134,15 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
         # multiple collectors rather than serializing their behavior loops.
         shared_batches = {}
         shared_clients = {}
+        shared_counts = {}
         if cpu_actor_cache is None:
             prepare_started = time.perf_counter()
             for behavior_name,entries in behavior_entries.items():
                 policy = self.policies[behavior_name]
-                binding = getattr(policy,"_bees_shared_inference",None)
-                if binding is None or policy.use_recurrent:
-                    continue
-                if not isinstance(policy,TorchPolicy) and not getattr(policy,"bees_batch_inference_safe",False):
+                binding = shared_binding(behavior_name)
+                if binding is None:
                     continue
                 client,key = binding
-                if not callable(getattr(client,"request_many",None)):
-                    continue
                 prepare = getattr(client,"prepare_decisions",None)
                 steps = prepare(entries,policy) if prepare is not None else None
                 if steps is None:
@@ -1174,6 +1177,9 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                         target = destination(behavior_name,decisions) if destination else None
                         if target is not None:
                             targets.append((*target,start,end))
+                            if async_enabled and slots is not None:
+                                key_slot = slot_key(worker)
+                                shared_counts[key_slot] = shared_counts.get(key_slot,0)+1
                 if targets:
                     steps._bees_shared_action_targets = tuple(targets)
                 elif hasattr(steps, "_bees_shared_action_targets"):
@@ -1215,28 +1221,21 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
             from bees_arena_shared_actions import early_release_available
             early_slots = []
             if slots is not None and early_release_available():
-                shared_counts = {}
-                for steps,_,ranges in shared_batches.values():
-                    mapped_ranges = {(target[3],target[4]) for target in getattr(
-                        steps,"_bees_shared_action_targets",())}
-                    for slot,_,start,end in ranges:
-                        if (start,end) in mapped_ranges:
-                            key = slot_key(slot)
-                            shared_counts[key] = shared_counts.get(key,0)+1
                 for slot in idle_workers:
                     key = slot_key(slot)
                     count = remaining[key]
                     if (key not in sent and count and shared_counts.get(key)==count
                             and getattr(slot.worker,"action_memory",None) is not None
-                            and sum(bool(len(pair[0])) for pair in
-                                    slot.previous_step.current_all_step_result.values())==count):
+                            and len(slot.action_layout()[0])==count):
                         early_slots.append(slot)
             early_workers = {slot_key(slot) for slot in early_slots}
             grants = {}
             boundaries = {(slot.worker.action_memory.path.name,slot.arena):slot.boundary
                           for slot in early_slots}
             for slot in early_slots:
-                grants.setdefault(slot.worker, []).append((slot,slot.arm_actions()))
+                grant = slot.arm_actions()
+                if not getattr(slot.worker,"mapped_control",False):
+                    grants.setdefault(slot.worker, []).append(grant)
             for _,_,steps,_ in cohorts:
                 steps._bees_early_action_targets = tuple(
                     (*target,boundaries[target[:2]].epoch,boundaries[target[:2]].sequence)
@@ -1251,20 +1250,15 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                               "send":send_ready,"workers":workers,"sent":sent,"started":started,
                               "local_complete":len(shared_batches)==len(behavior_entries),
                               "early_workers":early_workers}
-            if early_workers:
-                for player,members in grants.items():
-                    for slot,_ in members:
-                        slot.early_pending = True
-                        slot.waiting = True
-                    if getattr(player,"mapped_control",False):
-                        # arm_actions published directly to the mapped header.
-                        # This player has no communicator STEP obligation.
-                        continue
-                    try:
-                        player.send_arena_actions([packet for _,packet in members])
-                    except UnityCommunicationException as exc:
-                        self.step_queue.put(EnvironmentResponse(
-                            EnvironmentCommand.ENV_EXITED,player.worker_id,exc))
+            for slot in early_slots:
+                slot.early_pending = True
+                slot.waiting = True
+            for player,packets in grants.items():
+                try:
+                    player.send_arena_actions(packets)
+                except UnityCommunicationException as exc:
+                    self.step_queue.put(EnvironmentResponse(
+                        EnvironmentCommand.ENV_EXITED,player.worker_id,exc))
             if profiler is not None:
                 profiler.observe("policy_inference_prepare",time.perf_counter()-started)
                 for name,_,steps,_ in cohorts:
@@ -1714,17 +1708,14 @@ def _install_fast_env_manager(stage_profiler=None):
                     if (dispatch_deadline is not None and worker_steps
                             and (len(worker_steps)>=16 or time.monotonic()>=dispatch_deadline)):
                         break
-                    # Only poll already-issued inference waves here. New
-                    # submissions must wait until the freshly collected
-                    # worker's previous_step has been postprocessed.
-                    if (getattr(self,"_bees_inference_waves",None)
+                    # Mapped drains are bounded; defer their socket poll
+                    # until the end of this batch. Legacy unbounded drains
+                    # retain immediate delivery of independent replies.
+                    if (not queue_options and getattr(self,"_bees_inference_waves",None)
                             and self._bees_inference_client.has_ready_reply()):
                         dispatch = getattr(self,"_bees_dispatch_ready_inference",None)
                         if dispatch is not None:
                             dispatch()
-                        # Reply delivery and collecting ready Unity steps
-                        # are independent. Do not fragment an already ready
-                        # batch merely because another arena received actions.
                     try:
                         step = self.step_queue.get_nowait(**queue_options)
                     except EmptyQueueException:
@@ -1753,6 +1744,14 @@ def _install_fast_env_manager(stage_profiler=None):
                         break
             if restarted:
                 continue
+            # A mapped drain is bounded by 16 responses or 1 ms. Retire
+            # available inference replies once per batch, before returning
+            # the new observations for processing and early submission.
+            if (queue_options and getattr(self,"_bees_inference_waves",None)
+                    and self._bees_inference_client.has_ready_reply()):
+                dispatch = getattr(self,"_bees_dispatch_ready_inference",None)
+                if dispatch is not None:
+                    dispatch()
 
         with hierarchical_timer("BeesEnv.postprocess_steps"):
             return self._postprocess_steps(worker_steps)
