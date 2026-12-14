@@ -143,8 +143,7 @@ impl HealRun {
             // its existing slot while this replacement is validated.
             run.pending.retain(|&id| {
                 if let Some(&hive) = previous.assigned.get(&id).filter(|&&hive|
-                    seen.contains(&hive) && world.reserved_healing_beehive(id) == Some(hive) &&
-                    (run.members[&id].mobile || world.ship_touches_beehive_healing_zone(id, hive))) {
+                    seen.contains(&hive) && world.reserved_healing_beehive(id) == Some(hive)) {
                     run.assigned.insert(id, hive);
                     run.borrowed_at_start.insert(id);
                     run.waiting.push(id);
@@ -279,11 +278,9 @@ impl HealRun {
     fn assign_slots(&mut self, world: &mut CombatWorld)
         -> Result<(), GameCommandError>
     {
-        let members = &self.members;
         let blocked_hives = &self.blocked_hives;
         let can_use_hive = |world: &CombatWorld, id, hive| {
-            id != hive && ((members.get(&id).is_some_and(|member| member.mobile) &&
-                !blocked_hives.contains(&(id, hive))) ||
+            id != hive && (!blocked_hives.contains(&(id, hive)) ||
                 world.ship_touches_beehive_healing_zone(id, hive))
         };
         self.pending.retain(|&id|
@@ -366,11 +363,9 @@ impl HealRun {
         self.cleanup_scratch.clear();
         for &id in &self.waiting {
             let hive = self.assigned[&id];
-            // Arrival registration already ran. An immobile ship restored
-            // outside its assigned zone cannot travel to claim this slot.
-            if !self.members[&id].mobile {
-                self.cleanup_scratch.push((id, true));
-            } else if world.ship_body(hive).is_some_and(|body|
+            // Immobile ships keep their source reservation while waiting;
+            // only a mobile ship can exhaust a route to its assigned hive.
+            if self.members[&id].mobile && world.ship_body(hive).is_some_and(|body|
                 world.ship_game_route_unavailable_at(id, body.motion.position))
             {
                 self.blocked_hives.insert((id, hive));
