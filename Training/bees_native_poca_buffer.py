@@ -616,13 +616,22 @@ class NativePocaSegmentedField:
         result = np.empty((self._length, *row_shape), dtype=dtype)
         offset = 0
         for field in self._fields:
-            segment = np.asarray(field, dtype=dtype)
+            end = offset + len(field)
             expected = (len(field), *row_shape)
+            numeric_view = getattr(field, "_numeric_array_view", None)
+            rows = (
+                field if isinstance(field, np.ndarray) else
+                numeric_view() if callable(numeric_view) else None
+            )
+            if rows is not None and rows.shape == expected:
+                result[offset:end] = rows
+                offset = end
+                continue
+            segment = np.asarray(field, dtype=dtype)
             if segment.shape != expected:
                 # Keep NumPy's established error behavior for malformed or
                 # ragged fields; this path is outside the native fixed ABI.
                 return np.asarray(list(self), dtype=dtype)
-            end = offset + len(field)
             result[offset:end] = segment
             offset = end
         return result
