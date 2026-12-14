@@ -328,8 +328,9 @@ impl CombatWorld {
     }
 
     /// Expose only actions backed by actual native gameplay. Registered
-    /// source-supported turret slots enable their fire branch; missing and
-    /// unported weapon slots plus every special remain masked.
+    /// turret slots enable their fire branch; ship-special, mining, healing
+    /// and warp branches require their matching ready runtime. Missing and
+    /// unported weapon slots remain masked.
     pub fn policy_action_mask(
         &self,
         ship_id: i64,
