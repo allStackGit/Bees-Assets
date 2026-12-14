@@ -193,6 +193,11 @@ class NativePocaPreallocatedField:
             self._prepare_numeric_dtype(incoming)
             return True
 
+        if isinstance(value, np.ndarray):
+            if self._rows.dtype != object:
+                self._promote_to_object()
+            return False
+
         incoming = self._scalar_numeric_dtype(value)
         if incoming is None:
             if self._rows.dtype != object:
