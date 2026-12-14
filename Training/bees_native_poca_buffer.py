@@ -340,17 +340,33 @@ class NativePocaPreallocatedField:
         self.extend(values)
 
     def shuffle_sequences(self, order, sequence_length):
-        """Reorder complete sequence blocks without building a Python row list."""
+        """Reorder complete sequence blocks using one sequence of scratch."""
         selected = len(order) * sequence_length
         if selected > self._length:
             raise ValueError("native PPO shuffle exceeds its available rows")
-        source = self._rows[:selected].copy()
-        for destination_sequence, source_sequence in enumerate(order):
-            destination = destination_sequence * sequence_length
-            start = int(source_sequence) * sequence_length
-            self._rows[destination:destination + sequence_length] = (
-                source[start:start + sequence_length]
-            )
+
+        # `order` is a permutation of whole sequences. Rotate each cycle
+        # in place instead of copying every active row into a second
+        # capacity-sized array on each PPO shuffle.
+        visited = bytearray(len(order))
+        for start_sequence in range(len(order)):
+            if visited[start_sequence]:
+                continue
+            start = start_sequence * sequence_length
+            scratch = self._rows[start:start + sequence_length].copy()
+            destination_sequence = start_sequence
+            while True:
+                source_sequence = int(order[destination_sequence])
+                visited[destination_sequence] = 1
+                destination = destination_sequence * sequence_length
+                if source_sequence == start_sequence:
+                    self._rows[destination:destination + sequence_length] = scratch
+                    break
+                source = source_sequence * sequence_length
+                self._rows[destination:destination + sequence_length] = (
+                    self._rows[source:source + sequence_length]
+                )
+                destination_sequence = source_sequence
         if selected < self._length:
             if self._rows.dtype == object:
                 self._rows[selected:self._length] = None
