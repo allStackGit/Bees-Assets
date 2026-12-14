@@ -121,16 +121,50 @@ class NativePocaField(list):
 
 
 class NativePocaPreallocatedField:
-    """Fixed-capacity row-reference storage for one PPO update field."""
+    """Fixed-capacity typed scalar or row-reference storage for one PPO field."""
 
-    __slots__ = ("_rows", "_length", "padding_value")
+    __slots__ = ("_rows", "_capacity", "_length", "padding_value")
 
     def __init__(self, capacity, padding_value=0.0):
         import numpy as np
 
+        self._capacity = capacity
         self._rows = np.empty(capacity, dtype=object)
         self._length = 0
         self.padding_value = padding_value
+
+    @staticmethod
+    def _scalar_numeric_dtype(value):
+        import numpy as np
+
+        if not np.isscalar(value):
+            return None
+        dtype = np.asarray(value).dtype
+        return dtype if dtype.kind in "biuf" else None
+
+    def _promote_to_object(self):
+        import numpy as np
+
+        rows = np.empty(self._capacity, dtype=object)
+        rows[:self._length] = self._rows[:self._length]
+        self._rows = rows
+
+    def _prepare_value_storage(self, value):
+        import numpy as np
+
+        incoming = self._scalar_numeric_dtype(value)
+        if self._rows.dtype == object:
+            if not self._length and incoming is not None:
+                self._rows = np.empty(self._capacity, dtype=incoming)
+            return
+        if incoming is None:
+            self._promote_to_object()
+            return
+        dtype = np.result_type(self._rows.dtype, incoming)
+        if dtype != self._rows.dtype:
+            rows = np.empty(self._capacity, dtype=dtype)
+            rows[:self._length] = self._rows[:self._length]
+            self._rows = rows
 
     def __len__(self):
         return self._length
@@ -158,7 +192,7 @@ class NativePocaPreallocatedField:
             raise ValueError("native POCA preallocated fields cannot expose a zero-copy array")
         rows = self._rows[:self._length]
         if self._length and np.isscalar(rows[0]):
-            return np.asarray(rows, dtype=dtype)
+            return np.asarray(rows, dtype=dtype).copy()
         return np.asarray(rows.tolist(), dtype=dtype)
 
     @property
@@ -168,6 +202,7 @@ class NativePocaPreallocatedField:
     def append(self, value, padding_value=0.0):
         if self._length >= len(self._rows):
             raise OverflowError("native POCA preallocated field capacity exceeded")
+        self._prepare_value_storage(value)
         self._rows[self._length] = value
         self._length += 1
         self.padding_value = padding_value
@@ -180,12 +215,13 @@ class NativePocaPreallocatedField:
         if end > len(self._rows):
             raise OverflowError("native POCA preallocated field capacity exceeded")
         if count:
+            self._prepare_value_storage(values[0])
             if self._length == 0:
                 self.padding_value = getattr(
                     values, "padding_value", self.padding_value,
                 )
             self._rows[self._length:end] = np.fromiter(
-                iter(values), dtype=object, count=count,
+                iter(values), dtype=self._rows.dtype, count=count,
             )
             self._length = end
 
@@ -206,13 +242,14 @@ class NativePocaPreallocatedField:
                 source[start:start + sequence_length]
             )
         if selected < self._length:
-            self._rows[selected:self._length] = None
+            if self._rows.dtype == object:
+                self._rows[selected:self._length] = None
         self._length = selected
 
     def clear(self):
-        if self._length:
+        if self._length and self._rows.dtype == object:
             self._rows[:self._length] = None
-            self._length = 0
+        self._length = 0
 
     def reset_field(self):
         self.clear()
