@@ -763,7 +763,8 @@ impl NativeSceneAssets {
             let entity = match spawn {
                 InitialSpawn::Entity(entity) => entity,
                 InitialSpawn::Projectile(projectile) => {
-                    let asset = self.projectile_catalog().by_type(projectile.projectile_type)
+                    let projectile_catalog = self.projectile_catalog();
+                    let asset = projectile_catalog.by_type(projectile.projectile_type)
                         .ok_or(NativeSceneBuildError::Combat(
                             CombatWorldError::InvalidProjectileType(projectile.projectile_type),
                         ))?;
@@ -1438,7 +1439,7 @@ impl NativeSceneAssets {
         state.decisions.set_agent_periods(
             state.combat.bound_policy_agent_bindings().filter_map(
                 |(ship_id, _)| state.metadata
-                    .configured_decision_period_for_agent(ship_id)
+                    .decision_period_for_agent(ship_id)
                     .map(|period| (ship_id, period)),
             ),
         );

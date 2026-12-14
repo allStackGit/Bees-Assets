@@ -328,6 +328,13 @@ impl NativeEpisodeRewardCoordinator {
         Ok(())
     }
 
+    pub fn arm_target_ship(
+        &mut self, objective: TargetShipObjective,
+    ) -> Result<(), NativeEpisodeRewardError> {
+        self.terminal.arm_target_ship(objective)?;
+        Ok(())
+    }
+
     pub fn measurements(&self) -> NativeEpisodeRewardMeasurements {
         let termination = self.terminal.measurements();
         match &self.mode {

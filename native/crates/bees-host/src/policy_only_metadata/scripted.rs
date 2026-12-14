@@ -15,6 +15,7 @@ use bees_gameplay::commands::{
 use bees_gameplay::level_events::{
     NativeLevelEventError, NativeLevelEventProcessor, NativeLocalBombingTargets,
 };
+use bees_gameplay::level_host::NativeLevelActivationContext;
 use bees_gameplay::campaign_dialogue::CampaignDialogueSpec;
 use bees_gameplay::level_inputs::{
     collect_live_friendlies_from_catalog, native_squad_order_from_catalog,
@@ -125,7 +126,7 @@ impl NativeScriptedOrder {
                 NativeLocalCommandAction::Patrol { top_left, bottom_right },
             Self::Hold => NativeLocalCommandAction::Hold,
             Self::BombardMapObject { target_map_object_id } =>
-                NativeLocalCommandAction::BombardMapObject { target_id: *target_map_object_id },
+                NativeLocalCommandAction::BombardMapObject { target_id: target_map_object_id },
             Self::ClosestFriendly => NativeLocalCommandAction::ClosestFriendly,
             Self::Scouting { .. } => NativeLocalCommandAction::Scouting,
             Self::Mining { asteroid_id } =>
@@ -828,7 +829,9 @@ impl NativePolicyOnlyMetadata {
         // side-specific policy admission gate exactly, so neither the
         // scripted director nor policy inference competes for the ship.
         if player.user_controlled || self.hivemind_active == Some(true) ||
-            self.queen_policy_controller(world, queen_id, side).is_some()
+            self.queen_policy_controller(
+                world, queen_id, side, false,
+            ).is_some()
         {
             return Ok(());
         }

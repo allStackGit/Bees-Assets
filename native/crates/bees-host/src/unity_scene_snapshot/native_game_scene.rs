@@ -1513,7 +1513,8 @@ impl NativePhysicalScene {
                     if !destination.is_finite() || ship.policy.is_some() {
                         return Err(invalid("invalid initial native game movement order"));
                     }
-                    Some(bees_sim::combat_world::GamePointOrder {
+                    Some(crate::scene_builder::NativeAuthoredGameMovementOrder::Point(
+                    bees_sim::combat_world::GamePointOrder {
                         destination,
                         ship_clearance: ship.path_clearance,
                         map_bounds: bounds,
@@ -1521,7 +1522,7 @@ impl NativePhysicalScene {
                             raw.activate_collision_asteroids,
                         can_override_bounds: ship.can_override_bounds,
                         newly_found_obstacle: false,
-                    })
+                    }))
                 } else { None },
                 original_health: ship.original_health, size_class: ship.size_class,
                 healing_zone: if ship.ship_type == 2 { support_zone.clone() } else { None },
@@ -1858,6 +1859,7 @@ impl NativePhysicalScene {
             let destination = if inert { &mut fleet_template_squads } else { &mut source_squads };
             destination.push(NativeSourceSquad {
                 saved_squad_id: squad.saved_squad_id,
+                saved_squad_is_loaded_into_level: Some(true),
                 custom_color_rgb: squad.custom_color_rgb,
                 name: squad.name,
                 item_id: squad.item_id, side: squad.side,
@@ -2015,6 +2017,7 @@ impl NativePhysicalScene {
             human_side: raw.human_side,
             source_pool_item_count: None,
             source_level_options_id: None,
+            carrier_deck_configuration: None,
             source_frame_count: Some(0),
             schema_version: SNAPSHOT_VERSION,
             level_name: raw.level_name,
@@ -2044,6 +2047,7 @@ impl NativePhysicalScene {
             saved_squad_roster,
             initial_discovery: Vec::new(),
             initial_projectiles: Vec::new(),
+            initial_projectile_roots: Vec::new(),
             native_mission: raw.mission,
             native_initial_full_asteroids: Some(raw.initial_random_full_asteroids),
             randomize_mining_asteroids: raw.randomize_mining_asteroids,

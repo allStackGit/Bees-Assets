@@ -1224,7 +1224,7 @@ struct SourceProjectileAtlas {
 
 impl SourceProjectileAtlas {
     fn decode(bytes: &[u8]) -> io::Result<Self> {
-        Self::decode_with_magic(bytes, b"BAS1", 28)
+        Self::decode_with_magic(bytes, false)
     }
 
     fn decode_asteroid_plumes(bytes: &[u8]) -> io::Result<Self> {
@@ -1776,7 +1776,7 @@ struct SourceAsteroidAtlas {
 
 impl SourceAsteroidAtlas {
     fn decode(bytes: &[u8]) -> io::Result<Self> {
-        Self::decode_with_magic(bytes, false)
+        Self::decode_with_magic(bytes, b"BAS1", SOURCE_ASTEROID_PREFABS)
     }
 
     fn decode_mining(bytes: &[u8]) -> io::Result<Self> {
@@ -5634,7 +5634,6 @@ impl NativeSoftwareRenderer {
     /// Source HUD and LAN clients share this pixel-only help presentation.
     /// Caller provides the controls actually available for its authenticated
     /// command surface; neither copy of the UI owns a gameplay command.
-    #[cfg(feature = "client")]
     pub(super) fn draw_help_panel(
         pixels: &mut [u32], width: usize, height: usize,
         lines: &[&str], sections: &[usize],
@@ -5642,7 +5641,6 @@ impl NativeSoftwareRenderer {
         Self::draw_help_panel_with_highlight(pixels, width, height, lines, sections, None);
     }
 
-    #[cfg(feature = "client")]
     fn help_panel_bounds(width: usize, height: usize, rows: usize)
         -> Option<(usize, usize, usize, usize)>
     {
@@ -5653,7 +5651,6 @@ impl NativeSoftwareRenderer {
             panel_width, panel_height))
     }
 
-    #[cfg(feature = "client")]
     fn draw_help_panel_with_highlight(
         pixels: &mut [u32], width: usize, height: usize,
         lines: &[&str], sections: &[usize], highlighted: Option<usize>,
@@ -6799,10 +6796,16 @@ impl NativeSoftwareRenderer {
     }
 
     fn fill_shape(&mut self, shape: &ShipShape, pose: Pose, color: u32, alpha: u8) {
+        let camera_center = self.camera.center;
+        let pixels_per_unit = self.camera.pixels_per_unit;
+        let width = self.width as f32;
+        let height = self.height as f32;
         let to_screen = |point: Vec2| {
             let point = pose.transform_point(point);
-            let (x, y) = self.project(point);
-            Vec2::new(x, y)
+            Vec2::new(
+                (point.x - camera_center.x) * pixels_per_unit + width * 0.5,
+                (camera_center.y - point.y) * pixels_per_unit + height * 0.5,
+            )
         };
         match shape {
             ShipShape::Box { offset, half_extents } => {

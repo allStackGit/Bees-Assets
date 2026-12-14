@@ -34,7 +34,6 @@ pub(super) fn width(text: &str, scale: usize) -> usize {
     text.chars().map(|character| usize::from(glyph(character)[0]) * scale).sum()
 }
 
-#[cfg(feature = "client")]
 pub(super) fn fit(text: &str, max_width: usize) -> &str {
     let mut advance = 0;
     for (index, character) in text.char_indices() {

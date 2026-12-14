@@ -660,6 +660,7 @@ impl DurableDiagnosticNotifications {
                     CampaignCue::BeenocularsUpload(_) => ("beenoculars_upload", None),
                     CampaignCue::BeenocularsVictory => ("beenoculars_victory", None),
                     CampaignCue::BeenocularsDefeat => ("beenoculars_defeat", None),
+                    _ => ("campaign_dialogue", None),
                 };
                 let mut payload = json!({"section": section, "object_id": object_id});
                 match cue {

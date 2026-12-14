@@ -230,6 +230,7 @@ mod text;
 // Authored mission dialogue also belongs to the headless remote host;
 // it contains no window or audio dependency.
 pub(crate) mod campaign_dialogue;
+pub(crate) const BEEHIVE_FINAL_BLAST_SECONDS: f32 = 1.4;
 pub use campaign_dialogue::{NativeCampaignIntermission, NativeCampaignPreparation};
 #[cfg(feature = "client")]
 mod controls;
@@ -256,6 +257,7 @@ mod remote_window;
 pub use remote_window::{connect_remote, connect_remote_with_trust};
 #[cfg(feature = "client")]
 pub(crate) use battle_menu::squad_name_key;
+#[cfg(feature = "client")]
 pub use battle_menu::{
     SQUAD_COLORS, BattleMenuRow, NativeBattleMenuAction, NativeShopMenuRow, NativeShipyardDraft,
     NativeTransferMenuRow, NativeCreateSquadMenuRow, NativeDeleteSquadMenuRow,

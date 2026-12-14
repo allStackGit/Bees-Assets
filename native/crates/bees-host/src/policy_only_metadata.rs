@@ -520,6 +520,10 @@ pub struct NativePolicySourceLedgerPrepared {
 }
 
 impl NativePolicyOnlyMetadata {
+    pub(crate) fn stored_formation_offset(&self, ship_id: i64) -> Option<Vec2> {
+        self.player.ships.get(&ship_id).map(|data| data.offset)
+    }
+
     pub fn configure_decision_periods_by_model_slot(
         &mut self, periods: BTreeMap<u32, NonZeroU32>,
     ) -> Result<(), PolicyOnlyMetadataError> {
@@ -1280,10 +1284,6 @@ impl NativeLevelRewardMetadata for NativePolicyOnlyMetadata {
             }
             let route = parent_agent.route;
             let mut controller = parent_agent.controller;
-            controller.has_weapons = true;
-            controller.has_turrets = false;
-            controller.has_special_action = true;
-            controller.special_ready = false;
             let mut capability = parent_agent.capability;
             capability.special_resource_fraction = 0.0;
             capability.special_cooldown_fraction = 0.0;
@@ -1670,7 +1670,10 @@ impl NativeLevelCommandContext for NativePolicyOnlyMetadata {
     }
 
     fn pursuit_weapon_range(&self, ship_id: i64) -> Option<f32> {
-        self.authored_ships.get(&ship_id).map(|ship| ship.max_weapon_range)
+        self.authored_ships.get(&ship_id).map(|ship|
+            ship.observed_weapons.iter().flatten()
+                .map(|weapon| weapon.range).fold(0.0_f32, f32::max)
+        )
     }
 
     fn prepare_player_match_speeds(
@@ -1724,8 +1727,10 @@ impl NativeLevelCommandContext for NativePolicyOnlyMetadata {
             { return false; }
             let Some(sight) = vision.source_sight else { return false };
             let radius = if sight > 0 { sight as f32 } else {
-                self.authored_ships.get(&ship_id)
-                    .map_or(0.0, |source| source.max_weapon_range)
+                self.authored_ships.get(&ship_id).map_or(0.0, |source|
+                    source.observed_weapons.iter().flatten()
+                        .map(|weapon| weapon.range).fold(0.0_f32, f32::max)
+                )
             };
             world.source_scout_or_beacon_contact(ship_id, bumblebee_id, radius)
         })

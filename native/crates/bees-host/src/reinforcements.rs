@@ -1383,7 +1383,7 @@ impl NativePolicyOnlyMetadata {
                             offset_from_center: self.stored_formation_offset(ship_id).ok_or_else(missing)?,
                             clearance: self.current_path_clearance(ship_id).ok_or_else(missing)?,
                             mobile: body.motion.mobile,
-                            can_override_bounds: body.can_override_bounds,
+                            can_override_bounds: world.ship_can_override_bounds(ship_id),
                         })
                     }).collect::<Result<Vec<_>, NativeLevelStepError>>()?;
                     if members.iter().any(|member| member.mobile) {

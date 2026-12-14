@@ -3281,7 +3281,7 @@ fn collect_remote_audio(
                 if view.combat.ship(*victim_id).is_some_and(|ship|
                     ship.ship_type == bees_sim::combat_world::BEEHIVE_TYPE)
                 {
-                    let delay_ticks = (crate::game_audio::BEEHIVE_FINAL_BLAST_SECONDS /
+                    let delay_ticks = (crate::presentation::BEEHIVE_FINAL_BLAST_SECONDS /
                         view.fixed_step_seconds)
                         .ceil().max(0.0).min(u64::MAX as f32) as u64;
                     cue["play_at_tick"] = json!(view.tick.saturating_add(delay_ticks));
@@ -3529,7 +3529,8 @@ fn current_state(
     } else { None };
     measurements.snapshot_active_ships += rendered_ships.len() as u64;
     let mut visible_ship_types = [false; SHIP_TYPE_COUNT];
-    let mut visible_class_vitals = [None; SHIP_TYPE_COUNT];
+    let mut visible_class_vitals: [Option<(i32, i32, Option<i32>, Option<i32>)>;
+        SHIP_TYPE_COUNT] = [None; SHIP_TYPE_COUNT];
     let ships: Vec<_> = rendered_ships.iter().copied().filter_map(|(ship, body)| {
         if visible_ids.as_ref().is_some_and(|ids| !ids.contains(&ship.entity_id)) { return None; }
         let owner = view.roster.owning_squad(ship.entity_id);

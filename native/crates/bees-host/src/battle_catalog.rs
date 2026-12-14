@@ -4488,6 +4488,23 @@ impl BattleCatalog {
                 "kills": row.kills,
             })
         }).collect::<Vec<_>>();
+        let mut retired_saved_squad_ids = progress.retired_squad_ids.iter()
+            .copied().collect::<Vec<_>>();
+        retired_saved_squad_ids.sort_unstable();
+        let mut named_ship_ids = progress.fleet_names.keys().copied().collect::<Vec<_>>();
+        named_ship_ids.sort_unstable();
+        let named_fleet_ships = named_ship_ids.into_iter().map(|id| json!({
+            "fleet_ship_id": id,
+            "name": progress.fleet_names[&id],
+            "retired": progress.fleet.get(&id).is_some_and(|ship| ship.is_dead),
+        })).collect::<Vec<_>>();
+        let mut named_squad_ids = progress.squad_names.keys().copied().collect::<Vec<_>>();
+        named_squad_ids.sort_unstable();
+        let named_saved_squads = named_squad_ids.into_iter().map(|id| json!({
+            "saved_squad_id": id,
+            "name": progress.squad_names[&id],
+            "retired": progress.retired_squad_ids.contains(&id),
+        })).collect::<Vec<_>>();
         json!({
             "schema_version": 1,
             "kind": "native_campaign_status",
@@ -4544,29 +4561,9 @@ impl BattleCatalog {
                     "victory_grant"
                 } else { "player_created" },
             })).collect::<Vec<_>>(),
-            "retired_saved_squad_ids": {
-                let mut ids = progress.retired_squad_ids.iter().copied().collect::<Vec<_>>();
-                ids.sort_unstable();
-                ids
-            },
-            "named_fleet_ships": {
-                let mut ids = progress.fleet_names.keys().copied().collect::<Vec<_>>();
-                ids.sort_unstable();
-                ids.into_iter().map(|id| json!({
-                    "fleet_ship_id": id,
-                    "name": progress.fleet_names[&id],
-                    "retired": progress.fleet.get(&id).is_some_and(|ship| ship.is_dead),
-                })).collect::<Vec<_>>()
-            },
-            "named_saved_squads": {
-                let mut ids = progress.squad_names.keys().copied().collect::<Vec<_>>();
-                ids.sort_unstable();
-                ids.into_iter().map(|id| json!({
-                    "saved_squad_id": id,
-                    "name": progress.squad_names[&id],
-                    "retired": progress.retired_squad_ids.contains(&id),
-                })).collect::<Vec<_>>()
-            },
+            "retired_saved_squad_ids": retired_saved_squad_ids,
+            "named_fleet_ships": named_fleet_ships,
+            "named_saved_squads": named_saved_squads,
             "saved_squad_tactics_edits": progress.tactics_edits,
             "saved_squad_tactics": progress.tactics.iter().map(|entry| json!({
                 "side": entry.side,

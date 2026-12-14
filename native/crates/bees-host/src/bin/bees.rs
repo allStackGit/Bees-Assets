@@ -1,3 +1,5 @@
+#![recursion_limit = "512"]
+
 #[path = "../launch.rs"]
 mod launch;
 

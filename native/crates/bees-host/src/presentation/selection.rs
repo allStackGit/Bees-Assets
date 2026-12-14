@@ -149,7 +149,9 @@ impl NativeSquadSelection {
         let side = self.squads.first().and_then(|owner|
             view.roster.get(*owner).map(|squad| squad.side)
         ).or_else(|| view.roster.source_order().iter().find_map(|&owner|
-            selectable(view, owner).then(|| view.roster.get(owner)?.side).flatten()
+            if selectable(view, owner) {
+                view.roster.get(owner).map(|squad| squad.side)
+            } else { None }
         ));
         self.squads.clear();
         let Some(side) = side else { return };

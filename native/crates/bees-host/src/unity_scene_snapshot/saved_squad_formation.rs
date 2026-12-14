@@ -134,7 +134,7 @@ fn emit_source_row(
         let steps = if slot % 2 == 0 {
             (slot / 2) as f32
         } else {
-            -((slot + 1) / 2) as f32
+            -(((slot + 1) / 2) as f32)
         };
         positions[pending[slot]] = Some(Vec2::new(
             steps * SLOT_SPACING, -(row as f32) * SLOT_SPACING,
@@ -311,7 +311,7 @@ impl NativePhysicalScene {
         }
         let fits = |shift: Vec2| moving.iter().all(|&(_, original, destination, size)| {
             let candidate = destination + shift;
-            let terrain_clearance = size.length();
+            let terrain_clearance = size.length_squared().sqrt();
             self.campaign_position_allowed(original, candidate, size.x.max(size.y)) &&
                 occupied.iter().all(|&(peer, extent)|
                     !overlaps_formation_hull(candidate, size, peer, extent)) &&

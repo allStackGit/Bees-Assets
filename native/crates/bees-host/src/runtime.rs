@@ -167,6 +167,7 @@ pub enum HostSourceCommandError {
     TargetingSource { owner: SquadLifetime, error: NativeTargetingSourceError },
     Connection(DurableConnectionError),
     Driver(NativeLevelRoutingError),
+    DriverFailure(bees_gameplay::level_host::NativeLevelDriverError),
 }
 
 /// A native Level's authored source metadata must be recovered with its
@@ -2033,7 +2034,7 @@ where
         // command, but is issued on an external source timer. An inference
         // boundary at this tick must see the updated navigation state.
         self.driver.invalidate_environment(index)
-            .map_err(HostSourceCommandError::Driver)?;
+            .map_err(HostSourceCommandError::DriverFailure)?;
         let world = self.simulation.world_mut(index)
             .expect("preflighted live world index");
         let state = &mut world.state;
@@ -2156,7 +2157,7 @@ where
         matchup: String, shooting: String, opponent: u64,
         banned: Arc<[String]>,
     ) -> Result<GetStrategyRequest, DurableConnectionError> {
-        let banned = self.driver.strategy_request_bans(&self.simulation, owner, banned)
+        let banned = self.driver.strategy_request_bans(&self.simulation, owner, banned.iter().cloned())
             .map_err(DurableConnectionError::GameplayRequest)?;
         let banned = add_no_enemy_strategy_bans(enemy.is_some(), banned);
         self.connection.request_strategy(
@@ -2203,7 +2204,9 @@ where
         &mut self, owner: SquadLifetime, ships: String, opponent: u64,
         banned: impl IntoIterator<Item=String>,
     ) -> Result<GetTargetingRequest, DurableConnectionError> {
-        self.connection.request_targeting(owner, ships, opponent, banned)
+        self.connection.request_targeting(
+            owner, ships, opponent, banned.into_iter().collect::<Vec<_>>().into(),
+        )
     }
 
     /// Source Squad.MakeMatchupStrat request: never trust a caller-built

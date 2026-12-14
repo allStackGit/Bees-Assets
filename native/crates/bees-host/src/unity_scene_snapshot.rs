@@ -61,6 +61,7 @@ use crate::scene_builder::{
     NativeAuthoredTurret, NativeAuthoredSquad, NativeAuthoredLevel,
     NativeAuthoredGroups, NativeRuntimeBuildError,
     NativeAuthoredPolicyCapabilities, NativeHealingEligibility,
+    NativeAuthoredExplosion,
 };
 use crate::policy_only_metadata::{
     NativeSourceVision,
@@ -2233,9 +2234,7 @@ pub struct NativePhysicalScene {
     /// source-palette randomized physical asteroids at World creation.
     native_initial_full_asteroids: Option<usize>,
     randomize_mining_asteroids: bool,
-    #[serde(default)]
     mining_asteroid_spawn_count_range: Option<[u8; 2]>,
-    #[serde(default)]
     mining_asteroid_positions: Option<Vec<[f32; 2]>>,
     randomize_static_obstacles: bool,
     // Native authored reserve classes: complete physical source prototypes,
@@ -2320,6 +2319,8 @@ pub struct NativePolicyOnlyLevelSetup<A> {
     pub policy_agents: Vec<AuthoredPolicyAgent>,
     pub sides: Vec<AuthoredPolicySide>,
     pub allocate_minion: A,
+    pub campaign_dialogue: Option<bees_gameplay::campaign_dialogue::CampaignDialogueSpec>,
+    pub campaign_codex: Option<(i32, [bool; bees_sim::ship_assets::SHIP_TYPE_COUNT])>,
 }
 
 /// Source-import launch settings: only genuine host-owned decisions stay
@@ -2567,6 +2568,7 @@ pub struct NativeSavedSquadRoster {
     pub shooting: bees_hivemind::protocol::StrategyIdentity,
     pub cease_fire: bool,
     pub should_chase: bool,
+    pub is_matching_speed: bool,
     pub custom_color_rgb: Option<[u8; 3]>,
     pub is_loaded_into_level: bool,
     pub ships: Vec<NativeSavedSquadRosterShip>,
@@ -2920,7 +2922,7 @@ impl NativePhysicalScene {
                 self.activate_collision_asteroids = asteroids;
                 Ok(())
             }
-            _ => Err(NativeSnapshotError::InvalidNativeLayout),
+            _ => Err(NativeSnapshotError::InvalidNativeLayout("invalid source layout")),
         }
     }
 
@@ -6963,6 +6965,8 @@ impl NativePhysicalScene {
             policy_agents: agents,
             sides,
             allocate_minion: setup.allocate_minion,
+            campaign_dialogue: setup.campaign_dialogue.clone(),
+            campaign_codex: setup.campaign_codex,
         })?;
         authored.entity_id_allocator = Some(Arc::clone(&setup.entity_id_allocator));
         authored.extraction = setup.extraction;
@@ -6971,10 +6975,10 @@ impl NativePhysicalScene {
         // Validate scripted ownership against the complete source roster
         // before wave extraction removes deferred squads from the initial
         // scene. Deferred orders activate only after real deployment.
-        let deferred_squads = setup.reinforcements.iter()
+        let deferred_squads = reinforcements.iter()
             .flat_map(|wave| wave.squad_item_ids.iter().copied())
             .collect::<std::collections::HashSet<_>>();
-        let entry_squads = setup.reinforcements.iter()
+        let entry_squads = reinforcements.iter()
             .filter(|wave| wave.entry.is_some_and(|position|
                 !position.unity_equal(Vec2::ZERO)))
             .flat_map(|wave| wave.squad_item_ids.iter().copied())
@@ -7192,8 +7196,10 @@ impl NativePhysicalScene {
         let squads = self.squads_for_level(setup.level_id)
             .map_err(NativePolicyOnlyLevelError::Snapshot)?;
         let pluto_tutorial_controls = if let Some(
-            CampaignDialogueSpec::PlutoReinforcements { player_side, scout_id },
-        ) = setup.campaign_dialogue {
+            bees_gameplay::campaign_dialogue::CampaignDialogueSpec::PlutoReinforcements {
+                player_side, scout_id,
+            },
+        ) = setup.campaign_dialogue.clone() {
             let owners = self.source_squads.iter()
                 .filter(|source| !source.members.is_empty())
                 .zip(&squads)
@@ -7306,6 +7312,7 @@ impl NativePhysicalScene {
             reserved_ship_ids: Vec::new(),
             extraction: None,
             campaign_dialogue: None,
+            discovery: self.initial_discovery,
             weapon_rank_frame: if self.schema_version >= 23 { self.source_frame_count } else { None },
             level_geometry: (self.schema_version >= 22).then_some(NativeLevelGeometry {
                 map_bounds: self.bounds, has_obstacles: self.has_obstacles,
@@ -7383,7 +7390,6 @@ impl NativePhysicalScene {
                         },
                         shooting: command.shooting,
                         command_poll: command.command_poll,
-                        timeout: command.timeout,
                         state: command.state.clone(),
                     }
                 ),
@@ -7944,6 +7950,9 @@ impl NativePhysicalScene {
         {
             return Err(NativeSnapshotError::InvalidLevelBounds);
         }
+        let bounds = Aabb { min, max };
+        let boxes = BoxObstacleCatalog::embedded()
+            .map_err(|_| NativeSnapshotError::InvalidObstacle(0))?;
 
         // Older source scene exports did not carry Stage.TimeScale. They
         // retain 1x presentation pacing; new exports must be explicit.
@@ -7968,6 +7977,10 @@ impl NativePhysicalScene {
             .collect::<HashSet<_>>();
         let source_ship_sides = raw.ships.iter()
             .map(|ship| (ship.entity_id, ship.side))
+            .collect::<HashMap<_, _>>();
+        let source_initial_move_destinations = raw.ships.iter()
+            .filter(|ship| ship.has_initial_move_destination)
+            .map(|ship| (ship.entity_id, ship.initial_move_destination))
             .collect::<HashMap<_, _>>();
         let mut entities = Vec::with_capacity(
             raw.ships.len().saturating_add(raw.obstacles.len())
@@ -9303,7 +9316,7 @@ impl NativePhysicalScene {
                             command.range == 0.0 && command.destination.x == 0.0 &&
                             command.destination.y == 0.0 &&
                             ship_types.get(&command.target_entity_id) == Some(&20) &&
-                            ship_sides.get(&command.target_entity_id) == Some(&squad.side) =>
+                        source_ship_sides.get(&command.target_entity_id) == Some(&squad.side) =>
                             crate::policy_only_metadata::NativeScriptedOrder::FullRetreat {
                                 warp_gate_id: command.target_entity_id,
                             },
@@ -9324,7 +9337,7 @@ impl NativePhysicalScene {
                             command.destination.x == 0.0 && command.destination.y == 0.0 &&
                             command.target_entity_ids.iter().all(|id|
                                 ship_types.get(id) == Some(&2) &&
-                                ship_sides.get(id) == Some(&squad.side)) =>
+                                source_ship_sides.get(id) == Some(&squad.side)) =>
                             crate::policy_only_metadata::NativeScriptedOrder::Heal {
                                 beehive_ids: std::sync::Arc::from(
                                     command.target_entity_ids.clone(),
@@ -9344,8 +9357,10 @@ impl NativePhysicalScene {
                         squad.side == raw.bee_side && member_is_honeybee &&
                         squad.initial_move_command.as_ref().is_some_and(|command|
                             command.scripted && command.kind.as_deref() == Some("move-to-point") &&
-                            (command.destination.x - 70.0).abs() <= 0.001 &&
-                            (command.destination.y + 30.0).abs() <= 0.001);
+                            source_initial_move_destinations.get(&squad.member_ids[0])
+                                .is_some_and(|destination|
+                                    (destination.x - 70.0).abs() <= 0.001 &&
+                                    (destination.y + 30.0).abs() <= 0.001));
                     let pending_are_pluto_random_moves = orders.len() == 5 &&
                         orders.iter().all(|order| matches!(order,
                             crate::policy_only_metadata::NativeScriptedOrder::MoveToRandom { range }
