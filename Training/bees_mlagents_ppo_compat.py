@@ -2648,6 +2648,17 @@ def _build_poca_group_obs_cache(
         )
         key_positions = np.asarray(key_indices, dtype=np.intp)
         actual_members = int(np.sum(counts, dtype=np.int64))
+        # Each nonempty group position owns a dense row-to-compact lookup,
+        # and unique_sources reserves one index per actual group row. Every
+        # position through max_groupmates is nonempty by definition, so
+        # reject when these fixed-size index arrays alone exceed the memory
+        # budget before allocating the arrays or candidate maps.
+        lookup_bytes = (
+            size * max_groupmates * np.dtype(np.int32).itemsize
+        )
+        source_bytes = actual_members * np.dtype(np.int64).itemsize
+        if lookup_bytes + source_bytes >= packed_limit:
+            return _PocaRaggedGroupObs(fields)
         unique_sources = np.empty(actual_members, dtype=np.int64)
         unique_count = 0
 
