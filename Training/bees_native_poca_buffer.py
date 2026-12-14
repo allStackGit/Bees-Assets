@@ -36,6 +36,27 @@ class NativePocaObservationPrefix:
     NEXT_GROUP_OBSERVATION = "next_group_obs"
 
 
+def _padded_native_poca_rows(rows, pad_value, dtype):
+    import numpy as np
+
+    dtype = dtype or np.float32
+    if rows and not isinstance(rows[0], list):
+        return np.asanyarray(rows, dtype=dtype)
+    shape = next((entry[0].shape for entry in rows if entry), None)
+    if shape is None:
+        return []
+
+    max_sequences = max(map(len, rows), default=0)
+    batches = []
+    for sequence in range(max_sequences):
+        batch = np.full((len(rows), *shape), pad_value, dtype=dtype)
+        for row, entry in enumerate(rows):
+            if sequence < len(entry):
+                batch[row] = entry[sequence]
+        batches.append(batch)
+    return batches
+
+
 class NativePocaField(list):
     """The row and padding operations consumed by the native PPO path."""
 
@@ -67,21 +88,7 @@ class NativePocaField(list):
         return np.array(self)
 
     def padded_to_batch(self, pad_value=0, dtype=None):
-        import itertools
-        import numpy as np
-
-        dtype = dtype or np.float32
-        if self and not isinstance(self[0], list):
-            return np.asanyarray(self, dtype=dtype)
-
-        shape = next((entry[0].shape for entry in self if entry), None)
-        if shape is None:
-            return []
-        rows = itertools.zip_longest(
-            *self,
-            fillvalue=np.full(shape, pad_value),
-        )
-        return [np.asanyarray(row, dtype=dtype) for row in rows]
+        return _padded_native_poca_rows(self, pad_value, dtype)
 
     def get_batch(self, batch_size=None, training_length=1, sequential=True):
         import numpy as np
@@ -207,28 +214,7 @@ class NativePocaPreallocatedField:
         return self.__array__()
 
     def padded_to_batch(self, pad_value=0, dtype=None):
-        import numpy as np
-
-        dtype = dtype or np.float32
-        if self and not isinstance(self[0], list):
-            return np.asanyarray(self, dtype=dtype)
-        shape = next((entry[0].shape for entry in self if entry), None)
-        if shape is None:
-            return []
-
-        max_sequences = max(map(len, self), default=0)
-        batches = []
-        for sequence in range(max_sequences):
-            batch = np.full(
-                (self._length, *shape),
-                pad_value,
-                dtype=dtype,
-            )
-            for row, entry in enumerate(self):
-                if sequence < len(entry):
-                    batch[row] = entry[sequence]
-            batches.append(batch)
-        return batches
+        return _padded_native_poca_rows(self, pad_value, dtype)
 
     def get_batch(self, batch_size=None, training_length=1, sequential=True):
         return self._copy_field(self).get_batch(
