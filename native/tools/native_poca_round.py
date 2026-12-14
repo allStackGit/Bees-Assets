@@ -233,11 +233,10 @@ class NativePocaRound:
 
     def complete_episode(self, agent_id):
         for name, rewards in self.collected_rewards.items():
-            value = rewards.get(agent_id, 0.0)
+            value = rewards.pop(agent_id, 0.0)
             if name == "environment":
                 self.cumulative_returns_since_policy_update.append(value)
                 self.reward_buffer.appendleft(value)
-            rewards[agent_id] = 0.0
 
     def update(self):
         """Apply one learner update through the installed native POCA kernel."""
