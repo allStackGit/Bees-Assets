@@ -70,12 +70,13 @@ class NativePocaTrajectory:
         """Drop per-step wrappers after their rows have entered an AgentBuffer."""
         if not self.steps:
             return
-        last_step = self.steps[-1]
-        self._done_reached = last_step.done
-        self._all_group_dones_reached = all(
-            status.done for status in last_step.group_status
-        )
-        self._interrupted = last_step.interrupted
+        if self._done_reached is None:
+            last_step = self.steps[-1]
+            self._done_reached = last_step.done
+            self._all_group_dones_reached = all(
+                status.done for status in last_step.group_status
+            )
+            self._interrupted = last_step.interrupted
         self.steps.clear()
 
     @property
@@ -207,6 +208,10 @@ class NativePocaTrajectory:
             masks_field.append(1.0)
             done_field.append(experience.done)
             group_dones_field.append(group_dones)
+            if is_last_step:
+                self._done_reached = experience.done
+                self._all_group_dones_reached = all(group_dones)
+                self._interrupted = experience.interrupted
             continuous_action_field.append(experience.action.continuous)
             discrete_action_field.append(experience.action.discrete)
 
