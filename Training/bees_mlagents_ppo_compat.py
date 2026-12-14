@@ -8424,22 +8424,21 @@ def install_inactive_continuous_action_masking(
         _POCA_TIMING_STATE.dedup_input_rows = 0
         _POCA_TIMING_STATE.dedup_unique_rows = 0
 
-        for stat, stat_list in batch_update_stats.items():
-            if (
-                stat_list
-                and hasattr(stat_list[0], "detach")
-            ):
-                from mlagents.torch_utils import torch
+        stats_reporter = getattr(self, "_stats_reporter", None)
+        if stats_reporter is not None:
+            for stat, stat_list in batch_update_stats.items():
+                if stat_list and hasattr(stat_list[0], "detach"):
+                    from mlagents.torch_utils import torch
 
-                stat_value = float(
-                    torch.stack([value.detach() for value in stat_list])
-                    .mean()
-                    .cpu()
-                    .item()
-                )
-            else:
-                stat_value = np.mean(stat_list)
-            self._stats_reporter.add_stat(stat, stat_value)
+                    stat_value = float(
+                        torch.stack([value.detach() for value in stat_list])
+                        .mean()
+                        .cpu()
+                        .item()
+                    )
+                else:
+                    stat_value = np.mean(stat_list)
+                stats_reporter.add_stat(stat, stat_value)
 
         if self.optimizer.bc_module:
             update_stats = self.optimizer.bc_module.update()
