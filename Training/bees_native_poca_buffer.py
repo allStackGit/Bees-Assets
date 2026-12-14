@@ -694,6 +694,61 @@ class NativePocaSegmentedField:
         self._length = len(field)
         self._ends = [self._length] if field else []
 
+    def shuffle_numeric_sequences(self, order, sequence_length):
+        """Pack shuffled large numeric rows without materializing row references."""
+        import numpy as np
+
+        selected = len(order) * sequence_length
+        if selected > self._length:
+            raise ValueError("native PPO shuffle exceeds its available rows")
+        if not selected:
+            self.clear()
+            return True
+
+        row_shape = None
+        dtypes = []
+        for field in self._fields:
+            if not isinstance(field, np.ndarray) or field.ndim < 2 or \
+                    field.dtype.kind not in "biuf":
+                return False
+            if row_shape is None:
+                row_shape = field.shape[1:]
+            elif field.shape[1:] != row_shape:
+                return False
+            dtypes.append(field.dtype)
+
+        if row_shape is None:
+            return False
+        rows = np.empty((selected, *row_shape), dtype=np.result_type(*dtypes))
+        for destination_sequence, source_sequence in enumerate(order):
+            self._copy_numeric_range_to(
+                rows,
+                destination_sequence * sequence_length,
+                int(source_sequence) * sequence_length,
+                sequence_length,
+            )
+        self._fields = [rows]
+        self._length = selected
+        self._ends = [selected]
+        return True
+
+    def _copy_numeric_range_to(self, destination, destination_start, source_start, count):
+        import bisect
+
+        segment_index = bisect.bisect_right(self._ends, source_start)
+        while count:
+            segment_start = self._ends[segment_index - 1] if segment_index else 0
+            field = self._fields[segment_index]
+            local_start = source_start - segment_start
+            copied = min(count, len(field) - local_start)
+            destination[destination_start:destination_start + copied] = (
+                field[local_start:local_start + copied]
+            )
+            source_start += copied
+            destination_start += copied
+            count -= copied
+            segment_index += 1
+
     def clear(self):
         self._fields.clear()
         self._ends.clear()
@@ -839,6 +894,9 @@ class NativePocaBuffer(MutableMapping):
             field = self[key]
             if isinstance(field, NativePocaPreallocatedField):
                 field.shuffle_sequences(order, sequence_length)
+                continue
+            if isinstance(field, NativePocaSegmentedField) and \
+                    field.shuffle_numeric_sequences(order, sequence_length):
                 continue
             values = []
             for index in order:
