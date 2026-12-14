@@ -1460,6 +1460,45 @@ def optimize(args, output, python, manifest, checkpoint, trainer_config, result,
             raise ValueError("rollout bundle receipt changed during training")
     checkpoint_sha = file_sha256(next_checkpoint)
     manifest_sha = file_sha256(next_manifest)
+    controller_return_keys = {
+        "learner_controller_episode_returns",
+        "learner_controller_environment_return_mean",
+        "learner_controller_environment_return_min",
+        "learner_controller_environment_return_max",
+    }
+    if isinstance(metrics, dict):
+        present_controller_return_keys = controller_return_keys & metrics.keys()
+        if present_controller_return_keys:
+            if present_controller_return_keys != controller_return_keys:
+                raise ValueError(
+                    "native learner metrics contain incomplete controller returns"
+                )
+            return_count = metrics["learner_controller_episode_returns"]
+            return_values = [
+                metrics["learner_controller_environment_return_mean"],
+                metrics["learner_controller_environment_return_min"],
+                metrics["learner_controller_environment_return_max"],
+            ]
+            if type(return_count) is not int or return_count < 0:
+                raise ValueError(
+                    "native learner metrics contain an invalid controller return count"
+                )
+            if return_count == 0:
+                if any(value is not None for value in return_values):
+                    raise ValueError(
+                        "empty native controller returns must have null summaries"
+                    )
+            elif (
+                any(
+                    type(value) not in (int, float) or not math.isfinite(value)
+                    for value in return_values
+                )
+                or return_values[1] > return_values[0]
+                or return_values[0] > return_values[2]
+            ):
+                raise ValueError(
+                    "native learner metrics contain invalid controller returns"
+                )
     if (not isinstance(metrics, dict) or metrics.get("schema_version") != 1 or
             metrics.get("source") != "bees-native-ma-poca-v1" or
             metrics.get("input_checkpoint_sha256") != input_checkpoint_sha or
