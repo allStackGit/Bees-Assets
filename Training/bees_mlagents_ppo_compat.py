@@ -3759,6 +3759,9 @@ def _poca_expand_prepared_group_obs(prepared, device):
             values = prepared_position.values
             if values.device != device:
                 values = values.to(device=device, non_blocking=True)
+            if len(prepared_position.valid_rows) == prepared.batch_size:
+                positions.append(values)
+                continue
             padded = torch.full(
                 (prepared.batch_size, *tuple(values.shape[1:])),
                 float("nan"),
@@ -3824,18 +3827,24 @@ def _poca_group_obs_placeholders(prepared, device, dedup_plan):
     positions = prepared.fields[0]
     members = []
     for position in positions:
-        placeholder = torch.full(
-            (prepared.batch_size, 1),
-            float("nan"),
-            dtype=torch.float32,
-            device=device,
-        )
-        rows = torch.as_tensor(
-            position.valid_rows,
-            dtype=torch.long,
-            device=device,
-        )
-        if int(rows.numel()) > 0:
+        if len(position.valid_rows) == prepared.batch_size:
+            placeholder = torch.zeros(
+                (prepared.batch_size, 1),
+                dtype=torch.float32,
+                device=device,
+            )
+        else:
+            placeholder = torch.full(
+                (prepared.batch_size, 1),
+                float("nan"),
+                dtype=torch.float32,
+                device=device,
+            )
+            rows = torch.as_tensor(
+                position.valid_rows,
+                dtype=torch.long,
+                device=device,
+            )
             placeholder.index_fill_(0, rows, 0.0)
         members.append([placeholder])
     return members
@@ -4401,6 +4410,8 @@ def _poca_expand_dedup_encoding(
         raise RuntimeError(
             "POCA dedup group-observation mapping has unexpected size."
         )
+    if int(len(valid_rows)) == int(batch_size):
+        return part
     index = torch.as_tensor(
         valid_rows,
         dtype=torch.long,
