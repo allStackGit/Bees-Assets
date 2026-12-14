@@ -427,6 +427,12 @@ class NativePocaFieldView:
         else:
             self._start, self._stop = 0, len(indices)
 
+    def reset_indexed(self, field, indices):
+        """Rebind a reusable minibatch view after its previous update finishes."""
+        self._field = field
+        self._indices = indices
+        self._start, self._stop = 0, len(indices)
+
     def __len__(self):
         return max(0, self._stop - self._start)
 
@@ -834,6 +840,29 @@ class NativePocaBuffer(MutableMapping):
         batch = NativePocaBuffer()
         for key, field in self._fields.items():
             batch[key] = NativePocaFieldView(field, indices=indices)
+        return batch
+
+    def fill_indexed_mini_batch(self, batch, indices):
+        """Reuse row-view objects when repeatedly selecting this same buffer."""
+        if not isinstance(batch, NativePocaBuffer):
+            raise TypeError("native PPO indexed minibatch must be a NativePocaBuffer")
+        if batch._fields.keys() != self._fields.keys():
+            batch._fields.clear()
+            for key, field in self._fields.items():
+                batch._fields[key] = NativePocaFieldView(
+                    field,
+                    indices=indices,
+                )
+        else:
+            for key, field in self._fields.items():
+                view = batch._fields[key]
+                if not isinstance(view, NativePocaFieldView):
+                    batch._fields[key] = NativePocaFieldView(
+                        field,
+                        indices=indices,
+                    )
+                else:
+                    view.reset_indexed(field, indices)
         return batch
 
     def resequence_and_append(

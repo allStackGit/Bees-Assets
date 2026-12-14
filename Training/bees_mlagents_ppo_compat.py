@@ -7903,6 +7903,11 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             np.arange(buffer_length, dtype=np.int64)
             if tensor_cache is None else None
         )
+        indexed_minibatch = None
+        if tensor_cache is None:
+            from bees_native_poca_buffer import NativePocaBuffer
+
+            indexed_minibatch = NativePocaBuffer()
         epoch_num_batches = buffer_length // batch_size
         # This immutable offset schedule is identical for every epoch. A
         # range supports the length and indexed lookups used by prefetch
@@ -7993,8 +7998,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                         time.perf_counter() if diagnostics_enabled else None
                     )
                     if tensor_cache is None:
-                        minibatch = update_buffer.make_indexed_mini_batch(
-                            epoch_order[i : i + current_batch_size]
+                        minibatch = update_buffer.fill_indexed_mini_batch(
+                            indexed_minibatch,
+                            epoch_order[i : i + current_batch_size],
                         )
                         _POCA_UPDATE_CACHE_STATE.indices = None
                     else:
