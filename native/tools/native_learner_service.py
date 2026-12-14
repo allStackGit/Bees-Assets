@@ -48,6 +48,8 @@ class _LearnerHandler(socketserver.StreamRequestHandler):
             if log_path is not None:
                 with open(log_path, "a", encoding="utf-8") as failed_log:
                     traceback.print_exc(file=failed_log)
+            else:
+                traceback.print_exc()
             self._respond(1, f"{type(error).__name__}: {error}")
 
     def _respond(self, returncode, error=None):

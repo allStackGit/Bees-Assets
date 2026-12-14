@@ -1369,24 +1369,39 @@ def optimize(args, output, python, manifest, checkpoint, trainer_config, result,
                 args.learner_gpus == 1 and train_command[1].endswith(
                     "train_policy_capture.py")):
             service = json.loads(Path(service_info).read_text(encoding="utf-8"))
-            with socket.create_connection(
-                    (service["host"], service["port"]), timeout=30) as connection:
-                connection.settimeout(None)
-                connection.sendall(json.dumps({
-                    "argv": train_command[2:],
-                    "token": service["token"],
-                    "log_path": str(output / "optimizer.log")
-                    if args.stage_diagnostics else None,
-                }).encode("utf-8") + b"\n")
-                with connection.makefile("rb") as response_stream:
-                    raw_response = response_stream.readline(1_048_577)
-            if not raw_response.endswith(b"\n") or len(raw_response) > 1_048_576:
-                raise ValueError("resident learner returned an incomplete response")
-            response = json.loads(raw_response)
-            if response.get("returncode") != 0:
-                raise subprocess.CalledProcessError(
-                    response.get("returncode", 1), train_command,
+            try:
+                connection = socket.create_connection(
+                    (service["host"], service["port"]), timeout=30,
                 )
+            except ConnectionRefusedError:
+                # No request bytes were sent, so the ordinary one-shot path
+                # can safely recover from a service that exited between rounds.
+                print(json.dumps({
+                    "kind": "native_resident_learner_unavailable",
+                    "fallback": "one_shot",
+                }), flush=True)
+                run_stage(
+                    train_command,
+                    output / "optimizer.log" if args.stage_diagnostics else None,
+                )
+            else:
+                with connection:
+                    connection.settimeout(None)
+                    connection.sendall(json.dumps({
+                        "argv": train_command[2:],
+                        "token": service["token"],
+                        "log_path": str(output / "optimizer.log")
+                        if args.stage_diagnostics else None,
+                    }).encode("utf-8") + b"\n")
+                    with connection.makefile("rb") as response_stream:
+                        raw_response = response_stream.readline(1_048_577)
+                if not raw_response.endswith(b"\n") or len(raw_response) > 1_048_576:
+                    raise ValueError("resident learner returned an incomplete response")
+                response = json.loads(raw_response)
+                if response.get("returncode") != 0:
+                    raise subprocess.CalledProcessError(
+                        response.get("returncode", 1), train_command,
+                    )
         else:
             run_stage(train_command, output / "optimizer.log" if args.stage_diagnostics else None)
     # A successful optimizer subprocess is not enough if source weights or
