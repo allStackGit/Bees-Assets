@@ -17,6 +17,35 @@ internal static class RlEpisodeRecordWriter
     private static readonly string SessionId = Guid.NewGuid().ToString("N");
     private static int _segment;
     private static bool _warned;
+    private static StreamWriter _writer;
+    private static string _writerRoot;
+    private static long _segmentBytes;
+    private static readonly int ProcessId = System.Diagnostics.Process.GetCurrentProcess().Id;
+
+    private static void CloseWriter()
+    {
+        StreamWriter writer = _writer;
+        _writer = null;
+        writer?.Dispose();
+    }
+
+    private static void OpenWriter(string root)
+    {
+        Directory.CreateDirectory(root);
+        string path = Path.Combine(root, $"BeesEpisode-{ProcessId}-{SessionId}-{_segment:D5}.jsonl");
+        var stream = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read, 64 * 1024);
+        try
+        {
+            _segmentBytes = stream.Length;
+            _writer = new StreamWriter(stream, Encoding, 16 * 1024);
+            _writerRoot = root;
+        }
+        catch
+        {
+            stream.Dispose();
+            throw;
+        }
+    }
 
     // Preserve the episode header, winner/elimination and ship outcomes even with all
     // optional categories disabled. This record is diagnostic-only, so filtering it
@@ -187,20 +216,32 @@ internal static class RlEpisodeRecordWriter
         {
             lock (WriteLock)
             {
-                Directory.CreateDirectory(root);
-                int pid = System.Diagnostics.Process.GetCurrentProcess().Id;
-                string path = Path.Combine(root, $"BeesEpisode-{pid}-{SessionId}-{_segment:D5}.jsonl");
-                long addedBytes = Encoding.GetByteCount(line) + Encoding.GetByteCount(Environment.NewLine);
-                if (File.Exists(path) && new FileInfo(path).Length + addedBytes > MaxSegmentBytes)
+                if (_writer == null || !string.Equals(_writerRoot, root, StringComparison.Ordinal))
                 {
-                    _segment++;
-                    path = Path.Combine(root, $"BeesEpisode-{pid}-{SessionId}-{_segment:D5}.jsonl");
+                    CloseWriter();
+                    OpenWriter(root);
                 }
-                File.AppendAllText(path, line + Environment.NewLine, Encoding);
+                long addedBytes = Encoding.GetByteCount(line) + Encoding.GetByteCount(Environment.NewLine);
+                if (_segmentBytes > 0 && _segmentBytes + addedBytes > MaxSegmentBytes)
+                {
+                    CloseWriter();
+                    _segment++;
+                    OpenWriter(root);
+                }
+                _writer.WriteLine(line);
+                // Readers and crash exports must still see each complete
+                // record. Flush managed buffers, not a disk fsync.
+                _writer.Flush();
+                _segmentBytes += addedBytes;
             }
         }
         catch (Exception exception)
         {
+            lock (WriteLock)
+            {
+                try { CloseWriter(); }
+                catch (IOException) { }
+            }
             if (!_warned)
             {
                 _warned = true;

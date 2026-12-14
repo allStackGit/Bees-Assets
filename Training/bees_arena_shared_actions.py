@@ -759,6 +759,9 @@ class ActionMappings:
         self.directory = Path(directory)
         self.mappings = OrderedDict()
         self.dma = None
+        self.dma_plan_rejections = 0
+        self.dma_unmapped_rejections = 0
+        self.dma_registration_rejections = 0
         self.borrow_pool = borrow_pool
 
     def _evict(self, name):
@@ -834,6 +837,7 @@ class ActionMappings:
                     ranges.append((name, arena, offset, base_row+start, rows))
                 cursor = end
             if cursor != len(steps):
+                self.dma_unmapped_rejections += 1
                 return None
             base_row += len(steps)
         if not ranges:
@@ -866,6 +870,7 @@ class ActionMappings:
                         height += 1
             plans.append((name, offset, start, width, height, pitch))
             if len(plans) > self.dma.MAX_COPY_SUBMISSIONS:
+                self.dma_plan_rejections += 1
                 return None
             index += height
         # Opening another mapping may evict a previous one. Protect every
@@ -882,7 +887,10 @@ class ActionMappings:
             if not 1 <= arena_count <= MAX_ARENAS or last >= _offset(arena_count-1)+SLOT_BYTES:
                 raise ValueError("Invalid direct action arena.")
             destinations.append((memory, offset, start, width, height, pitch))
-        return self.dma.prepare(destinations, base_row)
+        transfer = self.dma.prepare(destinations, base_row)
+        if transfer is None:
+            self.dma_registration_rejections += 1
+        return transfer
 
     def write(self, steps, continuous, discrete):
         targets = getattr(steps, "_bees_shared_action_targets", ())
@@ -964,7 +972,10 @@ class _HipActionDMA:
     mapping. Only the inference owner loads HIP or submits device copies.
     """
     MAX_PINNED = 512 * 1024 * 1024
-    MAX_COPY_SUBMISSIONS = 4
+    # A local cohort can span several independent players. Permit a
+    # bounded number of extra asynchronous copies instead of forcing an
+    # entire moderately fragmented batch through host staging.
+    MAX_COPY_SUBMISSIONS = 8
 
     def __init__(self):
         self.available = False

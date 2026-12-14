@@ -1185,6 +1185,16 @@ class EventProgress:
                 data=json.loads(process_file.read_text())
                 if (data.get("schema_version")==1 and data.get("job_id")==self.job_id
                         and 0<=current-data["sampled_monotonic"]<=90):
+                    # Export actual cgroup charges, not just process PSS.
+                    # File includes shmem on Linux; these fields overlap.
+                    for source in ("current_bytes","limit_bytes","working_set_bytes",
+                                   "reclaimable_file_bytes","anon_bytes","file_bytes",
+                                   "shmem_bytes","kernel_bytes","slab_bytes",
+                                   "file_dirty_bytes","file_writeback_bytes",
+                                   "inactive_file_bytes","active_file_bytes"):
+                        value=data.get("cgroup",{}).get(source)
+                        if type(value) is int and 0<=value<=10**12:
+                            metrics["job_cgroup_"+source]={"value":value,"unit":"bytes"}
                     attributed=0.0
                     for role,row in data["roles"].items():
                         if role not in ("supervisor","learner","inference","collector","unity_player",
@@ -1196,6 +1206,8 @@ class EventProgress:
                             ("cpu_cores","scalar"),("user_cores","scalar"),("system_cores","scalar"),
                             ("voluntary_switches_per_second","rate"),("involuntary_switches_per_second","rate"),
                             ("rss_bytes","bytes"),("pss_bytes","bytes"),("pss_processes","count"),
+                            ("anon_pss_bytes","bytes"),("file_pss_bytes","bytes"),
+                            ("shmem_pss_bytes","bytes"),("pss_breakdown_processes","count"),
                         ):
                             value=row.get(source)
                             if type(value) in (float,int) and math.isfinite(value) and 0<=value<=1e12:

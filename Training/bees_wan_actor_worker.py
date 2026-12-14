@@ -2572,6 +2572,9 @@ def run_local_inference_owner(directory: Path) -> int:
             "fused_fp32_inference": os.environ.get("BEES_PACKED_ATTENTION_TRITON") == "1",
             "graph_candidate_entries": len(graph_cache.candidates),
             "graph_memory_skips": graph_cache.memory_skips,
+            "dma_plan_rejections": action_mappings.dma_plan_rejections,
+            "dma_unmapped_rejections": action_mappings.dma_unmapped_rejections,
+            "dma_registration_rejections": action_mappings.dma_registration_rejections,
             "graph_admission_skips": graph_cache.admission_skips,
             "graph_capture_busy_skips": graph_cache.capture_busy_skips,
             "graph_capture_seconds": graph_cache.capture_seconds,
@@ -6158,7 +6161,43 @@ def _full_team_agent_manager_type():
                                     [[row] for row in next_group_obs],
                                     self._direct_loss_mask),endpoint)
 
+        def _direct_count_frozen(self, decision_steps, terminal_steps, worker_id, previous_action):
+            # Historical roles never enter PPO. Preserve the existing
+            # segment accounting and terminal statistics without building
+            # focal/group row tuples or visiting every decision twice.
+            outputs = previous_action.outputs
+            for local in previous_action.agent_ids:
+                agent = (worker_id,int(local))
+                if agent in self._last_step_result:
+                    self._last_take_action_outputs[agent] = outputs
+            for steps,done in ((terminal_steps,True),(decision_steps,False)):
+                for i,local in enumerate(steps.agent_id):
+                    agent = (worker_id,int(local))
+                    prior = self._last_step_result.get(agent)
+                    take = self._last_take_action_outputs.get(agent)
+                    if not done:
+                        self._last_step_result[agent] = (None,None,i)
+                    if prior is not None and take is not None:
+                        columns = self._experience_buffers.get(agent)
+                        if columns is None:
+                            columns = self._experience_buffers[agent] = Columns(
+                                False,self._shared_storage,self._numeric_rewards)
+                        columns.count += 1
+                        if not done:
+                            self._episode_steps[agent] += 1
+                        if done or len(columns)>=self._max_trajectory_length:
+                            self._direct_finish_segment(agent,self._segment_ends[agent])
+                        if done:
+                            self._stats_reporter.add_stat("Environment/Episode Length",
+                                                          self._episode_steps.get(agent,0))
+                            self._clean_agent_data(agent)
+                    if done:
+                        self._clear_group_status_and_obs(agent)
+
         def _direct_add_experiences(self, decision_steps, terminal_steps, worker_id, previous_action):
+            if not self._retain_training:
+                self._direct_count_frozen(decision_steps,terminal_steps,worker_id,previous_action)
+                return
             # This path is restricted to feed-forward extrinsic POCA with
             # full observed team returns. It writes the lean learner fields
             # at collection time. No stock AgentExperience, AgentStatus,

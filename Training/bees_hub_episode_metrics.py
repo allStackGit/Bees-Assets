@@ -36,6 +36,7 @@ class EpisodeMetrics:
         # cursor and additive totals in one atomic commit, before reporting.
         # A damaged journal must not trigger a silent rescan of old episodes.
         self.loaded = False
+        self._cache_advised = {}
 
     def load(self):
         if self.loaded:
@@ -187,16 +188,35 @@ class EpisodeMetrics:
         self.load()
         # Per-process/session filenames are immutable except for appends.
         # Do not reset the cursor and recount a truncated source file.
-        for path in sorted(self.root.rglob("BeesEpisode-*.jsonl")):
+        paths = sorted(self.root.rglob("BeesEpisode-*.jsonl"))
+        # A successor in the same writer session proves that a segment
+        # has closed. Retired players' final segments also remain readable.
+        latest = {}
+        for path in paths:
+            prefix, _, segment = path.stem.rpartition("-")
+            if segment.isdecimal():
+                key = (path.parent, prefix)
+                latest[key] = max(latest.get(key, -1), int(segment))
+        for path in paths:
             if path.is_symlink() or not path.is_file() or path.resolve() != path.absolute():
                 continue
             try:
                 source = path.relative_to(self.root).as_posix()
+                offset = self.positions.get(source, 0)
+                size = path.stat().st_size
+                if size < offset:
+                    continue
+                prefix, _, segment = path.stem.rpartition("-")
+                closed = segment.isdecimal() and int(segment) < latest.get((path.parent, prefix), -1)
+                # Avoid reopening fully consumed historical segments. On
+                # Linux give clean, closed log pages back to the kernel;
+                # retain the source bytes and the existing durable cursor.
+                advise = (closed and hasattr(os, "posix_fadvise")
+                          and hasattr(os, "POSIX_FADV_DONTNEED")
+                          and self._cache_advised.get(source) != size)
+                if size == offset and not advise:
+                    continue
                 with path.open("rb") as handle:
-                    offset = self.positions.get(source, 0)
-                    handle.seek(0, 2)
-                    if handle.tell() < offset:
-                        continue
                     handle.seek(offset)
                     end = float("inf") if drain else offset + 2 * 1024 * 1024
                     while handle.tell() < end:
@@ -218,6 +238,16 @@ class EpisodeMetrics:
                                 pass
                         self.positions[source] = handle.tell()
                         self.dirty = True
+                    if advise and self.positions.get(source, 0) >= size:
+                        # DONTNEED is advisory and does not discard dirty
+                        # data or alter the file. A closed segment cannot
+                        # receive additional writes from its writer.
+                        try:
+                            os.posix_fadvise(handle.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+                        except OSError:
+                            pass
+                        else:
+                            self._cache_advised[source] = size
             except OSError:
                 continue
         self.persist()
