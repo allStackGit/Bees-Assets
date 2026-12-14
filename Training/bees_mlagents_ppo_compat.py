@@ -6847,8 +6847,14 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 except AgentManagerQueue.Empty:
                     break
                 queried = True
-                buffer = trajectory.to_agentbuffer()
-                if getattr(trainer.optimizer, "_bees_factorized_poca", False):
+                # Empty bookkeeping trajectories are handled by ML-Agents'
+                # original trajectory path during drain. They have no rows
+                # to materialize, and NativePocaTrajectory.to_agentbuffer()
+                # correctly rejects an empty experience sequence.
+                buffer = trajectory.to_agentbuffer() if trajectory.step_count else None
+                if buffer is not None and getattr(
+                    trainer.optimizer, "_bees_factorized_poca", False
+                ):
                     _compact_factorized_poca_buffer_group_observations(buffer)
                 staged.append((trajectory, buffer))
                 staged_experiences += trajectory.step_count
