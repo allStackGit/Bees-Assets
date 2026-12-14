@@ -2572,9 +2572,11 @@ impl NativeLevelObservationContext for NativePolicyOnlyMetadata {
         // CombatWorld mirrors Carrier.Kill reassignment/clearing, while
         // Unity's policy observation includes only a living Carrier.
         // Project only that live parent into this observation.
-        let parent_carrier_id = source_parent_carrier_id.filter(|id|
-            _world.ship(*id).is_some_and(|ship| !ship.vitals.is_dead()) &&
-                _world.ship_body(*id).is_some_and(|body| body.active));
+        let parent_carrier_id = source_parent_carrier_id.filter(|id| {
+            let Some(ship) = _world.ship(*id) else { return false; };
+            !ship.vitals.is_dead() &&
+                _world.ship_body(*id).is_some_and(|body| body.active)
+        });
         capability.has_living_parent_carrier = parent_carrier_id.is_some();
         capability.ship_mined_tsv = self.fleet.get(ship_id)
             .ok_or(PolicyOnlyMetadataError::InvalidSource)?
