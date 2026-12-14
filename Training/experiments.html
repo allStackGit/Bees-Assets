@@ -1008,7 +1008,7 @@ label.hub-toggle-row > input[type="checkbox"] {
 #hub-job-metric-default-status { margin: 6px 0 10px; }
 
 /* Hide the retired banner if the previous coordinator is still serving this frontend. */
-body > .hub-standalone[role="status"]:first-child { display:none; }
+html[data-hub-default-project="tinybrains"] body > .hub-standalone[role="status"]:first-child { display:none; }
 /* Stable standalone header; status content scrolls inside its reserved space. */
 header:has(.hub-version) { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); align-items:center; gap:16px 24px; }
 header .hub-version-controls { display:grid; grid-template-columns:minmax(0,1fr) max-content; align-items:center; gap:12px; min-width:0; }

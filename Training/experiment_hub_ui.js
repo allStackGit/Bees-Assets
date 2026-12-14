@@ -6552,7 +6552,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const replay=document.createElement('input');
         replay.type='number';replay.min='0';replay.max='99.99';
         replay.dataset.curriculumReplay='1';
-        replay.value=String(Number((100*(parameters.curriculum?.replay_fraction??0.2)).toPrecision(15)));
+        replay.value=String(designDisplayPercent(parameters.curriculum?.replay_fraction??0.2));
         bindDesignNumberStep(replay);
         replayLabel.append(replay);body.append(replayLabel);
         const stages=document.createElement('div');
@@ -6643,7 +6643,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const latest=document.createElement('input');latest.type='number';latest.min='0';latest.max='100';
             latest.placeholder='Inherit';
             field('Current/current battles (%) — blank inherits; base training ratio must be below 100% to enable history later',latest,
-                'stageLatestRatio',stage.self_play_latest_ratio===undefined?'':Number((100*stage.self_play_latest_ratio).toPrecision(15)));
+                'stageLatestRatio',stage.self_play_latest_ratio===undefined?'':designDisplayPercent(stage.self_play_latest_ratio));
             bindDesignNumberStep(latest);
             const args=document.createElement('textarea');
             args.rows=Math.max(8,Math.min(20,(stage.environment_args||[]).length+2));
@@ -6951,9 +6951,16 @@ document.addEventListener('DOMContentLoaded', () => {
             precision(field.default),precision(value));
         return String(10**-Math.min(100,digits));
     }
+    // Suppress multiplication artifacts only when reading the displayed
+    // percentage back preserves the exact stored ratio.
+    function designDisplayPercent(ratio) {
+        const raw=100*ratio;
+        const rounded=Number(raw.toPrecision(15));
+        return rounded/100===ratio?rounded:raw;
+    }
     function bindDesignNumberStep(input,field={
         type:'number',min:Number(input.min||0),max:Number(input.max||Infinity),
-        default:Number(input.value||input.placeholder||0),
+        default:Number(input.placeholder)||0,
     }) {
         const update=()=>{input.step=designNumberStep(field,input.value);};
         update();
