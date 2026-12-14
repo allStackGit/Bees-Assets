@@ -7158,6 +7158,16 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             trainer._bees_poca_staged_trajectories = deque()
             trainer._bees_poca_staged_experiences = 0
 
+    def _native_poca_update_buffer_capacity(trainer):
+        policy = getattr(trainer, "policy", None)
+        if policy is None or policy.use_recurrent:
+            # Recurrent POCA pads sequences independently of rollout size.
+            # Keep its established path until that storage has a sequence-aware cap.
+            return None
+        horizon = int(getattr(trainer.trainer_settings, "time_horizon", 0))
+        batch_bound = max(POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES, horizon)
+        return int(trainer.hyperparameters.buffer_size) + batch_bound
+
     def compact_poca_append_update_buffer(self, trajectory_buffer):
         # ML-Agents' stock trajectory handler also runs at bookkeeping boundaries.
         if getattr(self.optimizer, "_bees_factorized_poca", False):
@@ -7167,7 +7177,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             from bees_native_poca_buffer import NativePocaBuffer, NativePocaField
 
             if not isinstance(self.update_buffer, NativePocaBuffer):
-                native_buffer = NativePocaBuffer()
+                native_buffer = NativePocaBuffer(
+                    capacity=_native_poca_update_buffer_capacity(self),
+                )
                 for key in self.update_buffer:
                     native_buffer[key] = NativePocaField(self.update_buffer[key])
                 native_buffer.last_brain_info = getattr(
@@ -7346,7 +7358,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             return False
         frozen_buffer = trainer.update_buffer
         frozen_experiences = int(frozen_buffer.num_experiences)
-        trainer.update_buffer = NativePocaBuffer()
+        trainer.update_buffer = NativePocaBuffer(
+            capacity=_native_poca_update_buffer_capacity(trainer),
+        )
         # Stock POCA clears this at update start. No trajectory completion occurs while
         # the async optimizer owns the model, so clearing here preserves that boundary.
         trainer.cumulative_returns_since_policy_update.clear()
