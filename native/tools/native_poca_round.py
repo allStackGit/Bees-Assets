@@ -128,8 +128,8 @@ class NativePocaSettings:
         signals = behavior.get("reward_signals", {
             "extrinsic": {"gamma": 0.99, "strength": 1.0},
         })
-        if not isinstance(signals, dict):
-            raise ValueError("native POCA reward signals must be a mapping")
+        if not isinstance(signals, dict) or not signals:
+            raise ValueError("native POCA requires at least one reward signal")
         try:
             reward_signals = RewardSignalSettings.structure(signals, dict)
         except Exception as error:
