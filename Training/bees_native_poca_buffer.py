@@ -213,7 +213,12 @@ class NativePocaSegmentedField:
         return bool(self) and isinstance(self[0], list)
 
     def append(self, value, padding_value=0.0):
-        self.extend((value,))
+        if self._fields and isinstance(self._fields[-1], NativePocaField):
+            self._fields[-1].append(value, padding_value=padding_value)
+            self._length += 1
+            self._ends[-1] = self._length
+        else:
+            self.add_segment(NativePocaField((value,)))
         self.padding_value = padding_value
 
     def extend(self, values):
